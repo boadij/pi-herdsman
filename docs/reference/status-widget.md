@@ -2,8 +2,38 @@
 
 [Documentation index](../README.md)
 
-The TUI status widget is a local, display-only projection of exact managed
-agents plus controller-local transient starting assignments.
+The TUI status widget shows work and attention states. It is advisory, not
+assignment or control authority.
+
+```text
+● manager · example-project
+├─ ● feat/api
+└─ ◫ fix/docs
+```
+
+| Marker | Meaning                                    |
+| ------ | ------------------------------------------ |
+| `●`    | Working                                    |
+| `◐`    | Blocked                                    |
+| `◌`    | Starting or settling (rows)                |
+| `○`    | Idle or done                               |
+| `◉`    | Idle with active descendants               |
+| `?`    | Unknown                                    |
+| `×`    | Lost                                       |
+| `◫`    | Paused project work                        |
+| `!`    | Conflict or build mismatch (see row label) |
+| `>`    | Selected (not a lifecycle state)           |
+
+See [Navigation](#navigation) to focus sessions, [Height limit](#height-limit)
+to configure the display, and [Git indicators](#manager-git-indicators) to
+interpret branch statistics.
+
+**On this page:** [Role and ownership](#role-and-ownership-presentation) · [Height](#height-limit) · [Supervision](#supervision-rows) · [Git indicators](#manager-git-indicators) · [Navigation](#navigation) · [Lead execution](#lead-execution) · [Agent rows](#agent-rows) · [Refresh](#refresh)
+
+## Role and ownership presentation
+
+The widget is a local, display-only projection of exact managed agents plus
+controller-local transient starting assignments.
 
 The header's leading symbol is an advisory activity indicator: `●` means local
 Pi execution is working, `◐` means it is blocked on a UI prompt, `○` means it
@@ -87,16 +117,43 @@ are unaffected. Only displayed eligible rows can be clicked. A changed setting
 is picked up through the existing render and reconciliation lifecycle; it does
 not introduce immediate cross-process synchronization.
 
+## Supervision rows
+
 Chief's header shows only nonzero categories (`manager`, `direct lead`), or
 `no reports`. Manager's header shows the project name and lists managed
-branches as work, including work without live Leads:
+branches as work, including work without live Leads.
+
+### When Coordinators appear
+
+An eligible Lead or Manager can appear in its supervisor's widget as soon as
+its live session has initialized. For example, an ordinary Lead opened in a
+Manager's project can appear before its first prompt. Starting a conversation
+does not create a second entry for that session.
+
+When a Coordinator exits, its live entry disappears. An existing project
+assignment stays recorded and can appear as paused work when a successful
+observation finds no matching live Lead. An uncertain observation is not
+enough to mark work as paused.
+
+Turning off peer communication does not hide supervised Coordinators. See
+[Communication settings](configuration.md#peer-communication) and
+[Staff tools](staff.md).
+
+### Build mismatch
 
 Chief also counts independently identified incompatible staff in the header
-and renders them as warning rows with `!` and `build mismatch`. These rows are
-observation-only: they have no focus target and do not grant staff actions.
+and renders them as warning rows with `!` and `build mismatch`. Incompatible
+rows do not grant staff inspection, messaging, or control.
 They disappear after a successful fresh observation confirms build
 convergence. Ambiguous or conflicting identity/build evidence is not shown as
 a confidently identified mismatch.
+
+You may still be able to focus a verified incompatible direct report through
+Herdr. Incompatible Leads shown beneath a Manager in Chief's widget cannot be
+focused from those nested rows. See [Navigation](#navigation) for focus
+requirements.
+
+### Manager work and telemetry
 
 Manager work rows place active, unknown, and conflicting assignments and
 ordinary supervised Leads ahead of paused assignments, preserving relative
@@ -126,6 +183,8 @@ elapsed is dropped before context. Manager work status remains distinct from
 the live Lead's runtime state. Chief rows receive matching theme styling but do
 not show these telemetry columns. A stale Manager snapshot suppresses elapsed
 telemetry while retaining other available metadata such as context percentage.
+
+### Row labels
 
 Routine Manager work is symbol-only: active work uses the verified Lead's
 lifecycle marker, or muted `·` when no verified Lead is present; paused work
@@ -168,6 +227,8 @@ clean. A changed-file count such as `2f` is used when files changed without
 textual line counts, such as binary-only changes. These are net worktree
 contents, not cumulative effort or proof of merge readiness.
 
+#### Comparison base
+
 For an attached branch, both Manager rows and verified managed Lead headers
 first use the repository-local `branch.<name>.herdsman-base` target when it
 contains exactly one valid `refs/heads/...` or `refs/remotes/...` ref. The
@@ -179,6 +240,8 @@ defaults. A configured target that is malformed, duplicated, self-referencing,
 missing, or otherwise unavailable suppresses numeric totals rather than
 falling back. Branch and dirty-state indicators remain available. This
 comparison metadata is advisory and never controls integration or removal.
+
+#### Branch changes and missing statistics
 
 Unavailable or ambiguous ancestry suppresses numeric totals. If a Lead switches
 branches in its assigned worktree, `↪` followed
@@ -201,6 +264,8 @@ released space. The branch remains the navigation target; its suffix is not
 clickable. Git indicators are advisory display values only and do not
 establish project status, authority, or integration readiness.
 
+#### Manager's own checkout
+
 The Manager header independently shows the Manager's own checkout branch and
 dirty state when available, for example `⎇ main*`. This observation does not
 depend on having managed worktree rows; it is separate from the branch and
@@ -209,6 +274,24 @@ the existing sampling pass. A stale or unavailable supervision snapshot hides
 the suffix. The optional header suffix is omitted or its branch shortened when
 the terminal is too narrow; complete numeric totals take priority over the
 branch when both are available.
+
+### Set a stacked branch comparison
+
+When work is created from an explicit branch base, Herdsman can set its
+comparison target automatically (see [delegate_work](staff.md#delegate_work)).
+To set, inspect or clear the advisory target manually:
+
+```sh
+git config --local --replace-all \
+  branch.feat/child.herdsman-base \
+  refs/heads/feat/parent
+git config --local --get-all branch.feat/child.herdsman-base
+git config --local --unset-all branch.feat/child.herdsman-base
+```
+
+Hosted pull-request retargeting does not update this setting. An unavailable
+configured parent suppresses numeric totals; the comparison does not establish
+hosted PR intent or integration readiness.
 
 ### Lead Git indicators
 
@@ -281,21 +364,25 @@ widget's height limit, use Herdr's native Goto picker (`prefix+g`, with
 `Ctrl+B` as the default prefix) or its existing pane navigation. The
 `/chief` and `/manager` overviews remain available in their respective roles.
 
+### When navigation is unavailable
+
 Navigation does not grant coordination authority. Agent targets are checked
 against the caller's durable ownership ancestry; Manager targets for project
 control require the Lead's current exact project assignment. Direct-report
 inspection and messaging use their own fresh supervision authorization;
-focus/navigation alone grants neither. Chief-visible nested Leads remain
-observational. A visible truncated Manager project-work branch can focus its
+focus/navigation alone grants neither. Chief-visible nested Leads do not grant
+staff actions. A visible truncated Manager project-work branch can focus its
 exact verified Lead only for a fresh, active row; only the rendered branch
-segment is clickable, not its status suffix. A build mismatch remains visible
-but does not by itself disable native Herdr focus. Paused or conflicted project
+segment is clickable, not its status suffix. See [Build mismatch](#build-mismatch)
+for focus on incompatible rows. Paused or conflicted project
 work, lost or unresolved sessions, stale projections, omitted entries, and
-targets without a uniquely verified live Herdr pane are
-inert. Current placement is checked again when a click is handled; the status
-projection itself is never authorization. Focus grants no cross-build
-staff-operation authority; inspection, messaging, and control retain their
-existing authorization checks.
+targets without a uniquely verified live Herdr pane are inert.
+
+When you click a staff row, Herdsman checks that the selected Coordinator still
+matches the live session and placement shown in the widget. If the session
+has changed or cannot be verified, Herdsman rejects navigation rather than
+focusing a different process. Reopen the Manager or Chief overview and select
+the current entry.
 
 In a combined widget, Agent and staff rows use their respective verification
 paths and independent freshness checks. An Agent row requires a fresh,
@@ -396,6 +483,8 @@ separately. The tree contains only agents in the controller's proven ownership
 projection; unrooted, ambiguous, or cyclic durable ancestry is not attributed to
 the herd.
 
+### Row columns
+
 Rows share globally aligned columns for state, elapsed time, compact model,
 thinking, context percentage, and optional inactivity. Context is shown as a
 percentage without a `ctx` prefix. Responsive layouts drop the task first,
@@ -426,6 +515,8 @@ when the exact request is observed working or blocked, or reaches terminal
 completion. A verified stop with
 successful cleanup, startup failure or rollback, session restart, and
 shutdown also clear transient startup state.
+
+### Unresolved Agents
 
 The normal widget retains owned `lost` and fail-closed `unknown` rows because
 they represent durable unresolved generations whose physical state is either

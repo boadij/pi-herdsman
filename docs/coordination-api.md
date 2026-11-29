@@ -59,7 +59,7 @@ read_agent_transcript
 ```
 
 For `read_evidence` and `attach_handoff`, see
-[Handoffs and files](guides/handoffs.md).
+[Evidence and result references](reference/evidence.md).
 
 Managed Agents contact their exact direct owner through
 [`notify_owner`](reference/notify-owner.md) for nonblocking information or
@@ -73,16 +73,9 @@ The lifecycle and execution-ownership rules are documented in
 Chief and Manager use [Staff tools](reference/staff.md) for direct-report
 observation and communication.
 
-Manager additionally uses branch-based project operations to start and resume
-project work, can use `stop_lead` to stop a Lead while preserving its project
-assignment, and can request
-independent human confirmation to remove an assigned project's worktree.
-`resume_work` requires a fresh instruction for the existing assignment; it
-queues that instruction separately without replacing the saved task or switching
-its assigned Lead profile. Already
-running Leads are not relaunched. Use `message_staff` for ordinary
-communication with known running Leads; queue acceptance is not proof of
-message delivery.
+Manager's project operations select exact assigned work. Chief's provisioning
+and shutdown operations act on verified projects and direct reports.
+See [Staff tools](reference/staff.md) for authorization, acceptance and recovery.
 
 ```text
 list_staff
@@ -96,6 +89,14 @@ resume_work
 stop_lead
 remove_worktree
 integrate_branch
+
+Chief only:
+list_projects
+clone_repository
+start_manager
+resume_manager
+start_lead
+stop_hierarchy
 ```
 
 ## Direct supervisor
@@ -115,23 +116,8 @@ use `message_chief`. The current turn exposes only the tool for the verified
 relationship; stale calls fail instead of being redirected. Chief and Leads
 without a verified supervisor have no upward messaging tool.
 
-Managed Leads use nonblocking `message_manager` for timely questions,
-clarifications, or warnings needed before the automatic completed-result
-handoff. Continue independently safe work while a reply is pending. Defer only
-steps that genuinely require the response; when no actionable work remains,
-end the turn and rely on normal message delivery rather than polling.
-Routine information that can wait belongs in the result; there is no
-message/result deduplication. `stop_lead` pauses execution without removing the
-assignment, and `resume_work` resumes it.
-Successful Herdr worktree removal retires the matching project assignment and
-any still-pending project messages. Verified Git worktree inventory showing
-checkout absence also retires the assignment. Failed or ambiguous inventory
-preserves it. A retired assignment cannot be resumed, but new work may reuse
-its remaining branch.
-
-An assigned project Lead uses `message_manager` for timely Manager
-coordination; it remains available across Manager turnover and never falls
-back to Chief. An ordinary Lead contacts only its verified direct supervisor.
+Use [Supervisor tools](reference/supervisor.md) for exact delivery and authority
+semantics and [Coordination](concepts/coordination.md) for the dependency model.
 
 ## Same-role peers
 

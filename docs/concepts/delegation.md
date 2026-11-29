@@ -89,64 +89,28 @@ relationships do.
 
 ## Delegation and parallelism
 
-Delegate bounded execution work when an Agent can reasonably own it and the
-handoff is useful. Keep trivial or inseparable work local.
+Delegation and parallelism are separate choices. An Agent can own a task
+even when later work depends on its result. Only independent work benefits
+from concurrent execution.
 
-Independence determines concurrency, not whether work is delegable. Run
-independent assignments in parallel; keep dependent assignments ordered.
-Prefer Agents for broad file inspection, large logs or command output, and
-dataset analysis.
+| Example                                   | Appropriate arrangement          |
+| ----------------------------------------- | -------------------------------- |
+| Inspect code and research an upstream API | Two independent Agents           |
+| Implement a fix, then review it           | Ordered assignments              |
+| Make a small edit                         | Direct work in Flexible mode     |
+| Change the same module concurrently       | Separate worktrees or one writer |
 
-Do not:
+Every unresolved task scope has one executor. Delegating it transfers
+execution ownership to the Agent; the owner retains coordination and
+acceptance. Other work can proceed if it does not overlap or depend on
+that assignment. Once the result arrives, the owner can integrate it,
+validate it or assign follow-up work.
 
-- delegate overlapping writers to one worktree;
-- delegate review before the writer finishes;
-- repeat work already assigned to an active agent;
-- delegate substantially overlapping work to multiple active agents;
-- continue work that depends on an active agent result;
-- inspect, transcript, list, or steer active agents merely to check progress or completion.
+Assigned Leads report to their Manager after their active herd run settles.
+This delivers the result without closing the project assignment.
 
-Each unresolved unit of work has exactly one executor.
-
-Delegating a scope transfers execution ownership of that scope to the delegated
-agent until the assignment resolves. The delegator retains responsibility for
-coordination and may continue work it still owns, but it does not execute the
-delegated scope or assign substantially overlapping work elsewhere.
-
-After delegation succeeds, the delegated scope is no longer part of the
-controller's execution scope. The controller may continue only concrete,
-necessary work clearly outside that scope that it still owns; otherwise it ends
-the turn and waits for automatic result or attention delivery.
-
-After the assignment resolves, the delegator may integrate, validate,
-synthesize, or assign follow-up work from the result.
-
-For a project Lead, Herdsman propagates its normal assignment response to the
-Manager. Successfully delegated or continued managed Agent work delays that
-response until the herd settles, so it can report outcome, validation, and
-unresolved points. This is result propagation, not project closure; see
-[Project orchestration](../guides/project-orchestration.md).
-
-A useful parallel pattern is:
-
-```text
-controller
-├── agent A: independent reconnaissance
-├── agent B: separate independent analysis
-└── local: bounded independent controller work
-
-local work becomes sufficiently complete
-↓
-controller ends its turn
-
-agent result or attention resumes the controller
-↓
-controller integrates and reassesses
-```
-
-Parallelism is optional. Do not create additional assignments or local side work
-merely to keep the controller active. For the full turn-navigation model, see
-[Asynchronous orchestration](lifecycle.md#asynchronous-orchestration).
+See [Asynchronous orchestration](lifecycle.md#asynchronous-orchestration) and
+[Working with Agents](../guides/working-with-agents.md) for examples.
 
 ## Clarification across ownership edges
 

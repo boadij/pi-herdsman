@@ -27,8 +27,11 @@ current identity and direct-report authority.
 Target bindings are scoped to the caller's current Pi-session history. If a
 target cannot be resolved in the current history, the operation rejects it;
 rediscover the report with `list_staff` or the supervision context before
-acting. Do the same when identity or eligibility is uncertain. Presentation
-labels are not targets.
+acting. Forking a Pi conversation does not transfer target bindings; rediscover
+reports from the new session before acting. Do the same when identity or
+eligibility is uncertain. Presentation labels are not targets.
+
+**On this page:** [Chief project lifecycle](#chief-project-lifecycle) · [Shutdown](#hierarchical-shutdown) · [Reports and targeting](#direct-report-projection) · [List](#list_staff) · [Inspect](#inspect_staff) · [Transcript](#read_staff_transcript) · [Message](#message_staff) · [Delegate](#delegate_work) · [Resume](#resume_work) · [Stop](#stop_lead) · [Remove](#remove_worktree) · [Integrate](#integrate_branch) · [Assignment reports](#assignment-reports) · [Retirement](#assignment-retirement)
 
 ## Chief project lifecycle
 
@@ -303,7 +306,7 @@ unavailable; it is never silently treated as an ordinary message. Retention
 and message delivery are one logical operation, but if persistence succeeds
 and delivery fails, the outcome reports that partial success rather than
 claiming the handoff completed. Initial `delegate_work.files` are required
-as well. See [Handoffs and files](../guides/handoffs.md#required-assignment-evidence).
+as well. See [Handoffs and files](evidence.md#required-assignment-evidence).
 
 ### Manage assignment required evidence
 
@@ -313,7 +316,7 @@ requirement IDs, names, and origins and allows removal of assignment-owned
 entries. Inherited baseline entries are protected, and
 removal leaves snapshots, source files, and evidence already accepted by
 Agents unchanged. Managed-Agent-local additions have no independent UI or
-model-facing removal tool. See [Project orchestration](../guides/project-orchestration.md#start-and-resume-project-work)
+model-facing removal tool. See [Project orchestration](../guides/project-orchestration.md#give-a-lead-the-required-evidence)
 for the procedure; assigned Leads use delegation `files` for recipient-specific
 evidence.
 
@@ -539,9 +542,121 @@ this existing cleanup-recovery path rather than requiring a new completion
 handoff. Other validation or Git-state uncertainty fails closed; a `blocked`
 result may require inspecting the primary checkout before retrying.
 
+## Assignment reports
+
+While a Lead remains assigned, Herdsman automatically returns every completed
+direct Lead response to the Manager role. If no Manager is available, the
+handoff remains pending until a Manager can receive it. When managed Agent work
+is active, the herd run owns that handoff until it settles; the response
+summarizes outcome, validation, and important unresolved points. These nonterminal handoffs do not
+close project work: assignments remain open through
+review and requested corrections. Routine information that can wait should go
+through the automatic result handoff. A managed Lead may use nonblocking
+`message_manager` for a timely question, clarification, warning, or other
+information the Manager needs before that boundary. Continue independently
+safe work while a reply is pending. Defer only steps that genuinely require the
+response; when no actionable work remains, end the turn and rely on normal
+message delivery rather than polling internal coordination. This does not preclude authorized monitoring of an external operation. A later automatic result may repeat
+some information; separate messages and results are not deduplicated.
+
+Reports are summary text, not file transfers. See
+[Result handoff](evidence.md#result-handoff) for explicit artifacts.
+
+Only a Lead turn with a verified current Pi `completed` outcome contributes a
+successful response; text alone does not prove completion. On a model execution
+failure, Herdsman publishes a factual, nonterminal execution-failure report,
+including partial response text only as explicitly incomplete context. A failed
+Lead run does not stop its Agents, integrate their work, or complete the project
+assignment. Child completion later does not turn that failure into a successful
+handoff. A restored unfinished herd run has no verified prior summary and is
+reported as unresolved unless a later Lead execution completes successfully.
+Cancellation is reported separately as a factual, nonterminal message without
+partial assistant output.
+
+Manager-bound Lead messages are labeled by source: explicit `message_manager`
+messages, completed direct responses, settled herd runs, execution failures, and
+cancellations have distinct headings. These labels describe the message only;
+they do not imply assignment acceptance, review readiness, integration, or
+retirement.
+
+An assigned Lead reports an execution failure to its Manager through the
+durable project-message path. If the Manager is absent, the report remains
+pending; when the exact current Manager returns idle, an unreceived failure
+backlog message can trigger one follow-up turn. Historical ordinary reports
+remain non-triggering, and a receipt in that Manager session prevents
+redelivery. A Manager or an unassigned Lead reports failures to a currently
+verified Chief. Chief's own Pi execution failure is exposed in its session. If
+no Chief is verifiable, local Pi session evidence is retained; there is no
+durable future-Chief inbox.
+
+Treat execution failure and unresolved project work as separate facts. Do not
+retry the model run or replay tool calls automatically. Before continuing the
+same assigned session, inspect its transcript and any external effects because
+a failed execution may have partially acted. Send an authorized message to the
+exact live, idle Lead to continue; resume a deliberately stopped Lead with
+`resume_work` on its branch and a required fresh instruction. Do not create a second writer or treat
+cancellation as a request to resume. Missing or conflicting runtime identity
+fails closed; verify current assignment and supervisor authority before acting.
+Managers should treat routine results as informational and act when useful
+coordination is needed.
+
+Use the current supervision state rather than repeatedly listing or inspecting
+reports to poll for progress. Inspect live terminal or persisted transcript
+evidence only when it materially matters.
+
+## Assignment retirement
+
+Verified worktree retirement atomically removes the exact assignment from active
+authority and preserves it as pending context for the repository's Manager role.
+The next verified Manager receives a factual, hidden Pi context message without
+starting a turn or interrupting active work. Pre-turn reconciliation delivers
+newly discovered retirement before the first model request; background delivery
+waits for idle. Pre-turn processing is bounded; excess backlog remains pending
+for later inbox passes. The notice does not establish completion, acceptance, merge, or
+discard, and preserves the Git branch and Pi conversation.
+
+Pending context survives Manager replacement. After assignment-scoped handoff
+cleanup succeeds and Pi history proves delivery, it is consumed rather than
+kept as a retirement log. An exact successful removal tool result in the receiving
+Manager's history also proves awareness; a UI-only notification does not.
+A crash between delivery and consumption can replay context to a replacement
+Manager. Cleanup failures preserve pending evidence for a later inbox pass.
+
+Successful Herdr worktree removal or verified checkout absence retires the
+matching project assignment and any still-pending messages; the Git branch
+remains. Failed or ambiguous inventory does not imply absence, so the
+assignment is preserved until authoritative evidence is available. Settlement,
+review, and user interaction do not release an assignment.
+
+### Dedicated sessions and independent continuation
+
+A Managed Lead keeps its immutable identity for its exact Pi session. Its
+execution state is `managed` with a current exact assignment,
+`managed · unavailable` when evidence is insufficient or contradictory, and
+`managed · retired` when authoritative evidence confirms retirement or
+replacement. Missing assignment evidence alone is not proof of retirement.
+Neither inactive state allows fresh delegation, continued Agent work, ordinary
+execution profiles, Manager/Chief activation, or ordinary global peer access.
+History and independently authorized exact-owner Agent recovery remain available.
+Retirement does not stop a live Pi process or imply Agent completion.
+
+Use native Pi `/fork` or `/clone` to continue independently in a new ordinary
+session with copied conversation history. The new exact session inherits
+neither project authority nor Agent ownership, supervisory roles, or saved
+execution policy. `/new` also starts a distinct ordinary session; `/resume`
+preserves the selected session identity, and `/tree` cannot change it.
+Copying history does not create a separate Git checkout, relaunch Pi, or reset
+process-level model, extensions, skills, or filesystem environment. Choose a
+separate checkout or process independently when needed; avoid overlapping writers.
+
+A Lead with a verified project assignment receives a native Pi session name
+from its branch. Existing names, including names explicitly cleared in Pi, are
+preserved; use Pi's `/name` command to choose or change a name.
+
 ## See also
 
 - [Project orchestration](../guides/project-orchestration.md)
+- [Chief supervision](../guides/chief-supervision.md)
 - [Supervisor tools](supervisor.md)
 - [Commands](commands.md)
 - [Status widget](status-widget.md)

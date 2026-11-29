@@ -2,14 +2,26 @@
 
 [Documentation index](../README.md) · [Coordination](../concepts/coordination.md)
 
-`peer` is horizontal coordination between live sessions of the **same coordinator role**: Lead ↔ Lead or Manager ↔ Manager. Local ordinary Leads can communicate globally. Local managed or assigned Leads are restricted to the same verified Herdr worktree group on the same socket, with current exact assignment evidence. Across saved Herdr machines, only verified ordinary, unassigned Leads are eligible; Managers retain their existing Manager-to-Manager federation. Managed Agents and Chief have no peer presence. Eligible peers are discoverable once initialized, even before a conversation begins. A healthy Lead or Manager publishes a private generation-bound presence record independently of peer settings in `runtime/peers-v2/peers/`; dead, stale, malformed, or replaced process-lock claims are ignored. Unhealthy coordination withdraws presence while retaining queued messages. Reload or restart running Coordinators after updating Herdsman to refresh their presence.
+Peer communication connects live Coordinators of the same role without
+creating a supervision or ownership relationship.
 
-Assignment mutations and peer authorization share a short-lived user-global
-process lock. Under it, Herdsman validates every canonical assignment record
-across socket namespaces. Ordinary identity is immutable and exact-session-bound; assignment absence
-does not turn a Managed Lead into an ordinary peer. Incomplete,
-corrupt, ambiguous, or unavailable assignment evidence fails closed. If either
-Lead is assigned, verified matching group and socket evidence is required.
+## Who can communicate?
+
+| Participants                                            | Eligible scope                                                                                                                                  |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ordinary Leads                                          | Local Lead-to-Lead communication across projects                                                                                                |
+| Managed or assigned Leads                               | Local Lead-to-Lead communication within the same verified Herdr worktree group and socket, with current exact assignment evidence               |
+| Managers                                                | Local Manager-to-Manager communication across projects                                                                                          |
+| Ordinary Leads and Managers across saved Herdr machines | Same-role communication with federation enabled and eligibility verified. Only verified ordinary, unassigned Leads qualify for Lead federation. |
+| Managed Agents and Chief                                | No peer communication                                                                                                                           |
+
+If either Lead is assigned, both must meet the shared group and socket
+requirements. Unavailable or retired Managed Leads do not become ordinary
+global peers.
+
+Eligible peers can be discovered once initialized, before their first
+conversation. Communication settings and current identity checks still
+determine whether discovery and messaging are permitted.
 
 ## Communication controls
 
@@ -38,31 +50,48 @@ machine; turning it on does not pair a machine or configure SSH access.
 
 ## Presence and identity
 
-An ordinary Lead or active Manager publishes one private peer record under the
-user-global `runtime/peers-v2/peers/` directory beneath the Herdsman data root.
-This peer runtime is independent of the socket-scoped supervision runtime, so
-same-role coordinators attached to different Herdr sockets share peer discovery and
-transport subject to the project eligibility rule above. The record publishes the exact Pi session, Herdr pane, tab,
-workspace, and current coordinator cwd with the `{ pid, id }` claim for that session's
-per-session process lock immediately. The current session name, repository,
-branch, and workspace label are optional presentation metadata; repository,
-branch, and workspace label are enriched asynchronously without delaying coordination
-startup. Peer cwd is always the session's current `ctx.cwd`, never
-a Herdr provenance or source-checkout path. The record is
-valid only while the record's claim is the exact live process-lock generation.
-Missing, malformed, duplicate, replaced, or dead-lock evidence is ignored.
-Chief and suspended sessions do not publish peer presence. Enumeration
-scans every canonical filename in the global registry, then filters malformed
-or dead records; one stale record does not hide later live peers.
-The coordinator withdraws peer presence whenever its current coordination
-generation becomes unhealthy. Successful durable recovery republishes a fresh
-presence generation rather than reviving the prior claim.
+### Live Coordinator presence
 
-Presence is observation, not permission. The global peer record and its exact
-live process-lock claim bind the publisher's socket and verified project-group
-provenance to that generation; immutable session kind and the global exact
-assignment snapshot separately establish identity and project eligibility. Presentation metadata, branch names,
-cwd, and checkout names are not authority. Peer publication makes a best-effort final
+A healthy, eligible Lead or Manager publishes one private, generation-bound
+Coordinator presence record in the user-global `runtime/peers-v2/peers/`
+directory beneath the Herdsman data root. Publication is independent of peer
+communication settings. Both peer discovery and hierarchical supervision
+use verified live Coordinator information; initial discovery does not require
+persisted conversation history.
+
+The record immediately publishes the exact Pi session, Herdr pane, tab,
+workspace, and current Coordinator cwd with the `{ pid, id }` claim for the
+session's presence process lock. The current session name, repository,
+branch, and workspace label are optional presentation metadata. Repository,
+branch, and workspace label are enriched asynchronously without delaying
+coordination startup. Peer cwd is always the session's current `ctx.cwd`,
+never a Herdr provenance or source-checkout path.
+
+The record is valid only while its claim matches the exact live process-lock
+generation. Missing, malformed, duplicate, replaced, or dead-lock evidence
+is ignored. Enumeration scans every canonical filename in the global
+registry; one stale record does not hide later live peers. Chief and
+suspended sessions do not publish these records. Unhealthy coordination
+withdraws presence without discarding queued messages. Successful durable
+recovery publishes a fresh generation rather than reviving the prior claim.
+After an update, [reload sessions still using an older build](../guides/recovery.md#coordinator-is-missing).
+
+### Identity and authorization
+
+Presence is observation, not permission to communicate with or control
+another session. The record and its exact live process-lock claim bind the
+publisher's socket and verified project-group provenance to that generation.
+
+Assignment mutations and peer authorization share a short-lived user-global
+process lock. Under it, Herdsman validates every canonical assignment record
+across socket namespaces. Immutable, exact-session-bound session kind and the
+global exact assignment snapshot separately establish identity and project
+eligibility. Incomplete, corrupt, ambiguous, or unavailable assignment
+evidence fails closed; assignment absence does not change a Managed Lead's
+session kind.
+
+Presentation metadata, branch names, cwd, and checkout names are not authority.
+Peer message submission makes a best-effort final
 reread of the captured sender and target generations immediately before
 writing. Presentation-only enrichment does not invalidate a message, and a
 replacement process-lock claim observed by that reread rejects it. The target's
@@ -71,9 +100,15 @@ can race after the reread. Submission rechecks eligibility after attachment
 preparation and publishes under the assignment authority lock; exact session IDs do not bypass the policy. Queued peer messages
 retain verified sender context across sender shutdown; discovery, submission,
 and delivery revalidate managed eligibility and current assignment/group evidence.
-Unavailable or retired Managed Leads never become ordinary global peers. Transient topology failures
-defer delivery, while definitive ineligibility rejects it. Managed agents, Chief sessions, display
-labels, and metadata are never peer targets.
+Transient topology failures defer delivery, while definitive ineligibility
+rejects it. Managed Agents, Chief sessions, display labels, and metadata are
+never peer targets.
+
+### Local and cross-socket verification
+
+The user-global peer runtime is independent of the socket-scoped supervision
+runtime. Same-role Coordinators on different local Herdr sockets share peer
+discovery and transport, subject to the project eligibility rules above.
 
 For a peer on the local Herdr socket, discovery and submission check its
 placement and native session against the current agent inventory. Assigned

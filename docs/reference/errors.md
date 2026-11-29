@@ -56,6 +56,16 @@ not necessarily "nothing exists physically".
 
 Both are fail-closed behavior.
 
+## Startup diagnostics
+
+Fresh Agent delegation and historical-session continuation have bounded startup
+budgets. Structured Herdr failures are preserved. For a structured startup
+timeout, or empty or malformed output without better evidence, Herdsman attempts
+one bounded exact-pane diagnostic within that budget. Diagnostics can identify
+known stages and extension conflicts but do not prove process exit, ownership
+or safe removal. Ownership-safe rollback preserves resources when their identity
+cannot be proved.
+
 ## Rollback
 
 When an agent launch fails, exact resources created by that attempt are cleaned

@@ -5,6 +5,8 @@
 This page is the canonical public schema for Markdown Agent definitions and
 Coordinator profiles.
 
+**On this page:** [Format](#file-format) · [Sources](#sources-and-precedence) · [Coordinator profiles](#coordinator-definitions) · [Execution settings](#execution-settings) · [Fields](#fields) · [Skills](#session-skill-loading) · [Context inheritance](#automatic-pi-context-inheritance) · [Tool policy](#managed-agent-coordination-tools) · [Body and prompt](#body-composition)
+
 ## File format
 
 A definition requires frontmatter beginning on the first line and a closing
@@ -168,28 +170,42 @@ bound, Manager, and Chief profile resolution remains strict.
 
 ### Coordinator definitions
 
+| Settings                                                                       | Agents            | Reserved ordinary Lead modes and Chief | Assigned or named Lead, Manager launch definitions |
+| ------------------------------------------------------------------------------ | ----------------- | -------------------------------------- | -------------------------------------------------- |
+| Instructions, `tools`, `excludeTools`, `agents`                                | Yes               | Yes                                    | Yes                                                |
+| Model, thinking, launch tool switches, skills, extensions, context inheritance | Yes               | No                                     | Yes, at launch                                     |
+| `systemPromptMode`                                                             | Append or replace | Not applicable                         | Append only                                        |
+| `enabled`, `permission`                                                        | Yes               | No                                     | No                                                 |
+
+A launch-capable definition can also supply runtime policy. Launch fields apply
+only to an operation that actually constructs a Pi process; in-place role
+activation does not reconfigure Pi's launch settings. The reserved ordinary
+Lead modes are `flexible-lead` and `orchestrator-lead`.
+
 Coordinator profiles cannot be delegated to or disabled. An `agents`
 allowlist resolves names only in the Agent category. The
 `Agents & Coordinators` menu separates them from Agents. Assigned Lead
 launch profiles offer Model, Thinking, and Details; Chief-launched Manager
 profiles also offer launch configuration and Details.
 
-Ordinary unassigned Leads use their persisted execution choice: `flexible`
+Ordinary unbound Leads use their persisted execution choice: `flexible`
 selects `flexible-lead` and `orchestrate` selects `orchestrator-lead`. Without
 a saved choice, an ordinary Lead uses the user-wide `defaultLeadExecution`
-setting. Assigned Leads use the profile selected for their assignment,
+setting. A custom ordinary Lead launched by Chief keeps its selected session
+profile; see [Chief project lifecycle](staff.md#chief-project-lifecycle).
+Assigned Leads use the profile selected for their assignment,
 independently of ordinary execution choice. Only the current exact
 `ProjectAssignment` establishes assignment authority.
 
-Ordinary Lead defaults and the Chief profile configure runtime behavior, not
-Pi launch settings. Chief-launched Managers may select a named Manager
+Ordinary reserved Lead profiles and the Chief profile configure runtime
+behavior, not Pi launch settings. Chief-launched Managers may select a named Manager
 definition; its launch settings apply when the exact Pi session starts, while
 its body is applied by the runtime profile. Runtime-only Manager behavior
 includes `name`, `description`, `body`, `bodyMode` on matching overlays,
 `tools`, `excludeTools`, and `agents` as the direct-delegation allowlist.
 Manager launch settings include `model`, `thinking`, tools and capability
-policy, skills, extensions, and context inheritance. `enabled` and
-`permission` are not supported. Chief profiles remain runtime-only and reject
+policy, skills, extensions, and context inheritance. The launch prompt must
+remain append-only. `enabled` and `permission` are not supported. Chief profiles remain runtime-only and reject
 launch settings. `bodyMode` is valid only on a matching overlay as described
 below.
 
@@ -265,9 +281,9 @@ inherited according to this precedence:
 
 | Operation                                       | Omitted `model` or `thinking`          |
 | ----------------------------------------------- | -------------------------------------- |
-| fresh `delegate`                                | current spawning controller session    |
-| nested fresh `delegate`                         | current spawning managed-agent session |
-| `continue`                                      | saved Pi session                       |
+| fresh `delegate_agent`                          | current spawning controller session    |
+| nested fresh `delegate_agent`                   | current spawning managed-agent session |
+| `resume_agent`                                  | saved Pi session                       |
 | fresh managed Lead from `delegate_work`         | current Manager session                |
 | restarted managed Lead from `resume_work`       | saved Pi session                       |
 | any operation with an explicit definition field | explicit definition value              |
@@ -299,7 +315,7 @@ there is no saved-model comparison to perform.
 visible in the `/herdsman-definitions` UI so it can be enabled again, but it is
 omitted from the runtime `agent_definitions` capability summary. A definition
 that requires a disabled or otherwise unavailable child is also omitted from
-that summary. `delegate` and `continue` reject disabled definitions. An already
+that summary. `delegate_agent` and `resume_agent` reject disabled definitions. An already
 active agent may finish and remains controllable according to its current
 available actions; disabling a definition does not mutate that assignment.
 Runtime discovery is not a complete view of definition configuration: inspect
@@ -308,29 +324,29 @@ Coordinator profiles do not support `enabled`.
 
 ## Fields
 
-| Field                    | Accepted value                                                        | Omitted/default behavior                                               | Runtime/composition behavior                                                                                                                                                                            |
-| ------------------------ | --------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                   | non-empty string                                                      | required                                                               | Effective definition identity.                                                                                                                                                                          |
-| `enabled`                | boolean                                                               | `true`                                                                 | `false` makes `delegate` and `continue` unavailable; it does not mutate an active agent.                                                                                                                |
-| `description`            | string                                                                | absent                                                                 | Display/selection description.                                                                                                                                                                          |
-| `model`                  | non-empty string                                                      | spawning controller for fresh `delegate`; saved session for `continue` | Explicit value is passed as Pi model selection.                                                                                                                                                         |
-| `thinking`               | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `false` | spawning controller for fresh `delegate`; saved session for `continue` | Explicit value wins; `false` launches as `off`.                                                                                                                                                         |
-| `systemPromptMode`       | `append` or `replace`                                                 | `append`                                                               | Controls whether the effective body is appended to or replaces Pi's base system prompt. `replace` is an explicit escape hatch for ordinary custom definitions; assigned Lead launch profiles reject it. |
-| `bodyMode`               | `append` or `replace`                                                 | `replace` for non-empty matching overlay body                          | Valid only when overlaying an existing lower-precedence definition; consumed during body composition.                                                                                                   |
-| `noTools`                | boolean                                                               | Pi normal tool policy                                                  | `true` emits `--no-tools`; managed `await_owner` and `notify_owner` remain infrastructure.                                                                                                              |
-| `noBuiltinTools`         | boolean                                                               | Pi normal built-in tool policy                                         | `true` emits `--no-builtin-tools`.                                                                                                                                                                      |
-| `tools`                  | array of non-empty strings                                            | no explicit allowlist                                                  | Passed to Pi as a source-agnostic tool-name allowlist; matching overlay replaces whole array.                                                                                                           |
-| `excludeTools`           | array of non-empty strings                                            | no explicit exclusions                                                 | Passed to Pi as source-agnostic tool-name exclusions; matching override replaces whole array.                                                                                                           |
-| `permission`             | mapping                                                               | absent                                                                 | Opaque interoperability policy for permission-aware extensions; Pi Herdsman does not evaluate it.                                                                                                       |
-| `noSkills`               | boolean                                                               | skills disabled unless `inheritSkills: true`                           | Controls Pi native skill discovery; explicit `skills` values are still passed separately.                                                                                                               |
-| `inheritSkills`          | boolean                                                               | does not enable by itself unless `true`                                | `true` changes omitted `noSkills` default so native skills remain available. Explicit `noSkills` wins.                                                                                                  |
-| `skills`                 | array of non-empty strings                                            | no explicit skill arguments                                            | Each value is passed unchanged as a Pi skill path/resource.                                                                                                                                             |
-| `noExtensions`           | boolean                                                               | Pi normal extension policy                                             | `true` emits `--no-extensions`; `false` leaves ordinary Pi discovery enabled.                                                                                                                           |
-| `extensions`             | array of non-empty strings                                            | no extra extension arguments                                           | Each value is passed unchanged to Pi.                                                                                                                                                                   |
-| `agents`                 | array of unique non-empty definition names                            | all available Agents for Leads; no direct agents for other owners      | Fresh-delegation allowlist for direct Agent children.                                                                                                                                                   |
-| `inheritProjectContext`  | boolean                                                               | `true` only for definition name `delegate`; otherwise `false`          | Controls context files at or below the execution project boundary.                                                                                                                                      |
-| `inheritGlobalContext`   | boolean                                                               | follows effective `inheritProjectContext`                              | Controls context files from Pi's agent directory.                                                                                                                                                       |
-| `inheritAncestorContext` | boolean                                                               | follows effective `inheritProjectContext`                              | Controls discovered context files above the execution project boundary.                                                                                                                                 |
+| Field                    | Accepted value                                                        | Omitted/default behavior                                                         | Runtime/composition behavior                                                                                                                                                                            |
+| ------------------------ | --------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                   | non-empty string                                                      | required                                                                         | Effective definition identity.                                                                                                                                                                          |
+| `enabled`                | boolean                                                               | `true`                                                                           | `false` makes `delegate_agent` and `resume_agent` unavailable; it does not mutate an active agent.                                                                                                      |
+| `description`            | string                                                                | absent                                                                           | Display/selection description.                                                                                                                                                                          |
+| `model`                  | non-empty string                                                      | spawning controller for fresh `delegate_agent`; saved session for `resume_agent` | Explicit value is passed as Pi model selection.                                                                                                                                                         |
+| `thinking`               | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `false` | spawning controller for fresh `delegate_agent`; saved session for `resume_agent` | Explicit value wins; `false` launches as `off`.                                                                                                                                                         |
+| `systemPromptMode`       | `append` or `replace`                                                 | `append`                                                                         | Controls whether the effective body is appended to or replaces Pi's base system prompt. `replace` is an explicit escape hatch for ordinary custom definitions; assigned Lead launch profiles reject it. |
+| `bodyMode`               | `append` or `replace`                                                 | `replace` for non-empty matching overlay body                                    | Valid only when overlaying an existing lower-precedence definition; consumed during body composition.                                                                                                   |
+| `noTools`                | boolean                                                               | Pi normal tool policy                                                            | `true` emits `--no-tools`; managed `await_owner` and `notify_owner` remain infrastructure.                                                                                                              |
+| `noBuiltinTools`         | boolean                                                               | Pi normal built-in tool policy                                                   | `true` emits `--no-builtin-tools`.                                                                                                                                                                      |
+| `tools`                  | array of non-empty strings                                            | no explicit allowlist                                                            | Passed to Pi as a source-agnostic tool-name allowlist; matching overlay replaces whole array.                                                                                                           |
+| `excludeTools`           | array of non-empty strings                                            | no explicit exclusions                                                           | Passed to Pi as source-agnostic tool-name exclusions; matching override replaces whole array.                                                                                                           |
+| `permission`             | mapping                                                               | absent                                                                           | Opaque interoperability policy for permission-aware extensions; Pi Herdsman does not evaluate it.                                                                                                       |
+| `noSkills`               | boolean                                                               | skills disabled unless `inheritSkills: true`                                     | Controls Pi native skill discovery; explicit `skills` values are still passed separately.                                                                                                               |
+| `inheritSkills`          | boolean                                                               | does not enable by itself unless `true`                                          | `true` changes omitted `noSkills` default so native skills remain available. Explicit `noSkills` wins.                                                                                                  |
+| `skills`                 | array of non-empty strings                                            | no explicit skill arguments                                                      | Each value is passed unchanged as a Pi skill path/resource.                                                                                                                                             |
+| `noExtensions`           | boolean                                                               | Pi normal extension policy                                                       | `true` emits `--no-extensions`; `false` leaves ordinary Pi discovery enabled.                                                                                                                           |
+| `extensions`             | array of non-empty strings                                            | no extra extension arguments                                                     | Each value is passed unchanged to Pi.                                                                                                                                                                   |
+| `agents`                 | array of unique non-empty definition names                            | all available Agents for Leads; no direct agents for other owners                | Fresh-delegation allowlist for direct Agent children.                                                                                                                                                   |
+| `inheritProjectContext`  | boolean                                                               | `true` only for definition name `delegate`; otherwise `false`                    | Controls context files at or below the execution project boundary.                                                                                                                                      |
+| `inheritGlobalContext`   | boolean                                                               | follows effective `inheritProjectContext`                                        | Controls context files from Pi's agent directory.                                                                                                                                                       |
+| `inheritAncestorContext` | boolean                                                               | follows effective `inheritProjectContext`                                        | Controls discovered context files above the execution project boundary.                                                                                                                                 |
 
 `permission` is reserved for compatible permission extensions. Pi Herdsman
 accepts and preserves the mapping but does not validate its internal policy
@@ -536,11 +552,16 @@ When a new agent generation is constructed:
    resolved beneath the current user's home directory;
 2. targets are canonicalized with `realpath`;
 3. each canonical file is included once;
-4. a caller `delegate.files` canonical overlap wins and removes the body copy;
+4. a caller `delegate_agent.files` canonical overlap wins and removes the body copy,
+   including a reference-only caller attachment; the first occurrence in each
+   mechanism wins;
 5. each accepted source must be a bounded readable regular UTF-8 file without
    NUL bytes;
 6. included text replaces that reference line;
 7. included text is not recursively expanded.
+
+Other forms such as `@alice`, `@~user/file.md`, `@$HOME/file.md`, and inline
+mentions like `Use @./policy.md` remain literal text.
 
 Every new agent generation expands the effective body and its file references
 once at launch. Session continuation preserves the Pi session history while
@@ -572,8 +593,11 @@ prompt and runtime/tool guidance alongside the role-specific body. Ordinary
 custom Agent definitions may explicitly select `replace`; assigned Lead launch
 profiles are append-only.
 
-The effective body and shared guidance are delivered through private temporary
-prompt snapshots. Managed agents retain the generic literal
+The effective body is expanded before lifecycle mutation. It and shared herdr
+Agent guidance are delivered through private temporary prompt snapshots
+(`0600` files under private `0700` directories), passed to Pi and removed after
+the delegation attempt. Original source paths are not passed as system-prompt
+paths. Managed agents retain the generic literal
 `<active_agent name="<definition>"/>` interoperability signal for compatible
 extensions. Separately, the managed-Agent runtime supplies a structured
 `pi_herdsman_agent` section with the current semantic identity and direct owner.

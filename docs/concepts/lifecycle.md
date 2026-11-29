@@ -85,123 +85,41 @@ control until convergence is complete.
 
 ## Asynchronous orchestration
 
-Delegation does not suspend the owning controller until an agent finishes.
-
-`delegate` returns after the task has been atomically recorded for controller
-restart recovery. The agent then runs independently in its managed Pi session
-while the owner remains available for other useful work and, for a lead Pi
-session, continued user interaction.
-
-During an active delegated assignment, the delegated agent is its executor. The
-owner retains lifecycle and control authority; see [Delegation](delegation.md)
-for the execution-ownership boundary.
-
-Result delivery resolves that delegated execution ownership and enables the
-owner to integrate the result before reassessing the remaining work.
-
-After starting an assignment, remove its delegated scope from the controller's
-execution scope immediately. Continue only necessary work the controller still
-owns; otherwise end the turn.
-
-After starting an agent assignment or receiving an agent result or attention
-event, the owner reassesses the remaining work:
-
-1. Handle required agent control when needed.
-2. Delegate another concrete, necessary objective when it is independent of
-   active assignments and an authorized agent is the right owner.
-3. Continue only necessary work the controller still owns when the controller
-   is the right owner and doing it now materially advances the task.
-4. Otherwise end the turn.
-
-After control, delegation, or local parallel work, the owner reassesses again.
-Once further useful progress depends on active agents, or no other concrete,
-necessary independent work remains, it ends the turn. Agent results or attention
-will resume the session automatically.
-
-The owner does not invent side work merely because agents are running. It does
-not poll, sleep, inspect or transcript merely for progress, send status steering, or use
-another mechanism to keep the turn alive.
-
-Routine progress checking remains prohibited. A stale health-attention event is
-different: it is an unsolicited diagnostic boundary. Use its attached evidence
-first; if that evidence is absent or insufficient, perform at most one bounded
-diagnostic read before passive waiting.
-
-Health reconciliation follows the same boundary. It is event-driven, with a
-30-second fallback scan for durable and physical state that has not emitted a
-separate event. Each scan reconciles fresh mailbox and Herdr evidence for the
-controller's direct agents and sends health attention only to an idle exact
-direct owner. The event's `available_tools` is a current advisory snapshot;
-the selected action revalidates identity, ownership, mailbox state, and
-lifecycle before it mutates anything.
-
-Unresolved work may remain passive when it can still make progress without the
-owner, or when a durable transition can produce a future result or attention
-event. A condition that requires owner action wakes the direct owner. If that
-same state-specific condition persists, attention may repeat. Reminder timing
-is process-local and advisory rather than durable mailbox state, so a restart
-may produce another reminder. Persistent attention follows approximately
-`5m → 2m30s → 1m15s → 1m`, subject to the 30-second scan, for other repeatable
-conditions. Stale first becomes eligible after ten minutes without qualifying
-execution progress and repeats approximately every five minutes, subject to
-the scan.
-
-The health conditions are deliberately narrow: stale working and proven lost
-retain their dedicated messages; a delivered owner question may be reminded;
-`result_error`, a live runtime `blocked` condition, and an old retained
-unacknowledged handoff use generic attention. A retained request is not proof
-of non-delivery and must not be duplicated. Physical `unknown` remains
-fail-closed and receives at most one attention event for an episode. `settling`
-alone is not a timeout or generic attention condition. A parent projected as
-blocked while waiting for direct children records a durable dependency, not
-proof that its own execution is live. When its exact physical presence is live,
-it may advertise steering, but success requires its managed receiver's
-acknowledgement. This differs from Herdr reporting that the managed parent
-runtime is blocked.
-
-When attention arrives, the owner handles a required action before ending the
-turn. For stale attention:
-
-1. Read the bounded evidence supplied with the first stale attention.
-2. If that evidence is absent or insufficient, use one bounded diagnostic read:
-   `read_agent_transcript` for persisted history or `inspect_agent` for live terminal/process
-   state.
-3. Continue waiting while evidence positively supports legitimate long-running work.
-4. Use `steer_agent` to queue a cooperative correction when the current operation
-   can safely finish first.
-5. A repeated reminder for the same stale episode is additional evidence: an
-   unchanged episode means no qualifying execution boundary has occurred, so
-   steering queued during it cannot yet have affected the current operation.
-   Do not repeat reads solely because of a reminder.
-6. Otherwise use `interrupt_agent` to abandon the current operation and continue
-   the same assignment; it supersedes earlier undelivered steering.
-7. Use `stop_agent` only when abandoning the assignment is intended.
-
-For other attention, use `read_agent_transcript` for persisted Pi conversation and tool
-history and `inspect_agent` for live terminal/process state as needed. Use `reply_agent` only
-for the exact pending owner question. Do not poll or keep the turn alive solely
-to wait for agent progress.
-
-Conceptually:
+When you delegate a task, the Agent runs independently in its own Pi session.
+Your Lead remains available for conversation and other useful work. The
+delegation is recorded before acceptance returns, so the owner can recover it
+after a restart.
 
 ```text
-assignment or agent event
+delegate independent work
           ↓
-reassess remaining work
-    ↙        ↓        ↘
- control   parallel   no useful
-            work      action
-          ↙     ↘        ↓
-      delegate  local  end turn
-          \      /        ↓
-           reassess   agent event resumes
+ Agent runs      Lead remains available
+          ↓                ↓
+ result or attention resumes owner
+          ↓
+    integrate and reassess
 ```
 
-This is asynchronous but not fire-and-forget. The owner retains lifecycle and
-control authority: it can steer eligible active work when the assignment
-actually changes, receives clarification requests, and remains responsible for
-result delivery and cleanup. The delegated agent remains the executor of its
-active assignment.
+The Agent owns execution of its delegated scope until the assignment resolves.
+The owner retains control and responsibility for acceptance. When no useful
+independent work remains, the owner's turn ends and normal event delivery
+resumes it. That is why Herdsman does not need routine progress polling,
+duplicate assignments or invented side work to keep a conversation active.
+
+External dependencies, such as CI or a build, may still need monitoring by
+the executor that owns the work.
+
+### When work needs attention
+
+Herdsman reconciles live and durable state and notifies the exact owner when
+an assignment requires attention. An advisory does not automatically
+authorize a control action. The owner evaluates available evidence before
+steering, interrupting or stopping work.
+
+For what to do when you see an advisory, read [Recovery](../guides/recovery.md).
+For event timing, diagnostic limits and action eligibility, see
+[Health attention](../reference/agent.md#health-attention) and
+[Agent states](../reference/agent-states.md).
 
 ## Exactly-once assignment result
 
@@ -215,38 +133,17 @@ exactly-once delivery for both completed and failed terminal results.
 
 ## Session continuation
 
-Agent cleanup does not delete the Pi session. To continue completed or
-deliberately abandoned context,
-use the exact returned session with `resume_agent`; Pi Herdsman starts a new agent
-generation for the new assignment. The continuation uses the saved cwd, session
-history, definition, and logical label together with the current effective
-authorized definition configuration. Its omitted model and thinking fields
-restore the saved session settings, while explicit definition fields override
-them. The caller cannot rename the continued session.
-After normal mailbox cleanup, scoped continuation is allowed only when the
-saved assignment evidence matches its terminal result, or verified closure
-evidence matches the accepted request, exact session, and exact owner on the
-active Pi branch, and the project remains currently authorized. A clean
-`stop_agent` or `/herdsman-stop` may preserve a versioned owner-history receipt for
-explicit exact-session continuation. Stop never automatically restarts an
-Agent. Closing or stopping abandons unfinished work; continuation starts a new
-generation from the saved conversation and does not replay that work.
+When an Agent finishes or is safely stopped, its Pi conversation can remain
+available for future work. Continuing it creates a new generation and a new
+assignment using the saved conversation, cwd, definition identity and label.
 
-The direct owner may continue its Agent. A root controller may also access a
-recursively owned descendant only when complete durable ancestry is proven,
-with matching active-branch acceptance or closure evidence at every owner
-edge; this does not give a Manager supervising a Lead ownership of the Lead's
-Agents. Current definition and project authorization still apply. When stopping
-a foreign owner's tree, continuity receipts are written only after owner
-shutdown, quiescence/exclusion, and history revalidation; safe persistence may
-be unavailable even when physical cleanup succeeds. Partial, unknown, or
-conflicting closure provenance fails closed. Closure and receipt persistence
-are not crash-atomic, so a crash in between may leave the stopped Agent without
-continuation proof.
-Session continuation does not retain the old Herdr tab. A still-live
-generation may be restored from its exact managed identity, while ordinary
-same-workspace tab movement remains presentation-only and does not change
-assignment ownership.
+Continuation does not automatically replay unfinished work, restore the old
+Herdr tab or grant ownership to another session. A clean stop may preserve
+the evidence needed for continuation, but successful cleanup alone does not
+guarantee eligibility. The current definition and project authority still apply.
+
+See [resume_agent](../reference/agent.md#resume_agent) for exact continuation
+selectors, ownership, receipt and model-selection rules.
 
 ## Steering and interruption
 
@@ -271,7 +168,7 @@ Steering is at-least-once at the agent boundary: an agent can apply a steer
 before its acknowledgement write is recorded. If that acknowledgement write
 fails, retrying the same request may apply the steer again.
 
-Use `steer_agent` only when `list_agents` reports `steer_agent` in `available_tools`.
+Steering is available only when the current Agent record advertises it.
 
 ## Delegating agent completion
 

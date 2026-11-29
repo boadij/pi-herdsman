@@ -23,37 +23,43 @@ disagrees.
 
 ## Canonical ownership
 
-| Subject                                                | Canonical owner                                                     |
-| ------------------------------------------------------ | ------------------------------------------------------------------- |
-| Product positioning and repository first impression    | [`README.md`](../../README.md)                                      |
-| First successful use                                   | [Getting started](../getting-started.md)                            |
-| Model-facing API navigation                            | [Coordination API](../coordination-api.md)                          |
-| Roles, authority, project scope, and system boundaries | [Coordination](../concepts/coordination.md)                         |
-| Agent identity                                         | [Agents and identity](../concepts/agents.md)                        |
-| Delegation and execution ownership                     | [Delegation](../concepts/delegation.md)                             |
-| Asynchronous Agent lifecycle                           | [Lifecycle](../concepts/lifecycle.md)                               |
-| Manager workflow                                       | [Project orchestration](../guides/project-orchestration.md)         |
-| Creating Agent definitions                             | [Agent definitions](../guides/agent-definitions.md)                 |
-| Overrides and prompt composition                       | [Customizing bundled Agents](../guides/customizing-agents.md)       |
-| Handoffs, files, and result references                 | [Handoffs and files](../guides/handoffs.md)                         |
-| Operator recovery                                      | [Recovery](../guides/recovery.md)                                   |
-| Container deployment                                   | [Container deployment](../guides/container-deployment.md)           |
-| Agent ownership contract                               | [Agent tools](../reference/agent.md)                                |
-| `notify_owner` contract                                | [`notify_owner`](../reference/notify-owner.md)                      |
-| `await_owner` contract                                 | [`await_owner`](../reference/await-owner.md)                        |
-| Staff and project-work contract                        | [Staff tools](../reference/staff.md)                                |
-| Supervisor and ask contract                            | [Supervisor tools](../reference/supervisor.md)                      |
-| Peer contract                                          | [Peer tools](../reference/peer.md)                                  |
-| Slash commands                                         | [Commands](../reference/commands.md)                                |
-| Agent-definition fields                                | [Agent-definition schema](../reference/agent-definition-schema.md)  |
-| Public Agent states                                    | [Agent states](../reference/agent-states.md)                        |
-| Settings                                               | [Configuration](../reference/configuration.md)                      |
-| TUI status presentation                                | [Status widget](../reference/status-widget.md)                      |
-| Error categories                                       | [Errors](../reference/errors.md)                                    |
-| Product scope and boundaries                           | [Product philosophy](product-philosophy.md)                         |
-| Repository checks                                      | [Validation](validation.md)                                         |
-| Live acceptance                                        | [Smoke testing](smoke-testing.md)                                   |
-| Instruction/interface design                           | [Instruction and interface design](instruction-interface-design.md) |
+| Subject                                                 | Canonical owner                                                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------- |
+| Product positioning and repository first impression     | [`README.md`](../../README.md)                                      |
+| First successful use                                    | [Getting started](../getting-started.md)                            |
+| Model-facing API navigation                             | [Coordination API](../coordination-api.md)                          |
+| Roles, authority, project scope, and system boundaries  | [Coordination](../concepts/coordination.md)                         |
+| Agent identity                                          | [Agents and identity](../concepts/agents.md)                        |
+| Delegation and execution ownership                      | [Delegation](../concepts/delegation.md)                             |
+| Asynchronous Agent lifecycle                            | [Lifecycle](../concepts/lifecycle.md)                               |
+| Ordinary Lead and Agent workflow                        | [Working with Agents](../guides/working-with-agents.md)             |
+| Chief workflow                                          | [Chief supervision](../guides/chief-supervision.md)                 |
+| Manager workflow                                        | [Project orchestration](../guides/project-orchestration.md)         |
+| Creating Agent definitions                              | [Agent definitions](../guides/agent-definitions.md)                 |
+| Agent customization                                     | [Customizing bundled Agents](../guides/customizing-agents.md)       |
+| Coordinator customization                               | [Customizing Coordinators](../guides/customizing-coordinators.md)   |
+| Evidence-sharing workflow                               | [Handoffs and files](../guides/handoffs.md)                         |
+| Exact evidence, retention and result-reference contract | [Evidence and result references](../reference/evidence.md)          |
+| Operator recovery                                       | [Recovery](../guides/recovery.md)                                   |
+| Container setup                                         | [Container deployment](../guides/container-deployment.md)           |
+| Container networking and storage                        | [Container configuration](../guides/container-configuration.md)     |
+| Container updates and package maintenance               | [Container maintenance](../guides/container-maintenance.md)         |
+| Agent ownership contract                                | [Agent tools](../reference/agent.md)                                |
+| `notify_owner` contract                                 | [`notify_owner`](../reference/notify-owner.md)                      |
+| `await_owner` contract                                  | [`await_owner`](../reference/await-owner.md)                        |
+| Staff and project-work contract                         | [Staff tools](../reference/staff.md)                                |
+| Supervisor and ask contract                             | [Supervisor tools](../reference/supervisor.md)                      |
+| Peer contract                                           | [Peer tools](../reference/peer.md)                                  |
+| Slash commands                                          | [Commands](../reference/commands.md)                                |
+| Definition fields, layering and prompt composition      | [Agent-definition schema](../reference/agent-definition-schema.md)  |
+| Public Agent states                                     | [Agent states](../reference/agent-states.md)                        |
+| Settings                                                | [Configuration](../reference/configuration.md)                      |
+| TUI status presentation                                 | [Status widget](../reference/status-widget.md)                      |
+| Error categories                                        | [Errors](../reference/errors.md)                                    |
+| Product scope and boundaries                            | [Product philosophy](product-philosophy.md)                         |
+| Repository checks                                       | [Validation](validation.md)                                         |
+| Live acceptance                                         | [Smoke testing](smoke-testing.md)                                   |
+| Instruction/interface design                            | [Instruction and interface design](instruction-interface-design.md) |
 
 ## Page types
 
@@ -75,13 +81,22 @@ Do not enumerate every request field.
 
 Explain how to accomplish a task.
 
-Use realistic workflow examples and link to reference for exhaustive semantics.
+Address the human user first. Describe what they see, what it means, and how
+they can act through Pi or the owning session. Agent readers can use the same
+facts; model-facing turn instructions and tool sequences belong in runtime
+contracts or the relevant API reference, not human troubleshooting guides.
+Put the useful task steps and smallest working example before exhaustive rules.
+Use realistic workflow examples and link to reference for exact semantics. Keep
+consequential restrictions at the point where a reader acts.
 
 ### Reference
 
 Specify exact accepted values, state, precedence, and operation behavior.
 
-Avoid tutorial narrative and product positioning.
+Avoid tutorial narrative and product positioning. Organize long references for
+lookup with descriptive headings, a compact contents or tool index, and tables
+when they make comparison easier. Split a page only for a distinct reader task
+or canonical contract, not an arbitrary word count.
 
 ### Development
 
@@ -128,6 +143,8 @@ aligned.
 - Current behavior only in product and maintainer guidance; ADRs retain history
 - Progressive disclosure from outcome to exact contract
 - Prefer a diagram or table only when it removes prose
+- Keep paragraphs focused; use explicit links to the relevant reference section
+- Move or delete redundant detail before introducing another explanation
 - Spell the visible product `Pi Herdsman`, package/repository `pi-herdsman`, configuration file `config.json`, and upstream dependency `herdr`
 - No backlog task numbers in product docs
 - Examples must match current accepted schemas

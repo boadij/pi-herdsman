@@ -27,8 +27,9 @@ herdr integration install pi
 ```
 
 The Herdr Pi integration is installed separately for each Pi agent directory.
-If you use an alternative `PI_CODING_AGENT_DIR`, run
-`herdr integration install pi` in that same environment before delegating work.
+If you select a custom Pi agent directory (including with Pi's `--agent-dir`),
+install the integration with `PI_CODING_AGENT_DIR` set to that same directory.
+See [Pi agent directory](reference/configuration.md#pi-agent-directory).
 
 The native bootstraps install missing components and preserve compatible newer
 versions. When `pi-web-access` is not already installed, they ask
@@ -58,6 +59,9 @@ pi
 With Docker, [connect to the container](guides/container-deployment.md#quick-start)
 and run `pi` in the Herdr pane instead.
 
+Pi remains your normal coding assistant. Work directly or delegate when a separate
+Agent is useful; no Manager or custom definition is required.
+
 ## Delegate your first task
 
 If Pi needs model authentication, use `/login` and select a provider. Then ask
@@ -85,3 +89,10 @@ show how to use it, without executing the suggested actions:
 
 Use `/herdsman` to discover controls for your work. For command details, see
 [Commands](reference/commands.md).
+
+## Next steps
+
+- [Work with Agents](guides/working-with-agents.md): choose execution modes, delegate and review results.
+- [Configure Herdsman](reference/configuration.md): open Settings through `/herdsman`.
+- [Recover from errors](guides/recovery.md): diagnose startup, configuration or execution problems.
+- [Coordinate independent branches](guides/project-orchestration.md) when a single Lead is not enough.
