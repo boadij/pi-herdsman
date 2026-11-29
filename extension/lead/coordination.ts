@@ -99,6 +99,7 @@ import type { LeadRuntimeState, createLeadRoleTransitions } from "../lead-runtim
 type LeadRoleTransitionRuntime = ReturnType<typeof createLeadRoleTransitions>;
 
 export type LeadCoordinationBaseHost = {
+  executionDeliveryBlocked?(): boolean;
   supervisionRuntime: typeof import("../supervision.ts").supervisionRuntime;
   writeLeadCoordinationState: typeof import("../supervision.ts").writeLeadCoordinationState;
   appendDurableError(pi: ExtensionAPI, ctx: ExtensionContext, kind: string, error: unknown): void;
@@ -2781,6 +2782,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           }
           continue;
         }
+        if (host.executionDeliveryBlocked?.()) return submitted;
         importResultBindings(pi, ctx, message.resultBindings, "project_message");
         const backlog = message.createdAt < manager.createdAt;
         const actionableFailure = backlog && message.kind === "execution_failure";

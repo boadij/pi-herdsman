@@ -138,6 +138,11 @@ selection, not its workspace-neutral scope or supervision authority. Chief
 definitions accept global customization only; project-local policy does not
 change its behavior.
 
+Human-confirmed [hierarchy shutdown](../reference/commands.md#herdsman-stop)
+also lets a Manager stop currently verified ordinary supervised Lead subtrees.
+It grants neither assignment authority nor Agent ownership and does not expand
+model-facing `stop_lead`. The initiating session is preserved.
+
 ### Agent
 
 An Agent performs one bounded delegated assignment for its exact owner.

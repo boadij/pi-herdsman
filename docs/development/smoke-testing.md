@@ -219,7 +219,9 @@ its assigned Lead while an ordinary Lead in another project stays running.
 It checks that the assignment, worktree, and saved Lead history survive, and
 that a mismatched Manager recovery reference blocks both startup and resume.
 Exact Manager recovery must reopen the original history under a new PID.
-Staff shutdown must stop the resumed Manager and ordinary Lead but leave Chief
+The Manager's human shutdown must stop an ordinary Lead it genuinely supervises
+with no Manager-owned Agents, leaving the Manager running. Chief's human shutdown
+must stop the resumed Manager, other staff, and owned Agents while leaving Chief
 running. After recovering the Manager again, the scenario requests complete
 shutdown and checks externally that both Manager and Chief exit. It does not
 test remote cloning, interactive Git bootstrap, or live-model decisions.
@@ -490,13 +492,12 @@ In a lead session with UI:
 ### Herdsman menu and native command discovery
 
 Open `/herdsman` in ordinary Lead, Managed Lead, Manager, and Chief sessions.
-Verify ordinary Leads see six destinations: `Lead mode`, `Agents & definitions`,
-`Project management`, `Chief coordination`, `Settings`, and `Usage & costs`.
-The other roles see five destinations without `Lead mode`; verify `Agents &
+Verify ordinary Leads see seven destinations: `Lead mode`, `Agents & definitions`,
+`Stop hierarchy…`, `Project management`, `Chief coordination`, `Settings`, and
+`Usage & costs`. The other roles see six destinations without `Lead mode`; verify `Agents &
 definitions` remains available in each. Verify `/herdsman` opens the same menu,
 active role state is secondary metadata, and selected-row contextual help updates
-in the TUI. Verify `Agents & definitions` lists `Agent definitions`,
-`Coordinator profiles`, and `Stop all agents…`. Open both editors and verify
+in the TUI. Verify `Agents & definitions` lists only `Agent definitions` and `Coordinator profiles`. Open both editors and verify
 cancelling returns to the category. Verify `Settings` has `Sessions & agents`,
 `Manager & repositories`, `Interface`, and `Delegation options`. Check that `Agent terminal
 layout` opens the placement selector under `Interface`, and `Agent nesting limit`
@@ -516,7 +517,7 @@ clicking each visible widget row focuses its exact pane. Lower the widget
 height so an Agent is omitted. Open Herdr's native Goto picker with the
 configured prefix followed by `g`; use the keyboard to find and focus the
 omitted Agent. Repeat native keyboard navigation in regular terminal mode.
-Decline `Stop all agents…` and verify the Agents remain active, then confirm
+Select `Stop hierarchy…`, decline confirmation and verify the Agents remain active, then confirm
 the stop and verify cleanup. Restore any temporary settings.
 
 Using disposable project data only, fork and clone an assigned Lead and verify
@@ -589,8 +590,10 @@ the original value.
 
 ### `/herdsman-stop`
 
-With disposable owned agents, verify the owned tree closes while an unrelated
-herdr agent remains untouched.
+With disposable owned Agents, verify the Lead's owned tree closes while
+unrelated execution remains untouched. `active-stop --simulated` also verifies
+continuation evidence after the stop. Use `chief-manager --simulated` for
+Manager and Chief human shutdown with exact process and session checks.
 
 ## Failure diagnostics
 

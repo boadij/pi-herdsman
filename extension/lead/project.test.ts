@@ -555,6 +555,52 @@ test("stop Lead observes liveness after waiting for project-work serialization",
   assert.equal(liveCalls, 3);
 });
 
+test("Coordinator shutdown preserves observed Agent progress when its tree cannot settle", async () => {
+  const target = {
+    role: "lead" as const,
+    sessionId: "lead-session",
+    workspaceId: WORKSPACE,
+    paneId: "lead-pane",
+    tabId: "lead-tab",
+    instanceId: "lead-instance",
+  };
+  const observations: unknown[] = [];
+  const agentResult = { complete: false, closures: [{}], summary: "one Agent remains" };
+  const project = createLeadProjectRuntime({
+    readLeadCoordinationState: () => ({
+      role: target.role,
+      piSessionId: target.sessionId,
+      instanceId: target.instanceId,
+      build: HERDSMAN_BUILD,
+    }),
+    supervisionRuntime,
+    HERDSMAN_BUILD,
+    requireCompatibleBuild: () => {},
+    liveLead: async () => [
+      { workspace_id: target.workspaceId, pane_id: target.paneId, tab_id: target.tabId },
+    ],
+    withQuiescedTree: async (
+      _ctx: unknown,
+      _session: string,
+      _workspace: string,
+      run: (locks: ReadonlySet<string>) => Promise<unknown>,
+    ) => run(new Set()),
+    stopOwnedAgentsForSession: async () => agentResult,
+    stopProjectLeadPane: async () => assert.fail("must preserve the Lead"),
+  } as any);
+  await assert.rejects(
+    project.stopCoordinatorExecution(
+      target,
+      fakeContext(),
+      async () => {},
+      undefined,
+      (result, proofs) => observations.push({ result, proofs }),
+    ),
+    /Agent-tree cleanup failed: one Agent remains/,
+  );
+  assert.deepEqual(observations, [{ result: agentResult, proofs: 0 }]);
+});
+
 test("staff message rejects an identity change during attachment preparation", async () => {
   const entries: SessionEntry[] = [];
   const ctx = fakeContext(entries) as any;

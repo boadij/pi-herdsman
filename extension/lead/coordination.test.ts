@@ -135,6 +135,66 @@ test("empty project-message drain skips assignment listing", async () => {
   assert.equal(assignmentLists, 0);
 });
 
+test("Manager shutdown defers an in-flight project-message drain before importing bindings", async () => {
+  const manager = { repoKey: "repo", createdAt: 10 };
+  const assignment = { id: "lead-session", branch: "branch" };
+  const record = {
+    version: 2 as const,
+    id: randomUUID(),
+    repoKey: manager.repoKey,
+    branch: assignment.branch,
+    fromSessionId: assignment.id,
+    kind: "direct_response" as const,
+    text: "pending handoff",
+    createdAt: 20,
+  };
+  const storage = supervisionRuntime(join(testTmpRoot, `defer-${randomUUID()}`, "sock"));
+  writeProjectMessage(record, storage);
+  let blocked = false;
+  let calls = 0;
+  let markWaiting!: () => void;
+  let resumeDrain!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    markWaiting = resolve;
+  });
+  const resume = new Promise<void>((resolve) => {
+    resumeDrain = resolve;
+  });
+  const effects: string[] = [];
+  const runtime = createLeadCoordinationRuntime({
+    pi: { sendMessage: () => effects.push("send") },
+    leadRuntime: { managerLease: { descriptor: manager } },
+    activeRole: () => "manager",
+    supervisionRuntime: () => storage,
+    executionDeliveryBlocked: () => blocked,
+    mightHaveProjectMessages: () => true,
+    currentManager: async () => {
+      if (++calls === 2) {
+        markWaiting();
+        await resume;
+      }
+      return manager;
+    },
+    sameManagerDescriptor: () => true,
+    listProjectAssignments: () => [assignment],
+    listProjectMessageHeaders: () => [record],
+    readProjectAssignment: () => assignment,
+    readProjectMessage: () => record,
+    importResultBindings: () => effects.push("import"),
+    removeProjectMessage: () => effects.push("remove"),
+  } as any);
+  const ctx = fakeContext();
+  const drain = runtime.drainProjectMessages(ctx);
+  await waiting;
+  blocked = true;
+  resumeDrain();
+  assert.equal(await drain, 0);
+  assert.deepEqual(effects, []);
+  blocked = false;
+  assert.equal(await runtime.drainProjectMessages(ctx), 1);
+  assert.deepEqual(effects, ["import", "send"]);
+});
+
 test("Manager startup fan-in submits every ready project handoff non-triggeringly", async () => {
   const sessionId = randomUUID();
   const manager = { id: "manager-generation", repoKey: "repo", createdAt: 10 };

@@ -111,7 +111,7 @@ const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
 
 test("hierarchy traversal stops every child first and preserves owner on failure", async () => {
   // Load through the module graph initialized by support.ts after installing mocks.
-  const { stopCoordinatorChildrenFirst } = await import("./index.ts");
+  const { stopCoordinatorChildrenFirst } = await import("./lead/shutdown.ts");
   const events: string[] = [];
   const outcome = await stopCoordinatorChildrenFirst(
     ["lead-a", "lead-b"],
@@ -236,6 +236,18 @@ test("Chief rejects Agent admission after tree quiescence and through native shu
   registerExtension!(pi.pi as never);
   try {
     await pi.events.get("session_start")![0](undefined, context);
+    const staff = await tool("stop_hierarchy").execute(
+      "stop-staff",
+      { scope: "staff" },
+      undefined,
+      undefined,
+      context,
+    );
+    assert.equal(staff.details.status, "complete", JSON.stringify(staff.details));
+    assert.equal(requested, false);
+    await duringFinalObservation;
+    duringFinalObservation = undefined;
+    sawQuiescence = false;
     const shutdown = await tool("stop_hierarchy").execute(
       "stop-all",
       { scope: "all" },
@@ -253,7 +265,7 @@ test("Chief rejects Agent admission after tree quiescence and through native shu
     ];
     for (const attempt of attempts) {
       assert.equal(attempt.details.error?.category, "agent_busy");
-      assert.equal(attempt.details.error?.message, "Chief hierarchy shutdown is in progress");
+      assert.equal(attempt.details.error?.message, "Hierarchy shutdown is in progress");
     }
     assert.throws(() => acquireCoordinatorAdmission().release(), /Coordinator admission is busy/);
   } finally {
