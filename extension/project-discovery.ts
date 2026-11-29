@@ -1,14 +1,17 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { readConfig } from "./config.ts";
 import {
   gitRepositoryScope,
   herdrSessionSnapshot,
+  runHerdr,
+  worktreeGroupScopeFromTopology,
   sameDirectory,
   type HerdrSessionSnapshot,
 } from "./herdr.ts";
+import { parseGitWorktreeInventory } from "./lead/project.ts";
 import { readProcessLockStatus } from "./lock.ts";
 import { requireNoLiveLegacyManager } from "./manager-git.ts";
 import { readSavedManagerSession } from "./manager-recovery.ts";
@@ -33,10 +36,24 @@ type Workspace = {
 type Project = {
   canonicalRepoKey: string;
   primaryCheckoutPath?: string;
+  linkedCheckoutPaths?: string[];
   workspaces: Workspace[];
   managerStatus: "running" | "recoverable" | "none" | "unknown";
 };
-export type ProjectDiscoveryResult = {
+type NativeWorkspace = {
+  workspaceId: string;
+  label?: string;
+  current: boolean;
+  path?: string;
+  paneDirectory?: string;
+  canonicalRepoKey?: string;
+};
+
+export type EnvironmentObservation = {
+  projectsDirectory: string;
+  workspaces: NativeWorkspace[];
+  projectFolders: string[];
+  workspaceInventoryAvailable: boolean;
   projects: Project[];
   complete: boolean;
   diagnostics: string[];
@@ -46,6 +63,8 @@ const MAX_PROJECTS = 200;
 const MAX_DIRECTORIES = 2_000;
 const MAX_DIRECTORY_ENTRIES = 20_000;
 const MAX_DEPTH = 12;
+const MAX_SHALLOW_DIRECTORIES = 41; // Configured root plus up to 40 children.
+const MAX_SHALLOW_ENTRIES = 128;
 const MAX_WORKSPACE_PATHS = 400;
 const MAX_SESSION_BYTES = 16 * 1024 * 1024;
 
@@ -53,12 +72,12 @@ function validPath(value: unknown): value is string {
   return typeof value === "string" && isAbsolute(value) && !value.includes("\0");
 }
 
-export async function discoverProjects(
+export async function discoverEnvironment(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   options: {
     runtime: SupervisionRuntime;
-    includeProjectsDirectory: boolean;
+    projectInventory?: "shallow" | "full";
     signal?: AbortSignal;
     inventory?: HerdrSessionSnapshot | null;
     verifyRunningManager(
@@ -67,12 +86,18 @@ export async function discoverProjects(
       signal: AbortSignal,
     ): Promise<void>;
   },
-): Promise<ProjectDiscoveryResult> {
+): Promise<EnvironmentObservation> {
   const { runtime } = options;
   const callerSignal = options.signal ?? ctx.signal;
-  const deadline = AbortSignal.timeout(options.includeProjectsDirectory ? 30_000 : 5_000);
+  const deadline = AbortSignal.timeout(options.projectInventory === "full" ? 30_000 : 5_000);
   const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline;
   const diagnostics = new Set<string>();
+  let projectsDirectory = readConfig().projectsDirectory;
+  const workspaces = new Map<string, NativeWorkspace>();
+  const projectFolders: string[] = [];
+  let workspaceInventoryAvailable = false;
+  let workspaceInventoryCovered = false;
+  const unresolvedCheckouts = new Set<string>();
   const projects = new Map<string, Project>();
   const scopes = new Map<string, Promise<Repository>>();
   const recoveryResults = new Map<string, { path: string; id: string; valid: boolean }>();
@@ -101,6 +126,10 @@ export async function discoverProjects(
       projects.set(key, project);
     }
     if (repository.isPrimary) project.primaryCheckoutPath = repository.checkoutPath;
+    else {
+      const linked = (project.linkedCheckoutPaths ??= []);
+      if (!linked.includes(repository.checkoutPath)) linked.push(repository.checkoutPath);
+    }
     if (
       workspaceId &&
       !project.workspaces.some(
@@ -118,19 +147,40 @@ export async function discoverProjects(
   };
 
   async function observeWorkspaces(inventory: HerdrSessionSnapshot) {
+    let covered = true;
     const ids = new Set<string>();
-    const duplicateIds = new Set<string>();
+    const current = process.env.HERDR_WORKSPACE_ID;
     const panePaths = new Map<string, Set<string>>();
     for (const item of inventory.workspaces) {
+      signal.throwIfAborted();
       const id = item?.workspace_id;
       if (typeof id !== "string" || !id || id.includes("\0")) {
+        covered = false;
         diagnostics.add("Herdr workspace identity could not be verified");
         continue;
       }
-      if (ids.has(id)) duplicateIds.add(id);
+      if (workspaces.has(id)) {
+        ids.delete(id);
+        const workspace = workspaces.get(id)!;
+        delete workspace.label;
+        covered = false;
+        diagnostics.add("Herdr workspace identity is ambiguous");
+        continue;
+      }
+      if (workspaces.size >= MAX_WORKSPACE_PATHS && id !== current) {
+        covered = false;
+        diagnostics.add("Herdr workspace inventory limit reached");
+        continue;
+      }
       ids.add(id);
+      workspaces.set(id, {
+        workspaceId: id,
+        label: typeof item.label === "string" ? item.label : undefined,
+        current: id === current,
+      });
     }
     for (const pane of inventory.panes) {
+      signal.throwIfAborted();
       if (!ids.has(pane?.workspace_id) || !validPath(pane?.cwd)) continue;
       const paths = panePaths.get(pane.workspace_id) ?? new Set<string>();
       paths.add(pane.cwd);
@@ -141,39 +191,76 @@ export async function discoverProjects(
       signal.throwIfAborted();
       const id = item?.workspace_id;
       if (!ids.has(id)) continue;
-      if (duplicateIds.has(id)) {
-        diagnostics.add("Herdr workspace identity is ambiguous");
+      const workspace = workspaces.get(id)!;
+      const directories = new Set<string>();
+      const membership = item.worktree;
+      let verified: Repository | undefined;
+      let checkout = membership?.checkout_path;
+      let repoKey = membership?.repo_key;
+      try {
+        if (membership == null) {
+          const topology = await runHerdr(pi, ctx, ["worktree", "list", "--workspace", id], {
+            signal,
+          });
+          const group = worktreeGroupScopeFromTopology(id, topology);
+          if (group.primaryWorkspaceId !== id) throw new Error("Not the primary workspace");
+          checkout = topology.source.source_checkout_path;
+          repoKey = group.repoKey;
+        }
+        if (!validPath(checkout) || !validPath(repoKey)) throw new Error("Invalid native checkout");
+        const repository = await scope(checkout);
+        if (
+          !sameDirectory(checkout, repository.checkoutPath) ||
+          !sameDirectory(repoKey, repository.canonicalRepoKey) ||
+          (membership == null
+            ? !repository.isPrimary
+            : membership.is_linked_worktree !== !repository.isPrimary)
+        )
+          throw new Error("Herdr checkout identity disagrees with Git");
+        verified = repository;
+      } catch {
+        signal.throwIfAborted();
+        if (validPath(checkout)) unresolvedCheckouts.add(checkout);
+        if (validPath(repoKey)) unresolvedCheckouts.add(repoKey);
+        if (membership != null || checkout !== undefined || repoKey !== undefined)
+          diagnostics.add("Some Herdr checkout placements could not be verified");
+      }
+      if (verified) {
+        workspace.path = verified.checkoutPath;
+        workspace.canonicalRepoKey = verified.canonicalRepoKey;
+        add(verified, id);
         continue;
       }
-      const membership = item.worktree;
-      const paths = membership == null ? (panePaths.get(id) ?? []) : [membership.checkout_path];
-      for (const path of paths) {
+      if (membership != null) continue;
+      let gitHint = false;
+      for (const path of panePaths.get(id) ?? []) {
         if (++observations > MAX_WORKSPACE_PATHS) {
           diagnostics.add("Herdr workspace observation limit reached");
-          return;
+          return false;
         }
         try {
-          if (!validPath(path)) throw new Error("Invalid workspace checkout");
-          // Ordinary workspaces lack worktree metadata. Only an actual pane
-          // at an exact repository root proves such a checkout placement.
-          if (membership == null && !lstatSync(join(path, ".git"), { throwIfNoEntry: false }))
-            continue;
-          const repository = await scope(path);
-          if (
-            !sameDirectory(path, repository.checkoutPath) ||
-            (membership != null &&
-              (!validPath(membership.repo_key) ||
-                !sameDirectory(membership.repo_key, repository.canonicalRepoKey) ||
-                membership.is_linked_worktree !== !repository.isPrimary))
-          )
-            throw new Error("Herdr checkout identity disagrees with Git");
-          add(repository, id);
+          const directory = realpathSync.native(path);
+          if (!statSync(directory).isDirectory()) throw new Error("Not a directory");
+          directories.add(directory);
+          if (lstatSync(join(directory, ".git"), { throwIfNoEntry: false })) {
+            gitHint = true;
+            const repository = await scope(directory);
+            if (!sameDirectory(directory, repository.checkoutPath))
+              throw new Error("Pane does not identify an exact Git checkout");
+            add(repository);
+            unresolvedCheckouts.add(repository.canonicalRepoKey);
+          }
         } catch {
           signal.throwIfAborted();
-          diagnostics.add("Some Herdr checkout placements could not be verified");
+          unresolvedCheckouts.add(path);
+          diagnostics.add("Some Herdr pane directories could not be verified");
         }
       }
+      if (directories.size === 1) [workspace.paneDirectory] = directories;
+      if (gitHint || directories.size !== 1)
+        diagnostics.add("Some Herdr workspace paths were unavailable or ambiguous");
     }
+    return covered;
   }
 
   async function observeRecovery(reference: ManagerRecoveryReference): Promise<boolean> {
@@ -206,14 +293,20 @@ export async function discoverProjects(
   }
 
   async function observeProjectsDirectory() {
-    const root = resolveLocalRepositoryPath(readConfig().projectsDirectory);
+    const shallow = options.projectInventory === "shallow";
+    const root = resolveLocalRepositoryPath(projectsDirectory);
+    projectsDirectory = root.path;
     if (!root.exists) return;
     const pending = [{ path: root.path, depth: 0 }];
     let visited = 0;
     let entries = 0;
+    let entryLimitReached = false;
     while (pending.length) {
       signal.throwIfAborted();
-      if (++visited > MAX_DIRECTORIES || projects.size >= MAX_PROJECTS) {
+      if (
+        ++visited > (shallow ? MAX_SHALLOW_DIRECTORIES : MAX_DIRECTORIES) ||
+        projects.size >= MAX_PROJECTS
+      ) {
         diagnostics.add("Projects directory observation limit reached");
         return;
       }
@@ -232,12 +325,18 @@ export async function discoverProjects(
           add(repository);
           continue;
         }
+        if (depth === 1) {
+          if (projectFolders.length < MAX_PROJECTS) projectFolders.push(path);
+          else diagnostics.add("Project folder observation limit reached");
+        }
+        if (entryLimitReached || (shallow && depth === 1)) continue;
         const children = await opendir(path);
         for await (const entry of children) {
           signal.throwIfAborted();
-          if (++entries > MAX_DIRECTORY_ENTRIES) {
+          if (++entries > (shallow ? MAX_SHALLOW_ENTRIES : MAX_DIRECTORY_ENTRIES)) {
             diagnostics.add("Projects directory entry limit reached");
-            return;
+            entryLimitReached = true;
+            break;
           }
           if (!entry.isDirectory() || entry.name === ".git") continue;
           if (depth >= MAX_DEPTH) {
@@ -282,7 +381,12 @@ export async function discoverProjects(
         project.managerStatus = "running";
         return;
       }
-      if (!workspaceObservationComplete) throw new Error("Herdr workspace observation incomplete");
+      if (
+        !workspaceInventoryCovered ||
+        unresolvedCheckouts.has(key) ||
+        (project.primaryCheckoutPath && unresolvedCheckouts.has(project.primaryCheckoutPath))
+      )
+        throw new Error("Herdr workspace observation incomplete for this repository");
       const checkNoPendingLaunch = () => {
         const path = managerDescriptorPath(runtime, key);
         if (
@@ -314,7 +418,58 @@ export async function discoverProjects(
     }
   }
 
-  let workspaceObservationComplete = false;
+  let remainingWorktrees = MAX_WORKSPACE_PATHS;
+  async function observeWorktrees(project: Project) {
+    signal.throwIfAborted();
+    if (remainingWorktrees < 0) return;
+    const cwd = project.primaryCheckoutPath ?? project.linkedCheckoutPaths?.[0];
+    if (!cwd) return;
+    try {
+      const result = await pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+        cwd,
+        signal,
+        timeout: 10_000,
+        maxBuffer: 1024 * 1024,
+      });
+      signal.throwIfAborted();
+      const inventory =
+        !result.code &&
+        !result.killed &&
+        !result.truncated &&
+        parseGitWorktreeInventory(result.stdout);
+      if (!inventory) throw new Error("Git worktree inventory unavailable");
+      for (const worktree of inventory) {
+        signal.throwIfAborted();
+        if (--remainingWorktrees < 0) {
+          diagnostics.add("Git worktree observation limit reached");
+          return;
+        }
+        if (
+          !worktree.head ||
+          worktree.prunable ||
+          worktree.path === project.primaryCheckoutPath ||
+          project.linkedCheckoutPaths?.includes(worktree.path)
+        )
+          continue;
+        try {
+          const repository = await scope(worktree.path);
+          if (
+            repository.canonicalRepoKey !== project.canonicalRepoKey ||
+            !sameDirectory(worktree.path, repository.checkoutPath)
+          )
+            throw new Error("Git worktree identity changed");
+          add(repository);
+        } catch {
+          signal.throwIfAborted();
+          diagnostics.add("Some Git linked checkouts could not be verified");
+        }
+      }
+    } catch {
+      signal.throwIfAborted();
+      diagnostics.add("Some Git worktree inventories were unavailable");
+    }
+  }
+
   try {
     signal.throwIfAborted();
     try {
@@ -323,8 +478,8 @@ export async function discoverProjects(
           ? await herdrSessionSnapshot(pi, ctx, signal)
           : options.inventory;
       if (!inventory) throw new Error("Herdr workspace observation unavailable");
-      await observeWorkspaces(inventory);
-      workspaceObservationComplete = diagnostics.size === 0;
+      workspaceInventoryAvailable = true;
+      workspaceInventoryCovered = await observeWorkspaces(inventory);
     } catch {
       signal.throwIfAborted();
       diagnostics.add("Herdr workspace observation unavailable");
@@ -338,7 +493,7 @@ export async function discoverProjects(
       }
       await observeRecovery(reference);
     }
-    if (options.includeProjectsDirectory) {
+    if (options.projectInventory) {
       try {
         await observeProjectsDirectory();
       } catch {
@@ -346,6 +501,7 @@ export async function discoverProjects(
         diagnostics.add("Configured projects directory observation unavailable");
       }
     }
+    const observedWorktrees = new Set<Project>();
     for (const project of projects.values()) {
       // A linked checkout can reveal its primary checkout without assuming
       // that every common directory lives inside the primary checkout.
@@ -361,15 +517,28 @@ export async function discoverProjects(
           }
         }
       }
+      if (!project.primaryCheckoutPath) {
+        await observeWorktrees(project);
+        observedWorktrees.add(project);
+      }
       await observeManager(project);
     }
+    for (const project of projects.values())
+      if (!observedWorktrees.has(project)) await observeWorktrees(project);
   } catch (error) {
     callerSignal?.throwIfAborted();
     if (!deadline.aborted) throw error;
-    diagnostics.add("Project observation time limit reached");
+    diagnostics.add("Environment observation time limit reached");
   }
   callerSignal?.throwIfAborted();
+  for (const project of projects.values()) project.linkedCheckoutPaths?.sort();
   return {
+    projectsDirectory,
+    workspaces: [...workspaces.values()].sort(
+      (a, b) => Number(b.current) - Number(a.current) || a.workspaceId.localeCompare(b.workspaceId),
+    ),
+    projectFolders: projectFolders.sort(),
+    workspaceInventoryAvailable,
     projects: [...projects.values()].sort((a, b) =>
       a.canonicalRepoKey.localeCompare(b.canonicalRepoKey),
     ),

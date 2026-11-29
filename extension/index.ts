@@ -21,7 +21,7 @@ import {
 } from "./chief-prompt.ts";
 import { createChiefProjectRuntime } from "./chief-project.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "./coordinator-target.ts";
-import { discoverProjects } from "./project-discovery.ts";
+import { discoverEnvironment } from "./project-discovery.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import packageMetadata from "../package.json" with { type: "json" };
@@ -297,7 +297,7 @@ const LEAD_COORDINATION_TOOLS = [
 ] as const;
 const CHIEF_TOOLS = [
   ...STAFF_TOOLS,
-  "list_projects",
+  "list_environment",
   "clone_repository",
   "start_manager",
   "resume_manager",
@@ -373,7 +373,7 @@ function formatMessageLimit(bytes: number): string {
 }
 const CHIEF_ROLE_CONTRACT = `## Chief role
 You are the verified workspace-neutral Chief for this Pi session. Supervise only verified direct-report Managers and eligible unassigned top-level Leads; never bypass a Manager to control assigned Leads or their Agents. Role configuration does not establish authority. Supervision snapshots are non-authoritative coordination data. Do not perform local implementation work or assume this Pi process's working directory is the supervised scope.
-Use list_projects for fresh read-only discovery. The automatic project overview is bounded observation data, not authority for mutation or proof of absence. Repository paths select project lifecycle operations; verified workspace selectors select workspace operations, not staff targets. Use list_staff to obtain a verified staff target.
+Use the current environment snapshot for routine orientation and list_environment for fresh, more detailed discovery. The snapshot is bounded observation data, not authority for mutation or proof of absence. Repository paths select project lifecycle operations; verified workspace selectors select workspace operations, not staff targets. Use list_staff to obtain a verified staff target.
 Use project tools to provision projects and start Managers. Use start_lead only for a requested ordinary Lead in an exact workspace; it creates no assignment. A supplied initial message is rejected when an active project Manager supervises that workspace and is queued only through authorized Chief staff messaging. If start_manager reports resume_required, use resume_manager only when asked to recover the saved Manager. Use stop_hierarchy only for an explicit user-intended manager, staff, or all scope; it stops verified children before owners and never removes project data. Treat partial or blocked results as evidence that execution may remain. The all scope reports shutdown requested, not Chief process exit; Pi performs graceful shutdown after queued work.
 ${AUTHORITY_GUIDANCE}
 ${WORK_CONTINUATION_GUIDANCE}
@@ -1469,17 +1469,17 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         );
       },
     });
-    const discoverChiefProjects = async (
+    const discoverChiefEnvironment = async (
       ctx: ExtensionContext,
-      includeProjectsDirectory: boolean,
+      projectInventory: "shallow" | "full",
       signal?: AbortSignal,
       inventory?: HerdrSessionSnapshot | null,
     ) => {
       await assertChiefProjectAuthority(ctx);
       const runtime = supervisionRuntime();
-      const result = await discoverProjects(pi, ctx, {
+      const result = await discoverEnvironment(pi, ctx, {
         runtime,
-        includeProjectsDirectory,
+        projectInventory,
         signal,
         inventory,
         verifyRunningManager: (repository, descriptor, signal) =>
@@ -1496,8 +1496,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       setActiveTools: (tools: string[]) => pi.setActiveTools(tools),
       prepareSupervisionMessage,
       observeChiefTopology: (ctx: ExtensionContext) => herdrSessionSnapshot(pi, ctx, ctx.signal),
-      discoverChiefOverview: (ctx: ExtensionContext, inventory: HerdrSessionSnapshot | null) =>
-        discoverChiefProjects(ctx, false, ctx.signal, inventory),
+      discoverChiefEnvironmentSnapshot: (
+        ctx: ExtensionContext,
+        inventory: HerdrSessionSnapshot | null,
+      ) => discoverChiefEnvironment(ctx, "shallow", ctx.signal, inventory),
       sendMessage: (message: any) => pi.sendMessage(message, { triggerTurn: false }),
       chiefSystemPrompt,
       roleCharter,
@@ -2058,16 +2060,16 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       const projectDestination = Type.Optional(Type.String({ minLength: 1 }));
       pi.registerTool({
         ...chiefProjectTool,
-        name: "list_projects",
-        label: "list projects",
+        name: "list_environment",
+        label: "list environment",
         description:
-          "Discover verified Git projects, Herdr workspaces and Manager status, including a bounded scan of the configured projects directory. Read-only.",
+          "Discover native Herdr workspaces, verified Git checkouts, ordinary project folders and Manager status. Includes a bounded scan of the configured projects directory. Read-only.",
         parameters: emptyParameters,
         execute: async (_id, _params, signal, _update, ctx) =>
           projectResult(
-            await discoverChiefProjects(
+            await discoverChiefEnvironment(
               ctx,
-              true,
+              "full",
               signal && ctx.signal && signal !== ctx.signal
                 ? AbortSignal.any([signal, ctx.signal])
                 : (signal ?? ctx.signal),
@@ -2092,7 +2094,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         name: "start_manager",
         label: "start Manager",
         description:
-          "Start a Manager for a local project or a new clone of a supported remote. To clone a known project, pass the exact checkout path from list_projects as repository and an explicit destination for the independent clone; the clone uses the checkout's configured origin fetch URL. Omit destination to start in the selected local project itself. Does not replace a saved Manager session.",
+          "Start a Manager for a local project or a new clone of a supported remote. To clone a known project, pass the exact checkout path from list_environment as repository and an explicit destination for the independent clone; the clone uses the checkout's configured origin fetch URL. Omit destination to start in the selected local project itself. Does not replace a saved Manager session.",
         parameters: Type.Object(
           {
             repository: projectLocation,

@@ -10134,8 +10134,8 @@ async function runChiefManagerSmoke(ctx) {
         assert.equal(result.details.scope, args.scope);
         assert.deepEqual(result.details.remaining, []);
       }
-    } else if (tool === "list_projects" || tool === "list_staff") {
-      assert.equal(result.isError, false, "project discovery returned an error");
+    } else if (tool === "list_environment" || tool === "list_staff") {
+      assert.equal(result.isError, false, `${tool} returned an error`);
     } else {
       assert.ok(
         (result.details?.status === "partial_failure" && result.details?.stage === "recovery") ||
@@ -10329,7 +10329,13 @@ async function runChiefManagerSmoke(ctx) {
     "clone-only workspace launched Pi",
   );
 
-  const discovery = await lifecycle("list_projects", null, "list-projects", {});
+  const discovery = await lifecycle("list_environment", null, "list-environment", {});
+  const cloneWorkspace = discovery.workspaces.find(
+    (workspace) => workspace.workspaceId === clone.workspaceId,
+  );
+  assert.equal(cloneWorkspace?.path, destination);
+  assert.equal(cloneWorkspace?.canonicalRepoKey, join(destination, ".git"));
+  assert.ok(discovery.workspaces.some((workspace) => workspace.current));
   const matches = discovery.projects.filter(
     (project) => project.primaryCheckoutPath === destination,
   );

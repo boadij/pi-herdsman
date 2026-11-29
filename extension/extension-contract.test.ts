@@ -526,7 +526,7 @@ function emptyPromptSections(): Record<string, string> {
 }
 
 const CHIEF_PROJECT_TOOLS = [
-  "list_projects",
+  "list_environment",
   "clone_repository",
   "start_manager",
   "resume_manager",
@@ -793,7 +793,7 @@ test("semantic coordination tools expose exact strict object contracts", () => {
     integrate_branch: "integrate branch",
     stop_lead: "stop lead",
     remove_worktree: "remove worktree",
-    list_projects: "list projects",
+    list_environment: "list environment",
     clone_repository: "clone repository",
     start_manager: "start Manager",
     resume_manager: "resume Manager",
@@ -998,7 +998,7 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
   const chief = fakePi({
     entries,
     exec: (command, args) => {
-      if (command === "git" && args[0] === "rev-parse") {
+      if (command === "git" && (args[0] === "rev-parse" || args[0] === "worktree")) {
         gitObservations++;
         return {
           stdout: execFileSync(command, args, {
@@ -1032,7 +1032,7 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
       const args =
         name === "clone_repository"
           ? { url: "https://example.com/project" }
-          : name === "list_projects"
+          : name === "list_environment"
             ? {}
             : name === "start_lead"
               ? { workspace: "workspace-1" }
@@ -1080,11 +1080,14 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
       ...CHIEF_PROJECT_TOOLS,
     ]);
     const prompt = await invokeBeforeAgentStart(chief, { systemPromptOptions: {} }, context);
-    assert.match(prompt?.systemPrompt ?? "", /## Project overview/u);
+    assert.match(prompt?.systemPrompt ?? "", /## Current environment/u);
+    assert.match(prompt?.systemPrompt ?? "", /namespace"/u);
     assert.doesNotMatch(prompt?.systemPrompt ?? "", /directory-only-project/u);
+    assert.equal(tools.has("list_projects"), false);
+    assert.equal(tools.get("list_environment")?.exposure, "direct");
     assert.equal(gitObservations, 0);
     const listed = await tools
-      .get("list_projects")!
+      .get("list_environment")!
       .execute("list", {}, undefined, undefined, context);
     assert.equal(listed.details.complete, true);
     assert.ok(

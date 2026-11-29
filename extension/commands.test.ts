@@ -654,7 +654,7 @@ const chiefCoordinationTools = [
 ];
 const chiefTools = [
   ...chiefCoordinationTools,
-  "list_projects",
+  "list_environment",
   "clone_repository",
   "start_manager",
   "resume_manager",
@@ -13853,7 +13853,7 @@ test("root assignment preflight excludes concurrent Coordinator role activation"
       );
     await preflightEntered;
     await pi.commandOptions.get("chief").handler("", context);
-    assert.equal(pi.pi.getActiveTools().includes("list_projects"), false);
+    assert.equal(pi.pi.getActiveTools().includes("list_environment"), false);
     assert.equal(context.sessionManager.getSessionId(), sessionId);
     releasePreflight();
     const result = await pending;
@@ -13964,7 +13964,7 @@ test("root assignment keeps role activation out while an Agent start is admitted
     await startEntered;
     assert.equal(paused, true);
     await pi.commandOptions.get("chief").handler("", context);
-    assert.equal(pi.pi.getActiveTools().includes("list_projects"), false);
+    assert.equal(pi.pi.getActiveTools().includes("list_environment"), false);
     releaseStart();
 
     const result = await pending;

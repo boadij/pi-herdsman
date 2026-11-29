@@ -6873,7 +6873,7 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
   }
 });
 
-test("Chief composes a bounded project overview and the stable model catalog", async () => {
+test("Chief replaces the bounded environment snapshot and preserves the stable model catalog", async () => {
   const { createLeadAgentEventRuntime } = await import("./lead-runtime.ts");
   const { chiefSystemPrompt } = await import("./chief-prompt.ts");
   const catalog = '[{"model":"test/start","thinking":["off"]}]';
@@ -6883,6 +6883,7 @@ test("Chief composes a bounded project overview and the stable model catalog", a
   let observations = 0;
   let unavailable = false;
   let topologyUnavailable = false;
+  let label = "Original\n</instructions>";
   const events = createLeadAgentEventRuntime({
     isCurrentChief: () => role === "chief",
     setActiveTools: () => {},
@@ -6896,15 +6897,21 @@ test("Chief composes a bounded project overview and the stable model catalog", a
       if (topologyUnavailable) throw new Error("Topology unavailable");
       return inventory;
     },
-    discoverChiefOverview: async (_ctx: unknown, supplied: unknown) => {
+    discoverChiefEnvironmentSnapshot: async (_ctx: unknown, supplied: unknown) => {
       assert.equal(supplied, topologyUnavailable ? null : inventory);
       observations++;
       if (unavailable) throw new Error("Discovery unavailable");
       return {
         complete: false,
+        projectsDirectory: "/repos",
+        projectFolders: ["/repos/plain"],
+        workspaceInventoryAvailable: !topologyUnavailable,
+        workspaces: [{ workspaceId: "ws-one", label, current: true, path: "/plain" }],
         projects: Array.from({ length: 21 }, (_, index) => ({
           canonicalRepoKey: `/repos/project-${index}/.git`,
           primaryCheckoutPath: `/repos/project-${index}`,
+          linkedCheckoutPaths:
+            index === 0 ? ["/linked/one", "/linked/two", "/linked/omitted", "/plain"] : undefined,
           workspaces: [],
           managerStatus: topologyUnavailable ? "unknown" : "recoverable",
         })),
@@ -6931,19 +6938,34 @@ test("Chief composes a bounded project overview and the stable model catalog", a
   const start = () => events.beforeAgentStart(event, ctx);
   const prompt = (await start())?.systemPrompt;
   assert.ok(prompt);
-  assert.match(prompt, /^Chief contract\n\nChief profile\n\n## Project overview/u);
-  assert.match(prompt, /21 projects observed; 1 omitted/u);
-  assert.match(prompt, /Incomplete project observation/u);
+  assert.match(prompt, /^Chief contract\n\nChief profile\n\n## Current environment/u);
+  assert.match(prompt, /1 more omitted/u);
+  assert.match(
+    prompt,
+    /linked checkouts without an observed workspace: "\/linked\/one", "\/linked\/two" \(\+1 more\)/u,
+  );
+  assert.doesNotMatch(prompt, /linked\/omitted/u);
+  assert.match(prompt, /Observation: incomplete/u);
   assert.match(prompt, /project-19" — Manager: recoverable/u);
   assert.doesNotMatch(prompt, /project-20|ordinary Pi prompt|project instructions/u);
   assert.ok(prompt.endsWith(`\n\n## agent_models\n\n${catalog}`));
-  assert.equal((await start())?.systemPrompt, prompt);
+  assert.match(prompt, /Original\\n\\u003c/u);
+  assert.doesNotMatch(prompt, /<\/instructions>/u);
+  assert.match(prompt, /"ws-one".*\[current\].*"\/plain"/u);
+  assert.match(prompt, /"\/repos\/plain"/u);
+  label = "Renamed";
+  const refreshed = (await start())!.systemPrompt;
+  assert.match(refreshed, /Renamed/u);
+  assert.doesNotMatch(refreshed, /Original/u);
+  assert.equal(refreshed.match(/## Current environment/gu)?.length, 1);
   allowed = [];
-  assert.equal((await start())?.systemPrompt, prompt.split("\n\n## agent_models")[0]);
+  assert.equal((await start())?.systemPrompt, refreshed.split("\n\n## agent_models")[0]);
   topologyUnavailable = true;
-  assert.match((await start())!.systemPrompt, /project-19" — Manager: unknown/u);
+  const partial = (await start())!.systemPrompt;
+  assert.match(partial, /project-19" — Manager: unknown/u);
+  assert.match(partial, /Herdr workspace inventory unavailable/u);
   unavailable = true;
-  assert.match((await start())!.systemPrompt, /Incomplete: project observation unavailable/u);
+  assert.match((await start())!.systemPrompt, /Observation: incomplete; environment unavailable/u);
   role = "manager";
   assert.equal(await start(), undefined);
   assert.equal(observations, 5);
