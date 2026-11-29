@@ -3,6 +3,7 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { readConfig } from "./config.ts";
+import { OperationError } from "./errors.ts";
 import {
   gitRepositoryScope,
   herdrSessionSnapshot,
@@ -218,12 +219,17 @@ export async function discoverEnvironment(
         )
           throw new Error("Herdr checkout identity disagrees with Git");
         verified = repository;
-      } catch {
+      } catch (error) {
         signal.throwIfAborted();
         if (validPath(checkout)) unresolvedCheckouts.add(checkout);
         if (validPath(repoKey)) unresolvedCheckouts.add(repoKey);
-        if (membership != null || checkout !== undefined || repoKey !== undefined)
-          diagnostics.add("Some Herdr checkout placements could not be verified");
+        const nonGit =
+          membership == null &&
+          error instanceof OperationError &&
+          error.detail.operation === "herdr worktree list" &&
+          error.detail.details?.herdrCode === "not_git_worktree" &&
+          error.detail.details.killed === false;
+        if (!nonGit) diagnostics.add("Some Herdr checkout placements could not be verified");
       }
       if (verified) {
         workspace.path = verified.checkoutPath;

@@ -64,6 +64,20 @@ function fixture(t: TestContext) {
         assert.deepEqual(args.slice(0, 3), ["worktree", "list", "--workspace"]);
         const workspaceId = args[3];
         const checkout = topology.get(workspaceId);
+        if (workspaceId === "ordinary")
+          return {
+            stdout: JSON.stringify({
+              id: "cli:worktree:list",
+              error: {
+                code: "not_git_worktree",
+                message: "Herdr worktree actions require a workspace inside a Git work tree",
+              },
+            }),
+            stderr: "",
+            code: 1,
+            killed: false,
+            truncated: false,
+          };
         if (!checkout) throw new Error("No verified topology");
         return {
           stdout: JSON.stringify({
@@ -225,16 +239,26 @@ test("discovery combines exact workspace placement with bounded nested Git inven
   assert.equal(ambiguous.workspaces[0].canonicalRepoKey, undefined);
   assert.ok(!calls.includes(outside));
   topology.delete("primary");
-  const failedProbe = await observe({ inventory });
-  assert.equal(failedProbe.complete, false);
-  assert.equal(
-    failedProbe.workspaces.find((workspace) => workspace.workspaceId === "primary")
-      ?.canonicalRepoKey,
-    undefined,
-  );
-  assert.ok(
-    !failedProbe.projects[0]?.workspaces.some((workspace) => workspace.workspaceId === "primary"),
-  );
+  const nested = join(primary, "nested");
+  mkdirSync(nested);
+  for (const cwd of [primary, nested]) {
+    const failedProbe = await observe({
+      inventory: {
+        ...inventory,
+        panes: [{ workspace_id: "primary", cwd }, inventory.panes[1]],
+      },
+    });
+    assert.equal(failedProbe.complete, false);
+    const workspace = failedProbe.workspaces.find((item) => item.workspaceId === "primary");
+    assert.equal(workspace?.paneDirectory, cwd);
+    assert.equal(workspace?.path, undefined);
+    assert.equal(workspace?.canonicalRepoKey, undefined);
+    assert.ok(
+      !failedProbe.projects.some((project) =>
+        project.workspaces.some((item) => item.workspaceId === "primary"),
+      ),
+    );
+  }
   topology.set("primary", outside);
   const mixed = await observe({
     inventory: {
