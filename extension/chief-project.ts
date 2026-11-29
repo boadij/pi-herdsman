@@ -38,7 +38,7 @@ import {
   herdrSessionSnapshot,
   herdrSessionId,
   worktreeGroupScope,
-  worktreeGroupScopeFromTopology,
+  primaryWorkspaceRepository,
   gitRepositoryScope,
   requireHerdrPiIntegration,
   runHerdr,
@@ -573,29 +573,24 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
   ): Promise<ProjectResult> {
     await host.assertChief(ctx);
     const { signal } = ctx;
-    const { checkout, repository } = await resolveWorkspaceCheckout(workspaceId, ctx);
-    if (!repository?.isPrimary)
-      throw new Error("Manager startup and recovery require an existing primary Git workspace");
-    const repositoryPath = checkout;
-    const verifyPrimaryWorkspace = async () => {
+    if (!workspaceId.trim() || workspaceId.includes("\0"))
+      throw new Error("workspace must be an exact Herdr workspace ID");
+    const resolvePrimaryWorkspace = async (): Promise<Repository> => {
       await host.assertChief(ctx);
-      const topology = await runHerdr(pi, ctx, ["worktree", "list", "--workspace", workspaceId], {
-        signal,
-      });
-      const scope = worktreeGroupScopeFromTopology(workspaceId, topology);
-      const sourceCheckout = topology?.source?.source_checkout_path;
-      if (
-        scope.primaryWorkspaceId !== workspaceId ||
-        !isAbsolute(scope.repoKey) ||
-        !sameDirectory(scope.repoKey, repository.canonicalRepoKey) ||
-        typeof sourceCheckout !== "string" ||
-        !isAbsolute(sourceCheckout) ||
-        !sameDirectory(sourceCheckout, repositoryPath)
-      )
-        throw new Error("Selected Herdr workspace is not the verified primary Git workspace");
+      const repository = await primaryWorkspaceRepository(pi, ctx, workspaceId, signal);
       await host.assertChief(ctx);
+      return repository;
     };
-    await verifyPrimaryWorkspace();
+    const repository = await resolvePrimaryWorkspace();
+    const repositoryPath = repository.checkoutPath;
+    const verifyPrimaryWorkspace = async () => {
+      const current = await resolvePrimaryWorkspace();
+      if (
+        !sameDirectory(current.checkoutPath, repositoryPath) ||
+        !sameDirectory(current.canonicalRepoKey, repository.canonicalRepoKey)
+      )
+        throw new Error("Selected Herdr primary Git workspace changed before tab creation");
+    };
     let stage = "manager_check";
     let preparationChanged = false;
     try {
@@ -764,6 +759,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           workspaceId,
           cwd: repositoryPath,
           label: "Manager",
+          workspaceVerified: true,
           assertCurrentAuthority: verifyPrimaryWorkspace,
         });
         preparationChanged = true;

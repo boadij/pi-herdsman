@@ -211,6 +211,9 @@ test("Chief Git initialization requires approval for the exact target despite Ma
 test("Chief lifecycle uses one exact Pi conversation and preserves uncertain startup", async (t) => {
   for (const scenario of [
     "lifecycle",
+    "subdirectory pane",
+    "mixed pane directories",
+    "unrelated workspace pane at checkout root",
     "clone from running project",
     "clone origin mismatch",
     "uncertain",
@@ -218,6 +221,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
     "safe refusal",
     "missing integration",
     "missing workspace",
+    "ambiguous workspace",
+    "conflicting Git topology",
     "linked workspace",
     "non-Git workspace",
     "denied",
@@ -256,9 +261,13 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const origin = "https://example.test/owner/project.git";
       const gitDirectory = join(root, "project", ".git");
       if (!cloneFromCheckout) mkdirSync(gitDirectory, { recursive: true });
-      if (scenario === "linked workspace") mkdirSync(sourceKey, { recursive: true });
+      const unrelated = scenario === "unrelated workspace pane at checkout root";
+      if (scenario === "linked workspace" || unrelated) mkdirSync(sourceKey, { recursive: true });
       const repository = dirname(gitDirectory);
       const canonicalRepoKey = gitDirectory;
+      const nativeOnly = scenario === "subdirectory pane" || scenario === "mixed pane directories";
+      const subdirectory = join(repository, "src");
+      if (nativeOnly) mkdirSync(subdirectory);
       const runtime = supervisionRuntime(join(root, "socket"));
       let currentRuntime = runtime;
       const build = { version: "test", sha256: "a".repeat(64) };
@@ -294,7 +303,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const workspace = {
         workspace_id: "manager-workspace",
         worktree:
-          scenario === "non-Git workspace"
+          scenario === "non-Git workspace" || nativeOnly
             ? null
             : {
                 checkout_path: repository,
@@ -309,6 +318,31 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         terminal_id: "manager-terminal",
         cwd: repository,
       };
+      const unrelatedWorkspace = { workspace_id: "unrelated-workspace" };
+      const unrelatedPane = {
+        ...pane,
+        workspace_id: unrelatedWorkspace.workspace_id,
+        pane_id: "unrelated-pane",
+        tab_id: "unrelated-tab",
+      };
+      const existingPanes: (typeof pane)[] = [];
+      if (nativeOnly) {
+        existingPanes.push({
+          ...pane,
+          pane_id: "shell-pane",
+          tab_id: "shell-tab",
+          cwd: subdirectory,
+        });
+        if (scenario === "mixed pane directories")
+          existingPanes.push({
+            ...pane,
+            pane_id: "other-shell-pane",
+            tab_id: "other-shell-tab",
+            cwd: root,
+          });
+      }
+      if (unrelated) existingPanes.push(unrelatedPane);
+      if (scenario === "non-Git workspace") existingPanes.push(pane);
       function activate(piSessionId: string, piSessionFile?: string) {
         manager = claimManagerLease(
           {
@@ -358,13 +392,18 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             if (args[0] === "rev-parse") {
               if (scenario === "non-Git workspace")
                 return { code: 128, stdout: "", stderr: "not a git repository" };
-              assert.ok(cwd === repository || (cloneFromCheckout && cwd === sourceCheckout));
+              assert.ok(
+                cwd === repository ||
+                  cwd === subdirectory ||
+                  (cloneFromCheckout && cwd === sourceCheckout),
+              );
+              const checkout = cwd === subdirectory ? repository : cwd;
               stdout =
                 args.at(-1) === "--show-toplevel"
-                  ? cwd
+                  ? checkout
                   : scenario === "linked workspace" && args.at(-1) === "--git-common-dir"
                     ? sourceKey
-                    : join(cwd, ".git");
+                    : join(checkout, ".git");
             } else {
               assert.ok(cloneFromCheckout);
               if (args[0] === "remote" && args[1] === "get-url") {
@@ -415,24 +454,56 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               return response({
                 snapshot: {
                   agents: [],
-                  panes: scenario === "non-Git workspace" ? [pane] : [],
+                  panes: tabCreated ? [...existingPanes, pane] : existingPanes,
                   workspaces:
-                    scenario === "missing workspace" || cloneFromCheckout ? [] : [workspace],
+                    scenario === "missing workspace" || cloneFromCheckout
+                      ? []
+                      : scenario === "ambiguous workspace"
+                        ? [workspace, workspace]
+                        : unrelated
+                          ? [workspace, unrelatedWorkspace]
+                          : [workspace],
                 },
               });
             case "workspace get":
               return response({ workspace });
             case "worktree list":
+              if (args[3] === unrelatedWorkspace.workspace_id)
+                return response({
+                  source: {
+                    repo_key: sourceKey,
+                    repo_name: "source",
+                    source_workspace_id: unrelatedWorkspace.workspace_id,
+                    source_checkout_path: sourceCheckout,
+                  },
+                  worktrees: [],
+                });
+              if (scenario === "non-Git workspace")
+                return {
+                  code: 1,
+                  stdout: JSON.stringify({
+                    error: {
+                      code: "not_git_worktree",
+                      message: "Herdr worktree actions require a workspace inside a Git work tree",
+                    },
+                  }),
+                  stderr: "",
+                };
               return response({
                 source: {
-                  repo_key: canonicalRepoKey,
+                  repo_key: scenario === "conflicting Git topology" ? root : canonicalRepoKey,
                   repo_name: "project",
-                  source_workspace_id: workspace.workspace_id,
+                  source_workspace_id:
+                    scenario === "linked workspace" ? "primary" : workspace.workspace_id,
                   source_checkout_path: repository,
                 },
-                worktrees: [],
+                worktrees:
+                  scenario === "linked workspace"
+                    ? [{ open_workspace_id: workspace.workspace_id }]
+                    : [],
               });
             case "tab create":
+              assert.equal(args[args.indexOf("--cwd") + 1], repository);
               assert.equal(args[args.indexOf("--env") + 1], `PI_CODING_AGENT_DIR=${agentDir}`);
               launchConfiguration = args
                 .find((arg) => arg.startsWith(`${EXPECTED_COORDINATOR_LAUNCH_ENV}=`))
@@ -685,13 +756,19 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       }
       if (
         scenario === "missing workspace" ||
+        scenario === "ambiguous workspace" ||
+        scenario === "conflicting Git topology" ||
         scenario === "linked workspace" ||
         scenario === "non-Git workspace"
       ) {
         const reason =
-          scenario === "missing workspace"
+          scenario === "missing workspace" || scenario === "ambiguous workspace"
             ? /missing or ambiguous/
-            : /existing primary Git workspace/;
+            : scenario === "conflicting Git topology"
+              ? /Herdr repository does not match/
+              : scenario === "non-Git workspace"
+                ? /require a workspace inside a Git work tree/
+                : /existing primary Git workspace/;
         await assert.rejects(start(), reason);
         await assert.rejects(resume(), reason);
         assert.deepEqual(placementCalls, []);
@@ -743,7 +820,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.deepEqual(remainingIntents(), []);
         return;
       }
-      assert.equal(launches, 1);
+      assert.equal(launches, 1, JSON.stringify(first));
       if (scenario === "safe refusal") {
         assert.equal(first.status, "partial_failure");
         assert.equal(existsSync(guardPath), false);

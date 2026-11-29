@@ -1812,6 +1812,44 @@ async function verifyPrimaryRepository(pi: ExtensionAPI, options: PrimaryWorkspa
   return local.checkoutPath;
 }
 
+/** Verify a caller-selected workspace from its native Git association, not pane cwd. */
+export async function primaryWorkspaceRepository(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  workspaceId: string,
+  signal?: AbortSignal,
+  timeout?: number,
+) {
+  const { workspaces } = await herdrSessionSnapshot(pi, ctx, signal);
+  if (workspaces.filter((item) => item?.workspace_id === workspaceId).length !== 1)
+    throw new Error("Selected Herdr workspace is missing or ambiguous in the current profile");
+  const topology = await runHerdr(pi, ctx, ["worktree", "list", "--workspace", workspaceId], {
+    signal,
+    timeout,
+  });
+  const scope = worktreeGroupScopeFromTopology(workspaceId, topology);
+  const checkout = topology?.source?.source_checkout_path;
+  if (
+    scope.primaryWorkspaceId !== workspaceId ||
+    typeof checkout !== "string" ||
+    !isAbsolute(checkout)
+  )
+    throw new Error("Manager startup and recovery require an existing primary Git workspace");
+
+  // The workspace's native association, not a shell's current directory,
+  // selects the checkout. Git and any explicit membership must agree.
+  const repository = await localRepositoryScope(
+    pi,
+    { ...ctx, cwd: checkout },
+    workspaceId,
+    signal,
+    topology,
+  );
+  if (!repository.isPrimary || !sameDirectory(repository.checkoutPath, checkout))
+    throw new Error("Selected Herdr workspace is not the verified primary Git workspace");
+  return repository;
+}
+
 export async function findPrimaryWorkspace(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -2158,7 +2196,17 @@ export async function startHerdrManagerInPane(
   )
     error("start", "prepared Manager pane does not match the selected repository");
   const verifyTarget = async (deadline: number) => {
-    if ((await findPrimaryWorkspace(pi, ctx, options, deadline)) !== pane.workspaceId)
+    const current = await primaryWorkspaceRepository(
+      pi,
+      ctx,
+      pane.workspaceId,
+      signal,
+      startupCallTimeout(deadline),
+    );
+    if (
+      !sameDirectory(current.checkoutPath, repository.checkoutPath) ||
+      !sameDirectory(current.canonicalRepoKey, repository.canonicalRepoKey)
+    )
       error("start", "prepared Manager primary workspace changed before launch");
     if (file !== undefined) {
       const header = statSync(file).isFile() ? readPiSessionHeaderIdentity(file) : undefined;
