@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   correlatedOwnedAgentQuestion,
+  correlatedOwnerMessage,
   chiefManagerSuccessEvidence,
   matchesChiefManagerHandoff,
   ownedAgentReadinessEvidence,
@@ -63,6 +64,9 @@ test("owned Agent readiness evidence is bounded and omits private identity", () 
     exactMailboxObserved: true,
     waitingToolResult: "rejected",
     terminalOutcome: "failed",
+    receiptErrorCode: "private-error-code",
+    rejectedTool: "private-tool",
+    rejectionReason: "other",
     pid: 421,
     mailboxId: "private-mailbox-id",
     sessionId: "private-session-id",
@@ -74,6 +78,9 @@ test("owned Agent readiness evidence is bounded and omits private identity", () 
   assert.equal(evidence.exactMailboxObserved, true);
   assert.equal(evidence.waitingToolResult, "rejected");
   assert.equal(evidence.terminalOutcome, "failed");
+  assert.equal(evidence.receiptErrorCode, "unknown");
+  assert.equal(evidence.rejectedTool, "not_observed");
+  assert.equal(evidence.rejectionReason, "not_observed");
   assert.ok(
     Object.values(evidence).every(
       (value) => typeof value === "boolean" || typeof value === "string",
@@ -222,6 +229,11 @@ test("owned Agent waiting requires correlated successful question, state, and as
     { type: "message", message: { role: "assistant", stopReason: "stop" } },
   ];
   assert.equal(
+    correlatedOwnerMessage(historical, "await_owner", identity.requestId).status,
+    "success",
+  );
+  assert.equal(correlatedOwnedAgentQuestion(historical, identity).status, "mismatch");
+  assert.equal(
     correlatedOwnedAgentQuestion(
       historical,
       identity,
@@ -230,4 +242,70 @@ test("owned Agent waiting requires correlated successful question, state, and as
     ).status,
     "mismatch",
   );
+});
+
+test("scripted owner-message rejections require a matching tool, call, and recorded assignment", () => {
+  for (const [name, args] of [
+    ["await_owner", { question: "CHIEF_MANAGER_SMOKE_AGENT_PENDING" }],
+    [
+      "notify_owner",
+      {
+        message:
+          "SMOKE_CORE_OWNER_NOTIFICATION: I am starting the delegated Scout work and will continue this assignment.",
+      },
+    ],
+  ]) {
+    const call = {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call", name, arguments: args }],
+      },
+    };
+    const observe = (overrides, beforeCall = false, calls = [call]) => {
+      const result = {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: name,
+          toolCallId: "call",
+          isError: true,
+          content: [{ type: "text", text: "Managed assignment is already changing" }],
+          ...overrides,
+        },
+      };
+      return correlatedOwnerMessage(
+        beforeCall ? [result, ...calls] : [...calls, result],
+        name,
+        "request",
+      );
+    };
+    const reusedId = {
+      ...call,
+      message: {
+        ...call.message,
+        content: [{ ...call.message.content[0], arguments: {} }],
+      },
+    };
+    assert.deepEqual(observe({}, false, [call, reusedId]), { status: "conflict" });
+    assert.deepEqual(observe({}, false, [reusedId, call]), { status: "conflict" });
+    assert.deepEqual(observe(), {
+      status: "rejected",
+      rejectedTool: name,
+      rejectionReason: "assignment_lock_busy",
+    });
+    assert.equal(
+      observe({
+        content: [{ type: "text", text: "Arbitrary private error" }],
+        details: {
+          category: "agent_busy",
+        },
+      }).rejectionReason,
+      "other",
+    );
+    assert.equal(observe({ toolName: "unrelated" }).status, "pending");
+    assert.equal(observe({ toolCallId: "unrelated" }).status, "pending");
+    assert.equal(observe({}, true).status, "pending");
+    assert.equal(observe({ details: { assignmentRequestId: "different" } }).status, "mismatch");
+  }
 });

@@ -26,8 +26,36 @@ export function chiefManagerSuccessEvidence(progress = {}) {
   };
 }
 
+const statuses = (value, allowed) => (allowed.includes(value) ? value : "not_observed");
+
+export function ownerMessageEvidence(progress) {
+  const terminalOutcome = statuses(progress.terminalOutcome, ["completed", "failed"]);
+  const rejectedTool = statuses(progress.rejectedTool, ["await_owner", "notify_owner"]);
+  return {
+    terminalOutcome,
+    ...(terminalOutcome === "failed"
+      ? {
+          receiptErrorCode: [
+            "empty_result",
+            "execution_error",
+            "result_too_large",
+            "write_failure",
+            "aborted",
+          ].includes(progress.receiptErrorCode)
+            ? progress.receiptErrorCode
+            : "unknown",
+        }
+      : {}),
+    historicalSession: statuses(progress.historicalSession, ["observed", "observation_failed"]),
+    rejectedTool,
+    rejectionReason:
+      rejectedTool === "not_observed"
+        ? "not_observed"
+        : statuses(progress.rejectionReason, ["assignment_lock_busy", "other"]),
+  };
+}
+
 export function ownedAgentReadinessEvidence(progress = {}) {
-  const statuses = (value, allowed) => (allowed.includes(value) ? value : "not_observed");
   return {
     assignmentAccepted: progress.assignmentAccepted === true,
     childSessionObserved: progress.childSessionObserved === true,
@@ -40,6 +68,7 @@ export function ownedAgentReadinessEvidence(progress = {}) {
     waitingToolResult: statuses(progress.waitingToolResult, [
       "pending",
       "success",
+      "historical_success",
       "rejected",
       "mismatch",
       "conflict",
@@ -61,7 +90,7 @@ export function ownedAgentReadinessEvidence(progress = {}) {
       "pending",
       "accepted",
     ]),
-    terminalOutcome: statuses(progress.terminalOutcome, ["not_observed", "completed", "failed"]),
+    ...ownerMessageEvidence(progress),
   };
 }
 
@@ -72,38 +101,82 @@ export async function readOwnedAgentSnapshots(readSession, readMailbox) {
   return { session, mailbox };
 }
 
-export function correlatedOwnedAgentQuestion(entries, identity, state, ask) {
-  const calls = entries.flatMap((entry) =>
+function correlatedToolResult(entries, toolName, matchesArgs) {
+  const calls = entries.flatMap((entry, index) =>
     entry.type === "message" && entry.message?.role === "assistant"
-      ? (entry.message.content ?? []).filter(
-          (part) =>
-            part.type === "toolCall" &&
-            part.name === "await_owner" &&
-            part.arguments?.question === "CHIEF_MANAGER_SMOKE_AGENT_PENDING",
-        )
+      ? (entry.message.content ?? [])
+          .filter((part) => part.type === "toolCall" && part.name === toolName)
+          .map((call) => ({ call, index }))
       : [],
   );
-  if (!calls.length) return { status: "not_observed" };
-  const call = calls.at(-1);
-  if (typeof call.id !== "string" || !call.id) return { status: "conflict" };
+  const selected = calls.findLast(({ call }) => matchesArgs(call.arguments));
+  if (!selected) return { status: "not_observed" };
+  const { call, index } = selected;
+  if (
+    typeof call.id !== "string" ||
+    !call.id ||
+    calls.some((candidate) => candidate !== selected && candidate.call.id === call.id)
+  )
+    return { status: "conflict" };
   const results = entries
+    .slice(index + 1)
     .filter(
       (entry) =>
         entry.type === "message" &&
         entry.message?.role === "toolResult" &&
-        entry.message.toolName === "await_owner" &&
+        entry.message.toolName === toolName &&
         entry.message.toolCallId === call.id,
-    )
-    .map((entry) => entry.message);
+    );
   if (!results.length) return { status: "pending" };
   if (results.length !== 1) return { status: "conflict" };
-  const result = results[0];
-  if (result.isError === true) return { status: "rejected" };
-  const askId = result.details?.askId;
-  if (result.isError !== false) return { status: "mismatch", reason: "result_status" };
-  if (result.details?.assignmentRequestId !== identity.requestId)
+  return { result: results[0].message };
+}
+
+const pendingQuestion = "CHIEF_MANAGER_SMOKE_AGENT_PENDING";
+const coreNotification =
+  "SMOKE_CORE_OWNER_NOTIFICATION: I am starting the delegated Scout work and will continue this assignment.";
+
+export function correlatedOwnerMessage(entries, toolName, requestId) {
+  const { result, status } = correlatedToolResult(entries, toolName, (args) =>
+    toolName === "await_owner"
+      ? args?.question === pendingQuestion
+      : toolName === "notify_owner" && args?.message === coreNotification,
+  );
+  if (!result) return { status };
+  const recordedRequestId = result.details?.assignmentRequestId;
+  if (
+    (recordedRequestId !== undefined && recordedRequestId !== requestId) ||
+    (result.isError === false && toolName === "await_owner" && recordedRequestId !== requestId)
+  )
     return { status: "mismatch", reason: "assignment_request" };
-  if (typeof askId !== "string") return { status: "mismatch", reason: "ask_id_missing" };
+  if (result.isError === true) {
+    const content =
+      typeof result.content === "string"
+        ? result.content
+        : Array.isArray(result.content)
+          ? result.content
+              .filter((block) => block?.type === "text")
+              .map(({ text }) => text)
+              .join("\n")
+          : "";
+    return {
+      status: "rejected",
+      rejectedTool: toolName,
+      rejectionReason:
+        content === "Managed assignment is already changing" ? "assignment_lock_busy" : "other",
+    };
+  }
+  if (result.isError !== false) return { status: "mismatch", reason: "result_status" };
+  const askId = result.details?.askId;
+  if (toolName === "await_owner" && typeof askId !== "string")
+    return { status: "mismatch", reason: "ask_id_missing" };
+  return { status: "success", askId };
+}
+
+export function correlatedOwnedAgentQuestion(entries, identity, state, ask) {
+  const observed = correlatedOwnerMessage(entries, "await_owner", identity.requestId);
+  if (observed.status !== "success") return observed;
+  const { askId } = observed;
   if (state?.pendingAskId !== askId || ask?.askId !== askId)
     return { status: "mismatch", reason: "ask_id_conflict" };
   if (ask?.version !== 5) return { status: "mismatch", reason: "ask_version" };
@@ -113,8 +186,7 @@ export function correlatedOwnedAgentQuestion(entries, identity, state, ask) {
     ask?.piSessionId !== identity.piSessionId
   )
     return { status: "mismatch", reason: "ask_identity" };
-  if (ask?.question !== "CHIEF_MANAGER_SMOKE_AGENT_PENDING")
-    return { status: "mismatch", reason: "ask_question" };
+  if (ask?.question !== pendingQuestion) return { status: "mismatch", reason: "ask_question" };
   if (
     ask?.runId !== state?.runId ||
     ask?.workspaceId !== state?.workspaceId ||
