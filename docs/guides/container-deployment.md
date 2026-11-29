@@ -54,12 +54,12 @@ if model-provider authentication is needed.
 
 ## Choose a deployment option
 
-| If you want to... | Read |
-| --- | --- |
-| Connect privately over a tailnet | [Tailscale](#use-tailscale) |
-| Store the home directory on the host | [Host bind mount](#use-a-host-bind-mount) |
-| Update Pi, Herdsman or the image | [Maintenance](#update) |
-| Manage web access or extra tools | [Web access](#web-access) · [Tools](#install-another-tool) |
+| If you want to...                    | Read                                                       |
+| ------------------------------------ | ---------------------------------------------------------- |
+| Connect privately over a tailnet     | [Tailscale](#use-tailscale)                                |
+| Store the home directory on the host | [Host bind mount](#use-a-host-bind-mount)                  |
+| Update Pi, Herdsman or the image     | [Maintenance](#update)                                     |
+| Manage web access or extra tools     | [Web access](#web-access) · [Tools](#install-another-tool) |
 
 ## Use Tailscale
 

@@ -35,12 +35,12 @@ Use an ordinary handoff for a recipient's current task. Use required
 assignment evidence for material that future assigned descendants must also
 receive.
 
-| Situation | What to use |
-| --- | --- |
-| Review one implementation against a plan | Delegate with `files` |
-| Set the continuing project brief or requirements | Manager's `delegate_work.files` |
-| Add a continuing requirement later | Eligible operation with `retain: true` |
-| Share an earlier completed result | Pass the exact result reference through `files` |
+| Situation                                        | What to use                                     |
+| ------------------------------------------------ | ----------------------------------------------- |
+| Review one implementation against a plan         | Delegate with `files`                           |
+| Set the continuing project brief or requirements | Manager's `delegate_work.files`                 |
+| Add a continuing requirement later               | Eligible operation with `retain: true`          |
+| Share an earlier completed result                | Pass the exact result reference through `files` |
 
 For example, ask Manager to retain a revised acceptance document for the
 assigned Lead when it should remain a requirement beyond this message.

@@ -15,8 +15,10 @@ known projects or ask Chief for fresh project discovery:
 List my projects and show which Managers are active.
 ```
 
-Change the scan and default clone root in **Settings > Manager & repositories
-> Projects directory**. Changing it does not move or create repositories.
+To change the scan and default clone root, open **Settings**, choose
+**Manager & repositories**, then select **Projects directory**.
+Changing it does not move or create repositories.
+
 Observed Manager status is not proof that no Manager exists.
 
 ## Open a project

@@ -1,11 +1,11 @@
 # Coordination
 
-[Documentation index](../README.md)
+[Documentation index](../README.md) · [Project orchestration](../guides/project-orchestration.md)
 
 Choose the role for the scope of work, not the number of Agents. Role (Lead,
 Manager, Chief or Agent), execution definition (how it works), authority (what
 it can control), and exact Pi session identity (which conversation and bindings
-it owns) are distinct. A definition or a copied conversation cannot grant authority. · [Project orchestration](../guides/project-orchestration.md)
+it owns) are distinct. A definition or a copied conversation cannot grant authority.
 
 Pi Herdsman separates supervision, execution ownership, and physical placement.
 Those relationships intentionally do not collapse into one global Agent tree.
@@ -172,12 +172,12 @@ A Manager's work assignment represents one durable objective on an original
 Git branch. An Agent assignment is separate: it is a bounded task owned by
 its direct delegator.
 
-| Identity | What it identifies |
-| --- | --- |
-| Repository and original branch | Manager's assignment |
-| Exact Pi session | Assigned Lead |
-| Verified linked checkout | Physical execution location |
-| Currently checked-out branch | Mutable Git state |
+| Identity                       | What it identifies          |
+| ------------------------------ | --------------------------- |
+| Repository and original branch | Manager's assignment        |
+| Exact Pi session               | Assigned Lead               |
+| Verified linked checkout       | Physical execution location |
+| Currently checked-out branch   | Mutable Git state           |
 
 For example, a Lead assigned to `feat/a` can switch branches in its checkout
 without changing the original assignment handle.

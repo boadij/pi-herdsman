@@ -8,13 +8,13 @@ or assignment authority.
 
 ## Choose a profile
 
-| Goal | Profile |
-| --- | --- |
-| Ordinary Pi work with optional delegation | `leads/flexible-lead.md` |
-| Orchestration-focused ordinary Lead | `leads/orchestrator-lead.md` |
-| Manager-assigned project work | `leads/managed-lead.md` or a named Lead launch profile |
-| Project Manager | `managers/manager.md` or a named Manager launch profile |
-| Cross-project Chief | `chief.md` (global only) |
+| Goal                                      | Profile                                                 |
+| ----------------------------------------- | ------------------------------------------------------- |
+| Ordinary Pi work with optional delegation | `leads/flexible-lead.md`                                |
+| Orchestration-focused ordinary Lead       | `leads/orchestrator-lead.md`                            |
+| Manager-assigned project work             | `leads/managed-lead.md` or a named Lead launch profile  |
+| Project Manager                           | `managers/manager.md` or a named Manager launch profile |
+| Cross-project Chief                       | `chief.md` (global only)                                |
 
 Paths are relative to the applicable `coordinators/` root. A global
 override uses `<agentDir>/coordinators/`; a trusted project uses

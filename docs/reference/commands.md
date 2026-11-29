@@ -13,20 +13,20 @@ session with UI.
 
 ## Usage
 
-| Command | Purpose |
-| --- | --- |
-| [`/herdsman`](#usage) | Open controls and settings |
-| [`/herdsman-version`](#herdsman-version) | Inspect loaded build |
-| [`/herdsman-stats`](#herdsman-stats) | Inspect token usage and cost |
-| [`/herdsman-definitions`](#herdsman-definitions) | Inspect and edit definitions |
-| [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]` | Choose Agent layout |
-| [`/herdsman-stop`](#herdsman-stop) | Emergency Lead stop |
-| [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode) | Select or refresh ordinary mode |
-| [`/manager`, `/manager-refresh`, `/manager-leave`](#manager-activation) | Activate, refresh or leave Manager |
-| [`/manager-remove`](#worktree-removal) `[<branch>]` | Review or request worktree removal |
-| [`/manager-removal-confirmation`](#worktree-removal) `[required\|skip]` | Configure removal confirmation |
-| [`/manager-forget`](#worktree-removal) `<branch>` | Forget an eligible orphaned assignment |
-| [`/chief`, `/chief-refresh`, `/chief-leave`](#chief-activation) | Activate, refresh or leave Chief |
+| Command                                                                 | Purpose                                |
+| ----------------------------------------------------------------------- | -------------------------------------- |
+| [`/herdsman`](#usage)                                                   | Open controls and settings             |
+| [`/herdsman-version`](#herdsman-version)                                | Inspect loaded build                   |
+| [`/herdsman-stats`](#herdsman-stats)                                    | Inspect token usage and cost           |
+| [`/herdsman-definitions`](#herdsman-definitions)                        | Inspect and edit definitions           |
+| [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]`    | Choose Agent layout                    |
+| [`/herdsman-stop`](#herdsman-stop)                                      | Emergency Lead stop                    |
+| [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Select or refresh ordinary mode        |
+| [`/manager`, `/manager-refresh`, `/manager-leave`](#manager-activation) | Activate, refresh or leave Manager     |
+| [`/manager-remove`](#worktree-removal) `[<branch>]`                     | Review or request worktree removal     |
+| [`/manager-removal-confirmation`](#worktree-removal) `[required\|skip]` | Configure removal confirmation         |
+| [`/manager-forget`](#worktree-removal) `<branch>`                       | Forget an eligible orphaned assignment |
+| [`/chief`, `/chief-refresh`, `/chief-leave`](#chief-activation)         | Activate, refresh or leave Chief       |
 
 Type `/flex` to discover `/lead-flexible`. Type `/leave` to discover Manager
 and Chief leave commands. Type `/manager` to discover Manager-related actions,
@@ -427,6 +427,7 @@ Herdsman session identity or fork parent is new for this setting.
 Changing the preference does not change the running role.
 Automatic startup and Manager restoration do not initialize Git or ask for
 confirmation; Git initialization is limited to explicit Manager activation.
+
 ### Worktree removal
 
 The Manager overview lists branch-based work, including paused work whose Lead

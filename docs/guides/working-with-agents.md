@@ -7,13 +7,13 @@ local; delegate bounded work when a separate execution context or specialist is 
 
 ## Choose the right scope
 
-| Goal | Use |
-| --- | --- |
-| Make a small edit or answer a local question | Flexible Lead, direct Pi work |
-| Inspect code or obtain an independent review | Delegate an Agent |
-| Coordinate several specialists in one checkout | Orchestrate Lead |
+| Goal                                              | Use                                 |
+| ------------------------------------------------- | ----------------------------------- |
+| Make a small edit or answer a local question      | Flexible Lead, direct Pi work       |
+| Inspect code or obtain an independent review      | Delegate an Agent                   |
+| Coordinate several specialists in one checkout    | Orchestrate Lead                    |
 | Run independent changes in separate Git worktrees | [Manager](project-orchestration.md) |
-| Supervise several projects | [Chief](chief-supervision.md) |
+| Supervise several projects                        | [Chief](chief-supervision.md)       |
 
 These are choices, not required workflow stages. Role and execution policy
 are separate from authority; see [Coordination](../concepts/coordination.md).
@@ -36,10 +36,10 @@ see [Agent definitions](agent-definitions.md) for the bundled roster and customi
 
 Use `/lead` or the Lead mode entry in `/herdsman`.
 
-| Ordinary mode | Default strategy |
-| --- | --- |
-| Flexible | Delegate when useful; keep trivial or inseparable work local. |
-| Orchestrate | Delegate bounded execution that an Agent can reasonably own; retain technical direction and integration. |
+| Ordinary mode | Default strategy                                                                                         |
+| ------------- | -------------------------------------------------------------------------------------------------------- |
+| Flexible      | Delegate when useful; keep trivial or inseparable work local.                                            |
+| Orchestrate   | Delegate bounded execution that an Agent can reasonably own; retain technical direction and integration. |
 
 `/lead-flexible` and `/lead-orchestrate` select or refresh the respective
 profile. Assigned Leads use their selected launch definition instead, not

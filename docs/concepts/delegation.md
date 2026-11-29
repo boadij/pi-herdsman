@@ -93,12 +93,12 @@ Delegation and parallelism are separate choices. An Agent can own a task
 even when later work depends on its result. Only independent work benefits
 from concurrent execution.
 
-| Example | Appropriate arrangement |
-| --- | --- |
-| Inspect code and research an upstream API | Two independent Agents |
-| Implement a fix, then review it | Ordered assignments |
-| Make a small edit | Direct work in Flexible mode |
-| Change the same module concurrently | Separate worktrees or one writer |
+| Example                                   | Appropriate arrangement          |
+| ----------------------------------------- | -------------------------------- |
+| Inspect code and research an upstream API | Two independent Agents           |
+| Implement a fix, then review it           | Ordered assignments              |
+| Make a small edit                         | Direct work in Flexible mode     |
+| Change the same module concurrently       | Separate worktrees or one writer |
 
 Every unresolved task scope has one executor. Delegating it transfers
 execution ownership to the Agent; the owner retains coordination and

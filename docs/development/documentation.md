@@ -23,43 +23,43 @@ disagrees.
 
 ## Canonical ownership
 
-| Subject | Canonical owner |
-| --- | --- |
-| Product positioning and repository first impression | [`README.md`](../../README.md) |
-| First successful use | [Getting started](../getting-started.md) |
-| Model-facing API navigation | [Coordination API](../coordination-api.md) |
-| Roles, authority, project scope, and system boundaries | [Coordination](../concepts/coordination.md) |
-| Agent identity | [Agents and identity](../concepts/agents.md) |
-| Delegation and execution ownership | [Delegation](../concepts/delegation.md) |
-| Asynchronous Agent lifecycle | [Lifecycle](../concepts/lifecycle.md) |
-| Ordinary Lead and Agent workflow | [Working with Agents](../guides/working-with-agents.md) |
-| Chief workflow | [Chief supervision](../guides/chief-supervision.md) |
-| Manager workflow | [Project orchestration](../guides/project-orchestration.md) |
-| Creating Agent definitions | [Agent definitions](../guides/agent-definitions.md) |
-| Agent customization | [Customizing bundled Agents](../guides/customizing-agents.md) |
-| Coordinator customization | [Customizing Coordinators](../guides/customizing-coordinators.md) |
-| Evidence-sharing workflow | [Handoffs and files](../guides/handoffs.md) |
-| Exact evidence, retention and result-reference contract | [Evidence and result references](../reference/evidence.md) |
-| Operator recovery | [Recovery](../guides/recovery.md) |
-| Container setup | [Container deployment](../guides/container-deployment.md) |
-| Container networking and storage | [Container configuration](../guides/container-configuration.md) |
-| Container updates and package maintenance | [Container maintenance](../guides/container-maintenance.md) |
-| Agent ownership contract | [Agent tools](../reference/agent.md) |
-| `notify_owner` contract | [`notify_owner`](../reference/notify-owner.md) |
-| `await_owner` contract | [`await_owner`](../reference/await-owner.md) |
-| Staff and project-work contract | [Staff tools](../reference/staff.md) |
-| Supervisor and ask contract | [Supervisor tools](../reference/supervisor.md) |
-| Peer contract | [Peer tools](../reference/peer.md) |
-| Slash commands | [Commands](../reference/commands.md) |
-| Definition fields, layering and prompt composition | [Agent-definition schema](../reference/agent-definition-schema.md) |
-| Public Agent states | [Agent states](../reference/agent-states.md) |
-| Settings | [Configuration](../reference/configuration.md) |
-| TUI status presentation | [Status widget](../reference/status-widget.md) |
-| Error categories | [Errors](../reference/errors.md) |
-| Product scope and boundaries | [Product philosophy](product-philosophy.md) |
-| Repository checks | [Validation](validation.md) |
-| Live acceptance | [Smoke testing](smoke-testing.md) |
-| Instruction/interface design | [Instruction and interface design](instruction-interface-design.md) |
+| Subject                                                 | Canonical owner                                                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------- |
+| Product positioning and repository first impression     | [`README.md`](../../README.md)                                      |
+| First successful use                                    | [Getting started](../getting-started.md)                            |
+| Model-facing API navigation                             | [Coordination API](../coordination-api.md)                          |
+| Roles, authority, project scope, and system boundaries  | [Coordination](../concepts/coordination.md)                         |
+| Agent identity                                          | [Agents and identity](../concepts/agents.md)                        |
+| Delegation and execution ownership                      | [Delegation](../concepts/delegation.md)                             |
+| Asynchronous Agent lifecycle                            | [Lifecycle](../concepts/lifecycle.md)                               |
+| Ordinary Lead and Agent workflow                        | [Working with Agents](../guides/working-with-agents.md)             |
+| Chief workflow                                          | [Chief supervision](../guides/chief-supervision.md)                 |
+| Manager workflow                                        | [Project orchestration](../guides/project-orchestration.md)         |
+| Creating Agent definitions                              | [Agent definitions](../guides/agent-definitions.md)                 |
+| Agent customization                                     | [Customizing bundled Agents](../guides/customizing-agents.md)       |
+| Coordinator customization                               | [Customizing Coordinators](../guides/customizing-coordinators.md)   |
+| Evidence-sharing workflow                               | [Handoffs and files](../guides/handoffs.md)                         |
+| Exact evidence, retention and result-reference contract | [Evidence and result references](../reference/evidence.md)          |
+| Operator recovery                                       | [Recovery](../guides/recovery.md)                                   |
+| Container setup                                         | [Container deployment](../guides/container-deployment.md)           |
+| Container networking and storage                        | [Container configuration](../guides/container-configuration.md)     |
+| Container updates and package maintenance               | [Container maintenance](../guides/container-maintenance.md)         |
+| Agent ownership contract                                | [Agent tools](../reference/agent.md)                                |
+| `notify_owner` contract                                 | [`notify_owner`](../reference/notify-owner.md)                      |
+| `await_owner` contract                                  | [`await_owner`](../reference/await-owner.md)                        |
+| Staff and project-work contract                         | [Staff tools](../reference/staff.md)                                |
+| Supervisor and ask contract                             | [Supervisor tools](../reference/supervisor.md)                      |
+| Peer contract                                           | [Peer tools](../reference/peer.md)                                  |
+| Slash commands                                          | [Commands](../reference/commands.md)                                |
+| Definition fields, layering and prompt composition      | [Agent-definition schema](../reference/agent-definition-schema.md)  |
+| Public Agent states                                     | [Agent states](../reference/agent-states.md)                        |
+| Settings                                                | [Configuration](../reference/configuration.md)                      |
+| TUI status presentation                                 | [Status widget](../reference/status-widget.md)                      |
+| Error categories                                        | [Errors](../reference/errors.md)                                    |
+| Product scope and boundaries                            | [Product philosophy](product-philosophy.md)                         |
+| Repository checks                                       | [Validation](validation.md)                                         |
+| Live acceptance                                         | [Smoke testing](smoke-testing.md)                                   |
+| Instruction/interface design                            | [Instruction and interface design](instruction-interface-design.md) |
 
 ## Page types
 

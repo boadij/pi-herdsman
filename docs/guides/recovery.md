@@ -8,17 +8,19 @@ question, repair configuration or recover an existing assignment.
 
 ## Find the right recovery path
 
-| What you see | Where to start |
-| --- | --- |
-| Pi works but cannot delegate | [Configuration and profile errors](#configuration-and-profile-errors) |
-| Agent asks a question | [Blocked](#agent-is-blocked) |
-| Agent finished but remains visible | [Settling](#agent-is-settling) |
-| Agent seems stuck | [Health attention](#health-attention) |
-| Agent cannot be identified or disappeared | [Unknown](#agent-is-unknown) or [lost](#agent-is-lost) |
-| Provider or model error | [Model execution failed](#model-execution-failed) |
-| Agent fails to start | [Startup failure](#startup-failure) |
-| Lead stopped or Manager disappeared | [Resume assigned work](project-orchestration.md#pause-and-resume) or [recover a Manager](chief-supervision.md#recover-a-manager) |
-| Staff target rejected after a fork | Ask your Manager or Chief to rediscover staff in the new session. |
+| What you see                                | Where to start                                                                                                                   |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Pi works but cannot delegate                | [Configuration and profile errors](#configuration-and-profile-errors)                                                            |
+| Agent asks a question                       | [Blocked](#agent-is-blocked)                                                                                                     |
+| Agent finished but remains visible          | [Settling](#agent-is-settling)                                                                                                   |
+| Agent seems stuck                           | [Health attention](#health-attention)                                                                                            |
+| Agent cannot be identified or disappeared   | [Unknown](#agent-is-unknown) or [lost](#agent-is-lost)                                                                           |
+| Provider or model error                     | [Model execution failed](#model-execution-failed)                                                                                |
+| Agent fails to start                        | [Startup failure](#startup-failure)                                                                                              |
+| Lead stopped or Manager disappeared         | [Resume assigned work](project-orchestration.md#pause-and-resume) or [recover a Manager](chief-supervision.md#recover-a-manager) |
+| Running Coordinator missing after an update | [Refresh Coordinator discovery](#coordinator-is-missing)                                                                         |
+| Clicking a staff entry fails                | [Refresh Coordinator discovery](#coordinator-is-missing)                                                                         |
+| Staff target rejected after a fork          | Ask your Manager or Chief to rediscover staff in the new session.                                                                |
 
 ## Configuration and profile errors
 
@@ -26,12 +28,12 @@ Open `/herdsman-definitions` and inspect the affected definition and its
 source layers. Repair the reported configuration problem, then reapply the
 appropriate profile:
 
-| Profile | Command |
-| --- | --- |
-| Flexible Lead | `/lead-flexible` |
+| Profile                    | Command             |
+| -------------------------- | ------------------- |
+| Flexible Lead              | `/lead-flexible`    |
 | Orchestration-focused Lead | `/lead-orchestrate` |
-| Active Manager | `/manager-refresh` |
-| Active Chief | `/chief-refresh` |
+| Active Manager             | `/manager-refresh`  |
+| Active Chief               | `/chief-refresh`    |
 
 An ordinary Flexible Lead may still work directly in Pi when delegation is
 unavailable. If its optional profile could not load, only the saved native
@@ -42,17 +44,35 @@ supervisory sessions have stricter recovery boundaries.
 See [Coordinator definitions](../reference/agent-definition-schema.md#coordinator-definitions)
 for exact resolution behavior.
 
+## Coordinator is missing
+
+An eligible Lead or Manager can appear in its supervisor's overview before
+its first prompt. If an expected Coordinator is missing:
+
+1. Check that the session is still running and has initialized successfully.
+2. After a Herdsman update, finish or safely pause affected work, then reload
+   or restart sessions that still use an older build.
+3. Reopen the Manager or Chief overview to check the current staff.
+
+If clicking a staff entry fails, the session may have changed since the
+widget was rendered. Reopen the overview and select the current entry. See
+[Status widget navigation](../reference/status-widget.md#navigation).
+
+You do not need to enable peer communication for Manager or Chief supervision.
+A missing live Lead does not mean its project assignment is gone. Check the
+existing assignment before starting replacement work.
+
 ## Health attention
 
 Herdsman notifies the owning session when work needs attention. You can ask
 your Lead to explain the notification and check the evidence.
 
-| Situation | What you can ask for |
-| --- | --- |
-| Long-running work is making progress | Let it finish. |
-| The direction needs to change | Ask the Lead to steer the Agent. |
-| The current operation needs to stop | Ask the Lead to interrupt it and continue the assignment with new instructions. |
-| You want to abandon the assignment | Ask the Lead to stop the Agent. |
+| Situation                            | What you can ask for                                                            |
+| ------------------------------------ | ------------------------------------------------------------------------------- |
+| Long-running work is making progress | Let it finish.                                                                  |
+| The direction needs to change        | Ask the Lead to steer the Agent.                                                |
+| The current operation needs to stop  | Ask the Lead to interrupt it and continue the assignment with new instructions. |
+| You want to abandon the assignment   | Ask the Lead to stop the Agent.                                                 |
 
 A stale notification is not proof of a hang. Repeated notifications may
 reflect the same unresolved condition, not a new failure. Steering may

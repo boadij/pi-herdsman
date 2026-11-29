@@ -40,15 +40,15 @@ sandbox. Omit shell and mutation-capable tools for an inspection-only Agent.
 Choose an Agent for the work that remains. The defaults are capabilities,
 not required stages.
 
-| Agent | Use for |
-| --- | --- |
-| `scout` | Fast read-only codebase reconnaissance. |
-| `researcher` | Current or external research and local inspection. |
-| `implementer` | Approved source changes and focused verification. |
-| `reviewer` | Independent internal review of correctness and validation evidence. |
-| `validator` | Outstanding tests, checks and smoke scenarios, without writing fixes. |
-| `ship` | Authorized Git and GitHub delivery operations. |
-| `generalist` | Tightly coupled investigation, implementation and verification. |
+| Agent         | Use for                                                               |
+| ------------- | --------------------------------------------------------------------- |
+| `scout`       | Fast read-only codebase reconnaissance.                               |
+| `researcher`  | Current or external research and local inspection.                    |
+| `implementer` | Approved source changes and focused verification.                     |
+| `reviewer`    | Independent internal review of correctness and validation evidence.   |
+| `validator`   | Outstanding tests, checks and smoke scenarios, without writing fixes. |
+| `ship`        | Authorized Git and GitHub delivery operations.                        |
+| `generalist`  | Tightly coupled investigation, implementation and verification.       |
 
 Forward useful completed evidence instead of repeating work unless it is
 insufficient, outdated or independent verification is necessary.
@@ -93,10 +93,10 @@ Reviewer findings inform the delegator, not user or supervisor approval.
 
 Choose the scope that matches the change:
 
-| Scope | Agent files |
-| --- | --- |
-| Global defaults | `<agentDir>/agents/` |
-| Trusted project | `.pi/agents/` |
+| Scope                                     | Agent files                            |
+| ----------------------------------------- | -------------------------------------- |
+| Global defaults                           | `<agentDir>/agents/`                   |
+| Trusted project                           | `.pi/agents/`                          |
 | Trusted clone, shared by linked worktrees | `<git-common-dir>/pi-herdsman/agents/` |
 
 Matching definitions overlay bundled defaults by precedence

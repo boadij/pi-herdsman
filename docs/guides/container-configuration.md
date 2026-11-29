@@ -180,14 +180,14 @@ Setup uses the current directory unless `PI_HERDSMAN_DIR` selects another.
 Both installers recognize standard Compose filenames, native override discovery
 and explicit `COMPOSE_FILE` selection.
 
-| Existing state | Setup behavior |
-| --- | --- |
-| New deployment | Downloads official files and guides initial startup. |
-| Configuration exists, no containers | Preserves settings and requests startup confirmation. |
-| Running containers | Preserves configuration and does not recreate them. |
-| Stopped containers | Can start them without recreation. |
-| Project containers belong to another directory | Stops to avoid changing that deployment. |
-| Only a Tailscale sidecar exists | Bash setup asks before completing deployment; authentication may recreate the sidecar. |
+| Existing state                                 | Setup behavior                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------- |
+| New deployment                                 | Downloads official files and guides initial startup.                                   |
+| Configuration exists, no containers            | Preserves settings and requests startup confirmation.                                  |
+| Running containers                             | Preserves configuration and does not recreate them.                                    |
+| Stopped containers                             | Can start them without recreation.                                                     |
+| Project containers belong to another directory | Stops to avoid changing that deployment.                                               |
+| Only a Tailscale sidecar exists                | Bash setup asks before completing deployment; authentication may recreate the sidecar. |
 
 Setup does not repair or migrate custom mounts or apply changed configuration
 to existing containers.

@@ -11,18 +11,18 @@ assignment or control authority.
 └─ ◫ fix/docs
 ```
 
-| Marker | Meaning |
-| --- | --- |
-| `●` | Working |
-| `◐` | Blocked |
-| `◌` | Starting or settling (rows) |
-| `○` | Idle or done |
-| `◉` | Idle with active descendants |
-| `?` | Unknown |
-| `×` | Lost |
-| `◫` | Paused project work |
-| `!` | Conflict or build mismatch (see row label) |
-| `>` | Selected (not a lifecycle state) |
+| Marker | Meaning                                    |
+| ------ | ------------------------------------------ |
+| `●`    | Working                                    |
+| `◐`    | Blocked                                    |
+| `◌`    | Starting or settling (rows)                |
+| `○`    | Idle or done                               |
+| `◉`    | Idle with active descendants               |
+| `?`    | Unknown                                    |
+| `×`    | Lost                                       |
+| `◫`    | Paused project work                        |
+| `!`    | Conflict or build mismatch (see row label) |
+| `>`    | Selected (not a lifecycle state)           |
 
 See [Navigation](#navigation) to focus sessions, [Height limit](#height-limit)
 to configure the display, and [Git indicators](#manager-git-indicators) to
@@ -121,16 +121,37 @@ not introduce immediate cross-process synchronization.
 
 Chief's header shows only nonzero categories (`manager`, `direct lead`), or
 `no reports`. Manager's header shows the project name and lists managed
-branches as work, including work without live Leads:
+branches as work, including work without live Leads.
+
+### When Coordinators appear
+
+An eligible Lead or Manager can appear in its supervisor's widget as soon as
+its live session has initialized. For example, an ordinary Lead opened in a
+Manager's project can appear before its first prompt. Starting a conversation
+does not create a second entry for that session.
+
+When a Coordinator exits, its live entry disappears. An existing project
+assignment stays recorded and can appear as paused work when a successful
+observation finds no matching live Lead. An uncertain observation is not
+enough to mark work as paused.
+
+Turning off peer communication does not hide supervised Coordinators. See
+[Communication settings](configuration.md#peer-communication) and
+[Staff tools](staff.md).
 
 ### Build mismatch
 
 Chief also counts independently identified incompatible staff in the header
-and renders them as warning rows with `!` and `build mismatch`. These rows are
-observation-only: they have no focus target and do not grant staff actions.
+and renders them as warning rows with `!` and `build mismatch`. Incompatible
+rows do not grant staff inspection, messaging, or control.
 They disappear after a successful fresh observation confirms build
 convergence. Ambiguous or conflicting identity/build evidence is not shown as
 a confidently identified mismatch.
+
+You may still be able to focus a verified incompatible direct report through
+Herdr. Incompatible Leads shown beneath a Manager in Chief's widget cannot be
+focused from those nested rows. See [Navigation](#navigation) for focus
+requirements.
 
 ### Manager work and telemetry
 
@@ -349,17 +370,19 @@ Navigation does not grant coordination authority. Agent targets are checked
 against the caller's durable ownership ancestry; Manager targets for project
 control require the Lead's current exact project assignment. Direct-report
 inspection and messaging use their own fresh supervision authorization;
-focus/navigation alone grants neither. Chief-visible nested Leads remain
-observational. A visible truncated Manager project-work branch can focus its
+focus/navigation alone grants neither. Chief-visible nested Leads do not grant
+staff actions. A visible truncated Manager project-work branch can focus its
 exact verified Lead only for a fresh, active row; only the rendered branch
-segment is clickable, not its status suffix. A build mismatch remains visible
-but does not by itself disable native Herdr focus. Paused or conflicted project
+segment is clickable, not its status suffix. See [Build mismatch](#build-mismatch)
+for focus on incompatible rows. Paused or conflicted project
 work, lost or unresolved sessions, stale projections, omitted entries, and
-targets without a uniquely verified live Herdr pane are
-inert. Current placement is checked again when a click is handled; the status
-projection itself is never authorization. Focus grants no cross-build
-staff-operation authority; inspection, messaging, and control retain their
-existing authorization checks.
+targets without a uniquely verified live Herdr pane are inert.
+
+When you click a staff row, Herdsman checks that the selected Coordinator still
+matches the live session and placement shown in the widget. If the session
+has changed or cannot be verified, Herdsman rejects navigation rather than
+focusing a different process. Reopen the Manager or Chief overview and select
+the current entry.
 
 In a combined widget, Agent and staff rows use their respective verification
 paths and independent freshness checks. An Agent row requires a fresh,

@@ -5,11 +5,11 @@
 Update Pi, Herdsman and the container image separately. Finish active
 coordination before changing the runtime or recreating a container.
 
-| What to update | Command |
-| --- | --- |
-| Pi runtime | `pi update` inside the container |
-| Herdsman package | `pi update npm:pi-herdsman` inside the container |
-| Container image | `docker compose pull`, then `docker compose up -d` on the host |
+| What to update   | Command                                                        |
+| ---------------- | -------------------------------------------------------------- |
+| Pi runtime       | `pi update` inside the container                               |
+| Herdsman package | `pi update npm:pi-herdsman` inside the container               |
+| Container image  | `docker compose pull`, then `docker compose up -d` on the host |
 
 ## Update Pi and Herdsman
 

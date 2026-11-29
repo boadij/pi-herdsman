@@ -245,6 +245,11 @@ the global file. Neither setting can be overridden by a project.
 | Off                | On              | No peer communication  |
 | Off                | Off             | No peer communication  |
 
+These settings affect communication between peers, not hierarchical
+supervision. Turning off peer communication does not hide eligible Leads
+from their Manager or eligible Managers from their Chief. Agent delegation
+is unaffected.
+
 Turning off peer communication leaves the saved federation preference intact;
 the menu shows federation as inactive. Running sessions check the current
 settings at subsequent peer communication boundaries without `/reload`.
