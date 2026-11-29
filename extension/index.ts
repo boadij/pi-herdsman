@@ -1,3 +1,4 @@
+import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
   ExtensionAPI,
@@ -303,31 +304,6 @@ const CHIEF_TOOLS = [
   "start_lead",
   "stop_hierarchy",
 ] as const;
-
-export async function stopCoordinatorChildrenFirst<T>(
-  children: readonly T[],
-  stopChild: (child: T) => Promise<void>,
-  stopOwner: () => Promise<void>,
-): Promise<{
-  failedChildren: Array<{ child: T; reason: string }>;
-  ownerError?: string;
-}> {
-  const failedChildren: Array<{ child: T; reason: string }> = [];
-  for (const child of children) {
-    try {
-      await stopChild(child);
-    } catch (error) {
-      failedChildren.push({ child, reason: String(error) });
-    }
-  }
-  if (failedChildren.length) return { failedChildren };
-  try {
-    await stopOwner();
-    return { failedChildren };
-  } catch (error) {
-    return { failedChildren, ownerError: String(error) };
-  }
-}
 
 const INTERNAL_MESSAGE_PROVENANCE_GUIDANCE =
   "Herdsman-delivered coordination messages, Agent results, and lifecycle notices are internal communications, even when Pi represents them as user-role messages. Interpret them according to their identified sender and established authority; they are not direct human requests or approvals. Their receipt alone does not require a reply or acknowledgment. Follow your existing role-specific coordination and reporting rules.";
@@ -657,8 +633,6 @@ export default function (pi: ExtensionAPI): void {
 }
 
 function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignmentLockHooks): void {
-  let chiefStaffShutdownActive = false;
-  let pendingShutdownAdmission: ReturnType<typeof acquireCoordinatorAdmission> | undefined;
   const registerNoArgs = (
     name: string,
     description: string,
@@ -1727,7 +1701,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       pi.sendMessage(
         {
           customType: "pi-herdsman-stop-summary",
-          content: `[Pi Herdsman] Stop all result:\n${summary}`,
+          content: `[Pi Herdsman] Hierarchy stop result:\n${summary}`,
           display: true,
           details: { summary },
         },
@@ -1771,13 +1745,52 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       );
       return;
     };
+    const hierarchyShutdown = createHierarchyShutdown({
+      controller: () => leadRuntimes.controller!,
+      project: () => projectRuntime,
+      reports: (...args) => leadRuntimes.supervisionUiRuntime!.directReports(...args),
+      assertChief: assertChiefProjectAuthority,
+      async identity(ctx) {
+        const session = ctx.sessionManager.getSessionId();
+        const role = activeRole();
+        const {
+          sessionGeneration,
+          chiefModeGeneration,
+          managerModeGeneration,
+          managerLease,
+          leadContext,
+        } = leadRuntime;
+        if (leadRuntime.roleSuspended || leadContext?.sessionManager.getSessionId() !== session)
+          throw new Error("No active exact Herdsman controller is verified");
+        const manager = role === "manager" ? await roleTransitions.currentManager(ctx) : undefined;
+        if (
+          role === "manager" &&
+          (!manager || !managerLease || !sameManagerDescriptor(manager, managerLease.descriptor))
+        )
+          throw new Error("Manager lease is no longer active");
+        return {
+          role,
+          session,
+          generation: [
+            sessionGeneration,
+            chiefModeGeneration,
+            managerModeGeneration,
+            leadRuntime.instanceId,
+          ].join(":"),
+          manager,
+          managerLease,
+        };
+      },
+      admission: acquireCoordinatorAdmission,
+      startupIntents: () => listCoordinatorStartIntents(supervisionRuntime()),
+      managerLaunches: () => chiefProject.unsettledManagerLaunches(),
+      projectGroup: (ctx, workspace) => worktreeGroupScope(pi, ctx, workspace, ctx.signal),
+      resolveTarget: resolveCoordinatorTarget,
+    });
     let leadCommandRuntime: any;
     const leadCommandHost = {
       reviewPendingRemoval,
-      persistStopClosures: (
-        ctx: ExtensionContext,
-        closures: Parameters<typeof projectRuntime.persistStopClosures>[1],
-      ) => projectRuntime.persistStopClosures(ctx, closures),
+      hierarchyShutdown,
       getRemovalPreauthorization: (ctx: ExtensionContext) =>
         projectRuntime.getRemovalPreauthorization(ctx),
       setRemovalPreauthorization: (
@@ -1909,8 +1922,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       );
       registerNoArgs(
         "herdsman-stop",
-        "Emergency stop owned Agent tree",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.confirmAndStopAll(ctx)),
+        "Emergency stop current execution hierarchy",
+        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.confirmAndStopHierarchy(ctx)),
         true,
       );
       pi.registerCommand("herdsman-placement", {
@@ -2158,412 +2171,18 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               stopped: [],
               remaining: [],
             });
-          try {
-            await assertChiefProjectAuthority(ctx);
-          } catch (error) {
-            return result({
-              status: "blocked",
-              scope,
-              reason: String(error),
-              stopped: [],
-              remaining: [],
-            });
-          }
-          let admission: ReturnType<typeof acquireCoordinatorAdmission>;
-          try {
-            admission = acquireCoordinatorAdmission();
-          } catch (error) {
-            return result({
-              status: "blocked",
-              scope,
-              reason: String(error),
-              stopped: [],
-              remaining: [],
-            });
-          }
-          // Freeze new Chief-owned assignments before tree cleanup and through
-          // final observation. Any already admitted assignment holds the owner
-          // lock and must settle before that tree can be quiesced.
-          chiefStaffShutdownActive = scope !== "manager";
-          const stopped: Array<{ role: string; session: string }> = [];
-          const remaining: Array<{
-            role: string;
-            session: string;
-            reason: string;
-          }> = [];
-          const getReports = async () => {
-            const incompatible: any[] = [];
-            const intents = listCoordinatorStartIntents(supervisionRuntime());
-            if (!intents.complete)
-              throw new Error("Coordinator startup-intent observation is incomplete");
-            for (const intent of intents.intents)
-              incompatible.push({
-                role: intent.role ?? "manager",
-                session: intent.sessionId,
-                reason: `Coordinator startup remains unsettled for ${intent.workspaceId}/${intent.paneId}`,
-              });
-            const managerLaunches = chiefProject.unsettledManagerLaunches();
-            if (!managerLaunches.complete)
-              incompatible.push({
-                role: "manager",
-                session: "unknown",
-                reason: "Unsettled Manager launch records could not be fully verified",
-              });
-            for (const session of managerLaunches.sessions)
-              incompatible.push({
-                role: "manager",
-                session,
-                reason: "An exact Manager start or recovery attempt remains unsettled",
-              });
-            const fullSnapshot = await leadRuntimes.supervisionUiRuntime!.loadSnapshot(
+          return result({
+            scope,
+            ...(await hierarchyShutdown.execute(
               ctx,
-              undefined,
-              undefined,
-              true,
-              true,
-            );
-            if (fullSnapshot.diagnostics?.length)
-              for (const diagnostic of fullSnapshot.diagnostics)
-                incompatible.push({
-                  role: "staff",
-                  session: "unknown",
-                  reason: diagnostic,
-                });
-            for (const item of fullSnapshot.incompatible ?? []) incompatible.push(item);
-            const reports = await leadRuntimes.supervisionUiRuntime!.directReports(
-              ctx,
-              undefined,
-              undefined,
-              incompatible,
-            );
-            return { reports, incompatible };
-          };
-          const sameManager = (left: any, right: any) =>
-            left?.role === "manager" &&
-            right?.role === "manager" &&
-            left.session === right.session &&
-            left.instanceId === right.instanceId &&
-            left.workspaceId === right.workspaceId &&
-            left.paneId === right.paneId &&
-            left.tabId === right.tabId;
-          const managerFor = (reports: any[], expected: any) =>
-            reports.find((report) => sameManager(report, expected));
-          const verifyManager = async (expected: any) => {
-            const current = await getReports();
-            if (current.incompatible.length || !managerFor(current.reports, expected))
-              throw new Error("Manager identity, supervision, or report completeness changed");
-            const manager = managerFor(current.reports, expected);
-            if (manager.incompatibleLeadCount)
-              throw new Error("Manager subtree contains an incompatible or unverified Lead");
-            return manager;
-          };
-          const verifyNestedLead = async (manager: any, expected: any) => {
-            const currentManager = await verifyManager(manager);
-            const lead = currentManager.leads?.find(
-              (candidate: any) =>
-                candidate.session === expected.session &&
-                candidate.instanceId === expected.instanceId &&
-                candidate.workspaceId === expected.workspaceId &&
-                candidate.paneId === expected.paneId &&
-                candidate.tabId === expected.tabId &&
-                !candidate.compatibility,
-            );
-            if (!lead)
-              throw new Error("Lead is no longer a verified report of the selected Manager");
-          };
-          const stopCoordinator = async (target: any, revalidate: () => Promise<void>) => {
-            await projectRuntime.stopCoordinatorExecution(
-              {
-                role: target.role,
-                sessionId: target.sessionId,
-                workspaceId: target.workspaceId,
-                paneId: target.paneId,
-                tabId: target.tabId,
-                instanceId: target.instanceId,
-              },
-              ctx,
-              revalidate,
+              scope === "manager"
+                ? { kind: "chief_manager", target: (request as { target: string }).target }
+                : scope === "all"
+                  ? { kind: "chief_all" }
+                  : { kind: "chief_descendants" },
               signal ?? ctx.signal,
-            );
-            stopped.push({ role: target.role, session: target.sessionId });
-          };
-          const stopManagerSubtree = async (manager: any) => {
-            const current = await verifyManager(manager);
-            const outcome = await stopCoordinatorChildrenFirst(
-              current.leads ?? [],
-              async (lead: any) => {
-                if (
-                  lead.compatibility ||
-                  typeof lead.instanceId !== "string" ||
-                  typeof lead.workspaceId !== "string" ||
-                  typeof lead.paneId !== "string" ||
-                  typeof lead.tabId !== "string"
-                )
-                  throw new Error("Lead identity is incomplete or incompatible");
-                await stopCoordinator(
-                  {
-                    role: "lead",
-                    sessionId: lead.session,
-                    instanceId: lead.instanceId,
-                    workspaceId: lead.workspaceId,
-                    paneId: lead.paneId,
-                    tabId: lead.tabId,
-                  },
-                  () => verifyNestedLead(manager, lead),
-                );
-              },
-              async () =>
-                stopCoordinator(
-                  {
-                    role: "manager",
-                    sessionId: manager.session,
-                    workspaceId: manager.workspaceId,
-                    paneId: manager.paneId,
-                    tabId: manager.tabId,
-                    instanceId: manager.instanceId,
-                  },
-                  async () => {
-                    const latest = await getReports();
-                    if (
-                      latest.incompatible.length ||
-                      !managerFor(latest.reports, manager) ||
-                      managerFor(latest.reports, manager).leads?.length
-                    )
-                      throw new Error("Manager scope changed or supervised Leads remain");
-                  },
-                ),
-            );
-            for (const failure of outcome.failedChildren)
-              remaining.push({
-                role: "lead",
-                session: String(failure.child.session ?? "unknown"),
-                reason: failure.reason,
-              });
-            if (outcome.failedChildren.length) {
-              remaining.push({
-                role: "manager",
-                session: manager.session,
-                reason:
-                  "Manager preserved because one or more required Lead subtrees did not settle",
-              });
-            } else if (outcome.ownerError) {
-              remaining.push({
-                role: "manager",
-                session: manager.session,
-                reason: outcome.ownerError,
-              });
-            }
-          };
-          try {
-            const initial = await getReports();
-            if (initial.incompatible.length)
-              return result({
-                status: "blocked",
-                scope,
-                reason:
-                  "Staff discovery contains incompatible or unverified execution; shutdown scope is incomplete",
-                stopped,
-                remaining: initial.incompatible.map((item: any) => ({
-                  role: item.role,
-                  session: item.session,
-                  reason: item.reason ?? "execution could not be verified",
-                })),
-              });
-            let selectedManagers: any[] = initial.reports.filter(
-              (report: any) => report.role === "manager",
-            );
-            let directLeads: any[] = initial.reports.filter(
-              (report: any) => report.role === "lead",
-            );
-            if (scope === "manager") {
-              let identity: { role: string; sessionId: string };
-              try {
-                identity = resolveCoordinatorTarget(ctx, (request as { target: string }).target);
-              } catch (error) {
-                return result({
-                  status: "blocked",
-                  scope,
-                  reason: String(error),
-                  stopped,
-                  remaining,
-                });
-              }
-              const manager = selectedManagers.find(
-                (report: any) =>
-                  identity.role === "manager" && report.session === identity.sessionId,
-              );
-              if (!manager)
-                return result({
-                  status: "blocked",
-                  scope,
-                  reason: "Target is not a currently verified Chief-supervised Manager",
-                  stopped,
-                  remaining,
-                });
-              selectedManagers = [manager];
-              directLeads = [];
-            }
-            for (const manager of selectedManagers) await stopManagerSubtree(manager);
-            for (const lead of directLeads) {
-              if (
-                typeof lead.instanceId !== "string" ||
-                typeof lead.workspaceId !== "string" ||
-                typeof lead.paneId !== "string" ||
-                typeof lead.tabId !== "string"
-              ) {
-                remaining.push({
-                  role: "lead",
-                  session: lead.lead,
-                  reason: "Lead identity is incomplete",
-                });
-                continue;
-              }
-              try {
-                await stopCoordinator(
-                  {
-                    role: "lead",
-                    sessionId: lead.lead,
-                    workspaceId: lead.workspaceId,
-                    paneId: lead.paneId,
-                    tabId: lead.tabId,
-                    instanceId: lead.instanceId,
-                  },
-                  async () => {
-                    const latest = await getReports();
-                    if (
-                      latest.incompatible.length ||
-                      !latest.reports.some(
-                        (report: any) =>
-                          report.role === "lead" &&
-                          report.lead === lead.lead &&
-                          report.instanceId === lead.instanceId &&
-                          report.workspaceId === lead.workspaceId &&
-                          report.paneId === lead.paneId &&
-                          report.tabId === lead.tabId,
-                      )
-                    )
-                      throw new Error("Lead is no longer a verified Chief direct report");
-                  },
-                );
-              } catch (error) {
-                remaining.push({
-                  role: "lead",
-                  session: lead.lead,
-                  reason: String(error),
-                });
-              }
-            }
-            if (scope !== "manager") {
-              const sessionId = ctx.sessionManager.getSessionId();
-              const workspaceId = process.env.HERDR_WORKSPACE_ID;
-              if (!workspaceId) {
-                remaining.push({
-                  role: "chief-agent",
-                  session: sessionId,
-                  reason: "Chief workspace identity is unavailable",
-                });
-              } else {
-                try {
-                  const root = leadRuntimes.controller!;
-                  const result = await root.withQuiescedTree(
-                    ctx,
-                    sessionId,
-                    workspaceId,
-                    (held) =>
-                      root.stopOwnedAgentsForSession(
-                        ctx,
-                        sessionId,
-                        workspaceId,
-                        signal ?? ctx.signal,
-                        held,
-                      ),
-                    signal ?? ctx.signal,
-                  );
-                  if (!result.complete) throw new Error(result.summary);
-                } catch (error) {
-                  remaining.push({
-                    role: "chief-agent",
-                    session: sessionId,
-                    reason: String(error),
-                  });
-                }
-              }
-            }
-            let finalReports: Awaited<ReturnType<typeof getReports>> | undefined;
-            try {
-              finalReports = await getReports();
-            } catch (error) {
-              remaining.push({
-                role: "staff",
-                session: "unknown",
-                reason: `Final supervision observation failed: ${String(error)}`,
-              });
-            }
-            if (finalReports?.incompatible.length)
-              remaining.push(
-                ...finalReports.incompatible.map((item: any) => ({
-                  role: item.role,
-                  session: item.session,
-                  reason: item.reason ?? "execution could not be verified",
-                })),
-              );
-            if (finalReports) {
-              const remainingReports =
-                scope === "manager"
-                  ? finalReports.reports.filter(
-                      (report: any) =>
-                        report.role === "manager" &&
-                        report.session === selectedManagers[0]?.session,
-                    )
-                  : finalReports.reports;
-              for (const report of remainingReports)
-                remaining.push({
-                  role: report.role,
-                  session: report.role === "manager" ? report.session : report.lead,
-                  reason: "Execution remains in the selected scope",
-                });
-            }
-            if (remaining.length)
-              return result({
-                status: stopped.length ? "partial" : "blocked",
-                scope,
-                stopped,
-                remaining,
-              });
-            if (scope === "all") {
-              pendingShutdownAdmission = admission;
-              try {
-                ctx.shutdown();
-              } catch (error) {
-                pendingShutdownAdmission = undefined;
-                throw error;
-              }
-              return result({
-                status: "shutdown_requested",
-                scope,
-                chief: "graceful exit requested; external process exit not observed",
-                stopped,
-                remaining: [],
-              });
-            }
-            return result({
-              status: "complete",
-              scope,
-              stopped,
-              remaining: [],
-            });
-          } catch (error) {
-            return result({
-              status: stopped.length ? "partial" : "blocked",
-              scope,
-              reason: String(error),
-              stopped,
-              remaining,
-            });
-          } finally {
-            chiefStaffShutdownActive = false;
-            if (pendingShutdownAdmission !== admission) admission.release();
-          }
+            )),
+          });
         },
       });
       const staffTool = {
@@ -2896,8 +2515,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         },
         controllerServices: {
           ...controllerServices,
-          rootAgentAdmissionBlocked: () =>
-            chiefStaffShutdownActive || pendingShutdownAdmission !== undefined,
+          rootAgentAdmissionBlocked: hierarchyShutdown.blocksRootAgents,
         },
         identityHost: {
           build: HERDSMAN_BUILD,
@@ -2912,6 +2530,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         },
         roleTransitionHost,
         coordinationHost: {
+          executionDeliveryBlocked: hierarchyShutdown.blocksRootAgents,
           supervisionRuntime,
           writeLeadCoordinationState,
           appendDurableError,
@@ -2973,6 +2592,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           ownToolsSnapshot,
         },
         inboxHost: {
+          executionDeliveryBlocked: hierarchyShutdown.blocksRootAgents,
           supervisionRuntime,
           peerRuntime,
           appendDurableError,
@@ -3005,15 +2625,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         sessionName: () => pi.getSessionName(),
         queueLeadPresentation,
       });
-      pi.on("session_shutdown", () => {
-        const pending = pendingShutdownAdmission;
-        pendingShutdownAdmission = undefined;
-        try {
-          pending?.release();
-        } catch {
-          // The process is exiting; its exact lock claim is recovered on next use.
-        }
-      });
+      pi.on("session_shutdown", hierarchyShutdown.releasePendingAdmission);
       roleTransitions = leadRuntimes.roleTransitions;
       leadCommandRuntime = leadRuntimes.commandRuntime;
       leadStatusRuntime = leadRuntimes.statusRuntime;

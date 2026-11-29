@@ -137,6 +137,12 @@ before retrying.
 
 ## Hierarchical shutdown
 
+The human [`/herdsman-stop`](commands.md#herdsman-stop) command stops descendants
+of the current verified Lead, Manager, or Chief and keeps that session open.
+A Manager may confirm shutdown of verified ordinary supervised Lead subtrees.
+This neither transfers Agent ownership nor grants project-assignment authority:
+the model's `stop_lead` tool remains assignment-bound.
+
 `stop_hierarchy` is Chief-only and requires an explicit discriminated request:
 
 ```json

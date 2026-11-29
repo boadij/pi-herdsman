@@ -6184,7 +6184,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (!closedLabels.has(agent.state.agentLabel) && !failures.has(agent.state.agentLabel))
         recordFailure(agent.state.agentLabel, "not closed");
     options.onChanged();
-    const finalSnapshot = await snapshots(context, signal, true);
+    let finalSnapshot: ManagedAgentSnapshotCollection;
+    try {
+      finalSnapshot = await snapshots(context, signal, true);
+    } catch (error) {
+      return {
+        complete: false,
+        closures: closed,
+        summary: `Stopped ${closed.length} agents; final observation failed: ${String(error)}`,
+      };
+    }
     const remaining = visibleAgentSnapshots(finalSnapshot, { kind: "root" }, owner).filter(
       ({ state }) => state.workspaceId === workspaceId,
     );
@@ -6706,6 +6715,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         return false;
       const delivered = hasDeliveredAsk(context.sessionManager.getBranch(), ask);
       if (!delivered) {
+        if (options.rootAgentAdmissionBlocked?.()) return false;
         if (budget && !includeFanInMessage({ ...budget }, content)) return false;
         importResultBindings(pi, context, ask.resultBindings, "await_owner");
         options.sendAskMessage(context, ask, triggerTurn);
@@ -6781,7 +6791,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             submittedOwnerMessages.delete(messageKey);
             continue;
           }
-          if (receiptsOnly) continue;
+          if (receiptsOnly || options.rootAgentAdmissionBlocked?.()) continue;
           if (retryMessageIds && !retryMessageIds.has(ownerMessage.messageId)) continue;
           if (submittedOwnerMessages.has(messageKey)) continue;
           const content = `Agent ${ownerMessage.agentLabel} notification:\n\n${ownerMessage.text}`;
@@ -7195,6 +7205,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           error: result.error,
         };
         if (budget && !includeFanInMessage({ ...budget }, content)) return false;
+        if (options.rootAgentAdmissionBlocked?.()) return false;
         options.sendResultMessage(context, runtime, result, content, details, triggerTurn);
         if (budget) includeFanInMessage(budget, content);
         submitted = true;
@@ -9852,7 +9863,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         );
         try {
           if (options.rootAgentAdmissionBlocked?.())
-            fail("agent_busy", "Chief hierarchy shutdown is in progress", "lifecycle");
+            fail("agent_busy", "Hierarchy shutdown is in progress", "lifecycle");
           return await actionUnsafeWithRetentionOutcome();
         } finally {
           release();
@@ -10640,7 +10651,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           return true;
       }
     });
-    if (!ready.length) return;
+    if (!ready.length || options.rootAgentAdmissionBlocked?.()) return;
     const submitted: PendingAttention[] = [];
     let triggerSubmitted = false;
     for (const [index, item] of ready.entries()) {

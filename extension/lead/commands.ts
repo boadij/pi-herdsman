@@ -1,3 +1,4 @@
+import { formatShutdownOutcome, type createHierarchyShutdown } from "./shutdown.ts";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
 import { formatRuntimeBuild, type RuntimeBuild } from "../compatibility.ts";
@@ -33,16 +34,11 @@ import {
   compactModelToken,
   managedExecutionLabel,
   summarizeDefinitionLayerChanges,
-  type StatusSnapshot,
-  type formatStatusCounts,
   type InstructionSection,
 } from "../presentation.ts";
 
 type LeadCommandHost = {
-  persistStopClosures(
-    ctx: ExtensionContext,
-    closures: NonNullable<import("../agent-controller.ts").StopOwnedAgentsResult["closures"]>,
-  ): Promise<number>;
+  hierarchyShutdown: ReturnType<typeof createHierarchyShutdown>;
   collectOwnedSessionUsage(
     ctx: ExtensionContext,
     managedLeads?: readonly { id: string; piSessionFile?: string }[],
@@ -50,6 +46,7 @@ type LeadCommandHost = {
   formatSessionUsage: typeof import("../presentation.ts").formatSessionUsage;
   runHerdr: typeof import("../herdr.ts").runHerdr;
   presentStopSummary(summary: string): void;
+  refreshManagedLeadAssignment?(ctx: ExtensionContext): Promise<void>;
   build: RuntimeBuild;
   selectMenu(
     ctx: ExtensionContext,
@@ -146,10 +143,7 @@ type LeadCommandHost = {
   input(ctx: ExtensionCommandContext, label: string): Promise<string | undefined>;
   updateMessageLimit(key: string, value: number | undefined): void;
   isLead(): boolean;
-  formatStatusCounts: typeof formatStatusCounts;
   openSupervisionOverview(ctx: ExtensionCommandContext): Promise<void>;
-  controller: ReturnType<typeof import("../agent-controller.ts").createAgentController>;
-  loadStatusSnapshot(ctx: ExtensionContext, signal?: AbortSignal): Promise<StatusSnapshot>;
   roleActive(role: "manager" | "chief"): boolean;
   transitionRole(
     role: "manager" | "chief",
@@ -162,10 +156,7 @@ type LeadCommandHost = {
 export type LeadCommandBaseHost = Omit<
   LeadCommandHost,
   | "isLead"
-  | "formatStatusCounts"
   | "openSupervisionOverview"
-  | "controller"
-  | "loadStatusSnapshot"
   | "roleActive"
   | "transitionRole"
   | "maybeFinishHerdRun"
@@ -1091,67 +1082,51 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         ),
       );
     },
-    async confirmAndStopAll(ctx: ExtensionCommandContext): Promise<void> {
-      const snapshot = await host.loadStatusSnapshot(ctx, host.controller.sessionSignal());
-      if (!snapshot.agents.length) {
-        await host.controller.withQuiescedTree(
+    async confirmAndStopHierarchy(ctx: ExtensionCommandContext): Promise<void> {
+      const shutdown = host.hierarchyShutdown;
+      const request = { kind: "human_descendants" } as const;
+      await host.refreshManagedLeadAssignment?.(ctx);
+      let preview = await shutdown.preview(ctx);
+      if (preview.empty) {
+        const outcome = await shutdown.execute(
           ctx,
-          ctx.sessionManager.getSessionId(),
-          host.controller.workspaceId(),
-          async () => {
-            const fresh = await host.controller.agentSnapshotView(
-              ctx,
-              { kind: "root" },
-              host.controller.sessionSignal(),
-            );
-            if (fresh.stateIssues.length)
-              throw new Error("Owned Agent mailbox state is unresolved; stop not verified");
-            if (fresh.visible.length) {
-              ctx.ui.notify("Agent state changed; reopen Stop all.", "warning");
-              return;
-            }
-            host.presentStopSummary("No owned agents running.");
-          },
-          host.controller.sessionSignal(),
+          request,
+          preview.signal,
+          preview.identity,
+          true,
         );
-        return;
+        if (outcome.status !== "changed") {
+          host.presentStopSummary(formatShutdownOutcome(outcome, preview.identity.role));
+          return;
+        }
+        ctx.ui.notify("Execution changed since preview; review the current hierarchy.", "warning");
+        preview = await shutdown.preview(ctx);
       }
-      const confirmed = await ctx.ui.confirm(
-        "Stop all agents?",
-        `${host.formatStatusCounts(snapshot.agents)}\n\nActive work or pending results may be discarded.`,
-      );
-      if (!confirmed) return;
-      ctx.abort();
-      const sessionId = ctx.sessionManager.getSessionId();
-      const workspaceId = host.controller.workspaceId();
-      await host.controller.withQuiescedTree(
-        ctx,
-        sessionId,
-        workspaceId,
-        async (heldLocks) => {
-          const result = await host.controller.stopOwnedAgentsForSession(
-            ctx,
-            sessionId,
-            workspaceId,
-            host.controller.sessionSignal(),
-            heldLocks,
-          );
-          let persisted = 0;
-          try {
-            persisted = await host.persistStopClosures(ctx, result.closures ?? []);
-          } catch {
-            // A verified stop does not imply that continuation proof was persisted.
-          }
-          const unavailable = (result.closures?.length ?? 0) - persisted;
-          host.presentStopSummary(
-            (result.closures?.length ?? 0) > 0
-              ? `${result.summary}\nContinuity proof saved for ${persisted} stopped Agent${persisted === 1 ? "" : "s"}; unavailable for ${unavailable}. Agents without saved proof may not be continuable.`
-              : result.summary,
-          );
-        },
-        host.controller.sessionSignal(),
-      );
-      if (host.isLead()) host.maybeFinishHerdRun(ctx);
+      const role = preview.identity.role;
+      const title =
+        role === "lead"
+          ? "Stop all agents?"
+          : role === "manager"
+            ? "Stop project hierarchy?"
+            : "Stop supervised hierarchy?";
+      const counts =
+        role === "lead"
+          ? preview.agentCounts || `${preview.agentCount} owned Agents`
+          : `${preview.coordinatorCount} Coordinator${preview.coordinatorCount === 1 ? "" : "s"} and ${preview.agentCount} Agent${preview.agentCount === 1 ? "" : "s"} observed`;
+      if (
+        !(await ctx.ui.confirm(
+          title,
+          [
+            counts,
+            ...(preview.unresolved ? ["Some execution could not be verified."] : []),
+            "This session remains open. Active work or pending results may be discarded.",
+          ].join("\n\n"),
+        ))
+      )
+        return;
+      const outcome = await shutdown.execute(ctx, request, preview.signal, preview.identity);
+      host.presentStopSummary(formatShutdownOutcome(outcome, role));
+      if (role === "lead" && host.isLead()) await host.maybeFinishHerdRun(ctx);
     },
     async openExecutionMenu(ctx: ExtensionCommandContext): Promise<void> {
       const execution = host.leadExecutionPresentation();
@@ -1982,11 +1957,6 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           [
             { value: "agent-definitions", label: "Agent definitions" },
             { value: "coordinator-profiles", label: "Coordinator profiles" },
-            {
-              value: "stop-all",
-              label: "Stop all agents…",
-              help: "Emergency stop for the owned Agent tree. Active work or pending results may be discarded.",
-            },
           ],
           selectedSection,
         );
@@ -1994,7 +1964,6 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         selectedSection = selected;
         if (selected === "agent-definitions") await this.openDefinitionsMenu(ctx, "agents");
         else if (selected === "coordinator-profiles") await this.openDefinitionsMenu(ctx, "roles");
-        else if (selected === "stop-all") await this.confirmAndStopAll(ctx);
       }
     },
     async openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
@@ -2024,7 +1993,12 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             {
               value: "agents",
               label: "Agents & definitions",
-              help: "Configure Agent definitions and Coordinator profiles, or stop owned Agents in an emergency.",
+              help: "Configure Agent definitions and Coordinator profiles.",
+            },
+            {
+              value: "stop-hierarchy",
+              label: "Stop hierarchy…",
+              help: "Emergency stop for the current session's execution hierarchy.",
             },
             {
               value: "manager",
@@ -2052,6 +2026,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           selectedSection,
         );
         if (!selected) return;
+        if (selected === "stop-hierarchy") return this.confirmAndStopHierarchy(ctx);
         selectedSection = selected;
         if (selected === "execution") await this.openExecutionMenu(ctx);
         else if (selected === "agents") await this.openAgentsMenu(ctx);

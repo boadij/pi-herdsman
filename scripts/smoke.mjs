@@ -9641,6 +9641,7 @@ async function runActiveStopSmoke(ctx) {
       if (
         session &&
         mailbox &&
+        agent.agent_status === "working" &&
         processes.length === 1 &&
         Number.isSafeInteger(processes[0]?.pid) &&
         processes[0].pid > 0
@@ -9652,6 +9653,7 @@ async function runActiveStopSmoke(ctx) {
         progress: {
           session: !!session,
           mailbox: !!mailbox,
+          working: agent.agent_status === "working",
           pids: processes.map(({ pid }) => pid).filter(Boolean),
         },
       };
@@ -10552,6 +10554,42 @@ async function runChiefManagerSmoke(ctx) {
     screen.split("\n").filter((line) => /^[├└]─ /u.test(line.trim()) && line.includes(name));
   const readManagerWidget = (paneId) => nestedPaneText(ctx, paneId, "visible");
   let freshStaffTurn = 0;
+  const pidExited = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+    return true;
+  };
+  const confirmHierarchyStop = async (pane, title, scopeText) => {
+    await submitPaneCommand(ctx, pane, "/herdsman-stop");
+    await wait(
+      `confirm-${pane}`,
+      async () => {
+        const text = (await nestedPaneText(ctx, pane, "visible")).replace(/\s+/gu, " ");
+        return {
+          done:
+            text.includes(title) &&
+            text.includes(scopeText) &&
+            /discard/iu.test(text) &&
+            /(?:^|\s)→\s*Yes(?:\s|$)/u.test(text),
+        };
+      },
+      20_000,
+    );
+    await nestedPaneInput(ctx, ["pane", "send-keys", pane, "enter"]);
+  };
+  const stopSummary = async (sessionId) => {
+    const saved = await exactIsolatedSession(ctx, sessionId);
+    return (
+      saved &&
+      sessionEntries(saved.contents).findLast(
+        (entry) => entry.customType === "pi-herdsman-stop-summary",
+      )?.details?.summary
+    );
+  };
   const staffProbe = async (tool, params) => {
     const request = `CHIEF_MANAGER_SMOKE fresh-staff ${++freshStaffTurn} ${tool} ${JSON.stringify(params)}`;
     await prompt(first.pane.pane_id, request);
@@ -10664,13 +10702,31 @@ async function runChiefManagerSmoke(ctx) {
         },
         20_000,
       );
-      await submitPaneCommand(ctx, freshPane.pane_id, "/quit");
-      await wait("fresh-lead-exit", async () => ({
+      const liveLead = (await agents()).find((agent) => agent.pane_id === freshPane.pane_id);
+      assert.ok(liveLead);
+      assert.equal(await agentSessionId(ctx, liveLead), untouched.piSessionId);
+      const [process, ...others] = await processIn(freshPane.pane_id);
+      assert.ok(process?.pid > 0);
+      assert.deepEqual(others, []);
+      const path = (await exactIsolatedSession(ctx, untouched.piSessionId))?.path;
+      await confirmHierarchyStop(
+        first.pane.pane_id,
+        "Stop project hierarchy?",
+        "1 Coordinator and 0 Agents",
+      );
+      await wait("human-manager-stop", async () => ({
         done:
-          !(await agents()).some(
-            (agent) => agent.pane_id === freshPane.pane_id && agent.agent === "pi",
-          ) && (await processIn(freshPane.pane_id)).length === 0,
+          pidExited(process.pid) &&
+          (await processIn(freshPane.pane_id)).length === 0 &&
+          /Stopped 1 Lead/u.test((await stopSummary(first.session.id)) ?? ""),
       }));
+      assert.equal((await exactIsolatedSession(ctx, untouched.piSessionId))?.path, path);
+      assert.deepEqual(
+        (await processIn(first.pane.pane_id)).map(({ pid }) => pid),
+        [first.pid],
+      );
+      const liveManager = (await agents()).find((agent) => agent.pane_id === first.pane.pane_id);
+      assert.equal(await agentSessionId(ctx, liveManager), first.session.id);
       const afterExit = await staffProbe("list_staff", {});
       assert.ok(afterExit.details.reports.every((report) => report.target !== target));
       await wait(
@@ -11074,15 +11130,6 @@ async function runChiefManagerSmoke(ctx) {
     { role: "lead", session: assignment.session },
     { role: "manager", session: first.session.id },
   ]);
-  const pidExited = (pid) => {
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      if (error.code !== "ESRCH") throw error;
-    }
-    return true;
-  };
   await wait("targeted-process-exit", async () => ({
     done: [lead, first, firstAgent, nestedAgent].every(({ pid }) => pidExited(pid)),
   }));
@@ -11169,21 +11216,12 @@ async function runChiefManagerSmoke(ctx) {
   const [chiefProcess, ...extraChiefProcesses] = await processIn(ctx.rootPaneId);
   assert.ok(chiefProcess?.pid > 0);
   assert.deepEqual(extraChiefProcesses, []);
-  const staffStop = await lifecycle("stop_hierarchy", "complete", "staff-stop", {
-    scope: "staff",
-  });
-  assert.deepEqual(
-    staffStop.stopped.map(({ role, session }) => `${role}:${session}`).sort(),
-    [
-      `manager:${resumed.session.id}`,
-      `manager:${second.session.id}`,
-      `lead:${ordinaryLeadId}`,
-    ].sort(),
-  );
+  await confirmHierarchyStop(ctx.rootPaneId, "Stop supervised hierarchy?", "3 Coordinators");
   await wait("staff-process-exit", async () => ({
-    done: [resumed, ordinaryLeadProcess, second, chiefAgent, secondAgent].every(({ pid }) =>
-      pidExited(pid),
-    ),
+    done:
+      [resumed, ordinaryLeadProcess, second, chiefAgent, secondAgent].every(({ pid }) =>
+        pidExited(pid),
+      ) && /Stopped 2 Managers[\s\S]*Stopped 1 Lead/u.test((await stopSummary(chiefId)) ?? ""),
   }));
   const savedOrdinaryLead = await exactIsolatedSession(ctx, ordinaryLeadId);
   assert.equal(savedOrdinaryLead?.path, ordinaryLeadSession.path);
@@ -11217,7 +11255,8 @@ async function runChiefManagerSmoke(ctx) {
     targetedShutdown: targeted.status,
     targetedUnselectedSubtreesSurvived: true,
     targetedNestedAgentExitObserved: true,
-    staffShutdown: staffStop.status,
+    managerHumanShutdownWithNoOwnedAgents: true,
+    chiefHumanShutdown: true,
     staffOwnedAgentExitsObserved: true,
     chiefSurvivedStaffShutdown: true,
     completeShutdown: complete.status,
@@ -13674,11 +13713,27 @@ async function main() {
     ctx.parentEnv = { ...parent.env, HERDR_WORKSPACE_ID: ctx.rootWorkspaceId };
     if (ctx.simulatedProviderExtension) {
       await copyFile(join(repoRoot, "scripts", "smoke-faux.mjs"), ctx.simulatedProviderExtension);
-      if (scenario === "core" || scenario === "continuation")
+      if (scenario === "core" || scenario === "continuation" || scenario === "active-stop")
         await prepareFauxAgentOverlays(
           paths,
           ctx.simulatedProviderExtension,
           scenario === "core" ? ["implementer", "scout"] : ["implementer"],
+        );
+      if (scenario === "active-stop")
+        await writeFile(
+          join(paths.piAgent, "models.json"),
+          // Pi resolves the saved model before the faux streaming extension handles requests.
+          JSON.stringify({
+            providers: {
+              "smoke-faux": {
+                baseUrl: "http://127.0.0.1",
+                api: "smoke-faux-api",
+                apiKey: "local-smoke-fixture",
+                models: [{ id: "active-stop" }],
+              },
+            },
+          }) + "\n",
+          { flag: "wx" },
         );
       if (scenario === "chief-manager") {
         await prepareFauxAgentOverlays(paths, ctx.simulatedProviderExtension, [

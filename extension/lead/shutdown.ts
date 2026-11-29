@@ -1,0 +1,560 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { StopOwnedAgentsResult } from "../agent-controller.ts";
+import type { registerLeadRuntime } from "../lead-runtime.ts";
+import type { acquireCoordinatorAdmission } from "../lock.ts";
+import type {
+  IncompatibleStaff,
+  listCoordinatorStartIntents,
+  ManagerDescriptor,
+  ManagerLease,
+  ProjectAssignment,
+} from "../supervision.ts";
+import type { WorktreeGroupScope } from "../herdr.ts";
+import { formatStatusCounts } from "../presentation.ts";
+import type { CoordinatorStopTarget } from "./project.ts";
+
+type Runtime = ReturnType<typeof registerLeadRuntime>;
+type Reports = NonNullable<Runtime["supervisionUiRuntime"]>["directReports"];
+type Staff = Awaited<ReturnType<Reports>>[number];
+type Role = "chief" | "manager" | "lead";
+type Identity = {
+  role: Role;
+  session: string;
+  generation: string;
+  manager?: ManagerDescriptor;
+  managerLease?: ManagerLease;
+};
+type Request =
+  | { kind: "human_descendants" }
+  | { kind: "chief_descendants" }
+  | { kind: "chief_manager"; target: string }
+  | { kind: "chief_all" };
+export type ShutdownIssue = { role: string; session: string; reason: string };
+type AgentOutcome = {
+  ownerSessionId: string;
+  complete: boolean;
+  closed: number;
+  continuityProofs: number;
+  summary: string;
+};
+type Outcome = {
+  status: "complete" | "partial" | "blocked" | "shutdown_requested" | "changed";
+  stopped: Array<{ role: string; session: string }>;
+  remaining: ShutdownIssue[];
+  agents: AgentOutcome[];
+  reason?: string;
+  chief?: string;
+};
+type Admission = ReturnType<typeof acquireCoordinatorAdmission>;
+type Host = {
+  controller(): NonNullable<Runtime["controller"]>;
+  project(): NonNullable<Runtime["projectRuntime"]>;
+  reports: Reports;
+  identity(ctx: ExtensionContext): Promise<Identity>;
+  assertChief(ctx: ExtensionContext): Promise<void>;
+  admission(): Admission;
+  startupIntents(): ReturnType<typeof listCoordinatorStartIntents>;
+  managerLaunches(): { complete: boolean; sessions: Iterable<string> };
+  projectGroup(ctx: ExtensionContext, workspace: string): Promise<WorktreeGroupScope>;
+  resolveTarget(ctx: ExtensionContext, target: string): { role: string; sessionId: string };
+};
+
+type Candidate = {
+  instanceId?: string;
+  workspaceId?: string;
+  paneId?: string;
+  tabId?: string;
+  compatibility?: string;
+};
+function exactTarget(
+  role: CoordinatorStopTarget["role"],
+  sessionId: string,
+  item: Candidate,
+): CoordinatorStopTarget {
+  const { instanceId, workspaceId, paneId, tabId } = item;
+  const exactId = (id: unknown): id is string => typeof id === "string" && id.length !== 0;
+  if (
+    !exactId(sessionId) ||
+    !exactId(instanceId) ||
+    !exactId(workspaceId) ||
+    !exactId(paneId) ||
+    !exactId(tabId) ||
+    item.compatibility
+  )
+    throw new Error("Coordinator identity is incomplete or incompatible");
+  return { role, sessionId, instanceId, workspaceId, paneId, tabId };
+}
+const sameTarget = (a: CoordinatorStopTarget, b: CoordinatorStopTarget) =>
+  a.role === b.role &&
+  a.sessionId === b.sessionId &&
+  a.instanceId === b.instanceId &&
+  a.workspaceId === b.workspaceId &&
+  a.paneId === b.paneId &&
+  a.tabId === b.tabId;
+
+export function createHierarchyShutdown(host: Host) {
+  let active = false;
+  let rootBlocked = false;
+  let pending: Admission | undefined;
+
+  const authorize = async (ctx: ExtensionContext, request: Request, expected?: Identity) => {
+    ctx.signal?.throwIfAborted();
+    const identity = await host.identity(ctx);
+    if (request.kind !== "human_descendants" || identity.role === "chief") {
+      if (identity.role !== "chief") throw new Error("Chief authority required");
+      await host.assertChief(ctx);
+    }
+    if (
+      expected &&
+      (identity.session !== expected.session ||
+        identity.role !== expected.role ||
+        identity.generation !== expected.generation ||
+        identity.managerLease !== expected.managerLease)
+    )
+      throw new Error("Initiating session or role changed");
+    return identity;
+  };
+
+  const inventory = async (ctx: ExtensionContext, identity: Identity) => {
+    const unresolved: ShutdownIssue[] = [];
+    if (identity.role === "lead") return { reports: [] as Staff[], unresolved };
+    const intents = host.startupIntents();
+    if (!intents.complete) throw new Error("Coordinator startup-intent observation is incomplete");
+    const group = identity.manager
+      ? await host.projectGroup(ctx, identity.manager.workspaceId)
+      : undefined;
+    if (
+      identity.manager &&
+      (group?.repoKey !== identity.manager.repoKey ||
+        group.primaryWorkspaceId !== identity.manager.workspaceId)
+    )
+      throw new Error("Manager workspace is not the assigned project");
+    for (const intent of intents.intents) {
+      if (group) {
+        const repo = intent.assignmentRepoKey ?? intent.canonicalRepoKey;
+        if (
+          repo &&
+          repo !== group.repoKey &&
+          repo !== identity.manager?.canonicalRepoKey &&
+          !group.workspaceIds.includes(intent.workspaceId)
+        )
+          continue;
+        // Manager starts cannot themselves be subordinate Leads.
+        if ((intent.role ?? "manager") === "manager") continue;
+      }
+      unresolved.push({
+        role: intent.role ?? "manager",
+        session: intent.sessionId,
+        reason: `Coordinator startup remains unsettled for ${intent.workspaceId}/${intent.paneId}`,
+      });
+    }
+    if (identity.role === "chief") {
+      const launches = host.managerLaunches();
+      if (!launches.complete)
+        unresolved.push({
+          role: "manager",
+          session: "unknown",
+          reason: "Unsettled Manager launches could not be fully verified",
+        });
+      for (const session of launches.sessions)
+        unresolved.push({
+          role: "manager",
+          session,
+          reason: "An exact Manager start or recovery remains unsettled",
+        });
+    }
+    const incompatible: IncompatibleStaff[] = [];
+    const reports = await host.reports(ctx, undefined, undefined, incompatible, {
+      group,
+      shutdown: unresolved,
+    });
+    for (const item of incompatible)
+      unresolved.push({
+        role: item.role,
+        session: item.session,
+        reason: item.reason ?? "Incompatible execution",
+      });
+    return { reports, unresolved };
+  };
+  const owned = (ctx: ExtensionContext) =>
+    host.controller().agentSnapshotView(ctx, { kind: "root" }, ctx.signal, true);
+  const humanRequest = { kind: "human_descendants" } as const;
+  const preview = async (ctx: ExtensionContext) => {
+    const signal = host.controller().sessionSignal();
+    const operation = { ...ctx, signal };
+    const identity = await authorize(operation, humanRequest);
+    const agents = await owned(operation);
+    let scope: Awaited<ReturnType<typeof inventory>>;
+    try {
+      scope = await inventory(operation, identity);
+    } catch (error) {
+      scope = {
+        reports: [],
+        unresolved: [{ role: "staff", session: "unknown", reason: String(error) }],
+      };
+    }
+    const coordinatorCount = scope.reports.reduce(
+      (n, report) => n + 1 + (report.role === "manager" ? (report.leads?.length ?? 0) : 0),
+      0,
+    );
+    const agentCount =
+      agents.visible.length + scope.reports.reduce((n, report) => n + report.agentCounts.total, 0);
+    const unresolved = scope.unresolved.length > 0 || agents.stateIssues.length > 0;
+    return {
+      identity,
+      signal,
+      coordinatorCount,
+      agentCount,
+      agentCounts: formatStatusCounts(agents.visible.map(({ listed }) => listed)),
+      unresolved,
+      empty: !coordinatorCount && !agentCount && !unresolved,
+    };
+  };
+
+  const execute = async (
+    original: ExtensionContext & { abort?: () => void },
+    request: Request,
+    signal?: AbortSignal,
+    expected?: Identity,
+    verifyEmpty = false,
+  ): Promise<Outcome> => {
+    const ctx = { ...original, signal };
+    const stopped: Outcome["stopped"] = [];
+    const remaining: ShutdownIssue[] = [];
+    const agents = new Map<string, AgentOutcome>();
+    let outcome: Outcome | undefined;
+    const finish = (status: Outcome["status"], reason?: string): Outcome =>
+      (outcome = {
+        status,
+        stopped,
+        remaining,
+        agents: [...agents.values()],
+        ...(reason ? { reason } : {}),
+      });
+    const incomplete = (reason?: string) =>
+      finish(
+        stopped.length || [...agents.values()].some(({ closed }) => closed) ? "partial" : "blocked",
+        reason,
+      );
+    if (active || pending) return incomplete("Hierarchy shutdown is already in progress");
+    active = true;
+    rootBlocked = request.kind !== "chief_manager";
+    let admission: Admission | undefined;
+    let attempted = false;
+    function releaseAdmission() {
+      try {
+        if (pending !== admission) admission?.release();
+      } catch (error) {
+        if (!outcome) throw error;
+        remaining.push({
+          role: "staff",
+          session: original.sessionManager.getSessionId(),
+          reason: `Could not release Coordinator admission: ${String(error)}`,
+        });
+        outcome.status =
+          stopped.length || [...agents.values()].some(({ closed }) => closed)
+            ? "partial"
+            : "blocked";
+      }
+    }
+    try {
+      const identity = await authorize(ctx, request, expected);
+      const verify = () => authorize(ctx, request, identity);
+      if (request.kind === "human_descendants" && !verifyEmpty) original.abort?.();
+      if (identity.role !== "lead") admission = host.admission();
+      await verify();
+      const initial = await inventory(ctx, identity);
+      if (initial.unresolved.length) {
+        remaining.push(...initial.unresolved);
+        return incomplete("Supervision discovery is incomplete; no descendant was stopped");
+      }
+      const root = host.controller();
+      const ownTree = async () => {
+        const workspace = root.workspaceId();
+        return root.withQuiescedTree(
+          ctx,
+          identity.session,
+          workspace,
+          async (locks) => {
+            await verify();
+            if (verifyEmpty) {
+              const fresh = await owned(ctx);
+              if (fresh.stateIssues.length)
+                throw new Error("Owned Agent mailbox state is unresolved; stop not verified");
+              return fresh.visible.length ? finish("changed") : finish("complete");
+            }
+            attempted = true;
+            const result = await root.stopOwnedAgentsForSession(
+              ctx,
+              identity.session,
+              workspace,
+              signal,
+              locks,
+            );
+            observe(identity.session)(result, 0);
+            let proofs = 0;
+            try {
+              proofs = await host.project().persistStopClosures(ctx, result.closures ?? []);
+            } catch {
+              // Proof persistence is independent of process settlement.
+            }
+            observe(identity.session)(result, proofs);
+            if (!result.complete)
+              remaining.push({
+                role: `${identity.role}-agent`,
+                session: identity.session,
+                reason: result.summary,
+              });
+          },
+          signal,
+        );
+      };
+      if (verifyEmpty) {
+        if (initial.reports.length) return finish("changed");
+        return (await ownTree())!;
+      }
+      function observe(ownerSessionId: string) {
+        return (result: StopOwnedAgentsResult, continuityProofs: number) => {
+          agents.set(ownerSessionId, {
+            ownerSessionId,
+            continuityProofs,
+            complete: result.complete,
+            closed: result.closures?.length ?? 0,
+            summary: result.summary,
+          });
+        };
+      }
+      const current = async () => {
+        await verify();
+        const latest = await inventory(ctx, identity);
+        if (latest.unresolved.length) {
+          remaining.push(...latest.unresolved);
+          throw new Error("Supervision observation became incomplete");
+        }
+        return latest.reports;
+      };
+      const stop = async (
+        target: CoordinatorStopTarget,
+        revalidate: () => Promise<void>,
+        assignment?: Pick<ProjectAssignment, "branch" | "id" | "repoKey">,
+      ) => {
+        attempted = true;
+        if (assignment)
+          await host
+            .project()
+            .stop(
+              target.sessionId,
+              ctx,
+              signal,
+              assignment,
+              target,
+              observe(target.sessionId),
+              revalidate,
+            );
+        else
+          await host
+            .project()
+            .stopCoordinatorExecution(target, ctx, revalidate, signal, observe(target.sessionId));
+        stopped.push({ role: target.role, session: target.sessionId });
+      };
+      const failTarget = (role: string, session: string, error: unknown) =>
+        remaining.push({ role, session, reason: String(error) });
+      const selected =
+        request.kind === "chief_manager" ? host.resolveTarget(ctx, request.target) : undefined;
+      const reports = selected
+        ? initial.reports.filter(
+            (report) =>
+              selected.role === "manager" &&
+              report.role === "manager" &&
+              report.session === selected.sessionId,
+          )
+        : initial.reports;
+      if (selected && !reports.length)
+        return incomplete("Target is not a currently verified Chief-supervised Manager");
+      for (const report of reports) {
+        if (report.role === "lead") {
+          try {
+            const target = exactTarget("lead", report.lead, report);
+            const assigned = identity.role === "manager" && report.relationship === "assigned";
+            if (assigned && (!identity.manager || !report.branch))
+              throw new Error("Assigned Lead has no verified project branch");
+            await stop(
+              target,
+              async () => {
+                const match = (await current()).find(
+                  (item) =>
+                    item.role === "lead" &&
+                    item.lead === report.lead &&
+                    item.relationship === report.relationship &&
+                    item.presenceClaimId === report.presenceClaimId &&
+                    (!assigned || item.branch === report.branch),
+                );
+                if (!match || !sameTarget(target, exactTarget("lead", report.lead, match)))
+                  throw new Error("Lead is no longer a verified direct report");
+              },
+              assigned
+                ? { branch: report.branch!, id: report.lead, repoKey: identity.manager!.repoKey }
+                : undefined,
+            );
+          } catch (error) {
+            failTarget("lead", report.lead, error);
+          }
+          continue;
+        }
+        try {
+          const target = exactTarget("manager", report.session, report);
+          const manager = async () => {
+            const match = (await current()).find(
+              (item) => item.role === "manager" && item.session === report.session,
+            );
+            if (
+              !match ||
+              match.role !== "manager" ||
+              !sameTarget(target, exactTarget("manager", report.session, match))
+            )
+              throw new Error("Manager is no longer a verified direct report");
+            return match;
+          };
+          const children = (await manager()).leads ?? [];
+          const outcome = await stopCoordinatorChildrenFirst(
+            children,
+            async (child) => {
+              const lead = exactTarget("lead", child.session, child);
+              await stop(lead, async () => {
+                const match = (await manager()).leads?.find(
+                  (item) =>
+                    item.session === child.session &&
+                    item.presenceClaimId === child.presenceClaimId,
+                );
+                if (!match || !sameTarget(lead, exactTarget("lead", child.session, match)))
+                  throw new Error("Lead is no longer a verified Manager report");
+              });
+            },
+            () =>
+              stop(target, async () => {
+                if ((await manager()).leads?.length) throw new Error("Supervised Leads remain");
+              }),
+          );
+          for (const child of outcome.failedChildren)
+            failTarget("lead", child.child.session, child.reason);
+          if (outcome.failedChildren.length)
+            failTarget(
+              "manager",
+              report.session,
+              "Manager preserved because required Lead subtrees did not settle",
+            );
+          else if (outcome.ownerError) failTarget("manager", report.session, outcome.ownerError);
+        } catch (error) {
+          failTarget("manager", report.session, error);
+        }
+      }
+      if (!selected) {
+        try {
+          await ownTree();
+        } catch (error) {
+          failTarget(`${identity.role}-agent`, identity.session, error);
+        }
+      }
+      await verify();
+      const final = await inventory(ctx, identity);
+      remaining.push(...final.unresolved);
+      for (const report of final.reports) {
+        const session = report.role === "manager" ? report.session : report.lead;
+        if (!selected || (report.role === "manager" && selected.sessionId === session))
+          failTarget(report.role, session, "Execution remains in the selected scope");
+      }
+      if (remaining.length)
+        return incomplete(attempted ? "Unverified stop effects may have occurred" : undefined);
+      if (request.kind === "chief_all") {
+        pending = admission;
+        try {
+          ctx.shutdown();
+        } catch (error) {
+          pending = undefined;
+          throw error;
+        }
+        return {
+          ...finish("shutdown_requested"),
+          chief: "graceful exit requested; external process exit not observed",
+        };
+      }
+      return finish("complete");
+    } catch (error) {
+      return incomplete(
+        `${String(error)}${attempted ? "; unverified stop effects may have occurred" : ""}`,
+      );
+    } finally {
+      try {
+        releaseAdmission();
+      } finally {
+        active = false;
+        rootBlocked = false;
+      }
+    }
+  };
+
+  return {
+    preview,
+    execute,
+    blocksRootAgents: () => rootBlocked || pending !== undefined,
+    releasePendingAdmission() {
+      const lease = pending;
+      pending = undefined;
+      try {
+        lease?.release();
+      } catch {
+        // A subsequent process can recover the exact expired claim.
+      }
+    },
+  };
+}
+
+export function formatShutdownOutcome(outcome: Outcome, role: Role): string {
+  const lines: string[] = [];
+  for (const kind of ["manager", "lead"]) {
+    const count = outcome.stopped.filter((item) => item.role === kind).length;
+    if (count)
+      lines.push(
+        `Stopped ${count} ${kind === "lead" ? "Lead" : "Manager"}${count === 1 ? "" : "s"}`,
+      );
+  }
+  for (const agent of outcome.agents) {
+    if (agent.closed || !agent.complete || role === "lead") lines.push(agent.summary);
+    if (agent.closed)
+      lines.push(
+        `Continuity proof saved for ${agent.continuityProofs} stopped Agent${agent.continuityProofs === 1 ? "" : "s"}; unavailable for ${agent.closed - agent.continuityProofs}.`,
+      );
+  }
+  if (outcome.status === "complete" && !lines.length)
+    lines.push(role === "lead" ? "No owned agents running." : "No supervised execution running.");
+  if (outcome.status === "partial" || outcome.status === "blocked")
+    lines.push(`Hierarchy stop ${outcome.status}${outcome.reason ? `: ${outcome.reason}` : "."}`);
+  for (const item of outcome.remaining) lines.push(`${item.role} ${item.session}: ${item.reason}`);
+  if (role !== "lead")
+    lines.push(`${role === "chief" ? "Chief" : "Manager"} remains open. Project work preserved.`);
+  return lines.join("\n");
+}
+export async function stopCoordinatorChildrenFirst<T>(
+  children: readonly T[],
+  stopChild: (child: T) => Promise<void>,
+  stopOwner: () => Promise<void>,
+): Promise<{
+  failedChildren: Array<{ child: T; reason: string }>;
+  ownerError?: string;
+}> {
+  const failedChildren: Array<{ child: T; reason: string }> = [];
+  for (const child of children) {
+    try {
+      await stopChild(child);
+    } catch (error) {
+      failedChildren.push({ child, reason: String(error) });
+    }
+  }
+  if (failedChildren.length) return { failedChildren };
+  try {
+    await stopOwner();
+    return { failedChildren };
+  } catch (error) {
+    return { failedChildren, ownerError: String(error) };
+  }
+}

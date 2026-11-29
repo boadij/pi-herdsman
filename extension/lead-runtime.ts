@@ -1,3 +1,4 @@
+import type { ShutdownIssue } from "./lead/shutdown.ts";
 import {
   createLeadProjectRuntime,
   gitPathStatus,
@@ -175,7 +176,6 @@ import type { ResultBinding } from "./storage.ts";
 import {
   populateMenuFrame,
   syncAutomaticSessionName,
-  formatStatusCounts,
   createSupervisionWidget,
   supervisionFocusIdentity,
   type FocusIntent,
@@ -555,6 +555,7 @@ type LeadHerdRunHost = {
 };
 
 type LeadInboxBaseHost = {
+  executionDeliveryBlocked?(): boolean;
   supervisionRuntime: typeof import("./supervision.ts").supervisionRuntime;
   peerRuntime: typeof import("./supervision.ts").peerRuntime;
   appendDurableError(pi: ExtensionAPI, ctx: ExtensionContext, kind: string, error: unknown): void;
@@ -728,6 +729,7 @@ export type LeadRuntimeState = {
   chiefLease: ChiefLease | undefined;
   leadContext: ExtensionContext | undefined;
   chiefModeGeneration: number;
+  managerModeGeneration: number;
   sessionGeneration: number;
   chiefActivationRollback: boolean;
 };
@@ -754,6 +756,7 @@ export function createLeadRuntimeState(): LeadRuntimeState {
     chiefLease: undefined,
     leadContext: undefined,
     chiefModeGeneration: 0,
+    managerModeGeneration: 0,
     sessionGeneration: 0,
     chiefActivationRollback: false,
   };
@@ -3146,6 +3149,26 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     leadController: controller,
     hasLeadCoordination: options.identityHost.hasLeadCoordination,
   });
+  const refreshManagedLeadAssignment = async (ctx: ExtensionContext): Promise<void> => {
+    if (
+      !roleTransitions ||
+      activeLeadRole(leadRuntime) !== "lead" ||
+      sessionKind?.kind !== "managed"
+    ) {
+      verifiedManagedAssignment = undefined;
+      return;
+    }
+    const previous = managedLifecycle;
+    try {
+      const assignment = await currentProjectAssignment(ctx);
+      verifiedManagedAssignment = assignment
+        ? { sessionId: sessionKind.sessionId, assignment }
+        : undefined;
+    } catch {
+      verifiedManagedAssignment = undefined;
+    }
+    if (previous !== managedLifecycle) roleTransitions.reconcileRoleTools();
+  };
   const loadStatusSnapshot = async (
     ctx: ExtensionContext,
     signal = controller.sessionSignal(),
@@ -3220,20 +3243,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         assignmentVerified = true;
       }
     }
-    if (isLead && sessionKind?.kind === "managed") {
-      const previous = managedLifecycle;
-      try {
-        const assignment = await currentProjectAssignment(ctx);
-        verifiedManagedAssignment = assignment
-          ? { sessionId: sessionKind.sessionId, assignment }
-          : undefined;
-      } catch {
-        verifiedManagedAssignment = undefined;
-      }
-      if (previous !== managedLifecycle) roleTransitions.reconcileRoleTools();
-    } else {
-      verifiedManagedAssignment = undefined;
-    }
+    await refreshManagedLeadAssignment(ctx);
     const snapshot = buildAgentStatusSnapshot(view, ctx, {
       ...options.statusSnapshotHost,
       scope: { kind: "root" },
@@ -3645,7 +3655,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const commandRuntime = createLeadCommandRuntime({
     ...options.commandHost,
-    persistStopClosures: (ctx, closures) => projectRuntime.persistStopClosures(ctx, closures),
+    refreshManagedLeadAssignment,
     getRemovalPreauthorization: (ctx: ExtensionContext) =>
       projectRuntime.getRemovalPreauthorization(ctx),
     setRemovalPreauthorization: (
@@ -3669,7 +3679,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       );
     },
     isLead: () => activeLeadRole(leadRuntime) === "lead",
-    formatStatusCounts,
     openSupervisionOverview: (ctx: ExtensionCommandContext) =>
       supervisionUiRuntime.openOverview(ctx, {
         focusLead: (...args: Parameters<typeof supervisionUiRuntime.focusLead>) =>
@@ -3689,8 +3698,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           projectRuntime.removeRequiredEvidence(branch, id, assignment, ctx),
         selectMenu: options.commandHost.selectMenu,
       }),
-    controller,
-    loadStatusSnapshot: (ctx, _signal) => loadStatusSnapshot(ctx, controller.sessionSignal(), true),
     roleActive: (role: "manager" | "chief") =>
       role === "manager"
         ? activeLeadRole(leadRuntime) === "manager" && !leadRuntime.roleSuspended
@@ -4957,6 +4964,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     knownTopology?: HerdrRecord,
     exactSession?: string,
     observedSessions?: Set<string>,
+    shutdown?: ShutdownIssue[],
+    shutdownWorkspaces?: readonly string[],
   ): Promise<SupervisionPresentationSnapshot> => {
     if (host.activeRole() === "chief" && !includeAll) {
       const incompatible: import("./supervision.ts").IncompatibleStaff[] = [];
@@ -5166,7 +5175,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           )
             coordinationStates.push(state);
         } catch (error) {
-          host.appendDurableError(host.pi, ctx, "pi_herdsman_state_error", error);
+          if (!shutdown) host.appendDurableError(host.pi, ctx, "pi_herdsman_state_error", error);
           // A malformed state cannot authorize this Lead or hide healthy reports.
         }
       }
@@ -5246,19 +5255,291 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       ]),
       managedAgentSessionIds,
     });
+    if (shutdown) {
+      if (
+        shutdownWorkspaces &&
+        live.some(
+          (agent) =>
+            shutdownWorkspaces.includes(agent.workspace_id) &&
+            (agent.agent === "pi" ||
+              agent.agent_session?.agent === "pi" ||
+              observedIds.has(agent)) &&
+            !observedIds.get(agent) &&
+            !verified.has(agent),
+        )
+      )
+        shutdown.push({
+          role: "staff",
+          session: "unknown",
+          reason: "Live Pi execution in the project group has unresolved session identity",
+        });
+
+      for (const agent of relevantAgents) {
+        if (shutdownWorkspaces && !shutdownWorkspaces.includes(agent.workspaceId)) continue;
+        if (
+          snapshot.leads.some((lead) => lead.lead === agent.sessionId) ||
+          snapshot.incompatible?.some((lead) => lead.session === agent.sessionId)
+        )
+          continue;
+        const knownLead =
+          presence.some(
+            (item) => (item.role ?? "lead") === "lead" && item.piSessionId === agent.sessionId,
+          ) ||
+          host.readLeadCoordinationState(host.supervisionRuntime(), agent.sessionId)?.role ===
+            "lead";
+        if (knownLead)
+          shutdown.push({
+            role: "lead",
+            session: agent.sessionId,
+            reason: "Live Lead placement, build or presence is unverified",
+          });
+      }
+      for (const item of presence) {
+        if (
+          (item.role ?? "lead") !== "lead" ||
+          (shutdownWorkspaces && !shutdownWorkspaces.includes(item.workspaceId))
+        )
+          continue;
+        if (
+          live.some(
+            (agent) =>
+              agent.workspace_id === item.workspaceId &&
+              agent.pane_id === item.paneId &&
+              (agent.agent === "pi" || agent.agent_session?.agent === "pi"),
+          ) &&
+          !snapshot.leads.some((lead) => lead.lead === item.piSessionId) &&
+          !snapshot.incompatible?.some((lead) => lead.session === item.piSessionId)
+        )
+          shutdown.push({
+            role: "lead",
+            session: item.piSessionId,
+            reason: "Live Lead identity at the recorded placement is unresolved",
+          });
+      }
+    }
     return { ...snapshot, ...(diagnostics ? { diagnostics } : {}) };
+  };
+  type ReportOptions = {
+    exactSession?: string;
+    unverified?: UnverifiedLead[];
+    group?: import("./herdr.ts").WorktreeGroupScope;
+    topology?: HerdrRecord;
+    shutdown?: ShutdownIssue[];
+  };
+  const managerReports = async (
+    ctx: ExtensionContext,
+    manager: ManagerDescriptor,
+    suppliedInventory?: HerdrSessionSnapshot,
+    suppliedAgents?: ManagedAgentSnapshotCollection,
+    incompatible?: import("./supervision.ts").IncompatibleStaff[],
+    options?: ReportOptions,
+    suppliedLeads?: { snapshot: SupervisionSnapshot; observedSessions?: Set<string> },
+  ) => {
+    const scope =
+      options?.group ??
+      (await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, ctx.signal));
+    if (
+      options?.shutdown &&
+      (scope.repoKey !== manager.repoKey || scope.primaryWorkspaceId !== manager.workspaceId)
+    )
+      throw new Error("Manager workspace is not the assigned project");
+    const inventory =
+      suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
+    // An observed assignment may be non-actionable without being absent.
+    const observedSessions =
+      suppliedLeads?.observedSessions ??
+      (options?.unverified || options?.shutdown ? new Set<string>() : undefined);
+    const snapshot =
+      suppliedLeads?.snapshot ??
+      (await loadSupervisionSnapshot(
+        ctx,
+        inventory,
+        suppliedAgents,
+        true,
+        true,
+        options?.topology,
+        options?.exactSession,
+        observedSessions,
+        options?.shutdown,
+        scope.workspaceIds,
+      ));
+    if ("managers" in snapshot) throw new Error("Manager Lead inventory is unavailable");
+    for (const report of snapshot.incompatible ?? [])
+      if (report.role === "lead" && scope.workspaceIds.includes(report.workspaceId))
+        incompatible?.push(report);
+    const assignments = host.listProjectAssignments(host.supervisionRuntime(), manager.repoKey);
+    const sessions = new Set(assignments.map((assignment) => assignment.id));
+    if (sessions.size !== assignments.length)
+      throw new Error("Multiple project assignments match a Lead session");
+    const repoManagers = host
+      .listManagerDescriptors(host.supervisionRuntime())
+      .filter((candidate) => candidate.repoKey === manager.repoKey);
+    const ordinarySupervisionAvailable =
+      repoManagers.length === 1 && host.sameManagerDescriptor(repoManagers[0], manager);
+    const record = (session: string, status: UnverifiedLead["status"], issue: string) => {
+      options?.shutdown?.push({ role: "lead", session, reason: issue });
+      if (sessions.has(session) || options?.exactSession === session)
+        options?.unverified?.push({ lead: session, status, issue });
+    };
+    const eligibleLead = (lead: SupervisedLead): boolean => {
+      const current = readLocalLeadPresence(lead.lead);
+      if (
+        !current ||
+        current.instanceId !== lead.instanceId ||
+        current.workspaceId !== lead.workspaceId ||
+        current.paneId !== lead.paneId ||
+        current.tabId !== lead.tabId ||
+        current.expectedSessionPath !== lead.expectedSessionPath ||
+        current.claim?.id !== lead.presenceClaimId
+      )
+        return false;
+      return current.sessionKind === (sessions.has(lead.lead) ? "managed" : "ordinary");
+    };
+    const recordUnverifiedPresence = (session: string) => {
+      const issue = "Live Lead presence could not be verified";
+      options?.shutdown?.push({ role: "lead", session, reason: issue });
+      // A revoked assignment is not an unresolved assigned Lead for staff inspection.
+      if (sessions.has(session))
+        options?.unverified?.push({ lead: session, status: "unknown", issue });
+    };
+    for (const session of observedSessions ?? []) {
+      if (
+        sessions.has(session) &&
+        !snapshot.leads.some((lead) => lead.lead === session) &&
+        !snapshot.incompatible?.some(
+          (report) =>
+            report.role === "lead" &&
+            report.session === session &&
+            scope.workspaceIds.includes(report.workspaceId),
+        )
+      )
+        recordUnverifiedPresence(session);
+    }
+    const candidates = snapshot.leads.filter((lead) => {
+      if (options?.exactSession && lead.lead !== options.exactSession) return false;
+      if (options?.shutdown && !scope.workspaceIds.includes(lead.workspaceId)) {
+        if (sessions.has(lead.lead))
+          record(lead.lead, "conflict", "Assigned Lead is outside the verified project group");
+        return false;
+      }
+      if (eligibleLead(lead)) return true;
+      recordUnverifiedPresence(lead.lead);
+      return false;
+    });
+    const initial = await Promise.all(
+      candidates.map(async (lead) => {
+        const unverified = (status: UnverifiedLead["status"], issue: string) => {
+          record(lead.lead, status, issue);
+          return undefined;
+        };
+        let verificationStage: "identity" | "repository" = "identity";
+        try {
+          const descriptor = {
+            piSessionId: lead.lead,
+            piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
+            paneId: lead.paneId,
+            tabId: lead.tabId,
+            workspaceId: lead.workspaceId,
+          };
+          const agent = await host.remoteChiefAgent(ctx, descriptor, inventory.agents);
+          if (typeof agent?.cwd !== "string" || !agent.cwd)
+            return unverified("unknown", "Lead identity could not be verified");
+          verificationStage = "repository";
+          const repository = await localRepositoryScope(
+            host.pi,
+            { ...ctx, cwd: agent.cwd },
+            lead.workspaceId,
+            ctx.signal,
+            options?.topology,
+          );
+          if (repository.repoKey !== manager.repoKey)
+            return unverified("conflict", "Lead repository does not match the project");
+          return { lead, cwd: agent.cwd };
+        } catch (error) {
+          if (ctx.signal?.aborted) throw ctx.signal.reason;
+          if (error instanceof Error && error.name === "AbortError") throw error;
+          return unverified(
+            "unknown",
+            verificationStage === "identity"
+              ? "Lead identity verification unavailable"
+              : "Lead repository verification unavailable",
+          );
+        }
+      }),
+    );
+    const pending = initial.filter((item) => item !== undefined) as {
+      lead: (typeof candidates)[number];
+      cwd: string;
+    }[];
+    const finalAgents = pending.length
+      ? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal)).agents
+      : [];
+    const leads = await Promise.all(
+      pending.map(async ({ lead, cwd }) => {
+        try {
+          const current = await host.remoteChiefAgent(
+            ctx,
+            {
+              piSessionId: lead.lead,
+              piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
+              paneId: lead.paneId,
+              tabId: lead.tabId,
+              workspaceId: lead.workspaceId,
+            },
+            finalAgents,
+          );
+          if (current?.cwd === cwd && eligibleLead(lead)) return lead;
+          record(lead.lead, "unknown", "Lead identity changed during verification");
+          return undefined;
+        } catch (error) {
+          if (ctx.signal?.aborted) throw ctx.signal.reason;
+          if (error instanceof Error && error.name === "AbortError") throw error;
+          record(lead.lead, "unknown", "Lead final identity unavailable");
+          return undefined;
+        }
+      }),
+    );
+    const globalAssignments =
+      options?.shutdown && leads.some((lead) => lead && !sessions.has(lead.lead))
+        ? globalProjectAssignmentSnapshot()
+        : undefined;
+    return leads
+      .filter((lead): lead is NonNullable<typeof lead> => lead !== undefined)
+      .filter((lead) => {
+        if (sessions.has(lead.lead)) return true;
+        if (globalAssignments?.has(lead.lead)) {
+          record(
+            lead.lead,
+            "conflict",
+            "Ordinary Lead conflicts with a durable project assignment",
+          );
+          return false;
+        }
+        if (ordinarySupervisionAvailable) return true;
+        options?.shutdown?.push({
+          role: "lead",
+          session: lead.lead,
+          reason: "Ordinary supervision is ambiguous",
+        });
+        return false;
+      })
+      .map((lead) => ({
+        ...lead,
+        role: "lead" as const,
+        ...(sessions.has(lead.lead)
+          ? {
+              branch: assignments.find((assignment) => assignment.id === lead.lead)!.branch,
+            }
+          : {}),
+        relationship: sessions.has(lead.lead) ? ("assigned" as const) : ("supervised" as const),
+      }));
   };
   const directReports = async (
     ctx: ExtensionContext,
     suppliedInventory?: HerdrSessionSnapshot,
     suppliedAgents?: ManagedAgentSnapshotCollection,
     incompatible?: import("./supervision.ts").IncompatibleStaff[],
-    options?: {
-      exactSession?: string;
-      unverified?: UnverifiedLead[];
-      group?: import("./herdr.ts").WorktreeGroupScope;
-      topology?: HerdrRecord;
-    },
+    options?: ReportOptions,
   ): Promise<DirectReport[]> => {
     if (host.activeRole() === "manager" && !host.state.roleSuspended) {
       const manager = await host.currentManager(ctx);
@@ -5268,196 +5549,41 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         !host.sameManagerDescriptor(manager, host.state.managerLease.descriptor)
       )
         throw new Error("Manager lease is no longer active");
-      const scope =
-        options?.group ??
-        (await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, ctx.signal));
-      const inventory =
-        suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
-      // An observed assignment may be non-actionable without being absent.
-      const observedSessions = options?.unverified ? new Set<string>() : undefined;
-      const snapshot = await loadSupervisionSnapshot(
-        ctx,
-        inventory,
-        suppliedAgents,
-        true,
-        true,
-        options?.topology,
-        options?.exactSession,
-        observedSessions,
-      );
-      if ("managers" in snapshot) throw new Error("Manager Lead inventory is unavailable");
-      for (const report of snapshot.incompatible ?? [])
-        if (report.role === "lead" && scope.workspaceIds.includes(report.workspaceId))
-          incompatible?.push(report);
-      const assignments = host.listProjectAssignments(host.supervisionRuntime(), manager.repoKey);
-      const sessions = new Set(assignments.map((assignment) => assignment.id));
-      if (sessions.size !== assignments.length)
-        throw new Error("Multiple project assignments match a Lead session");
-      const repoManagers = host
-        .listManagerDescriptors(host.supervisionRuntime())
-        .filter((candidate) => candidate.repoKey === manager.repoKey);
-      const ordinarySupervisionAvailable =
-        repoManagers.length === 1 && host.sameManagerDescriptor(repoManagers[0], manager);
-      const eligibleLead = (lead: SupervisedLead): boolean => {
-        const current = readLocalLeadPresence(lead.lead);
-        if (
-          !current ||
-          current.instanceId !== lead.instanceId ||
-          current.workspaceId !== lead.workspaceId ||
-          current.paneId !== lead.paneId ||
-          current.tabId !== lead.tabId ||
-          current.expectedSessionPath !== lead.expectedSessionPath ||
-          current.claim?.id !== lead.presenceClaimId
-        )
-          return false;
-        return current.sessionKind === (sessions.has(lead.lead) ? "managed" : "ordinary");
-      };
-      const recordUnverifiedPresence = (session: string) => {
-        if (sessions.has(session))
-          options?.unverified?.push({
-            lead: session,
-            status: "unknown",
-            issue: "Live Lead presence could not be verified",
-          });
-      };
-      for (const session of observedSessions ?? []) {
-        if (
-          sessions.has(session) &&
-          !snapshot.leads.some((lead) => lead.lead === session) &&
-          !snapshot.incompatible?.some(
-            (report) =>
-              report.role === "lead" &&
-              report.session === session &&
-              scope.workspaceIds.includes(report.workspaceId),
-          )
-        )
-          recordUnverifiedPresence(session);
-      }
-      const candidates = snapshot.leads.filter((lead) => {
-        if (options?.exactSession && lead.lead !== options.exactSession) return false;
-        if (eligibleLead(lead)) return true;
-        recordUnverifiedPresence(lead.lead);
-        return false;
-      });
-      const initial = await Promise.all(
-        candidates.map(async (lead) => {
-          const unverified = (status: UnverifiedLead["status"], issue: string) => {
-            if (sessions.has(lead.lead) || options?.exactSession === lead.lead)
-              options?.unverified?.push({ lead: lead.lead, status, issue });
-            return undefined;
-          };
-          let verificationStage: "identity" | "repository" = "identity";
-          try {
-            const descriptor = {
-              piSessionId: lead.lead,
-              piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
-              paneId: lead.paneId,
-              tabId: lead.tabId,
-              workspaceId: lead.workspaceId,
-            };
-            const agent = await host.remoteChiefAgent(ctx, descriptor, inventory.agents);
-            if (typeof agent?.cwd !== "string" || !agent.cwd)
-              return unverified("unknown", "Lead identity could not be verified");
-            verificationStage = "repository";
-            const repository = await localRepositoryScope(
-              host.pi,
-              { ...ctx, cwd: agent.cwd },
-              lead.workspaceId,
-              ctx.signal,
-              options?.topology,
-            );
-            if (repository.repoKey !== manager.repoKey)
-              return unverified("conflict", "Lead repository does not match the project");
-            return { lead, cwd: agent.cwd };
-          } catch (error) {
-            if (ctx.signal?.aborted) throw ctx.signal.reason;
-            if (error instanceof Error && error.name === "AbortError") throw error;
-            return unverified(
-              "unknown",
-              verificationStage === "identity"
-                ? "Lead identity verification unavailable"
-                : "Lead repository verification unavailable",
-            );
-          }
-        }),
-      );
-      const pending = initial.filter((item) => item !== undefined) as {
-        lead: (typeof candidates)[number];
-        cwd: string;
-      }[];
-      const finalAgents = pending.length
-        ? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal)).agents
-        : [];
-      const leads = await Promise.all(
-        pending.map(async ({ lead, cwd }) => {
-          try {
-            const current = await host.remoteChiefAgent(
-              ctx,
-              {
-                piSessionId: lead.lead,
-                piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
-                paneId: lead.paneId,
-                tabId: lead.tabId,
-                workspaceId: lead.workspaceId,
-              },
-              finalAgents,
-            );
-            return current?.cwd === cwd && eligibleLead(lead)
-              ? lead
-              : ((sessions.has(lead.lead) || options?.exactSession === lead.lead) &&
-                  options?.unverified?.push({
-                    lead: lead.lead,
-                    status: "unknown",
-                    issue: "Lead identity changed during verification",
-                  }),
-                undefined);
-          } catch (error) {
-            if (ctx.signal?.aborted) throw ctx.signal.reason;
-            if (error instanceof Error && error.name === "AbortError") throw error;
-            if (sessions.has(lead.lead) || options?.exactSession === lead.lead)
-              options?.unverified?.push({
-                lead: lead.lead,
-                status: "unknown",
-                issue: "Lead final identity unavailable",
-              });
-            return undefined;
-          }
-        }),
-      );
-      return leads
-        .filter((lead): lead is NonNullable<typeof lead> => lead !== undefined)
-        .filter((lead) => sessions.has(lead.lead) || ordinarySupervisionAvailable)
-        .map((lead) => ({
-          ...lead,
-          role: "lead" as const,
-          ...(sessions.has(lead.lead)
-            ? {
-                branch: assignments.find((assignment) => assignment.id === lead.lead)!.branch,
-              }
-            : {}),
-          relationship: sessions.has(lead.lead) ? ("assigned" as const) : ("supervised" as const),
-        }));
+      return managerReports(ctx, manager, suppliedInventory, suppliedAgents, incompatible, options);
     }
     if (host.activeRole() !== "chief")
       throw new Error("Staff is available only to an active supervisor");
     const chiefAuthority = await host.currentChiefAuthority(ctx);
     if (!chiefAuthority) throw new Error("Staff is available only to an active supervisor");
     const managers = [];
+    const inventory =
+      suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
+    const agents =
+      suppliedAgents ??
+      (await host.managedAgentSnapshots(host.pi, ctx, ctx.signal, false, true, inventory));
+    const observedSessions = options?.shutdown ? new Set<string>() : undefined;
     const allLeadSnapshot = await loadSupervisionSnapshot(
       ctx,
-      suppliedInventory,
-      suppliedAgents,
+      inventory,
+      agents,
       true,
       true,
+      undefined,
+      undefined,
+      observedSessions,
+      options?.shutdown,
     );
-    const allLeads = allLeadSnapshot.leads ?? [];
+    if ("managers" in allLeadSnapshot) throw new Error("Chief Lead inventory is unavailable");
+    for (const reason of allLeadSnapshot.diagnostics ?? [])
+      options?.shutdown?.push({ role: "staff", session: "unknown", reason });
+    const allLeads = allLeadSnapshot.leads;
     const incompatibleLeadParents = new Map<string, string>();
-    const managedAgents = (
-      suppliedAgents ??
-      (await host.managedAgentSnapshots(host.pi, ctx, ctx.signal, false, true, suppliedInventory))
-    ).agents;
+    const managedAgents = agents.agents;
     const managerLeadSessions = new Set<string>();
-    const descriptors = host.listManagerDescriptors(host.supervisionRuntime());
+    const descriptors = host.listManagerDescriptors(host.supervisionRuntime(), !!options?.shutdown);
+    const orphanAssignedLeads = new Set<string>();
+    const socket = process.env.HERDR_SOCKET_PATH;
+    const socketHash = socket && createHash("sha256").update(socket).digest("hex");
     const assignments = globalProjectAssignmentSnapshot();
     for (const lead of allLeads) {
       if (
@@ -5472,6 +5598,44 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         )
       ) {
         managerLeadSessions.add(lead.lead);
+        const matches = assignments.get(lead.lead);
+        const match = matches?.length === 1 ? matches[0] : undefined;
+        // A verified assignment with no live Manager is outside Chief authority.
+        if (
+          options?.shutdown &&
+          match &&
+          match.socketHash === socketHash &&
+          !descriptors.some((manager) => manager.repoKey === match.assignment.repoKey)
+        ) {
+          const presence = readLocalLeadPresence(lead.lead);
+          if (
+            presence?.sessionKind === "managed" &&
+            presence.socket === socket &&
+            presence.workspaceId === lead.workspaceId &&
+            presence.paneId === lead.paneId &&
+            presence.tabId === lead.tabId &&
+            presence.instanceId === lead.instanceId &&
+            presence.expectedSessionPath === lead.expectedSessionPath &&
+            presence.claim.id === lead.presenceClaimId
+          ) {
+            try {
+              const supervisor = await host.resolveEffectiveSupervisor(
+                ctx,
+                lead.lead,
+                lead.workspaceId,
+              );
+              if (
+                supervisor.kind === "assigned" &&
+                supervisor.scope.repoKey === match.assignment.repoKey &&
+                supervisor.assignment.id === lead.lead &&
+                supervisor.assignment.branch === match.assignment.branch
+              )
+                orphanAssignedLeads.add(lead.lead);
+            } catch {
+              // Unverified assignment provenance still blocks shutdown.
+            }
+          }
+        }
         continue;
       }
       try {
@@ -5499,6 +5663,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       }
     }
     for (const descriptor of descriptors) {
+      const unresolvedManager = (reason: string) =>
+        options?.shutdown?.push({ role: "manager", session: descriptor.piSessionId, reason });
       const assignedSessions = new Set(
         host
           .listProjectAssignments(host.supervisionRuntime(), descriptor.repoKey)
@@ -5508,26 +5674,43 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       if (
         descriptors.filter((candidate) => candidate.piSessionId === descriptor.piSessionId)
           .length !== 1
-      )
+      ) {
+        unresolvedManager("Manager session descriptor is ambiguous");
         continue;
+      }
       const live = await host.remoteChiefAgent(ctx, descriptor);
-      if (!live) continue;
+      if (!live) {
+        if (
+          inventory.agents.some(
+            (agent) =>
+              agent.workspace_id === descriptor.workspaceId && agent.pane_id === descriptor.paneId,
+          )
+        )
+          unresolvedManager("Manager placement is occupied but identity could not be verified");
+        continue;
+      }
       const state = host.readLeadCoordinationState(
         host.supervisionRuntime(),
         descriptor.piSessionId,
       );
-      if (!state || state.role !== "manager") continue;
+      if (!state || state.role !== "manager") {
+        unresolvedManager("Manager coordination state is unverified");
+        continue;
+      }
       let scope;
       try {
         scope = await host.worktreeGroupScope(host.pi, ctx, descriptor.workspaceId, ctx.signal);
       } catch {
+        unresolvedManager("Manager project group could not be verified");
         continue;
       }
       if (
         scope.repoKey !== descriptor.repoKey ||
         scope.primaryWorkspaceId !== descriptor.workspaceId
-      )
+      ) {
+        unresolvedManager("Manager project group changed");
         continue;
+      }
       let effectiveManager: ManagerDescriptor | undefined;
       try {
         effectiveManager = await host.currentManager(ctx, scope);
@@ -5562,8 +5745,24 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         }
         throw error;
       }
-      if (!effectiveManager || !host.sameManagerDescriptor(effectiveManager, descriptor)) continue;
-      const leads = allLeads.filter((lead) => scope.workspaceIds.includes(lead.workspaceId));
+      if (!effectiveManager || !host.sameManagerDescriptor(effectiveManager, descriptor)) {
+        unresolvedManager("Manager lease could not be verified");
+        continue;
+      }
+      const leads = options?.shutdown
+        ? await managerReports(
+            ctx,
+            descriptor,
+            inventory,
+            agents,
+            undefined,
+            {
+              group: scope,
+              shutdown: options.shutdown,
+            },
+            { snapshot: allLeadSnapshot, observedSessions },
+          )
+        : allLeads.filter((lead) => scope.workspaceIds.includes(lead.workspaceId));
       const incompatibleLeads = (allLeadSnapshot.incompatible ?? []).filter(
         (lead) =>
           lead.role === "lead" &&
@@ -5662,8 +5861,26 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       });
     }
     const unclaimedLeads = allLeads.filter((lead) => !managerLeadSessions.has(lead.lead));
+    const nested =
+      options?.shutdown &&
+      new Set(managers.flatMap((manager) => manager.leads.map((lead) => lead.session)));
+    if (nested)
+      for (const lead of allLeads)
+        if (
+          managerLeadSessions.has(lead.lead) &&
+          !nested.has(lead.lead) &&
+          !orphanAssignedLeads.has(lead.lead)
+        )
+          options?.shutdown?.push({
+            role: "lead",
+            session: lead.lead,
+            reason: "Live Lead is not attached to a verified supervisor",
+          });
     for (const report of allLeadSnapshot.incompatible ?? [])
-      if (report.role === "lead" && !managerLeadSessions.has(report.session))
+      if (
+        report.role === "lead" &&
+        (!managerLeadSessions.has(report.session) || (nested && !nested.has(report.session)))
+      )
         incompatible?.push(report);
     return [
       ...managers.map((manager: any) => ({
@@ -8383,6 +8600,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         signal: token.signal,
       };
       if (
+        host.executionDeliveryBlocked?.() ||
         transaction?.generation !== chiefInboxGeneration ||
         transaction.sessionId !== ctx.sessionManager.getSessionId() ||
         transaction.instanceId !== getLeadInstanceId() ||
@@ -8811,7 +9029,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       };
       const held = chiefStartPreflightHeld(ctx);
       managerDiagnostic("inbox_preflight", { reason: held ? "held" : "pass" });
-      if (held) return complete(0);
+      if (held || host.executionDeliveryBlocked?.()) return complete(0);
       if (!phase && ctx.isIdle()) host.beginProjectMessageStartup?.(ctx);
       if (
         !phase &&
@@ -8827,13 +9045,15 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           isCurrent() &&
           isCurrentChief(ctx) &&
           !chiefStartPreflightHeld(ctx) &&
+          !host.executionDeliveryBlocked?.() &&
           ctx.isIdle()
         )
           pi.sendMessage(message, { triggerTurn: false });
       }
 
       const current = isCurrent();
-      const recheckHeld = current && chiefStartPreflightHeld(ctx);
+      const recheckHeld =
+        current && (chiefStartPreflightHeld(ctx) || host.executionDeliveryBlocked?.());
       managerDiagnostic("inbox_preflight_recheck", {
         reason: !current ? "stale" : recheckHeld ? "held" : "pass",
       });
@@ -10520,6 +10740,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       throw error;
     }
     try {
+      state.managerModeGeneration++;
       state.managerLease = lease;
       state.controllerRole = "manager";
       host.commitSupervisoryProfile(profile);
@@ -10597,6 +10818,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     if (state.controllerRole !== "manager" || !state.managerLease)
       throw new Error("Manager mode is not active");
     host.invalidateManagerRemovalRequests?.(ctx);
+    state.managerModeGeneration++;
     state.controllerRole = "lead";
     try {
       host.persistRole("lead");
