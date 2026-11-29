@@ -29,17 +29,16 @@ import {
 } from "./compatibility.ts";
 import { readConfig } from "./config.ts";
 import {
-  ensurePrimaryWorkspace,
   HerdrManagerPreparationFailure,
   HerdrStartFailure,
   localRepositoryScope,
   paneProcess,
-  prepareHerdrManagerPane,
   prepareHerdrCoordinatorPane,
   startHerdrCoordinatorInPane,
   herdrSessionSnapshot,
   herdrSessionId,
   worktreeGroupScope,
+  primaryWorkspaceRepository,
   gitRepositoryScope,
   requireHerdrPiIntegration,
   runHerdr,
@@ -87,7 +86,15 @@ import {
 } from "./agent-definitions.ts";
 
 const STARTUP_TIMEOUT_MS = 90_000;
-type Repository = NonNullable<Awaited<ReturnType<typeof ensureManagerGitRepository>>>;
+type Repository = Awaited<ReturnType<typeof gitRepositoryScope>>;
+
+export type PrepareRepositoryParams =
+  | { destination: string; source?: never }
+  | { source: string; destination?: string };
+
+export type StartCoordinatorParams =
+  | { role: "manager"; workspace: string; definition?: string; message?: never }
+  | { role: "lead"; workspace: string; definition?: string; message?: string };
 type Session = { id: string; path: string };
 type LaunchGuard = {
   version: 1;
@@ -205,9 +212,9 @@ function clearLaunchGuard(path: string): void {
 }
 
 type ProjectResult =
-  | { status: "cloned"; repository: string; workspaceId: string }
+  | { status: "prepared" | "cancelled"; repository: string }
   | {
-      status: "started" | "resumed" | "already_running" | "resume_required" | "cancelled";
+      status: "started" | "resumed" | "already_running" | "resume_required";
       repository: string;
       definition?: string;
     }
@@ -304,48 +311,77 @@ function matchesSession(reference: ManagerRecoveryReference, session: Session) {
 }
 
 export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
-  const clone = async (
-    url: string,
-    destination: string | undefined,
+  async function prepareRepository(
+    params: PrepareRepositoryParams,
     ctx: ExtensionContext,
-  ): Promise<ProjectResult> => {
+  ): Promise<ProjectResult> {
     await host.assertChief(ctx);
-    let repository: Awaited<ReturnType<typeof cloneRepository>>;
-    try {
-      repository = await cloneRepository(pi, url, readConfig().projectsDirectory, {
-        destination,
-        signal: ctx.signal,
-      });
-    } catch (error) {
-      if (error instanceof RepositoryCloneError)
-        return partial(error.destination, error.stage, error);
-      throw error;
-    }
-    try {
-      const lock = claimManagerStartupLock(host.runtime(), repository.canonicalRepoKey);
+    const { signal } = ctx;
+    if (params.source !== undefined) {
+      const source = parseRepositorySource(params.source);
+      const remote =
+        source.kind === "local"
+          ? await resolveCheckoutCloneSource(pi, source.path, signal)
+          : source;
+      await host.assertChief(ctx);
       try {
-        const { workspaceId } = await ensurePrimaryWorkspace(pi, ctx, {
-          repository,
-          signal: ctx.signal,
-          assertCurrentAuthority: () => host.assertChief(ctx),
-          timeoutMs: STARTUP_TIMEOUT_MS,
+        const repository = await cloneRepository(pi, remote.url, readConfig().projectsDirectory, {
+          destination: params.destination,
+          signal,
+          effectiveCheckoutOrigin: source.kind === "local",
         });
-        return {
-          status: "cloned",
-          repository: repository.checkoutPath,
-          workspaceId,
-        };
-      } finally {
-        lock.release();
+        return { status: "prepared", repository: repository.checkoutPath };
+      } catch (error) {
+        if (error instanceof RepositoryCloneError)
+          return partial(error.destination, error.stage, error);
+        throw error;
       }
-    } catch (error) {
-      return partial(
-        repository.checkoutPath,
-        error instanceof HerdrManagerPreparationFailure ? error.stage : "workspace",
-        error,
-      );
     }
-  };
+    if (params.destination === undefined)
+      throw new Error("Repository preparation requires a source or destination");
+    let selected = resolveLocalRepositoryPath(params.destination);
+    const { path: target } = selected;
+    if (dirname(target) === target)
+      throw new Error("A filesystem root cannot be a repository destination");
+
+    const existing = await ensureManagerGitRepository(pi, selected.anchor, {
+      signal,
+      createIfMissing: false,
+    });
+    if (existing) {
+      verifyLocalRepositoryPath(selected);
+      if (!selected.exists) throw new Error("Cannot initialize inside an enclosing Git repository");
+      return { status: "prepared", repository: existing.checkoutPath };
+    }
+
+    if (!ctx.hasUI) throw new Error("Chief requires interactive confirmation to initialize Git");
+    if (
+      !(await ctx.ui.confirm(
+        "Prepare Git repository?",
+        `Initialize Git at ${target}, creating the directory if missing? Existing files will not be committed.`,
+      ))
+    )
+      return { status: "cancelled", repository: target };
+    const verifyApprovedTarget = async () => {
+      await host.assertChief(ctx);
+      signal?.throwIfAborted();
+      verifyLocalRepositoryPath(selected);
+    };
+    await verifyApprovedTarget();
+    try {
+      if (!selected.exists) selected = createLocalRepositoryDirectory(selected);
+      const repository = await ensureManagerGitRepository(pi, target, {
+        signal,
+        createIfMissing: true,
+        preserveExisting: true,
+        verifyApprovedTarget,
+      });
+      if (!repository) throw new Error("Git repository could not be prepared");
+      return { status: "prepared", repository: repository.checkoutPath };
+    } catch (error) {
+      return partial(target, "git_setup", error);
+    }
+  }
 
   async function verifyActive(
     ctx: ExtensionContext,
@@ -451,23 +487,78 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     return true;
   }
 
+  async function resolveWorkspaceCheckout(workspaceId: string, ctx: ExtensionContext) {
+    if (!workspaceId.trim() || workspaceId.includes("\0"))
+      throw new Error("workspace must be an exact Herdr workspace ID");
+    const { signal } = ctx;
+    const snapshot = await herdrSessionSnapshot(pi, ctx, signal);
+    const matches = snapshot.workspaces.filter((item) => item?.workspace_id === workspaceId);
+    if (matches.length !== 1)
+      throw new Error("Selected Herdr workspace is missing or ambiguous in the current profile");
+    const workspace = matches[0]!;
+    const membershipPath = workspace.worktree?.checkout_path;
+    const observedPaths =
+      typeof membershipPath === "string" && isAbsolute(membershipPath)
+        ? [membershipPath]
+        : snapshot.panes
+            .filter(
+              (pane) =>
+                pane?.workspace_id === workspaceId &&
+                typeof pane.cwd === "string" &&
+                isAbsolute(pane.cwd),
+            )
+            .map((pane) => pane.cwd as string);
+    const uniquePaths = new Map<string, string>();
+    for (const path of observedPaths) {
+      try {
+        uniquePaths.set(realpathSync(path), path);
+      } catch {}
+    }
+    if (uniquePaths.size !== 1)
+      throw new Error(
+        "Selected workspace checkout is not established by one exact Herdr observation",
+      );
+    const checkout = realpathSync([...uniquePaths.keys()][0]!);
+    let repository: Repository | undefined;
+    try {
+      repository = await gitRepositoryScope(pi, checkout, signal);
+      if (!sameDirectory(repository.checkoutPath, checkout))
+        throw new Error("Selected workspace does not resolve to its exact Git checkout root");
+      if (
+        workspace.worktree &&
+        (!sameDirectory(workspace.worktree.checkout_path, repository.checkoutPath) ||
+          !sameDirectory(workspace.worktree.repo_key, repository.canonicalRepoKey) ||
+          workspace.worktree.is_linked_worktree !== !repository.isPrimary)
+      )
+        throw new Error("Herdr workspace association conflicts with Git checkout identity");
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (workspace.worktree)
+        throw new Error(`Selected Git workspace could not be verified: ${String(error)}`);
+      // A workspace without Herdr worktree metadata may be non-Git. Confirm that
+      // Git did not resolve it into an enclosing repository before treating its
+      // exact observed directory as an ordinary checkout.
+      const probe = await pi.exec("git", ["rev-parse", "--show-toplevel"], {
+        cwd: checkout,
+        signal,
+        timeout: 2_000,
+      });
+      if (probe.killed || probe.code === 0 || !/not a git repository/iu.test(probe.stderr ?? ""))
+        throw new Error("Selected workspace checkout is not unambiguously Git or non-Git");
+    }
+
+    return { checkout, repository };
+  }
+
   async function manage(
     action: "start" | "resume",
-    input: string,
-    destination: string | undefined,
+    workspaceId: string,
     definitionName: string | undefined,
     ctx: ExtensionContext,
   ): Promise<ProjectResult> {
     const admission = acquireCoordinatorAdmission();
     try {
-      return await manageUnderAdmission(
-        action,
-        input,
-        destination,
-        definitionName,
-        ctx,
-        admission.claim,
-      );
+      return await manageUnderAdmission(action, workspaceId, definitionName, ctx, admission.claim);
     } finally {
       admission.release();
     }
@@ -475,91 +566,36 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
 
   async function manageUnderAdmission(
     action: "start" | "resume",
-    input: string,
-    destination: string | undefined,
+    workspaceId: string,
     definitionName: string | undefined,
     ctx: ExtensionContext,
     admissionClaim: ProcessLockClaim,
   ): Promise<ProjectResult> {
     await host.assertChief(ctx);
     const { signal } = ctx;
-    let source = parseRepositorySource(input);
-    if (action === "resume" && source.kind !== "local")
-      throw new Error("resume_manager requires a local repository path");
-    const effectiveCheckoutOrigin =
-      action === "start" && source.kind === "local" && destination !== undefined;
-    let repositoryPath = source.kind === "local" ? source.path : input;
-    let stage = "repository";
+    if (!workspaceId.trim() || workspaceId.includes("\0"))
+      throw new Error("workspace must be an exact Herdr workspace ID");
+    const resolvePrimaryWorkspace = async (): Promise<Repository> => {
+      await host.assertChief(ctx);
+      const repository = await primaryWorkspaceRepository(pi, ctx, workspaceId, signal);
+      await host.assertChief(ctx);
+      return repository;
+    };
+    const repository = await resolvePrimaryWorkspace();
+    const repositoryPath = repository.checkoutPath;
+    const verifyPrimaryWorkspace = async () => {
+      const current = await resolvePrimaryWorkspace();
+      if (
+        !sameDirectory(current.checkoutPath, repositoryPath) ||
+        !sameDirectory(current.canonicalRepoKey, repository.canonicalRepoKey)
+      )
+        throw new Error("Selected Herdr primary Git workspace changed before tab creation");
+    };
+    let stage = "manager_check";
     let preparationChanged = false;
     try {
-      const approve = async (target: string) => {
-        if (readConfig().managerGitBootstrapWithoutConfirmation) return true;
-        if (!ctx.hasUI)
-          throw new Error("Chief requires interactive confirmation to initialize Git");
-        return ctx.ui.confirm(
-          "Prepare Manager repository?",
-          `Initialize Git at ${target}, creating the directory if missing? Existing files will not be committed.`,
-        );
-      };
-      let repository: Repository | undefined;
-      if (effectiveCheckoutOrigin && source.kind === "local") {
-        source = await resolveCheckoutCloneSource(pi, source.path, signal);
-        await host.assertChief(ctx);
-      }
-      if (source.kind === "remote") {
-        repository = await cloneRepository(pi, source.url, readConfig().projectsDirectory, {
-          destination,
-          signal,
-          effectiveCheckoutOrigin,
-        });
-        preparationChanged = true;
-      } else {
-        let selected = resolveLocalRepositoryPath(source.path);
-        repositoryPath = selected.path;
-        if (selected.exists)
-          repository = await ensureManagerGitRepository(pi, repositoryPath, {
-            signal,
-            createIfMissing: false,
-          });
-        if (!repository && action === "resume")
-          throw new Error("Recovery requires a verified local primary Git checkout");
-        if (!repository) {
-          stage = "git_setup";
-          const needsCreation = !selected.exists;
-          if (needsCreation) {
-            if (!(await approve(repositoryPath)))
-              return { status: "cancelled", repository: repositoryPath };
-            await host.assertChief(ctx);
-            verifyLocalRepositoryPath(selected);
-            preparationChanged = true;
-            selected = createLocalRepositoryDirectory(selected);
-            repositoryPath = selected.path;
-          }
-          repository = await ensureManagerGitRepository(pi, repositoryPath, {
-            signal,
-            createIfMissing: true,
-            confirm: needsCreation
-              ? undefined
-              : async (target) => {
-                  const approved = await approve(target);
-                  if (approved) preparationChanged = true;
-                  return approved;
-                },
-            verifyApprovedTarget: async (target) => {
-              await host.assertChief(ctx);
-              verifyLocalRepositoryPath(selected);
-              if (!sameDirectory(target, selected.path))
-                throw new Error("Approved local repository path changed");
-            },
-          });
-          if (!repository) return { status: "cancelled", repository: repositoryPath };
-        }
-      }
-      if (!repository) throw new Error("Manager repository could not be prepared");
-      repositoryPath = repository.checkoutPath;
       const { canonicalRepoKey } = repository;
       const runtime = host.runtime();
-      stage = "manager_check";
       const lock = claimManagerStartupLock(runtime, canonicalRepoKey);
       let session: Session | undefined;
       let hasIntent = false;
@@ -614,7 +650,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             ),
           );
         }
-        await requireNoLiveLegacyManager(pi, runtime, canonicalRepoKey, undefined, signal);
+        await requireNoLiveLegacyManager(pi, runtime, canonicalRepoKey, workspaceId, signal);
         const active = readManagerDescriptorStatus(runtime, canonicalRepoKey);
         if (active?.live && action === "start") {
           // Optional auto-activation holds live authority without a durable role.
@@ -718,7 +754,14 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           timeoutMs: STARTUP_TIMEOUT_MS,
           env: [`${EXPECTED_COORDINATOR_LAUNCH_ENV}=${launchConfiguration}`],
         };
-        const pane = await prepareHerdrManagerPane(pi, ctx, options);
+        const pane = await prepareHerdrCoordinatorPane(pi, ctx, {
+          ...options,
+          workspaceId,
+          cwd: repositoryPath,
+          label: "Manager",
+          workspaceVerified: true,
+          assertCurrentAuthority: verifyPrimaryWorkspace,
+        });
         preparationChanged = true;
         await requireNoLiveLegacyManager(pi, runtime, canonicalRepoKey, pane.workspaceId, signal);
 
@@ -855,8 +898,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         lock.release();
       }
     } catch (error) {
-      if (error instanceof RepositoryCloneError)
-        return partial(error.destination, error.stage, error);
       if (error instanceof HerdrManagerPreparationFailure)
         return partial(repositoryPath, error.stage, error);
       if (preparationChanged) return partial(repositoryPath, stage, error);
@@ -897,8 +938,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         "managed-lead is reserved for assigned Leads and cannot be used for an ordinary Lead",
       );
     const signal = ctx.signal;
-    if (!workspaceId.trim() || workspaceId.includes("\0"))
-      throw new Error("workspace must be an exact Herdr workspace ID");
     const intents = listCoordinatorStartIntents(host.runtime());
     if (!intents.complete)
       throw new Error("Cannot verify Coordinator startup reservations; no Lead was launched");
@@ -910,59 +949,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         `An ordinary Lead startup for this workspace remains unsettled (session ${existing.sessionId}, pane ${existing.paneId}); inspect that exact attempt before retrying`,
       );
 
-    const snapshot = await herdrSessionSnapshot(pi, ctx, signal);
-    const matches = snapshot.workspaces.filter((item) => item?.workspace_id === workspaceId);
-    if (matches.length !== 1)
-      throw new Error("Selected Herdr workspace is missing or ambiguous in the current profile");
-    const workspace = matches[0]!;
-    const membershipPath = workspace.worktree?.checkout_path;
-    const observedPaths =
-      typeof membershipPath === "string" && isAbsolute(membershipPath)
-        ? [membershipPath]
-        : snapshot.panes
-            .filter(
-              (pane) =>
-                pane?.workspace_id === workspaceId &&
-                typeof pane.cwd === "string" &&
-                isAbsolute(pane.cwd),
-            )
-            .map((pane) => pane.cwd as string);
-    const uniquePaths = new Map<string, string>();
-    for (const path of observedPaths) {
-      try {
-        uniquePaths.set(realpathSync(path), path);
-      } catch {}
-    }
-    if (uniquePaths.size !== 1)
-      throw new Error(
-        "Selected workspace checkout is not established by one exact Herdr observation",
-      );
-    const checkout = realpathSync([...uniquePaths.keys()][0]!);
-    let repository: Awaited<ReturnType<typeof gitRepositoryScope>> | undefined;
-    try {
-      repository = await gitRepositoryScope(pi, checkout, signal);
-      if (!sameDirectory(repository.checkoutPath, checkout))
-        throw new Error("Selected workspace does not resolve to its exact Git checkout root");
-      if (
-        workspace.worktree &&
-        (!sameDirectory(workspace.worktree.checkout_path, repository.checkoutPath) ||
-          !sameDirectory(workspace.worktree.repo_key, repository.canonicalRepoKey))
-      )
-        throw new Error("Herdr workspace association conflicts with Git checkout identity");
-    } catch (error) {
-      if (workspace.worktree)
-        throw new Error(`Selected Git workspace could not be verified: ${String(error)}`);
-      // A workspace without Herdr worktree metadata may be non-Git. Confirm that
-      // Git did not resolve it into an enclosing repository before treating its
-      // exact observed directory as an ordinary checkout.
-      const probe = await pi.exec("git", ["rev-parse", "--show-toplevel"], {
-        cwd: checkout,
-        signal,
-        timeout: 2_000,
-      });
-      if (probe.code === 0 || !/not a git repository/iu.test(probe.stderr ?? ""))
-        throw new Error("Selected workspace checkout is not unambiguously Git or non-Git");
-    }
+    const { checkout, repository } = await resolveWorkspaceCheckout(workspaceId, ctx);
 
     let activeManager = false;
     if (repository) {
@@ -1148,19 +1135,22 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
   };
 
   return {
-    clone,
+    prepareRepository,
     unsettledManagerLaunches: () => listUnsettledManagerLaunches(host.runtime()),
     verifyActive,
-    start: (repository: string, destination: string | undefined, ctx: ExtensionContext) =>
-      manage("start", repository, destination, undefined, ctx),
-    resume: (repository: string, ctx: ExtensionContext) =>
-      manage("resume", repository, undefined, undefined, ctx),
-    startNamed: (
-      repository: string,
-      destination: string | undefined,
-      definition: string | undefined,
-      ctx: ExtensionContext,
-    ) => manage("start", repository, destination, definition, ctx),
-    startLead,
+    startCoordinator: (params: StartCoordinatorParams, ctx: ExtensionContext) => {
+      switch (params.role) {
+        case "manager":
+          if (params.message !== undefined)
+            throw new Error("Only an ordinary Lead may receive an initial message");
+          return manage("start", params.workspace, params.definition, ctx);
+        case "lead":
+          return startLead(params.workspace, params.definition, params.message, ctx);
+        default:
+          throw new Error("Coordinator role must be manager or lead");
+      }
+    },
+    resumeManager: ({ workspace }: { workspace: string }, ctx: ExtensionContext) =>
+      manage("resume", workspace, undefined, ctx),
   };
 }

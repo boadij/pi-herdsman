@@ -9996,7 +9996,7 @@ async function runChiefManagerSmoke(ctx) {
     });
   const prompt = (pane, text) => nestedCommand(ctx, ["agent", "prompt", pane, text]);
   let turn = 0;
-  async function lifecycle(tool, expected, stage, args = { repository }) {
+  async function lifecycle(tool, expected, stage, args = {}) {
     const exitsChief = tool === "stop_hierarchy" && args.scope === "all";
     const chiefSessionId = exitsChief
       ? sessionEntries((await rootSessionSnapshot(ctx)).contents).find(
@@ -10005,6 +10005,15 @@ async function runChiefManagerSmoke(ctx) {
       : undefined;
     const request = `CHIEF_MANAGER_SMOKE ${++turn} ${tool} ${JSON.stringify(args)}`;
     await prompt(ctx.rootPaneId, request);
+    if (tool === "stop_hierarchy") {
+      const scopeText = {
+        target: JSON.stringify(args.target),
+        staff: "Stop all Chief-supervised staff while keeping Chief open?",
+        all: "Stop all Chief-supervised staff and then request Chief shutdown?",
+      }[args.scope];
+      assert.ok(scopeText, "expected an exact shutdown scope in the confirmation");
+      await acceptHierarchyStop(ctx.rootPaneId, "Stop supervised hierarchy?", scopeText);
+    }
     const result = await wait(
       stage,
       async () => {
@@ -10134,7 +10143,9 @@ async function runChiefManagerSmoke(ctx) {
         assert.equal(result.details.scope, args.scope);
         assert.deepEqual(result.details.remaining, []);
       }
-    } else if (tool === "list_environment" || tool === "list_staff") {
+    } else if (
+      ["list_environment", "list_staff", "open_workspace", "rename_workspace"].includes(tool)
+    ) {
       assert.equal(result.isError, false, `${tool} returned an error`);
     } else {
       assert.ok(
@@ -10302,22 +10313,36 @@ async function runChiefManagerSmoke(ctx) {
       (agent) => agent.pane_id === ctx.rootPaneId && agent.agent_status === "idle",
     ),
   }));
-  const clone = await lifecycle("clone_repository", "cloned", "clone-only", {
-    url,
+  const beforePrepare = (await nestedCommand(ctx, ["workspace", "list"])).workspaces;
+  const clone = await lifecycle("prepare_repository", "prepared", "clone-only", {
+    source: url,
     destination,
   });
   assert.equal(clone.repository, destination);
-  assert.ok(clone.workspaceId);
-  assert.notEqual(clone.workspaceId, ctx.rootWorkspaceId);
   const head = async (cwd) => (await run("git", ["rev-parse", "HEAD"], { cwd })).stdout;
   assert.equal(await head(destination), await head(repository));
+  const workspaceIds = (workspaces) => workspaces.map((item) => item.workspace_id).sort();
+  assert.deepEqual(
+    workspaceIds((await nestedCommand(ctx, ["workspace", "list"])).workspaces),
+    workspaceIds(beforePrepare),
+    "repository preparation must not open a workspace",
+  );
 
-  const clonePanes = (await panes()).filter((pane) => pane.workspace_id === clone.workspaceId);
-  assert.equal(clonePanes.length, 1, "clone should have only its initial pane");
+  const cloneWorkspaceOpen = await lifecycle("open_workspace", null, "open-clone", {
+    path: destination,
+  });
+  assert.equal(cloneWorkspaceOpen.path, destination);
+  assert.equal(cloneWorkspaceOpen.reused, false);
+  assert.ok(cloneWorkspaceOpen.workspaceId);
+  assert.notEqual(cloneWorkspaceOpen.workspaceId, ctx.rootWorkspaceId);
+  const clonePanes = (await panes()).filter(
+    (pane) => pane.workspace_id === cloneWorkspaceOpen.workspaceId,
+  );
+  assert.equal(clonePanes.length, 1, "opened clone should have only its initial pane");
   assert.equal(clonePanes[0].cwd, destination);
   assert.ok(
-    !(await agents()).some((agent) => agent.workspace_id === clone.workspaceId),
-    "clone-only workspace registered a Pi agent",
+    !(await agents()).some((agent) => agent.workspace_id === cloneWorkspaceOpen.workspaceId),
+    "opening the clone registered a Pi agent",
   );
   const cloneProcessInfo = await paneProcessInfo(clonePanes[0].pane_id);
   const foreground = cloneProcessInfo.process_info?.foreground_processes;
@@ -10326,12 +10351,39 @@ async function runChiefManagerSmoke(ctx) {
     !foreground.some((proc) => proc.name === "pi") &&
       candidateProcess(cloneProcessInfo, ctx.candidateExtension, ctx.herdrStateExtension).length ===
         0,
-    "clone-only workspace launched Pi",
+    "opening the clone launched Pi",
   );
 
-  const discovery = await lifecycle("list_environment", null, "list-environment", {});
+  const ordinaryDirectory = join(await realpath(ctx.paths.root), "ordinary-lead");
+  await mkdir(ordinaryDirectory);
+  const ordinaryWorkspace = await lifecycle("open_workspace", null, "open-ordinary", {
+    path: ordinaryDirectory,
+    label: "Initial ordinary workspace",
+  });
+  assert.equal(ordinaryWorkspace.path, ordinaryDirectory);
+  assert.equal(ordinaryWorkspace.reused, false);
+  assert.ok(ordinaryWorkspace.workspaceId);
+  assert.notEqual(ordinaryWorkspace.workspaceId, ctx.rootWorkspaceId);
+  const reused = await lifecycle("open_workspace", null, "reuse-ordinary", {
+    path: ordinaryDirectory,
+  });
+  assert.deepEqual(reused, { ...ordinaryWorkspace, reused: true });
+  const renamed = await lifecycle("rename_workspace", null, "rename-ordinary", {
+    workspace: ordinaryWorkspace.workspaceId,
+    label: "Ordinary Lead workspace",
+  });
+  assert.equal(renamed.workspaceId, ordinaryWorkspace.workspaceId);
+  assert.equal(renamed.label, "Ordinary Lead workspace");
+
+  const discovery = await lifecycle("list_environment", null, "list-environment");
+  const ordinaryObservation = discovery.workspaces.find(
+    (workspace) => workspace.workspaceId === ordinaryWorkspace.workspaceId,
+  );
+  assert.equal(ordinaryObservation?.paneDirectory, ordinaryDirectory);
+  assert.equal(ordinaryObservation.label, renamed.label);
+  assert.equal(ordinaryObservation.canonicalRepoKey, undefined);
   const cloneWorkspace = discovery.workspaces.find(
-    (workspace) => workspace.workspaceId === clone.workspaceId,
+    (workspace) => workspace.workspaceId === cloneWorkspaceOpen.workspaceId,
   );
   assert.equal(cloneWorkspace?.path, destination);
   assert.equal(cloneWorkspace?.canonicalRepoKey, join(destination, ".git"));
@@ -10342,17 +10394,18 @@ async function runChiefManagerSmoke(ctx) {
   assert.equal(matches.length, 1, "expected exactly one discovered clone");
   assert.deepEqual(matches[0].workspaces, [
     {
-      workspaceId: clone.workspaceId,
+      workspaceId: cloneWorkspaceOpen.workspaceId,
       checkoutPath: destination,
       isPrimary: true,
     },
   ]);
   assert.equal(matches[0].managerStatus, "none");
-  const ordinaryLeadStart = await lifecycle("start_lead", "lead_started", "ordinary-lead", {
-    workspace: clone.workspaceId,
+  const ordinaryLeadStart = await lifecycle("start_coordinator", "lead_started", "ordinary-lead", {
+    role: "lead",
+    workspace: ordinaryWorkspace.workspaceId,
   });
   const ordinaryLeadPanes = (await panes()).filter(
-    (pane) => pane.workspace_id === clone.workspaceId,
+    (pane) => pane.workspace_id === ordinaryWorkspace.workspaceId,
   );
   assert.equal(ordinaryLeadPanes.length, 2);
   const ordinaryLeadAgents = (await agents()).filter((agent) =>
@@ -10374,15 +10427,26 @@ async function runChiefManagerSmoke(ctx) {
         entry.data?.sessionId === ordinaryLeadId &&
         entry.data?.role === "lead",
     ),
-    "Chief start_lead did not establish ordinary Lead role identity",
+    "Chief ordinary Lead startup did not establish ordinary Lead role identity",
   );
-  assert.equal(matches[0].managerStatus, "none");
-  assert.ok(ordinaryLeadStart, "Chief start_lead result was not persisted");
-  await lifecycle("start_manager", "started", "start", {
-    repository,
+  assert.equal(ordinaryLeadStart.workspaceId, ordinaryWorkspace.workspaceId);
+  assert.equal(ordinaryLeadStart.checkout, ordinaryDirectory);
+  assert.equal(ordinaryLeadStart.session.id, ordinaryLeadId);
+  await assert.rejects(lstat(join(ordinaryDirectory, ".git")), { code: "ENOENT" });
+
+  const projectWorkspace = await lifecycle("open_workspace", null, "open-manager-project", {
+    path: repository,
+  });
+  assert.equal(projectWorkspace.path, repository);
+  assert.equal(projectWorkspace.reused, false);
+  const managerPlacement = { workspace: projectWorkspace.workspaceId };
+  const managerStart = { role: "manager", ...managerPlacement };
+  await lifecycle("start_coordinator", "started", "start", {
+    ...managerStart,
     definition: "smoke-manager",
   });
   const first = await observeManager("first-manager");
+  assert.equal(first.pane.workspace_id, managerPlacement.workspace);
   assert.notEqual(first.pane.workspace_id, ctx.rootWorkspaceId);
   // Herdr's fresh Pi can select another default in this fixture. Explicitly
   // select the simulated model in the verified child, not in production launch.
@@ -10488,7 +10552,7 @@ async function runChiefManagerSmoke(ctx) {
   });
   ctx.chiefManagerDelegation = delegation;
   const originalPanes = (await projectPanes()).map((pane) => pane.pane_id).sort();
-  await lifecycle("start_manager", "already_running", "repeat");
+  await lifecycle("start_coordinator", "already_running", "repeat", managerStart);
   const repeat = await observeManager("repeated-manager");
   assert.equal(repeat.pid, first.pid);
   assert.equal(repeat.pane.pane_id, first.pane.pane_id);
@@ -10510,8 +10574,13 @@ async function runChiefManagerSmoke(ctx) {
     await prepareManagerRepository({ ...ctx.paths, root: secondRoot }),
   );
   new ProjectTrustStore(ctx.paths.piAgent).set(secondRepository, true);
-  await lifecycle("start_manager", "started", "start-second-manager", {
-    repository: secondRepository,
+  const secondWorkspace = await lifecycle("open_workspace", null, "open-second-manager-project", {
+    path: secondRepository,
+  });
+  assert.equal(secondWorkspace.path, secondRepository);
+  await lifecycle("start_coordinator", "started", "start-second-manager", {
+    role: "manager",
+    workspace: secondWorkspace.workspaceId,
   });
   const second = await observeManager("second-manager", secondRepository);
   assert.notEqual(second.pane.workspace_id, first.pane.workspace_id);
@@ -10569,8 +10638,7 @@ async function runChiefManagerSmoke(ctx) {
     }
     return true;
   };
-  const confirmHierarchyStop = async (pane, title, scopeText) => {
-    await submitPaneCommand(ctx, pane, "/herdsman-stop");
+  async function acceptHierarchyStop(pane, title, scopeText) {
     await wait(
       `confirm-${pane}`,
       async () => {
@@ -10586,6 +10654,10 @@ async function runChiefManagerSmoke(ctx) {
       20_000,
     );
     await nestedPaneInput(ctx, ["pane", "send-keys", pane, "enter"]);
+  }
+  const confirmHierarchyStop = async (pane, title, scopeText) => {
+    await submitPaneCommand(ctx, pane, "/herdsman-stop");
+    await acceptHierarchyStop(pane, title, scopeText);
   };
   const stopSummary = async (sessionId) => {
     const saved = await exactIsolatedSession(ctx, sessionId);
@@ -11129,7 +11201,7 @@ async function runChiefManagerSmoke(ctx) {
     [selected, managerTarget(second.session.id)].sort(),
   );
   const targeted = await lifecycle("stop_hierarchy", "complete", "targeted-stop", {
-    scope: "manager",
+    scope: "target",
     target: selected,
   });
   assert.deepEqual(targeted.stopped, [
@@ -11174,7 +11246,14 @@ async function runChiefManagerSmoke(ctx) {
   assert.equal(saved?.path, first.session.path);
   assert.ok(saved.contents.startsWith(beforeStop.contents), "Manager history was lost");
   await assertAssignmentPreserved();
-  await lifecycle("start_manager", "resume_required", "resume-required");
+  const projectStatus = (environment) =>
+    environment.projects.find((project) => project.primaryCheckoutPath === repository)
+      ?.managerStatus;
+  assert.equal(
+    projectStatus(await lifecycle("list_environment", null, "stopped-environment")),
+    "recoverable",
+  );
+  await lifecycle("start_coordinator", "resume_required", "resume-required", managerStart);
   assert.deepEqual((await projectPanes()).map((pane) => pane.pane_id).sort(), stoppedPanes);
 
   const recovery = await findChiefManagerRecoveryRecord(ctx, repository, saved);
@@ -11183,8 +11262,11 @@ async function runChiefManagerSmoke(ctx) {
   const corrupt = JSON.stringify({ ...recovery.record, piSessionId: wrongSession }) + "\n";
   try {
     await writeFile(recovery.path, corrupt);
-    for (const tool of ["resume_manager", "start_manager"]) {
-      await lifecycle(tool, null, `blocked-${tool}`);
+    for (const [tool, args] of [
+      ["resume_manager", managerPlacement],
+      ["start_coordinator", managerStart],
+    ]) {
+      await lifecycle(tool, null, `blocked-${tool}`, args);
       const observed = await projectPanes();
       assert.deepEqual(observed.map((pane) => pane.pane_id).sort(), stoppedPanes);
       for (const pane of observed)
@@ -11197,12 +11279,16 @@ async function runChiefManagerSmoke(ctx) {
     await writeFile(recovery.path, recovery.original);
   }
 
-  await lifecycle("resume_manager", "resumed", "resume");
+  await lifecycle("resume_manager", "resumed", "resume", managerPlacement);
   const resumed = await observeManager("resumed-manager");
   assert.equal(resumed.pane.workspace_id, first.pane.workspace_id);
   assert.notEqual(resumed.pid, first.pid);
   assert.equal(resumed.session.id, first.session.id);
   assert.equal(resumed.session.path, first.session.path);
+  assert.equal(
+    projectStatus(await lifecycle("list_environment", null, "resumed-environment")),
+    "running",
+  );
   const resumedHistory = await verifyManager(resumed, "resumed");
   assert.ok(
     resumedHistory.contents.startsWith(saved.contents),
@@ -11239,7 +11325,7 @@ async function runChiefManagerSmoke(ctx) {
   await assertAssignmentPreserved();
 
   // Restaff so the complete scope proves descendant settlement as well as exit.
-  await lifecycle("resume_manager", "resumed", "restaff");
+  await lifecycle("resume_manager", "resumed", "restaff", managerPlacement);
   const restaffed = await observeManager("restaffed-manager");
   assert.equal(restaffed.session.id, first.session.id);
   assert.equal(restaffed.session.path, first.session.path);

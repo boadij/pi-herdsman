@@ -22,23 +22,30 @@ Changing it does not move or create repositories.
 
 Observed Manager status is not proof that no Manager exists.
 
-## Open a project
+## Prepare a repository, open a workspace, and start a Manager
 
 ```text
-Start a Manager for ~/Projects/example.
+Open a workspace for the primary checkout at ~/Projects/example, then start
+a Manager in that workspace.
 ```
 
-Chief can also clone an explicit HTTPS or SSH repository and prepare its
-primary workspace. Ask to clone only if you do not want Pi to start yet.
-Review any initialization confirmation for the exact path. Pi applies target
-project trust; Chief's trust is not inherited.
+These are separate operations. Ask Chief to initialize or clone a repository
+if you need a checkout, and to open a workspace only when you want one.
+Repository preparation does not open a workspace or launch Pi. If Chief
+needs to initialize Git, explicitly confirm the exact path. Pi applies target project
+trust; Chief's trust is not inherited.
 
-To run work in an independent clone of a known project, specify the new
-destination. Chief can use the discovered checkout's configured remote;
-uncommitted changes and local-only branches are not cloned.
+To clone a known project into a separate checkout, specify the new destination.
+Chief can use the discovered checkout's configured remote; uncommitted
+changes and local-only branches are not cloned.
 
-The optional Manager definition selects the launch policy for the new exact
-session. See [Coordinator customization](customizing-coordinators.md#named-manager-launch-profiles)
+Chief can open an existing primary checkout, linked checkout, or non-Git
+directory. To change a workspace's display label, ask Chief to rename it.
+Renaming preserves its native ID and does not change supervision.
+
+A new Manager requires a verified primary Git workspace. To select its launch
+profile, specify an optional Manager definition. See
+[Coordinator customization](customizing-coordinators.md#named-manager-launch-profiles)
 and [Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
 
 ## Start an ordinary Lead
@@ -50,7 +57,7 @@ label; it does not initialize Git or create a Manager assignment.
 
 An eligible Lead in a Manager's project becomes supervised by that Manager,
 not by Chief. Chief cannot attach an initial message to a launch it will not
-directly supervise. See [start_lead](../reference/staff.md#chief-project-lifecycle).
+directly supervise. See [Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
 
 ## Coordinate across projects
 
@@ -67,10 +74,11 @@ progress. For exact targets and authority, see
 
 ## Recover a Manager
 
-If Chief reports `resume_required`, ask it to resume using the reported
-local checkout in the same Pi profile that saved the session. Recovery
-reopens the exact conversation in a new process and preserves assignments
-and worktrees. It does not automatically restart subordinate execution.
+If Chief reports `resume_required`, ask it to resume in the project's primary
+workspace in the same Pi profile that saved the session. If that workspace
+is not open, ask Chief to open it first. Recovery reopens the exact
+conversation in a new process and preserves assignments and worktrees. It
+does not automatically restart subordinate execution.
 
 If a Manager is already running in the current scope, Chief reuses it
 instead of launching another. Another Pi profile or Herdr socket can hold
@@ -78,21 +86,32 @@ the same physical repository's exclusive Manager authority without being
 visible as a supervised report. Do not start a replacement when identity or
 launch evidence is uncertain.
 
-If cloning partially fails, inspect the reported checkout and workspace
+If cloning partially fails, inspect the reported destination
 before retrying. For an unsettled launch or recovery mismatch, inspect the
 exact session and pane where available. See
 [Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
 
 ## Stop supervised execution
 
-Ask Chief to stop a verified Manager subtree or its supervised staff only
-when that is your intent. Shutdown preserves assignments, Git branches,
-worktrees and saved conversations. It does not retire project work or prove
-that all execution stopped when the result is partial or blocked.
+Ask Chief to stop a verified, directly supervised Manager or ordinary Lead
+subtree, or all supervised staff, only when that is your intent. Chief
+requires explicit interactive confirmation for every shutdown scope,
+including when you also ask it to exit. Shutdown preserves assignments,
+Git branches, worktrees and saved conversations. It does not retire project
+work or prove that all execution stopped when the result is partial or blocked.
 
 See [Hierarchical shutdown](../reference/staff.md#hierarchical-shutdown)
 for scope and outcome details. Use `/chief-leave` to leave Chief mode
 without requesting hierarchical shutdown.
+
+## Close a workspace
+
+Chief does not offer workspace closure. Herdr's native close can terminate
+processes, and Herdr 0.9.5 cannot make closure conditional on the process
+state or worktree-group membership that was inspected. If you intend to close
+a workspace yourself in Herdr, first settle supervised execution and check
+for other work and any linked workspaces in the closure scope. A workspace
+disappearing from discovery does not prove that execution stopped gracefully.
 
 ## Reference
 

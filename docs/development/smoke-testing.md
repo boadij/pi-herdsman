@@ -213,11 +213,14 @@ replace the broader manual Chief supervision checks below.
 
 `chief-manager` requires `--simulated`: model responses are scripted, but Pi,
 Herdsman, Herdr, and Git run for real in isolation. It checks that the model
-receives the current workspace snapshot and that `list_environment` reports
-the cloned checkout and its native workspace. Chief starts a Manager in
-a project without a workspace and repeats the start without creating another
-pane or process. The scenario uses `stop_hierarchy` to stop that Manager and
-its assigned Lead while an ordinary Lead in another project stays running.
+receives the current workspace snapshot. It prepares a repository without
+opening a workspace, opens a Git workspace and a non-Git workspace, verifies
+reuse and rename, and checks that `list_environment` reflects the results.
+Chief starts an ordinary Lead in the non-Git workspace and starts a Manager
+after opening the Manager's primary workspace. Repeating the Manager start
+does not create another pane or process. The scenario uses targeted
+`stop_hierarchy` to stop that Manager and its assigned Lead while the ordinary
+Lead in the non-Git workspace stays running.
 It checks that the assignment, worktree, and saved Lead history survive, and
 that a mismatched Manager recovery reference blocks both startup and resume.
 Exact Manager recovery must reopen the original history under a new PID.
@@ -226,7 +229,7 @@ with no Manager-owned Agents, leaving the Manager running. Chief's human shutdow
 must stop the resumed Manager, other staff, and owned Agents while leaving Chief
 running. After recovering the Manager again, the scenario requests complete
 shutdown and checks externally that both Manager and Chief exit. It does not
-test remote cloning, interactive Git bootstrap, or live-model decisions.
+contact a remote Git host or test interactive Git bootstrap or live-model decisions.
 
 For runtime changes to settlement or tool selection, verify cancellation does
 not deliver partial assistant text as a successful result and verify the

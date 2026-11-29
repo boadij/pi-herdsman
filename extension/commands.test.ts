@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import {
   CURRENT_SESSION_VERSION,
@@ -655,10 +655,11 @@ const chiefCoordinationTools = [
 const chiefTools = [
   ...chiefCoordinationTools,
   "list_environment",
-  "clone_repository",
-  "start_manager",
+  "prepare_repository",
+  "open_workspace",
+  "rename_workspace",
+  "start_coordinator",
   "resume_manager",
-  "start_lead",
   "stop_hierarchy",
   "load_skill",
 ];
@@ -5703,6 +5704,10 @@ type ManagerBootstrapGitRun = {
   stderr: string;
 };
 
+function isManagerBootstrapCommit(args: string[]) {
+  return args[0] === "-c" && args[1] === `core.hooksPath=${devNull}` && args[2] === "commit";
+}
+
 function managerBootstrapHarness(
   cwd: string,
   options: {
@@ -5809,7 +5814,7 @@ function managerBootstrapHarness(
           assert.equal(runGit(["add", "concurrent.txt"]).status, 0);
           assert.equal(runGit(["commit", "--allow-empty", "-m", "concurrent"]).status, 0);
         }
-        if (args[0] === "commit" && failCommit) {
+        if (isManagerBootstrapCommit(args) && failCommit) {
           failCommit = false;
           gitRuns.push({
             args: [...args],
@@ -5945,6 +5950,8 @@ function managerBootstrapHarness(
         "--quiet",
         "ls-files",
         "--stage",
+        "-c",
+        `core.hooksPath=${devNull}`,
         "commit",
         "--only",
         "--allow-empty",
@@ -6068,8 +6075,9 @@ test("Manager explicit bootstrap confirms, checks Herdr through Pi, and creates 
   assert.equal(realFs.readFileSync(join(cwd, "untracked.txt"), "utf8"), "untracked data\n");
   assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "manager");
   assert.equal(
-    harness.invocations.filter(({ command, args }) => command === "git" && args[0] === "commit")
-      .length,
+    harness.invocations.filter(
+      ({ command, args }) => command === "git" && isManagerBootstrapCommit(args),
+    ).length,
     1,
   );
   assert.ok(
@@ -6575,8 +6583,9 @@ test("Manager bootstrap accepts a valid repository committed before its locked i
     "concurrent.txt",
   );
   assert.equal(
-    harness.invocations.filter(({ command, args }) => command === "git" && args[0] === "commit")
-      .length,
+    harness.invocations.filter(
+      ({ command, args }) => command === "git" && isManagerBootstrapCommit(args),
+    ).length,
     0,
   );
   assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "manager");
@@ -6658,8 +6667,9 @@ test("Manager bootstrap releases its lock after Git failure and retries once", a
   assert.equal(harness.git(["ls-tree", "-r", "--name-only", "HEAD"]).stdout, "");
   assert.equal(realFs.readFileSync(join(cwd, "keep.txt"), "utf8"), "not committed\n");
   assert.equal(
-    harness.invocations.filter(({ command, args }) => command === "git" && args[0] === "commit")
-      .length,
+    harness.invocations.filter(
+      ({ command, args }) => command === "git" && isManagerBootstrapCommit(args),
+    ).length,
     2,
   );
   assert.equal(realFs.existsSync(join(cwd, ".git", "herdsman-manager-bootstrap.lock")), false);
@@ -6771,8 +6781,9 @@ test("Manager bootstrap rejects and preserves a concurrent staged index", async 
   assert.equal(harness.git(["diff", "--cached", "--name-only"]).stdout.trim(), "staged.txt");
   assert.equal(realFs.readFileSync(join(cwd, "staged.txt"), "utf8"), "preserve staged file\n");
   assert.equal(
-    harness.invocations.filter(({ command, args }) => command === "git" && args[0] === "commit")
-      .length,
+    harness.invocations.filter(
+      ({ command, args }) => command === "git" && isManagerBootstrapCommit(args),
+    ).length,
     0,
   );
   assert.equal(realFs.existsSync(join(cwd, ".git", "herdsman-manager-bootstrap.lock")), false);
@@ -14416,7 +14427,10 @@ test("Chief targeted shutdown excludes an unrelated orphan assignment but blocks
     }),
   } as any);
   const stopManager = () =>
-    shutdown.execute(fakeContext(), { kind: "chief_manager", target: "manager-a" });
+    shutdown.execute(
+      { ...fakeContext(), hasUI: true },
+      { kind: "chief_target", target: "manager-a" },
+    );
   const blocked = await stopManager();
   assert.equal(blocked.status, "blocked");
   assert.ok(blocked.remaining.some((item) => item.session === orphan.lead));

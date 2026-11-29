@@ -92,10 +92,11 @@ integrate_branch
 
 Chief only:
 list_environment
-clone_repository
-start_manager
+prepare_repository
+open_workspace
+rename_workspace
+start_coordinator
 resume_manager
-start_lead
 stop_hierarchy
 ```
 

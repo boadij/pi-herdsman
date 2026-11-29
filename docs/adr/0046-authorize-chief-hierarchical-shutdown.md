@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted, with the Manager-only targeted scope partially superseded by the
+amendment below.
 
 ## Context
 
@@ -62,3 +63,17 @@ cross-profile authority boundaries remain in force.
   partial result rather than proof of absence.
 - Native Chief shutdown may be deferred by Pi until queued work and the active
   operation settle. Only the external runtime can confirm process exit.
+
+## Amendment: Target either kind of direct Coordinator report
+
+Chief can use the same verified child-first shutdown for a directly supervised
+ordinary Lead without stopping unrelated staff. This supersedes only the
+Manager-only restriction on individual target selection above.
+
+An existing staff ID selects one currently verified direct report: a Manager
+with its eligible supervised Lead subtrees, or an ordinary Lead with its own
+verified Agent tree. Chief cannot select a Manager-supervised Lead directly.
+The exact selected scope requires explicit human confirmation and is
+revalidated under admission protection before stopping execution. Chief remains
+running. The broader scopes, supervision and ownership boundaries, and
+persistent-state safeguards are unchanged.

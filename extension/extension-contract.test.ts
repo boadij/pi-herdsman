@@ -194,6 +194,8 @@ test("Chief rejects Agent admission after tree quiescence and through native shu
     },
   ];
   const context = fakeContext(entries);
+  context.hasUI = true;
+  context.ui.confirm = async () => true;
   const lockPath = delegationLockPathForTest(WORKSPACE, LEAD_SESSION_ID);
   let requested = false;
   let sawQuiescence = false;
@@ -527,12 +529,13 @@ function emptyPromptSections(): Record<string, string> {
 
 const CHIEF_PROJECT_TOOLS = [
   "list_environment",
-  "clone_repository",
-  "start_manager",
+  "prepare_repository",
+  "open_workspace",
+  "rename_workspace",
+  "start_coordinator",
   "resume_manager",
-  "start_lead",
   "stop_hierarchy",
-];
+] as const;
 
 const REGISTERED_ROLE_TOOLS = [
   "list_agents",
@@ -794,8 +797,10 @@ test("semantic coordination tools expose exact strict object contracts", () => {
     stop_lead: "stop lead",
     remove_worktree: "remove worktree",
     list_environment: "list environment",
-    clone_repository: "clone repository",
-    start_manager: "start Manager",
+    prepare_repository: "prepare repository",
+    open_workspace: "open workspace",
+    rename_workspace: "rename workspace",
+    start_coordinator: "start Coordinator",
     resume_manager: "resume Manager",
     stop_hierarchy: "stop hierarchy",
   };
@@ -825,6 +830,11 @@ test("semantic coordination tools expose exact strict object contracts", () => {
     "delegate_project",
     "resume_project",
     "merge_project",
+    "list_projects",
+    "clone_repository",
+    "start_manager",
+    "start_lead",
+    "close_workspace",
   ])
     assert.equal(tools.has(removed), false, `old callable remains: ${removed}`);
   for (const removed of ["staff_close", "staff_complete", "staff_discard"])
@@ -1027,18 +1037,18 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
   try {
     const context = fakeContext(entries) as any;
     const tools = new Map(chief.tools.map((tool) => [tool.name, tool]));
+    const validChiefArguments = {
+      list_environment: {},
+      prepare_repository: { source: "https://example.com/project" },
+      open_workspace: { path: "/project" },
+      rename_workspace: { workspace: "workspace-1", label: "Project" },
+      start_coordinator: { role: "lead", workspace: "workspace-1" },
+      resume_manager: { workspace: "workspace-1" },
+      stop_hierarchy: { scope: "staff" },
+    } satisfies Record<(typeof CHIEF_PROJECT_TOOLS)[number], object>;
     for (const name of CHIEF_PROJECT_TOOLS) {
       const tool = tools.get(name)!;
-      const args =
-        name === "clone_repository"
-          ? { url: "https://example.com/project" }
-          : name === "list_environment"
-            ? {}
-            : name === "start_lead"
-              ? { workspace: "workspace-1" }
-              : name === "stop_hierarchy"
-                ? { scope: "staff" }
-                : { repository: "/project" };
+      const args = validChiefArguments[name];
       assertPortableToolSchema(tool);
       assert.equal(tool.defaultActive, false);
       assert.equal(tool.executionMode, "sequential");
@@ -1048,7 +1058,8 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
         const outcome = await tool.execute("not-chief", args, undefined, undefined, context);
         assert.equal((outcome as any).details.status, "blocked");
         for (const invalid of [
-          { scope: "manager" },
+          { scope: "target" },
+          { scope: "manager", target: "manager:0123456789" },
           { scope: "staff", target: "manager:0123456789" },
         ]) {
           const rejected = await tool.execute(
@@ -1060,7 +1071,7 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
           );
           assert.match(
             (rejected as any).details.reason,
-            /manager scope requires exactly one verified staff target/,
+            /target scope requires exactly one verified staff target/,
           );
         }
       } else {
@@ -1079,6 +1090,19 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
       "message_staff",
       ...CHIEF_PROJECT_TOOLS,
     ]);
+    for (const [name, args, error] of [
+      ["prepare_repository", {}, /requires a source or destination/],
+      [
+        "start_coordinator",
+        { role: "manager", workspace: "workspace-1", message: "hi" },
+        /Only an ordinary Lead may receive an initial message/,
+      ],
+    ] as const) {
+      await assert.rejects(
+        tools.get(name)!.execute("invalid", args, undefined, undefined, context),
+        error,
+      );
+    }
     const prompt = await invokeBeforeAgentStart(chief, { systemPromptOptions: {} }, context);
     assert.match(prompt?.systemPrompt ?? "", /## Current environment/u);
     assert.match(prompt?.systemPrompt ?? "", /namespace"/u);
@@ -1192,7 +1216,7 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "lead-pane";
   const lead = fakePi({
-    activeTools: CHIEF_PROJECT_TOOLS,
+    activeTools: [...CHIEF_PROJECT_TOOLS],
     allTools: [...REGISTERED_ROLE_TOOLS, ...CHIEF_PROJECT_TOOLS.map((name) => ({ name }))],
   });
   registerExtension!(lead.pi as never);
@@ -1296,7 +1320,7 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
     assertPortableToolSchema(tool);
     if (tool.name === "read_evidence") continue;
     assert.equal(tool.executionMode, "sequential");
-    if (CHIEF_PROJECT_TOOLS.includes(tool.name)) continue; // Use Pi’s default rendering.
+    if (CHIEF_PROJECT_TOOLS.some((name) => name === tool.name)) continue; // Use Pi’s default rendering.
     assert.equal(typeof tool.renderCall, "function");
     assert.equal(typeof tool.renderResult, "function");
   }

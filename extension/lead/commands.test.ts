@@ -2144,6 +2144,7 @@ function shutdownFixture(role = "lead") {
     admission: () => lease,
     startupIntents: () => ({ complete: true, intents: [] }),
     managerLaunches: () => ({ complete: true, sessions: [] }),
+    resolveTarget: () => ({ role: "lead" as const, sessionId: "ordinary" }),
     controller: () => controller,
     project: () => ({
       persistStopClosures: async () => 0,
@@ -2187,6 +2188,7 @@ function shutdownFixture(role = "lead") {
   } as any);
   return {
     ctx,
+    hierarchyShutdown,
     summaries,
     notices,
     stopped,
@@ -2280,6 +2282,141 @@ test("Human shutdown uses session-lifetime cancellation and stops only the verif
     assert.deepEqual(env.stopped, role === "lead" ? [] : ["assigned", "ordinary"]);
     assert.equal(env.herdFinished(), role === "lead" ? 1 : 0);
     if (role !== "lead") assert.match(env.summaries[0]!, /Stopped 2 Leads/);
+  }
+});
+
+test("Chief targeted shutdown stops only an exact, confirmed direct Lead subtree", async (t) => {
+  const expected = {
+    direct: ["complete", undefined],
+    nested: ["blocked", /not a currently verified Chief direct report/],
+    noninteractive: ["blocked", /requires interactive confirmation/],
+    declined: ["blocked", /was not confirmed/],
+    replaced: ["blocked", /confirmed direct report changed/],
+    remains: ["partial", /unverified stop effects/i],
+  } as const;
+  for (const [scenario, [status, reason]] of Object.entries(expected)) {
+    await t.test(scenario, async () => {
+      const env = shutdownFixture("chief");
+      const ordinary = {
+        lead: "ordinary",
+        instanceId: "instance",
+        presenceClaimId: "claim",
+        workspaceId: WORKSPACE,
+        paneId: "pane",
+        tabId: "tab",
+      };
+      let confirmations = 0;
+      let admissions = 0;
+      env.host.admission = () => {
+        admissions++;
+        return { release() {} };
+      };
+      env.host.reports = async () => {
+        const visible = scenario === "remains" || !env.stopped.includes(ordinary.lead);
+        return [
+          {
+            role: "manager",
+            session: "manager",
+            leads: scenario === "nested" ? [{ ...ordinary, session: ordinary.lead }] : [],
+          },
+          { ...ordinary, role: "lead", lead: "unselected" },
+          ...(scenario !== "nested" && visible ? [{ ...ordinary, role: "lead" }] : []),
+        ];
+      };
+      env.controller.withQuiescedTree = async () => assert.fail("Chief's Agent tree was touched");
+      env.ctx.shutdown = () => assert.fail("Chief was asked to shut down");
+      env.ctx.hasUI = scenario !== "noninteractive";
+      env.ctx.ui.confirm = async (_title: string, summary: string) => {
+        assert.equal(admissions, 0);
+        confirmations++;
+        assert.match(summary, /lead:0000000000/);
+        if (scenario === "replaced") ordinary.presenceClaimId = "replacement";
+        return scenario !== "declined";
+      };
+      const outcome = await env.hierarchyShutdown.execute(
+        env.ctx,
+        { kind: "chief_target", target: "lead:0000000000" },
+        env.signal,
+      );
+      assert.equal(outcome.status, status, JSON.stringify(outcome));
+      if (reason) assert.match(outcome.reason ?? "", reason);
+      assert.equal(confirmations, ["nested", "noninteractive"].includes(scenario) ? 0 : 1);
+      assert.deepEqual(env.stopped, ["direct", "remains"].includes(scenario) ? ["ordinary"] : []);
+      if (scenario === "remains") {
+        assert.deepEqual(outcome.remaining, [
+          { role: "lead", session: "ordinary", reason: "Execution remains in the selected scope" },
+        ]);
+      }
+    });
+  }
+});
+
+test("Chief broad tool shutdown confirms staff identity before admission", async (t) => {
+  for (const kind of ["chief_descendants", "chief_all"] as const) {
+    const scenarios = ["confirmed", "headless", "declined", "new child", "replacement"] as const;
+    for (const scenario of scenarios) {
+      await t.test(`${kind}: ${scenario}`, async () => {
+        const env = shutdownFixture("chief");
+        let confirmations = 0;
+        let admissions = 0;
+        let ownedStops = 0;
+        let shutdowns = 0;
+        let expanded = false;
+        let instanceId = "original";
+        const placement = { workspaceId: WORKSPACE, paneId: "pane", tabId: "tab" };
+        env.host.reports = async () =>
+          env.stopped.includes("manager")
+            ? []
+            : [
+                {
+                  ...placement,
+                  role: "manager",
+                  session: "manager",
+                  instanceId,
+                  leads: expanded
+                    ? [{ ...placement, session: "incoming-lead", instanceId: "incoming" }]
+                    : [],
+                },
+              ];
+        env.host.admission = () => {
+          admissions++;
+          return { release() {} };
+        };
+        env.controller.stopOwnedAgentsForSession = async () => {
+          ownedStops++;
+          return { complete: true, summary: "Settled", closures: [] };
+        };
+        env.ctx.shutdown = () => shutdowns++;
+        env.ctx.hasUI = scenario !== "headless";
+        env.ctx.ui.confirm = async (title: string, summary: string) => {
+          assert.equal(title, "Stop supervised hierarchy?");
+          assert.match(summary, /Chief's owned Agent tree/);
+          assert.equal(summary.includes("request Chief shutdown"), kind === "chief_all");
+          assert.equal(admissions, 0);
+          assert.equal(env.hierarchyShutdown.blocksRootAgents(), false);
+          confirmations++;
+          if (scenario === "new child") expanded = true;
+          if (scenario === "replacement") instanceId = "replacement";
+          return scenario !== "declined";
+        };
+        const outcome = await env.hierarchyShutdown.execute(env.ctx, { kind }, env.signal);
+        const changed = scenario === "new child" || scenario === "replacement";
+        const success = scenario === "confirmed";
+        assert.equal(confirmations, scenario === "headless" ? 0 : 1);
+        assert.equal(admissions, changed || success ? 1 : 0);
+        assert.equal(
+          outcome.status,
+          success ? (kind === "chief_all" ? "shutdown_requested" : "complete") : "blocked",
+          JSON.stringify(outcome),
+        );
+        if (changed) assert.match(outcome.reason ?? "", /confirmed staff scope changed/);
+        assert.deepEqual(env.stopped, success ? ["manager"] : []);
+        assert.equal(ownedStops, success ? 1 : 0);
+        assert.equal(shutdowns, success && kind === "chief_all" ? 1 : 0);
+        assert.equal(env.aborted(), 0);
+        env.hierarchyShutdown.releasePendingAdmission();
+      });
+    }
   }
 });
 

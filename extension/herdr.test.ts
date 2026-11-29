@@ -7122,6 +7122,7 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
     "wrong workspace checkout",
     "occupied",
     "changed terminal",
+    "changed primary workspace",
     "foreground job",
     "authority lost",
     "uncertain",
@@ -7204,16 +7205,20 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               mutations.push(key);
               hasWorkspace = true;
               return response({ workspace: { workspace_id: workspaceId } });
+            case "workspace get":
+              assert.deepEqual(args.slice(2), [workspaceId]);
+              return response({ workspace: { workspace_id: workspaceId, worktree } });
             case "worktree list":
               assert.deepEqual(args.slice(2), ["--workspace", workspaceId]);
+              const changedPrimary = hasTab && scenario === "changed primary workspace";
               return response({
                 source: {
                   repo_key: commonDir,
                   repo_name: "project",
-                  source_workspace_id: workspaceId,
+                  source_workspace_id: changedPrimary ? "other-workspace" : workspaceId,
                   source_checkout_path: scenario === "wrong workspace checkout" ? commonDir : cwd,
                 },
-                worktrees: [],
+                worktrees: changedPrimary ? [{ open_workspace_id: workspaceId }] : [],
               });
             case "tab create":
               assert.equal(args[3], workspaceId);
@@ -7306,6 +7311,11 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
         session,
       });
       switch (scenario) {
+        case "changed primary workspace":
+          await assert.rejects(launching, /require an existing primary Git workspace/);
+          assert.equal(markerSeen, false);
+          assert.equal(startedArgs, undefined);
+          break;
         case "wrong session":
         case "changed terminal":
           await assert.rejects(

@@ -949,7 +949,10 @@ async function lockLifecycle(ctx: ExtensionContext, signal?: AbortSignal): Promi
   return lockLifecycleForWorkspace(workspace(ctx), signal);
 }
 
-async function lockLifecycleForWorkspace(id: string, signal?: AbortSignal): Promise<() => void> {
+export async function lockLifecycleForWorkspace(
+  id: string,
+  signal?: AbortSignal,
+): Promise<() => void> {
   // ponytail: serialize physical lifecycle mutations per workspace.
   // Split only if lifecycle throughput becomes a measured problem.
   const path = join(herdsmanTempRoot(), "locks", createHash("sha256").update(id).digest("hex"));
@@ -1749,6 +1752,7 @@ type PrimaryWorkspaceOptions = {
   assertCurrentAuthority: () => void | Promise<void>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  workspaceLabel?: string;
 };
 
 type ManagerPaneOptions = PrimaryWorkspaceOptions & {
@@ -1808,11 +1812,49 @@ async function verifyPrimaryRepository(pi: ExtensionAPI, options: PrimaryWorkspa
   return local.checkoutPath;
 }
 
-async function findPrimaryWorkspace(
+/** Verify a caller-selected workspace from its native Git association, not pane cwd. */
+export async function primaryWorkspaceRepository(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  workspaceId: string,
+  signal?: AbortSignal,
+  timeout?: number,
+) {
+  const { workspaces } = await herdrSessionSnapshot(pi, ctx, signal);
+  if (workspaces.filter((item) => item?.workspace_id === workspaceId).length !== 1)
+    throw new Error("Selected Herdr workspace is missing or ambiguous in the current profile");
+  const topology = await runHerdr(pi, ctx, ["worktree", "list", "--workspace", workspaceId], {
+    signal,
+    timeout,
+  });
+  const scope = worktreeGroupScopeFromTopology(workspaceId, topology);
+  const checkout = topology?.source?.source_checkout_path;
+  if (
+    scope.primaryWorkspaceId !== workspaceId ||
+    typeof checkout !== "string" ||
+    !isAbsolute(checkout)
+  )
+    throw new Error("Manager startup and recovery require an existing primary Git workspace");
+
+  // The workspace's native association, not a shell's current directory,
+  // selects the checkout. Git and any explicit membership must agree.
+  const repository = await localRepositoryScope(
+    pi,
+    { ...ctx, cwd: checkout },
+    workspaceId,
+    signal,
+    topology,
+  );
+  if (!repository.isPrimary || !sameDirectory(repository.checkoutPath, checkout))
+    throw new Error("Selected Herdr workspace is not the verified primary Git workspace");
+  return repository;
+}
+
+export async function findPrimaryWorkspace(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   options: PrimaryWorkspaceOptions,
-  deadline: number,
+  deadline = Date.now() + startupTimeoutBudget(options.timeoutMs).totalTimeout,
 ): Promise<string | undefined> {
   await options.assertCurrentAuthority();
   await verifyPrimaryRepository(pi, options);
@@ -1858,7 +1900,11 @@ async function findPrimaryWorkspace(
       error("start", "candidate workspace has conflicting repository identity");
     return true;
   });
-  if (candidates.length > 1) error("start", "duplicate primary workspaces for repository");
+  if (candidates.length > 1)
+    error(
+      "start",
+      `duplicate primary workspaces for repository: ${candidates.map((item) => JSON.stringify(item.workspace_id)).join(", ")}`,
+    );
   if (!candidates.length) return undefined;
   const workspaceId = candidates[0]!.workspace_id;
   if (
@@ -2050,7 +2096,7 @@ export async function prepareHerdrCoordinatorPane(
 
 /**
  * Reuse or create the verified primary workspace without focusing it or
- * preparing a Pi launch. The caller holds the repository startup lock.
+ * preparing a Pi launch. The caller serializes its lifecycle operation.
  */
 export async function ensurePrimaryWorkspace(
   pi: ExtensionAPI,
@@ -2071,7 +2117,14 @@ export async function ensurePrimaryWorkspace(
       const created = await runHerdr(
         pi,
         ctx,
-        ["workspace", "create", "--cwd", verifiedCheckout, "--no-focus"],
+        [
+          "workspace",
+          "create",
+          "--cwd",
+          verifiedCheckout,
+          "--no-focus",
+          ...(options.workspaceLabel === undefined ? [] : ["--label", options.workspaceLabel]),
+        ],
         { signal, timeout: startupCallTimeout(deadline) },
       );
       const id = created?.workspace?.workspace_id;
@@ -2143,7 +2196,17 @@ export async function startHerdrManagerInPane(
   )
     error("start", "prepared Manager pane does not match the selected repository");
   const verifyTarget = async (deadline: number) => {
-    if ((await findPrimaryWorkspace(pi, ctx, options, deadline)) !== pane.workspaceId)
+    const current = await primaryWorkspaceRepository(
+      pi,
+      ctx,
+      pane.workspaceId,
+      signal,
+      startupCallTimeout(deadline),
+    );
+    if (
+      !sameDirectory(current.checkoutPath, repository.checkoutPath) ||
+      !sameDirectory(current.canonicalRepoKey, repository.canonicalRepoKey)
+    )
       error("start", "prepared Manager primary workspace changed before launch");
     if (file !== undefined) {
       const header = statSync(file).isFile() ? readPiSessionHeaderIdentity(file) : undefined;

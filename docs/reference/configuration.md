@@ -89,7 +89,7 @@ An absent file means these defaults:
 | `projectsDirectory`                      |       `~/Projects` | safe absolute or home-relative path; global-only                              |
 | `peerCommunicationEnabled`               |               true | boolean; global-only                                                          |
 | `peerFederationEnabled`                  |               true | boolean; global-only                                                          |
-| `managerGitBootstrapWithoutConfirmation` |              false | boolean; global-only, skips confirmation only for explicit Manager start      |
+| `managerGitBootstrapWithoutConfirmation` |              false | boolean; global-only, skips Git confirmation for `/manager` only              |
 | `inlineAttachmentLimitBytes`             | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `mailboxPayloadLimitBytes`               | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `worktreeRemovalPreapprovedRepos`        |               `[]` | exact verified repository identities explicitly opted in by an active Manager |
@@ -186,10 +186,11 @@ working directory. An explicit `destination` specifies the clone path for that
 call instead, without changing the global setting.
 
 `managerGitBootstrapWithoutConfirmation` is a global-only preference, off by
-default. When enabled, it skips the confirmation for Git initialization only
-when Manager is started explicitly. Automatic startup and session restoration
-never initialize Git because of this preference. Existing files remain
-uncommitted and absent from new worktrees until separately committed.
+default. When enabled, it skips Git initialization confirmation only for the
+human `/manager` command. Chief repository initialization always requires
+explicit confirmation. Automatic startup and session restoration do not use
+this preference to initialize Git. Existing files remain uncommitted and
+absent from new worktrees until separately committed.
 
 The Settings menu places global and trusted-project choices within `Start Manager
 automatically` and `Finish Agents near context limit`. Choose `Use global setting`, On, or Off for

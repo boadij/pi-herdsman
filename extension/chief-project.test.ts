@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -18,12 +19,12 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createChiefProjectRuntime } from "./chief-project.ts";
+import { updateConfig } from "./config.ts";
 import { AGENT_COORDINATION_TOOLS, EXPECTED_COORDINATOR_LAUNCH_ENV } from "./agent-definitions.ts";
 import { fakeContext, PI_AGENT_ROOT } from "./support.ts";
 import {
   COORDINATOR_DEFINITION_ENTRY,
   claimManagerLease,
-  claimManagerStartupLock,
   getManagerStartIntent,
   managerDescriptorPath,
   readManagerDescriptorStatus,
@@ -37,160 +38,118 @@ test.before(() => {
   process.env.HERDR_SOCKET_PATH = join(PI_AGENT_ROOT, "test-herdr.sock");
 });
 
-test("Chief clone provisions only a verified primary workspace", async (t) => {
-  for (const scenario of [
-    "create",
-    "reuse",
-    "incomplete membership",
-    "checkout replaced",
-    "authority lost",
-    "startup locked",
-    "lost acknowledgement",
-    "unverified placement",
-  ]) {
-    await t.test(scenario, async (t) => {
-      const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chief-clone-")));
-      t.after(() => rmSync(root, { recursive: true, force: true }));
-      const repository = join(root, "project");
-      const canonicalRepoKey = join(repository, ".git");
-      const runtime = supervisionRuntime(join(root, "socket"));
-      const url = "https://example.test/owner/project.git";
-      const workspaceId = "project-workspace";
-      const retired = join(root, "retired");
-      let workspaceExists = scenario === "reuse" || scenario === "incomplete membership";
-      let checkoutReplaced = false;
-      let snapshotObserved = false;
-      let gitCheckedAfterSnapshot = false;
-      let authorityChecks = 0;
-      const mutations: string[] = [];
-      if (scenario === "startup locked") {
-        const lock = claimManagerStartupLock(runtime, canonicalRepoKey);
-        t.after(() => lock.release());
-      }
-      const chief = createChiefProjectRuntime(
-        {
-          exec: async (command: string, args: string[]) => {
-            const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
-            const response = (result: unknown) => ok(JSON.stringify({ id: 1, result }));
-            if (command === "git") {
-              if (args[0] === "clone") {
-                assert.deepEqual(args, ["clone", "--", url, repository]);
-                mutations.push("git clone");
-                mkdirSync(canonicalRepoKey);
-                return ok("");
-              }
-              assert.equal(args[0], "rev-parse");
-              if (snapshotObserved) gitCheckedAfterSnapshot = true;
-              if (checkoutReplaced)
-                return {
-                  code: 128,
-                  stdout: "",
-                  stderr: "not a git repository",
-                };
-              return ok(args.at(-1) === "--show-toplevel" ? repository : canonicalRepoKey);
-            }
-            switch (args.slice(0, 2).join(" ")) {
-              case "api snapshot":
-                snapshotObserved = true;
-                if (scenario === "checkout replaced" && !checkoutReplaced) {
-                  renameSync(repository, retired);
-                  mkdirSync(repository);
-                  checkoutReplaced = true;
-                }
-                return response({
-                  snapshot: {
-                    workspaces: workspaceExists
-                      ? [
-                          {
-                            workspace_id: workspaceId,
-                            worktree: scenario === "incomplete membership" ? {} : null,
-                          },
-                        ]
-                      : [],
-                    panes: workspaceExists ? [{ workspace_id: workspaceId, cwd: repository }] : [],
-                    agents: [],
-                  },
-                });
-              case "workspace create":
-                assert.deepEqual(args.slice(2), ["--cwd", repository, "--no-focus"]);
-                mutations.push("workspace create");
-                workspaceExists = true;
-                if (scenario === "lost acknowledgement")
-                  throw new Error("lost workspace acknowledgement");
-                return response({ workspace: { workspace_id: workspaceId } });
-              case "worktree list":
-                assert.deepEqual(args.slice(2), ["--workspace", workspaceId]);
-                return response({
-                  source: {
-                    repo_key: canonicalRepoKey,
-                    repo_name: "project",
-                    source_workspace_id: workspaceId,
-                    source_checkout_path: scenario === "unverified placement" ? root : repository,
-                  },
-                  worktrees: [],
-                });
-              default:
-                assert.fail(`Unexpected command: ${command} ${args.join(" ")}`);
-            }
-          },
-        } as unknown as ExtensionAPI,
-        {
-          assertChief: async () => {
-            if (++authorityChecks === 3 && scenario === "authority lost") {
-              assert.ok(gitCheckedAfterSnapshot);
-              throw new Error("Chief authority lost");
-            }
-          },
-          remoteIdentity: async () => undefined,
-          runtime: () => runtime,
-          build: { version: "test", sha256: "a".repeat(64) },
-          extensionPath: "/extension.ts",
-        },
-      );
-      const result = await chief.clone(url, repository, fakeContext());
-      assert.ok("repository" in result);
-      assert.equal(result.repository, repository);
-      assert.ok(
-        statSync(checkoutReplaced ? join(retired, ".git") : canonicalRepoKey).isDirectory(),
-      );
-      assert.deepEqual(
-        mutations,
-        ["create", "lost acknowledgement", "unverified placement"].includes(scenario)
-          ? ["git clone", "workspace create"]
-          : ["git clone"],
-      );
-      switch (scenario) {
-        case "create":
-        case "reuse":
-          assert.deepEqual(result, {
-            status: "cloned",
-            repository,
-            workspaceId,
-          });
-          break;
-        default:
-          assert.equal(result.status, "partial_failure");
-          if (scenario === "unverified placement") {
-            assert.equal(result.stage, "workspace_verify");
-            assert.deepEqual(result.placement, { workspaceId });
-          } else if (scenario === "lost acknowledgement") {
-            assert.equal(result.stage, "workspace_create");
-            assert.match(result.reason, /lost workspace acknowledgement/);
-            assert.equal(result.placement?.workspaceId, undefined);
-          } else if (scenario === "incomplete membership") {
-            assert.match(result.reason, /conflicting repository identity/);
-          } else if (scenario === "checkout replaced") {
-            assert.match(result.reason, /Git local repository identity is unavailable/);
-          } else {
-            assert.match(result.reason, /authority lost|startup lock is in progress/i);
-          }
-      }
+test("Chief prepares Git independently and preserves existing files and repositories", async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chief-prepare-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const hooks = join(root, "hooks");
+  mkdirSync(hooks);
+  writeFileSync(
+    join(hooks, "pre-commit"),
+    "#!/bin/sh\nprintf ran > hook-ran\ngit add -- keep.txt\n",
+    { mode: 0o755 },
+  );
+  const git = (args: string[], cwd: string) => {
+    const result = spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.hooksPath",
+        GIT_CONFIG_VALUE_0: hooks,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.test",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.test",
+      },
     });
+    return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  };
+  let authorizations = 0;
+  let confirmations = 0;
+  const ctx = fakeContext();
+  ctx.hasUI = true;
+  ctx.ui.confirm = async () => {
+    confirmations++;
+    return true;
+  };
+  const source = "https://example.test/owner/project.git";
+  const cloned = join(root, "clone");
+  const chief = createChiefProjectRuntime(
+    {
+      exec: async (command: string, args: string[], { cwd }: { cwd: string }) => {
+        assert.equal(command, "git", "repository preparation must not call Herdr");
+        if (args[0] === "clone") {
+          assert.deepEqual(args, ["clone", "--", source, cloned]);
+          return git(["init", "--initial-branch=main"], cloned);
+        }
+        return git(args, cwd);
+      },
+    } as unknown as ExtensionAPI,
+    {
+      assertChief: async () => {
+        authorizations++;
+      },
+      remoteIdentity: async () => undefined,
+      runtime: () => assert.fail("repository preparation must not require runtime state"),
+      build: { version: "test", sha256: "a".repeat(64) },
+      extensionPath: "/extension.ts",
+    },
+  );
+  const existing = join(root, "existing");
+  mkdirSync(existing);
+  writeFileSync(join(existing, "keep.txt"), "untouched");
+  for (const destination of [existing, join(root, "new", "project")]) {
+    assert.deepEqual(await chief.prepareRepository({ destination }, ctx), {
+      status: "prepared",
+      repository: destination,
+    });
+    assert.equal(git(["ls-tree", "-r", "HEAD"], destination).stdout, "");
+    assert.equal(git(["rev-list", "--count", "HEAD"], destination).stdout.trim(), "1");
   }
+  assert.equal(existsSync(join(existing, "hook-ran")), false);
+  assert.equal(readFileSync(join(existing, "keep.txt"), "utf8"), "untouched");
+  assert.equal(git(["ls-files"], existing).stdout, "");
+  assert.equal(confirmations, 2);
+
+  assert.deepEqual(await chief.prepareRepository({ source, destination: cloned }, ctx), {
+    status: "prepared",
+    repository: cloned,
+  });
+  assert.deepEqual(await chief.prepareRepository({ destination: cloned }, ctx), {
+    status: "prepared",
+    repository: cloned,
+  });
+  assert.equal(git(["rev-parse", "--verify", "HEAD"], cloned).code, 128);
+  const nested = join(existing, "nested", "project");
+  await assert.rejects(chief.prepareRepository({ destination: nested }, ctx), /enclosing Git/);
+  assert.equal(existsSync(dirname(nested)), false);
+  assert.equal(confirmations, 2);
+  assert.ok(authorizations >= 4);
+
+  const concurrent = join(root, "concurrent");
+  mkdirSync(concurrent);
+  ctx.ui.confirm = async () => {
+    assert.equal(git(["init", "--initial-branch=main"], concurrent).code, 0);
+    return true;
+  };
+  assert.deepEqual(await chief.prepareRepository({ destination: concurrent }, ctx), {
+    status: "prepared",
+    repository: concurrent,
+  });
+  assert.equal(git(["rev-parse", "--verify", "HEAD"], concurrent).code, 128);
 });
 
-test("Chief Git approval cannot transfer to a replacement directory", async (t) => {
-  for (const change of ["existing", "missing ancestor", "missing symlink", "declined"] as const) {
+test("Chief Git initialization requires approval for the exact target despite Manager opt-in", async (t) => {
+  updateConfig("managerGitBootstrapWithoutConfirmation", true);
+  t.after(() => updateConfig("managerGitBootstrapWithoutConfirmation", undefined));
+  for (const change of [
+    "existing",
+    "missing ancestor",
+    "missing symlink",
+    "declined",
+    "headless",
+  ] as const) {
     await t.test(change, async (t) => {
       const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chief-approval-")));
       t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -202,7 +161,7 @@ test("Chief Git approval cannot transfer to a replacement directory", async (t) 
       const target = change === "existing" ? anchor : join(anchor, "missing", "project");
       let confirmations = 0;
       const context = fakeContext();
-      context.hasUI = true;
+      context.hasUI = change !== "headless";
       context.ui.confirm = async (_title, message) => {
         confirmations++;
         assert.ok(message.includes(target));
@@ -230,20 +189,18 @@ test("Chief Git approval cannot transfer to a replacement directory", async (t) 
           extensionPath: "/extension.ts",
         },
       );
-      const start = () => chief.start(target, undefined, context);
-      if (change === "declined") {
-        assert.deepEqual(await start(), {
+      const prepare = () => chief.prepareRepository({ destination: target }, context);
+      if (change === "headless") {
+        await assert.rejects(prepare(), /requires interactive confirmation/);
+      } else if (change === "declined") {
+        assert.deepEqual(await prepare(), {
           status: "cancelled",
           repository: target,
         });
-      } else if (change === "existing") {
-        const result = await start();
-        assert.equal(result.status, "partial_failure");
-        assert.ok("reason" in result && /changed/.test(result.reason));
       } else {
-        await assert.rejects(start(), /changed|symlink/);
+        await assert.rejects(prepare(), /changed|symlink/);
       }
-      assert.equal(confirmations, 1);
+      assert.equal(confirmations, change === "headless" ? 0 : 1);
       for (const path of [anchor, retired, replacement])
         assert.equal(existsSync(join(path, ".git")), false);
       if (change !== "existing") assert.equal(existsSync(dirname(target)), false);
@@ -254,12 +211,20 @@ test("Chief Git approval cannot transfer to a replacement directory", async (t) 
 test("Chief lifecycle uses one exact Pi conversation and preserves uncertain startup", async (t) => {
   for (const scenario of [
     "lifecycle",
+    "subdirectory pane",
+    "mixed pane directories",
+    "unrelated workspace pane at checkout root",
     "clone from running project",
     "clone origin mismatch",
     "uncertain",
     "uncertain resume",
     "safe refusal",
     "missing integration",
+    "missing workspace",
+    "ambiguous workspace",
+    "conflicting Git topology",
+    "linked workspace",
+    "non-Git workspace",
     "denied",
     "optional",
     "pending",
@@ -296,8 +261,13 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const origin = "https://example.test/owner/project.git";
       const gitDirectory = join(root, "project", ".git");
       if (!cloneFromCheckout) mkdirSync(gitDirectory, { recursive: true });
+      const unrelated = scenario === "unrelated workspace pane at checkout root";
+      if (scenario === "linked workspace" || unrelated) mkdirSync(sourceKey, { recursive: true });
       const repository = dirname(gitDirectory);
       const canonicalRepoKey = gitDirectory;
+      const nativeOnly = scenario === "subdirectory pane" || scenario === "mixed pane directories";
+      const subdirectory = join(repository, "src");
+      if (nativeOnly) mkdirSync(subdirectory);
       const runtime = supervisionRuntime(join(root, "socket"));
       let currentRuntime = runtime;
       const build = { version: "test", sha256: "a".repeat(64) };
@@ -315,7 +285,6 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       });
       let tabCreated = false;
       let launchConfiguration: string | undefined;
-      let workspaceCreated = !cloneFromCheckout;
       const cloneCalls: string[] = [];
       const placementCalls: string[] = [];
       let denyChief = false;
@@ -333,11 +302,14 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       let lostAcknowledgement = false;
       const workspace = {
         workspace_id: "manager-workspace",
-        worktree: {
-          checkout_path: repository,
-          is_linked_worktree: false,
-          repo_key: canonicalRepoKey,
-        },
+        worktree:
+          scenario === "non-Git workspace" || nativeOnly
+            ? null
+            : {
+                checkout_path: repository,
+                is_linked_worktree: scenario === "linked workspace",
+                repo_key: scenario === "linked workspace" ? sourceKey : canonicalRepoKey,
+              },
       };
       const pane = {
         pane_id: "manager-pane",
@@ -346,6 +318,31 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         terminal_id: "manager-terminal",
         cwd: repository,
       };
+      const unrelatedWorkspace = { workspace_id: "unrelated-workspace" };
+      const unrelatedPane = {
+        ...pane,
+        workspace_id: unrelatedWorkspace.workspace_id,
+        pane_id: "unrelated-pane",
+        tab_id: "unrelated-tab",
+      };
+      const existingPanes: (typeof pane)[] = [];
+      if (nativeOnly) {
+        existingPanes.push({
+          ...pane,
+          pane_id: "shell-pane",
+          tab_id: "shell-tab",
+          cwd: subdirectory,
+        });
+        if (scenario === "mixed pane directories")
+          existingPanes.push({
+            ...pane,
+            pane_id: "other-shell-pane",
+            tab_id: "other-shell-tab",
+            cwd: root,
+          });
+      }
+      if (unrelated) existingPanes.push(unrelatedPane);
+      if (scenario === "non-Git workspace") existingPanes.push(pane);
       function activate(piSessionId: string, piSessionFile?: string) {
         manager = claimManagerLease(
           {
@@ -393,8 +390,20 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             const cwd = options?.cwd;
             let stdout = "";
             if (args[0] === "rev-parse") {
-              assert.ok(cwd === repository || (cloneFromCheckout && cwd === sourceCheckout));
-              stdout = args.at(-1) === "--show-toplevel" ? cwd : join(cwd, ".git");
+              if (scenario === "non-Git workspace")
+                return { code: 128, stdout: "", stderr: "not a git repository" };
+              assert.ok(
+                cwd === repository ||
+                  cwd === subdirectory ||
+                  (cloneFromCheckout && cwd === sourceCheckout),
+              );
+              const checkout = cwd === subdirectory ? repository : cwd;
+              stdout =
+                args.at(-1) === "--show-toplevel"
+                  ? checkout
+                  : scenario === "linked workspace" && args.at(-1) === "--git-common-dir"
+                    ? sourceKey
+                    : join(checkout, ".git");
             } else {
               assert.ok(cloneFromCheckout);
               if (args[0] === "remote" && args[1] === "get-url") {
@@ -445,30 +454,56 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               return response({
                 snapshot: {
                   agents: [],
-                  panes: [],
+                  panes: tabCreated ? [...existingPanes, pane] : existingPanes,
                   workspaces:
-                    scenario === "missing integration" || !workspaceCreated ? [] : [workspace],
+                    scenario === "missing workspace" || cloneFromCheckout
+                      ? []
+                      : scenario === "ambiguous workspace"
+                        ? [workspace, workspace]
+                        : unrelated
+                          ? [workspace, unrelatedWorkspace]
+                          : [workspace],
                 },
               });
-            case "workspace create":
-              assert.ok(cloneFromCheckout && !workspaceCreated);
-              assert.deepEqual(args.slice(2), ["--cwd", repository, "--no-focus"]);
-              assert.ok(statSync(canonicalRepoKey).isDirectory());
-              workspaceCreated = true;
-              return response({ workspace });
             case "workspace get":
               return response({ workspace });
             case "worktree list":
+              if (args[3] === unrelatedWorkspace.workspace_id)
+                return response({
+                  source: {
+                    repo_key: sourceKey,
+                    repo_name: "source",
+                    source_workspace_id: unrelatedWorkspace.workspace_id,
+                    source_checkout_path: sourceCheckout,
+                  },
+                  worktrees: [],
+                });
+              if (scenario === "non-Git workspace")
+                return {
+                  code: 1,
+                  stdout: JSON.stringify({
+                    error: {
+                      code: "not_git_worktree",
+                      message: "Herdr worktree actions require a workspace inside a Git work tree",
+                    },
+                  }),
+                  stderr: "",
+                };
               return response({
                 source: {
-                  repo_key: canonicalRepoKey,
+                  repo_key: scenario === "conflicting Git topology" ? root : canonicalRepoKey,
                   repo_name: "project",
-                  source_workspace_id: workspace.workspace_id,
+                  source_workspace_id:
+                    scenario === "linked workspace" ? "primary" : workspace.workspace_id,
                   source_checkout_path: repository,
                 },
-                worktrees: [],
+                worktrees:
+                  scenario === "linked workspace"
+                    ? [{ open_workspace_id: workspace.workspace_id }]
+                    : [],
               });
             case "tab create":
+              assert.equal(args[args.indexOf("--cwd") + 1], repository);
               assert.equal(args[args.indexOf("--env") + 1], `PI_CODING_AGENT_DIR=${agentDir}`);
               launchConfiguration = args
                 .find((arg) => arg.startsWith(`${EXPECTED_COORDINATOR_LAUNCH_ENV}=`))
@@ -637,18 +672,25 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const ctx = fakeContext();
       if (scenario === "named") {
         await assert.rejects(
-          chief.startLead("workspace", "managed-lead", undefined, ctx),
+          chief.startCoordinator(
+            { role: "lead", workspace: "workspace", definition: "managed-lead" },
+            ctx,
+          ),
           /managed-lead is reserved for assigned Leads/,
         );
         assert.deepEqual(placementCalls, []);
         assert.deepEqual(remainingIntents(), []);
       }
       const start = () =>
-        scenario === "named"
-          ? chief.startNamed(repository, undefined, "custom-manager", ctx)
-          : cloneFromCheckout
-            ? chief.start(sourceCheckout, repository, ctx)
-            : chief.start(repository, undefined, ctx);
+        chief.startCoordinator(
+          {
+            role: "manager",
+            workspace: workspace.workspace_id,
+            ...(scenario === "named" ? { definition: "custom-manager" } : {}),
+          },
+          ctx,
+        );
+      const resume = () => chief.resumeManager({ workspace: workspace.workspace_id }, ctx);
       if (cloneFromCheckout) {
         mkdirSync(sourceKey, { recursive: true });
         const sourceFile = join(sourceCheckout, "uncommitted.txt");
@@ -666,7 +708,9 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           },
           runtime,
         );
-        const result = await start();
+        const prepare = () =>
+          chief.prepareRepository({ source: sourceCheckout, destination: repository }, ctx);
+        const result = await prepare();
         assert.deepEqual(cloneCalls, [
           "read origin",
           "git clone",
@@ -683,23 +727,16 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           return;
         }
         assert.deepEqual(result, {
-          status: "started",
+          status: "prepared",
           repository,
-          definition: "manager",
         });
-        const expectedPlacement = ["workspace create", "tab create", "agent start"];
-        assert.deepEqual(placementCalls, expectedPlacement);
-        assert.equal(launches, 1);
-        const destination = readManagerDescriptorStatus(runtime, canonicalRepoKey);
-        assert.ok(destination?.live);
-        assert.equal(destination.descriptor.canonicalRepoKey, canonicalRepoKey);
-        assert.equal(destination.descriptor.workspaceId, workspace.workspace_id);
-        assert.equal(destination.descriptor.piSessionId, id);
-        assert.notEqual(destination.descriptor.piSessionId, sourceManager.descriptor.piSessionId);
+        assert.deepEqual(placementCalls, []);
+        assert.equal(launches, 0);
+        assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
 
         const destinationFile = join(repository, "keep.txt");
         writeFileSync(destinationFile, "existing destination");
-        await assert.rejects(start(), /Clone destination already exists/);
+        await assert.rejects(prepare(), /Clone destination already exists/);
         assert.deepEqual(cloneCalls, [
           "read origin",
           "git clone",
@@ -707,7 +744,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           "verify origin",
           "read origin",
         ]);
-        assert.deepEqual(placementCalls, expectedPlacement);
+        assert.deepEqual(placementCalls, []);
         assert.equal(readFileSync(destinationFile, "utf8"), "existing destination");
         assert.equal(statSync(sourceCheckout).ino, sourceStat.ino);
         assert.equal(readFileSync(sourceFile, "utf8"), "source-only changes");
@@ -715,6 +752,26 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         const source = readManagerDescriptorStatus(runtime, sourceKey);
         assert.ok(source?.live);
         assert.deepEqual(source.descriptor, sourceManager.descriptor);
+        return;
+      }
+      if (
+        scenario === "missing workspace" ||
+        scenario === "ambiguous workspace" ||
+        scenario === "conflicting Git topology" ||
+        scenario === "linked workspace" ||
+        scenario === "non-Git workspace"
+      ) {
+        const reason =
+          scenario === "missing workspace" || scenario === "ambiguous workspace"
+            ? /missing or ambiguous/
+            : scenario === "conflicting Git topology"
+              ? /Herdr repository does not match/
+              : scenario === "non-Git workspace"
+                ? /require a workspace inside a Git work tree/
+                : /existing primary Git workspace/;
+        await assert.rejects(start(), reason);
+        await assert.rejects(resume(), reason);
+        assert.deepEqual(placementCalls, []);
         return;
       }
       if (scenario === "missing integration") {
@@ -728,14 +785,13 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           status: "already_running",
           repository,
         });
-        const result = await chief.resume(repository, ctx);
+        const result = await resume();
         assert.equal(result.status, "partial_failure");
         assert.ok("stage" in result && result.stage === "recovery");
         assert.equal(launches, 0);
         assert.equal(tabCreated, false);
         return;
       }
-      const resume = () => chief.resume(repository, ctx);
       if (scenario === "uncertain resume") {
         const saved = SessionManager.create(repository);
         file = saved.getSessionFile()!;
@@ -764,7 +820,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.deepEqual(remainingIntents(), []);
         return;
       }
-      assert.equal(launches, 1);
+      assert.equal(launches, 1, JSON.stringify(first));
       if (scenario === "safe refusal") {
         assert.equal(first.status, "partial_failure");
         assert.equal(existsSync(guardPath), false);
@@ -893,7 +949,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         ...recovery,
         piSessionId: randomUUID(),
       });
-      for (const operation of [start, () => chief.resume(repository, ctx)]) {
+      for (const operation of [start, resume]) {
         const result = await operation();
         assert.equal(result.status, "partial_failure");
         assert.ok("stage" in result);
@@ -917,12 +973,13 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       });
       assert.equal(readFileSync(file, "utf8"), expectedHistoryAtLaunch);
       if (scenario === "named") writeNamedDefinition("tools: []\nagents: []");
-      assert.deepEqual(await chief.resume(repository, ctx), {
+      assert.deepEqual(await resume(), {
         status: "resumed",
         repository,
         definition: scenario === "named" ? "custom-manager" : "manager",
       });
       assert.equal(launches, 2);
+      assert.ok(!placementCalls.includes("workspace create"));
       assert.equal(existsSync(guardPath), false);
       assert.deepEqual(remainingIntents(), []);
       assert.equal(readFileSync(file, "utf8"), history);

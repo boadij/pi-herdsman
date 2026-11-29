@@ -1373,7 +1373,7 @@ export function decide(model, context) {
       return fauxAssistantMessage("CHIEF_MANAGER_SMOKE_STARTUP");
     }
     const request = prompt.match(
-      /^CHIEF_MANAGER_SMOKE \d+ (clone_repository|list_environment|list_staff|start_lead|start_manager|resume_manager|stop_hierarchy) (\{.*\})$/u,
+      /^CHIEF_MANAGER_SMOKE \d+ (prepare_repository|open_workspace|rename_workspace|list_environment|list_staff|start_coordinator|resume_manager|stop_hierarchy) (\{.*\})$/u,
     );
     if (request) {
       const systemPrompt = getCurrentSystemPrompt(messages);
