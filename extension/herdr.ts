@@ -949,7 +949,10 @@ async function lockLifecycle(ctx: ExtensionContext, signal?: AbortSignal): Promi
   return lockLifecycleForWorkspace(workspace(ctx), signal);
 }
 
-async function lockLifecycleForWorkspace(id: string, signal?: AbortSignal): Promise<() => void> {
+export async function lockLifecycleForWorkspace(
+  id: string,
+  signal?: AbortSignal,
+): Promise<() => void> {
   // ponytail: serialize physical lifecycle mutations per workspace.
   // Split only if lifecycle throughput becomes a measured problem.
   const path = join(herdsmanTempRoot(), "locks", createHash("sha256").update(id).digest("hex"));
@@ -1749,6 +1752,7 @@ type PrimaryWorkspaceOptions = {
   assertCurrentAuthority: () => void | Promise<void>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  workspaceLabel?: string;
 };
 
 type ManagerPaneOptions = PrimaryWorkspaceOptions & {
@@ -1808,11 +1812,11 @@ async function verifyPrimaryRepository(pi: ExtensionAPI, options: PrimaryWorkspa
   return local.checkoutPath;
 }
 
-async function findPrimaryWorkspace(
+export async function findPrimaryWorkspace(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   options: PrimaryWorkspaceOptions,
-  deadline: number,
+  deadline = Date.now() + startupTimeoutBudget(options.timeoutMs).totalTimeout,
 ): Promise<string | undefined> {
   await options.assertCurrentAuthority();
   await verifyPrimaryRepository(pi, options);
@@ -1858,7 +1862,11 @@ async function findPrimaryWorkspace(
       error("start", "candidate workspace has conflicting repository identity");
     return true;
   });
-  if (candidates.length > 1) error("start", "duplicate primary workspaces for repository");
+  if (candidates.length > 1)
+    error(
+      "start",
+      `duplicate primary workspaces for repository: ${candidates.map((item) => JSON.stringify(item.workspace_id)).join(", ")}`,
+    );
   if (!candidates.length) return undefined;
   const workspaceId = candidates[0]!.workspace_id;
   if (
@@ -2050,7 +2058,7 @@ export async function prepareHerdrCoordinatorPane(
 
 /**
  * Reuse or create the verified primary workspace without focusing it or
- * preparing a Pi launch. The caller holds the repository startup lock.
+ * preparing a Pi launch. The caller serializes its lifecycle operation.
  */
 export async function ensurePrimaryWorkspace(
   pi: ExtensionAPI,
@@ -2071,7 +2079,14 @@ export async function ensurePrimaryWorkspace(
       const created = await runHerdr(
         pi,
         ctx,
-        ["workspace", "create", "--cwd", verifiedCheckout, "--no-focus"],
+        [
+          "workspace",
+          "create",
+          "--cwd",
+          verifiedCheckout,
+          "--no-focus",
+          ...(options.workspaceLabel === undefined ? [] : ["--label", options.workspaceLabel]),
+        ],
         { signal, timeout: startupCallTimeout(deadline) },
       );
       const id = created?.workspace?.workspace_id;

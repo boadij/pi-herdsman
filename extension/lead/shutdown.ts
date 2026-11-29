@@ -27,7 +27,7 @@ type Identity = {
 type Request =
   | { kind: "human_descendants" }
   | { kind: "chief_descendants" }
-  | { kind: "chief_manager"; target: string }
+  | { kind: "chief_target"; target: string }
   | { kind: "chief_all" };
 export type ShutdownIssue = { role: string; session: string; reason: string };
 type AgentOutcome = {
@@ -91,6 +91,37 @@ const sameTarget = (a: CoordinatorStopTarget, b: CoordinatorStopTarget) =>
   a.workspaceId === b.workspaceId &&
   a.paneId === b.paneId &&
   a.tabId === b.tabId;
+
+// Compare execution identity and supervision, not presentation fields such as status or labels.
+function coordinatorScope(reports: readonly Staff[]): string {
+  return JSON.stringify(
+    reports
+      .map((report) =>
+        JSON.stringify(
+          report.role === "lead"
+            ? [
+                exactTarget("lead", report.lead, report),
+                report.presenceClaimId,
+                report.relationship,
+                report.branch,
+              ]
+            : [
+                exactTarget("manager", report.session, report),
+                (report.leads ?? [])
+                  .map((child) =>
+                    JSON.stringify([
+                      exactTarget("lead", child.session, child),
+                      child.presenceClaimId,
+                      child.branch,
+                    ]),
+                  )
+                  .sort(),
+              ],
+        ),
+      )
+      .sort(),
+  );
+}
 
 export function createHierarchyShutdown(host: Host) {
   let active = false;
@@ -238,7 +269,8 @@ export function createHierarchyShutdown(host: Host) {
       );
     if (active || pending) return incomplete("Hierarchy shutdown is already in progress");
     active = true;
-    rootBlocked = request.kind !== "chief_manager";
+    const broad = request.kind === "chief_descendants" || request.kind === "chief_all";
+    rootBlocked = request.kind === "human_descendants";
     let admission: Admission | undefined;
     let attempted = false;
     function releaseAdmission() {
@@ -261,6 +293,85 @@ export function createHierarchyShutdown(host: Host) {
       const identity = await authorize(ctx, request, expected);
       const verify = () => authorize(ctx, request, identity);
       if (request.kind === "human_descendants" && !verifyEmpty) original.abort?.();
+      const selected =
+        request.kind === "chief_target" ? host.resolveTarget(ctx, request.target) : undefined;
+      const matchesSelected = (report: Staff) =>
+        report.role === selected?.role &&
+        (report.role === "manager" ? report.session : report.lead) === selected.sessionId;
+      let confirmed:
+        | {
+            target: CoordinatorStopTarget;
+            presenceClaimId?: string;
+            children?: Array<{ target: CoordinatorStopTarget; presenceClaimId?: string }>;
+          }
+        | undefined;
+      let confirmedScope: string | undefined;
+      if (broad || selected) {
+        if (!ctx.hasUI)
+          return incomplete(
+            selected
+              ? "Targeted shutdown requires interactive confirmation"
+              : "Hierarchy shutdown requires interactive confirmation",
+          );
+        const preview = await inventory(ctx, identity);
+        if (preview.unresolved.length) {
+          remaining.push(...preview.unresolved);
+          return incomplete("Supervision discovery is incomplete; no descendant was stopped");
+        }
+        let confirmation: string;
+        if (request.kind === "chief_target") {
+          const matches = preview.reports.filter(matchesSelected);
+          const report = matches[0];
+          if (matches.length !== 1 || !report || !selected)
+            return incomplete("Target is not a currently verified Chief direct report");
+          confirmed = {
+            target: exactTarget(report.role, selected.sessionId, report),
+            presenceClaimId: report.role === "lead" ? report.presenceClaimId : undefined,
+            children:
+              report.role === "manager"
+                ? (report.leads ?? []).map((child) => ({
+                    target: exactTarget("lead", child.session, child),
+                    presenceClaimId: child.presenceClaimId,
+                  }))
+                : undefined,
+          };
+          confirmation =
+            `Stop ${report.role === "manager" ? "Manager" : "Lead"} ${JSON.stringify(request.target)}` +
+            (confirmed.children?.length
+              ? ` and its ${confirmed.children.length} supervised Lead(s)`
+              : "") +
+            ", including their owned Agents?";
+        } else {
+          confirmedScope = coordinatorScope(preview.reports);
+          const count = preview.reports.reduce(
+            (n, report) => n + 1 + (report.role === "manager" ? (report.leads?.length ?? 0) : 0),
+            0,
+          );
+          confirmation =
+            (request.kind === "chief_all"
+              ? "Stop all Chief-supervised staff and then request Chief shutdown?"
+              : "Stop all Chief-supervised staff while keeping Chief open?") +
+            ` This includes ${count} Coordinator(s), their owned Agent trees, and Chief's owned Agent tree.`;
+        }
+        if (
+          !(await ctx.ui.confirm(
+            "Stop supervised hierarchy?",
+            confirmation + " Active work or pending results may be discarded.",
+            { signal },
+          ))
+        )
+          return incomplete(
+            selected
+              ? "Targeted shutdown was not confirmed"
+              : "Hierarchy shutdown was not confirmed",
+          );
+        if (broad) rootBlocked = true;
+        if (request.kind === "chief_target" && selected) {
+          const binding = host.resolveTarget(ctx, request.target);
+          if (binding.role !== selected.role || binding.sessionId !== selected.sessionId)
+            return incomplete("The confirmed staff target binding changed; rediscover the target");
+        }
+      }
       if (identity.role !== "lead") admission = host.admission();
       await verify();
       const initial = await inventory(ctx, identity);
@@ -268,6 +379,8 @@ export function createHierarchyShutdown(host: Host) {
         remaining.push(...initial.unresolved);
         return incomplete("Supervision discovery is incomplete; no descendant was stopped");
       }
+      if (confirmedScope !== undefined && coordinatorScope(initial.reports) !== confirmedScope)
+        return incomplete("The confirmed staff scope changed; review the current hierarchy");
       const root = host.controller();
       const ownTree = async () => {
         const workspace = root.workspaceId();
@@ -359,18 +472,18 @@ export function createHierarchyShutdown(host: Host) {
       };
       const failTarget = (role: string, session: string, error: unknown) =>
         remaining.push({ role, session, reason: String(error) });
-      const selected =
-        request.kind === "chief_manager" ? host.resolveTarget(ctx, request.target) : undefined;
-      const reports = selected
-        ? initial.reports.filter(
-            (report) =>
-              selected.role === "manager" &&
-              report.role === "manager" &&
-              report.session === selected.sessionId,
-          )
-        : initial.reports;
-      if (selected && !reports.length)
-        return incomplete("Target is not a currently verified Chief-supervised Manager");
+      const reports = selected ? initial.reports.filter(matchesSelected) : initial.reports;
+      if (selected) {
+        const [report] = reports;
+        if (
+          reports.length !== 1 ||
+          !report ||
+          !confirmed ||
+          !sameTarget(confirmed.target, exactTarget(report.role, selected.sessionId, report)) ||
+          (report.role === "lead" && report.presenceClaimId !== confirmed.presenceClaimId)
+        )
+          return incomplete("The confirmed direct report changed; rediscover the target");
+      }
       for (const report of reports) {
         if (report.role === "lead") {
           try {
@@ -415,7 +528,23 @@ export function createHierarchyShutdown(host: Host) {
               throw new Error("Manager is no longer a verified direct report");
             return match;
           };
-          const children = (await manager()).leads ?? [];
+          // For a broad tool request, only traverse children in the revalidated scope.
+          const children = (broad ? report : await manager()).leads ?? [];
+          const confirmedChildren = confirmed?.children;
+          if (
+            confirmedChildren &&
+            (children.length !== confirmedChildren.length ||
+              confirmedChildren.some(
+                ({ target, presenceClaimId }) =>
+                  children.filter(
+                    (child) =>
+                      child.session === target.sessionId &&
+                      child.presenceClaimId === presenceClaimId &&
+                      sameTarget(target, exactTarget("lead", child.session, child)),
+                  ).length !== 1,
+              ))
+          )
+            throw new Error("The confirmed Manager subtree changed; rediscover the target");
           const outcome = await stopCoordinatorChildrenFirst(
             children,
             async (child) => {
@@ -424,7 +553,8 @@ export function createHierarchyShutdown(host: Host) {
                 const match = (await manager()).leads?.find(
                   (item) =>
                     item.session === child.session &&
-                    item.presenceClaimId === child.presenceClaimId,
+                    item.presenceClaimId === child.presenceClaimId &&
+                    (!broad || item.branch === child.branch),
                 );
                 if (!match || !sameTarget(lead, exactTarget("lead", child.session, match)))
                   throw new Error("Lead is no longer a verified Manager report");
@@ -460,7 +590,7 @@ export function createHierarchyShutdown(host: Host) {
       remaining.push(...final.unresolved);
       for (const report of final.reports) {
         const session = report.role === "manager" ? report.session : report.lead;
-        if (!selected || (report.role === "manager" && selected.sessionId === session))
+        if (!selected || matchesSelected(report))
           failTarget(report.role, session, "Execution remains in the selected scope");
       }
       if (remaining.length)

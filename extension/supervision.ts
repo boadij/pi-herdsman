@@ -4193,6 +4193,7 @@ export type SupervisedManager = {
   incompatibleLeadCount?: number;
   leads: Array<{
     session: string;
+    branch?: string;
     expectedSessionPath?: string;
     presenceClaimId?: string;
     instanceId?: string;

@@ -12,7 +12,7 @@ have the same direct-report observation and communication capabilities.
 Manager additionally has
 the branch-based project operations `delegate_work`, `resume_work`,
 `stop_lead`, `remove_worktree`, and `integrate_branch`. Chief instead has
-[project provisioning and Manager lifecycle tools](#chief-project-lifecycle),
+[repository, workspace, and Coordinator lifecycle tools](#chief-project-lifecycle),
 which grant no control over a Manager's assigned Leads or owned Agents.
 
 Managers select assigned Leads by the original assignment `branch`; ordinary
@@ -37,40 +37,46 @@ eligibility is uncertain. Presentation labels are not targets.
 
 These sequential tools require current, verified Chief authority when called.
 
-| Tool               | Parameters                                                          | Behavior                                                                                                                                                |
-| ------------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_environment` | None                                                                | Discover native workspaces, verified Git checkouts, project folders, and observed Manager status without changing them.                                 |
-| `clone_repository` | `url`, optional `destination`                                       | Clone and verify an HTTPS or SSH Git remote and prepare its primary Herdr workspace without launching Pi.                                               |
-| `start_manager`    | `repository`, optional `destination`, optional Manager `definition` | Prepare a local project or create a clone. Reuse the verified primary Herdr workspace or create one if absent, then start a Manager in a dedicated tab. |
-| `resume_manager`   | `repository` (local primary checkout)                               | Verify and reopen the exact saved Manager Pi session in a dedicated tab. Does not initialize Git.                                                       |
-| `start_lead`       | exact `workspace`, optional `definition` and `message`              | Start an ordinary Lead in a verified current Herdr workspace without creating a project assignment or starting a Manager.                               |
-| `stop_hierarchy`   | explicit `scope`; `target` only for `manager`                       | Stop one verified Manager subtree, all Chief-supervised staff, or that staff scope followed by a graceful Chief shutdown request.                       |
+| Tool                 | Parameters                                                                                  | Behavior                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `list_environment`   | None                                                                                        | Discover workspaces, checkouts, project folders, and observed Manager status.   |
+| `prepare_repository` | `destination` to initialize; `source` with optional `destination` to clone                  | Return the verified repository path without opening a workspace or starting Pi. |
+| `open_workspace`     | `path`, optional `label`                                                                    | Open or reuse a workspace for an existing directory or checkout.                |
+| `rename_workspace`   | `workspace`, `label`                                                                        | Rename an exact native workspace without changing its identity.                 |
+| `start_coordinator`  | `role` (`manager` or `lead`), `workspace`, optional `definition`; `message` for `lead` only | Start a new Coordinator in an existing workspace.                               |
+| `resume_manager`     | `workspace`                                                                                 | Reopen the exact saved Manager Pi session in an existing primary Git workspace. |
+| `stop_hierarchy`     | `scope`; `target` required for `target` scope only                                          | Stop verified execution; see [Hierarchical shutdown](#hierarchical-shutdown).   |
 
-To start a Manager in an existing local project, omit `destination`. To create
-an independent clone of a discovered project and start its Manager, pass an
-exact checkout path from `list_environment` as `repository` and an explicit new
-clone path as `destination`. Chief resolves the checkout's configured `origin`
-fetch URL internally; the source checkout and its Manager are left untouched.
-The clone comes from the remote, not from uncommitted changes, local-only
-branches, or worktrees. If `origin` does not resolve to exactly one supported
-fetch URL, supply an explicit supported remote URL instead. A remote URL can
-be used with or without `destination`; `clone_repository` takes a remote URL,
-and `resume_manager` takes only a local checkout.
+To clone an independent copy of a discovered project, pass its exact checkout
+path as `source` and the new clone path as `destination`. Chief resolves the
+checkout's configured `origin` fetch URL; it does not copy uncommitted changes,
+local-only branches, or worktrees. If `origin` does not resolve to exactly
+one supported fetch URL, supply an explicit remote URL instead.
 
-`start_manager` defaults to the `manager` definition. Named Manager
-definitions use the `coordinators/managers/` category. The selected definition
+`open_workspace` requires the checkout root for a Git directory. It returns
+the native workspace ID, verified path, and whether the workspace was reused.
+It reports ambiguity rather than choosing between eligible workspaces. A new
+workspace is opened without taking focus; the optional label does not rename a
+reused workspace. Opening a linked checkout preserves native worktree-group
+membership and may also open the primary workspace. Opening does not create a
+checkout, initialize Git, grant Pi trust, or start a Coordinator.
+
+`start_coordinator`, `resume_manager`, and `rename_workspace` use exact native
+workspace IDs, not display labels. Manager startup and recovery require a
+verified primary Git workspace; neither creates a repository or workspace.
+Managers default to the `manager` definition. Named Manager definitions use the `coordinators/managers/` category. The selected definition
 is bound to the exact new Pi session and restored with that session; a saved
 Manager session cannot be replaced with another definition. Definition launch
 settings apply at process startup, while its body is composed by the Manager
 runtime profile rather than injected a second time as a startup prompt.
 
-`start_lead` selects an exact current Herdr workspace ID, not a display label.
-An omitted definition uses the configured ordinary Lead mode; `flexible-lead`
-and `orchestrator-lead` select their respective initial modes, while a custom
-Lead definition remains the saved session profile. Non-Git workspaces are
-accepted only when Herdr/Pi observations establish one checkout unambiguously;
-the tool never initializes Git for an ordinary Lead. Leads supervised by an
-active project Manager are not Chief direct reports, so a combined initial
+For ordinary Leads, an omitted definition uses the configured ordinary Lead
+mode. `flexible-lead` and `orchestrator-lead` select their respective initial
+modes, while a custom
+Lead definition remains the saved session profile. An ordinary Lead can use
+an eligible Git or non-Git workspace with an unambiguous directory association.
+Startup creates neither a Manager nor a project assignment. Leads supervised
+by an active project Manager are not Chief direct reports, so a combined initial
 message is rejected before launch. If supervision changes after startup, the
 Lead is preserved and the result reports whether the message was queued.
 
@@ -87,21 +93,20 @@ At the start of each Chief run, including user prompts, Pi gets a fresh
 environment snapshot with a shallower scan of the projects directory and a
 shorter display. It replaces the prior effective snapshot. Use it for routine
 orientation and call `list_environment` for more detail. Observed Manager
-status is not proof of global absence or authority to act. Repository paths
-select project lifecycle operations; workspace IDs select workspace placements,
-not staff. Use `list_staff` for actionable staff targets.
+status is not proof of global absence or authority to act. Workspace IDs select
+placement, not staff. Use `list_staff` for actionable staff targets.
 
 Local paths must be absolute or start with `~/`. Remote sources support
-`https://`, `ssh://`, and SSH `user@host:path` forms. Clone destinations
-must be safe, unoccupied paths; see
-[Configuration](configuration.md) for the default clone root. Native Git handles
+`https://`, `ssh://`, and SSH `user@host:path` forms. A clone destination must be safe and unoccupied.
+See [Configuration](configuration.md) for the default clone root. Native Git handles
 authentication and host verification; Pi applies its own project trust to the
 target checkout. Chief's trust does not carry over.
 
-If local preparation needs to create a directory or initialize Git, Chief
-requires native confirmation naming the exact path, unless the global Git
-initialization confirmation requirement has been explicitly disabled. Declining
-returns `cancelled` without initializing Git or activating Manager.
+Preparing an existing verified primary checkout without a source leaves Git
+unchanged. If Chief needs to initialize Git, it always requires explicit
+interactive confirmation naming the exact path before creating the directory
+or initializing Git. Declining returns `cancelled` without initializing Git. New repositories get an empty
+initial commit; existing user files are not staged or committed.
 
 The Manager lease and Chief launch serialization are shared across local Pi
 profiles and Herdr sockets under the same OS account, keyed by the verified
@@ -114,24 +119,16 @@ Workspace placement and supervision are scoped to the current profile and
 Herdr socket. A detected conflict blocks a competing launch; Chief does not
 adopt another profile's session history or supervise its Manager.
 
-`cloned` returns the verified local checkout path and its primary Herdr
-workspace ID. The operation reuses an eligible primary workspace or creates one
-without changing focus. It does not prepare a dedicated execution tab or
-launch Pi. `started` and `resumed`
-require verified Manager readiness. `already_running`
-does not launch another Pi process. `resume_required` means a verified saved
-session exists in this Pi profile: use `resume_manager` with the returned local
-repository path.
-A missing reference blocks resume, and an invalid or mismatched reference
-blocks recovery rather than creating a replacement conversation. Use
-`list_staff` to discover a current Manager target; the returned repository path
-is not a staff selector.
+Manager start and recovery use a dedicated tab. `started` and `resumed` require
+verified readiness. `already_running` does not launch another Pi process.
+`resume_required` means a verified saved Manager session exists in the active
+Pi profile; use `resume_manager` with the primary workspace ID to recover it.
+Missing, invalid, or mismatched recovery evidence blocks resume rather than
+creating a replacement conversation.
 
-A `partial_failure` identifies the affected path, stage, and reason. If Git
-clone succeeded but workspace preparation failed, Chief preserves the verified
-checkout and any workspace that may have been created. Inspect what remains
-before retrying; a partial clone can leave its destination, and a failed
-launch can leave Herdr resources. At `unsettled_launch`, inspect the
+A `partial_failure` identifies the affected path, stage, and reason. Inspect
+what remains before retrying: a partial clone can leave its destination,
+and a failed launch can leave Herdr resources. At `unsettled_launch`, inspect the
 exact Pi session and pane in the initiating Herdr runtime as reported. Later
 calls can recognize the exact live, ready Manager, but do not launch a
 duplicate or automatically expire the reservation, even if the earlier call was
@@ -150,13 +147,16 @@ the model's `stop_lead` tool remains assignment-bound.
 `stop_hierarchy` is Chief-only and requires an explicit discriminated request:
 
 ```json
-{"scope":"manager","target":"<current Manager target>"}
+{"scope":"target","target":"<current staff target>"}
 {"scope":"staff"}
 {"scope":"all"}
 ```
 
-The Manager target must be the stable target from current staff discovery.
-The `staff` and `all` scopes reject a target. Shutdown stops verified children
+Use a stable target from current staff discovery to select a verified direct
+Manager or ordinary Lead. The `staff` and `all` scopes reject a target.
+All three scopes require explicit interactive human confirmation. Herdsman
+revalidates the confirmed scope before stopping execution; this is not an
+atomic Herdr operation. Shutdown stops verified children
 before their owning Coordinator, including each Coordinator's own Agent tree.
 Chief may stop an eligible ordinary Lead only as a current direct report or
 within the selected verified Manager subtree; this does not make Chief the

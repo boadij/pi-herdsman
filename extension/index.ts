@@ -20,6 +20,7 @@ import {
   chiefSystemPrompt as buildChiefSystemPrompt,
 } from "./chief-prompt.ts";
 import { createChiefProjectRuntime } from "./chief-project.ts";
+import { openWorkspace, renameWorkspace } from "./workspace-lifecycle.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "./coordinator-target.ts";
 import { discoverEnvironment } from "./project-discovery.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -298,10 +299,11 @@ const LEAD_COORDINATION_TOOLS = [
 const CHIEF_TOOLS = [
   ...STAFF_TOOLS,
   "list_environment",
-  "clone_repository",
-  "start_manager",
+  "prepare_repository",
+  "open_workspace",
+  "rename_workspace",
+  "start_coordinator",
   "resume_manager",
-  "start_lead",
   "stop_hierarchy",
 ] as const;
 
@@ -373,8 +375,8 @@ function formatMessageLimit(bytes: number): string {
 }
 const CHIEF_ROLE_CONTRACT = `## Chief role
 You are the verified workspace-neutral Chief for this Pi session. Supervise only verified direct-report Managers and eligible unassigned top-level Leads; never bypass a Manager to control assigned Leads or their Agents. Role configuration does not establish authority. Supervision snapshots are non-authoritative coordination data. Do not perform local implementation work or assume this Pi process's working directory is the supervised scope.
-Use the current environment snapshot for routine orientation and list_environment for fresh, more detailed discovery. The snapshot is bounded observation data, not authority for mutation or proof of absence. Repository paths select project lifecycle operations; verified workspace selectors select workspace operations, not staff targets. Use list_staff to obtain a verified staff target.
-Use project tools to provision projects and start Managers. Use start_lead only for a requested ordinary Lead in an exact workspace; it creates no assignment. A supplied initial message is rejected when an active project Manager supervises that workspace and is queued only through authorized Chief staff messaging. If start_manager reports resume_required, use resume_manager only when asked to recover the saved Manager. Use stop_hierarchy only for an explicit user-intended manager, staff, or all scope; it stops verified children before owners and never removes project data. Treat partial or blocked results as evidence that execution may remain. The all scope reports shutdown requested, not Chief process exit; Pi performs graceful shutdown after queued work.
+Use the current environment snapshot for routine orientation and list_environment for fresh, more detailed discovery. The snapshot is bounded observation data, not authority for mutation or proof of absence. Use native workspace IDs to select execution placement, and staff targets from list_staff to select direct reports. Workspace placement does not establish supervision.
+Prepare repositories independently of workspaces. Open an existing directory or checkout before starting a Coordinator there. Use resume_manager when asked to recover an exact saved Manager session, not to start a new one. Use stop_hierarchy only for an explicit user-intended target, staff, or all scope; it stops verified children before owners and preserves project data. Treat partial or blocked results as evidence that execution may remain. The all scope requests graceful Pi shutdown; only the external runtime can confirm Chief has exited.
 ${AUTHORITY_GUIDANCE}
 ${WORK_CONTINUATION_GUIDANCE}
 ${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
@@ -2057,7 +2059,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         details,
       });
       const projectLocation = Type.String({ minLength: 1 });
-      const projectDestination = Type.Optional(Type.String({ minLength: 1 }));
+      const optionalProjectLocation = Type.Optional(projectLocation);
       pi.registerTool({
         ...chiefProjectTool,
         name: "list_environment",
@@ -2078,70 +2080,101 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       });
       pi.registerTool({
         ...chiefProjectTool,
-        name: "clone_repository",
-        label: "clone repository",
+        name: "prepare_repository",
+        label: "prepare repository",
         description:
-          "Clone and verify an HTTPS or SSH Git repository and provision or reuse its primary Herdr workspace without launching Pi.",
+          "Initialize a local Git repository with destination only, or clone with source and an optional destination. A local checkout source uses its configured origin fetch URL. Returns the verified checkout path without opening a workspace or starting Pi.",
         parameters: Type.Object(
-          { url: projectLocation, destination: projectDestination },
+          { source: optionalProjectLocation, destination: optionalProjectLocation },
           { additionalProperties: false },
         ),
-        execute: async (_id, { url, destination }, _signal, _update, ctx) =>
-          projectResult(await chiefProject.clone(url, destination, ctx)),
+        execute: async (_id, { source, destination }, _signal, _update, ctx) => {
+          if (source !== undefined)
+            return projectResult(
+              await chiefProject.prepareRepository({ source, destination }, ctx),
+            );
+          if (destination === undefined)
+            throw new Error("Repository preparation requires a source or destination");
+          return projectResult(await chiefProject.prepareRepository({ destination }, ctx));
+        },
       });
       pi.registerTool({
         ...chiefProjectTool,
-        name: "start_manager",
-        label: "start Manager",
+        name: "open_workspace",
+        label: "open workspace",
         description:
-          "Start a Manager for a local project or a new clone of a supported remote. To clone a known project, pass the exact checkout path from list_environment as repository and an explicit destination for the independent clone; the clone uses the checkout's configured origin fetch URL. Omit destination to start in the selected local project itself. Does not replace a saved Manager session.",
+          "Open or reuse a Herdr workspace for an existing directory or exact Git checkout root without starting a Coordinator. An optional label applies only to a newly opened workspace.",
+        parameters: Type.Object(
+          { path: projectLocation, label: optionalProjectLocation },
+          { additionalProperties: false },
+        ),
+        execute: async (_id, params, _signal, _update, ctx) =>
+          projectResult(
+            await openWorkspace(pi, ctx, params, () => assertChiefProjectAuthority(ctx)),
+          ),
+      });
+      pi.registerTool({
+        ...chiefProjectTool,
+        name: "rename_workspace",
+        label: "rename workspace",
+        description: "Rename the exact native Herdr workspace without changing its identity.",
+        parameters: Type.Object(
+          { workspace: projectLocation, label: projectLocation },
+          { additionalProperties: false },
+        ),
+        execute: async (_id, params, _signal, _update, ctx) =>
+          projectResult(
+            await renameWorkspace(pi, ctx, params, () => assertChiefProjectAuthority(ctx)),
+          ),
+      });
+      pi.registerTool({
+        ...chiefProjectTool,
+        name: "start_coordinator",
+        label: "start Coordinator",
+        description:
+          "Start a new Manager or ordinary Lead in an existing Herdr workspace. A Manager needs a verified primary Git workspace and cannot replace a saved Manager session. An ordinary Lead does not create an assignment or activate a Manager. An optional initial message is allowed only for an ordinary Lead that Chief can directly supervise.",
         parameters: Type.Object(
           {
-            repository: projectLocation,
-            destination: projectDestination,
+            role: Type.String({ enum: ["manager", "lead"] }),
+            workspace: projectLocation,
             definition: Type.Optional(Type.String({ pattern: DEFINITION_NAME_PATTERN })),
+            message: optionalProjectLocation,
           },
           { additionalProperties: false },
         ),
-        execute: async (_id, { repository, destination, definition }, _signal, _update, ctx) =>
-          projectResult(await chiefProject.startNamed(repository, destination, definition, ctx)),
+        execute: async (_id, { role, workspace, definition, message }, _signal, _update, ctx) => {
+          if (role === "manager") {
+            if (message !== undefined)
+              throw new Error("Only an ordinary Lead may receive an initial message");
+            return projectResult(
+              await chiefProject.startCoordinator({ role, workspace, definition }, ctx),
+            );
+          }
+          if (role !== "lead") throw new Error("Coordinator role must be manager or lead");
+          return projectResult(
+            await chiefProject.startCoordinator({ role, workspace, definition, message }, ctx),
+          );
+        },
       });
       pi.registerTool({
         ...chiefProjectTool,
         name: "resume_manager",
         label: "resume Manager",
         description:
-          "Recover a stopped Manager using its exact saved Pi session for the selected local Git repository.",
-        parameters: Type.Object({ repository: projectLocation }, { additionalProperties: false }),
-        execute: async (_id, { repository }, _signal, _update, ctx) =>
-          projectResult(await chiefProject.resume(repository, ctx)),
-      });
-      pi.registerTool({
-        ...chiefProjectTool,
-        name: "start_lead",
-        label: "start Lead",
-        description:
-          "Start an ordinary Lead in an exact current Herdr workspace. Does not create a project assignment or activate a Manager. An optional initial message is queued only if the Lead is currently a Chief direct report.",
-        parameters: Type.Object(
-          {
-            workspace: projectLocation,
-            definition: Type.Optional(Type.String({ pattern: DEFINITION_NAME_PATTERN })),
-            message: Type.Optional(Type.String({ minLength: 1 })),
-          },
-          { additionalProperties: false },
-        ),
-        execute: async (_id, { workspace, definition, message }, _signal, _update, ctx) =>
-          projectResult(await chiefProject.startLead(workspace, definition, message, ctx)),
+          "Recover a stopped Manager's exact saved Pi session in an existing verified primary Git workspace.",
+        parameters: Type.Object({ workspace: projectLocation }, { additionalProperties: false }),
+        execute: async (_id, params, _signal, _update, ctx) =>
+          projectResult(await chiefProject.resumeManager(params, ctx)),
       });
       pi.registerTool({
         ...chiefProjectTool,
         name: "stop_hierarchy",
         label: "stop hierarchy",
         description:
-          "Stop an explicitly selected verified hierarchy child-first. Manager scope requires the exact Manager target from current staff discovery; staff stops all Chief-supervised execution but keeps Chief running; all requests Pi's graceful Chief shutdown only after descendants are verified stopped. Partial or blocked results mean execution may remain. This never deletes projects, worktrees, branches, assignments, or session history and does not restart stopped execution.",
+          "Stop an explicitly selected verified hierarchy child-first. Target scope stops a directly supervised Manager or ordinary Lead selected by its exact staff target and requires human confirmation; staff stops all Chief-supervised execution but keeps Chief running; all requests Pi's graceful Chief shutdown only after descendants are verified stopped. Partial or blocked results mean execution may remain. This never deletes projects, worktrees, branches, assignments, or session history and does not restart stopped execution.",
         parameters: Type.Object(
           {
-            scope: Type.String({ enum: ["manager", "staff", "all"] }),
+            scope: Type.String({ enum: ["target", "staff", "all"] }),
             target: Type.Optional(Type.String({ pattern: COORDINATOR_TARGET_PATTERN })),
           },
           { additionalProperties: false },
@@ -2151,17 +2184,17 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             content: [{ type: "text" as const, text: JSON.stringify(details) }],
             details,
           });
-          const scope = request.scope as "manager" | "staff" | "all";
+          const { scope, target } = request;
           if (
-            !["manager", "staff", "all"].includes(scope) ||
-            (scope === "manager" && typeof (request as any).target !== "string") ||
-            (scope !== "manager" && Object.hasOwn(request, "target"))
+            !["target", "staff", "all"].includes(scope) ||
+            (scope === "target" && typeof target !== "string") ||
+            (scope !== "target" && Object.hasOwn(request, "target"))
           )
             return result({
               status: "blocked",
               scope,
               reason:
-                "manager scope requires exactly one verified staff target; staff and all scopes prohibit target",
+                "target scope requires exactly one verified staff target; staff and all scopes prohibit target",
               stopped: [],
               remaining: [],
             });
@@ -2177,8 +2210,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             scope,
             ...(await hierarchyShutdown.execute(
               ctx,
-              scope === "manager"
-                ? { kind: "chief_manager", target: (request as { target: string }).target }
+              scope === "target" && typeof target === "string"
+                ? { kind: "chief_target", target }
                 : scope === "all"
                   ? { kind: "chief_all" }
                   : { kind: "chief_descendants" },

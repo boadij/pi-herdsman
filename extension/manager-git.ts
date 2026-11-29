@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
+import { devNull } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gitRepositoryScope, readPiSessionHeaderIdentity, sameDirectory } from "./herdr.ts";
 import { acquireProcessLock } from "./lock.ts";
@@ -49,6 +50,8 @@ export async function ensureManagerGitRepository(
   options: {
     signal?: AbortSignal;
     createIfMissing: boolean;
+    // Preparation may create a repository, but must not complete an existing unborn checkout.
+    preserveExisting?: boolean;
     confirm?(target: string): Promise<boolean>;
     verifyApprovedTarget?(target: string): Promise<void>;
     verifyPreparedRepository?(
@@ -89,8 +92,8 @@ export async function ensureManagerGitRepository(
       throw new Error("Manager activation cancelled because the workspace changed");
   };
   verifyDirectory();
-  const runGit = async (args: string[]) => {
-    const result = await pi.exec("git", args, {
+  const runGit = async (args: string[], config?: string) => {
+    const result = await pi.exec("git", config ? ["-c", config, ...args] : args, {
       cwd: target,
       signal: options.signal,
       timeout: 30_000,
@@ -133,6 +136,7 @@ export async function ensureManagerGitRepository(
       }
     };
     let root = await probeRoot();
+    const alreadyExists = !!root;
     if (!root) {
       const bare = await pi.exec("git", ["rev-parse", "--is-bare-repository"], {
         cwd: target,
@@ -148,6 +152,8 @@ export async function ensureManagerGitRepository(
       if (hasRepositoryMetadata())
         throw new Error("Refusing to initialize: existing Git metadata is invalid or conflicting");
       if (!options.createIfMissing) return undefined;
+      await options.verifyApprovedTarget?.(target);
+      options.signal?.throwIfAborted();
       verifyDirectory();
       await runGit(["init", "--initial-branch=main"]);
       root = await probeRoot();
@@ -163,7 +169,7 @@ export async function ensureManagerGitRepository(
       return repository;
     };
     const repository = await verifyRepository();
-    if (!options.createIfMissing) return repository;
+    if (!options.createIfMissing || (alreadyExists && options.preserveExisting)) return repository;
     const inspectHead = async (): Promise<string | undefined> => {
       const result = await pi.exec("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], {
         cwd: target,
@@ -190,10 +196,16 @@ export async function ensureManagerGitRepository(
         throw new Error(
           "Refusing to complete an unborn repository with an existing or unreadable index",
         );
+      await options.verifyApprovedTarget?.(target);
+      options.signal?.throwIfAborted();
       const beforeCommit = await verifyRepository();
       if (beforeCommit.canonicalRepoKey !== repository.canonicalRepoKey)
         throw new Error("Manager Git repository changed before initial commit");
-      await runGit(["commit", "--only", "--allow-empty", "-m", "chore: initialize repository"]);
+      // A hook can stage files in Git's temporary commit index despite --only.
+      await runGit(
+        ["commit", "--only", "--allow-empty", "-m", "chore: initialize repository"],
+        `core.hooksPath=${devNull}`,
+      );
       createdInitialCommit = true;
       head = await inspectHead();
     }
