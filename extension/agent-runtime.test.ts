@@ -8347,7 +8347,7 @@ test("owner ask resolved while busy is not delivered after settlement", async ()
   }
 });
 
-test("owner ask waits while busy and delivers once after settlement", async () => {
+test("owner ask waits while busy or excluded by shutdown and delivers once afterward", async () => {
   setLeadEnvironment();
   const label = "busy-pending-ask";
   const identity = recoveryIdentity(label);
@@ -8359,6 +8359,7 @@ test("owner ask waits while busy and delivers once after settlement", async () =
     pendingAskId: "99999999-9999-4999-8999-999999999999",
   };
   writeAgentState(mailbox, waiting);
+  const binding = { ref: `result:${label}#1`, canonicalRef: resultRef(randomUUID()) };
   writeAsk(mailbox, {
     version: 5,
     askId: waiting.pendingAskId!,
@@ -8370,26 +8371,59 @@ test("owner ask waits while busy and delivers once after settlement", async () =
     paneId: waiting.paneId,
     piSessionId: waiting.piSessionId,
     question: "Choose ALPHA or BETA",
+    resultBindings: [binding],
     createdAt: Date.now(),
   });
+  let abortReached = false;
+  let failShutdownObservation = false;
+  const exec = leadExec(
+    label,
+    "working",
+    identity.piSessionId,
+    undefined,
+    identity.piSessionId,
+    identity,
+  );
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: async (command, args, options) => {
+      if (failShutdownObservation) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        throw new Error("end shutdown without stopping the fixture Agent");
+      }
+      return exec(command, args, options);
+    },
   });
   registerExtension!(pi.pi as never);
-  const context = fakeContext();
+  const context = fakeContext(pi.entries);
+  context.hasUI = true;
+  context.ui.confirm = async () => true;
+  const bindingImports = () =>
+    pi.entries.filter(
+      (entry: any) =>
+        entry.customType === "pi-herdsman-result-ref" && entry.data?.ref === binding.ref,
+    );
+  context.abort = () => {
+    abortReached = true;
+    emitMailboxChange(mailbox, "ask.json");
+    failShutdownObservation = true;
+  };
   let idle = false;
   (context as any).isIdle = () => idle;
   try {
     await pi.events.get("session_start")![0](undefined, context);
     assert.equal(pi.sent.length, 0);
     idle = true;
+    await pi.commandOptions.get("herdsman-stop")!.handler("", context);
+    failShutdownObservation = false;
+    assert.equal(abortReached, true);
+    assert.ok(
+      !pi.sentMessageCalls.some(
+        ({ options }) => (options as { triggerTurn?: boolean } | undefined)?.triggerTurn,
+      ),
+      "the pending question must not trigger a new turn during shutdown",
+    );
+    assert.equal(bindingImports().length, 0);
+    assert.equal(readPendingAsk(mailbox, readAgentState(mailbox)!)?.askId, waiting.pendingAskId);
     for (const handler of pi.events.get("agent_settled") ?? [])
       await handler({ aborted: false }, context);
     const delivered = pi.sent.find(
@@ -8404,7 +8438,13 @@ test("owner ask waits while busy and delivers once after settlement", async () =
       pi.sent.filter((message: any) => message.customType === "pi-herdsman-agent-ask").length,
       1,
     );
-    assert.deepEqual(pi.sentMessageCalls[0]?.options, { triggerTurn: true });
+    assert.deepEqual(
+      pi.sentMessageCalls.find(
+        ({ message }) => (message as any).customType === "pi-herdsman-agent-ask",
+      )?.options,
+      { triggerTurn: true },
+    );
+    assert.equal(bindingImports().length, 1);
   } finally {
     pi.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(mailbox);

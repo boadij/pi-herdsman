@@ -14319,6 +14319,119 @@ test("Chief activation replaces the lead widget and overview selection is intera
   assert.equal(typeof widgetCalls.at(-1)?.content, "function");
 });
 
+test("Chief targeted shutdown excludes an unrelated orphan assignment but blocks ambiguous discovery", async (t) => {
+  const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
+  const { createHierarchyShutdown } = await import("./lead/shutdown.ts");
+  const directory = mkdtempSync(join(tmpdir(), "orphan-shutdown-"));
+  const socket = join(directory, "herdr.sock");
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = socket;
+  const storage = supervisionRuntime(socket);
+  const manager = {
+    piSessionId: randomUUID(),
+    repoKey: join(directory, "project-a"),
+    workspaceId: "manager-workspace",
+    paneId: "manager-pane",
+    tabId: "manager-tab",
+  };
+  const orphan = {
+    lead: randomUUID(),
+    workspaceId: "orphan-workspace",
+    paneId: "orphan-pane",
+    tabId: "orphan-tab",
+    instanceId: "orphan-instance",
+    presenceClaimId: "orphan-claim",
+    agentCounts: { active: 0, blocked: 0, total: 0 },
+    runtimeState: "idle",
+  };
+  const assignment = {
+    version: 2 as const,
+    id: orphan.lead,
+    repoKey: join(directory, "project-b"),
+    branch: "assigned",
+    text: "Orphan assignment",
+  };
+  writeProjectAssignment(storage, assignment);
+  t.after(() => {
+    removeProjectAssignment(storage, assignment.repoKey, assignment.branch);
+    rmSync(directory, { recursive: true, force: true });
+    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocket;
+  });
+
+  let ambiguous = true;
+  const stopped: string[] = [];
+  const supervision = createLeadSupervisionRuntime({
+    activeRole: () => "chief",
+    currentChiefAuthority: async () => ({}),
+    currentChief: () => undefined,
+    supervisionRuntime: () => storage,
+    listManagerDescriptors: () => (stopped.length ? [] : [manager]),
+    listProjectAssignments: () => [],
+    herdrSessionSnapshot: async () => ({ agents: [], workspaces: [] }),
+    managedAgentSnapshots: async () => ({ agents: [] }),
+    workspacePresentationProvenance: async () => new Map(),
+    projectSupervision: () => ({ leads: [orphan] }),
+    resolveEffectiveSupervisor: async () => {
+      if (ambiguous) throw new Error("Orphan assignment workspace topology is unavailable");
+      return { kind: "assigned", assignment, scope: { repoKey: assignment.repoKey } };
+    },
+    readLocalLeadPresence: () => ({
+      ...orphan,
+      socket,
+      sessionKind: "managed",
+      claim: { id: orphan.presenceClaimId },
+    }),
+    remoteChiefAgent: async () => ({}),
+    readLeadCoordinationState: () => ({ role: "manager", instanceId: "manager-instance" }),
+    currentManager: async () => manager,
+    sameManagerDescriptor: (left: unknown, right: unknown) => left === right,
+    worktreeGroupScope: async () => ({
+      repoKey: manager.repoKey,
+      primaryWorkspaceId: manager.workspaceId,
+      workspaceIds: [manager.workspaceId],
+      repoName: "project-a",
+    }),
+    normalizeHerdrLifecycleState: () => "idle",
+    supervisedSessionFile: () => undefined,
+  } as any);
+  const shutdown = createHierarchyShutdown({
+    reports: supervision.directReports,
+    controller: () => ({}),
+    identity: async () => ({ role: "chief", session: "chief", generation: "chief-instance" }),
+    assertChief: async () => {},
+    admission: () => ({ release() {} }),
+    startupIntents: () => ({ complete: true, intents: [] }),
+    managerLaunches: () => ({ complete: true, sessions: [] }),
+    resolveTarget: () => ({ role: "manager", sessionId: manager.piSessionId }),
+    project: () => ({
+      stopCoordinatorExecution: async (
+        target: { sessionId: string },
+        _ctx: unknown,
+        revalidate: () => Promise<void>,
+      ) => {
+        await revalidate();
+        stopped.push(target.sessionId);
+      },
+    }),
+  } as any);
+  const stopManager = () =>
+    shutdown.execute(fakeContext(), { kind: "chief_manager", target: "manager-a" });
+  const blocked = await stopManager();
+  assert.equal(blocked.status, "blocked");
+  assert.ok(blocked.remaining.some((item) => item.session === orphan.lead));
+  assert.deepEqual(stopped, []);
+
+  ambiguous = false;
+  const complete = await stopManager();
+  assert.equal(complete.status, "complete", JSON.stringify(complete));
+  assert.deepEqual(stopped, [manager.piSessionId]);
+  assert.deepEqual(
+    readProjectAssignment(storage, assignment.repoKey, assignment.branch),
+    assignment,
+  );
+});
+
 test("Manager direct reports preserve assigned Leads when ordinary supervision is ambiguous", async (t) => {
   const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
   const root = mkdtempSync(join(tmpdir(), "manager-reports-"));
@@ -14328,11 +14441,12 @@ test("Manager direct reports preserve assigned Leads when ordinary supervision i
   mkdirSync(join(repo, ".git"), { recursive: true });
   mkdirSync(join(other, ".git"), { recursive: true });
   const manager = { repoKey: join(repo, ".git"), workspaceId: "manager" };
+  const ordinaryId = randomUUID();
   const leads = [
     "same",
     "healthy-three",
     "healthy-four",
-    "ordinary",
+    ordinaryId,
     "other",
     "missing",
     "changed",
@@ -14353,9 +14467,11 @@ test("Manager direct reports preserve assigned Leads when ordinary supervision i
     return { agents: [] };
   };
   let abort: AbortController | undefined;
+  let ambiguousManager = true;
+  let unresolvedWorkspace = "foreign-workspace";
   const runtime = createLeadSupervisionRuntime({
     readLocalLeadPresence: (id: string) => ({
-      sessionKind: ["ordinary", "missing"].includes(id) ? "ordinary" : "managed",
+      sessionKind: [ordinaryId, "missing"].includes(id) ? "ordinary" : "managed",
       workspaceId: id,
       paneId: id,
       tabId: id,
@@ -14364,17 +14480,23 @@ test("Manager direct reports preserve assigned Leads when ordinary supervision i
     state: { managerLease: { descriptor: manager } },
     currentManager: async () => manager,
     sameManagerDescriptor: (left: any, right: any) => left.workspaceId === right.workspaceId,
-    worktreeGroupScope: async () => ({ workspaceIds: ["manager"] }),
+    worktreeGroupScope: async () => ({
+      repoKey: manager.repoKey,
+      primaryWorkspaceId: manager.workspaceId,
+      workspaceIds: [manager.workspaceId, ...leads.map(({ workspaceId }) => workspaceId)],
+    }),
     herdrSessionSnapshot: async () => {
       fleetSnapshots++;
-      const agents: any[] = [];
+      const agents = [{ agent: "pi", workspace_id: unresolvedWorkspace, pane_id: "unknown" }];
       fleetInventories.push(agents);
       return { agents, workspaces: [] };
     },
+    isPiAgent: () => false,
     managedAgentSnapshots: async () => ({ agents: [] }),
     workspacePresentationProvenance: async () => ({}),
     projectSupervision: () => ({ leads }),
-    listManagerDescriptors: () => [manager, { ...manager, workspaceId: "manager-two" }],
+    listManagerDescriptors: () =>
+      ambiguousManager ? [manager, { ...manager, workspaceId: "manager-two" }] : [manager],
     currentChief: () => undefined,
     supervisionRuntime: () => ({}),
     listProjectAssignments: () => [
@@ -14424,7 +14546,20 @@ test("Manager direct reports preserve assigned Leads when ordinary supervision i
       },
     },
   } as any);
-  const reports = await runtime.directReports(fakeContext() as any);
+  const shutdown: Array<{ role: string; session: string; reason: string }> = [];
+  const reports = await runtime.directReports(
+    fakeContext() as any,
+    undefined,
+    undefined,
+    undefined,
+    { shutdown },
+  );
+  assert.ok(shutdown.some((item) => item.session === "missing" && /identity/.test(item.reason)));
+  assert.ok(shutdown.some((item) => item.session === ordinaryId && /ambiguous/.test(item.reason)));
+  assert.ok(
+    !shutdown.some((item) => item.session === "unknown"),
+    "unrelated Pi identity is outside scope",
+  );
   assert.deepEqual(
     reports.map((lead: any) => [lead.lead, lead.relationship]),
     [
@@ -14469,6 +14604,39 @@ test("Manager direct reports preserve assigned Leads when ordinary supervision i
   );
   assert.deepEqual([...calls], [["same", 2]]);
   assert.deepEqual([...repositoryChecks], [[repo, 3]]);
+  ambiguousManager = false;
+  unresolvedWorkspace = "manager";
+  const foreign = supervisionRuntime(join(root, "foreign.sock"));
+  const branch = `foreign-authority-${randomUUID()}`;
+  const foreignRepo = join(other, ".git");
+  writeProjectAssignment(foreign, {
+    version: 2,
+    id: ordinaryId,
+    repoKey: foreignRepo,
+    branch,
+    text: "Foreign assignment",
+  });
+  t.after(() => removeProjectAssignment(foreign, foreignRepo, branch));
+  calls.clear();
+  const scopedIssues: typeof shutdown = [];
+  const scoped = await runtime.directReports(
+    fakeContext() as any,
+    undefined,
+    undefined,
+    undefined,
+    { shutdown: scopedIssues },
+  );
+  assert.ok(!scoped.some((lead) => lead.role === "lead" && lead.lead === ordinaryId));
+  assert.ok(
+    scopedIssues.some(
+      (item) => item.session === ordinaryId && /durable project assignment/.test(item.reason),
+    ),
+  );
+  assert.ok(
+    scopedIssues.some(
+      (item) => item.session === "unknown" && /unresolved session identity/.test(item.reason),
+    ),
+  );
   abort = new AbortController();
   await assert.rejects(
     runtime.directReports({ ...fakeContext(), signal: abort.signal } as any),
@@ -16825,6 +16993,7 @@ test("Herdsman menu opens the progressive discovery menu", async () => {
   assert.deepEqual(prompts[0]?.options, [
     "Lead mode  flexible",
     "Agents & definitions",
+    "Stop hierarchy…",
     "Project management  Inactive",
     "Chief coordination  Inactive",
     "Settings",
@@ -16844,7 +17013,7 @@ test("Herdsman menu opens the progressive discovery menu", async () => {
   await pi.events.get("session_shutdown")?.[0]();
 });
 
-test("Herdsman Agents row opens the definitions and emergency-stop menu", async () => {
+test("Herdsman Agents row opens the definitions menu", async () => {
   setLeadEnvironment();
   const pi = fakePi();
   registerExtension!(pi.pi as never);
@@ -16866,7 +17035,7 @@ test("Herdsman Agents row opens the definitions and emergency-stop menu", async 
     const menu = menus.find(({ label }) => label === "Agents & definitions");
     assert.deepEqual(
       menu?.options.map((option) => option.replace(/\s{2,}.*/u, "")),
-      ["Agent definitions", "Coordinator profiles", "Stop all agents…"],
+      ["Agent definitions", "Coordinator profiles"],
     );
   } finally {
     await pi.events.get("session_shutdown")?.[0]();
@@ -17011,7 +17180,7 @@ test("Herdsman root contextual help follows the selected row", async () => {
       );
       const snapshot = () => component.render(200);
       observed.push(snapshot());
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 7; i++) {
         component.handleInput("\u001b[B");
         observed.push(snapshot());
       }
@@ -17031,7 +17200,7 @@ test("Herdsman root contextual help follows the selected row", async () => {
     }
     const help = (index: number) =>
       observed[index]?.find((line) =>
-        /Choose whether this Lead works directly|Configure Agent definitions|Coordinate independent project work|Supervise Managers|Change Herdsman preferences|View token usage and model costs/u.test(
+        /Choose whether this Lead works directly|Configure Agent definitions|Emergency stop|Coordinate independent project work|Supervise Managers|Change Herdsman preferences|View token usage and model costs/u.test(
           line,
         ),
       ) ?? "";
@@ -17039,15 +17208,13 @@ test("Herdsman root contextual help follows the selected row", async () => {
       help(0),
       /Choose whether this Lead works directly or primarily delegates tasks\./u,
     );
+    assert.match(help(1), /Configure Agent definitions and Coordinator profiles\./u);
+    assert.match(help(2), /Emergency stop for the current session/);
+    assert.match(help(3), /Coordinate independent project work across Git branches\./u);
+    assert.match(help(4), /Supervise Managers and unassigned Leads across Herdsman\./u);
+    assert.match(help(5), /Change Herdsman preferences\./u);
     assert.match(
-      help(1),
-      /Configure Agent definitions and Coordinator profiles, or stop owned Agents in an emergency\./u,
-    );
-    assert.match(help(2), /Coordinate independent project work across Git branches\./u);
-    assert.match(help(3), /Supervise Managers and unassigned Leads across Herdsman\./u);
-    assert.match(help(4), /Change Herdsman preferences\./u);
-    assert.match(
-      help(5),
+      help(6),
       /View token usage and model costs for this session and its managed work\./u,
     );
   } finally {
@@ -18958,6 +19125,7 @@ test("lead agents stop reports an empty owned inventory safely", async () => {
   const context = fakeContext() as any;
   context.hasUI = true;
   context.ui.notify = (message: string) => notices.push(message);
+  await pi.events.get("session_start")?.[0](undefined, context);
   await command.handler("", context);
   await command.handler("", context);
   assert.equal(
@@ -18971,6 +19139,7 @@ test("lead agents stop reports an empty owned inventory safely", async () => {
     false,
   );
   assert.equal(stopSummary(pi), "No owned agents running.");
+  await pi.events.get("session_shutdown")?.[0]();
 });
 
 test("Lead stop does not let the Lead continue a nested descendant directly", async () => {
@@ -19081,7 +19250,7 @@ test("Lead stop does not let the Lead continue a nested descendant directly", as
     assert.equal(pi.sentMessageCalls[0]?.message.display, true);
     assert.equal(
       pi.sentMessageCalls[0]?.message.content,
-      `[Pi Herdsman] Stop all result:\n${stopSummary(pi)}`,
+      `[Pi Herdsman] Hierarchy stop result:\n${stopSummary(pi)}`,
     );
     assert.ok(
       pi.entries.some(
@@ -19434,6 +19603,7 @@ test("lead agents stop refuses an agent whose identity changes after inventory",
   context.hasUI = true;
   context.ui.notify = () => undefined;
   try {
+    await pi.events.get("session_start")?.[0](undefined, context);
     await command.handler("", context);
     assert.equal(lifecycle.closeOrder.length, 0);
     assert.match(stopSummary(pi), /presence could not be verified/);
@@ -19564,6 +19734,7 @@ test("lead can continue an active Agent after registered stop and reopening owne
 
   assert.equal(readResult(mailbox, requestId), undefined);
   assert.ok(ownerEntries.includes(acceptance));
+  await pi.events.get("session_start")?.[0](undefined, stopContext);
   await stop.handler("", stopContext);
   assert.deepEqual(lifecycle.closeOrder, [state.agentLabel]);
   assert.equal(readAgentState(mailbox), undefined);
@@ -19699,6 +19870,7 @@ test("lead agents stop does not record closure proof when mailbox cleanup warns"
   const context = fakeContext(pi.entries) as any;
   context.hasUI = true;
   try {
+    await pi.events.get("session_start")?.[0](undefined, context);
     await command.handler("", context);
     assert.deepEqual(lifecycle.closeOrder, [state.agentLabel]);
     assert.match(stopSummary(pi), /mailbox cleanup failed/);
@@ -19753,7 +19925,9 @@ test("lead agents stop reports cleanup failures and preserves accurate discarded
   registerExtension!(pi.pi as never);
   const command = pi.commandOptions.get("herdsman-stop");
   try {
-    await command.handler("", { ...fakeContext(), hasUI: true } as any);
+    const context = { ...fakeContext(), hasUI: true } as any;
+    await pi.events.get("session_start")?.[0](undefined, context);
+    await command.handler("", context);
     const summary = stopSummary(pi);
     assert.match(summary, /Stopped 0 of 2 agents/);
     assert.match(summary, /✗ stop-failed-agent/);
@@ -19785,7 +19959,9 @@ test("lead agents stop continues independent leads after a partial cascade failu
   registerExtension!(pi.pi as never);
   const command = pi.commandOptions.get("herdsman-stop");
   try {
-    await command.handler("", { ...fakeContext(), hasUI: true } as any);
+    const context = { ...fakeContext(), hasUI: true } as any;
+    await pi.events.get("session_start")?.[0](undefined, context);
+    await command.handler("", context);
     assert.deepEqual(lifecycle.closeOrder, [states[1]!.agentLabel]);
     assert.match(stopSummary(pi), /Stopped 1 of 2 agents/);
     assert.match(stopSummary(pi), /✓ stop-independent/);
@@ -19821,7 +19997,9 @@ test("lead agents stop scopes its summary to the current lead subtree", async ()
   registerExtension!(pi.pi as never);
   const command = pi.commandOptions.get("herdsman-stop");
   try {
-    await command.handler("", { ...fakeContext(), hasUI: true } as any);
+    const context = { ...fakeContext(), hasUI: true } as any;
+    await pi.events.get("session_start")?.[0](undefined, context);
+    await command.handler("", context);
     assert.deepEqual(lifecycle.closeOrder, [owned.agentLabel]);
     assert.match(stopSummary(pi), /Stopped 1 agents/);
     assert.match(stopSummary(pi), /✓ scoped-owned-agent/);

@@ -20,7 +20,7 @@ session with UI.
 | [`/herdsman-stats`](#herdsman-stats)                                    | Inspect token usage and cost           |
 | [`/herdsman-definitions`](#herdsman-definitions)                        | Inspect and edit definitions           |
 | [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]`    | Choose Agent layout                    |
-| [`/herdsman-stop`](#herdsman-stop)                                      | Emergency Lead stop                    |
+| [`/herdsman-stop`](#herdsman-stop)                                      | Emergency hierarchy stop               |
 | [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Select or refresh ordinary mode        |
 | [`/manager`, `/manager-refresh`, `/manager-leave`](#manager-activation) | Activate, refresh or leave Manager     |
 | [`/manager-remove`](#worktree-removal) `[<branch>]`                     | Review or request worktree removal     |
@@ -67,9 +67,9 @@ cannot activate Manager or Chief, including after retirement. Use native Pi
 separate Git checkout or fresh process configuration. In Manager or Chief mode, `/lead` changes the
 underlying ordinary Lead preference without replacing the active role tools.
 
-Selecting `Agents & definitions` opens `Agent definitions`, `Coordinator profiles`,
-and `Stop all agents…`. Neither the root menu nor the category depends on live
-Agent discovery or definition resolution to render.
+Selecting `Agents & definitions` opens `Agent definitions` and `Coordinator
+profiles`. Select `Stop hierarchy…` in the main menu for emergency shutdown.
+Neither menu depends on live Agent discovery or definition resolution to render.
 
 ### Settings menu
 
@@ -324,17 +324,21 @@ See [Configuration](configuration.md).
 
 ## `/herdsman-stop`
 
-Destructive lead-only emergency control.
+Argument-free, human-confirmed emergency shutdown. Also available from
+`/herdsman` → `Stop hierarchy…`. The scope comes from the current verified role:
 
-It aborts the current lead turn and attempts to close the exactly proven owned
-agent tree.
+| Role    | What stops                                                                             |
+| ------- | -------------------------------------------------------------------------------------- |
+| Lead    | Recursively owned Agents.                                                              |
+| Manager | Verified assigned and ordinary supervised Lead subtrees, and the Manager's own Agents. |
+| Chief   | Verified supervised Manager and Lead subtrees, and the Chief's own Agents.             |
 
-It reports discarded active work or durable pending results when present.
-
-Cleanup uses existing exact ownership proofs and proceeds conservatively across
-independent failures.
-
-Use ordinary `stop_agent` for normal targeted model-driven control.
+Confirmation warns that active work or pending results may be discarded.
+The command aborts the current turn and stops descendants child-first. It
+leaves the initiating session open and preserves assignments, worktrees, Git
+branches, Pi history, and recovery references. A partial or blocked result
+means execution may remain. Use [`stop_agent`](agent.md#stop_agent) for normal
+targeted Agent control.
 
 `Project management` offers `Start Manager mode` when inactive, or `Project
 overview`, `Pending removal requests`, `Refresh Manager profile`, and `Leave Manager

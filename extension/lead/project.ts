@@ -1,3 +1,13 @@
+import type { StopOwnedAgentsResult } from "../agent-controller.ts";
+export type CoordinatorStopTarget = {
+  role: "lead" | "manager";
+  sessionId: string;
+  workspaceId: string;
+  paneId: string;
+  tabId: string;
+  instanceId: string;
+};
+
 import { getAgentDir, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type {
   AgentToolResult,
@@ -490,6 +500,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     ctx: ExtensionContext,
     signal?: AbortSignal,
     heldLocks?: ReadonlySet<string>,
+    observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
   ) => {
     const result = await host.stopOwnedAgentsForSession(
       ctx,
@@ -498,30 +509,39 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       signal,
       heldLocks,
     );
+    observe?.(result, 0);
     if (!result.complete) throw new Error(`Agent-tree cleanup failed: ${result.summary}`);
     await host.stopProjectLeadPane(ctx, target, session, signal);
     if ((await host.liveLead(ctx, session)).length)
       throw new Error("Lead remains live after stop; work was preserved");
-    const persisted = await persistForeignStopClosures(
-      ctx,
-      target,
-      session,
-      result.closures ?? [],
-      signal,
-    );
+    let persisted = 0;
+    try {
+      persisted = await persistForeignStopClosures(
+        ctx,
+        target,
+        session,
+        result.closures ?? [],
+        signal,
+      );
+    } catch {
+      // Agent continuation proof does not determine verified process settlement.
+    }
+    observe?.(result, persisted);
     return { result, persisted };
   };
   const stop = async (
     session: string,
     ctx: ExtensionContext,
     signal?: AbortSignal,
-    expected?: ProjectAssignment,
+    expected?: Pick<ProjectAssignment, "branch" | "id" | "repoKey">,
     expectedLead?: {
       workspaceId: string;
       paneId: string;
       tabId: string;
       instanceId: string;
     },
+    observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
+    revalidate?: () => Promise<void>,
   ) => {
     const manager = await host.currentManager(ctx);
     const lease = host.managerLease();
@@ -577,7 +597,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           ?.id !== assignment.id
       )
         throw new Error("Manager or project assignment changed before stop");
-      const stopped = await stopExecution(session, live[0], ctx, signal, heldLocks);
+      await revalidate?.();
+      const stopped = await stopExecution(session, live[0], ctx, signal, heldLocks, observe);
       return {
         content: [
           {
@@ -614,17 +635,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     });
   };
   const stopCoordinatorExecution = async (
-    target: {
-      role: "lead" | "manager";
-      sessionId: string;
-      workspaceId: string;
-      paneId: string;
-      tabId: string;
-      instanceId: string;
-    },
+    target: CoordinatorStopTarget,
     ctx: ExtensionContext,
     revalidate: () => Promise<void>,
     signal?: AbortSignal,
+    observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
   ) => {
     const verify = async () => {
       await revalidate();
@@ -636,14 +651,23 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         state.instanceId !== target.instanceId
       )
         throw new Error("Coordinator role or generation changed before stop");
-      const live = (await host.liveLead(ctx, target.sessionId)).filter(
-        (agent: any) =>
-          agent.workspace_id === target.workspaceId &&
-          agent.pane_id === target.paneId &&
-          agent.tab_id === target.tabId,
+      host.requireCompatibleBuild(
+        host.HERDSMAN_BUILD,
+        state.build,
+        "stop_hierarchy",
+        `Coordinator ${target.sessionId}`,
       );
-      if (live.length !== 1) throw new Error("Exact Coordinator execution is missing or ambiguous");
-      return live[0] as HerdrRecord;
+      const live = await host.liveLead(ctx, target.sessionId);
+      const exact = live[0];
+      if (
+        live.length !== 1 ||
+        !exact ||
+        exact.workspace_id !== target.workspaceId ||
+        exact.pane_id !== target.paneId ||
+        exact.tab_id !== target.tabId
+      )
+        throw new Error("Exact Coordinator execution is missing or ambiguous");
+      return exact as HerdrRecord;
     };
     await verify();
     return host.withQuiescedTree(
@@ -652,7 +676,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       target.workspaceId,
       async (heldLocks) => {
         const exact = await verify();
-        const stopped = await stopExecution(target.sessionId, exact, ctx, signal, heldLocks);
+        const stopped = await stopExecution(
+          target.sessionId,
+          exact,
+          ctx,
+          signal,
+          heldLocks,
+          observe,
+        );
         return {
           closures: stopped.result.closures?.length ?? 0,
           continuityProofs: stopped.persisted,

@@ -1,9 +1,10 @@
+import { createHierarchyShutdown } from "./shutdown.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { claimDelegationLock, visibleAgentSnapshots } from "../agent-controller.ts";
+import { claimDelegationLock } from "../agent-controller.ts";
 import {
   DEFAULT_CONFIG,
   readConfig,
@@ -484,6 +485,7 @@ test("Herdsman root renders when status and definition metadata fail", async () 
           [
             ...(showLeadMode ? ["Lead mode"] : []),
             "Agents & definitions",
+            "Stop hierarchy…",
             "Project management",
             "Chief coordination",
             "Settings",
@@ -543,11 +545,7 @@ test("Settings retain category selection and Agents & definitions lists its dest
     },
   } as any);
   await agents.openAgentsMenu({} as any);
-  assert.deepEqual(agentCalls[0], [
-    "Agent definitions",
-    "Coordinator profiles",
-    "Stop all agents…",
-  ]);
+  assert.deepEqual(agentCalls[0], ["Agent definitions", "Coordinator profiles"]);
 });
 
 test("Agents & definitions skips discovery before rendering and retains its selection", async () => {
@@ -2080,177 +2078,242 @@ test("Definitions lists and displays misplaced-definition warnings without editi
   );
 });
 
-test("lead stop-all does not report an empty inventory while delegation is locked", async () => {
+function shutdownFixture(role = "lead") {
+  const ctx = fakeContext() as any;
   const summaries: string[] = [];
-  const context = fakeContext() as any;
-  context.hasUI = true;
-  const release = claimDelegationLock(WORKSPACE, context.sessionManager.getSessionId());
-  const runtime = createLeadCommandRuntime({
-    loadStatusSnapshot: async () => ({ agents: [] }),
-    controller: {
-      workspaceId: () => WORKSPACE,
-      sessionSignal: () => new AbortController().signal,
-      withQuiescedTree: async (
-        _ctx: unknown,
-        owner: string,
-        workspace: string,
-        operation: (held: ReadonlySet<string>) => Promise<unknown>,
-      ) => {
-        const release = claimDelegationLock(workspace, owner);
-        try {
-          return await operation(new Set([`${workspace}\0${owner}`]));
-        } finally {
-          release();
-        }
-      },
+  const notices: string[] = [];
+  const stopped: string[] = [];
+  let aborted = 0;
+  let herdFinished = 0;
+  const lease = { release() {} };
+  const signal = new AbortController().signal;
+  const controller = {
+    sessionSignal: () => signal,
+    workspaceId: () => WORKSPACE,
+    agentSnapshotView: async (): Promise<{ stateIssues: unknown[]; visible: any[] }> => ({
+      stateIssues: [],
+      visible: [],
+    }),
+    withQuiescedTree: async (
+      _ctx: unknown,
+      owner: string,
+      workspace: string,
+      operation: (held: ReadonlySet<string>) => Promise<unknown>,
+    ) => {
+      const release = claimDelegationLock(workspace, owner);
+      try {
+        return await operation(new Set([`${workspace}\0${owner}`]));
+      } finally {
+        release();
+      }
     },
+    stopOwnedAgentsForSession: async () => ({
+      complete: true,
+      summary: "No owned agents running.",
+      closures: [],
+    }),
+  };
+  const manager =
+    role === "manager"
+      ? {
+          workspaceId: WORKSPACE,
+          repoKey: "project",
+          canonicalRepoKey: "project",
+        }
+      : undefined;
+  const host = {
+    identity: async () => ({
+      role,
+      session: ctx.sessionManager.getSessionId(),
+      generation: "1",
+      manager,
+    }),
+    projectGroup: async () => ({
+      primaryWorkspaceId: WORKSPACE,
+      repoKey: "project",
+      workspaceIds: [WORKSPACE],
+    }),
+    assertChief: async () => {},
+    reports: async (
+      _ctx?: unknown,
+      _inventory?: unknown,
+      _agents?: unknown,
+      _incompatible?: unknown,
+      _options?: { shutdown: Array<{ role: string; session: string; reason: string }> },
+    ): Promise<any[]> => [],
+    admission: () => lease,
+    startupIntents: () => ({ complete: true, intents: [] }),
+    managerLaunches: () => ({ complete: true, sessions: [] }),
+    controller: () => controller,
+    project: () => ({
+      persistStopClosures: async () => 0,
+      stop: async (
+        session: string,
+        _ctx: unknown,
+        _signal: unknown,
+        _assignment: unknown,
+        _target: unknown,
+        _observe: unknown,
+        verify: () => Promise<void>,
+      ) => {
+        await verify();
+        stopped.push(session);
+      },
+      stopCoordinatorExecution: async (
+        target: { sessionId: string },
+        _ctx: unknown,
+        verify: () => Promise<void>,
+      ) => {
+        await verify();
+        stopped.push(target.sessionId);
+      },
+    }),
+  };
+  const hierarchyShutdown = createHierarchyShutdown(host as any);
+  ctx.signal = AbortSignal.abort();
+  ctx.ui.notify = (message: string) => notices.push(message);
+  ctx.ui.confirm = async () => false;
+  ctx.abort = () => {
+    assert.equal(hierarchyShutdown.blocksRootAgents(), true);
+    aborted++;
+  };
+  const runtime = createLeadCommandRuntime({
+    hierarchyShutdown,
+    isLead: () => role === "lead",
     presentStopSummary: (summary: string) => summaries.push(summary),
+    maybeFinishHerdRun: async () => {
+      herdFinished++;
+    },
   } as any);
+  return {
+    ctx,
+    summaries,
+    notices,
+    stopped,
+    controller,
+    host,
+    signal,
+    aborted: () => aborted,
+    herdFinished: () => herdFinished,
+    stop: () => runtime.confirmAndStopHierarchy(ctx),
+  };
+}
+
+test("Lead shutdown does not verify empty inventory while delegation is locked", async () => {
+  const env = shutdownFixture();
+  const release = claimDelegationLock(WORKSPACE, env.ctx.sessionManager.getSessionId());
   try {
-    await assert.rejects(runtime.confirmAndStopAll(context), /already in progress/);
-    assert.deepEqual(summaries, []);
+    await env.stop();
+    assert.match(env.summaries[0]!, /blocked.*already in progress/);
+    assert.equal(env.aborted(), 0);
   } finally {
     release();
   }
 });
 
-test("lead stop-all rejects an empty inventory with unresolved mailbox state", async () => {
-  const summaries: string[] = [];
-  let cleanupStarted = false;
-  const context = fakeContext() as any;
-  context.hasUI = true;
-  const runtime = createLeadCommandRuntime({
-    loadStatusSnapshot: async () => ({ agents: [] }),
-    controller: {
-      workspaceId: () => WORKSPACE,
-      sessionSignal: () => new AbortController().signal,
-      withQuiescedTree: async (
-        _ctx: unknown,
-        owner: string,
-        workspace: string,
-        operation: (held: ReadonlySet<string>) => Promise<unknown>,
-      ) => {
-        const release = claimDelegationLock(workspace, owner);
-        try {
-          return await operation(new Set([`${workspace}\0${owner}`]));
-        } finally {
-          release();
-        }
-      },
-      agentSnapshotView: async () => ({
-        stateIssues: [{ diagnostic: "unreadable mailbox" }],
-        visible: [],
-      }),
-      stopOwnedAgentsForSession: async () => {
-        cleanupStarted = true;
-      },
-    },
-    presentStopSummary: (summary: string) => summaries.push(summary),
-  } as any);
-
-  await assert.rejects(
-    runtime.confirmAndStopAll(context),
-    /Owned Agent mailbox state is unresolved; stop not verified/u,
-  );
-  assert.deepEqual(summaries, []);
-  assert.equal(cleanupStarted, false);
+test("Lead shutdown does not report an unresolved mailbox as empty", async () => {
+  const env = shutdownFixture();
+  env.controller.agentSnapshotView = async () => ({ stateIssues: [{}], visible: [] });
+  env.ctx.ui.confirm = async (_title: string, summary: string) => {
+    assert.match(summary, /could not be verified/);
+    return false;
+  };
+  await env.stop();
+  assert.deepEqual(env.summaries, []);
+  assert.equal(env.aborted(), 0);
 });
 
-test("lead stop-all empty recheck sees only the Lead-owned root tree", async () => {
-  const ownerSessionId = fakeContext().sessionManager.getSessionId();
-  const makeAgent = (agentLabel: string, workspaceId: string, owner: string, piSessionId: string) =>
-    ({
-      state: { agentLabel, workspaceId, ownerSessionId: owner, piSessionId },
-    }) as any;
-  const ownedRoot = makeAgent("owned-root", WORKSPACE, ownerSessionId, "owned");
-  const ownedChild = makeAgent("owned-child", WORKSPACE, "owned", "child");
-  const unrelatedRoot = makeAgent("unrelated-root", "other-workspace", "other", "other");
-  const unrelatedChild = makeAgent("unrelated-child", "other-workspace", "other", "other-child");
+test("Lead shutdown reopens confirmation if the empty scope changes", async () => {
+  const env = shutdownFixture();
+  let snapshots = 0;
+  env.controller.agentSnapshotView = async (_ctx?: unknown, scope?: { kind: string }) => {
+    assert.deepEqual(scope, { kind: "root" });
+    return { stateIssues: [], visible: snapshots++ ? [{ listed: { state: "working" } }] : [] };
+  };
+  let confirmations = 0;
+  env.ctx.ui.confirm = async () => {
+    confirmations++;
+    return false;
+  };
+  await env.stop();
+  assert.equal(confirmations, 1);
+  assert.match(env.notices[0]!, /Execution changed/);
+  assert.deepEqual(env.summaries, []);
+  assert.equal(env.aborted(), 0);
+});
 
-  for (const scenario of [
-    {
-      agents: [ownedRoot, ownedChild, unrelatedRoot, unrelatedChild],
-      visible: ["owned-root", "owned-child"],
-      summary: "Agent state changed; reopen Stop all.",
-    },
-    {
-      agents: [unrelatedRoot, unrelatedChild],
-      visible: [],
-      summary: "No owned agents running.",
-    },
-  ]) {
-    const context = fakeContext() as any;
-    context.hasUI = true;
-    const notices: string[] = [];
-    const summaries: string[] = [];
-    const runtime = createLeadCommandRuntime({
-      loadStatusSnapshot: async () => ({ agents: [] }),
-      controller: {
-        workspaceId: () => WORKSPACE,
-        sessionSignal: () => new AbortController().signal,
-        withQuiescedTree: async (
-          _ctx: unknown,
-          _owner: string,
-          _workspace: string,
-          operation: (held: ReadonlySet<string>) => Promise<unknown>,
-        ) => operation(new Set()),
-        agentSnapshotView: async (_ctx: unknown, scope: { kind: "root" }) => {
-          const visible = visibleAgentSnapshots({ agents: scenario.agents }, scope, ownerSessionId);
-          assert.deepEqual(
-            visible.map(({ state }) => state.agentLabel),
-            scenario.visible,
-          );
-          return { stateIssues: [], visible };
-        },
-      },
-      presentStopSummary: (summary: string) => summaries.push(summary),
-    } as any);
-    context.ui.notify = (message: string) => notices.push(message);
-
-    await runtime.confirmAndStopAll(context);
-    assert.deepEqual(notices, scenario.visible.length ? [scenario.summary] : []);
-    assert.deepEqual(summaries, scenario.visible.length ? [] : [scenario.summary]);
+test("Human shutdown uses session-lifetime cancellation and stops only the verified descendants", async () => {
+  for (const role of ["lead", "manager", "chief"]) {
+    const env = shutdownFixture(role);
+    const report = (lead: string, relationship: string) => ({
+      role: "lead",
+      lead,
+      relationship,
+      instanceId: "instance",
+      workspaceId: WORKSPACE,
+      paneId: lead,
+      tabId: "tab",
+      branch: relationship === "assigned" ? "feature" : undefined,
+      agentCounts: { total: 0 },
+    });
+    env.host.reports = async () =>
+      [report("assigned", "assigned"), report("ordinary", "supervised")].filter(
+        ({ lead }) => !env.stopped.includes(lead),
+      );
+    const own = [{ listed: { state: "working" } }];
+    if (role === "lead")
+      env.controller.agentSnapshotView = async () => ({ stateIssues: [], visible: own });
+    env.ctx.ui.confirm = async (title: string, summary: string) => {
+      assert.equal(
+        title,
+        {
+          lead: "Stop all agents?",
+          manager: "Stop project hierarchy?",
+          chief: "Stop supervised hierarchy?",
+        }[role],
+      );
+      assert.match(summary, /This session remains open/);
+      return true;
+    };
+    await env.stop();
+    assert.equal(env.aborted(), 1);
+    assert.deepEqual(env.stopped, role === "lead" ? [] : ["assigned", "ordinary"]);
+    assert.equal(env.herdFinished(), role === "lead" ? 1 : 0);
+    if (role !== "lead") assert.match(env.summaries[0]!, /Stopped 2 Leads/);
   }
 });
 
-test("Stop all finishes only the Lead herd run", async () => {
-  for (const isLead of [true, false]) {
-    const ctx = fakeContext() as any;
-    ctx.ui.confirm = async () => true;
-    ctx.abort = () => {};
-    let finished = 0;
-    const runtime = createLeadCommandRuntime({
-      isLead: () => isLead,
-      loadStatusSnapshot: async () => ({ agents: [{}] }),
-      formatStatusCounts: () => "1 agent",
-      controller: {
-        workspaceId: () => WORKSPACE,
-        sessionSignal: () => new AbortController().signal,
-        withQuiescedTree: async (
-          _ctx: unknown,
-          owner: string,
-          workspace: string,
-          operation: (held: ReadonlySet<string>) => Promise<unknown>,
-        ) => {
-          const release = claimDelegationLock(workspace, owner);
-          try {
-            return await operation(new Set([`${workspace}\0${owner}`]));
-          } finally {
-            release();
-          }
-        },
-        stopOwnedAgentsForSession: async () => ({
-          summary: "Stopped",
-          closures: [],
-        }),
-      },
-      persistStopClosures: async () => 0,
-      presentStopSummary: () => {},
-      maybeFinishHerdRun: async () => {
-        finished++;
-      },
-    } as any);
-    await runtime.confirmAndStopAll(ctx);
-    assert.equal(finished, isLead ? 1 : 0);
-  }
+test("Incomplete Manager discovery cannot close an unverified report or claim complete", async () => {
+  const env = shutdownFixture("manager");
+  env.host.reports = async (_ctx, _inventory, _agents, _incompatible, options) => {
+    options!.shutdown.push({
+      role: "lead",
+      session: "unknown-lead",
+      reason: "Lead presence changed",
+    });
+    return [];
+  };
+  env.ctx.ui.confirm = async (_title: string, summary: string) => {
+    assert.match(summary, /could not be verified/);
+    return true;
+  };
+  await env.stop();
+  assert.deepEqual(env.stopped, []);
+  assert.match(env.summaries[0]!, /blocked[\s\S]*Lead presence changed/);
+});
+
+test("Human confirmation does not authorize a different initiating generation", async () => {
+  const env = shutdownFixture("lead");
+  env.controller.agentSnapshotView = async () => ({
+    stateIssues: [],
+    visible: [{ listed: { state: "working" } }],
+  });
+  env.ctx.ui.confirm = async () => {
+    const prior = await env.host.identity();
+    env.host.identity = async () => ({ ...prior, generation: "2" });
+    return true;
+  };
+  await env.stop();
+  assert.equal(env.aborted(), 0);
+  assert.match(env.summaries[0]!, /Initiating session or role changed/);
 });

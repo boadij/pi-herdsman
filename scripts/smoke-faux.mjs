@@ -27,6 +27,7 @@ const MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED = "MANAGER_HANDOFF_SUPERVISOR_
 const modelIds = [
   "core",
   "continuation",
+  "active-stop",
   "deep-chain",
   "chief-tree",
   "chief-manager",
@@ -454,6 +455,63 @@ function deepChainDecision(context) {
         : "you are the leaf; call await_owner with SMOKE_DEEP_QUESTION, wait for the reply, then return L4:SMOKE_DEEP_LEAF"
     }`,
   });
+}
+
+const activeStopInitialTask =
+  /Work as the assigned Agent and remain active\. Do not finish until continued\. Remember ACTIVE_STOP_CONTINUED_[0-9a-f-]+\./u;
+const activeStopResumeTask =
+  /SMOKE_ACTIVE_STOP_RESUME: return exactly (ACTIVE_STOP_CONTINUED_[0-9a-f-]+)\./u;
+
+function activeStopDecision(messages) {
+  const prompt = text(lastUser(messages));
+  const followup = [...messages]
+    .reverse()
+    .filter((message) => message.role === "user")
+    .map(text)
+    .find((message) => message.startsWith("Continue the exact Agent saved at "));
+  if (followup) {
+    const match = followup.match(
+      /^Continue the exact Agent saved at (.+)\. This task is a continuation, not the original assignment\. Return (ACTIVE_STOP_CONTINUED_[0-9a-f-]+) exactly\.$/u,
+    );
+    if (!match) throw new Error("Active-stop continuation omitted exact identity");
+    const [, session, marker] = match;
+    const resumed = correlatedCall(messages, "resume_agent");
+    if (!resumed)
+      return call("resume_agent", {
+        session,
+        task: `SMOKE_ACTIVE_STOP_RESUME: return exactly ${marker}.`,
+      });
+    if (resumed.call.arguments?.session !== session)
+      throw new Error("Active-stop continuation targeted the wrong session");
+    const result = deliveredResult(
+      messages,
+      "resume_agent",
+      (content) =>
+        content.startsWith("Agent result · agent=stop-") &&
+        content.includes("status=completed") &&
+        completedResultBody({ content }) === marker,
+    );
+    return result
+      ? fauxAssistantMessage(marker)
+      : waitForResult("Waiting for the continued Agent result.");
+  }
+  const rootDelegation = rootAgentPrompt(messages, "Delegate exactly one Agent with label ");
+  const delegation = text(rootDelegation).match(
+    /^Delegate exactly one Agent with label (stop-[0-9a-f-]+) to do this task: (.+)$/u,
+  );
+  if (delegation && activeStopInitialTask.test(delegation[2])) {
+    const [, label, task] = delegation;
+    return correlatedCall(messages, "delegate_agent", label)
+      ? waitForResult("Waiting for the active Agent.")
+      : call("delegate_agent", { definition: "implementer", label, task });
+  }
+  const resume = prompt.match(activeStopResumeTask);
+  if (resume) return fauxAssistantMessage(resume[1]);
+  if (activeStopInitialTask.test(prompt))
+    return waitForResult("Original assignment remains in flight.");
+  if (prompt === "Reply exactly PI_HERDSMAN_ACTIVE_STOP_READY")
+    return fauxAssistantMessage("PI_HERDSMAN_ACTIVE_STOP_READY");
+  throw new Error("Unexpected active-stop transcript");
 }
 
 function continuationDecision(messages) {
@@ -1504,6 +1562,7 @@ export function decide(model, context) {
   }
   if (model === "core") return coreDecision(context);
   if (model === "continuation") return continuationDecision(messages);
+  if (model === "active-stop") return activeStopDecision(messages);
   if (model === "deep-chain") return deepChainDecision(context);
   if (model.startsWith("agent-crash-"))
     return agentCrashRecoveryDecision(
@@ -1861,6 +1920,19 @@ export default function install(pi) {
         "continuation-second-observed",
         _options?.signal,
       ).then(() => answer);
+    if (model.id === "active-stop") {
+      const prompt = text(lastUser(context.messages));
+      if (
+        !prompt.startsWith("Delegate exactly one Agent") &&
+        !activeStopResumeTask.test(prompt) &&
+        activeStopInitialTask.test(prompt)
+      )
+        return waitForSmokeObservation(
+          join(process.env.PI_CODING_AGENT_DIR, "pi-herdsman", "runtime"),
+          "active-stop-original-release",
+          _options?.signal,
+        ).then(() => answer);
+    }
     if (
       model.id === "agent-crash-target" &&
       !text(lastUser(context.messages)).includes("SMOKE_CRASH_CONTINUE:")

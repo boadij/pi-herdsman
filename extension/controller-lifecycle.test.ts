@@ -1401,9 +1401,12 @@ async function assertManagedLeadRole(
     menus[0]?.options.some((option) => option.startsWith("Lead mode")),
     false,
   );
-  assert.equal(menus[0]?.options[0], "Agents & definitions");
-  assert.equal(menus[0]?.options[1], "Project management  Inactive");
-  assert.equal(menus[0]?.options[2], "Chief coordination  Inactive");
+  assert.deepEqual(menus[0]?.options.slice(0, 4), [
+    "Agents & definitions",
+    "Stop hierarchy…",
+    "Project management  Inactive",
+    "Chief coordination  Inactive",
+  ]);
   await pi.commandOptions.get("lead")!.handler("", context);
   assert.equal(menus[1]?.title, "Managed orchestration");
   context.mode = "tui";

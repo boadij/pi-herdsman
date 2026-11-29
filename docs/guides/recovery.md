@@ -201,12 +201,18 @@ what needs to be resolved before another attempt.
 
 See [Rollback](../reference/errors.md#rollback) for details.
 
-## Agent stop failure
+## Emergency shutdown and stop failures
 
 Ask the owning session to explain the failed stop. Herdsman may preserve
 an Agent or its parent when it cannot safely close all affected execution.
 
-For emergency human cleanup in a Lead session, use `/herdsman-stop`.
+For emergency cleanup, run [`/herdsman-stop`](../reference/commands.md#herdsman-stop)
+and review the confirmation. Lead stops its owned Agents; Manager stops its
+verified project Lead subtrees and owned Agents; Chief stops its verified
+staff subtrees and owned Agents. Your session stays open, and project
+assignments, checkouts, branches, history, and recovery references remain.
+If settlement is partial or blocked, inspect the listed remaining execution
+before retrying.
 
 > [!WARNING]
 > This can discard active work or pending results. A successful stop does
