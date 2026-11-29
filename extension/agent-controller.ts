@@ -6718,6 +6718,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         return false;
       const delivered = hasDeliveredAsk(context.sessionManager.getBranch(), ask);
       if (!delivered) {
+        if (options.rootAgentAdmissionBlocked?.()) return false;
         if (budget && !includeFanInMessage({ ...budget }, content)) return false;
         importResultBindings(pi, context, ask.resultBindings, "await_owner");
         options.sendAskMessage(context, ask, triggerTurn);

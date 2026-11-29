@@ -14319,6 +14319,119 @@ test("Chief activation replaces the lead widget and overview selection is intera
   assert.equal(typeof widgetCalls.at(-1)?.content, "function");
 });
 
+test("Chief targeted shutdown excludes an unrelated orphan assignment but blocks ambiguous discovery", async (t) => {
+  const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
+  const { createHierarchyShutdown } = await import("./lead/shutdown.ts");
+  const directory = mkdtempSync(join(tmpdir(), "orphan-shutdown-"));
+  const socket = join(directory, "herdr.sock");
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = socket;
+  const storage = supervisionRuntime(socket);
+  const manager = {
+    piSessionId: randomUUID(),
+    repoKey: join(directory, "project-a"),
+    workspaceId: "manager-workspace",
+    paneId: "manager-pane",
+    tabId: "manager-tab",
+  };
+  const orphan = {
+    lead: randomUUID(),
+    workspaceId: "orphan-workspace",
+    paneId: "orphan-pane",
+    tabId: "orphan-tab",
+    instanceId: "orphan-instance",
+    presenceClaimId: "orphan-claim",
+    agentCounts: { active: 0, blocked: 0, total: 0 },
+    runtimeState: "idle",
+  };
+  const assignment = {
+    version: 2 as const,
+    id: orphan.lead,
+    repoKey: join(directory, "project-b"),
+    branch: "assigned",
+    text: "Orphan assignment",
+  };
+  writeProjectAssignment(storage, assignment);
+  t.after(() => {
+    removeProjectAssignment(storage, assignment.repoKey, assignment.branch);
+    rmSync(directory, { recursive: true, force: true });
+    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocket;
+  });
+
+  let ambiguous = true;
+  const stopped: string[] = [];
+  const supervision = createLeadSupervisionRuntime({
+    activeRole: () => "chief",
+    currentChiefAuthority: async () => ({}),
+    currentChief: () => undefined,
+    supervisionRuntime: () => storage,
+    listManagerDescriptors: () => (stopped.length ? [] : [manager]),
+    listProjectAssignments: () => [],
+    herdrSessionSnapshot: async () => ({ agents: [], workspaces: [] }),
+    managedAgentSnapshots: async () => ({ agents: [] }),
+    workspacePresentationProvenance: async () => new Map(),
+    projectSupervision: () => ({ leads: [orphan] }),
+    resolveEffectiveSupervisor: async () => {
+      if (ambiguous) throw new Error("Orphan assignment workspace topology is unavailable");
+      return { kind: "assigned", assignment, scope: { repoKey: assignment.repoKey } };
+    },
+    readLocalLeadPresence: () => ({
+      ...orphan,
+      socket,
+      sessionKind: "managed",
+      claim: { id: orphan.presenceClaimId },
+    }),
+    remoteChiefAgent: async () => ({}),
+    readLeadCoordinationState: () => ({ role: "manager", instanceId: "manager-instance" }),
+    currentManager: async () => manager,
+    sameManagerDescriptor: (left: unknown, right: unknown) => left === right,
+    worktreeGroupScope: async () => ({
+      repoKey: manager.repoKey,
+      primaryWorkspaceId: manager.workspaceId,
+      workspaceIds: [manager.workspaceId],
+      repoName: "project-a",
+    }),
+    normalizeHerdrLifecycleState: () => "idle",
+    supervisedSessionFile: () => undefined,
+  } as any);
+  const shutdown = createHierarchyShutdown({
+    reports: supervision.directReports,
+    controller: () => ({}),
+    identity: async () => ({ role: "chief", session: "chief", generation: "chief-instance" }),
+    assertChief: async () => {},
+    admission: () => ({ release() {} }),
+    startupIntents: () => ({ complete: true, intents: [] }),
+    managerLaunches: () => ({ complete: true, sessions: [] }),
+    resolveTarget: () => ({ role: "manager", sessionId: manager.piSessionId }),
+    project: () => ({
+      stopCoordinatorExecution: async (
+        target: { sessionId: string },
+        _ctx: unknown,
+        revalidate: () => Promise<void>,
+      ) => {
+        await revalidate();
+        stopped.push(target.sessionId);
+      },
+    }),
+  } as any);
+  const stopManager = () =>
+    shutdown.execute(fakeContext(), { kind: "chief_manager", target: "manager-a" });
+  const blocked = await stopManager();
+  assert.equal(blocked.status, "blocked");
+  assert.ok(blocked.remaining.some((item) => item.session === orphan.lead));
+  assert.deepEqual(stopped, []);
+
+  ambiguous = false;
+  const complete = await stopManager();
+  assert.equal(complete.status, "complete", JSON.stringify(complete));
+  assert.deepEqual(stopped, [manager.piSessionId]);
+  assert.deepEqual(
+    readProjectAssignment(storage, assignment.repoKey, assignment.branch),
+    assignment,
+  );
+});
+
 test("Manager direct reports preserve assigned Leads when ordinary supervision is ambiguous", async (t) => {
   const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
   const root = mkdtempSync(join(tmpdir(), "manager-reports-"));

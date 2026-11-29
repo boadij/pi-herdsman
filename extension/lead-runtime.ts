@@ -5580,7 +5580,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     const incompatibleLeadParents = new Map<string, string>();
     const managedAgents = agents.agents;
     const managerLeadSessions = new Set<string>();
-    const descriptors = host.listManagerDescriptors(host.supervisionRuntime());
+    const descriptors = host.listManagerDescriptors(host.supervisionRuntime(), !!options?.shutdown);
+    const orphanAssignedLeads = new Set<string>();
+    const socket = process.env.HERDR_SOCKET_PATH;
+    const socketHash = socket && createHash("sha256").update(socket).digest("hex");
     const assignments = globalProjectAssignmentSnapshot();
     for (const lead of allLeads) {
       if (
@@ -5595,6 +5598,44 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         )
       ) {
         managerLeadSessions.add(lead.lead);
+        const matches = assignments.get(lead.lead);
+        const match = matches?.length === 1 ? matches[0] : undefined;
+        // A verified assignment with no live Manager is outside Chief authority.
+        if (
+          options?.shutdown &&
+          match &&
+          match.socketHash === socketHash &&
+          !descriptors.some((manager) => manager.repoKey === match.assignment.repoKey)
+        ) {
+          const presence = readLocalLeadPresence(lead.lead);
+          if (
+            presence?.sessionKind === "managed" &&
+            presence.socket === socket &&
+            presence.workspaceId === lead.workspaceId &&
+            presence.paneId === lead.paneId &&
+            presence.tabId === lead.tabId &&
+            presence.instanceId === lead.instanceId &&
+            presence.expectedSessionPath === lead.expectedSessionPath &&
+            presence.claim.id === lead.presenceClaimId
+          ) {
+            try {
+              const supervisor = await host.resolveEffectiveSupervisor(
+                ctx,
+                lead.lead,
+                lead.workspaceId,
+              );
+              if (
+                supervisor.kind === "assigned" &&
+                supervisor.scope.repoKey === match.assignment.repoKey &&
+                supervisor.assignment.id === lead.lead &&
+                supervisor.assignment.branch === match.assignment.branch
+              )
+                orphanAssignedLeads.add(lead.lead);
+            } catch {
+              // Unverified assignment provenance still blocks shutdown.
+            }
+          }
+        }
         continue;
       }
       try {
@@ -5825,7 +5866,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       new Set(managers.flatMap((manager) => manager.leads.map((lead) => lead.session)));
     if (nested)
       for (const lead of allLeads)
-        if (managerLeadSessions.has(lead.lead) && !nested.has(lead.lead))
+        if (
+          managerLeadSessions.has(lead.lead) &&
+          !nested.has(lead.lead) &&
+          !orphanAssignedLeads.has(lead.lead)
+        )
           options?.shutdown?.push({
             role: "lead",
             session: lead.lead,
