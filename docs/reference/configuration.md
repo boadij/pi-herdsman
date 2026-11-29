@@ -9,10 +9,17 @@ user-wide file:
 <Pi agent directory>/pi-herdsman/config.json
 ```
 
-The default location is `~/.pi/agent/pi-herdsman/config.json`. Pi's native
-`getAgentDir()` determines the agent directory, so setting
-`PI_CODING_AGENT_DIR` relocates the file to
-`$PI_CODING_AGENT_DIR/pi-herdsman/config.json`.
+## Pi agent directory
+
+The default location is `~/.pi/agent/pi-herdsman/config.json`. Herdsman uses
+Pi's resolved agent directory (`getAgentDir()`), not a separate profile setting.
+Pi's `--agent-dir` takes precedence over `PI_CODING_AGENT_DIR`, which takes
+precedence over the default. Configuration, definitions and durable state use
+the resolved directory. For Herdr integration installation and standalone
+processes that use the environment, set `PI_CODING_AGENT_DIR` to the same directory.
+See [Getting started](../getting-started.md) for installation.
+
+## Trusted project preferences
 
 Two preferences can be overridden for a trusted project in Pi's
 `<project>/.pi/settings.json`:
@@ -166,12 +173,10 @@ bypass a retired marker for an Agent from another project when that target
 project's applicable opt-out cannot be verified. In that case, continue from
 the original trusted project context or create a fresh Agent.
 
-When the effective `autoActivateManager` preference is enabled, a session
-without a persisted `pi-herdsman-role` entry attempts Manager startup only from
-its Herdr primary workspace. Linked workspaces, unavailable eligibility
-evidence, or an existing Manager leave it as an ordinary Lead. The preference
-does not persist Manager role intent and changing it does not affect the current
-session.
+`autoActivateManager` controls optional startup for new eligible sessions.
+Changing it does not change the running role or an established Manager session's
+saved intent. See [Automatic Manager startup](commands.md#automatic-manager-startup)
+for eligibility, persistence and restoration behavior.
 
 `projectsDirectory` sets the default local root for repositories the Chief
 clones from a remote. It defaults to `~/Projects` and cannot be overridden in
@@ -290,9 +295,9 @@ location:
 ```
 
 `<resolved Pi agent directory>` means the result of Pi's native
-`getAgentDir()`. With a custom `PI_CODING_AGENT_DIR`, Pi resolves that value
-(including values such as `~`) before appending `pi-herdsman`; do not construct
-the path by concatenating the raw environment variable yourself. Use the
+`getAgentDir()`. Pi resolves its selected directory before appending
+`pi-herdsman`; use the [resolved location](#pi-agent-directory), not the raw
+environment variable. Use the
 native file-management operation for the current platform to delete that
 directory.
 

@@ -28,6 +28,8 @@ Chief are limited to their effective `agents` allowlist. Existing ownership
 controls remain available for the root session's own Agents when fresh
 delegation is disabled. `attach_handoff` is available only to managed Agents.
 
+**On this page:** [Handoff](#attach_handoff) · [Delegate](#delegate_agent) · [Resume](#resume_agent) · [List](#list_agents) · [Health](#health-attention) · [Inspect](#inspect_agent) · [Transcript](#read_agent_transcript) · [Read evidence](#read_evidence) · [Files](#files) · [Steer](#steer_agent) · [Interrupt](#interrupt_agent) · [Notify](#notify_owner) · [Reply](#reply_agent) · [Stop](#stop_agent) · [Results and errors](#result-delivery-and-errors)
+
 ## `attach_handoff`
 
 ```json
@@ -549,7 +551,7 @@ reusable direct-agent refs such as `result:researcher#1`, and canonical
 `result:<request-id>` refs already supplied as evidence. Semantic refs use the
 exact direct-agent label and index shown in a completion and resolve against the
 calling Pi session's current branch before ordinary file preparation; see
-[Result handoff](../guides/handoffs.md).
+[Result handoff](evidence.md).
 Ordinary paths are resolved from the controller cwd, checked as readable regular
 files, and canonicalized with `realpath`. Path inputs that fit the exact message
 limit are embedded; only operations that permit reference delivery may retain

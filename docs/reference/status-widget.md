@@ -2,8 +2,36 @@
 
 [Documentation index](../README.md)
 
-The TUI status widget is a local, display-only projection of exact managed
-agents plus controller-local transient starting assignments.
+The TUI status widget shows work and attention states. It is advisory, not
+assignment or control authority.
+
+```text
+● manager · example-project
+├─ ● feat/api
+└─ ◫ fix/docs
+```
+
+| Marker | Meaning |
+| --- | --- |
+| `●` | Working |
+| `◐` | Blocked |
+| `◌` | Starting or settling (rows) |
+| `○` | Idle or done |
+| `◉` | Idle with active descendants |
+| `?` | Unknown |
+| `×` | Lost |
+| `◫` | Paused project work |
+| `!` | Conflict or build mismatch (see row label) |
+| `>` | Selected (not a lifecycle state) |
+
+See [Navigation](#navigation) to focus sessions, [Height limit](#height-limit)
+to configure the display, and [Git indicators](#manager-git-indicators) to
+interpret branch statistics.
+
+## Role and ownership presentation
+
+The widget is a local, display-only projection of exact managed agents plus
+controller-local transient starting assignments.
 
 The header's leading symbol is an advisory activity indicator: `●` means local
 Pi execution is working, `◐` means it is blocked on a UI prompt, `○` means it
@@ -86,6 +114,8 @@ authorization, refresh cadence, expanded overviews, and model-facing context
 are unaffected. Only displayed eligible rows can be clicked. A changed setting
 is picked up through the existing render and reconciliation lifecycle; it does
 not introduce immediate cross-process synchronization.
+
+## Supervision rows
 
 Chief's header shows only nonzero categories (`manager`, `direct lead`), or
 `no reports`. Manager's header shows the project name and lists managed
@@ -209,6 +239,24 @@ the existing sampling pass. A stale or unavailable supervision snapshot hides
 the suffix. The optional header suffix is omitted or its branch shortened when
 the terminal is too narrow; complete numeric totals take priority over the
 branch when both are available.
+
+### Set a stacked branch comparison
+
+When work is created from an explicit branch base, Herdsman can set its
+comparison target automatically (see [delegate_work](staff.md#delegate_work)).
+To set, inspect or clear the advisory target manually:
+
+```sh
+git config --local --replace-all \
+  branch.feat/child.herdsman-base \
+  refs/heads/feat/parent
+git config --local --get-all branch.feat/child.herdsman-base
+git config --local --unset-all branch.feat/child.herdsman-base
+```
+
+Hosted pull-request retargeting does not update this setting. An unavailable
+configured parent suppresses numeric totals; the comparison does not establish
+hosted PR intent or integration readiness.
 
 ### Lead Git indicators
 

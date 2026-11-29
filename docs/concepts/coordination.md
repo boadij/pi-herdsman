@@ -1,6 +1,11 @@
 # Coordination
 
-[Documentation index](../README.md) · [Project orchestration](../guides/project-orchestration.md)
+[Documentation index](../README.md)
+
+Choose the role for the scope of work, not the number of Agents. Role (Lead,
+Manager, Chief or Agent), execution definition (how it works), authority (what
+it can control), and exact Pi session identity (which conversation and bindings
+it owns) are distinct. A definition or a copied conversation cannot grant authority. · [Project orchestration](../guides/project-orchestration.md)
 
 Pi Herdsman separates supervision, execution ownership, and physical placement.
 Those relationships intentionally do not collapse into one global Agent tree.
@@ -152,10 +157,10 @@ enter Manager mode; a Lead in a linked-worktree workspace remains a Lead. An
 ordinary Git primary workspace does not need an existing linked worktree before
 Manager activation; the first project delegation can create one.
 
-An optional user-wide auto-start preference can attempt the same Manager startup
-for a session with no persisted role intent in the primary workspace. Explicit
-session intent takes precedence, and automatic activation does not persist a
-Manager role.
+Eligible new sessions can optionally start as Manager in their primary workspace.
+See [Manager activation](../reference/commands.md#automatic-manager-startup) for
+persistence and eligibility, and [Configuration](../reference/configuration.md)
+for global and trusted-project preferences.
 
 Workspace membership is physical placement, not assignment ownership. Multiple
 Leads can share a workspace, and a branch can have a worktree without implying
@@ -244,6 +249,14 @@ Coordination crosses one authority edge at a time:
 | Down      | `message_staff`                                               | Manager -> ordinary Lead (cooperative steering)              |
 | Sideways  | `message_peer`                                                | Lead <-> Lead or Manager <-> Manager                         |
 | Ownership | Agent controls / `notify_owner`, `await_owner`, `reply_agent` | owner <-> directly owned Agent                               |
+
+Local coordination messages may include the sender's working directory and,
+when Git verifies it, the checkout, branch (or detached state), and full HEAD
+at publication time. Unavailable or ambiguous Git evidence is omitted. This
+is historical context, not authorization or a description of dirty, staged or
+untracked changes; it is not federated to remote peers. Current Manager
+supervision can also include optional branch/HEAD observations for verified
+checkouts without changing authority.
 
 ### Coordination does not imply dependency
 

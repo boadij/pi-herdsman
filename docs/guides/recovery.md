@@ -5,6 +5,37 @@
 Recovery is identity-safe and conservative. Use the public state and returned
 structured error before attempting another mutation.
 
+## Find the right recovery path
+
+| Symptom | First action |
+| --- | --- |
+| Flexible Lead works but cannot delegate | Check [definition discovery](#configuration-and-profile-errors). |
+| Profile failed to load or refresh | Repair configuration; see [profile errors](#configuration-and-profile-errors). |
+| Staff target rejected after a fork | Rediscover in the current session; see [Staff tools](../reference/staff.md). |
+| Agent is blocked | [Resolve the owner question](#agent-is-blocked). |
+| Agent is settling | [Wait for result delivery](#agent-is-settling). |
+| Agent is unknown or lost | [Unknown](#agent-is-unknown) or [lost](#agent-is-lost) recovery. |
+| Lead stopped or Manager disappeared | [Resume assigned work](project-orchestration.md#pause-and-resume) or [recover Manager](chief-supervision.md#recover-a-manager). |
+| Startup failed | [Startup failure](#startup-failure). |
+
+## Configuration and profile errors
+
+If new Agent delegation is unavailable, inspect the definition error and
+effective `agents` policy before retrying. `list_agents` validates the Agent
+roster, not all Coordinator profiles. The Definitions UI is the full inventory.
+
+For an eligible ordinary unbound Flexible Lead, invalid Agent references can
+deny fresh delegation without discarding valid execution restrictions. An
+unreadable optional profile at startup or branch restoration can leave the
+saved native Pi tools available without applying the profile's additions or
+exclusions. This is not a security sandbox: an unknown exclusion cannot be
+enforced. Do not assume the same fallback for assigned or supervisory sessions.
+
+Repair the selected definition and run `/lead-flexible` to reapply it.
+A failed explicit refresh retains the previous valid policy. For active Manager
+or Chief profiles, use their respective refresh commands after repair.
+See the [exact resolution and failure contract](../reference/agent-definition-schema.md#coordinator-definitions).
+
 ## Health attention
 
 Health attention is sent to the exact direct owner after fresh reconciliation

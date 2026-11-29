@@ -13,26 +13,20 @@ session with UI.
 
 ## Usage
 
-```text
-/herdsman
-/herdsman-version
-/herdsman-stats
-/herdsman-definitions
-/herdsman-placement [tab|subtree|split]
-/herdsman-stop
-/lead
-/lead-flexible
-/lead-orchestrate
-/manager
-/manager-refresh
-/manager-leave
-/manager-remove [<branch>]
-/manager-removal-confirmation [required|skip]
-/manager-forget <branch>
-/chief
-/chief-refresh
-/chief-leave
-```
+| Command | Purpose |
+| --- | --- |
+| [`/herdsman`](#usage) | Open controls and settings |
+| [`/herdsman-version`](#herdsman-version) | Inspect loaded build |
+| [`/herdsman-stats`](#herdsman-stats) | Inspect token usage and cost |
+| [`/herdsman-definitions`](#herdsman-definitions) | Inspect and edit definitions |
+| [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]` | Choose Agent layout |
+| [`/herdsman-stop`](#herdsman-stop) | Emergency Lead stop |
+| [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode) | Select or refresh ordinary mode |
+| [`/manager`, `/manager-refresh`, `/manager-leave`](#manager-activation) | Activate, refresh or leave Manager |
+| [`/manager-remove`](#worktree-removal) `[<branch>]` | Review or request worktree removal |
+| [`/manager-removal-confirmation`](#worktree-removal) `[required\|skip]` | Configure removal confirmation |
+| [`/manager-forget`](#worktree-removal) `<branch>` | Forget an eligible orphaned assignment |
+| [`/chief`, `/chief-refresh`, `/chief-leave`](#chief-activation) | Activate, refresh or leave Chief |
 
 Type `/flex` to discover `/lead-flexible`. Type `/leave` to discover Manager
 and Chief leave commands. Type `/manager` to discover Manager-related actions,
@@ -59,6 +53,8 @@ terms (including provider/model names). Use Up/Down to navigate, Enter to select
 and Escape to return. Clearing the query restores the full list. Filtering is
 local to the open menu, not a search across nested settings. Outside the TUI,
 Herdsman retains Pi's native selection prompt.
+
+### Lead mode
 
 `Lead mode` shows the current ordinary Lead mode (`flexible` or `orchestrate`).
 Selecting it opens the same selector as `/lead`. For a dedicated Managed Lead,
@@ -202,11 +198,13 @@ shared by trusted linked worktrees in the same clone.
 Coordinator profiles are not Agents and remain excluded as
 delegation targets. Manager/Chief profiles may nevertheless list ordinary
 Agent definitions in `agents` to authorize their own direct delegation.
-Runtime profiles support `Details` only;
-assigned Lead launch profiles support `Model`, `Thinking`, and `Details`, but
-have no `Enabled` action. Use `/manager-refresh` or `/chief-refresh` to validate and apply the
+Runtime-only profiles support `Details`; launch definitions expose applicable
+launch configuration and `Details` but Coordinator profiles have no `Enabled`
+action. Use `/manager-refresh` or `/chief-refresh` to validate and apply the
 active role's definition. Definition files are not watched while a profile is
 active.
+
+### Inspect effective instructions
 
 The `Details…` action appends a read-only inspection entry to the normal Pi chat
 transcript and closes the Definitions menu. The compact entry reports the
@@ -253,6 +251,8 @@ source paths; explicitly provisioned skill paths remain in the skills summary.
 
 `/herdsman-definitions` does not probe runtime tool availability.
 
+### Edit launch settings
+
 Selecting an ordinary Agent definition opens:
 
 ```text
@@ -263,15 +263,15 @@ Details…
 ```
 
 Model selection refreshes Pi's registry and stores the canonical provider/model
-token. `Inherit current session` removes the selected field. Unset model and
+token. `Remove local override` removes the selected field. Unset model and
 thinking rows display `inherit · <current session value>` when the current
 value is available. Thinking uses Pi's supported levels when the selected
 model is known.
 
-Selecting the managed Lead opens the same Model, Thinking, and Details actions,
-without `Enabled`.
-
-Selecting any runtime profile, including Manager and Chief, opens `Details` only.
+Assigned Lead launch profiles expose Model, Thinking and Details without
+`Enabled`. Chief-launched Manager profiles also expose applicable launch
+configuration. Runtime-only profiles expose Details. See the
+[definition schema](agent-definition-schema.md#coordinator-definitions).
 
 The definition editor's `Model` selector lists available models from Pi's
 refreshed model registry, plus the locally configured model if unavailable. It
@@ -293,8 +293,8 @@ changed.
 The Definitions UI shows configured or inherited launch settings, not the
 execution settings of already-running agents. Model, thinking, and enabled
 changes apply to future assignments, not already-running agents or the lead Pi
-session. Fresh `delegate` assignments inherit the spawning controller's
-current settings when fields are unset; `continue` restores the saved
+session. Fresh `delegate_agent` assignments inherit the spawning controller's
+current settings when fields are unset; `resume_agent` restores the saved
 session's settings.
 
 `Remove local override` removes only that source's field, allowing the next
@@ -353,6 +353,8 @@ A native name replaces Pi's first-message preview in the session selector.
 
 ## Project Manager and Chief
 
+### Manager activation
+
 By default, a session starts as a Lead. A Lead in an ordinary Git primary Herdr
 workspace can use `/manager` to claim the exclusive Manager lease for the
 physical Git repository and enter the Manager profile. This lease is shared
@@ -401,16 +403,25 @@ Leaving Manager restores the session's ordinary Lead tool baseline and selected
 execution profile. Their `agents` allowlist independently controls fresh direct delegation. See
 [Coordination](../concepts/coordination.md) for the role and project boundaries.
 
+### Automatic Manager startup
+
 The effective `Start Manager automatically` setting optionally makes a new session
 attempt that same Manager startup when it has no persisted role intent and
 starts in the project's primary workspace. A trusted project value can
 override the global default. Explicit persisted Lead, Manager, or Chief intent
 takes precedence. Ineligible or contended optional startup remains an ordinary
-Lead; successful automatic startup does not persist Manager intent or create
-a recovery reference. Changing the setting affects only a later
-`session_start`, not the running role.
+Lead. Successful automatic startup persists Manager role intent only after
+verified coordination publication; it does not create a recovery reference at
+that optional-startup boundary. Reload or continuation restores the established
+role subject to normal verification, even if the preference is later disabled.
+Existing Lead sessions and forks are not auto-promoted. At CLI startup, a
+session with only initialization metadata and no conversation history,
+Herdsman session identity or fork parent is new for this setting.
+Changing the preference does not change the running role.
 Automatic startup and Manager restoration do not initialize Git or ask for
 confirmation; Git initialization is limited to explicit Manager activation.
+### Worktree removal
+
 The Manager overview lists branch-based work, including paused work whose Lead
 is no longer running. It offers resume for paused work and focus or stop for a
 live assigned Lead, plus `Remove worktree…` for assigned projects including
@@ -492,6 +503,8 @@ configuration. See
 [Configuration](configuration.md#manager-local-merge) and
 [Staff tools](staff.md#integrate_branch).
 
+### Chief activation
+
 An eligible ordinary Lead can activate runtime Chief mode with `/chief`.
 While Chief, `/chief` opens the overview without refreshing the profile or
 waiting for the current turn to become idle. `/chief-refresh` revalidates and
@@ -506,6 +519,8 @@ Managers and ordinary Leads without an active project Manager. Ordinary Leads
 in a Manager's verified worktree group appear under that Manager instead. A
 Manager's roster contains eligible project-group Leads; exact current
 assignments alone grant project execution authority.
+
+### Native role tab names
 
 In Herdr, Herdsman best-effort names an eligible Lead controller's tab by its
 current role: `Lead`, `Managed Lead`, `Manager`, or `Chief`. `Managed Lead`

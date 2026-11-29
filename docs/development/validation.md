@@ -107,6 +107,27 @@ on POSIX and cleaned through the same process-group boundary. Windows timeout
 cleanup attempts to terminate the runner tree, but detached descendants can
 survive; reliable containment and post-parent leak accounting are not implemented.
 
+## Inspect tool policy
+
+For an integration-level smoke check, load the repository's
+`scripts/tool-policy-diagnostic.mjs` extension and set `POLICY_EVIDENCE`,
+`POLICY_LAUNCH`, `POLICY_FORBIDDEN`, and (for closed mode) `POLICY_ACTIVE` to
+the expected tool-name sets before launching Pi with the same `--tools` and
+extension arguments as the target agent. For ambient mode, leave
+`POLICY_LAUNCH` empty, omit `POLICY_ACTIVE`, and set
+`POLICY_FORBIDDEN_MODE=present`; closed mode defaults to `absent`. The
+diagnostic records active and provider-visible tool names plus tool-call
+outcomes, checks that the disposable probe is absent or present as selected,
+and can verify an allowed control with
+`POLICY_CONTROL`; it does not capture prompts or secrets. The hook observes
+Pi's provider-request payload, not a provider's final HTTP or WebSocket
+serialization.
+
+The same diagnostic's no-network negative probe can be run with
+`node scripts/tool-policy-diagnostic.mjs --dispatch-check`; it emits a
+deterministic forbidden `exec_command` call into an empty tool context and
+asserts Pi returns `Tool exec_command not found` without execution.
+
 ## Focused tests
 
 During implementation, use Node's direct test runner through the normal npm

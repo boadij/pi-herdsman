@@ -15,29 +15,6 @@ independent, branch-based Leads. Pi handles model conversations, herdr manages
 terminal sessions and workspaces, and Herdsman coordinates delegation,
 ownership, and supervision.
 
-## Emergent agentic workflows
-
-**Define the boundaries, not the workflow.**
-
-Fixed agent pipelines prescribe the next handoff. Pi Herdsman instead lets models
-decide how to split work, delegate to permitted Agents or Leads, and sequence or
-parallelize tasks as results arrive. The execution path emerges at runtime,
-while Herdsman enforces delegation permissions, ownership, project assignments,
-and supervision.
-
-Specialize Agents by responsibility and compose their execution capabilities
-through models, instructions, tools, and Pi extensions. Reuse shared expertise
-as preloaded instructions or on-demand skills. Herdsman coordinates bounded
-work without owning domain-specific behavior. Bring your own definitions or
-workflows; see [Agent definitions](docs/guides/agent-definitions.md) and
-[Coordination](docs/concepts/coordination.md#emergent-workflows-explicit-boundaries).
-
-## Demo
-
-_Advanced orchestration: a live Manager → Lead → Agent workflow._
-
-[![Live demo](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
-
 ## Quick start
 
 **Linux/macOS:**
@@ -68,8 +45,31 @@ Explain how the application starts.
 
 The Agent works asynchronously and returns its result to your Pi conversation.
 Use `/herdsman` to discover controls. See [Getting started](docs/getting-started.md)
-for prerequisites, model login, and troubleshooting, or
-[Container deployment](docs/guides/container-deployment.md) for Docker Compose.
+for prerequisites and model login, [Recovery](docs/guides/recovery.md) for
+troubleshooting, or [Container deployment](docs/guides/container-deployment.md) for Docker Compose.
+
+## Emergent agentic workflows
+
+**Define the boundaries, not the workflow.**
+
+Fixed agent pipelines prescribe the next handoff. Pi Herdsman instead lets models
+decide how to split work, delegate to permitted Agents or Leads, and sequence or
+parallelize tasks as results arrive. The execution path emerges at runtime,
+while Herdsman enforces delegation permissions, ownership, project assignments,
+and supervision.
+
+Specialize Agents by responsibility and compose their execution capabilities
+through models, instructions, tools, and Pi extensions. Reuse shared expertise
+as preloaded instructions or on-demand skills. Herdsman coordinates bounded
+work without owning domain-specific behavior. Bring your own definitions or
+workflows; see [Agent definitions](docs/guides/agent-definitions.md) and
+[Coordination](docs/concepts/coordination.md#emergent-workflows-explicit-boundaries).
+
+## Demo
+
+_Advanced orchestration: a live Manager → Lead → Agent workflow._
+
+[![Live demo](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
 ## What Pi Herdsman gives you
 
@@ -107,27 +107,21 @@ An optional **Chief** supervises Managers and eligible ordinary Leads without
 an active project Manager. These roles define authority, not a mandatory task
 sequence. Project assignments remain durable across Manager turnover.
 
-See [Coordination](docs/concepts/coordination.md) for role boundaries and
-[Project orchestration](docs/guides/project-orchestration.md) for assignments,
-recovery, and integration.
+Start with [Working with Agents](docs/guides/working-with-agents.md) for ordinary Pi work.
+Use [Project orchestration](docs/guides/project-orchestration.md) for branch-based work or
+[Chief supervision](docs/guides/chief-supervision.md) for multiple projects.
+[Coordination](docs/concepts/coordination.md) explains the authority boundaries.
 
 ## Project status & roadmap
 
-Pi Herdsman is pre-1.0. These capabilities are available today:
-
-- **Lead & Agent orchestration.** Background and nested delegation, result handoffs, and local peer communication.
-- **Manager orchestration.** Branch-based work assignments, supervision, pause/resume, and authorized local integration.
-- **Chief supervision.** Supervises current Managers and eligible ordinary Leads within one herdr runtime.
-- **Federated peer messaging.** Eligible Managers and ordinary Leads can communicate across connected machines, with durable replies.
+Pi Herdsman is pre-1.0. All capabilities above are available today.
 
 **Current federation limitations:** Independent discovery and initiation require
 an SSH route from the initiating machine; an existing correspondence allows
 replies without reverse SSH. Different Herdsman builds cannot yet exchange
 ordinary messages. See [Peer communication](docs/reference/peer.md).
 
-**Open proposals:** [bidirectional initiation over one-way connections (#790)](https://github.com/boadij/pi-herdsman/issues/790),
-[cross-build messaging (#688)](https://github.com/boadij/pi-herdsman/issues/688),
-and [portable repository runtime (#755)](https://github.com/boadij/pi-herdsman/issues/755).
+See [open issues](https://github.com/boadij/pi-herdsman/issues) for the roadmap.
 
 **Early-stage project:** Pre-1.0 releases may introduce breaking changes.
 See the [changelog](CHANGELOG.md) for release and migration guidance.
@@ -137,7 +131,8 @@ See the [changelog](CHANGELOG.md) for release and migration guidance.
 Browse the [documentation index](docs/README.md), or jump to:
 
 - **Start:** [Getting started](docs/getting-started.md)
-- **Orchestrate:** [Project orchestration](docs/guides/project-orchestration.md) and [Coordination](docs/concepts/coordination.md)
+- **Work with Agents:** [Working with Agents](docs/guides/working-with-agents.md)
+- **Orchestrate:** [Project orchestration](docs/guides/project-orchestration.md) and [Chief supervision](docs/guides/chief-supervision.md)
 - **Customize:** [Agent definitions](docs/guides/agent-definitions.md)
 - **Integrate:** [Coordination API](docs/coordination-api.md) and [Peer communication](docs/reference/peer.md)
 - **Contribute:** [Contributing](CONTRIBUTING.md)

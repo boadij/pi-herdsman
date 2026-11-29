@@ -32,10 +32,14 @@ disagrees.
 | Agent identity                                         | [Agents and identity](../concepts/agents.md)                        |
 | Delegation and execution ownership                     | [Delegation](../concepts/delegation.md)                             |
 | Asynchronous Agent lifecycle                           | [Lifecycle](../concepts/lifecycle.md)                               |
+| Ordinary Lead and Agent workflow | [Working with Agents](../guides/working-with-agents.md) |
+| Chief workflow | [Chief supervision](../guides/chief-supervision.md) |
 | Manager workflow                                       | [Project orchestration](../guides/project-orchestration.md)         |
 | Creating Agent definitions                             | [Agent definitions](../guides/agent-definitions.md)                 |
-| Overrides and prompt composition                       | [Customizing bundled Agents](../guides/customizing-agents.md)       |
-| Handoffs, files, and result references                 | [Handoffs and files](../guides/handoffs.md)                         |
+| Agent customization | [Customizing bundled Agents](../guides/customizing-agents.md) |
+| Coordinator customization | [Customizing Coordinators](../guides/customizing-coordinators.md) |
+| Evidence-sharing workflow | [Handoffs and files](../guides/handoffs.md) |
+| Exact evidence, retention and result-reference contract | [Evidence and result references](../reference/evidence.md) |
 | Operator recovery                                      | [Recovery](../guides/recovery.md)                                   |
 | Container deployment                                   | [Container deployment](../guides/container-deployment.md)           |
 | Agent ownership contract                               | [Agent tools](../reference/agent.md)                                |
@@ -45,7 +49,7 @@ disagrees.
 | Supervisor and ask contract                            | [Supervisor tools](../reference/supervisor.md)                      |
 | Peer contract                                          | [Peer tools](../reference/peer.md)                                  |
 | Slash commands                                         | [Commands](../reference/commands.md)                                |
-| Agent-definition fields                                | [Agent-definition schema](../reference/agent-definition-schema.md)  |
+| Definition fields, layering and prompt composition                                | [Agent-definition schema](../reference/agent-definition-schema.md)  |
 | Public Agent states                                    | [Agent states](../reference/agent-states.md)                        |
 | Settings                                               | [Configuration](../reference/configuration.md)                      |
 | TUI status presentation                                | [Status widget](../reference/status-widget.md)                      |
@@ -75,13 +79,18 @@ Do not enumerate every request field.
 
 Explain how to accomplish a task.
 
-Use realistic workflow examples and link to reference for exhaustive semantics.
+Put the useful task steps and smallest working example before exhaustive rules.
+Use realistic workflow examples and link to reference for exact semantics. Keep
+consequential restrictions at the point where a reader acts.
 
 ### Reference
 
 Specify exact accepted values, state, precedence, and operation behavior.
 
-Avoid tutorial narrative and product positioning.
+Avoid tutorial narrative and product positioning. Organize long references for
+lookup with descriptive headings, a compact contents or tool index, and tables
+when they make comparison easier. Split a page only for a distinct reader task
+or canonical contract, not an arbitrary word count.
 
 ### Development
 
@@ -128,6 +137,8 @@ aligned.
 - Current behavior only in product and maintainer guidance; ADRs retain history
 - Progressive disclosure from outcome to exact contract
 - Prefer a diagram or table only when it removes prose
+- Keep paragraphs focused; use explicit links to the relevant reference section
+- Move or delete redundant detail before introducing another explanation
 - Spell the visible product `Pi Herdsman`, package/repository `pi-herdsman`, configuration file `config.json`, and upstream dependency `herdr`
 - No backlog task numbers in product docs
 - Examples must match current accepted schemas

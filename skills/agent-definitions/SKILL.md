@@ -38,6 +38,7 @@ this skill does not define another schema or management API.
    - `../../docs/reference/agent-definition-schema.md`
    - `../../docs/guides/agent-definitions.md`
    - `../../docs/guides/customizing-agents.md`
+   - `../../docs/guides/customizing-coordinators.md`
 
    Manager definitions and assigned Lead profiles may have documented launch
    settings. Ordinary Flexible/Orchestrate profiles and Chief are runtime-only.
