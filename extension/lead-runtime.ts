@@ -4956,6 +4956,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     classifyBuilds = false,
     knownTopology?: HerdrRecord,
     exactSession?: string,
+    observedSessions?: Set<string>,
   ): Promise<SupervisionPresentationSnapshot> => {
     if (host.activeRole() === "chief" && !includeAll) {
       const incompatible: import("./supervision.ts").IncompatibleStaff[] = [];
@@ -5151,6 +5152,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       const sessionId = identity?.piSessionId ?? savedId;
       if (!sessionId) return [];
       if (!exactSession || sessionId === exactSession) {
+        observedSessions?.add(sessionId);
         try {
           const state = identity
             ? coordinatorPresenceState(identity)
@@ -5271,6 +5273,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         (await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, ctx.signal));
       const inventory =
         suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
+      // An observed assignment may be non-actionable without being absent.
+      const observedSessions = options?.unverified ? new Set<string>() : undefined;
       const snapshot = await loadSupervisionSnapshot(
         ctx,
         inventory,
@@ -5279,6 +5283,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         true,
         options?.topology,
         options?.exactSession,
+        observedSessions,
       );
       if ("managers" in snapshot) throw new Error("Manager Lead inventory is unavailable");
       for (const report of snapshot.incompatible ?? [])
@@ -5307,10 +5312,33 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           return false;
         return current.sessionKind === (sessions.has(lead.lead) ? "managed" : "ordinary");
       };
-      const candidates = snapshot.leads.filter(
-        (lead) =>
-          (!options?.exactSession || lead.lead === options.exactSession) && eligibleLead(lead),
-      );
+      const recordUnverifiedPresence = (session: string) => {
+        if (sessions.has(session))
+          options?.unverified?.push({
+            lead: session,
+            status: "unknown",
+            issue: "Live Lead presence could not be verified",
+          });
+      };
+      for (const session of observedSessions ?? []) {
+        if (
+          sessions.has(session) &&
+          !snapshot.leads.some((lead) => lead.lead === session) &&
+          !snapshot.incompatible?.some(
+            (report) =>
+              report.role === "lead" &&
+              report.session === session &&
+              scope.workspaceIds.includes(report.workspaceId),
+          )
+        )
+          recordUnverifiedPresence(session);
+      }
+      const candidates = snapshot.leads.filter((lead) => {
+        if (options?.exactSession && lead.lead !== options.exactSession) return false;
+        if (eligibleLead(lead)) return true;
+        recordUnverifiedPresence(lead.lead);
+        return false;
+      });
       const initial = await Promise.all(
         candidates.map(async (lead) => {
           const unverified = (status: UnverifiedLead["status"], issue: string) => {

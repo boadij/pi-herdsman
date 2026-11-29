@@ -10758,11 +10758,25 @@ async function runChiefManagerSmoke(ctx) {
             entry.details?.requestId === assignment.requestId &&
             entry.details?.piSessionId === assignment.piSessionId,
         );
-      if (ownerReceipt)
+      if (ownerReceipt) {
+        const failed = ownerReceipt.details.status === "failed";
+        if (failed) {
+          const code = ownerReceipt.details.error?.code;
+          ctx.ownedAgentReceiptErrorCode = [
+            "empty_result",
+            "execution_error",
+            "result_too_large",
+            "write_failure",
+            "aborted",
+          ].includes(code)
+            ? code
+            : "unknown";
+        }
         fail(
           "owned Agent assignment settled before required readiness",
-          ownerReceipt.details.status === "failed" ? "failed" : "completed",
+          failed ? "failed" : "completed",
         );
+      }
       const { session, mailbox } = await readOwnedAgentSnapshots(
         () => exactIsolatedSession(ctx, assignment.piSessionId),
         () => smokeMailbox(ctx, assignment),
@@ -13202,9 +13216,12 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
       "chief-manager-smoke-second-agent",
     ].includes(smokeStage)
       ? {
-          ownedAgentReadiness: ownedAgentReadinessEvidence(
-            ctx.ownedAgentReadiness ?? smoke?.lastEvidence,
-          ),
+          ownedAgentReadiness: {
+            ...ownedAgentReadinessEvidence(ctx.ownedAgentReadiness ?? smoke?.lastEvidence),
+            ...(ctx.ownedAgentReceiptErrorCode
+              ? { receiptErrorCode: ctx.ownedAgentReceiptErrorCode }
+              : {}),
+          },
         }
       : {}),
     ...(ctx.scenario === "continuation" &&

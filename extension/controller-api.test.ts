@@ -3788,6 +3788,7 @@ async function runManagerStartupScenario(
   });
   let duplicateWorktree = false;
   let hideActiveLead = false;
+  let losePresenceDuringProvenance = false;
   let uiSessionId: string | undefined;
   let removalCommands: string[][] = [];
   const respond = (result: any) => ({
@@ -3942,6 +3943,10 @@ async function runManagerStartupScenario(
       });
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "list") {
+      if (losePresenceDuringProvenance && args[3] === childWorkspace) {
+        losePresenceDuringProvenance = false;
+        removePeerLeadRecord(peerRuntime(), staleId);
+      }
       worktreeListCalls++;
       if (args.includes("--workspace")) projectTopologyListCalls++;
       return respond({
@@ -4421,6 +4426,7 @@ async function runManagerStartupScenario(
                     worktree: {
                       checkout_path: childPath,
                       repo_key: repoKey,
+                      ...(losePresenceDuringProvenance ? { repo_root: childPath } : {}),
                     },
                   },
                 ]
@@ -5348,6 +5354,53 @@ async function runManagerStartupScenario(
         );
         assert.equal(assignedLeadRepositoryScopeCalls, repositoryBeforeRecovery + 1);
         assert.equal(projectTopologyListCalls, topologyBeforeRecovery + 1);
+
+        for (const disappearAfterProjectionStarts of [false, true]) {
+          const peers = peerRuntime();
+          const losePresence = () => {
+            if (!disappearAfterProjectionStarts) {
+              removePeerLeadRecord(peers, staleId);
+              return;
+            }
+            losePresenceDuringProvenance = true;
+          };
+          try {
+            losePresence();
+            const listing = await listStaff.execute("list", {}, undefined, undefined, ctx);
+            assert.equal(
+              listing.details.work.find((work: any) => work.branch === "smoke/recover")?.status,
+              "unknown",
+              String(disappearAfterProjectionStarts),
+            );
+            assert.equal(
+              listing.details.reports.some((report: any) => report.branch === "smoke/recover"),
+              false,
+            );
+            if (disappearAfterProjectionStarts) publishChildPresence(staleId);
+            losePresence();
+            await assert.rejects(
+              pi.tools
+                .find((tool) => tool.name === "message_staff")!
+                .execute(
+                  "message",
+                  { branch: "smoke/recover", message: "DO_NOT_PUBLISH_UNVERIFIED" },
+                  undefined,
+                  undefined,
+                  ctx,
+                ),
+              /Assigned Lead verification is unavailable; no staff action was taken/,
+            );
+            assert.deepEqual(messages(), []);
+          } finally {
+            losePresenceDuringProvenance = false;
+            publishChildPresence(staleId);
+          }
+          const listing = await listStaff.execute("list", {}, undefined, undefined, ctx);
+          assert.equal(
+            listing.details.work.find((work: any) => work.branch === "smoke/recover")?.status,
+            "active",
+          );
+        }
 
         const repositoryBeforeMessage = assignedLeadRepositoryScopeCalls;
         await pi.tools
