@@ -108,6 +108,7 @@ import {
   claimSessionActivationLock as claimExactSessionActivationLock,
   ProcessLockOccupiedError,
   tryClaimAssignmentLock,
+  waitForAssignmentLock,
 } from "./lock.ts";
 import type { ManagedAgentControlState, SpawnPlacement, MessageFileInput } from "./core.ts";
 import {
@@ -4376,15 +4377,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     operation: string,
     label: string,
   ) => {
-    const deadline = Date.now() + 30_000;
-    while (true) {
-      const release = tryClaimAssignmentLock(mailbox);
-      if (release) return release;
-      if (Date.now() >= deadline) {
-        return claimAssignmentLock(mailbox, operation, { label });
-      }
-      await delay(10, undefined, { signal });
-    }
+    const release = await waitForAssignmentLock(mailbox, signal);
+    if (release) return release;
+    signal?.throwIfAborted();
+    return claimAssignmentLock(mailbox, operation, { label });
   };
   const claimSessionActivationLock = (sessionPath: string): (() => void) => {
     const canonical = canonicalSessionPath(sessionPath);
@@ -5066,6 +5062,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           paneId: runtime.paneId,
         });
     try {
+      signal?.throwIfAborted();
       const current = readAgentState(runtime.mailboxPath);
       if (!current) fail("target_not_found", "Agent mailbox state is unavailable", operation);
       if (

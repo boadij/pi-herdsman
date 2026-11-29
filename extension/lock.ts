@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { herdsmanTempRoot, isIncidentalMetadata, nodeOnlyAgentDir } from "./storage.ts";
 
@@ -88,6 +89,21 @@ export function tryClaimAssignmentLock(mailbox: string): (() => void) | undefine
   } catch (error) {
     if (error instanceof ProcessLockOccupiedError) return undefined;
     throw error;
+  }
+}
+
+export async function waitForAssignmentLock(
+  mailbox: string,
+  signal?: AbortSignal,
+): Promise<(() => void) | undefined> {
+  const deadline = performance.now() + 30_000;
+  while (true) {
+    signal?.throwIfAborted();
+    const release = tryClaimAssignmentLock(mailbox);
+    if (release) return release;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return undefined;
+    await delay(Math.min(10, remaining), undefined, { signal });
   }
 }
 

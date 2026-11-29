@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import {
@@ -2680,6 +2680,49 @@ test("agent rejects task replay while result persistence recovery is present", (
   resetAgentMailbox(mailbox);
 });
 
+// The second monotonic clock read follows a failed synchronous lock attempt.
+async function duringAssignmentContention<T>(
+  t: TestContext,
+  mailbox: string,
+  requestId: string,
+  execute: () => T,
+  onWait?: () => void,
+): Promise<Awaited<T>> {
+  const before = readAgentState(mailbox);
+  assert.equal(before?.lastAck?.requestId, requestId);
+  assert.equal(before?.lastAck?.accepted, true);
+  assert.equal(before?.activeRequestId, requestId);
+  assert.equal(before?.pendingAskId, undefined);
+  const release = claimProcessLock(assignmentLockPathForTest(mailbox));
+  let observed!: () => void;
+  const contention = new Promise<void>((resolve) => {
+    observed = resolve;
+  });
+  const now = performance.now.bind(performance);
+  let calls = 0;
+  const clock = t.mock.method(performance, "now", () => {
+    if (++calls === 2) observed();
+    return now();
+  });
+  try {
+    const publication = Promise.resolve(execute());
+    const outcome = await Promise.race([
+      contention.then(() => "waiting"),
+      publication.then(() => "published"),
+    ]);
+    assert.equal(outcome, "waiting");
+    assert.deepEqual(readAgentState(mailbox), before);
+    assert.equal(realFs.existsSync(join(mailbox, "ask.json")), false);
+    assert.deepEqual(readOwnerMessages(mailbox), []);
+    assert.equal(readResult(mailbox, requestId), undefined);
+    onWait?.();
+    return publication;
+  } finally {
+    clock.mock.restore();
+    release();
+  }
+}
+
 test("agent await_owner blocks settlement and reply resumes the same assignment", async (t) => {
   const mailbox = setAgentEnvironment();
   let context: ReturnType<typeof fakeAgentContext>;
@@ -2721,7 +2764,6 @@ test("agent await_owner blocks settlement and reply resumes the same assignment"
     agent.events.get("input")![0]({ text: controlMarker(assignment.requestId) }, context),
     { action: "transform", text: assignment.text },
   );
-  removeRequest(mailbox, assignment.requestId);
   branch[0] = {
     type: "message",
     message: {
@@ -2765,15 +2807,56 @@ test("agent await_owner blocks settlement and reply resumes the same assignment"
   assert.equal(readPendingAsk(mailbox, readAgentState(mailbox)!), undefined);
   assert.equal(invalidAskState?.activeRequestId, assignment.requestId);
   assert.equal(realFs.existsSync(join(mailbox, "ask.json")), false);
-  const ask = await askTool.execute(
-    "ask",
-    {
-      question: "Should the token be ALPHA or BETA?",
-      files: [askFile],
-    },
-    undefined,
-    undefined,
-    context,
+  const previous = readAgentState(mailbox)!;
+  const competingAsk: AskRecord = {
+    version: 5,
+    askId: randomUUID(),
+    requestId: assignment.requestId,
+    runId: previous.runId,
+    ownerSessionId: previous.ownerSessionId,
+    workspaceId: previous.workspaceId,
+    agentLabel: previous.agentLabel,
+    paneId: previous.paneId,
+    piSessionId: previous.piSessionId,
+    question: "Another owner question",
+    createdAt: Date.now(),
+  };
+  const waitingElsewhere = { ...previous, pendingAskId: competingAsk.askId };
+  await assert.rejects(
+    duringAssignmentContention(
+      t,
+      mailbox,
+      assignment.requestId,
+      () =>
+        askTool.execute(
+          "competing",
+          { question: "Do not replace it" },
+          undefined,
+          undefined,
+          context,
+        ),
+      () => {
+        writeAsk(mailbox, competingAsk);
+        writeAgentState(mailbox, waitingElsewhere);
+      },
+    ),
+    /already waiting for an owner reply/,
+  );
+  assert.deepEqual(readPendingAsk(mailbox, readAgentState(mailbox)!), competingAsk);
+  removeAsk(mailbox);
+  writeAgentState(mailbox, previous);
+
+  const ask = await duringAssignmentContention(t, mailbox, assignment.requestId, () =>
+    askTool.execute(
+      "ask",
+      {
+        question: "Should the token be ALPHA or BETA?",
+        files: [askFile],
+      },
+      undefined,
+      undefined,
+      context,
+    ),
   );
   assert.equal(ask.terminate, true);
   assert.deepEqual(ask.details, {
@@ -2845,7 +2928,100 @@ test("agent await_owner blocks settlement and reply resumes the same assignment"
   realFs.rmSync(askFile, { force: true });
 });
 
-test("notify_owner durably queues nonblocking notices without blocking assignment completion", async () => {
+test("await_owner rolls back an uncommitted question but preserves a committed one", async () => {
+  const { createManagedAgentAskOwnerHandler } = await import("./managed-agent-runtime.ts");
+  const { readAsk } = await import("./mailbox.ts");
+  const mailbox = setAgentEnvironment();
+  const context = fakeAgentContext();
+  const state = {
+    ...managedState("registered-agent", randomUUID()),
+    piSessionId: context.sessionManager.getSessionId(),
+    piSessionFile: context.sessionManager.getSessionFile(),
+    ownerSessionId: process.env.PI_HERDSMAN_OWNER_SESSION_ID!,
+  };
+  const failure = new Error("Injected state publication failure");
+  for (const committed of [false, true]) {
+    writeAgentState(mailbox, state);
+    const execute = createManagedAgentAskOwnerHandler({
+      state: () => state,
+      setState: () => assert.fail("State persistence threw"),
+      sameIdentity: (left, right) => left.piSessionId === right.piSessionId,
+      eligible: () => true,
+      rejectionReason: () => "not eligible",
+      isSoleToolCall: () => true,
+      messageLimits: async () => ({ inline: { bytes: 1024 }, mailbox: { bytes: 1024 } }),
+      prepare: async (_ctx, question) => ({ text: question, resultBindings: [] }),
+      checkMailboxSize: () => {},
+      withPublication: async (_mailbox, _expected, _ctx, _signal, publish) => publish(state),
+      readState: readAgentState,
+      readAsk,
+      writeState: (path, next) => {
+        if (committed) writeAgentState(path, next);
+        throw failure;
+      },
+      writeAsk,
+      removeAsk,
+      latest: () => assert.fail("Question did not complete"),
+    });
+    await assert.rejects(
+      execute("test", { question: "Keep the committed question?" }, undefined, undefined, context),
+      (error) => error === failure,
+    );
+    const stored = readAgentState(mailbox)!;
+    if (committed) assert.equal(readPendingAsk(mailbox, stored)?.requestId, state.activeRequestId);
+    else {
+      assert.equal(stored.pendingAskId, undefined);
+      assert.equal(readAsk(mailbox), undefined);
+    }
+  }
+  resetAgentMailbox(mailbox);
+});
+
+test("notify_owner publishes before shutdown queued by final validation", async () => {
+  const mailbox = setAgentEnvironment();
+  const agent = fakePi();
+  registerExtension!(agent.pi as never);
+  const notify = agent.tools.find((tool) => tool.name === "notify_owner")!;
+  const context = fakeAgentContext();
+  await agent.events.get("session_start")![0](undefined, context);
+  const state = readAgentState(mailbox)!;
+  const assignment: RequestRecord = {
+    version: 5,
+    runId: state.runId,
+    requestId: randomUUID(),
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: state.agentLabel,
+    paneId: state.paneId,
+    kind: "task",
+    text: "continue",
+    createdAt: Date.now(),
+  };
+  writeRequest(mailbox, assignment);
+  assert.deepEqual(
+    agent.events.get("input")![0]({ text: controlMarker(assignment.requestId) }, context),
+    { action: "transform", text: assignment.text },
+  );
+  let publishedAtShutdown: boolean | undefined;
+  support.agentStateReadHook = () => {
+    if (!realFs.existsSync(assignmentLockPathForTest(mailbox))) return;
+    support.agentStateReadHook = undefined;
+    queueMicrotask(() => {
+      agent.events.get("session_shutdown")![0]();
+      publishedAtShutdown = readOwnerMessages(mailbox).length === 1;
+    });
+  };
+  try {
+    await notify.execute("notice", { message: "Before shutdown" }, undefined, undefined, context);
+    assert.equal(publishedAtShutdown, true, "publication must not run after shutdown");
+  } finally {
+    support.agentStateReadHook = undefined;
+    agent.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(mailbox);
+  }
+});
+
+test("notify_owner durably queues nonblocking notices without blocking assignment completion", async (t) => {
   const mailbox = setAgentEnvironment();
   const agent = fakePi();
   registerExtension!(agent.pi as never);
@@ -2871,20 +3047,86 @@ test("notify_owner durably queues nonblocking notices without blocking assignmen
     agent.events.get("input")![0]({ text: controlMarker(assignment.requestId) }, context),
     { action: "transform", text: assignment.text },
   );
-  removeRequest(mailbox, assignment.requestId);
+  const before = readAgentState(mailbox)!;
+  const controller = new AbortController();
+  const publish = (signal?: AbortSignal) =>
+    notify.execute("guarded", { message: "Do not publish this" }, signal, undefined, context);
+  await assert.rejects(
+    duringAssignmentContention(
+      t,
+      mailbox,
+      assignment.requestId,
+      () => publish(controller.signal),
+      () => controller.abort(),
+    ),
+    { name: "AbortError" },
+  );
+  await assert.rejects(publish(controller.signal), { name: "AbortError" });
+  for (const change of ["assignment", "mailbox"] as const) {
+    try {
+      await assert.rejects(
+        duringAssignmentContention(
+          t,
+          mailbox,
+          assignment.requestId,
+          () => publish(),
+          () => {
+            if (change === "assignment")
+              writeAgentState(mailbox, { ...before, activeRequestId: randomUUID() });
+            else process.env.PI_HERDSMAN_MAILBOX = join(mailbox, "wrong-mailbox");
+          },
+        ),
+        /assignment changed during owner-message publication/,
+      );
+    } finally {
+      process.env.PI_HERDSMAN_MAILBOX = mailbox;
+      writeAgentState(mailbox, before);
+    }
+    assert.deepEqual(readOwnerMessages(mailbox), []);
+  }
+
+  const lockPath = assignmentLockPathForTest(mailbox);
+  const release = claimProcessLock(lockPath);
+  let clockCalls = 0;
+  const clock = t.mock.method(performance, "now", () => clockCalls++ * 30_000);
+  try {
+    const { OperationError } = await import("./errors.ts");
+    await assert.rejects(publish(), (error) => {
+      assert.ok(error instanceof OperationError);
+      assert.equal(error.message, "Managed assignment is already changing");
+      assert.equal(error.detail.category, "agent_busy");
+      assert.equal(error.detail.operation, "notify_owner");
+      return true;
+    });
+    assert.equal(clockCalls, 2);
+  } finally {
+    clock.mock.restore();
+    release();
+  }
+  realFs.mkdirSync(lockPath);
+  try {
+    await assert.rejects(publish(), /Unable to verify managed assignment/);
+  } finally {
+    realFs.rmdirSync(lockPath);
+  }
+
   const filePath = join(testTmpRoot, "notify-owner-evidence.md");
   realFs.writeFileSync(filePath, "confirmed finding");
-  const result = await notify.execute(
-    "notice",
-    { message: "The behavior changed; I am adapting.", files: [filePath] },
-    undefined,
-    undefined,
-    context,
+  const result = await duringAssignmentContention(t, mailbox, assignment.requestId, () =>
+    notify.execute(
+      "notice",
+      { message: "The behavior changed; I am adapting.", files: [filePath] },
+      undefined,
+      undefined,
+      context,
+    ),
   );
   assert.equal(result.terminate, undefined);
   assert.deepEqual(readAgentState(mailbox)?.pendingAskId, undefined);
   assert.equal(readAgentState(mailbox)?.activeRequestId, assignment.requestId);
-  const [saved] = readOwnerMessages(mailbox);
+  const messages = readOwnerMessages(mailbox);
+  assert.equal(messages.length, 1);
+  const [saved] = messages;
   assert.ok(saved);
   assert.equal(saved.text.includes("confirmed finding"), true);
   assert.equal(saved.requestId, assignment.requestId);
@@ -2896,16 +3138,43 @@ test("notify_owner durably queues nonblocking notices without blocking assignmen
       undefined,
       context,
     );
-  await assert.rejects(
-    notify.execute(
-      "over-capacity",
-      { message: "This ninth notice must not be accepted." },
-      undefined,
-      undefined,
-      context,
-    ),
-    /Eight owner notifications are already awaiting confirmed delivery/,
-  );
+  const invalidOwner = join(lockPath, "unexpected-owner");
+  support.agentStateReadHook = () => {
+    if (!realFs.existsSync(lockPath)) return;
+    support.agentStateReadHook = undefined;
+    realFs.writeFileSync(invalidOwner, "");
+  };
+  try {
+    await assert.rejects(
+      notify.execute(
+        "over-capacity",
+        { message: "This ninth notice must not be accepted." },
+        undefined,
+        undefined,
+        context,
+      ),
+      /Eight owner notifications are already awaiting confirmed delivery/,
+    );
+    assert.ok(
+      agent.entries.some((entry) => {
+        const record = entry as { customType?: string; data?: { error?: string } };
+        return (
+          record.customType === "pi_herdsman_state_error" &&
+          record.data?.error?.includes("Unable to verify managed assignment ownership")
+        );
+      }),
+    );
+  } finally {
+    support.agentStateReadHook = undefined;
+    if (realFs.existsSync(invalidOwner)) {
+      // This test deliberately invalidated its own lease.
+      const owners = realFs.readdirSync(lockPath).filter((name) => name !== "unexpected-owner");
+      assert.equal(owners.length, 1);
+      realFs.unlinkSync(invalidOwner);
+      realFs.unlinkSync(join(lockPath, owners[0]!));
+      realFs.rmdirSync(lockPath);
+    }
+  }
   agent.events.get("message_end")![0](
     { message: { role: "assistant", content: "Finished without waiting." } },
     context,
