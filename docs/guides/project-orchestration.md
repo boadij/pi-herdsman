@@ -50,7 +50,8 @@ The original assignment branch remains the handle even if the Lead checks
 out another branch in its worktree. The Lead owns technical decisions and its
 Agent tree; Manager owns project scope, priorities and assignment acceptance.
 
-Use `delegate_work` for new work and `resume_work` for existing assigned work.
+You can ask the Manager to start new work or resume an existing assignment.
+Underneath, it uses `delegate_work` or `resume_work` respectively.
 The [Staff reference](../reference/staff.md#delegate_work) owns the exact
 launch, trust, and profile-selection contract. Use
 [Coordinator customization](customizing-coordinators.md#managed-project-lead)
@@ -113,10 +114,10 @@ Review the API Lead's outcome. If the required validation is complete,
 accept its exact revision; otherwise ask the Lead for the missing evidence.
 ```
 
-Use ordinary messaging for timely questions or corrections; do not repeatedly
-poll staff while waiting for normal delivery. Continue independent
-coordination. External operations such as CI may need monitoring by their
-authorized executor.
+The Manager can send timely questions or corrections while other work
+continues. Herdsman delivers reports automatically, so you do not need to
+request repeated progress checks. External operations such as CI may still
+need monitoring by the Lead responsible for them.
 
 A report is not proof of acceptance or passed tests. Project reports carry
 summary text, not attachments; explicitly transfer relevant files and result

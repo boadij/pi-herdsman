@@ -41,7 +41,9 @@ disagrees.
 | Evidence-sharing workflow | [Handoffs and files](../guides/handoffs.md) |
 | Exact evidence, retention and result-reference contract | [Evidence and result references](../reference/evidence.md) |
 | Operator recovery | [Recovery](../guides/recovery.md) |
-| Container deployment | [Container deployment](../guides/container-deployment.md) |
+| Container setup | [Container deployment](../guides/container-deployment.md) |
+| Container networking and storage | [Container configuration](../guides/container-configuration.md) |
+| Container updates and package maintenance | [Container maintenance](../guides/container-maintenance.md) |
 | Agent ownership contract | [Agent tools](../reference/agent.md) |
 | `notify_owner` contract | [`notify_owner`](../reference/notify-owner.md) |
 | `await_owner` contract | [`await_owner`](../reference/await-owner.md) |
@@ -79,6 +81,10 @@ Do not enumerate every request field.
 
 Explain how to accomplish a task.
 
+Address the human user first. Describe what they see, what it means, and how
+they can act through Pi or the owning session. Agent readers can use the same
+facts; model-facing turn instructions and tool sequences belong in runtime
+contracts or the relevant API reference, not human troubleshooting guides.
 Put the useful task steps and smallest working example before exhaustive rules.
 Use realistic workflow examples and link to reference for exact semantics. Keep
 consequential restrictions at the point where a reader acts.

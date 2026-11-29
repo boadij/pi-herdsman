@@ -168,74 +168,36 @@ that every session in that workspace owns its work.
 
 ## Work assignments use a branch-scoped handle
 
-A **work assignment** is one durable, branch-scoped objective assigned to an
-exact managed Lead. Its immutable public handle is repository identity plus
-the original semantic Git branch. An **Agent assignment** is bounded work
-delegated to an exact owner-managed Agent; it is separate from a work
-assignment.
+A Manager's work assignment represents one durable objective on an original
+Git branch. An Agent assignment is separate: it is a bounded task owned by
+its direct delegator.
 
-Within one repository, the original branch is the public assignment selector.
-The exact Pi session ID is the immutable managed executor identity. The
-assignment's linked checkout is verified independently from session and
-Herdr/Git evidence; the branch currently checked out there is mutable Git state,
-not the assignment handle. A branch-name match alone proves neither session
-identity nor physical checkout placement. A Lead may switch branches in its
-verified checkout without changing which assignment the Manager selects.
+| Identity | What it identifies |
+| --- | --- |
+| Repository and original branch | Manager's assignment |
+| Exact Pi session | Assigned Lead |
+| Verified linked checkout | Physical execution location |
+| Currently checked-out branch | Mutable Git state |
 
-Because durable work is not keyed by a Manager or primary workspace identity, a
-replacement Manager or replacement primary workspace for the same repository
-does not create a new project assignment. Current Herdr topology is derived
-again when the work is observed or resumed.
+For example, a Lead assigned to `feat/a` can switch branches in its checkout
+without changing the original assignment handle.
 
 ```text
-project work
-    ├─ assignment handle feat/a → exact Lead/session → verified checkout
-    │                                      └─ currently checked out: feat/a or feat/c
-    └─ assignment handle feat/b → exact Lead/session → verified checkout
+feat/a (assignment) → exact Lead session → linked checkout
+                                            └─ branch feat/a or feat/c
 ```
 
-The assignment is the durable indicator that project work remains open. It
-survives Manager turnover and runtime loss; current Herdr placement is derived
-again when the work is observed or resumed. For an assigned Lead, Herdsman
-automatically returns each completed direct Lead response as an assignment update
-for the Manager role. If managed Agent work is active, the herd run owns that
-handoff until it settles, and the settled response should summarize outcome,
-validation, and important unresolved points. Routine information that can wait
-should go through the automatic result; timely questions, clarifications, or
-warnings may use the available recipient-specific upward tool. This is ordinary
-coordination, not assignment state; there is no deduplication between a
-message and a later result.
-Project assignments end on successful Herdr worktree removal or verified Git
-checkout absence, not on settlement, review, or direct user interaction.
-Retirement preserves Managed Lead identity, session history and exact Agent
-ownership without asserting completion or acceptance. See
-[Project orchestration](../guides/project-orchestration.md) for the workflow.
+Assignments survive Manager replacement, workspace changes and runtime loss.
+Stopping a Lead preserves its assignment, checkout and conversation. Completed
+reports are not assignment retirement. The assignment ends when Herdr removes
+the exact checkout or a verified Git inventory establishes its absence.
+Uncertain inventory preserves the assignment.
 
-`stop_lead` pauses assigned execution while preserving the assignment, Pi
-session, checkout, and its current Git state; `resume_work` resumes the exact
-session in the existing verified checkout without switching branches. Resume
-requires a fresh instruction and queues it as a separate durable Manager
-message without changing the saved assignment; queue acceptance does not prove
-delivery. An already-running Lead is not relaunched; use `message_staff` for
-ordinary communication with known running Leads. These operations do not
-change project authority. Integration selects work by its
-assignment handle but validates and integrates the actual named branch and
-accepted SHA at the assigned checkout. Removal targets that exact checkout
-under the existing authorization and safety checks. Successful Herdr worktree
-removal or verified checkout absence retires the matching assignment and any
-still-pending project messages while preserving the Git branch. A changed
-checked-out branch is not checkout absence. Manually continuing the
-exact assigned Pi session remains managed; the selected profile is launch policy,
-not authority.
-A complete Git worktree inventory that verifies the checkout is absent retires
-the exact assignment and pending project messages, even when a Herdr removal
-event was missed. Failed or ambiguous inventory preserves the assignment.
-`resume_work` cannot restore a retired assignment; a new delegation may
-reuse the remaining Git branch.
-
-For the task-oriented workflow, see
-[Project orchestration](../guides/project-orchestration.md). Exact operations
-live in [Staff tools](../reference/staff.md).
+The [project orchestration guide](../guides/project-orchestration.md) explains
+how you can start, pause, review, integrate or retire work. See
+[Staff tools](../reference/staff.md) for exact operations, and
+[Assignment retirement](../reference/staff.md#assignment-retirement) for
+identity and continuation boundaries.
 
 ## Direct edges only
 

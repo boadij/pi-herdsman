@@ -60,14 +60,13 @@ it; more Agents are not inherently better.
 
 ## Continue while work is running
 
-If an Agent result or an owner answer is the only remaining prerequisite, let
-Herdsman's normal delivery continue the conversation. Do not repeatedly poll
-Agent or staff status to wait for internal coordination.
+Your Lead remains available for other work while Agents run. When the only
+remaining prerequisite is an Agent result or owner answer, Herdsman resumes
+the conversation automatically. You do not need to ask it to poll for progress.
 
-External operations are different: an authorized executor may need to monitor
-a build, CI run or deployment that its work depends on. Continue independent
-work where possible and monitor the external operation through suitable tools
-rather than polling the Agent that owns it.
+External operations are different: an Agent may monitor a build, CI run or
+deployment that its work depends on. You can continue unrelated work while
+it does so.
 
 ## Review and reuse results
 

@@ -1,0 +1,154 @@
+# Maintain a container deployment
+
+[Documentation index](../README.md) · [Container deployment](container-deployment.md)
+
+Update Pi, Herdsman and the container image separately. Finish active
+coordination before changing the runtime or recreating a container.
+
+| What to update | Command |
+| --- | --- |
+| Pi runtime | `pi update` inside the container |
+| Herdsman package | `pi update npm:pi-herdsman` inside the container |
+| Container image | `docker compose pull`, then `docker compose up -d` on the host |
+
+## Update Pi and Herdsman
+
+To update the Pi runtime inside the container, finish active coordination
+first, then run:
+
+```sh
+pi update
+```
+
+### Runtime selection
+
+Pi downloads the complete official release into an immutable directory under
+`~/.local/share/pi-herdsman/pi/releases/` and atomically selects it. New Pi
+processes use that release; already-running processes continue using their
+original files. The selection survives container restart and recreation and
+takes precedence over the Pi bundled in a newer image. Pulling an image does
+not replace this persistent selection, so review it separately for Pi security
+updates. Forced reinstallations create additional retained release directories;
+the container does not prune them.
+
+Pi's `pi update --all` follows upstream behavior: installed packages are
+updated before the Pi runtime, so the operation is not transactional. For
+operationally significant updates, stop coordination and run the Pi update and
+package updates as separate operations.
+
+### Restore the image-bundled Pi
+
+To recover to the image-bundled Pi after stopping work, remove only the
+selection symlink:
+
+```sh
+rm ~/.local/share/pi-herdsman/pi/current
+pi --version
+```
+
+Do not delete the release directories or the persistent home. The bundled
+runtime remains available at `/opt/pi`.
+
+### Update Herdsman
+
+To update Herdsman or other installed Pi packages, finish active coordination
+first, then run:
+
+```sh
+pi update npm:pi-herdsman
+```
+
+Run `/reload` in each affected Pi session to adopt the update; running sessions
+do not adopt it automatically. No container restart is needed. If builds
+overlap, incompatible coordination fails closed rather than proceeding.
+
+## Update the container image
+
+To update the image-owned Pi and Herdr runtimes, finish active work first,
+then run from the same Compose project directory:
+
+```sh
+docker compose config --quiet
+docker compose pull
+docker compose up -d
+```
+
+For optional deployments, the project's `.env` keeps `COMPOSE_FILE` fixed
+across these commands. Keep that file and the selected overlays alongside
+`compose.yaml`. Existing deployments that used explicit `-f` options should
+first record their full selection in `.env`, or continue using **the same**
+`-f` list for every operation. Otherwise, a base-only recreation can change
+published ports and mounted home data. A Compose-management UI must likewise
+use the chosen file list; do not assume it discovers custom overlays.
+Container recreation terminates running processes.
+
+Persistent state, including the npm-managed Herdsman version, survives container
+replacement. A Herdsman update may require a newer image for a compatible Pi and
+Herdr runtime.
+
+## Local development package details
+
+Remove any other conflicting Herdsman package declarations: the SSH peer
+launcher requires one selected user-global npm or local package and rejects
+distinct selections. It does not resolve project-local, temporary, or Git
+package selections. A missing local directory cannot always be identified as
+a Herdsman selection at container startup; the peer launcher will not execute
+a missing or invalid package. If both local and npm Herdsman sources are selected,
+the container keeps SSH available for recovery without changing Pi settings.
+Pi and the peer launcher may remain unusable until you remove the conflicting
+selection. Other installation validation failures still block container startup.
+
+`pi install .` selects the checkout in place rather than copying it into Pi's
+npm package directory. The image-owned `pi-herdsman-peer` command resolves the
+bridge from the selected user-global Herdsman package on every invocation. In a
+local checkout, `npm run build` refreshes both the extension and the bridge
+without replacing the image. Run `/reload` in each existing Pi session (or
+restart it) before resuming coordination. Exact runtime-build compatibility
+checks still apply. The local package author is responsible for the checkout
+and its installed dependencies.
+
+When the launcher itself changes, recreate the container with an updated image,
+preserving the deployment's existing Compose files and persistent volumes.
+
+See [switching to a local checkout](container-deployment.md#use-a-local-development-package)
+for the commands to install and switch back.
+
+## Web access
+
+Fresh Pi environments in the Docker distribution include the optional
+`pi-web-access` extension. Initialization only seeds it for a fresh Pi home:
+existing Docker volumes keep their package state, and restarts do not restore a
+package you remove.
+
+Pi remains the package manager. Remove the ordinary Pi installation with:
+
+```sh
+pi remove npm:pi-web-access
+```
+
+The bundled researcher explicitly requests `npm:pi-web-access` even after
+`pi remove`. To opt out of that request, use a
+[researcher definition overlay](agent-definitions.md#researcher-web-access) that removes
+`npm:pi-web-access` from `extensions`. If the effective definition enables
+ordinary extension discovery, also remove the ordinary installation as shown
+above so Pi does not discover it through that path.
+
+Install or restore the ordinary Pi package, or update it when desired:
+
+```sh
+pi install npm:pi-web-access
+pi update npm:pi-web-access
+```
+
+Start a new Pi session or run `/reload` in an existing session to adopt changed
+extension resources. Search providers may receive external requests. The
+extension executes third-party code in the Pi process with that process's
+permissions; its tool allowlist is not an operating-system sandbox.
+
+## Install another tool
+
+```sh
+mise use -g uv@latest
+```
+
+Tools installed with mise persist in the home volume.

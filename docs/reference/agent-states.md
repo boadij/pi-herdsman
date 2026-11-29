@@ -85,8 +85,8 @@ managed execution.
 
 Unknown is intentional fail-closed behavior. Unreadable, oversized, malformed,
 or validation-failing mailbox state is reported with a bounded diagnostic and an
-empty `available_tools` list. Do not substitute pane idleness, elapsed time,
-model metadata, missing activity, a guessed session, or an old agent identity.
+empty `available_tools` list. Pane idleness, elapsed time, model metadata, missing activity and guessed or
+historical session identity cannot substitute for exact current evidence.
 
 When physical identity is ambiguous for an otherwise valid direct-owned record,
 Herdsman may emit one generic `unknown` attention event for that unresolved
@@ -103,6 +103,19 @@ loss. The direct owner may use `stop_agent` to abandon the unresolved generation
 when the applicable stop preflight succeeds; for a retained pane, stop
 revalidates and closes that exact pane. Lost attention may repeat for the direct
 owner while the assignment remains unresolved.
+
+### Independent work during unresolved identity
+
+An unknown Agent is unmodifiable, but does not by itself establish active
+competing execution. Three facts remain separate: exact control eligibility,
+possible competing execution, and the ownership of the proposed work. A current
+Herdr inventory and relevant pane process evidence may help assess conflicts;
+they do not establish ownership or prove arbitrary OS background writers absent.
+A decision may use one bounded diagnostic read when necessary, not repeated
+unchanged investigations. If competing execution cannot be excluded, its scope
+remains reserved. Independently authorized, nonconflicting work may continue;
+the unresolved assignment cannot be taken over or replaced. External process
+termination is grounds to refresh observations, not automatic closure.
 
 ## Result precedence and actions
 
@@ -127,10 +140,13 @@ A qualifying `working` agent may also report `stale`, `inactive_ms`, and
 execution boundaries (`tool_execution_start` and `tool_execution_end`), along
 with the surrounding turn and message boundaries. Streaming tool updates alone
 do not advance `last_activity_at`. This advisory does not change the state or
-prove a hang. The first stale attention is eligible after ten minutes without
-qualifying progress; if the same condition persists, reminders may repeat at
-approximately `5m → 2m30s → 1m15s → 1m`, subject to the 30-second health scan.
-Leave healthy or legitimately long-running work alone. Use `read_agent_transcript` for persisted evidence and `inspect_agent` for live evidence; stale alone does not justify `interrupt_agent` or `stop_agent`.
+prove a hang. The first stale attention is eligible after ten minutes without qualifying
+progress; unchanged stale episodes may repeat approximately every five minutes,
+subject to the 30-second health scan. See [Health attention](agent.md#health-attention)
+for other reminder intervals.
+Healthy or legitimately long-running work does not require intervention.
+`read_agent_transcript` provides persisted evidence; `inspect_agent` provides
+live evidence. Stale alone does not justify interruption or stopping.
 The stale episode is defined by its active request and last qualifying activity;
 first-attention diagnosis is bounded, and repeated reminders do not automatically
 repeat the live capture.

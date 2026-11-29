@@ -92,6 +92,8 @@ Agent discovery or definition resolution to render.
 | `Communication`          | `Peer communication`                         |
 | `Communication`          | `Peer federation`                            |
 
+#### Working directory and model selection
+
 [`Delegate Agents to other directories (cwd)`](configuration.md#schema-and-defaults)
 is a global Off/On setting. It allows Leads to specify a different working
 directory using the optional `cwd` parameter in `delegate_agent`. Without it,
@@ -126,6 +128,8 @@ controller's Pi scoped models; it does not block all models. To explicitly
 restore inheritance, choose `Use Pi scoped models` in the picker or fallback
 selector, then save. The fallback selector also lets you toggle models one at
 a time and save or cancel.
+
+#### Default Lead and Manager startup
 
 The default Lead mode applies only when a future ordinary Lead session has no
 persisted execution choice; changing it does not change the current session.
@@ -229,6 +233,8 @@ active. Other session-dependent sections are identified as such. The preview
 is not an exact provider prompt: role/session runtime inputs and provider-side
 transformations may add content.
 
+#### What the preview shows
+
 The details view shows applicable effective metadata:
 
 - name and description;
@@ -270,6 +276,8 @@ Assigned Lead launch profiles expose Model, Thinking and Details without
 configuration. Runtime-only profiles expose Details. See the
 [definition schema](agent-definition-schema.md#coordinator-definitions).
 
+#### Model and thinking selection
+
 The definition editor's `Model` selector lists available models from Pi's
 refreshed model registry, plus the locally configured model if unavailable. It
 does not use the interactive session's scoped-model list, which remains separate
@@ -277,6 +285,8 @@ for Pi's interactive model switcher.
 
 Thinking options use the effective model's supported levels when resolvable,
 or Pi Herdsman's validated vocabulary when not.
+
+#### Where edits are saved
 
 The command edits only the selected supported top-level `model`, `thinking`,
 or `enabled` line in the selected Markdown source. Values reflect the chosen
@@ -434,6 +444,8 @@ policy, not authority. Successful Herdr worktree removal or verified checkout ab
 retires an assignment; failed or ambiguous inventory preserves it. A retired
 assignment cannot be resumed, though new work may use the remaining Git branch.
 
+#### Forget an orphaned assignment
+
 For a legacy assignment with no usable checkout provenance, the Manager
 overview also offers `Forget orphaned assignment…` for paused work. The direct
 command is `/manager-forget <branch>`. This releases Manager authority only; it
@@ -443,6 +455,8 @@ known live target execution, and typing `forget <branch>` to acknowledge that
 unobserved execution cannot be ruled out. Conflicting identity, unavailable
 observations, or changed Manager/assignment identity refuses release. This
 action is not authorized by worktree-removal preapproval.
+
+#### Remove or review a checkout
 
 An active Manager can remove an assigned project checkout with:
 
@@ -457,6 +471,8 @@ native Pi status and survives `/reload` of the same session. Approval still
 uses the exact typed word `remove` unless the current repository has been
 explicitly preauthorized by a human.
 
+#### Configure removal approval
+
 An interactive user can inspect or change repository-scoped removal approval with
 `/manager-removal-confirmation [required|skip]` or `Settings` →
 `Manager & repositories` → `Confirm worktree removal`, without activating Manager.
@@ -467,6 +483,8 @@ prompt. `Merge accepted branches` also shows the effective policy and its global
 repository source. Granting increased integration
 authority, including through inheritance, or creating a positive repository
 override requires confirmation.
+
+#### Confirmation and safety
 
 These Manager-specific commands do not activate Manager mode. Argument
 completion is advisory: `manager-remove` and `manager-forget` suggest assigned
@@ -490,6 +508,8 @@ The model-facing `remove_worktree` tool returns immediately with a pending
 approval request unless the repository has human preauthorization, in which
 case it invokes the same guarded operation without another confirmation.
 See [Staff tools](staff.md#remove_worktree) for the result contract.
+
+### Local integration
 
 Local branch integration is exposed to an authorized Manager through the
 `integrate_branch` staff tool, not a `/manager` slash command or Manager overview

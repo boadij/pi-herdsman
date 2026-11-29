@@ -9,6 +9,8 @@ the model; references specify exact behavior.
 
 - [Install and delegate your first task](getting-started.md)
 - [Run Herdsman in Docker](guides/container-deployment.md)
+  - [Networking and storage](guides/container-configuration.md)
+  - [Updates and maintenance](guides/container-maintenance.md)
 - [Work with Agents in an ordinary Pi session](guides/working-with-agents.md)
 
 ## Coordinate work

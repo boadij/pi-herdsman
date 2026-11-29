@@ -28,7 +28,7 @@ Chief are limited to their effective `agents` allowlist. Existing ownership
 controls remain available for the root session's own Agents when fresh
 delegation is disabled. `attach_handoff` is available only to managed Agents.
 
-**On this page:** [Handoff](#attach_handoff) · [Delegate](#delegate_agent) · [Resume](#resume_agent) · [List](#list_agents) · [Health](#health-attention) · [Inspect](#inspect_agent) · [Transcript](#read_agent_transcript) · [Read evidence](#read_evidence) · [Files](#files) · [Steer](#steer_agent) · [Interrupt](#interrupt_agent) · [Notify](#notify_owner) · [Reply](#reply_agent) · [Stop](#stop_agent) · [Results and errors](#result-delivery-and-errors)
+**On this page:** [Handoff](#attach_handoff) · [Delegate](#delegate_agent) · [Resume](#resume_agent) · [List](#list_agents) · [Health](#health-attention) · [Inspect](#inspect_agent) · [Transcript](#read_agent_transcript) · [Read evidence](#read_evidence) · [Files](#files) · [Steer](#steer_agent) · [Interrupt](#interrupt_agent) · [Notify](#notify_owner) · [Reply](#reply_agent) · [Stop](#stop_agent) · [Native Pi restoration](#native-pi-restoration) · [Results and errors](#result-delivery-and-errors)
 
 ## `attach_handoff`
 
@@ -424,8 +424,12 @@ the same episode do not automatically capture again.
 
 Generic attention reasons are:
 
-- `result_error`: a terminal result could not be durably persisted; follow the
-  stored recovery details and `nextAction`;
+- `result_error`: a terminal result could not be durably persisted after bounded
+  retries. The condition retains the run, request, owner, Agent and failure
+  category, marks retry unsafe and exact-owner cleanup safe. The stored recovery
+  details and `nextAction` identify the persistence problem and cleanup path.
+  The exact owner resolves persistence and closes the affected Agent before
+  delegating new work;
 - `blocked`: the live Herdr runtime is blocked without a pending `await_owner`
   question;
 - `handoff`: an old durable request remains unacknowledged; do not duplicate or
@@ -688,6 +692,28 @@ owner may also stop a proven `lost` generation after a fresh absence proof when
 the applicable close preflight succeeds; `unknown` presence remains
 non-actionable.
 
+## Native Pi restoration
+
+Pi's native session restore can reopen a managed Agent's transcript without
+restoring its managed launch environment. Quarantine applies when Herdsman's
+extension is loaded in a Herdr-hosted root Lead process. There, such a transcript
+cannot run tools or assume an ordinary Lead role. Return to the original Lead
+to reconcile the saved assignment; only its proven direct owner may use the
+existing recovery and continuation controls. Transcript history and
+working-tree changes are preserved, and the interrupted assignment is not
+replayed automatically.
+
+A process that is otherwise unmanaged (for example, one launched outside Herdr
+without a valid managed-Agent environment) does not receive the root Lead
+quarantine. If Pi is launched without Herdsman's extension, Herdsman cannot
+enforce tool restrictions at all. Separately, when the extension detects an
+invalid partial managed-Agent environment, its fail-closed hooks disable tools
+and block tool calls even though normal role registration is skipped. Until
+selective Herdr restoration is supported and verified, operators who need to
+prevent Agent restoration before process launch can set Herdr's global
+`resume_agents_on_restore = false` setting. This disables restoration globally,
+not only for the affected Agent.
+
 ## Result delivery and errors
 
 An accepted delegated task remains the internal mailbox `kind: "task"` request
@@ -722,6 +748,20 @@ Details retain durable `agentLabel`, `resultIndex` when present,
 elapsed time, context usage, truncation, and persistence-error evidence. The
 agent is cleaned up after the terminal result is delivered; the Pi session
 remains available for continuation.
+
+A persisted terminal `execution_error` is a failed result, not a successful
+assignment; partial assistant text is not completion. When available, bounded
+best-effort-redacted cause and provider/model identity are included; redaction
+is not a confidentiality guarantee. A completed execution with no result text
+is reported as `empty_result`, distinct from cancellation.
+
+Durable notifications, terminal results and exact persisted-receipt
+reconciliation use the supported mailbox contract rather than executable-build
+equality. They can settle across builds; live execution and control require an
+exact build match. Unsupported records are preserved for recovery. An Agent may
+remain settling after result delivery while accepted `notify_owner` records await
+receipt in the owner's persisted history. Submission alone is not receipt;
+normal cleanup retries after the receipt is recorded.
 
 Tool failures return structured details for normal public errors. See
 [Errors](errors.md), [agent states](agent-states.md), and

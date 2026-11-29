@@ -28,6 +28,8 @@ See [Navigation](#navigation) to focus sessions, [Height limit](#height-limit)
 to configure the display, and [Git indicators](#manager-git-indicators) to
 interpret branch statistics.
 
+**On this page:** [Role and ownership](#role-and-ownership-presentation) · [Height](#height-limit) · [Supervision](#supervision-rows) · [Git indicators](#manager-git-indicators) · [Navigation](#navigation) · [Lead execution](#lead-execution) · [Agent rows](#agent-rows) · [Refresh](#refresh)
+
 ## Role and ownership presentation
 
 The widget is a local, display-only projection of exact managed agents plus
@@ -121,12 +123,16 @@ Chief's header shows only nonzero categories (`manager`, `direct lead`), or
 `no reports`. Manager's header shows the project name and lists managed
 branches as work, including work without live Leads:
 
+### Build mismatch
+
 Chief also counts independently identified incompatible staff in the header
 and renders them as warning rows with `!` and `build mismatch`. These rows are
 observation-only: they have no focus target and do not grant staff actions.
 They disappear after a successful fresh observation confirms build
 convergence. Ambiguous or conflicting identity/build evidence is not shown as
 a confidently identified mismatch.
+
+### Manager work and telemetry
 
 Manager work rows place active, unknown, and conflicting assignments and
 ordinary supervised Leads ahead of paused assignments, preserving relative
@@ -156,6 +162,8 @@ elapsed is dropped before context. Manager work status remains distinct from
 the live Lead's runtime state. Chief rows receive matching theme styling but do
 not show these telemetry columns. A stale Manager snapshot suppresses elapsed
 telemetry while retaining other available metadata such as context percentage.
+
+### Row labels
 
 Routine Manager work is symbol-only: active work uses the verified Lead's
 lifecycle marker, or muted `·` when no verified Lead is present; paused work
@@ -198,6 +206,8 @@ clean. A changed-file count such as `2f` is used when files changed without
 textual line counts, such as binary-only changes. These are net worktree
 contents, not cumulative effort or proof of merge readiness.
 
+#### Comparison base
+
 For an attached branch, both Manager rows and verified managed Lead headers
 first use the repository-local `branch.<name>.herdsman-base` target when it
 contains exactly one valid `refs/heads/...` or `refs/remotes/...` ref. The
@@ -209,6 +219,8 @@ defaults. A configured target that is malformed, duplicated, self-referencing,
 missing, or otherwise unavailable suppresses numeric totals rather than
 falling back. Branch and dirty-state indicators remain available. This
 comparison metadata is advisory and never controls integration or removal.
+
+#### Branch changes and missing statistics
 
 Unavailable or ambiguous ancestry suppresses numeric totals. If a Lead switches
 branches in its assigned worktree, `↪` followed
@@ -230,6 +242,8 @@ is omitted rather than partially displayed; other optional metadata may use the
 released space. The branch remains the navigation target; its suffix is not
 clickable. Git indicators are advisory display values only and do not
 establish project status, authority, or integration readiness.
+
+#### Manager's own checkout
 
 The Manager header independently shows the Manager's own checkout branch and
 dirty state when available, for example `⎇ main*`. This observation does not
@@ -328,6 +342,8 @@ For keyboard navigation, regular terminal mode, or Agents omitted by the
 widget's height limit, use Herdr's native Goto picker (`prefix+g`, with
 `Ctrl+B` as the default prefix) or its existing pane navigation. The
 `/chief` and `/manager` overviews remain available in their respective roles.
+
+### When navigation is unavailable
 
 Navigation does not grant coordination authority. Agent targets are checked
 against the caller's durable ownership ancestry; Manager targets for project
@@ -444,6 +460,8 @@ separately. The tree contains only agents in the controller's proven ownership
 projection; unrooted, ambiguous, or cyclic durable ancestry is not attributed to
 the herd.
 
+### Row columns
+
 Rows share globally aligned columns for state, elapsed time, compact model,
 thinking, context percentage, and optional inactivity. Context is shown as a
 percentage without a `ctx` prefix. Responsive layouts drop the task first,
@@ -474,6 +492,8 @@ when the exact request is observed working or blocked, or reaches terminal
 completion. A verified stop with
 successful cleanup, startup failure or rollback, session restart, and
 shutdown also clear transient startup state.
+
+### Unresolved Agents
 
 The normal widget retains owned `lost` and fail-closed `unknown` rows because
 they represent durable unresolved generations whose physical state is either
