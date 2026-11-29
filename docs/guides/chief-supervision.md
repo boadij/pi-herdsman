@@ -8,11 +8,12 @@ Manager. It does not directly control assigned Leads or their Agents.
 
 ## Start Chief and discover projects
 
-Run `/chief` in an eligible ordinary Pi session. Use its overview to see
-known projects or ask Chief for fresh project discovery:
+Run `/chief` in an eligible ordinary Pi session. Chief receives a fresh,
+bounded snapshot of open workspaces, projects, and observed Manager status
+when a run starts. Ask Chief for more detailed discovery when needed:
 
 ```text
-List my projects and show which Managers are active.
+List my workspaces and project folders, and show which Managers are active.
 ```
 
 To change the scan and default clone root, open **Settings**, choose

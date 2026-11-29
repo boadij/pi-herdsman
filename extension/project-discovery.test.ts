@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { discoverProjects } from "./project-discovery.ts";
+import { discoverEnvironment } from "./project-discovery.ts";
 import { herdsmanConfigPath } from "./storage.ts";
 import {
   claimManagerLease,
@@ -56,11 +56,55 @@ function fixture(t: TestContext) {
     managers: join(root, "authority", "managers"),
   };
   const calls: string[] = [];
+  const topology = new Map<string, string>();
+  const worktreeOutput = new Map<string, string>();
   const pi = {
     exec: async (command, args, options) => {
+      if (command === "herdr") {
+        assert.deepEqual(args.slice(0, 3), ["worktree", "list", "--workspace"]);
+        const workspaceId = args[3];
+        const checkout = topology.get(workspaceId);
+        if (workspaceId === "ordinary")
+          return {
+            stdout: JSON.stringify({
+              id: "cli:worktree:list",
+              error: {
+                code: "not_git_worktree",
+                message: "Herdr worktree actions require a workspace inside a Git work tree",
+              },
+            }),
+            stderr: "",
+            code: 1,
+            killed: false,
+            truncated: false,
+          };
+        if (!checkout) throw new Error("No verified topology");
+        return {
+          stdout: JSON.stringify({
+            id: 1,
+            result: {
+              source: {
+                source_workspace_id: workspaceId,
+                source_checkout_path: checkout,
+                repo_key: join(checkout, ".git"),
+                repo_name: "project",
+              },
+              worktrees: [],
+            },
+          }),
+          stderr: "",
+          code: 0,
+          killed: false,
+          truncated: false,
+        };
+      }
       assert.equal(command, "git");
-      assert.equal(args[0], "rev-parse");
-      if (options?.cwd) calls.push(options.cwd);
+      assert.ok(args[0] === "rev-parse" || args[0] === "worktree");
+      if (options?.cwd) {
+        calls.push(options.cwd);
+        const stdout = args[0] === "worktree" ? worktreeOutput.get(options.cwd) : undefined;
+        if (stdout) return { stdout, stderr: "", code: 0, killed: false, truncated: false };
+      }
       const result = await run(command, args, {
         cwd: options?.cwd,
         signal: options?.signal,
@@ -68,25 +112,36 @@ function fixture(t: TestContext) {
       return { ...result, code: 0, killed: false, truncated: false };
     },
   } satisfies Pick<ExtensionAPI, "exec">;
-  const observe = (options: Partial<Parameters<typeof discoverProjects>[2]> = {}) =>
-    discoverProjects(pi as ExtensionAPI, { cwd: root } as ExtensionContext, {
+  const observe = (options: Partial<Parameters<typeof discoverEnvironment>[2]> = {}) =>
+    discoverEnvironment(pi as ExtensionAPI, { cwd: root } as ExtensionContext, {
       runtime,
-      includeProjectsDirectory: false,
       inventory: { workspaces: [], panes: [], agents: [] },
       verifyRunningManager: async () => assert.fail("Unexpected Manager readiness check"),
       ...options,
     });
-  return { root, projectsRoot, runtime, calls, observe };
+  return { root, projectsRoot, runtime, calls, observe, topology, worktreeOutput };
 }
 
 test("discovery combines exact workspace placement with bounded nested Git inventory", async (t) => {
-  const { root, projectsRoot, calls, observe } = fixture(t);
+  const { root, projectsRoot, calls, observe, topology } = fixture(t);
   const primary = join(projectsRoot, "company", "team", "primary");
   const clone = join(projectsRoot, "another", "clone");
   const linked = join(root, "linked");
   const outside = join(root, "outside");
   init(primary);
   init(outside);
+  const plain = join(projectsRoot, "plain");
+  const standalone = join(projectsRoot, "standalone");
+  init(standalone);
+  mkdirSync(plain);
+  const ordinary = join(root, "ordinary");
+  mkdirSync(ordinary);
+  const previousWorkspace = process.env.HERDR_WORKSPACE_ID;
+  process.env.HERDR_WORKSPACE_ID = "ordinary";
+  t.after(() => {
+    if (previousWorkspace === undefined) delete process.env.HERDR_WORKSPACE_ID;
+    else process.env.HERDR_WORKSPACE_ID = previousWorkspace;
+  });
   git(
     "-C",
     primary,
@@ -105,7 +160,8 @@ test("discovery combines exact workspace placement with bounded nested Git inven
   symlinkSync(outside, join(projectsRoot, "ignored-link"), "junction");
   const inventory = {
     workspaces: [
-      { workspace_id: "primary" },
+      { workspace_id: "primary", label: "Primary" },
+      { workspace_id: "ordinary", label: "Notebook" },
       {
         workspace_id: "linked",
         worktree: {
@@ -115,31 +171,167 @@ test("discovery combines exact workspace placement with bounded nested Git inven
         },
       },
     ],
-    panes: [{ workspace_id: "primary", cwd: primary }],
+    panes: [
+      { workspace_id: "primary", cwd: primary },
+      { workspace_id: "ordinary", cwd: ordinary },
+    ],
     agents: [],
   };
-  const overview = await observe({ inventory });
+  topology.set("primary", primary);
+  const overview = await observe({ inventory, projectInventory: "shallow" });
+  assert.equal(overview.projectsDirectory, projectsRoot);
+  assert.deepEqual(overview.projectFolders, [
+    join(projectsRoot, "another"),
+    join(projectsRoot, "company"),
+    plain,
+  ]);
+  assert.deepEqual(overview.workspaces[0], {
+    workspaceId: "ordinary",
+    label: "Notebook",
+    current: true,
+    paneDirectory: ordinary,
+  });
+  assert.deepEqual(
+    overview.workspaces.find((workspace) => workspace.workspaceId === "linked"),
+    {
+      workspaceId: "linked",
+      label: undefined,
+      current: false,
+      path: linked,
+      canonicalRepoKey: join(primary, ".git"),
+    },
+  );
   assert.equal(overview.complete, true);
   assert.deepEqual(overview.projects, [
     {
       canonicalRepoKey: join(primary, ".git"),
       primaryCheckoutPath: primary,
+      linkedCheckoutPaths: [linked],
       workspaces: [
         { workspaceId: "primary", checkoutPath: primary, isPrimary: true },
         { workspaceId: "linked", checkoutPath: linked, isPrimary: false },
       ],
       managerStatus: "none",
     },
+    {
+      canonicalRepoKey: join(standalone, ".git"),
+      primaryCheckoutPath: standalone,
+      workspaces: [],
+      managerStatus: "none",
+    },
   ]);
   assert.ok(!calls.includes(clone));
-  const explicit = await observe({ inventory, includeProjectsDirectory: true });
+  const explicit = await observe({ inventory, projectInventory: "full" });
   assert.equal(explicit.complete, true);
   assert.deepEqual(
     explicit.projects.map((project) => project.primaryCheckoutPath),
-    [clone, primary],
+    [clone, primary, standalone],
   );
+  const ambiguous = await observe({
+    inventory: {
+      ...inventory,
+      panes: [...inventory.panes, { workspace_id: "ordinary", cwd: plain }],
+    },
+  });
+  assert.equal(ambiguous.complete, false);
+  assert.equal(ambiguous.workspaces[0].workspaceId, "ordinary");
+  assert.equal(ambiguous.workspaces[0].path, undefined);
+  assert.equal(ambiguous.workspaces[0].canonicalRepoKey, undefined);
   assert.ok(!calls.includes(outside));
+  topology.delete("primary");
+  const nested = join(primary, "nested");
+  mkdirSync(nested);
+  for (const cwd of [primary, nested]) {
+    const failedProbe = await observe({
+      inventory: {
+        ...inventory,
+        panes: [{ workspace_id: "primary", cwd }, inventory.panes[1]],
+      },
+    });
+    assert.equal(failedProbe.complete, false);
+    const workspace = failedProbe.workspaces.find((item) => item.workspaceId === "primary");
+    assert.equal(workspace?.paneDirectory, cwd);
+    assert.equal(workspace?.path, undefined);
+    assert.equal(workspace?.canonicalRepoKey, undefined);
+    assert.ok(
+      !failedProbe.projects.some((project) =>
+        project.workspaces.some((item) => item.workspaceId === "primary"),
+      ),
+    );
+  }
+  topology.set("primary", outside);
+  const mixed = await observe({
+    inventory: {
+      ...inventory,
+      panes: [...inventory.panes, { workspace_id: "primary", cwd: plain }],
+    },
+  });
+  assert.equal(
+    mixed.workspaces.find((workspace) => workspace.workspaceId === "primary")?.path,
+    outside,
+  );
+  topology.set("primary", primary);
+  inventory.workspaces.pop(); // Close the linked workspace, not the Git checkout.
+  for (const projectInventory of ["shallow", "full"] as const) {
+    const closed = await observe({ inventory, projectInventory });
+    const project = closed.projects.find((project) => project.primaryCheckoutPath === primary);
+    assert.deepEqual(project?.linkedCheckoutPaths, [linked]);
+    assert.ok(!closed.workspaces.some((workspace) => workspace.workspaceId === "linked"));
+  }
+  inventory.workspaces[0].label = "Renamed";
+  inventory.workspaces.splice(1, 1);
+  const refreshed = await observe({ inventory });
+  assert.equal(
+    refreshed.workspaces.find((workspace) => workspace.workspaceId === "primary")?.label,
+    "Renamed",
+  );
+  assert.ok(!refreshed.workspaces.some((workspace) => workspace.workspaceId === "ordinary"));
   assert.ok(!calls.includes(join(projectsRoot, "ignored-link")));
+});
+
+test("an inventory primary candidate is accepted only when Git verifies the same repository", async (t) => {
+  const { root, observe, worktreeOutput } = fixture(t);
+  const primary = join(root, "primary");
+  const metadata = join(root, "metadata");
+  const linked = join(root, "linked");
+  git("init", "-q", "--separate-git-dir", metadata, primary);
+  git(
+    "-C",
+    primary,
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.test",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "initial",
+  );
+  git("-C", primary, "worktree", "add", "--detach", linked);
+  const output = git("-C", linked, "worktree", "list", "--porcelain", "-z").toString();
+  const other = join(root, "other");
+  init(other);
+  const inventory = {
+    workspaces: [
+      {
+        workspace_id: "linked",
+        worktree: { checkout_path: linked, repo_key: metadata, is_linked_worktree: true },
+      },
+    ],
+    panes: [],
+    agents: [],
+  };
+  // Git can list the metadata directory instead of the checkout. Exercise both
+  // a legitimate candidate and an unrelated path returned by the inventory.
+  for (const [candidate, accepted] of [
+    [primary, true],
+    [other, false],
+  ] as const) {
+    worktreeOutput.set(linked, output.replace(/^worktree [^\0]+/u, `worktree ${candidate}`));
+    const result = await observe({ inventory });
+    assert.equal(result.projects[0]?.primaryCheckoutPath, accepted ? primary : undefined);
+    assert.equal(result.complete, accepted);
+  }
 });
 
 test("only exact persisted Manager sessions make closed projects recoverable", async (t) => {
@@ -180,8 +372,20 @@ test("only exact persisted Manager sessions make closed projects recoverable", a
   assert.deepEqual(readFileSync(piSessionFile), initial);
   assert.ok(!JSON.stringify(discovery).includes(piSessionFile));
 
+  const inventory = { workspaces: [{ workspace_id: "unrelated" }], panes: [], agents: [] };
+  const partial = await observe({ inventory });
+  assert.equal(partial.complete, false);
+  assert.equal(partial.projects[0]?.managerStatus, "recoverable");
+
+  const related = await observe({
+    inventory: { ...inventory, panes: [{ workspace_id: "unrelated", cwd: checkout }] },
+  });
+  assert.equal(related.complete, false);
+  assert.equal(related.projects[0]?.managerStatus, "unknown");
+
   const incomplete = await observe({ inventory: null });
   assert.equal(incomplete.complete, false);
+  assert.equal(incomplete.workspaceInventoryAvailable, false);
   assert.deepEqual(incomplete.projects, [
     {
       canonicalRepoKey,
@@ -194,7 +398,7 @@ test("only exact persisted Manager sessions make closed projects recoverable", a
   const managerPath = managerDescriptorPath(runtime, canonicalRepoKey);
   mkdirSync(dirname(managerPath), { recursive: true, mode: 0o700 });
   writeFileSync(`${managerPath}.unsettled`, "{}");
-  const unsettled = await observe();
+  const unsettled = await observe({ inventory });
   assert.equal(unsettled.complete, false);
   assert.equal(unsettled.projects[0]?.managerStatus, "unknown");
   rmSync(`${managerPath}.unsettled`);
@@ -212,24 +416,43 @@ test("only exact persisted Manager sessions make closed projects recoverable", a
 });
 
 test("discovery does not infer running from a lease alone or expose foreign authority", async (t) => {
-  const { root, runtime, observe } = fixture(t);
+  const { root, runtime, observe, topology } = fixture(t);
   const checkout = join(root, "open");
   const key = join(checkout, ".git");
   init(checkout);
   const workspaceId = "workspace";
+  const subdirectory = join(checkout, "subdirectory");
+  mkdirSync(subdirectory);
+  topology.set(workspaceId, checkout);
   const inventory = {
     workspaces: [{ workspace_id: workspaceId }],
-    panes: [{ workspace_id: workspaceId, cwd: checkout }],
+    panes: [{ workspace_id: workspaceId, cwd: subdirectory }],
     agents: [],
   };
+  const unrelated = await observe({
+    inventory: {
+      ...inventory,
+      workspaces: [...inventory.workspaces, { workspace_id: "unrelated" }],
+    },
+  });
+  assert.equal(unrelated.complete, false);
+  assert.equal(unrelated.projects[0]?.managerStatus, "none");
+
   const incomplete = await observe({
     inventory: {
       ...inventory,
-      workspaces: [...inventory.workspaces, { workspace_id: "incomplete", worktree: {} }],
+      workspaces: [
+        ...inventory.workspaces,
+        { workspace_id: "incomplete", worktree: { repo_key: key } },
+      ],
     },
   });
   assert.equal(incomplete.complete, false);
   assert.equal(incomplete.projects[0]?.managerStatus, "unknown");
+  assert.equal(
+    incomplete.workspaces.find((workspace) => workspace.workspaceId === "incomplete")?.path,
+    undefined,
+  );
 
   const identity = {
     build: { version: "test", sha256: "a".repeat(64) },
@@ -311,11 +534,17 @@ test("recovery enumeration checks filenames and file type without following syml
 test("directory discovery reports depth truncation and honors cancellation", async (t) => {
   const { projectsRoot, calls, observe } = fixture(t);
   init(join(projectsRoot, ...Array.from({ length: 13 }, () => "namespace")));
-  const result = await observe({ includeProjectsDirectory: true });
+  const result = await observe({ projectInventory: "full" });
   assert.equal(result.complete, false);
   assert.match(result.diagnostics.join(" "), /depth limit/);
   assert.deepEqual(result.projects, []);
   assert.deepEqual(calls, []);
+  for (let index = 0; index < 41; index++) mkdirSync(join(projectsRoot, `folder-${index}`));
+  const shallow = await observe({ projectInventory: "shallow" });
+  assert.equal(shallow.complete, false);
+  assert.match(shallow.diagnostics.join(" "), /directory observation limit/);
+  assert.equal(shallow.projectFolders.length, 40);
+  assert.deepEqual(shallow.projects, []);
   const signal = AbortSignal.abort(new Error("discovery canceled"));
-  await assert.rejects(observe({ includeProjectsDirectory: true, signal }), /discovery canceled/);
+  await assert.rejects(observe({ projectInventory: "full", signal }), /discovery canceled/);
 });

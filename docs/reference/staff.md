@@ -39,7 +39,7 @@ These sequential tools require current, verified Chief authority when called.
 
 | Tool               | Parameters                                                          | Behavior                                                                                                                                                |
 | ------------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_projects`    | None                                                                | Discover verified projects, workspace placement, and observed Manager status without changing them.                                                     |
+| `list_environment` | None                                                                | Discover native workspaces, verified Git checkouts, project folders, and observed Manager status without changing them.                                 |
 | `clone_repository` | `url`, optional `destination`                                       | Clone and verify an HTTPS or SSH Git remote and prepare its primary Herdr workspace without launching Pi.                                               |
 | `start_manager`    | `repository`, optional `destination`, optional Manager `definition` | Prepare a local project or create a clone. Reuse the verified primary Herdr workspace or create one if absent, then start a Manager in a dedicated tab. |
 | `resume_manager`   | `repository` (local primary checkout)                               | Verify and reopen the exact saved Manager Pi session in a dedicated tab. Does not initialize Git.                                                       |
@@ -48,7 +48,7 @@ These sequential tools require current, verified Chief authority when called.
 
 To start a Manager in an existing local project, omit `destination`. To create
 an independent clone of a discovered project and start its Manager, pass an
-exact checkout path from `list_projects` as `repository` and an explicit new
+exact checkout path from `list_environment` as `repository` and an explicit new
 clone path as `destination`. Chief resolves the checkout's configured `origin`
 fetch URL internally; the source checkout and its Manager are left untouched.
 The clone comes from the remote, not from uncommitted changes, local-only
@@ -74,18 +74,22 @@ active project Manager are not Chief direct reports, so a combined initial
 message is rejected before launch. If supervision changes after startup, the
 Lead is preserved and the result reports whether the message was queued.
 
-`list_projects` combines verified repositories from current Herdr workspaces,
-Manager recovery records in the active Pi profile, and a bounded scan of the
-configured projects directory. It groups linked worktrees and multiple
-workspace placements by the physical repository's canonical Git common
-directory. Separate clones of the same remote remain separate projects.
+`list_environment` observes native Herdr workspaces, verified Git checkouts,
+ordinary folders immediately under the configured projects directory, and Manager
+recovery records in the active Pi profile. Its bounded Git scan also checks
+nested project locations. Git worktree inventory can reveal linked checkouts
+without an open workspace. Checkouts are grouped by physical Git common
+directory; separate clones of the same remote remain separate projects. A
+workspace is visible even if no Git checkout or directory can be verified for
+it. A pane directory is an observation, not a verified workspace path. Check the completeness flag and diagnostics before relying on omissions.
 
-Chief's automatic project overview is bounded and does not scan the projects
-directory. Use `list_projects` for a fresh observation, and check whether
-discovery was incomplete. Manager status reflects the available evidence, not
-proof of global absence or authority to act. Repository paths select project
-lifecycle operations; verified workspace selectors identify workspace
-placements. Use `list_staff` for actionable staff targets.
+At the start of each Chief run, including user prompts, Pi gets a fresh
+environment snapshot with a shallower scan of the projects directory and a
+shorter display. It replaces the prior effective snapshot. Use it for routine
+orientation and call `list_environment` for more detail. Observed Manager
+status is not proof of global absence or authority to act. Repository paths
+select project lifecycle operations; workspace IDs select workspace placements,
+not staff. Use `list_staff` for actionable staff targets.
 
 Local paths must be absolute or start with `~/`. Remote sources support
 `https://`, `ssh://`, and SSH `user@host:path` forms. Clone destinations

@@ -91,7 +91,7 @@ remove_worktree
 integrate_branch
 
 Chief only:
-list_projects
+list_environment
 clone_repository
 start_manager
 resume_manager

@@ -1565,26 +1565,78 @@ export function createLeadSessionStartRuntime(host: {
   };
 }
 
-function renderChiefProjectOverview({
+function renderChiefEnvironment({
+  projectsDirectory,
+  workspaces,
+  workspaceInventoryAvailable,
   projects,
+  projectFolders,
   complete,
-}: import("./project-discovery.ts").ProjectDiscoveryResult): string {
-  const displayed = projects.slice(0, 20);
-  const lines = [
-    "## Project overview",
-    "",
-    `${projects.length} projects observed; ${projects.length - displayed.length} omitted.`,
-  ];
-  if (!complete) lines.push("Incomplete project observation.");
-  for (const project of displayed) {
-    const checkout =
-      project.primaryCheckoutPath ??
-      project.workspaces[0]?.checkoutPath ??
-      project.canonicalRepoKey;
-    lines.push(
-      `- ${JSON.stringify(checkout)} — Manager: ${project.managerStatus}; ${project.workspaces.length} open workspaces`,
+  diagnostics,
+}: import("./project-discovery.ts").EnvironmentObservation): string {
+  // Native labels and paths are data, not prompt structure.
+  const quote = (value: string) =>
+    JSON.stringify(value.length > 256 ? `${value.slice(0, 255)}…` : value).replace(
+      /[<>\p{Cf}\u007f-\u009f\u2028\u2029]/gu,
+      (character) =>
+        character
+          .split("")
+          .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+          .join(""),
     );
+  const lines = ["## Current environment", `Projects directory: ${quote(projectsDirectory)}`];
+  let omitted = false;
+  const section = (title: string, rows: string[]) => {
+    lines.push("", title);
+    lines.push(...(rows.length ? rows.slice(0, 20) : ["(none observed)"]));
+    if (rows.length > 20) {
+      omitted = true;
+      lines.push(`${rows.length - 20} more omitted.`);
+    }
+  };
+  if (workspaceInventoryAvailable) {
+    section(
+      "Open Herdr workspaces:",
+      workspaces.map(({ workspaceId, label, path, paneDirectory, canonicalRepoKey, current }) =>
+        [
+          `- ${quote(workspaceId)}`,
+          label === undefined ? "" : quote(label),
+          current ? "[current]" : "",
+          path === undefined ? "[path unresolved]" : quote(path),
+          paneDirectory === undefined ? "" : `[pane directory: ${quote(paneDirectory)}]`,
+          canonicalRepoKey === undefined ? "" : `[Git: ${quote(canonicalRepoKey)}]`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      ),
+    );
+  } else {
+    lines.push("", "Herdr workspace inventory unavailable.");
   }
+  const openPaths = new Set(workspaces.map((workspace) => workspace.path));
+  section(
+    "Verified Git projects:",
+    projects.map((project) => {
+      const checkout =
+        project.primaryCheckoutPath ?? project.linkedCheckoutPaths?.[0] ?? project.canonicalRepoKey;
+      const closedLinked =
+        project.linkedCheckoutPaths?.filter((path) => path !== checkout && !openPaths.has(path)) ??
+        [];
+      const linked = closedLinked.slice(0, 2).map(quote).join(", ");
+      const more = closedLinked.length > 2 ? ` (+${closedLinked.length - 2} more)` : "";
+      if (more) omitted = true;
+      return `- ${quote(checkout)} — Manager: ${project.managerStatus}${
+        linked ? `; linked checkouts without an observed workspace: ${linked}${more}` : ""
+      }`;
+    }),
+  );
+  section(
+    "Other project folders (shallow scan):",
+    projectFolders.filter((path) => !openPaths.has(path)).map((path) => `- ${quote(path)}`),
+  );
+  lines.push("", `Observation: ${complete ? "complete within shallow scope" : "incomplete"}.`);
+  if (!complete && diagnostics.length) lines.push(diagnostics.slice(0, 3).join("; ") + ".");
+  if (!complete || omitted) lines.push("Use list_environment for more detail.");
   return lines.join("\n");
 }
 
@@ -1601,10 +1653,10 @@ export function createLeadAgentEventRuntime(host: {
     inventory?: HerdrSessionSnapshot,
   ): Promise<{ customType: string; content: string; display: boolean } | undefined>;
   observeChiefTopology?(ctx: ExtensionContext): Promise<HerdrSessionSnapshot>;
-  discoverChiefOverview?(
+  discoverChiefEnvironmentSnapshot?(
     ctx: ExtensionContext,
     inventory: HerdrSessionSnapshot | null,
-  ): Promise<import("./project-discovery.ts").ProjectDiscoveryResult>;
+  ): Promise<import("./project-discovery.ts").EnvironmentObservation>;
   sendMessage(message: { customType: string; content: string; display: boolean }): void;
   chiefSystemPrompt(options: BuildSystemPromptOptions, body: string): string;
   isActiveManager(): boolean;
@@ -1658,11 +1710,11 @@ export function createLeadAgentEventRuntime(host: {
         const message = await host.prepareSupervisionMessage(ctx, inventory);
         if (message) host.sendMessage(message);
         const discovery = await host
-          .discoverChiefOverview?.(ctx, inventory ?? null)
+          .discoverChiefEnvironmentSnapshot?.(ctx, inventory ?? null)
           .catch(() => undefined);
-        const overview = discovery
-          ? renderChiefProjectOverview(discovery)
-          : "## Project overview\n\nIncomplete: project observation unavailable.";
+        const environment = discovery
+          ? renderChiefEnvironment(discovery)
+          : "## Current environment\n\nObservation: incomplete; environment unavailable. Use list_environment for more detail.";
         if (
           !host.isCurrentChief(ctx) ||
           host.isRoleSuspended() ||
@@ -1673,7 +1725,7 @@ export function createLeadAgentEventRuntime(host: {
           systemPrompt:
             host.chiefSystemPrompt(
               event.systemPromptOptions,
-              `${host.supervisoryProfileBody(ctx, "chief")}\n\n${overview}`,
+              `${host.supervisoryProfileBody(ctx, "chief")}\n\n${environment}`,
             ) + (catalog ? `\n\n## agent_models\n\n${catalog}` : ""),
         };
       }

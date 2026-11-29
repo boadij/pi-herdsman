@@ -1373,13 +1373,26 @@ export function decide(model, context) {
       return fauxAssistantMessage("CHIEF_MANAGER_SMOKE_STARTUP");
     }
     const request = prompt.match(
-      /^CHIEF_MANAGER_SMOKE \d+ (clone_repository|list_projects|list_staff|start_lead|start_manager|resume_manager|stop_hierarchy) (\{.*\})$/u,
+      /^CHIEF_MANAGER_SMOKE \d+ (clone_repository|list_environment|list_staff|start_lead|start_manager|resume_manager|stop_hierarchy) (\{.*\})$/u,
     );
     if (request) {
-      if (
-        !getCurrentSystemPrompt(messages).includes("You are the verified workspace-neutral Chief")
-      )
+      const systemPrompt = getCurrentSystemPrompt(messages);
+      if (!systemPrompt.includes("You are the verified workspace-neutral Chief"))
         throw new Error("Project tool prompt lacked verified Chief context");
+      const currentWorkspace = process.env.HERDR_WORKSPACE_ID;
+      if (
+        !systemPrompt.includes("## Current environment") ||
+        !systemPrompt.includes("Open Herdr workspaces:") ||
+        !currentWorkspace ||
+        !systemPrompt
+          .split("\n")
+          .some(
+            (line) =>
+              line.startsWith(`- ${JSON.stringify(currentWorkspace)} `) &&
+              line.includes("[current]"),
+          )
+      )
+        throw new Error("Project tool prompt lacked the current native workspace snapshot");
       const [, tool, args] = request;
       const turn = currentTurn(messages);
       const result = turn.find(

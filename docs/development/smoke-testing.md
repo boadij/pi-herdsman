@@ -212,7 +212,9 @@ branch restores ordinary Lead tools. It does not
 replace the broader manual Chief supervision checks below.
 
 `chief-manager` requires `--simulated`: model responses are scripted, but Pi,
-Herdsman, Herdr, and Git run for real in isolation. Chief starts a Manager in
+Herdsman, Herdr, and Git run for real in isolation. It checks that the model
+receives the current workspace snapshot and that `list_environment` reports
+the cloned checkout and its native workspace. Chief starts a Manager in
 a project without a workspace and repeats the start without creating another
 pane or process. The scenario uses `stop_hierarchy` to stop that Manager and
 its assigned Lead while an ordinary Lead in another project stays running.
