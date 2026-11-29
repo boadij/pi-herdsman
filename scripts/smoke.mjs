@@ -10479,6 +10479,167 @@ async function runChiefManagerSmoke(ctx) {
   assert.equal(worktree?.path ?? worktree?.worktree_path, checkout);
   assert.ok(worktree.open_workspace_id && project.source?.repo_key);
   new ProjectTrustStore(ctx.paths.piAgent).set(checkout, true);
+  const freshPane = (await panes()).find(
+    (pane) => pane.workspace_id === worktree.open_workspace_id,
+  );
+  assert.ok(freshPane?.pane_id);
+  const configPath = join(ctx.paths.piAgent, "pi-herdsman", "config.json");
+  const previousConfig = await readFile(configPath, "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  await writeFile(
+    configPath,
+    JSON.stringify({ ...JSON.parse(previousConfig ?? "{}"), peerCommunicationEnabled: false }),
+  );
+  const widgetBranchRows = (screen, name = branch) =>
+    screen.split("\n").filter((line) => /^[├└]─ /u.test(line.trim()) && line.includes(name));
+  const readManagerWidget = (paneId) => nestedPaneText(ctx, paneId, "visible");
+  let freshStaffTurn = 0;
+  const staffProbe = async (tool, params) => {
+    const request = `CHIEF_MANAGER_SMOKE fresh-staff ${++freshStaffTurn} ${tool} ${JSON.stringify(params)}`;
+    await prompt(first.pane.pane_id, request);
+    return wait(`fresh-${tool}`, async () => {
+      const session = await exactIsolatedSession(ctx, first.session.id);
+      if (
+        !session ||
+        !assistantResultForSession(session, request, "CHIEF_MANAGER_FRESH_STAFF_SETTLED")
+      )
+        return { done: false };
+      const messages = sessionEntries(session.contents)
+        .map((entry) => entry.message)
+        .filter(Boolean);
+      const start = messages.findLastIndex(
+        (message) => message.role === "user" && messageText(message.content) === request,
+      );
+      const result = messages
+        .slice(start + 1)
+        .find((message) => message.role === "toolResult" && message.toolName === tool);
+      return { done: !!result, value: result };
+    });
+  };
+  try {
+    await submitPaneCommand(
+      ctx,
+      freshPane.pane_id,
+      rootCandidateCommand(worktreePiCommand(candidateArgs(ctx))),
+    );
+    const untouched = await wait("fresh-lead", async () => {
+      const agent = (await agents()).find((item) => item.pane_id === freshPane.pane_id);
+      const observed = agent?.agent_session;
+      if (observed?.kind !== "path") return { done: false };
+      const directory = join(ctx.paths.piAgent, "pi-herdsman", "runtime", "peers-v2", "peers");
+      const records = await readdir(directory).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      });
+      for (const name of records.filter((name) => /^[a-f0-9]{64}\.json$/u.test(name))) {
+        const presence = JSON.parse(await readFile(join(directory, name), "utf8"));
+        if (
+          presence.role !== "lead" ||
+          presence.paneId !== freshPane.pane_id ||
+          presence.expectedSessionPath !== observed.value
+        )
+          continue;
+        await assert.rejects(access(observed.value), { code: "ENOENT" });
+        return { done: true, value: presence };
+      }
+      return { done: false };
+    });
+    await wait(
+      "fresh-lead-widget",
+      async () => ({
+        done: widgetBranchRows(await readManagerWidget(first.pane.pane_id)).length === 1,
+      }),
+      20_000,
+    );
+    const listed = await staffProbe("list_staff", {});
+    assert.equal(listed.isError, false);
+    const target = listed.details.reports.find((report) => report.role === "lead")?.target;
+    assert.ok(target);
+    const before = listed.details.reports.find((report) => report.target === target);
+    assert.deepEqual(before.available_tools, ["inspect_staff", "message_staff"]);
+    const inspected = await staffProbe("inspect_staff", { target });
+    assert.equal(inspected.isError, false);
+    assert.equal(inspected.details.target, target);
+    const blocked = await staffProbe("list_peers", {});
+    assert.equal(blocked.isError, true);
+    assert.match(messageText(blocked.content), /peer communication is disabled/iu);
+    const sent = await staffProbe("message_staff", {
+      target,
+      message: "CHIEF_MANAGER_SMOKE_FRESH_FIRST_TASK",
+    });
+    assert.equal(sent.isError, false);
+    await wait("fresh-first-turn", async () => {
+      const contents = await readFile(untouched.expectedSessionPath, "utf8").catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        return "";
+      });
+      const entries = sessionEntries(contents);
+      const received = entries.some(
+        (entry) =>
+          entry.type === "custom_message" &&
+          entry.customType === "pi-herdsman-manager_message" &&
+          entry.details?.id === sent.details.id,
+      );
+      const completed = entries.some(
+        (entry) =>
+          entry.message?.role === "assistant" &&
+          messageText(entry.message.content).includes("CHIEF_MANAGER_SMOKE_FRESH_FIRST_COMPLETE"),
+      );
+      return { done: received && completed };
+    });
+    const persisted = await staffProbe("list_staff", {});
+    const same = persisted.details.reports.filter((report) => report.target === target);
+    assert.equal(same.length, 1);
+    assert.ok(same[0].available_tools.includes("read_staff_transcript"));
+    // Change a visible input only after persistence so the pre-persistence
+    // frame cannot satisfy the one-row assertion. Restore the smoke branch
+    // before the existing assignment scenario starts.
+    const refreshedBranch = `fresh-widget-${randomUUID().slice(0, 8)}`;
+    await run("git", ["branch", "-m", refreshedBranch], { cwd: checkout });
+    try {
+      await wait(
+        "persisted-lead-widget-refresh",
+        async () => {
+          const screen = await readManagerWidget(first.pane.pane_id);
+          const rows = widgetBranchRows(screen, refreshedBranch);
+          return { done: rows.length === 1 && widgetBranchRows(screen).length === 0 };
+        },
+        20_000,
+      );
+      await submitPaneCommand(ctx, freshPane.pane_id, "/quit");
+      await wait("fresh-lead-exit", async () => ({
+        done:
+          !(await agents()).some(
+            (agent) => agent.pane_id === freshPane.pane_id && agent.agent === "pi",
+          ) && (await processIn(freshPane.pane_id)).length === 0,
+      }));
+      const afterExit = await staffProbe("list_staff", {});
+      assert.ok(afterExit.details.reports.every((report) => report.target !== target));
+      await wait(
+        "fresh-lead-widget-exit",
+        async () => {
+          const screen = await readManagerWidget(first.pane.pane_id);
+          const visibleFreshWidget = screen
+            .split("\n")
+            .some(
+              (line) =>
+                /^\S+ manager · /u.test(line.trim()) && !/ · (stale|unavailable)\s*$/u.test(line),
+            );
+          return {
+            done: visibleFreshWidget && widgetBranchRows(screen, refreshedBranch).length === 0,
+          };
+        },
+        20_000,
+      );
+    } finally {
+      await run("git", ["branch", "-m", branch], { cwd: checkout });
+    }
+  } finally {
+    if (previousConfig === undefined) await rm(configPath, { force: true });
+    else await writeFile(configPath, previousConfig);
+  }
   const assign = `CHIEF_MANAGER_SMOKE assign ${branch}`;
   await prompt(first.pane.pane_id, assign);
   const assignment = await wait("assignment", async () => {
@@ -10936,6 +11097,15 @@ async function runChiefManagerSmoke(ctx) {
     "resume replaced the saved history",
   );
   await assertAssignmentPreserved();
+  await wait(
+    "stopped-assignment-widget",
+    async () => ({
+      done: widgetBranchRows(await readManagerWidget(resumed.pane.pane_id)).some((row) =>
+        row.includes("◫"),
+      ),
+    }),
+    20_000,
+  );
   await assertOrdinaryLeadSurvives();
   const [chiefProcess, ...extraChiefProcesses] = await processIn(ctx.rootPaneId);
   assert.ok(chiefProcess?.pid > 0);
@@ -10982,6 +11152,9 @@ async function runChiefManagerSmoke(ctx) {
   assert.ok(finalManager.contents.startsWith(resumedHistory.contents));
   await assertAssignmentPreserved();
   ctx.chiefManager = {
+    freshLeadCoordination:
+      "discovered, inspected, first turn completed, identity retained, withdrawn on exit with peers disabled",
+    staffWidget: "fresh and persisted Lead rendered once; exited assignment rendered as paused",
     targetedShutdown: targeted.status,
     targetedUnselectedSubtreesSurvived: true,
     targetedNestedAgentExitObserved: true,

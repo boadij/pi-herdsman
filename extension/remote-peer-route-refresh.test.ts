@@ -243,6 +243,7 @@ function fixture(
   const sender = {
     version: 2 as const,
     build: support.HERDSMAN_BUILD,
+    instanceId: claim.id,
     sessionKind: "ordinary" as "ordinary" | "managed",
     role,
     name: "Local Research Manager",
@@ -259,6 +260,7 @@ function fixture(
     claim,
     updatedAt: 1,
   };
+  const target = { ...sender, piSessionId: "local-target", paneId: "route-target-pane" };
   const runtime = createLeadCoordinationRuntime({
     pi: {
       sendMessage() {},
@@ -274,12 +276,17 @@ function fixture(
     supervisionRuntime: () => supervision.supervisionRuntime(),
     peerRuntime: () => supervision.peerRuntime(),
     readPeerLeadRecord: (_runtime: unknown, id: string) =>
-      id === self
-        ? sender
-        : localTarget && id === "local-target"
-          ? { ...sender, piSessionId: id }
-          : undefined,
+      id === self ? sender : localTarget && id === "local-target" ? target : undefined,
+    runHerdr: async () => ({
+      agents: [sender, ...(localTarget ? [target] : [])].map((peer) => ({
+        agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: peer.piSessionId },
+        pane_id: peer.paneId,
+        tab_id: peer.tabId,
+        workspace_id: peer.workspaceId,
+      })),
+    }),
     listPeerLeadRecords: () => [],
+    hasCurrentCoordinatorPresence: () => true,
     samePeerLeadGeneration: supervision.samePeerLeadGeneration,
     currentManager: async () => manager,
     workspaceId: () => "route-test-workspace",
@@ -445,7 +452,7 @@ test("remote federation refusal invalidates a cached route without reporting a n
 test("local publication rechecks the master setting after evidence verification", async (t) => {
   const f = fixture("manager", undefined, true);
   t.after(f.close);
-  const target = { ...f.sender, piSessionId: "local-target" };
+  const target = { ...f.sender, piSessionId: "local-target", paneId: "route-target-pane" };
   const queue = (verifyEvidence?: () => void) =>
     f.runtime.queuePeerRecord(
       "local update",

@@ -2061,9 +2061,10 @@ test("Manager transitions and mode changes preserve the ordinary Lead baseline",
     const targetLease = acquireProcessLock(peerLeadLockPath(peerRuntime(), targetId), {
       name: "Lead peer presence",
     });
-    writePeerLeadRecordRaw(peerRuntime(), {
+    writePeerLeadRecord(peerRuntime(), {
       version: 2,
       build: HERDSMAN_BUILD,
+      instanceId: randomUUID(),
       sessionKind: "ordinary",
       piSessionId: targetId,
       paneId: "other-manager-pane",
@@ -2291,6 +2292,31 @@ test("ordinary Leads deliver peer messages across non-Git sockets", async (t) =>
   const recipientEntries: unknown[] = [];
   const fixtures = leads.map((lead, index) => {
     const pi = fakeChiefPi({
+      exec: (_command, args) =>
+        isAgentList(args)
+          ? {
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: {
+                  agents: [
+                    {
+                      agent_session: {
+                        source: "herdr:pi",
+                        agent: "pi",
+                        kind: "id",
+                        value: lead.sessionId,
+                      },
+                      pane_id: lead.paneId,
+                      tab_id: lead.tabId,
+                      workspace_id: lead.workspaceId,
+                    },
+                  ],
+                },
+              }),
+              stderr: "",
+              code: 0,
+            }
+          : { stdout: "{}", stderr: "", code: 0 },
       activeTools: ["read", "bash"],
       ...(index === 1
         ? {
@@ -2337,6 +2363,7 @@ test("ordinary Leads deliver peer messages across non-Git sockets", async (t) =>
     for (const lead of leads) {
       assert.equal(assignmentSnapshot.get(lead.sessionId)?.length ?? 0, 0);
     }
+    setEnvironment(leads[0]!);
     const sender = fixtures[0]!;
     await sender.pi.tools
       .find((tool) => tool.name === "list_peers")!
@@ -2381,6 +2408,7 @@ test("ordinary Leads deliver peer messages across non-Git sockets", async (t) =>
 });
 
 test("Chief discovers and exchanges messages with a non-Git ordinary Lead", async (t) => {
+  const { updateConfig } = await import("./config.ts");
   setLeadEnvironment();
   const runtime = peerRuntime();
   const lead = {
@@ -2396,12 +2424,13 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
     tabId: `chief-tab-${randomUUID()}`,
     workspaceId: `chief-workspace-${randomUUID()}`,
   };
+  const expectedSessionPath = join(PI_AGENT_ROOT, `untouched-${lead.sessionId}.jsonl`);
   const agents = [lead, chief].map((identity) => ({
     agent_session: {
       source: "herdr:pi",
       agent: "pi",
-      kind: "id",
-      value: identity.sessionId,
+      kind: identity === lead ? "path" : "id",
+      value: identity === lead ? expectedSessionPath : identity.sessionId,
     },
     workspace_id: identity.workspaceId,
     pane_id: identity.paneId,
@@ -2462,6 +2491,7 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
   });
   const leadCtx = fakeContext(leadPi.entries) as any;
   leadCtx.sessionManager.getSessionId = () => lead.sessionId;
+  leadCtx.sessionManager.getSessionFile = () => expectedSessionPath;
   const setEnvironment = (identity: typeof lead) => {
     process.env.HERDR_PANE_ID = identity.paneId;
     process.env.HERDR_TAB_ID = identity.tabId;
@@ -2470,6 +2500,7 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
   };
   let shutdownChief: (() => Promise<void>) | undefined;
   try {
+    updateConfig("peerCommunicationEnabled", false);
     setEnvironment(lead);
     registerExtension!(leadPi.pi as never);
     await leadPi.events.get("session_start")![0](undefined, leadCtx);
@@ -2509,6 +2540,11 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
       JSON.stringify(listed.details),
     );
     const target = coordinatorTarget("lead", lead.sessionId);
+    assert.deepEqual(
+      listed.details.reports.find((report: any) => report.target === target).available_tools,
+      ["inspect_staff", "message_staff"],
+    );
+    assert.equal(realFs.existsSync(expectedSessionPath), false);
     const sent = await chiefPi.tools
       .find((tool) => tool.name === "message_staff")!
       .execute(
@@ -2667,11 +2703,17 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
     );
     topologyUnavailable = false;
 
+    const incompatibleInstance = randomUUID();
+    writePeerLeadRecord(runtime, {
+      ...ordinaryPeer,
+      instanceId: incompatibleInstance,
+      build: OTHER_HERDSMAN_BUILD,
+    });
     writeLeadCoordinationState(supervisionRuntime(), {
       version: 1,
       build: OTHER_HERDSMAN_BUILD,
       role: "lead",
-      instanceId: randomUUID(),
+      instanceId: incompatibleInstance,
       piSessionId: lead.sessionId,
       updatedAt: Date.now(),
     });
@@ -2705,6 +2747,7 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
       beforeIncompatibleSend,
     );
   } finally {
+    updateConfig("peerCommunicationEnabled", undefined);
     try {
       await shutdownChief?.();
     } finally {
@@ -3189,15 +3232,31 @@ const writeCoordinationMessage = (record: any, runtime?: any) =>
     },
     runtime,
   );
-const writePeerLeadRecord = (runtime: any, record: any) =>
-  writePeerLeadRecordRaw(runtime, {
+const writePeerLeadRecord = (runtime: any, record: any) => {
+  const socket = record.socket ?? process.env.HERDR_SOCKET_PATH ?? "/test-socket";
+  const state = readLeadCoordinationState(supervisionRuntime(socket), record.piSessionId);
+  const instanceId = record.instanceId ?? state?.instanceId ?? randomUUID();
+  const build = record.build ?? HERDSMAN_BUILD;
+  if (!state) {
+    writeLeadCoordinationState(supervisionRuntime(socket), {
+      version: 1,
+      piSessionId: record.piSessionId,
+      instanceId,
+      role: record.role ?? "lead",
+      build,
+      updatedAt: Date.now(),
+    });
+  }
+  return writePeerLeadRecordRaw(runtime, {
     ...record,
     version: 2,
+    instanceId,
     sessionKind: record.sessionKind ?? "ordinary",
-    socket: record.socket ?? "/test-socket",
+    socket,
     group: record.group ?? null,
-    build: record.build ?? HERDSMAN_BUILD,
+    build,
   });
+};
 const {
   readConfig,
   setWorktreeRemovalPreapproved,
@@ -4334,6 +4393,7 @@ test("root Lead explicitly enters Manager; a competing root session stays Lead",
     const leadPeer = {
       version: 2 as const,
       role: "lead" as const,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: leadPeerSession,
       workspaceId: "unrelated",
@@ -9525,7 +9585,7 @@ test("Manager removal confirmation is dismissed by an aborted tool/context signa
   assert.deepEqual(fixture.removals, []);
 });
 
-test("staff transcripts stay within verified Chief and Manager supervision", async () => {
+test("staff transcripts stay within verified Chief and Manager supervision", async (t) => {
   setLeadEnvironment();
   process.env.HERDR_SOCKET_PATH = join(tmpdir(), `chief-managers-${randomUUID()}.sock`);
   process.env.HERDR_PANE_ID = "manager-pane";
@@ -9728,6 +9788,33 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     checkoutPath: assignedCheckoutPath,
   });
   const liveAgents = [managerAgent, assignedLead, ordinaryLead];
+  const fixtureLeases: ReturnType<typeof acquireProcessLock>[] = [];
+  const publishLead = (
+    agent: typeof ordinaryLead | typeof assignedLead,
+    kind: "managed" | "ordinary",
+  ) => {
+    const observation = agent.agent_session;
+    const sessionId = observation.kind === "path" ? ordinaryLeadSession : observation.value;
+    const runtime = peerRuntime();
+    const lease = acquireProcessLock(peerLeadLockPath(runtime, sessionId), {
+      name: "test Lead presence",
+    });
+    fixtureLeases.push(lease);
+    writePeerLeadRecord(runtime, {
+      piSessionId: sessionId,
+      role: "lead",
+      sessionKind: kind,
+      ...(observation.kind === "path" ? { expectedSessionPath: observation.value } : {}),
+      socket: process.env.HERDR_SOCKET_PATH,
+      paneId: agent.pane_id,
+      tabId: agent.tab_id,
+      workspaceId: agent.workspace_id,
+      claim: lease.claim,
+      updatedAt: Date.now(),
+    });
+  };
+  publishLead(ordinaryLead, "ordinary");
+  publishLead(assignedLead, "managed");
   const manyCompatibleLeads = Array.from({ length: 33 }, (_, index) => {
     const session = randomUUID();
     writeLeadCoordinationState(supervisionRuntime(), {
@@ -9737,7 +9824,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       piSessionId: session,
       updatedAt: Date.now(),
     });
-    return {
+    const agent = {
       agent_session: {
         source: "herdr:pi",
         agent: "pi",
@@ -9749,6 +9836,8 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       tab_id: `many-compatible-${index}`,
       cwd: "/tmp",
     };
+    publishLead(agent, "ordinary");
+    return agent;
   });
   let revokeOrdinaryDuringRead = false;
   let delayOrdinaryRead = false;
@@ -9819,9 +9908,21 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     return respond({});
   };
   let overview: any;
+  let widget: any;
+  const ordinaryTranscript = realFs.readFileSync(ordinarySessionPath, "utf8");
+  realFs.rmSync(ordinarySessionPath);
+  updateConfig("peerCommunicationEnabled", false);
   const manager = fakeRepositoryChiefPi({ activeTools: ["read"], exec });
   const managerCtx = fakeContext(manager.entries) as any;
   managerCtx.hasUI = true;
+  managerCtx.mode = "tui";
+  managerCtx.ui.setWidget = (key: string, factory: any) => {
+    if (key === "pi-herdsman-staff" && typeof factory === "function")
+      widget = factory(
+        { requestRender: () => undefined },
+        { fg: (_color: string, text: string) => text },
+      );
+  };
   managerCtx.ui.custom = async (factory: any) => {
     overview = factory(
       { requestRender: () => undefined },
@@ -9839,6 +9940,27 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     await manager.events.get("session_start")![0](undefined, managerCtx);
     await manager.commandOptions.get("manager").handler("", managerCtx);
     const managerStaff = manager.tools.find((tool) => tool.name === "list_staff")!;
+    const fresh = await managerStaff.execute("list", {}, undefined, undefined, managerCtx);
+    const freshLead = fresh.details.reports.find(
+      (report: any) => report.target === coordinatorTarget("lead", ordinaryLeadSession),
+    );
+    assert.deepEqual(freshLead?.available_tools, ["inspect_staff", "message_staff"]);
+    assert.equal(realFs.existsSync(ordinarySessionPath), false);
+    const widgetLines = (): string[] => widget?.render(120) ?? [];
+    const widgetRows = () =>
+      widgetLines().filter((line) => line.includes(ordinaryLeadSession.slice(0, 8)));
+    await t.waitFor(() => assert.equal(widgetRows().length, 1, widgetLines().join("\n")));
+    widget.handleMouse({
+      type: "click",
+      button: "left",
+      x: 5,
+      y: widgetLines().findIndex((line) => line.includes(ordinaryLeadSession.slice(0, 8))),
+      width: 120,
+    });
+    await t.waitFor(() => assert.deepEqual(focusCalls, [ordinaryLead.pane_id]));
+    focusCalls.length = 0;
+    realFs.writeFileSync(ordinarySessionPath, ordinaryTranscript);
+    assert.equal(widgetRows().length, 1);
     const managerListing = await managerStaff.execute("list", {}, undefined, undefined, managerCtx);
     assert.equal(managerListing.details.reports.length, 2);
     const assignedReport = managerListing.details.reports.find(
@@ -9850,6 +9972,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     assert.equal("target" in assignedReport, false);
     assert.equal(assignedReport.relationship, "assigned");
     assert.deepEqual(assignedReport.available_tools, ["inspect_staff", "message_staff"]);
+    assert.equal(ordinaryReport.target, freshLead.target);
     assert.equal(ordinaryReport.relationship, "supervised");
     assert.deepEqual(ordinaryReport.available_tools, [
       "inspect_staff",
@@ -9920,6 +10043,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     );
     delayOrdinaryRead = false;
     nativeSessions.delete(ordinarySessionPath);
+    realFs.rmSync(ordinarySessionPath);
     ordinaryLead.agent_session = {
       source: "herdr:pi",
       agent: "pi",
@@ -9938,12 +10062,28 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       ["inspect_staff", "message_staff"],
       "ordinary supervision does not advertise unavailable persisted evidence",
     );
+    realFs.writeFileSync(ordinarySessionPath, ordinaryTranscript);
     ordinaryLead.agent_session = {
       source: "herdr:pi",
       agent: "pi",
       kind: "path",
       value: ordinarySessionPath,
     };
+    liveAgents.splice(liveAgents.indexOf(ordinaryLead), 1);
+    liveAgents.splice(liveAgents.indexOf(assignedLead), 1);
+    const afterExit = await managerStaff.execute("list", {}, undefined, undefined, managerCtx);
+    assert.deepEqual(afterExit.details.reports, []);
+    assert.ok(
+      afterExit.details.work.some(
+        (work: any) => work.branch === "assigned-branch" && work.status !== "active",
+      ),
+    );
+    await manager.commandOptions.get("manager").handler("", managerCtx);
+    await t.waitFor(() => {
+      assert.equal(widgetRows().length, 0);
+      assert.ok(widgetLines().some((line) => line.includes("assigned-branch")));
+    });
+    liveAgents.push(assignedLead, ordinaryLead);
     const duplicatePath = projectAssignmentPath(
       supervisionRuntime(),
       "/tmp",
@@ -9961,6 +10101,9 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       /Multiple project assignments match a Lead session/,
     );
     rmSync(duplicatePath, { force: true });
+    const originals = [assignedLeadSession, ordinaryLeadSession].map((session) =>
+      readPeerLeadRecord(peerRuntime(), session)!,
+    );
     writeLeadCoordinationState(supervisionRuntime(), {
       version: 1,
       build: OTHER_HERDSMAN_BUILD,
@@ -9977,6 +10120,13 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       piSessionId: ordinaryLeadSession,
       updatedAt: Date.now(),
     });
+    for (const presence of originals)
+      writePeerLeadRecord(peerRuntime(), {
+        ...presence,
+        build: OTHER_HERDSMAN_BUILD,
+        instanceId: readLeadCoordinationState(supervisionRuntime(), presence.piSessionId)!
+          .instanceId,
+      });
     const incompatibleWork = await managerStaff.execute(
       "list",
       {},
@@ -10031,17 +10181,23 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     writeLeadCoordinationState(supervisionRuntime(), {
       version: 1,
       role: "lead",
-      instanceId: randomUUID(),
+      instanceId: readPeerLeadRecord(peerRuntime(), assignedLeadSession)!.instanceId,
       piSessionId: assignedLeadSession,
       updatedAt: Date.now(),
     });
     writeLeadCoordinationState(supervisionRuntime(), {
       version: 1,
       role: "lead",
-      instanceId: randomUUID(),
+      instanceId: readPeerLeadRecord(peerRuntime(), ordinaryLeadSession)!.instanceId,
       piSessionId: ordinaryLeadSession,
       updatedAt: Date.now(),
     });
+    for (const presence of originals)
+      writePeerLeadRecord(peerRuntime(), {
+        ...presence,
+        instanceId: readLeadCoordinationState(supervisionRuntime(), presence.piSessionId)!
+          .instanceId,
+      });
     process.env.HERDR_WORKSPACE_ID = "chief-workspace";
     process.env.HERDR_PANE_ID = "chief-pane";
     process.env.HERDR_TAB_ID = "chief-tab";
@@ -10333,6 +10489,8 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       });
     }
   } finally {
+    updateConfig("peerCommunicationEnabled", undefined);
+    for (const lease of fixtureLeases) lease.release();
     realFs.rmSync(assignedCheckoutPath, { recursive: true, force: true });
     nativeSessions.delete(managerSessionPath);
     realFs.rmSync(managerSessionPath, { force: true });
@@ -10402,6 +10560,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     tab_id: "unrelated-inbox-tab",
     cwd: unrelatedCwd,
   };
+  let unrelatedPresenceLease: ReturnType<typeof acquireProcessLock> | undefined;
   let unrelatedStatePath: string | undefined;
   const respond = (result: unknown) => ({
     stdout: JSON.stringify({ id: AGENT_ID, result }),
@@ -10510,6 +10669,19 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       piSessionId: unrelatedSession,
       updatedAt: Date.now(),
     });
+    unrelatedPresenceLease = acquireProcessLock(peerLeadLockPath(peerRuntime(), unrelatedSession), {
+      name: "fixture Lead presence",
+    });
+    writePeerLeadRecord(peerRuntime(), {
+      role: "lead",
+      piSessionId: unrelatedSession,
+      paneId: unrelatedAgent.pane_id,
+      tabId: unrelatedAgent.tab_id,
+      workspaceId: unrelatedWorkspace,
+      socket: socketPath,
+      claim: unrelatedPresenceLease.claim,
+      updatedAt: Date.now(),
+    });
     manager = fakeRepositoryChiefPi({
       activeTools: ["read"],
       exec: managerExec,
@@ -10548,6 +10720,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     let leadIsIdle = false;
     leadCtx.isIdle = () => leadIsIdle;
     await lead.events.get("session_start")![0](undefined, leadCtx);
+    await t.waitFor(() => assert.ok(readPeerLeadRecord(peerRuntime(), leadSession)));
     await lead.commandOptions.get("lead-flexible")!.handler("", leadCtx);
     await invokeEventHandlers(lead, "before_agent_start")(
       { systemPromptOptions: { sections: {} } },
@@ -10958,6 +11131,8 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       branch: assignedBranch,
       text: "assigned project work",
     });
+    const originalPresence = readPeerLeadRecord(peerRuntime(), leadSession)!;
+    writePeerLeadRecord(peerRuntime(), { ...originalPresence, sessionKind: "managed" });
     try {
       useManagerIdentity();
       const assignedReports = await manager.tools
@@ -10998,6 +11173,8 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
         queuedBeforeIncompleteBranchTarget,
       );
     } finally {
+      unrelatedPresenceLease?.release();
+      writePeerLeadRecord(peerRuntime(), originalPresence);
       removeProjectAssignment(supervisionRuntime(), "/tmp", assignedBranch);
     }
   } finally {
@@ -11857,7 +12034,32 @@ test("peer delivery survives sender shutdown and is accepted exactly once", asyn
   process.env.HERDR_TAB_ID = "sender-tab";
   const sender = fakeChiefPi({
     activeTools: ["read", "bash"],
-    exec: peerTopologyExec,
+    exec: (command, args) =>
+      isAgentList(args)
+        ? {
+            stdout: JSON.stringify({
+              id: AGENT_ID,
+              result: {
+                agents: [
+                  {
+                    agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: targetId },
+                    pane_id: "target-pane",
+                    tab_id: "target-tab",
+                    workspace_id: WORKSPACE,
+                  },
+                  {
+                    agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: senderId },
+                    pane_id: "sender-pane",
+                    tab_id: "sender-tab",
+                    workspace_id: WORKSPACE,
+                  },
+                ],
+              },
+            }),
+            stderr: "",
+            code: 0,
+          }
+        : peerTopologyExec(command, args),
   });
   const senderContext = fakeContext(sender.entries) as any;
   senderContext.sessionManager = {
@@ -11872,6 +12074,7 @@ test("peer delivery survives sender shutdown and is accepted exactly once", asyn
   const targetRecord = {
     version: 2 as const,
     build: OTHER_HERDSMAN_BUILD,
+    instanceId: randomUUID(),
     sessionKind: "ordinary" as const,
     piSessionId: targetId,
     paneId: "target-pane",
@@ -11902,6 +12105,14 @@ test("peer delivery survives sender shutdown and is accepted exactly once", asyn
       },
     );
     assert.deepEqual(listCoordinationMessagePaths(runtime, targetId), []);
+    writeLeadCoordinationState(supervisionRuntime(socket), {
+      version: 1,
+      role: "lead",
+      piSessionId: targetId,
+      instanceId: targetRecord.instanceId,
+      build: HERDSMAN_BUILD,
+      updatedAt: Date.now(),
+    });
     writePeerLeadRecord(runtime, {
       ...targetRecord,
       build: HERDSMAN_BUILD,
@@ -12393,9 +12604,10 @@ test("managed peer scope loss rejects stale local group and defers transient fai
   const senderTargetLease = acquireProcessLock(peerLeadLockPath(runtime, senderTargetId), {
     name: "Lead peer presence",
   });
-  writePeerLeadRecordRaw(runtime, {
+  writePeerLeadRecord(runtime, {
     version: 2,
     build: HERDSMAN_BUILD,
+    instanceId: randomUUID(),
     sessionKind: "ordinary",
     piSessionId: senderTargetId,
     paneId: "target-pane",
@@ -14142,6 +14354,12 @@ test("Manager direct reports preserve assigned Leads when ordinary supervision i
   };
   let abort: AbortController | undefined;
   const runtime = createLeadSupervisionRuntime({
+    readLocalLeadPresence: (id: string) => ({
+      sessionKind: ["ordinary", "missing"].includes(id) ? "ordinary" : "managed",
+      workspaceId: id,
+      paneId: id,
+      tabId: id,
+    }),
     activeRole: () => "manager",
     state: { managerLease: { descriptor: manager } },
     currentManager: async () => manager,
@@ -14502,6 +14720,12 @@ test("Manager exact reports enrich only the selected Lead while preserving fleet
   let identityAvailable = true;
   const identityChecks: string[] = [];
   const runtime = createLeadSupervisionRuntime({
+    readLocalLeadPresence: (id: string) => ({
+      sessionKind: "ordinary",
+      workspaceId: id,
+      paneId: id,
+      tabId: id,
+    }),
     activeRole: () => "manager",
     state: { managerLease: { descriptor: manager } },
     currentManager: async () => manager,
@@ -14852,6 +15076,12 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
             instanceId: coordinationInstances[id],
           }
         : undefined,
+    readLocalLeadPresence: (id: string) => ({
+      instanceId: coordinationInstances[id],
+      workspaceId: WORKSPACE,
+      tabId: "tab",
+      paneId: id === leadId ? paneId : assignedPaneId,
+    }),
     listAllHerdrAgents: async () => {
       if (changeLeadInstanceOnList) {
         changeLeadInstanceOnList = false;
@@ -14864,19 +15094,19 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
       return {
         agents: [
           {
-            sessionId: managerId,
+            agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: managerId },
             pane_id: managerPaneId,
             tab_id: "manager-tab",
             workspace_id: WORKSPACE,
           },
           {
-            sessionId: assignedLeadId,
+            agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: assignedLeadId },
             pane_id: assignedPaneId,
             tab_id: "tab",
             workspace_id: WORKSPACE,
           },
           {
-            sessionId: leadId,
+            agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: leadId },
             pane_id: paneId,
             tab_id: "tab",
             workspace_id: WORKSPACE,
@@ -14903,7 +15133,12 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
         ].find(([pane]) => pane === args[2]);
         return {
           agent: {
-            sessionId: mismatch ? "replacement-session" : agent?.[1],
+            agent_session: {
+              source: "herdr:pi",
+              agent: "pi",
+              kind: "id",
+              value: mismatch ? "replacement-session" : agent?.[1],
+            },
             pane_id: args[2],
             tab_id: agent?.[2],
             workspace_id: WORKSPACE,
@@ -15701,13 +15936,22 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
     [paneId, assignedPaneId, managerPaneId, paneId],
     focusNotices.join(" | "),
   );
+  const renderedChild = currentSnapshot.managers[0].leads[0];
+  const previousInstance = renderedChild.instanceId;
+  renderedChild.instanceId = "replacement-instance";
+  coordinationInstances[leadId] = "replacement-instance";
+  widget.handleMouse({ type: "click", button: "left", x: 5, y: 2, width: 120 });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(focused, [paneId, assignedPaneId, managerPaneId, paneId]);
+  renderedChild.instanceId = previousInstance;
+  coordinationInstances[leadId] = previousInstance;
   currentSnapshot.managers[0].leads[0].compatibility = "incompatible";
   widget.handleMouse({ type: "click", button: "left", x: 5, y: 2, width: 120 });
   await new Promise<void>((resolve) => setImmediate(resolve));
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(
     focused,
-    [paneId, assignedPaneId, managerPaneId, paneId, paneId],
+    [paneId, assignedPaneId, managerPaneId, paneId],
     "a stale clickable nested Lead row must not focus after fresh discovery finds a build mismatch",
   );
   currentSnapshot = {
@@ -15732,7 +15976,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(
     focused,
-    [paneId, assignedPaneId, managerPaneId, paneId, paneId],
+    [paneId, assignedPaneId, managerPaneId, paneId],
     "an incompatible Manager generation change during discovery must not focus",
   );
   coordinationInstances[managerId] = "manager-instance";
@@ -15742,7 +15986,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(
     focused,
-    [paneId, assignedPaneId, managerPaneId, paneId, paneId],
+    [paneId, assignedPaneId, managerPaneId, paneId],
     "an incompatible Manager generation change during agent get must not focus",
   );
   assert.equal(currentRole, "chief", "nested navigation remains observational");
@@ -16018,6 +16262,7 @@ async function openChiefOverview(
           : { stdout: "{}", stderr: "", code: 0 };
     },
   });
+  const leadInstance = randomUUID();
   const overviewPeerRuntime = peerRuntime();
   const overviewPeerLease =
     populated && !options.incompatibleBuild
@@ -16029,6 +16274,7 @@ async function openChiefOverview(
     writePeerLeadRecord(overviewPeerRuntime, {
       version: 2,
       build: HERDSMAN_BUILD,
+      instanceId: leadInstance,
       sessionKind: "ordinary",
       role: "lead",
       piSessionId: PARENT_SESSION_ID,
@@ -16092,7 +16338,7 @@ async function openChiefOverview(
     writeLeadCoordinationState(supervisionRuntime(), {
       version: 1,
       ...(options.incompatibleBuild ? { build: options.incompatibleBuild } : {}),
-      instanceId: randomUUID(),
+      instanceId: leadInstance,
       piSessionId: PARENT_SESSION_ID,
       updatedAt: Date.now(),
     });
@@ -21030,7 +21276,7 @@ test("session-start roster uses current delegation policy and ignores superseded
     restoreLeadExecution: async () => undefined,
     enterSuspended() {},
     enterLead() {},
-    schedulePeerPresence: async () => undefined,
+    scheduleCoordinatorPresence: async () => undefined,
     herdRun: { restoreSession() {}, finishIfIdle() {} },
     queueLeadPresentation() {},
     setOwnTools() {},
@@ -21198,7 +21444,7 @@ test("managed model-restore attestation survives Lead identity restoration and l
     restoreLeadExecution: async () => undefined,
     enterSuspended() {},
     enterLead() {},
-    schedulePeerPresence: async () => undefined,
+    scheduleCoordinatorPresence: async () => undefined,
     herdRun: { restoreSession() {}, finishIfIdle() {} },
     discoverSessionDefinitions: async () => ({
       definitions: [],

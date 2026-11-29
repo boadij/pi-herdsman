@@ -76,6 +76,7 @@ import { sessionAgentModelCatalog } from "./agent-model-overrides.ts";
 import {
   captureStartupDiagnostic,
   herdrSessionSnapshot,
+  matchesCoordinatorObservation,
   listAllHerdrAgents,
   runHerdr,
   worktreeGroupScope,
@@ -182,6 +183,7 @@ import {
   peerRuntime,
   readPeerLeadRecord,
   listPeerLeadRecords,
+  hasCurrentCoordinatorPresence,
   removePeerLeadRecord,
   samePeerLeadRecord,
   samePeerLeadGeneration,
@@ -1276,8 +1278,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const roleCharter = (ctx: ExtensionContext): string => withRuntimeIdentity(roleCharterBody(ctx));
   const markLeadCoordinationUnhealthy = (ctx?: ExtensionContext): void =>
     leadRuntimes.coordinationRuntime!.markLeadCoordinationUnhealthy(ctx);
-  const schedulePeerPresence = (ctx: ExtensionContext): Promise<void> =>
-    leadRuntimes.coordinationRuntime!.schedulePeerPresence(ctx);
+  const scheduleCoordinatorPresence = (ctx: ExtensionContext): Promise<void> =>
+    leadRuntimes.coordinationRuntime!.scheduleCoordinatorPresence(ctx);
   const publishLeadRole = (...args: Parameters<typeof leadRuntimes.publishLeadRole>) =>
     leadRuntimes.publishLeadRole(...args);
   const queueLeadMetadata = (...args: Parameters<typeof leadRuntimes.queueLeadMetadata>) =>
@@ -1388,11 +1390,22 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       acquireProcessLock,
       stopProjectLeadPane: (
         ctx: ExtensionContext,
-        target: any,
+        target: HerdrRecord,
         session: string,
         signal?: AbortSignal,
-      ) =>
-        stopHerdrAgentPreservingPane(
+      ) => {
+        const presence = readPeerLeadRecord(peerRuntime(), session);
+        const expectedPath =
+          presence?.socket === process.env.HERDR_SOCKET_PATH &&
+          presence &&
+          hasCurrentCoordinatorPresence(presence) &&
+          matchesCoordinatorObservation(target, {
+            ...presence,
+            piSessionFile: presence.expectedSessionPath,
+          })
+            ? presence.expectedSessionPath
+            : undefined;
+        return stopHerdrAgentPreservingPane(
           pi,
           ctx,
           target.pane_id,
@@ -1401,10 +1414,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             tabId: target.tab_id,
             workspaceId: target.workspace_id,
             cwd: target.cwd,
-            session: expectedSession(session),
+            session: expectedSession(session, expectedPath),
           },
           signal,
-        ),
+        );
+      },
       sameManagerDescriptor,
       worktreeGroupScope: (
         _pi: any,
@@ -2850,7 +2864,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         publishLeadRole,
         enterSuspended,
         enterLead,
-        schedulePeerPresence,
+        scheduleCoordinatorPresence,
         queueLeadPresentation,
         setOwnTools: (tools: string[] | undefined) => {
           ownTools = tools;
@@ -2886,6 +2900,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             chiefStaffShutdownActive || pendingShutdownAdmission !== undefined,
         },
         identityHost: {
+          build: HERDSMAN_BUILD,
           listAgents: (ctx: ExtensionContext) => listAllHerdrAgents(pi, ctx, ctx.signal),
           isPiAgent,
           expectedSession,
@@ -2902,6 +2917,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           appendDurableError,
           peerRuntime,
           listPeerLeadRecords,
+          hasCurrentCoordinatorPresence,
           removePeerLeadRecord,
           acquireProcessLock,
           peerLeadLockPath,
