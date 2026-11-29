@@ -27,7 +27,8 @@ import {
   peerRuntime,
   readCoordinationMessage,
   writePeerDeliveryReceipt,
-  writePeerLeadRecord,
+  writePeerLeadRecord as writePresence,
+  writeLeadCoordinationState,
   writeProjectAssignment,
   supervisionRuntime,
   peerLeadLockPath,
@@ -43,6 +44,17 @@ import {
 } from "../extension/peer-correspondence.ts";
 
 const id = () => randomUUID();
+const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
+  writeLeadCoordinationState(supervisionRuntime(presence.socket), {
+    version: 1,
+    build: presence.build,
+    role: presence.role ?? "lead",
+    piSessionId: presence.piSessionId,
+    instanceId: presence.instanceId,
+    updatedAt: presence.updatedAt,
+  });
+  return writePresence(runtime, presence);
+};
 
 test("bridge recovers after process death at both durable acceptance cut points", async () => {
   const previousData = process.env.PI_CODING_AGENT_DIR;
@@ -64,6 +76,7 @@ test("bridge recovers after process death at both durable acceptance cut points"
     version: 2 as const,
     build: HERDSMAN_BUILD,
     role: "manager" as const,
+    instanceId: randomUUID(),
     sessionKind: "ordinary" as const,
     piSessionId: sessionId,
     paneId: "pane",
@@ -618,6 +631,7 @@ test("partial pending-marker write leaves no final marker and identical retry su
       version: 2 as const,
       build: HERDSMAN_BUILD,
       role: "manager" as const,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: sessionId,
       paneId: "pane",
@@ -765,6 +779,7 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
       version: 2 as const,
       build: HERDSMAN_BUILD,
       role: "lead" as const,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: sessionId,
       paneId: "pane",
@@ -954,9 +969,10 @@ test("probe preserves incompatible Managers and rejects their delivery before mu
         version: 2,
         build,
         role,
+        instanceId: randomUUID(),
         sessionKind: "ordinary",
         piSessionId: session,
-        paneId: "pane",
+        paneId: `pane-${role}`,
         tabId: "tab",
         workspaceId: "workspace",
         socket,
@@ -967,9 +983,11 @@ test("probe preserves incompatible Managers and rejects their delivery before mu
       version: 2,
       build: { ...build, sha256: "a".repeat(64) },
       role: "manager",
+      instanceId: randomUUID(),
       sessionKind: "ordinary",
       piSessionId: staleId,
-      paneId: "pane",
+      paneId: "pane-stale",
+      expectedSessionPath: join(agentDir, "private-session.jsonl"),
       tabId: "tab",
       workspaceId: "workspace",
       socket,
@@ -995,6 +1013,12 @@ test("probe preserves incompatible Managers and rejects their delivery before mu
     assert.equal(probe.status, 0, probe.stderr);
     const result = JSON.parse(probe.stdout);
     assert.equal(result.ordinaryLeadsComplete, false);
+    for (const peer of result.peers) {
+      assert.deepEqual(Object.keys(peer.claim), ["id"]);
+      for (const key of ["instanceId", "expectedSessionPath", "socket"]) {
+        assert.equal(Object.hasOwn(peer, key), false);
+      }
+    }
     assert.deepEqual(
       result.peers.map((peer: { piSessionId: string }) => peer.piSessionId).sort(),
       [managerId, staleId].sort(),
@@ -1082,6 +1106,7 @@ test("Lead correspondence commands reject a recipient transitioned to Manager", 
       version: 2 as const,
       build: HERDSMAN_BUILD,
       role: "manager" as const,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: recipient,
       paneId: "pane",
@@ -1172,6 +1197,7 @@ test("live replacement Manager cannot recover prior Manager correspondence", () 
       version: 2,
       build: HERDSMAN_BUILD,
       role: "manager",
+      instanceId: randomUUID(),
       sessionKind: "ordinary",
       piSessionId: replacementSession,
       paneId: "pane",
@@ -1255,6 +1281,7 @@ test("Lead ACK does not complete after assignment authority changes", () => {
       version: 2 as const,
       build: HERDSMAN_BUILD,
       role: "lead" as const,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: recipient,
       paneId: "pane",
@@ -1358,6 +1385,7 @@ test("short writes complete before publication and accepted EEXIST race cleans t
       version: 2 as const,
       build: HERDSMAN_BUILD,
       role: "manager" as const,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: sessionId,
       paneId: "pane",

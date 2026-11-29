@@ -59,14 +59,57 @@ export type HerdrSessionSnapshot = {
   agents: HerdrRecord[];
   workspaces: HerdrRecord[];
 };
+type CoordinatorObservation = {
+  piSessionId: string;
+  piSessionFile?: string;
+  paneId: string;
+  tabId?: string;
+  workspaceId: string;
+};
+
+export function matchesCoordinatorObservation(
+  agent: HerdrRecord | undefined,
+  identity: CoordinatorObservation,
+): boolean {
+  if (
+    agent?.workspace_id !== identity.workspaceId ||
+    agent?.pane_id !== identity.paneId ||
+    agent?.tab_id !== identity.tabId
+  )
+    return false;
+  const expected = { id: identity.piSessionId, path: identity.piSessionFile };
+  try {
+    if (!matchesExpectedSession(agent?.agent_session, expected)) return false;
+    // If both native identity sources are independently available, do not
+    // ignore a conflicting saved header just because Herdr reports the ID.
+    if (expected.path && sessionIdentity(agent?.agent_session)?.kind === "id") {
+      const savedId = readPiSessionHeaderId(expected.path);
+      if (savedId !== undefined && savedId !== expected.id) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Count native identity matches before checking physical placement. */
+export function uniqueCoordinatorObservation(
+  inventory: readonly HerdrRecord[],
+  identity: CoordinatorObservation,
+): boolean {
+  const expected = { id: identity.piSessionId, path: identity.piSessionFile };
+  try {
+    const matches = inventory.filter((agent) =>
+      matchesExpectedSession(agent.agent_session, expected),
+    );
+    return matches.length === 1 && matchesCoordinatorObservation(matches[0], identity);
+  } catch {
+    return false;
+  }
+}
+
 export async function verifiedHerdrAgent(
-  descriptor: {
-    piSessionId: string;
-    piSessionFile?: string;
-    paneId: string;
-    tabId?: string;
-    workspaceId: string;
-  },
+  descriptor: CoordinatorObservation,
   options: {
     listAgents(): Promise<HerdrRecord[]>;
     getAgent(paneId: string): Promise<HerdrRecord | undefined>;
@@ -90,13 +133,25 @@ export async function verifiedHerdrAgent(
     typeof agent.workspace_id !== "string" ||
     agent.pane_id !== descriptor.paneId ||
     agent.tab_id !== descriptor.tabId ||
-    agent.workspace_id !== descriptor.workspaceId
+    agent.workspace_id !== descriptor.workspaceId ||
+    !matchesCoordinatorObservation(agent, descriptor)
   )
     return undefined;
   try {
     const alias = await options.getAgent(descriptor.paneId);
     return options.isPiAgent(alias) &&
-      options.matchesExpectedSession(alias?.agent_session, expected)
+      (!alias?.pane_id || alias.pane_id === descriptor.paneId) &&
+      (!alias?.tab_id || alias.tab_id === descriptor.tabId) &&
+      (!alias?.workspace_id || alias.workspace_id === descriptor.workspaceId) &&
+      matchesCoordinatorObservation(
+        {
+          pane_id: descriptor.paneId,
+          tab_id: descriptor.tabId,
+          workspace_id: descriptor.workspaceId,
+          agent_session: alias?.agent_session,
+        },
+        descriptor,
+      )
       ? agent
       : undefined;
   } catch {

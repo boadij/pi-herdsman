@@ -75,6 +75,9 @@ const {
   drainCoordinationInbox,
   listCoordinationMessagePaths,
   listPeerLeadRecords,
+  coordinatorPresenceState,
+  hasCurrentCoordinatorPresence,
+  samePeerLeadGeneration,
   peerLeadLockPath,
   peerLeadRecordPath,
   peerRuntime,
@@ -111,7 +114,7 @@ import type {
   LiveAgent,
   LeadCoordinationState,
   OpenProjectWorkspace,
-  PeerLeadRecord,
+  CoordinatorPresence,
   ProjectMessage,
   ChiefMessageRecord,
 } from "./supervision.ts";
@@ -593,8 +596,8 @@ function assertPosixMode(path: string, expected: number): void {
 function peerRecord(
   runtime: ReturnType<typeof peerRuntime>,
   piSessionId = `lead-${id()}`,
-  extra: Partial<PeerLeadRecord> = {},
-): { record: PeerLeadRecord; release: () => void } {
+  extra: Partial<CoordinatorPresence> = {},
+): { record: CoordinatorPresence; release: () => void } {
   const lease = acquireProcessLock(peerLeadLockPath(runtime, piSessionId), {
     name: "Lead peer presence",
   });
@@ -602,6 +605,7 @@ function peerRecord(
     record: {
       version: 2,
       build: BUILD,
+      instanceId: randomUUID(),
       sessionKind: "ordinary",
       piSessionId,
       paneId: "pane",
@@ -854,7 +858,9 @@ test("coordination records bind branch only for project and assigned Manager mes
 
 test("peer lead presence requires a live generation and excludes corruption", () => {
   const runtime = peerRuntime(socket());
-  const fixture = peerRecord(runtime, "lead-presence");
+  const fixture = peerRecord(runtime, "lead-presence", {
+    expectedSessionPath: join(runtime.root, "untouched-session.jsonl"),
+  });
   const path = join(
     runtime.peers,
     `${createHash("sha256").update("lead-presence").digest("hex")}.json`,
@@ -864,6 +870,40 @@ test("peer lead presence requires a live generation and excludes corruption", ()
     assert.deepEqual(readPeerLeadRecord(runtime, "lead-presence"), fixture.record);
     assert.deepEqual(listPeerLeadRecords(runtime), [fixture.record]);
     assertPosixMode(path, 0o600);
+    assert.throws(
+      () =>
+        writePeerLeadRecord(runtime, {
+          ...fixture.record,
+          expectedSessionPath: "relative.jsonl",
+        }),
+      /Invalid peer lead record/,
+    );
+    const state = {
+      version: 1 as const,
+      build: fixture.record.build,
+      role: "lead" as const,
+      piSessionId: fixture.record.piSessionId,
+      instanceId: fixture.record.instanceId,
+      updatedAt: Date.now(),
+    };
+    const supervision = supervisionRuntime(fixture.record.socket);
+    writeLeadCoordinationState(supervision, state);
+    assert.deepEqual(coordinatorPresenceState(fixture.record), state);
+    assert.equal(hasCurrentCoordinatorPresence(fixture.record), true);
+    const sessionPath = fixture.record.expectedSessionPath!;
+    try {
+      writeFileSync(sessionPath, JSON.stringify({ type: "session", id: randomUUID() }) + "\n");
+      assert.equal(hasCurrentCoordinatorPresence(fixture.record), false);
+    } finally {
+      unlinkSync(sessionPath);
+    }
+    const replacement = { ...state, instanceId: randomUUID() };
+    writeLeadCoordinationState(supervision, replacement);
+    assert.equal(coordinatorPresenceState(fixture.record), undefined);
+    assert.equal(
+      samePeerLeadGeneration(fixture.record, { ...fixture.record, ...replacement, version: 2 }),
+      false,
+    );
 
     writeFileSync(path, "not-json", "utf8");
     assert.throws(

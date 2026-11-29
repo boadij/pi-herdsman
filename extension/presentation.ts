@@ -235,7 +235,13 @@ export type BreadcrumbSegment = {
   role?: string;
 };
 export type FocusIntent =
-  | { kind: "session"; sessionId: string; parentSessionId?: string }
+  | {
+      kind: "session";
+      sessionId: string;
+      parentSessionId?: string;
+      renderedIdentity?: string;
+      renderedParentIdentity?: string;
+    }
   | { kind: "assigned-manager" };
 type HitRegion = { row: number; from: number; to: number; intent: FocusIntent };
 export type StatusExecution =
@@ -795,6 +801,8 @@ function formatAmbientStatusCounts(agents: readonly StatusAgent[]): string {
 
 /** A presentation-only snapshot supplied by the supervision runtime. */
 export type SupervisedLeadSnapshot = Readonly<{
+  instanceId?: string;
+  presenceClaimId?: string;
   role?: "lead" | "manager";
   relationship?: "assigned" | "supervised";
   lead: string;
@@ -809,6 +817,7 @@ export type SupervisedLeadSnapshot = Readonly<{
   leads?: readonly Readonly<{
     session: string;
     instanceId?: string;
+    presenceClaimId?: string;
     paneId?: string;
     tabId?: string;
     workspaceId?: string;
@@ -837,6 +846,7 @@ function managerPresentationSnapshot(manager: SupervisedManager): SupervisedLead
   return {
     role: "manager",
     lead: manager.session,
+    instanceId: manager.instanceId,
     displayName: manager.displayName,
     project: manager.project,
     workspaceId: manager.workspaceId,
@@ -849,6 +859,7 @@ function managerPresentationSnapshot(manager: SupervisedManager): SupervisedLead
     availableActions: manager.availableActions,
     leads: manager.leads.map((lead) => ({
       session: lead.session,
+      presenceClaimId: lead.presenceClaimId,
       ...("instanceId" in lead ? { instanceId: lead.instanceId } : {}),
       ...("paneId" in lead ? { paneId: lead.paneId } : {}),
       ...("tabId" in lead ? { tabId: lead.tabId } : {}),
@@ -862,6 +873,25 @@ function managerPresentationSnapshot(manager: SupervisedManager): SupervisedLead
         : {}),
     })),
   };
+}
+
+/** Widget hits bind to the rendered Coordinator, not just its reusable session ID. */
+export function supervisionFocusIdentity(report: {
+  instanceId?: string;
+  presenceClaimId?: string;
+  workspaceId?: string;
+  tabId?: string;
+  paneId?: string;
+  compatibility?: string;
+}): string {
+  return JSON.stringify([
+    report.instanceId,
+    report.presenceClaimId,
+    report.workspaceId,
+    report.tabId,
+    report.paneId,
+    report.compatibility,
+  ]);
 }
 
 export function supervisionPresentationReports(
@@ -1362,6 +1392,9 @@ function renderSupervisionRows(
                   intent: {
                     kind: "session" as const,
                     sessionId: item.lead.lead,
+                    ...(item.lead.instanceId
+                      ? { renderedIdentity: supervisionFocusIdentity(item.lead) }
+                      : {}),
                   },
                 }
               : {}),
@@ -1516,7 +1549,11 @@ function renderSupervisionRows(
           ...(canFocusLead && clickRegion
             ? {
                 label: item.work.branch,
-                intent: { kind: "session" as const, sessionId: lead.lead },
+                intent: {
+                  kind: "session" as const,
+                  sessionId: lead.lead,
+                  ...(lead.instanceId ? { renderedIdentity: supervisionFocusIdentity(lead) } : {}),
+                },
                 ...(clickRegion ? { clickRegion } : {}),
               }
             : {}),
@@ -1555,7 +1592,13 @@ function renderSupervisionRows(
         visibleWidth(`${branch} ${indicators}${marker} ${lead.displayName} · ${attention}`) <=
           width;
       const intent =
-        status === "fresh" ? { kind: "session" as const, sessionId: lead.lead } : undefined;
+        status === "fresh"
+          ? {
+              kind: "session" as const,
+              sessionId: lead.lead,
+              ...(lead.instanceId ? { renderedIdentity: supervisionFocusIdentity(lead) } : {}),
+            }
+          : undefined;
       const row = {
         text: safeLine(
           `${themed(options.theme, isIncompatible ? "warning" : supervisionLeadColor(lead), `${branch} ${indicators}${marker}`)} ${themed(options.theme, "muted", lead.displayName)}${isIncompatible ? themed(options.theme, "warning", " · build mismatch") : `${showAttention ? themed(options.theme, lifecycleColor(lead.runtimeState), ` · ${attention}`) : ""}${themed(options.theme, "muted", `${counts?.total ? ` · ${counts.total} compatible lead${counts.total === 1 ? "" : "s"}` : ""}${incompatibleLeads ? ` · ${incompatibleLeads} incompatible` : ""}${lead.agentCounts?.total ? ` · ${lead.agentCounts.total} agent${lead.agentCounts.total === 1 ? "" : "s"}` : ""}`)}`}`,
@@ -1588,13 +1631,19 @@ function renderSupervisionRows(
                 : `${themed(options.theme, "muted", `${childIndent}${childBranch} `)}${themed(options.theme, childMarker === "◉" ? "accent" : lifecycleColor(child.runtime_state), childMarker)} ${themed(options.theme, "muted", identity)}${showAttention ? themed(options.theme, lifecycleColor(child.runtime_state), attentionSuffix) : ""}${themed(options.theme, "muted", `${child.agent_counts?.total ? ` · ${child.agent_counts.total} agent${child.agent_counts.total === 1 ? "" : "s"}` : ""}`)}`,
               width,
             ),
-            ...(status === "fresh"
+            ...(status === "fresh" && child.compatibility !== "incompatible"
               ? {
                   label: child.branch ?? child.display_name,
                   intent: {
                     kind: "session" as const,
                     sessionId: child.session,
                     parentSessionId: lead.lead,
+                    ...(child.instanceId
+                      ? { renderedIdentity: supervisionFocusIdentity(child) }
+                      : {}),
+                    ...(lead.instanceId
+                      ? { renderedParentIdentity: supervisionFocusIdentity(lead) }
+                      : {}),
                   },
                 }
               : {}),

@@ -2148,6 +2148,7 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
   process.env.HERDR_TAB_ID = "chief-tab";
   const sessionId = randomUUID();
   const senderId = randomUUID();
+  const expectedSessionPath = join(tmpdir(), `sender-${senderId}.jsonl`);
   const agents = [
     [sessionId, "chief-pane", "chief-tab", WORKSPACE],
     [senderId, "sender-pane", "sender-tab", WORKSPACE],
@@ -2157,10 +2158,11 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
     tab_id,
     workspace_id,
   }));
+  const senderInstance = randomUUID();
   writeLeadCoordinationState(supervisionRuntime(), {
     version: 1,
     role: "lead",
-    instanceId: randomUUID(),
+    instanceId: senderInstance,
     piSessionId: senderId,
     updatedAt: Date.now(),
   });
@@ -2172,6 +2174,7 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
     version: 2,
     build: HERDSMAN_BUILD,
     role: "lead",
+    instanceId: senderInstance,
     sessionKind: "ordinary",
     piSessionId: senderId,
     paneId: "sender-pane",
@@ -2308,6 +2311,8 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
       version: 2,
       build: HERDSMAN_BUILD,
       role: "lead",
+      instanceId: senderInstance,
+      expectedSessionPath,
       sessionKind: "ordinary",
       piSessionId: senderId,
       paneId: "sender-pane",
@@ -2336,6 +2341,18 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
       },
       supervisionRuntime(),
     );
+    writeFileSync(
+      expectedSessionPath,
+      JSON.stringify({ type: "session", id: randomUUID() }) + "\n",
+    );
+    await pi.events.get("agent_start")![0](undefined, ctx);
+    assert.ok(
+      !pi.sent.some((message: any) =>
+        String(message?.content ?? "").includes("semantic endpoint test"),
+      ),
+    );
+    // An untouched path can authorize the same native ID without a saved header.
+    realFs.rmSync(expectedSessionPath);
     await pi.events.get("agent_start")![0](undefined, ctx);
     await waitForStage(t, "subsequent Chief message delivery", () =>
       assert.ok(
@@ -2354,6 +2371,7 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
     assert.equal(listChiefMessagePaths(supervisionRuntime(), sessionId).length, 0);
   } finally {
     await pi.events.get("session_shutdown")?.[0]();
+    realFs.rmSync(expectedSessionPath, { force: true });
     removePeerLeadRecord(peers, senderId);
     senderLease.release();
     delete process.env.HERDR_SOCKET_PATH;
@@ -3656,6 +3674,7 @@ async function runManagerStartupScenario(
   process.env.HERDR_SOCKET_PATH = join(tmpdir(), `delegate-fresh-${randomUUID()}.sock`);
   const childWorkspace = `child-${randomUUID()}`;
   const unrelatedSession = randomUUID();
+  const untouchedOccupantPath = join(tmpdir(), `untouched-${unrelatedSession}.jsonl`);
   const secondSession = randomUUID();
   let childSession = "";
   const repoKey = realFs.mkdtempSync(join(tmpdir(), "herdsman-repo-key-"));
@@ -3725,6 +3744,34 @@ async function runManagerStartupScenario(
   const observedLeadWorkspace = () =>
     mode === "active-live-wrong-worktree" ? WORKSPACE : childWorkspace;
   const observedLeadCwd = () => (mode === "active-live-wrong-worktree" ? gitCwd : childPath);
+  const childPresenceLeases = new Map<string, ReturnType<typeof acquireProcessLock>>();
+  const publishChildPresence = (session: string) => {
+    const state = readLeadCoordinationState(supervisionRuntime(), session);
+    if (!state?.build || state.role !== "lead") return;
+    const peers = peerRuntime();
+    let lease = childPresenceLeases.get(session);
+    if (!lease) {
+      lease = acquireProcessLock(peerLeadLockPath(peers, session), {
+        name: "fixture Lead presence",
+      });
+      childPresenceLeases.set(session, lease);
+    }
+    writePeerLeadRecord(peers, {
+      version: 2,
+      role: "lead",
+      build: state.build,
+      instanceId: state.instanceId,
+      piSessionId: session,
+      sessionKind: "managed",
+      socket: process.env.HERDR_SOCKET_PATH!,
+      workspaceId: observedLeadWorkspace(),
+      paneId: "child-pane",
+      tabId: "child-tab",
+      ...(prospective ? { expectedSessionPath: childSessionPath } : {}),
+      claim: lease.claim,
+      updatedAt: Date.now(),
+    });
+  };
   let worktreeListCalls = 0;
   let projectTopologyListCalls = 0;
   let assignedLeadRepositoryScopeCalls = 0;
@@ -3741,6 +3788,7 @@ async function runManagerStartupScenario(
   });
   let duplicateWorktree = false;
   let hideActiveLead = false;
+  let losePresenceDuringProvenance = false;
   let uiSessionId: string | undefined;
   let removalCommands: string[][] = [];
   const respond = (result: any) => ({
@@ -3895,6 +3943,10 @@ async function runManagerStartupScenario(
       });
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "list") {
+      if (losePresenceDuringProvenance && args[3] === childWorkspace) {
+        losePresenceDuringProvenance = false;
+        removePeerLeadRecord(peerRuntime(), staleId);
+      }
       worktreeListCalls++;
       if (args.includes("--workspace")) projectTopologyListCalls++;
       return respond({
@@ -4216,6 +4268,7 @@ async function runManagerStartupScenario(
       )
         assert.deepEqual(args, ["agent", "send-keys", "child-pane", "ctrl+c", "ctrl+d"]);
       if (mode === "close-failure") throw new Error("stop refused");
+      publishChildPresence(staleId);
       if (mode === "close-tree") {
         assert.equal(
           closedTreePanes.size,
@@ -4341,6 +4394,7 @@ async function runManagerStartupScenario(
             result: "verified",
           },
         });
+        publishChildPresence(childSession);
       }
       if (mode === "managed-agent" && started && startupObservations === 2) {
         const identity = {
@@ -4372,6 +4426,7 @@ async function runManagerStartupScenario(
                     worktree: {
                       checkout_path: childPath,
                       repo_key: repoKey,
+                      ...(losePresenceDuringProvenance ? { repo_root: childPath } : {}),
                     },
                   },
                 ]
@@ -4409,8 +4464,8 @@ async function runManagerStartupScenario(
                     agent_session: {
                       source: "herdr:pi",
                       agent: "pi",
-                      kind: "id",
-                      value: unrelatedSession,
+                      kind: mode === "occupied" ? "path" : "id",
+                      value: mode === "occupied" ? untouchedOccupantPath : unrelatedSession,
                     },
                     workspace_id: childWorkspace,
                     pane_id: "child-pane",
@@ -4680,6 +4735,30 @@ async function runManagerStartupScenario(
         piSessionId: unrelatedSession,
         updatedAt: Date.now(),
       });
+    if (mode === "occupied") {
+      const state = readLeadCoordinationState(supervisionRuntime(), unrelatedSession)!;
+      const peers = peerRuntime();
+      const lease = acquireProcessLock(peerLeadLockPath(peers, unrelatedSession), {
+        name: "fixture untouched Lead",
+      });
+      childPresenceLeases.set(unrelatedSession, lease);
+      assert.equal(realFs.existsSync(untouchedOccupantPath), false);
+      writePeerLeadRecord(peers, {
+        version: 2,
+        build: HERDSMAN_BUILD,
+        role: "lead",
+        sessionKind: "ordinary",
+        instanceId: state.instanceId,
+        piSessionId: unrelatedSession,
+        expectedSessionPath: untouchedOccupantPath,
+        socket: process.env.HERDR_SOCKET_PATH!,
+        workspaceId: childWorkspace,
+        paneId: "child-pane",
+        tabId: "child-tab",
+        claim: lease.claim,
+        updatedAt: Date.now(),
+      });
+    }
     if (mode === "multiple")
       writeLeadCoordinationState(supervisionRuntime(), {
         version: 1,
@@ -5275,6 +5354,53 @@ async function runManagerStartupScenario(
         );
         assert.equal(assignedLeadRepositoryScopeCalls, repositoryBeforeRecovery + 1);
         assert.equal(projectTopologyListCalls, topologyBeforeRecovery + 1);
+
+        for (const disappearAfterProjectionStarts of [false, true]) {
+          const peers = peerRuntime();
+          const losePresence = () => {
+            if (!disappearAfterProjectionStarts) {
+              removePeerLeadRecord(peers, staleId);
+              return;
+            }
+            losePresenceDuringProvenance = true;
+          };
+          try {
+            losePresence();
+            const listing = await listStaff.execute("list", {}, undefined, undefined, ctx);
+            assert.equal(
+              listing.details.work.find((work: any) => work.branch === "smoke/recover")?.status,
+              "unknown",
+              String(disappearAfterProjectionStarts),
+            );
+            assert.equal(
+              listing.details.reports.some((report: any) => report.branch === "smoke/recover"),
+              false,
+            );
+            if (disappearAfterProjectionStarts) publishChildPresence(staleId);
+            losePresence();
+            await assert.rejects(
+              pi.tools
+                .find((tool) => tool.name === "message_staff")!
+                .execute(
+                  "message",
+                  { branch: "smoke/recover", message: "DO_NOT_PUBLISH_UNVERIFIED" },
+                  undefined,
+                  undefined,
+                  ctx,
+                ),
+              /Assigned Lead verification is unavailable; no staff action was taken/,
+            );
+            assert.deepEqual(messages(), []);
+          } finally {
+            losePresenceDuringProvenance = false;
+            publishChildPresence(staleId);
+          }
+          const listing = await listStaff.execute("list", {}, undefined, undefined, ctx);
+          assert.equal(
+            listing.details.work.find((work: any) => work.branch === "smoke/recover")?.status,
+            "active",
+          );
+        }
 
         const repositoryBeforeMessage = assignedLeadRepositoryScopeCalls;
         await pi.tools
@@ -6361,6 +6487,7 @@ async function runManagerStartupScenario(
         build: OTHER_HERDSMAN_BUILD,
         updatedAt: Date.now(),
       });
+      publishChildPresence(childSession);
       await assert.rejects(
         staffMessage.execute(
           "message",
@@ -6398,6 +6525,7 @@ async function runManagerStartupScenario(
         build: HERDSMAN_BUILD,
         updatedAt: Date.now(),
       });
+      publishChildPresence(childSession);
       await staffMessage.execute(
         "message",
         {
@@ -6907,6 +7035,7 @@ async function runManagerStartupScenario(
         if (state.piSessionFile) realFs.rmSync(state.piSessionFile, { force: true });
       }
     }
+    for (const lease of childPresenceLeases.values()) lease.release();
     releaseAssignmentLock?.();
     realFs.rmSync(attachmentPath, { force: true });
     realFs.rmSync(mutationSourcePath, { force: true });

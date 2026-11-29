@@ -7963,13 +7963,26 @@ test("incompatible staff rows are bounded, counted, and focusable", () => {
     })?.handled,
     true,
   );
-  assert.deepEqual(focused, [{ kind: "session", sessionId: "incompatible-manager" }]);
+  assert.deepEqual(focused, [
+    {
+      kind: "session",
+      sessionId: "incompatible-manager",
+      renderedIdentity: JSON.stringify([
+        "manager-instance",
+        null,
+        "workspace-b",
+        "manager-tab",
+        "manager-pane",
+        "incompatible",
+      ]),
+    },
+  ]);
   const context = formatSupervisionContext(snapshot, { status: "fresh" });
   assert.match(context, /observed; no available staff tools/);
   assert.match(context, /incompatible \(observed; no available staff tools\)/);
 });
 
-test("incompatible Lead nested under a Manager remains focusable", () => {
+test("incompatible Lead nested under a Manager is not focusable", () => {
   const focused: unknown[] = [];
   const widget = createSupervisionWidget(
     () => ({
@@ -8017,11 +8030,9 @@ test("incompatible Lead nested under a Manager remains focusable", () => {
       y: 2,
       width: 120,
     })?.handled,
-    true,
+    undefined,
   );
-  assert.deepEqual(focused, [
-    { kind: "session", sessionId: "old-lead", parentSessionId: "manager" },
-  ]);
+  assert.deepEqual(focused, []);
   const context = formatSupervisionContext(
     {
       managers: [

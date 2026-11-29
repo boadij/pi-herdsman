@@ -4,7 +4,10 @@
 
 Staff tools are available to active Chief and Manager sessions. Both roles can
 use `list_staff`, `inspect_staff`, and `message_staff`; `read_staff_transcript`
-is available when persisted session evidence is available. Manager and Chief
+requires valid saved conversation history. An initialized Coordinator can be
+listed, inspected, and messaged by its supervisor before its first prompt.
+The status widget uses the same live roster. Disabling peer communication
+does not affect staff discovery or hierarchical messaging. Manager and Chief
 have the same direct-report observation and communication capabilities.
 Manager additionally has
 the branch-based project operations `delegate_work`, `resume_work`,

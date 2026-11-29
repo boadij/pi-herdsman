@@ -14,7 +14,7 @@ import type {
   ProjectMessageHeader,
   ChiefMessageRecord,
   ChiefMessageKind,
-  PeerLeadRecord,
+  CoordinatorPresence,
   WorkspaceProvenance,
   SessionRole,
   SenderEnvironment,
@@ -32,6 +32,8 @@ import {
   findProjectAssignmentBySession,
   withProjectAssignmentAuthority,
   samePeerLeadAuthority,
+  coordinatorPlacementKey,
+  uniqueCoordinatorPlacements,
   canMessagePeer,
   isRemoteOrdinaryLead,
   supervisorStateMessage,
@@ -48,7 +50,11 @@ import {
 import { prepareMessageInput } from "../core.ts";
 import { persistPeerAttachment, persistPeerResultArtifact, isResultBinding } from "../storage.ts";
 import { canonicalRefsForSemanticResult, type VerifiedRootOwner } from "../agent-controller.ts";
-import type { HerdrRecord, HerdrSessionSnapshot } from "../herdr.ts";
+import {
+  uniqueCoordinatorObservation,
+  type HerdrRecord,
+  type HerdrSessionSnapshot,
+} from "../herdr.ts";
 import { formatRuntimeBuild, isRuntimeBuild, type RuntimeBuild } from "../compatibility.ts";
 import type { PeerCorrespondence } from "../peer-correspondence.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "../coordinator-target.ts";
@@ -97,6 +103,7 @@ export type LeadCoordinationBaseHost = {
   writeLeadCoordinationState: typeof import("../supervision.ts").writeLeadCoordinationState;
   appendDurableError(pi: ExtensionAPI, ctx: ExtensionContext, kind: string, error: unknown): void;
   peerRuntime: typeof import("../supervision.ts").peerRuntime;
+  hasCurrentCoordinatorPresence: typeof import("../supervision.ts").hasCurrentCoordinatorPresence;
   listPeerLeadRecords: typeof import("../supervision.ts").listPeerLeadRecords;
   removePeerLeadRecord: typeof import("../supervision.ts").removePeerLeadRecord;
   acquireProcessLock: typeof import("../lock.ts").acquireProcessLock;
@@ -272,7 +279,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
   let leadCoordinationHealthy = true;
   let startupAttestation: import("../supervision.ts").LeadStartupAttestation | undefined;
   let peerPresenceLease: ReturnType<typeof host.acquireProcessLock> | undefined;
-  let peerPresenceRecord: PeerLeadRecord | undefined;
+  let peerPresenceRecord: CoordinatorPresence | undefined;
   let peerPresenceGeneration = 0;
   let peerPresencePublication = Promise.resolve();
   let coordinationPublication = Promise.resolve();
@@ -291,6 +298,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     acquireProcessLock,
     peerLeadLockPath,
     listPeerLeadRecords,
+    hasCurrentCoordinatorPresence,
     publishProjectMessage,
     resolveMessageFiles,
     buildSessionProjection,
@@ -400,7 +408,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       });
       leadCoordinationHealthy = true;
       if (!wasHealthy && leadRuntime.leadContext)
-        void schedulePeerPresence(leadRuntime.leadContext);
+        void scheduleCoordinatorPresence(leadRuntime.leadContext);
       return true;
     } catch (error) {
       markLeadCoordinationUnhealthy();
@@ -409,7 +417,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       return false;
     }
   };
-  const removePeerPresence = (): void => {
+  const removeCoordinatorPresence = (): void => {
     const record = peerPresenceRecord;
     peerPresenceRecord = undefined;
     if (!record) {
@@ -438,7 +446,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
 
     // Invalidate queued publication/enrichment before health can recover.
     ++peerPresenceGeneration;
-    removePeerPresence();
+    removeCoordinatorPresence();
 
     if (!ctx) return;
     const sessionId = ctx.sessionManager.getSessionId();
@@ -450,36 +458,32 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
     }
   };
-  const publishPeerPresence = async (
+  const publishCoordinatorPresence = async (
     ctx: ExtensionContext,
     expectedGeneration: number,
   ): Promise<void> => {
     const sessionId = ctx.sessionManager.getSessionId();
     const kind = readSessionKind(ctx.sessionManager.getEntries(), sessionId)?.kind;
     if (!kind) return;
-    const isCurrent = (): boolean => {
-      if (
-        expectedGeneration !== peerPresenceGeneration ||
-        ctx.signal?.aborted ||
-        processRole !== "lead" ||
-        leadRuntime.chiefMode !== "inactive" ||
-        leadRuntime.roleSuspended ||
-        !leadCoordinationHealthy ||
-        ctx.sessionManager.getSessionId() !== sessionId
-      )
-        return false;
-      try {
-        return readPeerPolicy().local;
-      } catch {
-        return false;
-      }
-    };
+    const instanceId = host.leadInstanceId();
+    const expectedSessionPath = ctx.sessionManager.getSessionFile();
+    const isCurrent = (): boolean =>
+      expectedGeneration === peerPresenceGeneration &&
+      !ctx.signal?.aborted &&
+      processRole === "lead" &&
+      controllerScope.kind === "root" &&
+      leadRuntime.chiefMode === "inactive" &&
+      !leadRuntime.roleSuspended &&
+      leadCoordinationHealthy &&
+      ctx.sessionManager.getSessionId() === sessionId &&
+      host.leadInstanceId() === instanceId;
     if (!isCurrent()) return;
     const paneId = process.env.HERDR_PANE_ID;
     const tabId = process.env.HERDR_TAB_ID;
     const workspaceId = process.env.HERDR_WORKSPACE_ID;
-    if (!paneId || !tabId || !workspaceId) return;
-    removePeerPresence();
+    const socket = process.env.HERDR_SOCKET_PATH;
+    if (!paneId || !tabId || !workspaceId || !socket) return;
+    removeCoordinatorPresence();
     const name = pi.getSessionName()?.trim() || ctx.sessionManager.getSessionName()?.trim();
     let lease: ReturnType<typeof acquireProcessLock> | undefined;
     try {
@@ -492,16 +496,18 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         lease.release();
         return;
       }
-      const record: PeerLeadRecord = {
+      const record: CoordinatorPresence = {
         version: 2,
         build: HERDSMAN_BUILD,
         role: activeRole() === "manager" ? "manager" : "lead",
         sessionKind: kind,
         piSessionId: sessionId,
+        instanceId,
+        ...(expectedSessionPath ? { expectedSessionPath } : {}),
         paneId,
         tabId,
         workspaceId,
-        socket: process.env.HERDR_SOCKET_PATH ?? "unknown-socket",
+        socket,
         ...(name ? { name } : {}),
         cwd: ctx.cwd,
         claim: lease.claim,
@@ -515,7 +521,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       peerPresenceLease = lease;
       peerPresenceRecord = record;
       void (async () => {
-        let group: PeerLeadRecord["group"];
+        let group: CoordinatorPresence["group"];
         try {
           const scope = await currentWorktreeScope(ctx);
           if (!isCurrent() || peerPresenceRecord !== record) return;
@@ -537,7 +543,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           group = undefined;
         }
         if (!isCurrent() || peerPresenceRecord !== record) return;
-        const verified: PeerLeadRecord = group === undefined ? record : { ...record, group };
+        const verified: CoordinatorPresence = group === undefined ? record : { ...record, group };
         if (group !== undefined) {
           try {
             const current = readPeerLeadRecord(peerRuntime(), sessionId);
@@ -569,7 +575,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             ? `${provenance.repoName}/${provenance.branch}`
             : (provenance.workspaceLabel ??
               (provenance.workspaceCwd ? basename(provenance.workspaceCwd) : workspaceId));
-        const enriched: PeerLeadRecord = {
+        const enriched: CoordinatorPresence = {
           ...verified,
           ...(provenance.repoName ? { repo: provenance.repoName } : {}),
           ...(provenance.branch ? { branch: provenance.branch } : {}),
@@ -596,22 +602,11 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
     }
   };
-  let peerPresencePaused = false;
-  const schedulePeerPresence = (ctx: ExtensionContext): Promise<void> => {
-    peerPresencePaused = false;
+  const scheduleCoordinatorPresence = (ctx: ExtensionContext): Promise<void> => {
     const expectedGeneration = peerPresenceGeneration;
     peerPresencePublication = peerPresencePublication
       .catch(() => {})
-      .then(() => {
-        if (expectedGeneration !== peerPresenceGeneration) return;
-        if (!readPeerPolicy().local) {
-          peerPresencePaused = true;
-          ++peerPresenceGeneration;
-          removePeerPresence();
-          return;
-        }
-        return publishPeerPresence(ctx, expectedGeneration);
-      })
+      .then(() => publishCoordinatorPresence(ctx, expectedGeneration))
       .catch((error) => appendDurableError(pi, ctx, "pi_herdsman_state_error", error));
     return peerPresencePublication;
   };
@@ -698,12 +693,39 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     }
   };
 
+  const peerObservationInventory = async (ctx: ExtensionContext): Promise<HerdrRecord[]> => {
+    try {
+      const result = await host.runHerdr(pi, ctx, ["agent", "list"], { signal: ctx.signal });
+      return Array.isArray(result?.agents) ? result.agents : [];
+    } catch {
+      if (ctx.signal?.aborted) throw ctx.signal.reason;
+      return [];
+    }
+  };
+  const observedPeer = (record: CoordinatorPresence, inventory: readonly HerdrRecord[]) =>
+    // Pi's current Herdr route cannot attest placements on another socket.
+    record.socket !== process.env.HERDR_SOCKET_PATH ||
+    uniqueCoordinatorObservation(inventory, {
+      ...record,
+      piSessionFile: record.expectedSessionPath,
+    });
+
+  const readLivePeerLead = (sessionId: string): CoordinatorPresence | undefined => {
+    const presence = readPeerLeadRecord(peerRuntime(), sessionId);
+    if (!presence || !hasCurrentCoordinatorPresence(presence)) return undefined;
+    const placement = coordinatorPlacementKey(presence);
+    const conflict = listPeerLeadRecords(peerRuntime()).some(
+      (other) => other.piSessionId !== sessionId && coordinatorPlacementKey(other) === placement,
+    );
+    return conflict ? undefined : presence;
+  };
+
   const livePeerLead = async (
     _ctx: ExtensionContext,
     sessionId: string,
-  ): Promise<PeerLeadRecord | undefined> => {
+  ): Promise<CoordinatorPresence | undefined> => {
     try {
-      return readPeerLeadRecord(peerRuntime(), sessionId);
+      return readLivePeerLead(sessionId);
     } catch {
       return undefined;
     }
@@ -719,14 +741,14 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     )
       return false;
     try {
-      const current = readPeerLeadRecord(peerRuntime(), peerPresenceRecord.piSessionId);
+      const current = readLivePeerLead(peerPresenceRecord.piSessionId);
       return !!current && samePeerLeadRecord(current, peerPresenceRecord);
     } catch {
       return false;
     }
   };
   const peerContext = async (
-    record: PeerLeadRecord,
+    record: CoordinatorPresence,
     ctx: ExtensionContext,
     assignmentSnapshot?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
     requireFreshGroup = false,
@@ -853,8 +875,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     text: string,
     targetSessionId: string,
     ctx: ExtensionContext,
-    expectedSender: PeerLeadRecord,
-    expectedTarget: PeerLeadRecord,
+    expectedSender: CoordinatorPresence,
+    expectedTarget: CoordinatorPresence,
     recordId = randomUUID(),
     createdAt = Date.now(),
     resultBindings: readonly ResultBinding[] = [],
@@ -879,11 +901,11 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       expectedSender.piSessionId === expectedTarget.piSessionId
     )
       throw new Error("Peer sender or target is invalid");
-    let sender: PeerLeadRecord | undefined;
-    let target: PeerLeadRecord | undefined;
+    let sender: CoordinatorPresence | undefined;
+    let target: CoordinatorPresence | undefined;
     try {
-      sender = readPeerLeadRecord(peerRuntime(), expectedSender.piSessionId);
-      target = readPeerLeadRecord(peerRuntime(), expectedTarget.piSessionId);
+      sender = readLivePeerLead(expectedSender.piSessionId);
+      target = readLivePeerLead(expectedTarget.piSessionId);
     } catch {
       throw new Error("Peer target was not found or is no longer a live same-role peer");
     }
@@ -940,12 +962,15 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       ...(resultBindings.length ? { resultBindings: [...resultBindings] } : {}),
       createdAt,
     };
+    const inventory = [sender, target].some((peer) => peer.socket === process.env.HERDR_SOCKET_PATH)
+      ? await peerObservationInventory(ctx)
+      : [];
     const publish = (
       snapshot?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
     ) => {
-      const currentSender = readPeerLeadRecord(peerRuntime(), sender.piSessionId);
-      const currentTarget = readPeerLeadRecord(peerRuntime(), target.piSessionId);
-      const stillCurrent = (peer: PeerLeadRecord, context: typeof senderContext) => {
+      const currentSender = readLivePeerLead(sender.piSessionId);
+      const currentTarget = readLivePeerLead(target.piSessionId);
+      const stillCurrent = (peer: CoordinatorPresence, context: typeof senderContext) => {
         // Managers are globally eligible peers; ProjectAssignment only
         // classifies Lead scope and is not a Manager authorization gate.
         if (context.role === "manager") return true;
@@ -964,6 +989,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         !currentTarget ||
         !samePeerLeadAuthority(currentSender, sender) ||
         !samePeerLeadAuthority(currentTarget, target) ||
+        !observedPeer(currentSender, inventory) ||
+        !observedPeer(currentTarget, inventory) ||
         !stillCurrent(sender, senderContext) ||
         !stillCurrent(target, targetContext) ||
         !canMessagePeer(senderContext, targetContext)
@@ -1149,7 +1176,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
   >();
   const ambiguousRemoteSessions = new Set<string>();
   const lastPeerCorrespondenceErrors = new Map<string, string>();
-  const matchesReturnRecipient = (correspondence: PeerCorrespondence, recipient: PeerLeadRecord) =>
+  const matchesReturnRecipient = (
+    correspondence: PeerCorrespondence,
+    recipient: CoordinatorPresence,
+  ) =>
     !correspondence.finalized &&
     correspondence.recipientSession === recipient.piSessionId &&
     correspondence.recipientGeneration === recipient.claim.id;
@@ -1451,7 +1481,6 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       throw new Error("Manager lease is no longer active");
     if (params.action === "list") {
       requireLocalPeerCommunication();
-      if (peerPresencePaused) schedulePeerPresence(ctx);
       await peerPresencePublication;
 
       const discovery = ++latestPeerDiscovery;
@@ -1500,8 +1529,15 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         }
       }
       const peers = [];
-      for (const record of listPeerLeadRecords(peerRuntime())) {
-        if ((record.role ?? "lead") !== activeRole() || record.piSessionId === self) continue;
+      const inventory = await peerObservationInventory(ctx);
+      for (const record of uniqueCoordinatorPlacements(listPeerLeadRecords(peerRuntime()))) {
+        if (
+          (record.role ?? "lead") !== activeRole() ||
+          record.piSessionId === self ||
+          !hasCurrentCoordinatorPresence(record) ||
+          !observedPeer(record, inventory)
+        )
+          continue;
         const candidateManaged = (assignmentSnapshot?.get(record.piSessionId)?.length ?? 0) > 0;
         const requireFreshGroup =
           ownContext.role === "lead" && (ownContext.managed || candidateManaged);
@@ -2161,7 +2197,6 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const cachedRemote = remotePeerRoutes.has(recipientSession);
     requireLocalPeerCommunication();
     if (cachedRemote) requireFederation();
-    if (peerPresencePaused) schedulePeerPresence(ctx);
     await peerPresencePublication;
     const sender = await livePeerLead(ctx, ctx.sessionManager.getSessionId());
     if (!sender)
@@ -2187,6 +2222,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       requireFederation();
       if (routeGeneration !== remoteRouteGeneration)
         throw new Error("Remote peer route changed; run `list_peers` again.");
+      const current = readLivePeerLead(sender.piSessionId);
+      if (!current || !samePeerLeadAuthority(current, sender))
+        throw new Error("Remote peer sender identity changed; run `list_peers` again.");
     };
     if (remoteRoute || returnCorrespondences.length === 1) assertRemoteSubmission();
     const rejection =
@@ -2266,7 +2304,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       const enqueueReply = (
         assignments?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
       ) => {
-        const currentSender = readPeerLeadRecord(peerRuntime(), sender.piSessionId);
+        const currentSender = readLivePeerLead(sender.piSessionId);
         const currentCorrespondence = listPeerCorrespondences().filter(
           (item) =>
             item.id === correspondence.id &&
@@ -2380,7 +2418,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         assignments?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
       ) => {
         if (remoteRoute.role === "lead") {
-          const currentSender = readPeerLeadRecord(peerRuntime(), sender.piSessionId);
+          const currentSender = readLivePeerLead(sender.piSessionId);
           if (
             !currentSender ||
             !samePeerLeadAuthority(currentSender, sender) ||
@@ -2810,9 +2848,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     persistLeadCoordination,
     invalidateStartupCoordinationState: (sessionId: string) =>
       host.invalidateLeadCoordinationState(supervisionRuntime(), sessionId),
-    removePeerPresence,
+    removeCoordinatorPresence,
     markLeadCoordinationUnhealthy,
-    schedulePeerPresence,
+    scheduleCoordinatorPresence,
     advancePresenceGeneration: () => peerPresenceGeneration++,
     waitForPeerPresence: () => peerPresencePublication,
     coordinationHealthy: () => leadCoordinationHealthy,
@@ -2847,13 +2885,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     supervisorMessage: executeSupervisorMessage,
     peerMessage: executePeerMessage,
     reconcileRemotePeers: async (ctx: ExtensionContext, signal?: AbortSignal): Promise<void> => {
-      const policy = peerPolicy();
-      if (!policy.local) {
-        if (peerPresenceRecord) await schedulePeerPresence(ctx);
-        return;
-      }
-      if (peerPresencePaused) await schedulePeerPresence(ctx);
-      if (!policy.remote) return;
+      if (!peerPolicy().remote) return;
       try {
         await executePeerMessage(
           "remote-reconciliation",

@@ -1236,6 +1236,47 @@ try {
   // Keep the existing Manager pair alive while adding a separate ordinary
   // Lead on each machine. This makes the probe prove role isolation rather
   // than relying on a Manager session being reinterpreted as a Lead.
+  const untouchedCoordinator = (side, pane, role, sessionId) => {
+    const probe = JSON.parse(
+      exec(side, ["pi-herdsman-peer", "probe"], ["--user", "herdsman", ...herdrEnv(side)]),
+    );
+    const peers = probe.peers.filter(
+      (peer) =>
+        peer.role === role &&
+        peer.paneId === pane &&
+        peer.workspaceId === resources[side].workspaceId,
+    );
+    if (peers.length > 1) throw new Error(`${side}: ambiguous fresh ${role} identity`);
+    const peer = peers[0];
+    if (!peer) return;
+    if (sessionId && peer.piSessionId !== sessionId)
+      throw new Error(`${side}: fresh ${role} identity conflicts with activation`);
+    if (Object.hasOwn(peer, "expectedSessionPath") || Object.hasOwn(peer, "instanceId"))
+      throw new Error(`${side}: peer probe exposed private local identity evidence`);
+    const session = JSON.parse(herdr(side, ["agent", "get", pane])).result?.agent?.agent_session;
+    if (session?.kind !== "path") return;
+    exec(side, ["test", "!", "-e", session.value]);
+    return { sessionPath: session.value, sessionId: peer.piSessionId };
+  };
+  const waitForUntouchedCoordinator = (side, pane, role, sessionId) => {
+    const deadline = Date.now() + 45_000;
+    while (Date.now() < deadline) {
+      const session = untouchedCoordinator(side, pane, role, sessionId);
+      if (session) return session;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+    throw new Error(`${side}: untouched ${role} was not discoverable`);
+  };
+  if (phase === "manager-core") {
+    for (const side of ["a", "b"])
+      waitForUntouchedCoordinator(
+        side,
+        resources[side].paneId,
+        "manager",
+        resources[side].managerSessionId,
+      );
+  }
+
   const startOrdinaryLead = (side) => {
     let pane;
     if (phase === "lead-core") {
@@ -1259,6 +1300,7 @@ try {
     }
     resources[side].ordinaryLeadPaneId = pane;
     startPeerPi(side, pane, "lead");
+    const untouched = waitForUntouchedCoordinator(side, pane, "lead");
     // New sessions start as ordinary Leads; unlike Managers they need no role
     // activation command.
     const output = herdr(side, [
@@ -1272,7 +1314,8 @@ try {
     ]);
     const sessionPath = JSON.parse(output).result.agent.agent_session.value;
     const sessionId = sessionPath.match(/_([0-9a-f-]{36})\.jsonl$/u)?.[1];
-    if (!sessionId) throw new Error(`${side}: ordinary Lead omitted its exact session ID`);
+    if (sessionId !== untouched.sessionId || sessionPath !== untouched.sessionPath)
+      throw new Error(`${side}: ordinary Lead changed native identity on its first prompt`);
     if (
       side === "b" &&
       resources.diagnosticsEnabled &&

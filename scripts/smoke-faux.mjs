@@ -1331,6 +1331,25 @@ export function decide(model, context) {
         ? fauxAssistantMessage("CHIEF_MANAGER_SMOKE_SETTLED")
         : call(tool, JSON.parse(args));
     }
+    const freshStaff = prompt.match(
+      /^CHIEF_MANAGER_SMOKE fresh-staff \d+ (list_staff|inspect_staff|message_staff|list_peers) (\{.*\})$/u,
+    );
+    if (freshStaff) {
+      if (
+        !getCurrentSystemPrompt(messages).includes(
+          "You are the verified Manager for this Pi session.",
+        )
+      )
+        throw new Error("Fresh staff probe lacked verified Manager context");
+      const [, tool, args] = freshStaff;
+      return currentTurn(messages).some(
+        (message) => message.role === "toolResult" && message.toolName === tool,
+      )
+        ? fauxAssistantMessage("CHIEF_MANAGER_FRESH_STAFF_SETTLED")
+        : call(tool, JSON.parse(args));
+    }
+    if (prompt.includes("CHIEF_MANAGER_SMOKE_FRESH_FIRST_TASK"))
+      return fauxAssistantMessage("CHIEF_MANAGER_SMOKE_FRESH_FIRST_COMPLETE");
     const delegation = prompt.match(/^CHIEF_MANAGER_SMOKE delegate (chief|first|second)$/u);
     if (delegation) {
       const [, owner] = delegation;
