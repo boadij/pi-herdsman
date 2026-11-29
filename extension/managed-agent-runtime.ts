@@ -16,6 +16,7 @@ import {
   mailboxRecordBytes,
   observeMailbox,
   parseControlMarker,
+  readAsk,
   readPendingAsk,
   readResult,
   readRequest,
@@ -92,6 +93,7 @@ import {
   resolveMessageFiles,
   verifiedBranchResultMappings,
 } from "./agent-controller.ts";
+import { waitForAssignmentLock } from "./lock.ts";
 import { fail, OperationError } from "./errors.ts";
 import { DEFAULT_STATUS_WIDGET_MAX_ROWS, readConfig, readEffectiveConfig } from "./config.ts";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
@@ -1240,6 +1242,14 @@ export function createManagedAgentLeafStatus(options: {
   };
 }
 
+type WithOwnerMessagePublication = (
+  mailbox: string,
+  expected: ManagedAgentState,
+  ctx: ExtensionContext,
+  signal: AbortSignal | undefined,
+  publish: (current: ManagedAgentState) => void,
+) => Promise<void>;
+
 export function createManagedAgentAskOwnerHandler(options: {
   state(): ManagedAgentState | undefined;
   setState(state: ManagedAgentState): void;
@@ -1261,8 +1271,9 @@ export function createManagedAgentAskOwnerHandler(options: {
     limits: { inline: { bytes: number }; mailbox: { bytes: number } },
   ): Promise<{ text: string; resultBindings: ResultBinding[] }>;
   checkMailboxSize(bytes: number, limit: number): void;
-  claimLock(mailbox: string, state: ManagedAgentState): () => void;
+  withPublication: WithOwnerMessagePublication;
   readState(mailbox: string): ManagedAgentState | undefined;
+  readAsk(mailbox: string): AskRecord | undefined;
   writeState(mailbox: string, state: ManagedAgentState): void;
   writeAsk(mailbox: string, ask: AskRecord): void;
   removeAsk(mailbox: string): void;
@@ -1271,7 +1282,7 @@ export function createManagedAgentAskOwnerHandler(options: {
   return async (
     _id: string,
     params: { question: string; files?: string[] },
-    _signal: AbortSignal | undefined,
+    signal: AbortSignal | undefined,
     _update: unknown,
     ctx: ExtensionContext,
   ) => {
@@ -1281,12 +1292,14 @@ export function createManagedAgentAskOwnerHandler(options: {
       throw new Error(
         "Call await_owner alone as the final tool call of the turn, with no other tool calls, then wait for the reply.",
       );
+    const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
     const managed = managedAgentIdentity(ctx);
     const state = options.state();
     if (!state || !options.sameIdentity(state, managed))
       throw new Error("Agent identity is not eligible to ask its owner");
     if (!options.eligible())
       throw new Error(`Agent cannot ask its owner: ${options.rejectionReason()}`);
+    signal?.throwIfAborted();
     const askId = randomUUID();
     const askCreatedAt = Date.now();
     const limits = await options.messageLimits(ctx);
@@ -1314,25 +1327,24 @@ export function createManagedAgentAskOwnerHandler(options: {
       createdAt: askCreatedAt,
     };
     options.checkMailboxSize(mailboxRecordBytes(ask), limits.mailbox.bytes);
-    const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
-    const release = options.claimLock(mailbox, state);
-    try {
-      const current = options.readState(mailbox);
-      if (!current || !options.sameIdentity(current, state))
-        throw new Error("Agent identity changed while asking its owner");
-      options.writeAsk(mailbox, ask);
+    await options.withPublication(mailbox, state, ctx, signal, (current) => {
       const next = { ...current, pendingAskId: askId, updatedAt: Date.now() };
-      options.writeState(mailbox, next);
-      options.setState(next);
-    } catch (error) {
       try {
-        options.removeAsk(mailbox);
-      } catch {}
-      throw error;
-    } finally {
-      release();
-    }
-    options.latest("");
+        options.writeAsk(mailbox, ask);
+        options.writeState(mailbox, next);
+      } catch (error) {
+        try {
+          const saved = options.readState(mailbox);
+          if (saved && saved.pendingAskId !== askId && options.readAsk(mailbox)?.askId === askId)
+            options.removeAsk(mailbox);
+        } catch {
+          // Preserve the publication error and leave uncertain durable evidence intact.
+        }
+        throw error;
+      }
+      options.setState(next);
+      options.latest("");
+    });
     return {
       content: [
         {
@@ -1366,26 +1378,27 @@ export function createManagedAgentNotifyOwnerHandler(options: {
     createdAt: number,
     limits: { inline: { bytes: number }; mailbox: { bytes: number } },
   ): Promise<{ text: string; resultBindings: ResultBinding[] }>;
-  claimLock(mailbox: string, state: ManagedAgentState): () => void;
-  readState(mailbox: string): ManagedAgentState | undefined;
+  withPublication: WithOwnerMessagePublication;
   readMessages(mailbox: string): OwnerMessageRecord[];
   writeMessage(mailbox: string, message: OwnerMessageRecord): void;
 }) {
   return async (
     _id: string,
     params: { message: string; files?: string[] },
-    _signal: AbortSignal | undefined,
+    signal: AbortSignal | undefined,
     _update: unknown,
     ctx: ExtensionContext,
   ) => {
     if (typeof params.message !== "string" || !params.message.trim())
       throw new Error("Message must contain non-whitespace text");
+    const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
     const managed = managedAgentIdentity(ctx);
     const state = options.state();
     if (!state || !options.sameIdentity(state, managed))
       throw new Error("Agent identity is not eligible to notify its owner");
     if (!options.eligible())
       throw new Error(`Agent cannot notify its owner: ${options.rejectionReason()}`);
+    signal?.throwIfAborted();
     const messageId = randomUUID();
     const createdAt = Date.now();
     const limits = await options.messageLimits(ctx);
@@ -1420,18 +1433,7 @@ export function createManagedAgentNotifyOwnerHandler(options: {
         "notify_owner",
         { details: { capacity: true } },
       );
-    const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
-    const release = options.claimLock(mailbox, state);
-    try {
-      const current = options.readState(mailbox);
-      if (
-        !current ||
-        !options.sameIdentity(current, state) ||
-        current.activeRequestId !== state.activeRequestId ||
-        current.completedRequestId ||
-        !options.eligible()
-      )
-        throw new Error("Agent assignment changed or began settling while notifying its owner");
+    await options.withPublication(mailbox, state, ctx, signal, () => {
       const pending = options.readMessages(mailbox);
       if (pending.length >= 8)
         fail(
@@ -1441,9 +1443,7 @@ export function createManagedAgentNotifyOwnerHandler(options: {
           { details: { capacity: true } },
         );
       options.writeMessage(mailbox, message);
-    } finally {
-      release();
-    }
+    });
     return {
       content: [
         {
@@ -2993,6 +2993,68 @@ export function registerManagedAgentRuntime(
       details: handoffSelectionDetails(state, bindings),
     };
   });
+  const withOwnerMessagePublication = async (
+    mailbox: string,
+    expected: ManagedAgentState,
+    ctx: ExtensionContext,
+    signal: AbortSignal | undefined,
+    operation: "await_owner" | "notify_owner",
+    publish: (current: ManagedAgentState) => void,
+  ) => {
+    let release = await waitForAssignmentLock(mailbox, signal);
+    if (!release) {
+      signal?.throwIfAborted();
+      release = options.claimAssignmentLock(mailbox, operation, {
+        label: expected.agentLabel,
+        paneId: expected.paneId,
+      });
+    }
+    try {
+      signal?.throwIfAborted();
+      const changed = "Agent assignment changed during owner-message publication";
+      if (process.env.PI_HERDSMAN_MAILBOX !== mailbox) throw new Error(changed);
+      const current = managedAgentIdentity(ctx);
+      const live = execution.assignment;
+      if (
+        !live ||
+        !sameManagedAgentIdentity(current, expected) ||
+        !sameManagedAgentIdentity(live, expected) ||
+        !current.build ||
+        !live.build ||
+        !sameRuntimeBuild(current.build, options.build) ||
+        !sameRuntimeBuild(live.build, options.build) ||
+        !expected.activeRequestId ||
+        current.activeRequestId !== expected.activeRequestId ||
+        live.activeRequestId !== expected.activeRequestId
+      )
+        throw new Error(changed);
+
+      const asking = operation === "await_owner";
+      const eligible = asking ? requestState.eligibleToAsk : requestState.eligibleToNotify;
+      const rejectionReason = asking
+        ? requestState.askRejectionReason
+        : requestState.notifyRejectionReason;
+      for (const state of [current, live]) {
+        if (!eligible(state))
+          throw new Error(
+            `Agent cannot ${asking ? "ask" : "notify"} its owner: ${rejectionReason(state)}`,
+          );
+      }
+      publish(current);
+    } catch (error) {
+      try {
+        release();
+      } catch (releaseError) {
+        try {
+          options.appendError(ctx, "pi_herdsman_state_error", releaseError);
+        } catch {
+          // Failure to report cleanup must not replace the primary error.
+        }
+      }
+      throw error;
+    }
+    release();
+  };
   const executeAskOwner = createManagedAgentAskOwnerHandler({
     state: () => execution.assignment,
     setState: (state) => {
@@ -3027,12 +3089,10 @@ export function registerManagedAgentRuntime(
           { details: { capacity: true } },
         );
     },
-    claimLock: (mailbox, state) =>
-      options.claimAssignmentLock(mailbox, "await_owner", {
-        label: state.agentLabel,
-        paneId: state.paneId,
-      }),
+    withPublication: (mailbox, state, ctx, signal, publish) =>
+      withOwnerMessagePublication(mailbox, state, ctx, signal, "await_owner", publish),
     readState: readAgentState,
+    readAsk,
     writeState: writeAgentState,
     writeAsk,
     removeAsk: removeMailboxAsk,
@@ -3092,12 +3152,8 @@ export function registerManagedAgentRuntime(
             }),
         },
       ),
-    claimLock: (mailbox, state) =>
-      options.claimAssignmentLock(mailbox, "notify_owner", {
-        label: state.agentLabel,
-        paneId: state.paneId,
-      }),
-    readState: readAgentState,
+    withPublication: (mailbox, state, ctx, signal, publish) =>
+      withOwnerMessagePublication(mailbox, state, ctx, signal, "notify_owner", publish),
     readMessages: readOwnerMessages,
     writeMessage: writeOwnerMessage,
   });
@@ -3361,20 +3417,9 @@ export function createManagedAgentRequestState(
       }
     }
   };
-  const eligibleToAsk = (): boolean => {
-    const state = options.state();
-    return (
-      !!state?.activeRequestId &&
-      !state.pendingAskId &&
-      !state.completedRequestId &&
-      !options.pendingResult() &&
-      !options.pendingStateTransition() &&
-      !unacknowledgedRequestExists(process.env.PI_HERDSMAN_MAILBOX!, state) &&
-      options.allDirectChildrenAskBlocked(state)
-    );
-  };
-  const eligibleToNotify = (): boolean => {
-    const state = options.state();
+  const eligibleToAsk = (state = options.state()): boolean =>
+    !!state && eligibleToNotify(state) && options.allDirectChildrenAskBlocked(state);
+  const eligibleToNotify = (state = options.state()): boolean => {
     return (
       !!state?.activeRequestId &&
       !state.pendingAskId &&
@@ -3384,8 +3429,7 @@ export function createManagedAgentRequestState(
       !unacknowledgedRequestExists(process.env.PI_HERDSMAN_MAILBOX!, state)
     );
   };
-  const notifyRejectionReason = (): string => {
-    const state = options.state();
+  const notifyRejectionReason = (state = options.state()): string => {
     if (!state?.activeRequestId) return "no active assignment";
     if (state.completedRequestId || options.pendingResult()) return "assignment is settling";
     if (options.pendingStateTransition()) return "assignment state is settling";
@@ -3393,8 +3437,7 @@ export function createManagedAgentRequestState(
       return "a control request is still pending";
     return "agent state is not eligible";
   };
-  const askRejectionReason = (): string => {
-    const state = options.state();
+  const askRejectionReason = (state = options.state()): string => {
     if (!state?.activeRequestId) return "no active assignment";
     if (state.pendingAskId) return "already waiting for an owner reply";
     if (state.completedRequestId || options.pendingResult()) return "assignment is settling";

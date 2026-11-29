@@ -217,6 +217,17 @@ export function waitForEvidence<T>(
   inspect: () => T | Promise<T>,
   options: { timeoutMs: number; stallMs: number; pollMs?: number },
 ): Promise<T>;
+export function assertCoreRequiredAgentDidNotFail(
+  ctx: OpenRecord,
+  entries: OpenRecord[],
+): Promise<void>;
+export function observeTerminalOwnerMessage(
+  ctx: OpenRecord,
+  identity: { piSessionId: string; requestId: string },
+  receipt: { details: { status: string; error?: { code?: string } } },
+  toolName: "await_owner" | "notify_owner" | undefined,
+  evidence: OpenRecord,
+): Promise<void>;
 export function resolveSmokeModel(override: string | undefined, execute?: Command): Promise<string>;
 export function selectSmokeModel(
   args: { simulated: boolean; scenario: string; model?: string },
@@ -918,6 +929,7 @@ export function sanitizedFailureEvidence(
   stage: unknown;
   errorCode: string | undefined;
   ownedAgentReadiness?: OpenRecord;
+  requiredAgentFailure?: OpenRecord;
   continuationGenerationReadiness?: OpenRecord;
   lastVerified: unknown;
   processesVerified: boolean;

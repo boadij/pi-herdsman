@@ -41,6 +41,8 @@ import {
   failedAgentHandoff,
   agentRetirementConverged,
   assertCoreToolEvidence,
+  assertCoreRequiredAgentDidNotFail,
+  observeTerminalOwnerMessage,
   classifySmokeFailure,
   assertContinuationReadEvidence,
   bestEffortProcessDiagnostics,
@@ -1902,6 +1904,195 @@ test("core failure diagnostics correlate accepted delegation without exposing id
         await rm(dirname(artifact), { recursive: true, force: true });
       }
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("core terminal observation fails on the first exact failed required receipt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "smoke-core-terminal-"));
+  const piSessions = join(root, "sessions");
+  const ctx = {
+    scenario: "core",
+    simulated: true,
+    coreRootSessionId: "PRIVATE_OWNER",
+    paths: { piSessions },
+  };
+  const identity = { requestId: "PRIVATE_REQUEST", piSessionId: "PRIVATE_CHILD" };
+  const receipt = {
+    type: "custom_message",
+    customType: "pi-herdsman-agent-result",
+    details: {
+      ...identity,
+      ownerSessionId: ctx.coreRootSessionId,
+      agentLabel: "smoke-core-implementer",
+      status: "failed",
+      error: { code: "execution_error", message: "PRIVATE_ERROR" },
+    },
+  };
+  const entries = [
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            name: "delegate_agent",
+            id: "call",
+            arguments: { label: "smoke-core-implementer" },
+          },
+        ],
+      },
+    },
+    {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolName: "delegate_agent",
+        toolCallId: "call",
+        isError: false,
+        content: `Session: ${identity.piSessionId}\nRequest: ${identity.requestId}`,
+      },
+    },
+  ];
+  try {
+    await mkdir(piSessions);
+    const childEntries = [
+      { type: "session", id: identity.piSessionId },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "notify_owner",
+              id: "call",
+              arguments: {
+                message:
+                  "SMOKE_CORE_OWNER_NOTIFICATION: I am starting the delegated Scout work and will continue this assignment.",
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "notify_owner",
+          toolCallId: "call",
+          isError: true,
+          content: [{ type: "text", text: "Managed assignment is already changing" }],
+        },
+      },
+    ];
+    await writeFile(
+      join(piSessions, "child.jsonl"),
+      childEntries.map((entry) => JSON.stringify(entry)).join("\n"),
+    );
+    for (const receipts of [
+      [{ ...receipt, details: { ...receipt.details, status: "completed" } }],
+      [{ ...receipt, details: { ...receipt.details, ownerSessionId: "unrelated" } }],
+      [receipt, receipt],
+    ]) {
+      await assertCoreRequiredAgentDidNotFail(ctx, [...entries, ...receipts]);
+    }
+    let observations = 0;
+    await assert.rejects(
+      waitForEvidence(
+        ctx,
+        "core-delegation",
+        async () => {
+          observations++;
+          await assertCoreRequiredAgentDidNotFail(ctx, [...entries, receipt]);
+          return { done: true };
+        },
+        { timeoutMs: 5000, stallMs: 5000 },
+      ),
+      { code: "SMOKE_EVIDENCE" },
+    );
+    assert.equal(observations, 1);
+    const evidence = sanitizedFailureEvidence(ctx, undefined, "EVIDENCE_FAIL", "PASS");
+    const artifact = await preserveFailureEvidence(evidence, join(root, "result.json"));
+    const saved = await readFile(artifact, "utf8");
+    assert.deepEqual(JSON.parse(saved).requiredAgentFailure, {
+      role: "implementer",
+      terminalOutcome: "failed",
+      receiptErrorCode: "execution_error",
+      historicalSession: "observed",
+      rejectedTool: "notify_owner",
+      rejectionReason: "assignment_lock_busy",
+    });
+    assert.doesNotMatch(saved, /PRIVATE|Managed assignment/);
+
+    const questionEntries = [
+      childEntries[0],
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "await_owner",
+              id: "ask-call",
+              arguments: { question: "CHIEF_MANAGER_SMOKE_AGENT_PENDING" },
+            },
+          ],
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "await_owner",
+          toolCallId: "ask-call",
+          isError: false,
+          details: { askId: "PRIVATE_ASK", assignmentRequestId: identity.requestId },
+        },
+      },
+    ];
+    await writeFile(
+      join(piSessions, "child.jsonl"),
+      questionEntries.map((entry) => JSON.stringify(entry)).join("\n"),
+    );
+    const historicalQuestion = {};
+    await observeTerminalOwnerMessage(ctx, identity, receipt, "await_owner", historicalQuestion);
+    const owned = sanitizedFailureEvidence(
+      {
+        scenario: "chief-manager",
+        stage: "chief-manager-smoke-second-agent",
+        ownedAgentReadiness: historicalQuestion,
+      },
+      undefined,
+      "EVIDENCE_FAIL",
+      "PASS",
+    ).ownedAgentReadiness;
+    assert.ok(owned);
+    assert.equal(owned.waitingToolResult, "historical_success");
+    assert.equal(owned.pendingQuestionMatched, false);
+    assert.equal(owned.exactMailboxObserved, false);
+    assert.equal(owned.terminalOutcome, "failed");
+    assert.doesNotMatch(JSON.stringify(owned), /PRIVATE/u);
+
+    // An ambiguous historical child transcript must not erase a proven terminal failure.
+    await copyFile(join(piSessions, "child.jsonl"), join(piSessions, "duplicate.jsonl"));
+    await assert.rejects(assertCoreRequiredAgentDidNotFail(ctx, [...entries, receipt]), {
+      code: "SMOKE_EVIDENCE",
+    });
+    assert.deepEqual(
+      sanitizedFailureEvidence(ctx, undefined, "EVIDENCE_FAIL", "PASS").requiredAgentFailure,
+      {
+        role: "implementer",
+        terminalOutcome: "failed",
+        receiptErrorCode: "execution_error",
+        historicalSession: "observation_failed",
+        rejectedTool: "not_observed",
+        rejectionReason: "not_observed",
+      },
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -7093,7 +7284,11 @@ test("owned-Agent and continuation failures retain sanitized readiness at each s
     waitingToolResult: "rejected",
     pendingQuestionMatched: false,
     nestedAssignment: "pending",
-    terminalOutcome: "not_observed",
+    terminalOutcome: "failed",
+    receiptErrorCode: "write_failure",
+    rejectedTool: "await_owner",
+    rejectionReason: "arbitrary private tool error",
+    historicalSession: "private-session-path",
     sessionId: "private-session-id",
     requestId: "private-request-id",
     path: "/private/session/path",
@@ -7115,6 +7310,10 @@ test("owned-Agent and continuation failures retain sanitized readiness at each s
     assert.equal(evidence.ownedAgentReadiness.exactMailboxObserved, false);
     assert.equal(evidence.ownedAgentReadiness.waitingToolResult, "rejected");
     assert.equal(evidence.ownedAgentReadiness.nestedAssignment, "pending");
+    assert.equal(evidence.ownedAgentReadiness.receiptErrorCode, "write_failure");
+    assert.equal(evidence.ownedAgentReadiness.rejectedTool, "await_owner");
+    assert.equal(evidence.ownedAgentReadiness.rejectionReason, "not_observed");
+    assert.equal(evidence.ownedAgentReadiness.historicalSession, "not_observed");
     assert.doesNotMatch(
       JSON.stringify(evidence),
       /private-session|private-request|private\/session|arbitrary private/,
@@ -7140,6 +7339,9 @@ test("owned-Agent and continuation failures retain sanitized readiness at each s
     pendingQuestionMatched: false,
     nestedAssignment: "not_observed",
     terminalOutcome: "not_observed",
+    historicalSession: "not_observed",
+    rejectedTool: "not_observed",
+    rejectionReason: "not_observed",
   });
   const continuation = sanitizedFailureEvidence(
     { scenario: "continuation" },

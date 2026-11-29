@@ -32,6 +32,10 @@ mock.module("./lock.ts", {
       const release = realLock.tryClaimAssignmentLock(mailbox);
       return release ? trackClaim(mailbox, release) : undefined;
     },
+    async waitForAssignmentLock(mailbox: string, signal?: AbortSignal) {
+      const release = await realLock.waitForAssignmentLock(mailbox, signal);
+      return release ? trackClaim(mailbox, release) : undefined;
+    },
   },
 });
 mock.module("./mailbox.ts", {

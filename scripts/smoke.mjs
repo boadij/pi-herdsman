@@ -24,6 +24,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { matchesProjectMessageContent } from "./smoke-faux.mjs";
 import {
   correlatedOwnedAgentQuestion,
+  correlatedOwnerMessage,
+  ownerMessageEvidence,
   chiefManagerSuccessEvidence,
   matchesChiefManagerHandoff,
   ownedAgentReadinessEvidence,
@@ -2261,8 +2263,7 @@ export function assertNoFailedAgentDelegation(contents, expectedLabel) {
   throw error;
 }
 
-function coreDelegationEdge(contents, label, _ownerSessionId) {
-  const entries = sessionEntries(contents);
+function coreDelegationEdge(entries, label) {
   const calls = entries.flatMap((entry, index) =>
     entry.type === "message" && entry.message?.role === "assistant"
       ? (entry.message.content ?? [])
@@ -2287,6 +2288,8 @@ function coreDelegationEdge(contents, label, _ownerSessionId) {
   const { call, index } = calls[0];
   const matches = entries.filter(
     (entry, i) =>
+      typeof call.id === "string" &&
+      call.id &&
       i > index &&
       entry.type === "message" &&
       entry.message?.role === "toolResult" &&
@@ -2331,10 +2334,76 @@ function coreDelegationEdge(contents, label, _ownerSessionId) {
   };
 }
 
+function correlatedAgentReceipts(entries, identity, ownerSessionId) {
+  if (!identity?.requestId || !identity?.piSessionId || !ownerSessionId) return [];
+  return entries.filter(
+    (entry) =>
+      entry.type === "custom_message" &&
+      entry.customType === "pi-herdsman-agent-result" &&
+      entry.details?.requestId === identity.requestId &&
+      entry.details?.piSessionId === identity.piSessionId &&
+      entry.details?.ownerSessionId === ownerSessionId &&
+      (!identity.runId || entry.details?.runId === identity.runId) &&
+      (!identity.workspaceId || entry.details?.workspaceId === identity.workspaceId) &&
+      (!identity.agentLabel || entry.details?.agentLabel === identity.agentLabel) &&
+      (!identity.paneId || entry.details?.paneId === identity.paneId) &&
+      (!identity.agentDefinition || entry.details?.agentDefinition === identity.agentDefinition),
+  );
+}
+
+export async function observeTerminalOwnerMessage(ctx, identity, receipt, toolName, evidence) {
+  evidence.terminalOutcome = receipt.details.status;
+  evidence.receiptErrorCode = receipt.details.error?.code;
+  try {
+    const child = await exactIsolatedSession(ctx, identity.piSessionId);
+    if (!child) return;
+    evidence.historicalSession = "observed";
+    if (!toolName) return;
+    const observed = correlatedOwnerMessage(
+      sessionEntries(child.contents),
+      toolName,
+      identity.requestId,
+    );
+    if (toolName === "await_owner") {
+      evidence.waitingToolResult =
+        observed.status === "success" ? "historical_success" : observed.status;
+      evidence.questionMismatch = observed.reason;
+    }
+    evidence.rejectedTool = observed.rejectedTool;
+    evidence.rejectionReason = observed.rejectionReason;
+  } catch {
+    evidence.historicalSession = "observation_failed";
+  }
+}
+
+export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
+  for (const role of ["implementer", "next"]) {
+    const agentLabel = `smoke-core-${role}`;
+    const { identity } = coreDelegationEdge(entries, agentLabel);
+    if (!identity) continue;
+    const receipts = correlatedAgentReceipts(
+      entries,
+      { ...identity, agentLabel },
+      ctx.coreRootSessionId,
+    );
+    if (receipts.length !== 1 || receipts[0].details.status !== "failed") continue;
+    const evidence = { role };
+    ctx.coreRequiredAgentFailure = evidence;
+    await observeTerminalOwnerMessage(
+      ctx,
+      identity,
+      receipts[0],
+      role === "implementer" ? "notify_owner" : undefined,
+      evidence,
+    );
+    requireSmokeEvidence(false, "Required core Agent assignment failed");
+  }
+}
+
 async function coreNestedDelegationDiagnostics(ctx, rootContents) {
   const ownerId = sessionEntries(rootContents).find((entry) => entry.type === "session")?.id;
   const inspect = async (contents, label, ownerSessionId) => {
-    const edge = coreDelegationEdge(contents, label, ownerSessionId);
+    const edge = coreDelegationEdge(sessionEntries(contents), label);
     if (!edge.identity) return { edge, child: null };
     let child;
     try {
@@ -2858,20 +2927,7 @@ async function coreNestedDelegationDiagnostics(ctx, rootContents) {
     if (!edge?.identity) return { state: "unknown", terminalStatus: "unknown" };
     const entries = sessionEntries(parentContents);
     const ownerSessionId = entries.find((entry) => entry.type === "session")?.id;
-    const receipts = entries.filter(
-      (entry) =>
-        entry.type === "custom_message" &&
-        entry.customType === "pi-herdsman-agent-result" &&
-        entry.details?.requestId === edge.identity.requestId &&
-        entry.details?.piSessionId === edge.identity.piSessionId &&
-        entry.details?.ownerSessionId === ownerSessionId &&
-        (!edge.identity.runId || entry.details?.runId === edge.identity.runId) &&
-        (!edge.identity.workspaceId || entry.details?.workspaceId === edge.identity.workspaceId) &&
-        (!edge.identity.agentLabel || entry.details?.agentLabel === edge.identity.agentLabel) &&
-        (!edge.identity.paneId || entry.details?.paneId === edge.identity.paneId) &&
-        (!edge.identity.agentDefinition ||
-          entry.details?.agentDefinition === edge.identity.agentDefinition),
-    );
+    const receipts = correlatedAgentReceipts(entries, edge.identity, ownerSessionId);
     return {
       state: receipts.length === 1 ? "observed" : receipts.length ? "ambiguous" : "not_observed",
       terminalStatus:
@@ -6803,9 +6859,9 @@ async function runCoreSmoke(ctx) {
       const session = await rootSessionSnapshot(ctx);
       if (session) {
         ctx.rootSessionPath = session.path;
-        ctx.coreRootSessionId = sessionEntries(session.contents).find(
-          (entry) => entry.type === "session",
-        )?.id;
+        const entries = sessionEntries(session.contents);
+        ctx.coreRootSessionId = entries.find((entry) => entry.type === "session")?.id;
+        if (ctx.simulated) await assertCoreRequiredAgentDidNotFail(ctx, entries);
         const assistantResult = assistantResultForSession(session, ctx.initialPrompt, marker);
         if (assistantResult) ctx.assistantResult = assistantResult;
       }
@@ -10806,32 +10862,23 @@ async function runChiefManagerSmoke(ctx) {
       };
       projected();
       const ownerSession = await exactIsolatedSession(ctx, assignment.ownerSessionId);
-      const ownerReceipt =
-        ownerSession &&
-        sessionEntries(ownerSession.contents).find(
-          (entry) =>
-            entry.customType === "pi-herdsman-agent-result" &&
-            entry.details?.requestId === assignment.requestId &&
-            entry.details?.piSessionId === assignment.piSessionId,
+      const receipts = ownerSession
+        ? correlatedAgentReceipts(
+            sessionEntries(ownerSession.contents),
+            { ...assignment, agentLabel: assignment.label, agentDefinition: assignment.definition },
+            assignment.ownerSessionId,
+          )
+        : [];
+      if (receipts.length === 1 && ["failed", "completed"].includes(receipts[0].details.status)) {
+        await observeTerminalOwnerMessage(
+          ctx,
+          assignment,
+          receipts[0],
+          mode === "leaf" ? "await_owner" : undefined,
+          evidence,
         );
-      if (ownerReceipt) {
-        const failed = ownerReceipt.details.status === "failed";
-        if (failed) {
-          const code = ownerReceipt.details.error?.code;
-          ctx.ownedAgentReceiptErrorCode = [
-            "empty_result",
-            "execution_error",
-            "result_too_large",
-            "write_failure",
-            "aborted",
-          ].includes(code)
-            ? code
-            : "unknown";
-        }
-        fail(
-          "owned Agent assignment settled before required readiness",
-          failed ? "failed" : "completed",
-        );
+        evidence.childSessionObserved = evidence.historicalSession === "observed";
+        fail("owned Agent assignment settled before required readiness", evidence.terminalOutcome);
       }
       const { session, mailbox } = await readOwnedAgentSnapshots(
         () => exactIsolatedSession(ctx, assignment.piSessionId),
@@ -10850,8 +10897,11 @@ async function runChiefManagerSmoke(ctx) {
             );
       evidence.waitingToolResult = question.status;
       evidence.questionMismatch = question.reason ?? "not_observed";
-      if (question.status === "rejected")
-        fail("owned Agent await_owner call was rejected", "failed");
+      if (question.status === "rejected") {
+        evidence.rejectedTool = question.rejectedTool;
+        evidence.rejectionReason = question.rejectionReason;
+        fail("owned Agent await_owner call was rejected");
+      }
       if (!mailbox) return pending();
       const { state, request } = mailbox;
       evidence.exactMailboxObserved = true;
@@ -10996,9 +11046,8 @@ async function runChiefManagerSmoke(ctx) {
       if (!session) return { done: false };
       assertNoFailedAgentDelegation(session.contents, `smoke-${owner}-agent`);
       const { delegation, identity } = coreDelegationEdge(
-        session.contents,
+        sessionEntries(session.contents),
         `smoke-${owner}-agent`,
-        ownerId,
       );
       if (delegation === "ambiguous" || (delegation === "accepted" && !identity)) {
         const error = new Error("accepted delegation has ambiguous or missing assignment identity");
@@ -11031,11 +11080,7 @@ async function runChiefManagerSmoke(ctx) {
   const nestedAssignment = await wait("nested-delegation", async () => {
     const parent = await exactIsolatedSession(ctx, firstAssignment.piSessionId);
     if (!parent) return { done: false, progress: { parentSessionObserved: false } };
-    const edge = coreDelegationEdge(
-      parent.contents,
-      "smoke-nested-agent",
-      firstAssignment.piSessionId,
-    );
+    const edge = coreDelegationEdge(sessionEntries(parent.contents), "smoke-nested-agent");
     if (edge.delegation === "ambiguous" || (edge.delegation === "accepted" && !edge.identity)) {
       const error = new Error("nested delegation has ambiguous or missing identity");
       error.code = "SMOKE_EVIDENCE";
@@ -13244,6 +13289,16 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
     errorCode:
       typeof failure?.error?.code === "string" ? failure.error.code.slice(0, 80) : undefined,
     ...(terminalFailureProgress ? { terminalFailureProgress } : {}),
+    ...(ctx.scenario === "core" &&
+    ctx.coreRequiredAgentFailure?.terminalOutcome === "failed" &&
+    ["implementer", "next"].includes(ctx.coreRequiredAgentFailure.role)
+      ? {
+          requiredAgentFailure: {
+            role: ctx.coreRequiredAgentFailure.role,
+            ...ownerMessageEvidence(ctx.coreRequiredAgentFailure),
+          },
+        }
+      : {}),
     ...(ctx.scenario === "chief-manager"
       ? { chiefManagerDelegationProgress: chiefManagerProgress }
       : {}),
@@ -13255,12 +13310,9 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
       "chief-manager-smoke-second-agent",
     ].includes(smokeStage)
       ? {
-          ownedAgentReadiness: {
-            ...ownedAgentReadinessEvidence(ctx.ownedAgentReadiness ?? smoke?.lastEvidence),
-            ...(ctx.ownedAgentReceiptErrorCode
-              ? { receiptErrorCode: ctx.ownedAgentReceiptErrorCode }
-              : {}),
-          },
+          ownedAgentReadiness: ownedAgentReadinessEvidence(
+            ctx.ownedAgentReadiness ?? smoke?.lastEvidence,
+          ),
         }
       : {}),
     ...(ctx.scenario === "continuation" &&
