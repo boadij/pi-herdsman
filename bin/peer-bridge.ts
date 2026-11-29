@@ -19,6 +19,8 @@ import { isRuntimeBuild, runtimeBuild, sameRuntimeBuild } from "../extension/com
 import { nodeOnlyAgentDir, herdsmanDataRoot } from "../extension/storage.ts";
 import {
   listPeerLeadRecords,
+  hasCurrentCoordinatorPresence,
+  uniqueCoordinatorPlacements,
   globalProjectAssignmentSnapshot,
   isRemoteOrdinaryLead,
   withProjectAssignmentAuthority,
@@ -127,8 +129,10 @@ const syncDirectory = (directory: string): void => {
     closeSync(fd);
   }
 };
+const livePresences = () =>
+  uniqueCoordinatorPlacements(listPeerLeadRecords(runtime)).filter(hasCurrentCoordinatorPresence);
 if (action === "probe") {
-  const peers = listPeerLeadRecords(runtime);
+  const peers = livePresences();
   let ordinaryLeadsComplete = true;
   let eligibleLeads: typeof peers = [];
   try {
@@ -141,7 +145,37 @@ if (action === "probe") {
   console.log(
     JSON.stringify({
       dataRoot: herdsmanDataRoot(),
-      peers: [...peers.filter((peer) => peer.role === "manager"), ...eligibleLeads],
+      peers: [...peers.filter((peer) => peer.role === "manager"), ...eligibleLeads].map(
+        ({
+          role,
+          sessionKind,
+          piSessionId,
+          claim,
+          build,
+          paneId,
+          tabId,
+          workspaceId,
+          name,
+          cwd,
+          repo,
+          branch,
+          workspaceLabel,
+        }) => ({
+          role,
+          sessionKind,
+          piSessionId,
+          claim: { id: claim.id },
+          build,
+          paneId,
+          tabId,
+          workspaceId,
+          name,
+          cwd,
+          repo,
+          branch,
+          workspaceLabel,
+        }),
+      ),
       ordinaryLeadsComplete,
     }),
   );
@@ -258,7 +292,7 @@ if (action === "probe") {
     ) => {
       const correspondence = readPeerCorrespondence(id);
       const correspondenceRole = correspondence?.role ?? "manager";
-      const live = listPeerLeadRecords(runtime).find(
+      const live = livePresences().find(
         (peer) =>
           peer.piSessionId === recipientSession && peer.claim.id === liveRecipientGeneration,
       );
@@ -444,7 +478,7 @@ if (action === "probe") {
     envelope = prior.transfer;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const liveRecipient = listPeerLeadRecords(runtime).find(
+    const liveRecipient = livePresences().find(
       (peer) =>
         peer.piSessionId === record.toSessionId && peer.claim.id === envelope.recipientClaimId,
     );
@@ -602,9 +636,7 @@ if (action === "probe") {
     )
       published = true;
     if (!published) {
-      const liveRecipient = listPeerLeadRecords(runtime).find(
-        (peer) => peer.piSessionId === record.toSessionId,
-      );
+      const liveRecipient = livePresences().find((peer) => peer.piSessionId === record.toSessionId);
       if (!liveRecipient || !compatible(liveRecipient))
         throw new Error(
           correspondenceRole === "manager"
@@ -668,7 +700,7 @@ if (action === "probe") {
     };
     const publishForManager = () => {
       if (published) return true;
-      const current = listPeerLeadRecords(runtime).find(
+      const current = livePresences().find(
         (peer) =>
           peer.piSessionId === record.toSessionId && peer.claim.id === envelope.recipientClaimId,
       );
@@ -679,7 +711,7 @@ if (action === "probe") {
     const canFinalize =
       correspondenceRole === "lead"
         ? withProjectAssignmentAuthority((assignments) => {
-            const current = listPeerLeadRecords(runtime).find(
+            const current = livePresences().find(
               (peer) =>
                 peer.piSessionId === record.toSessionId &&
                 peer.claim.id === envelope.recipientClaimId,

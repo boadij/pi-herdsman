@@ -41,7 +41,8 @@ import type {
   ProjectMessage,
   ChiefMessageRecord,
   ChiefInboxDrainOptions,
-  PeerLeadRecord,
+  CoordinatorPresence,
+  LeadCoordinationState,
   WorkspaceProvenance,
   SessionRole,
   SupervisionSnapshot,
@@ -64,6 +65,10 @@ import {
   withProjectAssignmentAuthorityWait,
   withProjectAssignmentAuthority,
   readPeerLeadRecord,
+  listPeerLeadRecords,
+  coordinatorPresenceState,
+  coordinatorPlacementKey,
+  uniqueCoordinatorPlacements,
   samePeerLeadAuthority,
   canMessagePeer,
   isRemoteOrdinaryLead,
@@ -101,6 +106,9 @@ import {
   sameObservedSessionPath,
   resolveAssignmentCheckout,
   verifiedHerdrAgent,
+  matchesCoordinatorObservation,
+  matchesExpectedSession,
+  readPiSessionHeaderId,
   worktreeGroupScopeFromTopology,
   runHerdr,
 } from "./herdr.ts";
@@ -169,6 +177,7 @@ import {
   syncAutomaticSessionName,
   formatStatusCounts,
   createSupervisionWidget,
+  supervisionFocusIdentity,
   type FocusIntent,
   type BreadcrumbSegment,
   type StatusSnapshot,
@@ -176,7 +185,7 @@ import {
 } from "./presentation.ts";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve, toNamespacedPath } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
 import { ensureManagerGitRepository, requireNoLiveLegacyManager } from "./manager-git.ts";
@@ -187,6 +196,7 @@ import {
 } from "./lead/coordination.ts";
 
 type LeadIdentityHost = {
+  build: RuntimeBuild;
   expectedSession(id: string, path?: string): ExpectedSession;
   listAgents(ctx: ExtensionContext): Promise<{ agents: HerdrRecord[] }>;
   isPiAgent(agent: HerdrRecord): boolean;
@@ -292,9 +302,9 @@ type LeadRoleTransitionHost = LeadTransitionHost & {
   ): Promise<void>;
   readManagerDescriptor: typeof import("./supervision.ts").readManagerDescriptor;
   reconcileRoleTools(): void;
-  removePeerPresence(): void;
+  removeCoordinatorPresence(): void;
   scanAgentStates: typeof import("./mailbox.ts").scanAgentStates;
-  schedulePeerPresence(ctx: ExtensionContext): Promise<void>;
+  scheduleCoordinatorPresence(ctx: ExtensionContext): Promise<void>;
   sessionLeadRoleState: typeof import("./supervision.ts").sessionLeadRoleState;
   setLeadTools(tools: string[] | undefined): void;
   startChiefInbox(ctx: ExtensionContext): void;
@@ -594,7 +604,7 @@ type LeadInboxHost = LeadInboxBaseHost & {
   ): Promise<{ customType: string; content: string; display: boolean } | undefined>;
   authorizePeerRecord(record: ChiefMessageRecord, ctx: ExtensionContext): Promise<boolean>;
   peerContext(
-    record: PeerLeadRecord,
+    record: CoordinatorPresence,
     ctx: ExtensionContext,
     assignmentSnapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
     requireFreshGroup?: boolean,
@@ -618,6 +628,7 @@ type LeadInboxHost = LeadInboxBaseHost & {
 };
 
 type LeadSupervisionHost = {
+  readLocalLeadPresence?(sessionId: string): CoordinatorPresence | undefined;
   activeRole(): SessionRole;
   getLocalActivity?(ctx: ExtensionContext): import("./presentation.ts").LocalHeaderActivity;
   onActivityChange?(invalidate: () => void): void;
@@ -1220,7 +1231,7 @@ export function createLeadSessionStartRuntime(host: {
   restoreLeadExecution(ctx: ExtensionContext, signal?: AbortSignal): Promise<void>;
   enterSuspended(ctx: ExtensionContext): void;
   enterLead(ctx: ExtensionContext): void;
-  schedulePeerPresence(ctx: ExtensionContext): Promise<void>;
+  scheduleCoordinatorPresence(ctx: ExtensionContext): Promise<void>;
   controller: LeadController;
   leadInboxRuntime: LeadInboxRuntime;
   herdRun: Pick<LeadHerdRunRuntime, "restoreSession" | "finishIfIdle">;
@@ -1442,7 +1453,7 @@ export function createLeadSessionStartRuntime(host: {
           !malformedRole &&
           host.roleTransitions.mayPublishLeadPresence()
         )
-          await host.schedulePeerPresence(ctx);
+          await host.scheduleCoordinatorPresence(ctx);
         if (sessionSignal.aborted) return;
       }
       if (isRoot() && process.env.HERDR_SOCKET_PATH && host.roleTransitions.canStartChiefInbox())
@@ -2636,14 +2647,14 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     advancePresenceGeneration: () => coordinationRuntime.advancePresenceGeneration(),
     clearChiefStartPreflight: () => inboxRuntime.clearStartPreflight(),
     resetSupervisionSnapshot: () => supervisionUiRuntime.reset(),
-    removePeerPresence: () => coordinationRuntime.removePeerPresence(),
+    removeCoordinatorPresence: () => coordinationRuntime.removeCoordinatorPresence(),
     reconcileRoleTools: () => roleTransitions.reconcileRoleTools(),
     restoreLeadTools: () => pi.setActiveTools(executionTools()),
     persistRole,
     persistCoordinatorState: () => coordinationRuntime.persistCoordinatorState(),
     coordinationHealthy: () => coordinationRuntime.coordinationHealthy(),
-    schedulePeerPresence: (ctx) => {
-      void coordinationRuntime.schedulePeerPresence(ctx);
+    scheduleCoordinatorPresence: (ctx) => {
+      void coordinationRuntime.scheduleCoordinatorPresence(ctx);
     },
     publishLeadRole: (ctx, mode, generation) => {
       void publishLeadRole(ctx, mode, generation);
@@ -2777,8 +2788,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     assertCurrentLeadCoordination: (ctx: ExtensionContext) =>
       coordinationRuntime.assertCurrentLeadCoordination(ctx),
     coordinationHealthy: () => coordinationRuntime.coordinationHealthy(),
-    schedulePeerPresence: (ctx: ExtensionContext) => coordinationRuntime.schedulePeerPresence(ctx),
-    removePeerPresence: () => coordinationRuntime.removePeerPresence(),
+    scheduleCoordinatorPresence: (ctx: ExtensionContext) =>
+      coordinationRuntime.scheduleCoordinatorPresence(ctx),
+    removeCoordinatorPresence: () => coordinationRuntime.removeCoordinatorPresence(),
     clearNormalUI: () => statusRuntime.clear(),
     startNormalUI: (ctx: ExtensionContext) => {
       statusRuntime.clear();
@@ -2843,7 +2855,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     authorizePeerRecord: (record: ChiefMessageRecord, ctx: ExtensionContext) =>
       coordinationRuntime.authorizePeerRecord(record, ctx),
     peerContext: (
-      record: PeerLeadRecord,
+      record: CoordinatorPresence,
       ctx: ExtensionContext,
       assignmentSnapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
       requireFreshGroup = false,
@@ -4554,7 +4566,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     quarantineNativeAgentRestore: (ctx: ExtensionContext) => {
       quarantinedSessionId = ctx.sessionManager.getSessionId();
       roleTransitions.suspendMalformedRole(ctx);
-      coordinationRuntime.removePeerPresence();
+      coordinationRuntime.removeCoordinatorPresence();
     },
     resetNativeAgentRestoreQuarantine: (ctx: ExtensionContext) => {
       if (quarantinedSessionId !== ctx.sessionManager.getSessionId())
@@ -4826,19 +4838,83 @@ export function createLeadIdentityRuntime(host: LeadIdentityHost) {
       isPiAgent: host.isPiAgent,
       matchesExpectedSession: host.matchesExpectedSession,
     });
-  const liveLead = async (ctx: ExtensionContext, sessionId: string, sessionPath?: string) => {
-    const expected = host.expectedSession(sessionId, sessionPath);
+  const liveLead = async (
+    ctx: ExtensionContext,
+    sessionId: string,
+    sessionPath?: string,
+    mode?: "presence" | "assignment" | "activation",
+  ) => {
+    const requirePresence = mode === "presence";
+    const presence = localCoordinatorPresence(sessionId);
+    if (requirePresence && presence?.role === "manager") return [];
+    if (presence) {
+      if (requirePresence && (!presence.build || !sameRuntimeBuild(host.build, presence.build)))
+        return [];
+      const inventory = (await host.listAgents(ctx)).agents;
+      const expected = { id: sessionId, path: presence.expectedSessionPath };
+      const duplicate =
+        inventory.filter(
+          (agent) => host.isPiAgent(agent) && matchesExpectedSession(agent.agent_session, expected),
+        ).length > 1;
+      const conflict = listPeerLeadRecords(peerRuntime()).some(
+        (other) =>
+          other.piSessionId !== sessionId &&
+          coordinatorPlacementKey(other) === coordinatorPlacementKey(presence),
+      );
+      if (duplicate || conflict) {
+        if (requirePresence || mode === "assignment") return [];
+        throw new Error("Lead identity became ambiguous during project activation");
+      }
+      const match = await remoteChiefAgent(ctx, presenceObservation(presence), inventory);
+      const current = localCoordinatorPresence(sessionId);
+      if (!match || !current || !samePeerLeadAuthority(current, presence)) {
+        if (
+          !mode &&
+          inventory.some(
+            (agent) =>
+              host.isPiAgent(agent) &&
+              ((agent.workspace_id === presence.workspaceId && agent.pane_id === presence.paneId) ||
+                matchesExpectedSession(agent.agent_session, expected)),
+          )
+        )
+          throw new Error("Lead identity became ambiguous during project activation");
+        return [];
+      }
+      const snapshot = await host.leadController.managedAgentSnapshots(
+        ctx,
+        ctx.signal,
+        false,
+        true,
+      );
+      return snapshot.agents.some(({ state }) => state.piSessionId === sessionId) ? [] : [match];
+    }
+    if (requirePresence || !host.hasLeadCoordination(sessionId)) return [];
+    // Lifecycle callers retain their independent persisted or startup identity.
     const matches = await liveAgent(ctx, sessionId, sessionPath);
     const snapshot = await host.leadController.managedAgentSnapshots(ctx, ctx.signal, false, true);
-    const hasManagedAgent = snapshot.agents.some(({ state }) => state.piSessionId === sessionId);
-    return matches.filter(
-      (agent: HerdrRecord) =>
-        !hasManagedAgent &&
-        host.matchesExpectedSession(agent.agent_session, expected) &&
-        host.hasLeadCoordination(sessionId),
-    );
+    return snapshot.agents.some(({ state }) => state.piSessionId === sessionId) ? [] : matches;
   };
   return { liveAgent, remoteChiefAgent, liveLead };
+}
+
+function presenceObservation(presence: CoordinatorPresence) {
+  return { ...presence, piSessionFile: presence.expectedSessionPath };
+}
+
+function localCoordinatorPresence(sessionId: string): CoordinatorPresence | undefined {
+  const socket = process.env.HERDR_SOCKET_PATH;
+  if (!socket) return undefined;
+  try {
+    const presence = readPeerLeadRecord(peerRuntime(), sessionId);
+    return presence?.socket === socket && coordinatorPresenceState(presence) ? presence : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function localLeadPresence(sessionId: string): CoordinatorPresence | undefined {
+  const presence = localCoordinatorPresence(sessionId);
+  return presence?.role === "manager" ? undefined : presence;
 }
 
 function verifiedOrdinaryLead(
@@ -4853,7 +4929,7 @@ function verifiedOrdinaryLead(
   const socket = process.env.HERDR_SOCKET_PATH;
   if (!socket) return false;
   try {
-    const peer = readPeerLeadRecord(peerRuntime(), candidate.sessionId);
+    const peer = localLeadPresence(candidate.sessionId);
     return (
       !!peer &&
       peer.socket === socket &&
@@ -4868,6 +4944,7 @@ function verifiedOrdinaryLead(
 }
 
 export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
+  const readLocalLeadPresence = host.readLocalLeadPresence ?? localLeadPresence;
   type DirectReport =
     | (SupervisedManager & { role: "manager" })
     | (SupervisedLead & { role: "lead" });
@@ -4879,6 +4956,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     classifyBuilds = false,
     knownTopology?: HerdrRecord,
     exactSession?: string,
+    observedSessions?: Set<string>,
   ): Promise<SupervisionPresentationSnapshot> => {
     if (host.activeRole() === "chief" && !includeAll) {
       const incompatible: import("./supervision.ts").IncompatibleStaff[] = [];
@@ -5033,13 +5111,78 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       agentLabel: state.agentLabel,
     }));
     const managedAgentSessionIds = new Set(agentEvidence.map((agent) => agent.piSessionId));
-    const agents = live.flatMap((agent: any) => {
-      const sessionId = host.herdrSessionId(agent);
-      if (!host.isPiAgent(agent) || !sessionId) return [];
-      const candidateSessionFile =
-        !exactSession || sessionId === exactSession
-          ? host.supervisedSessionFile(agent, sessionId)
-          : undefined;
+    const socket = process.env.HERDR_SOCKET_PATH;
+    const presence = socket
+      ? listPeerLeadRecords(peerRuntime()).filter((item) => item.socket === socket)
+      : [];
+    const observedIds = new Map<HerdrRecord, string | undefined>();
+    const observations = new Map<string, HerdrRecord[]>();
+    const unresolved: HerdrRecord[] = [];
+    for (const agent of live) {
+      if (!host.isPiAgent(agent)) continue;
+      const id = host.herdrSessionId(agent);
+      observedIds.set(agent, id);
+      if (id) {
+        const sameSession = observations.get(id) ?? [];
+        sameSession.push(agent);
+        observations.set(id, sameSession);
+      } else unresolved.push(agent);
+    }
+    const verified = new Map<HerdrRecord, CoordinatorPresence>();
+    for (const item of uniqueCoordinatorPlacements(presence)) {
+      if ((item.role ?? "lead") !== "lead") continue;
+      try {
+        const expected = { id: item.piSessionId, path: item.expectedSessionPath };
+        const matches = [
+          ...(observations.get(item.piSessionId) ?? []),
+          ...unresolved.filter((agent) => matchesExpectedSession(agent.agent_session, expected)),
+        ];
+        if (
+          matches.length === 1 &&
+          matchesCoordinatorObservation(matches[0], presenceObservation(item))
+        )
+          verified.set(matches[0]!, item);
+      } catch {
+        // Conflicting or unreadable native evidence does not establish live identity.
+      }
+    }
+    const coordinationStates: LeadCoordinationState[] = [];
+    const agents = [...observedIds].flatMap(([agent, savedId]) => {
+      const identity = verified.get(agent);
+      const sessionId = identity?.piSessionId ?? savedId;
+      if (!sessionId) return [];
+      if (!exactSession || sessionId === exactSession) {
+        observedSessions?.add(sessionId);
+        try {
+          const state = identity
+            ? coordinatorPresenceState(identity)
+            : host.readLeadCoordinationState(host.supervisionRuntime(), sessionId);
+          if (
+            state &&
+            (identity ||
+              (classifyBuilds &&
+                isRuntimeBuild(state.build) &&
+                !sameRuntimeBuild(host.build, state.build)))
+          )
+            coordinationStates.push(state);
+        } catch (error) {
+          host.appendDurableError(host.pi, ctx, "pi_herdsman_state_error", error);
+          // A malformed state cannot authorize this Lead or hide healthy reports.
+        }
+      }
+      let candidateSessionFile: string | undefined;
+      if (!exactSession || sessionId === exactSession) {
+        if (!identity?.expectedSessionPath) {
+          candidateSessionFile = host.supervisedSessionFile(agent, sessionId);
+        } else {
+          try {
+            const path = realpathSync(identity.expectedSessionPath);
+            if (readPiSessionHeaderId(path) === sessionId) candidateSessionFile = path;
+          } catch {
+            // Prospective or invalid paths are not transcript evidence.
+          }
+        }
+      }
       const piSessionFile =
         candidateSessionFile &&
         host.persistedTranscriptReady({
@@ -5058,6 +5201,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           workspaceCwd: agent.cwd,
           herdrName: agent.name,
           ...(piSessionFile ? { piSessionFile } : {}),
+          ...(identity?.expectedSessionPath
+            ? { expectedSessionPath: identity.expectedSessionPath }
+            : {}),
+          ...(identity ? { presenceClaimId: identity.claim.id } : {}),
           tokens: agent.tokens,
           runtimeState: host.normalizeHerdrLifecycleState(agent),
         },
@@ -5085,17 +5232,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     )
       ? ["Live Pi agents are present but their session identities are unresolvable"]
       : undefined;
-    const coordinationStates = relevantAgents.flatMap((agent) => {
-      try {
-        const state = host.readLeadCoordinationState(host.supervisionRuntime(), agent.sessionId);
-        return state ? [state] : [];
-      } catch (error) {
-        // Missing state is a normal pre-publication condition. Any other
-        // failure is an ambiguous lead and must remain observable.
-        host.appendDurableError(host.pi, ctx, "pi_herdsman_state_error", error);
-        throw error;
-      }
-    });
     const snapshot = host.projectSupervision({
       agents,
       managedAgents: agentEvidence,
@@ -5137,6 +5273,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         (await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, ctx.signal));
       const inventory =
         suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
+      // An observed assignment may be non-actionable without being absent.
+      const observedSessions = options?.unverified ? new Set<string>() : undefined;
       const snapshot = await loadSupervisionSnapshot(
         ctx,
         inventory,
@@ -5145,6 +5283,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         true,
         options?.topology,
         options?.exactSession,
+        observedSessions,
       );
       if ("managers" in snapshot) throw new Error("Manager Lead inventory is unavailable");
       for (const report of snapshot.incompatible ?? [])
@@ -5159,9 +5298,47 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         .filter((candidate) => candidate.repoKey === manager.repoKey);
       const ordinarySupervisionAvailable =
         repoManagers.length === 1 && host.sameManagerDescriptor(repoManagers[0], manager);
-      const candidates = options?.exactSession
-        ? snapshot.leads.filter((lead) => lead.lead === options.exactSession)
-        : snapshot.leads;
+      const eligibleLead = (lead: SupervisedLead): boolean => {
+        const current = readLocalLeadPresence(lead.lead);
+        if (
+          !current ||
+          current.instanceId !== lead.instanceId ||
+          current.workspaceId !== lead.workspaceId ||
+          current.paneId !== lead.paneId ||
+          current.tabId !== lead.tabId ||
+          current.expectedSessionPath !== lead.expectedSessionPath ||
+          current.claim?.id !== lead.presenceClaimId
+        )
+          return false;
+        return current.sessionKind === (sessions.has(lead.lead) ? "managed" : "ordinary");
+      };
+      const recordUnverifiedPresence = (session: string) => {
+        if (sessions.has(session))
+          options?.unverified?.push({
+            lead: session,
+            status: "unknown",
+            issue: "Live Lead presence could not be verified",
+          });
+      };
+      for (const session of observedSessions ?? []) {
+        if (
+          sessions.has(session) &&
+          !snapshot.leads.some((lead) => lead.lead === session) &&
+          !snapshot.incompatible?.some(
+            (report) =>
+              report.role === "lead" &&
+              report.session === session &&
+              scope.workspaceIds.includes(report.workspaceId),
+          )
+        )
+          recordUnverifiedPresence(session);
+      }
+      const candidates = snapshot.leads.filter((lead) => {
+        if (options?.exactSession && lead.lead !== options.exactSession) return false;
+        if (eligibleLead(lead)) return true;
+        recordUnverifiedPresence(lead.lead);
+        return false;
+      });
       const initial = await Promise.all(
         candidates.map(async (lead) => {
           const unverified = (status: UnverifiedLead["status"], issue: string) => {
@@ -5173,7 +5350,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           try {
             const descriptor = {
               piSessionId: lead.lead,
-              piSessionFile: lead.piSessionFile,
+              piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
               paneId: lead.paneId,
               tabId: lead.tabId,
               workspaceId: lead.workspaceId,
@@ -5218,14 +5395,14 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               ctx,
               {
                 piSessionId: lead.lead,
-                piSessionFile: lead.piSessionFile,
+                piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
                 paneId: lead.paneId,
                 tabId: lead.tabId,
                 workspaceId: lead.workspaceId,
               },
               finalAgents,
             );
-            return current?.cwd === cwd
+            return current?.cwd === cwd && eligibleLead(lead)
               ? lead
               : ((sessions.has(lead.lead) || options?.exactSession === lead.lead) &&
                   options?.unverified?.push({
@@ -5411,6 +5588,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       }
       managers.push({
         session: descriptor.piSessionId,
+        expectedSessionPath: descriptor.piSessionFile,
         instanceId: state.instanceId,
         displayName: scope.repoName,
         project: scope.repoName,
@@ -5447,6 +5625,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         leads: [
           ...leads.map((lead) => ({
             session: lead.lead,
+            expectedSessionPath: lead.expectedSessionPath,
+            presenceClaimId: lead.presenceClaimId,
             instanceId: lead.instanceId,
             paneId: lead.paneId,
             tabId: lead.tabId,
@@ -5798,6 +5978,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     leadId: string,
     parentManagerSessionId?: string,
     isCurrent: () => boolean = () => true,
+    renderedIdentity?: string,
+    renderedParentIdentity?: string,
   ): Promise<void> => {
     const currentGeneration = generation(ctx);
     const fresh = await loadSnapshot(ctx);
@@ -5817,7 +5999,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       throw new Error("Lead is no longer available.");
     const managers = host.listManagerDescriptors(host.supervisionRuntime());
     const managerIdentityIsCurrent = (report: any): boolean => {
-      if (report.compatibility !== "incompatible") return true;
+      if (!report.instanceId) return report.compatibility !== "incompatible";
       const coordination = host.readLeadCoordinationState(host.supervisionRuntime(), report.lead);
       return (
         !!report.instanceId &&
@@ -5836,19 +6018,22 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       const descriptor = candidates[0]!;
       const agents = await host.listAllHerdrAgents(host.pi, ctx, ctx.signal);
       if (!isCurrent() || currentGeneration !== generation(ctx)) return undefined;
-      const placements = agents.agents.filter(
-        (candidate: any) =>
+      const observations = agents.agents.filter(
+        (candidate: HerdrRecord) =>
           host.isPiAgent(candidate) &&
-          host.herdrSessionId(candidate) === sessionId &&
-          candidate.pane_id === descriptor.paneId &&
-          candidate.tab_id === descriptor.tabId &&
-          candidate.workspace_id === descriptor.workspaceId &&
-          (!report ||
-            (report.paneId === descriptor.paneId &&
-              report.tabId === descriptor.tabId &&
-              report.workspaceId === descriptor.workspaceId)),
+          matchesExpectedSession(candidate.agent_session, {
+            id: sessionId,
+            path: descriptor.piSessionFile,
+          }),
       );
-      return placements.length === 1 ? { descriptor, paneId: descriptor.paneId } : undefined;
+      return observations.length === 1 &&
+        matchesCoordinatorObservation(observations[0], descriptor) &&
+        (!report ||
+          (report.paneId === descriptor.paneId &&
+            report.tabId === descriptor.tabId &&
+            report.workspaceId === descriptor.workspaceId))
+        ? { descriptor, paneId: descriptor.paneId }
+        : undefined;
     };
     let lead: any;
     let parent: any;
@@ -5865,6 +6050,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       if (
         !parent ||
         !child ||
+        child.compatibility === "incompatible" ||
         !child.instanceId ||
         !child.paneId ||
         !child.tabId ||
@@ -5879,6 +6065,12 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       if (matches.length !== 1) throw new Error("Lead changed; reopen staff.");
       lead = matches[0];
     }
+    if (
+      (renderedIdentity !== undefined && renderedIdentity !== supervisionFocusIdentity(lead)) ||
+      (renderedParentIdentity !== undefined &&
+        (!parent || renderedParentIdentity !== supervisionFocusIdentity(parent)))
+    )
+      throw new Error("Lead changed; reopen staff.");
     if (
       (lead.role !== "manager" && !lead.instanceId) ||
       !lead.paneId ||
@@ -5916,10 +6108,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           !isCurrent() ||
           currentGeneration !== generation(ctx) ||
           !managerIdentityIsCurrent(report) ||
-          host.herdrSessionId(currentAgent?.agent) !== managerSessionId ||
-          currentAgent?.agent?.pane_id !== manager.paneId ||
-          currentAgent?.agent?.tab_id !== manager.descriptor.tabId ||
-          currentAgent?.agent?.workspace_id !== manager.descriptor.workspaceId
+          !matchesCoordinatorObservation(currentAgent?.agent, manager.descriptor)
         )
           throw new Error("Manager changed; reopen staff.");
         const finalManagers = host
@@ -5946,20 +6135,39 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       throw new Error("Lead changed; reopen staff.");
     const leadIdentityIsCurrent = (): boolean => {
       const current = host.readLeadCoordinationState(host.supervisionRuntime(), leadId);
-      return current?.piSessionId === leadId && current.instanceId === lead.instanceId;
+      const presence = readLocalLeadPresence(leadId);
+      return (
+        current?.piSessionId === leadId &&
+        current.instanceId === lead.instanceId &&
+        !!presence &&
+        presence.instanceId === lead.instanceId &&
+        presence.paneId === lead.paneId &&
+        presence.tabId === lead.tabId &&
+        presence.workspaceId === lead.workspaceId &&
+        presence.expectedSessionPath === lead.expectedSessionPath &&
+        presence.claim?.id === lead.presenceClaimId
+      );
     };
     const verified = await host.listAllHerdrAgents(host.pi, ctx, ctx.signal);
     if (!isCurrent() || currentGeneration !== generation(ctx) || !leadIdentityIsCurrent())
       throw new Error("Lead changed; reopen staff.");
+    const identity = {
+      piSessionId: leadId,
+      piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
+      paneId: lead.paneId,
+      tabId: lead.tabId,
+      workspaceId: lead.workspaceId,
+    };
     const matches = verified.agents.filter(
-      (candidate: any) =>
+      (candidate: HerdrRecord) =>
         host.isPiAgent(candidate) &&
-        host.herdrSessionId(candidate) === leadId &&
-        candidate?.pane_id === lead.paneId &&
-        candidate?.tab_id === lead.tabId &&
-        candidate?.workspace_id === lead.workspaceId,
+        matchesExpectedSession(candidate.agent_session, {
+          id: leadId,
+          path: identity.piSessionFile,
+        }),
     );
-    if (matches.length !== 1) throw new Error("Lead changed; reopen staff.");
+    if (matches.length !== 1 || !matchesCoordinatorObservation(matches[0], identity))
+      throw new Error("Lead changed; reopen staff.");
     if (
       currentGeneration !== generation(ctx) ||
       !isCurrent() ||
@@ -5978,10 +6186,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       !leadIdentityIsCurrent() ||
       (parent && !managerIdentityIsCurrent(parent)) ||
       (verifiedParent && !managerDescriptorIsCurrent(verifiedParent)) ||
-      host.herdrSessionId(currentAgent?.agent) !== leadId ||
-      currentAgent?.agent?.pane_id !== matches[0]!.pane_id ||
-      currentAgent?.agent?.workspace_id !== matches[0]!.workspace_id ||
-      currentAgent?.agent?.tab_id !== matches[0]!.tab_id
+      !matchesCoordinatorObservation(currentAgent?.agent, identity)
     )
       throw new Error("Lead changed; reopen staff.");
     await host.runHerdr(host.pi, ctx, ["agent", "focus", currentAgent.agent.pane_id], {
@@ -6296,6 +6501,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                     workspaceId: lead.workspaceId,
                     paneId: lead.paneId,
                     piSessionId: lead.lead,
+                    piSessionFile: readLocalLeadPresence(lead.lead)?.expectedSessionPath,
                   },
                   ctx.signal,
                   async (agent: any) => {
@@ -6304,7 +6510,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                       !host.isPiAgent(agent) ||
                       agent?.pane_id !== lead.paneId ||
                       agent?.tab_id !== lead.tabId ||
-                      host.herdrSessionId(agent) !== lead.lead ||
                       host.readLeadCoordinationState(host.supervisionRuntime(), lead.lead)
                         ?.piSessionId !== lead.lead ||
                       !lead.availableActions?.includes("inspect")
@@ -6729,7 +6934,14 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                 widgetGeneration === supervisionWidgetGeneration &&
                 uiContext === ctx &&
                 generation(ctx) === generationId;
-              void focusLead(ctx, intent.sessionId, intent.parentSessionId, isCurrent)
+              void focusLead(
+                ctx,
+                intent.sessionId,
+                intent.parentSessionId,
+                isCurrent,
+                intent.renderedIdentity,
+                intent.renderedParentIdentity,
+              )
                 .catch((error) => {
                   if (isCurrent()) ctx.ui.notify(String(error).replace(/^Error: /u, ""), "warning");
                 })
@@ -7790,7 +8002,12 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       )
         return projectAssignmentAuthorized(false, "worktree_topology_mismatch");
       managerDiagnostic("project_assignment_live_lead_start");
-      const live = await liveLead(ctx, sessionId, ctx.sessionManager.getSessionFile());
+      const live = await liveLead(
+        ctx,
+        sessionId,
+        ctx.sessionManager.getSessionFile(),
+        "assignment",
+      );
       managerDiagnostic("project_assignment_live_lead_complete");
       if (live.length !== 1) return projectAssignmentAuthorized(false, "live_lead_mismatch");
       let savedSessionCwd: string | undefined;
@@ -7845,7 +8062,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       )
         return false;
       if (record.kind === "lead_message") {
-        const leads = await liveLead(ctx, record.fromSessionId);
+        const leads = await liveLead(ctx, record.fromSessionId, undefined, "presence");
         if (leads.length !== 1) return false;
         const sender = leads[0];
         if (
@@ -7925,8 +8142,13 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         record.leadSessionId !== record.fromSessionId
       )
         return false;
-      const leads = await liveLead(ctx, record.fromSessionId);
-      if (leads.length !== 1 || typeof leads[0].cwd !== "string") return false;
+      const leads = await liveLead(ctx, record.fromSessionId, undefined, "presence");
+      if (
+        leads.length !== 1 ||
+        typeof leads[0].cwd !== "string" ||
+        localLeadPresence(record.fromSessionId)?.sessionKind !== "ordinary"
+      )
+        return false;
       const lead = leads[0];
       const scope = await localRepositoryScope(
         pi,
@@ -7942,7 +8164,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       );
       const [refreshedManager, currentLeads] = await Promise.all([
         host.currentManager(ctx),
-        liveLead(ctx, record.fromSessionId),
+        liveLead(ctx, record.fromSessionId, undefined, "presence"),
       ]);
       const state = readLeadCoordinationState(supervisionRuntime(), record.leadSessionId);
       return (
@@ -8336,8 +8558,8 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                 record.kind === "lead_message")
             ) {
               const toRole = activeRole();
-              let sender: PeerLeadRecord | undefined;
-              let recipient: PeerLeadRecord | undefined;
+              let sender: CoordinatorPresence | undefined;
+              let recipient: CoordinatorPresence | undefined;
               try {
                 [sender, recipient] = await Promise.all([
                   livePeerLead(ctx, record.fromSessionId),
@@ -8346,7 +8568,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
               } catch {
                 // Presentation metadata is best-effort; delivery remains authoritative.
               }
-              const peerDisplayName = (peer: PeerLeadRecord | undefined): string | undefined =>
+              const peerDisplayName = (peer: CoordinatorPresence | undefined): string | undefined =>
                 peer?.name?.trim() ||
                 peer?.workspaceLabel?.trim() ||
                 peer?.repo?.trim() ||
@@ -8753,13 +8975,13 @@ export type LeadEntryEffects = {
   advancePresenceGeneration(): void;
   clearChiefStartPreflight(): void;
   resetSupervisionSnapshot(): void;
-  removePeerPresence(): void;
+  removeCoordinatorPresence(): void;
   reconcileRoleTools(): void;
   restoreLeadTools(): void;
   persistRole(role: SessionRole): void;
   persistCoordinatorState(): void;
   coordinationHealthy(): boolean;
-  schedulePeerPresence(ctx: ExtensionContext): void;
+  scheduleCoordinatorPresence(ctx: ExtensionContext): void;
   publishLeadRole(
     ctx: ExtensionContext,
     role: "inactive" | "active" | "suspended",
@@ -8795,7 +9017,7 @@ export function enterLeadRole(
   effects.resetSupervisionSnapshot();
   state.chiefMode = "inactive";
   state.roleSuspended = false;
-  if (ctx && effects.coordinationHealthy()) effects.schedulePeerPresence(ctx);
+  if (ctx && effects.coordinationHealthy()) effects.scheduleCoordinatorPresence(ctx);
   try {
     effects.reconcileRoleTools();
   } catch (error) {
@@ -8818,7 +9040,7 @@ export function enterChiefRole(
   generation: number,
 ): void {
   effects.advancePresenceGeneration();
-  effects.removePeerPresence();
+  effects.removeCoordinatorPresence();
   state.chiefLease = lease;
   state.roleSuspended = false;
   effects.resetSupervisionSnapshot();
@@ -8848,7 +9070,7 @@ export function enterSuspendedRole(
   effects.resetSupervisionSnapshot();
   state.chiefMode = "suspended";
   state.roleSuspended = true;
-  effects.removePeerPresence();
+  effects.removeCoordinatorPresence();
   lifecycleError = captureLifecycleError(() => chief?.release(), lifecycleError);
   lifecycleError = captureLifecycleError(effects.reconcileRoleTools, lifecycleError);
   lifecycleError = captureLifecycleError(() => effects.persistRole("chief"), lifecycleError);
@@ -9794,7 +10016,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     if (state.chiefMode === "active") {
       host.enterSuspended(state.leadContext);
     } else if (state.controllerRole === "manager") {
-      host.removePeerPresence();
+      host.removeCoordinatorPresence();
       try {
         const sessionId = state.leadContext?.sessionManager.getSessionId();
         if (sessionId)
@@ -9811,7 +10033,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       state.managerLease = undefined;
       state.roleSuspended = true;
     } else {
-      host.removePeerPresence();
+      host.removeCoordinatorPresence();
       try {
         const sessionId = state.leadContext?.sessionManager.getSessionId();
         if (sessionId)
@@ -10061,7 +10283,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       try {
         host.persistRole("lead");
         if (host.coordinationHealthy()) host.persistCoordinatorState();
-        if (host.coordinationHealthy()) void host.schedulePeerPresence(ctx);
+        if (host.coordinationHealthy()) void host.scheduleCoordinatorPresence(ctx);
       } catch {}
       throw error;
     }
@@ -10321,7 +10543,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       host.clearNormalUI();
       host.startSupervisionUI(ctx);
       host.advancePeerPresenceGeneration();
-      if (host.coordinationHealthy()) await host.schedulePeerPresence(ctx);
+      if (host.coordinationHealthy()) await host.scheduleCoordinatorPresence(ctx);
       await host.publishLeadRole(ctx, "inactive", state.chiefModeGeneration);
       if (!publishManagerRecovery(ctx, lease, !!intent) && lease.descriptor.piSessionFile)
         pendingManagerRecovery = lease;
@@ -10402,7 +10624,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     }
     pendingManagerRecovery = undefined;
     host.advancePeerPresenceGeneration();
-    host.removePeerPresence();
+    host.removeCoordinatorPresence();
     try {
       state.managerLease.release();
     } catch (error) {
@@ -10417,7 +10639,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     host.reconcileRoleTools();
     host.clearSupervisionUI();
     host.startNormalUI(ctx);
-    if (host.coordinationHealthy()) await host.schedulePeerPresence(ctx);
+    if (host.coordinationHealthy()) await host.scheduleCoordinatorPresence(ctx);
     await host.publishLeadRole(ctx, "inactive", state.chiefModeGeneration);
     return "Manager mode left.";
   };
@@ -10554,7 +10776,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (!held) {
         state.roleSuspended = true;
         host.advancePeerPresenceGeneration();
-        host.removePeerPresence();
+        host.removeCoordinatorPresence();
         if (state.leadContext)
           void host.publishLeadRole(state.leadContext, "suspended", state.chiefModeGeneration);
       }

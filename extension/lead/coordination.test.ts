@@ -36,6 +36,7 @@ test("scoped peer presence follows the live master setting", async (t) => {
         pi: { getSessionName: () => undefined },
         leadRuntime: { chiefMode: "inactive", roleSuspended: false },
         processRole: "lead",
+        leadInstanceId: () => sessionId,
         controllerScope: { kind: "root" },
         HERDSMAN_BUILD,
         activeRole: () => "lead",
@@ -80,10 +81,8 @@ test("scoped peer presence follows the live master setting", async (t) => {
   process.env.HERDR_SOCKET_PATH = "socket";
   try {
     updateConfig("peerCommunicationEnabled", false);
-    await runtime.schedulePeerPresence(context);
-    assert.equal(records.length, 0);
-    updateConfig("peerCommunicationEnabled", true);
-    await runtime.schedulePeerPresence(context);
+    await runtime.scheduleCoordinatorPresence(context);
+    assert.ok(records.length > 0);
     await groupedRecordWritten;
     assert.ok(
       records.some(
@@ -94,13 +93,13 @@ test("scoped peer presence follows the live master setting", async (t) => {
     );
     updateConfig("peerCommunicationEnabled", false);
     await runtime.reconcileRemotePeers(context);
-    assert.equal(records.length, 0);
+    assert.ok(records.length > 0);
   } finally {
     for (const [key, value] of Object.entries(env)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    runtime.removePeerPresence();
+    runtime.removeCoordinatorPresence();
   }
 });
 

@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [Coordination](../concepts/coordination.md)
 
-`peer` is horizontal coordination between live sessions of the **same coordinator role**: Lead ↔ Lead or Manager ↔ Manager. Local ordinary Leads can communicate globally. Local managed or assigned Leads are restricted to the same verified Herdr worktree group on the same socket, with current exact assignment evidence. Across saved Herdr machines, only verified ordinary, unassigned Leads are eligible; Managers retain their existing Manager-to-Manager federation. Managed Agents and Chief have no peer presence. A healthy coordinator publishes a private generation-bound record in `runtime/peers-v2/peers/`; dead, stale, malformed, or replaced process-lock claims are ignored. Unhealthy coordination withdraws presence while retaining queued messages.
+`peer` is horizontal coordination between live sessions of the **same coordinator role**: Lead ↔ Lead or Manager ↔ Manager. Local ordinary Leads can communicate globally. Local managed or assigned Leads are restricted to the same verified Herdr worktree group on the same socket, with current exact assignment evidence. Across saved Herdr machines, only verified ordinary, unassigned Leads are eligible; Managers retain their existing Manager-to-Manager federation. Managed Agents and Chief have no peer presence. Eligible peers are discoverable once initialized, even before a conversation begins. A healthy Lead or Manager publishes a private generation-bound presence record independently of peer settings in `runtime/peers-v2/peers/`; dead, stale, malformed, or replaced process-lock claims are ignored. Unhealthy coordination withdraws presence while retaining queued messages. Reload or restart running Coordinators after updating Herdsman to refresh their presence.
 
 Assignment mutations and peer authorization share a short-lived user-global
 process lock. Under it, Herdsman validates every canonical assignment record
@@ -75,8 +75,9 @@ Unavailable or retired Managed Leads never become ordinary global peers. Transie
 defer delivery, while definitive ineligibility rejects it. Managed agents, Chief sessions, display
 labels, and metadata are never peer targets.
 
-For a peer on the local Herdr socket, eligibility is checked against current
-worktree topology. For a peer on another socket, Herdsman has no existing Pi
+For a peer on the local Herdr socket, discovery and submission check its
+placement and native session against the current agent inventory. Assigned
+peer eligibility also checks current worktree topology. For a peer on another socket, Herdsman has no existing Pi
 primitive to query that socket's live topology: discovery and submission use
 the peer's generation-bound published group plus that socket's exact
 assignment namespace. The receiving Lead always rechecks its own current

@@ -16,6 +16,10 @@ import type {
 } from "../supervision.ts";
 import {
   projectTaskSummary,
+  listPeerLeadRecords,
+  readPeerLeadRecord,
+  peerRuntime,
+  coordinatorPresenceState,
   migrateProjectAssignmentEvidenceAfter,
   readManagerDescriptor,
   writeProjectAssignmentAfter,
@@ -37,6 +41,7 @@ import {
   herdrAgentAlias,
   verifiedHerdrAgent,
   matchesExpectedSession,
+  matchesCoordinatorObservation,
   sameDirectory,
   sameObservedSessionPath,
   resolveAssignmentCheckout,
@@ -220,7 +225,12 @@ export type LeadProjectHost = {
   appendDurableError(pi: ExtensionAPI, ctx: ExtensionContext, kind: string, error: unknown): void;
   currentProjectAssignment(ctx: ExtensionContext): Promise<ProjectAssignment | undefined>;
   writeProjectAssignment: typeof import("../supervision.ts").writeProjectAssignment;
-  liveLead(ctx: ExtensionContext, sessionId: string): Promise<HerdrRecord[]>;
+  liveLead(
+    ctx: ExtensionContext,
+    sessionId: string,
+    sessionPath?: string,
+    mode?: "activation",
+  ): Promise<HerdrRecord[]>;
   liveAgent(ctx: ExtensionContext, sessionId: string, sessionPath?: string): Promise<HerdrRecord[]>;
   runHerdr: typeof import("../herdr.ts").runHerdr;
   startHerdrCoordinatorInPane?: typeof import("../herdr.ts").startHerdrCoordinatorInPane;
@@ -914,7 +924,16 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         (agent) =>
           agent.workspace_id === target.worktree.open_workspace_id &&
           host.isPiAgent(agent) &&
-          !owned.has(host.herdrSessionId(agent) ?? ""),
+          !owned.has(host.herdrSessionId(agent) ?? "") &&
+          !(
+            target.liveLead &&
+            agent.pane_id === target.liveLead.pane_id &&
+            agent.tab_id === target.liveLead.tab_id &&
+            matchesExpectedSession(agent.agent_session, {
+              id: target.assignment.id,
+              path: target.assignment.piSessionFile,
+            })
+          ),
       )
     )
       throw new Error(
@@ -1617,7 +1636,20 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         throw new Error("Agent ownership inventory is incomplete; assignment preserved");
       if (
         leads.length ||
-        snapshot.agents.some((agent) => host.herdrSessionId(agent) === current.id) ||
+        listPeerLeadRecords().some(
+          (presence) =>
+            presence.socket === process.env.HERDR_SOCKET_PATH &&
+            presence.piSessionId === current.id,
+        ) ||
+        snapshot.agents.some(
+          (agent) =>
+            host.herdrSessionId(agent) === current.id ||
+            (current.piSessionFile &&
+              matchesExpectedSession(agent.agent_session, {
+                id: current.id,
+                path: current.piSessionFile,
+              })),
+        ) ||
         agentStates.states.some(
           ({ state }) =>
             state.ownerSessionId === current.id ||
@@ -3498,18 +3530,44 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const assertUnoccupied = async (workspaceId: string) => {
       const inventory = await herdrSessionSnapshot(pi, ctx, signal);
       const managed = new Set(scanAgentStates().states.map(({ state }) => state.piSessionId));
-      const leads = inventory.agents.filter((agent: any) => {
-        const session = herdrSessionId(agent);
-        if (
-          !session ||
-          !isPiAgent(agent) ||
-          agent.workspace_id !== workspaceId ||
-          managed.has(session) ||
-          session === id
-        )
-          return false;
-        const state = readLeadCoordinationState(supervisionRuntime(), session);
-        return state && (state.role ?? "lead") === "lead";
+      const occupants = listPeerLeadRecords().filter(
+        (presence) =>
+          presence.socket === process.env.HERDR_SOCKET_PATH && presence.workspaceId === workspaceId,
+      );
+      const leads = inventory.agents.flatMap((agent: HerdrRecord) => {
+        if (!isPiAgent(agent) || agent.workspace_id !== workspaceId) return [];
+        const savedId = herdrSessionId(agent);
+        const claimed = occupants.filter((presence) => presence.paneId === agent.pane_id);
+        if (claimed.length) {
+          const presence = claimed[0]!;
+          if (
+            claimed.length !== 1 ||
+            !coordinatorPresenceState(presence) ||
+            !matchesCoordinatorObservation(agent, {
+              ...presence,
+              piSessionFile: presence.expectedSessionPath,
+            })
+          )
+            throw new Error("Branch workspace contains conflicting Lead identity evidence.");
+          return (presence.role ?? "lead") === "lead" &&
+            presence.piSessionId !== id &&
+            !managed.has(presence.piSessionId)
+            ? [presence.piSessionId]
+            : [];
+        }
+        if (!savedId) {
+          const assignmentPath =
+            operation.action === "resume" ? currentAssignment?.piSessionFile : undefined;
+          if (
+            assignmentPath &&
+            matchesExpectedSession(agent.agent_session, { id, path: assignmentPath })
+          )
+            return [];
+          throw new Error("Branch workspace contains an unverified live Pi session.");
+        }
+        if (managed.has(savedId) || savedId === id) return [];
+        const state = readLeadCoordinationState(supervisionRuntime(), savedId);
+        return state && (state.role ?? "lead") === "lead" ? [savedId] : [];
       });
       if (leads.length > 1)
         throw new Error(
@@ -3517,7 +3575,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         );
       if (leads.length)
         throw new Error(
-          `Branch ${branch} already has live Lead session ${herdrSessionId(leads[0])}. Coordinate with that Lead or close it before starting managed work on this branch.`,
+          `Branch ${branch} already has live Lead session ${leads[0]}. Coordinate with that Lead or close it before starting managed work on this branch.`,
         );
       return inventory;
     };
@@ -4355,7 +4413,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       let rediscovered: any;
       let rediscoveredSessionFile: string | undefined;
       while (Date.now() < deadline) {
-        const exact = (await liveLead(ctx, assignment.id)).filter(
+        const exact = (await liveLead(ctx, assignment.id, undefined, "activation")).filter(
           (candidate: any) =>
             candidate.workspace_id === workspaceId &&
             candidate.pane_id === paneId &&
@@ -4363,7 +4421,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         );
         if (exact.length > 1)
           throw new Error("Lead identity became ambiguous during project activation");
-        if (exact.length === 1) {
+        // Startup completion retains its existing persisted/native-ID proof.
+        // Presence can make the session discoverable before this operation settles.
+        if (exact.length === 1 && herdrSessionId(exact[0]) === assignment.id) {
           if (name !== MANAGED_LEAD_DEFINITION_NAME) {
             const path = supervisedSessionFile(exact[0], assignment.id);
             if (
@@ -4976,7 +5036,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       candidate.paneId === expected.paneId &&
       candidate.workspaceId === expected.workspaceId &&
       candidate.tabId === expected.tabId &&
-      candidate.instanceId === expected.instanceId;
+      candidate.instanceId === expected.instanceId &&
+      candidate.expectedSessionPath === expected.expectedSessionPath &&
+      (candidate.role !== "lead" ||
+        expected.role !== "lead" ||
+        candidate.presenceClaimId === expected.presenceClaimId);
     const sameLeadTarget = (candidate: typeof lead, expected: typeof lead): boolean =>
       sameLeadIdentity(candidate, expected);
     const sameRelationship = (candidate: typeof lead, expected: typeof lead): boolean =>
@@ -4993,20 +5057,35 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           workspaceId: lead.workspaceId,
           paneId: lead.paneId,
           piSessionId: reportSession(lead),
+          piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
         },
         signal,
         (agent) => {
+          const id = reportSession(lead);
+          const state = readLeadCoordinationState(supervisionRuntime(), id);
+          if (
+            state?.piSessionId !== id ||
+            state.instanceId !== lead.instanceId ||
+            (state.role ?? "lead") !== lead.role
+          )
+            return false;
+          const observation = {
+            piSessionId: id,
+            piSessionFile: lead.expectedSessionPath ?? lead.piSessionFile,
+            paneId: lead.paneId,
+            tabId: lead.tabId,
+            workspaceId: lead.workspaceId,
+          };
+          if (!isPiAgent(agent) || !matchesCoordinatorObservation(agent, observation)) return false;
+          if (lead.role !== "lead" || !lead.presenceClaimId) return true;
+          const presence = readPeerLeadRecord(peerRuntime(), id);
           return (
-            isPiAgent(agent) &&
-            herdrSessionId(agent) === reportSession(lead) &&
-            agent.pane_id === lead.paneId &&
-            agent.tab_id === lead.tabId &&
-            (() => {
-              const state = readLeadCoordinationState(supervisionRuntime(), reportSession(lead));
-              return (
-                state?.piSessionId === reportSession(lead) && state.instanceId === lead.instanceId
-              );
-            })()
+            !!presence &&
+            presence.claim.id === lead.presenceClaimId &&
+            presence.socket === process.env.HERDR_SOCKET_PATH &&
+            presence.instanceId === state.instanceId &&
+            presence.expectedSessionPath === lead.expectedSessionPath &&
+            !!coordinatorPresenceState(presence)
           );
         },
       );

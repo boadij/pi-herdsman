@@ -40,6 +40,7 @@ import {
   type RequiredEvidence,
   type ResultBinding,
 } from "./storage.ts";
+import { readPiSessionHeaderId } from "./herdr.ts";
 import { isRuntimeBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import type { ExtensionActions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -341,7 +342,7 @@ export function canMessagePeer(a: PeerContext, b: PeerContext): boolean {
 }
 
 export function isRemoteOrdinaryLead(
-  peer: PeerLeadRecord,
+  peer: CoordinatorPresence,
   assignments: Map<string, GlobalProjectAssignment[]>,
 ): boolean {
   return (
@@ -1669,12 +1670,14 @@ export type PeerRuntime = SupervisionRuntime & {
   peers: string;
 };
 
-export type PeerRecord = Readonly<{
+export type CoordinatorPresence = Readonly<{
   version: 2;
   build?: RuntimeBuild;
   role?: PeerRole;
   sessionKind: "ordinary" | "managed";
   piSessionId: string;
+  instanceId: string;
+  expectedSessionPath?: string;
   paneId: string;
   tabId: string;
   workspaceId: string;
@@ -1688,9 +1691,9 @@ export type PeerRecord = Readonly<{
   claim: ProcessLockClaim;
   updatedAt: number;
 }>;
-export type PeerLeadRecord = PeerRecord;
 
-const PEER_LEAD_RECORD_MAX_BYTES = 4096;
+// Leave room for a full native path and JSON escaping without truncating identity.
+const PEER_LEAD_RECORD_MAX_BYTES = 32 * 1024;
 
 export function peerRuntime(_socket?: string): PeerRuntime {
   const root = join(herdsmanDataRoot(), "runtime", "peers-v2");
@@ -1731,7 +1734,7 @@ export function peerLeadLockPath(runtime: PeerRuntime, piSessionId: string): str
   return `${peerLeadRecordPath(runtime, piSessionId)}.lock`;
 }
 
-function validPeerLeadRecord(value: unknown): value is PeerLeadRecord {
+function validPeerLeadRecord(value: unknown): value is CoordinatorPresence {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   const metadata = ["name", "cwd", "repo", "branch", "workspaceLabel"];
@@ -1743,6 +1746,8 @@ function validPeerLeadRecord(value: unknown): value is PeerLeadRecord {
         "role",
         "sessionKind",
         "piSessionId",
+        "instanceId",
+        "expectedSessionPath",
         "paneId",
         "tabId",
         "workspaceId",
@@ -1768,6 +1773,13 @@ function validPeerLeadRecord(value: unknown): value is PeerLeadRecord {
     (record.role === undefined || record.role === "lead" || record.role === "manager") &&
     (record.sessionKind === "ordinary" || record.sessionKind === "managed") &&
     validSession(record.piSessionId) &&
+    typeof record.instanceId === "string" &&
+    UUID.test(record.instanceId) &&
+    (record.expectedSessionPath === undefined ||
+      (typeof record.expectedSessionPath === "string" &&
+        record.expectedSessionPath.length <= 4096 &&
+        !record.expectedSessionPath.includes("\0") &&
+        isAbsolute(record.expectedSessionPath))) &&
     validNativeIdentity(record.paneId) &&
     validNativeIdentity(record.tabId) &&
     validNativeIdentity(record.workspaceId) &&
@@ -1792,13 +1804,18 @@ function livePeerClaim(runtime: PeerRuntime, piSessionId: string): ProcessLockCl
   return readLiveProcessLock(peerLeadLockPath(runtime, piSessionId));
 }
 
-export function samePeerLeadRecord(actual: PeerLeadRecord, expected: PeerLeadRecord): boolean {
+export function samePeerLeadRecord(
+  actual: CoordinatorPresence,
+  expected: CoordinatorPresence,
+): boolean {
   return (
     actual.version === expected.version &&
     sameRuntimeBuildEvidence(actual.build, expected.build) &&
     actual.sessionKind === expected.sessionKind &&
     (actual.role ?? "lead") === (expected.role ?? "lead") &&
     actual.piSessionId === expected.piSessionId &&
+    actual.instanceId === expected.instanceId &&
+    actual.expectedSessionPath === expected.expectedSessionPath &&
     actual.paneId === expected.paneId &&
     actual.tabId === expected.tabId &&
     actual.workspaceId === expected.workspaceId &&
@@ -1815,9 +1832,13 @@ export function samePeerLeadRecord(actual: PeerLeadRecord, expected: PeerLeadRec
   );
 }
 
-export function samePeerLeadGeneration(actual: PeerLeadRecord, expected: PeerLeadRecord): boolean {
+export function samePeerLeadGeneration(
+  actual: CoordinatorPresence,
+  expected: CoordinatorPresence,
+): boolean {
   return (
     actual.piSessionId === expected.piSessionId &&
+    actual.instanceId === expected.instanceId &&
     sameRuntimeBuildEvidence(actual.build, expected.build) &&
     actual.claim.pid === expected.claim.pid &&
     actual.claim.id === expected.claim.id
@@ -1825,13 +1846,19 @@ export function samePeerLeadGeneration(actual: PeerLeadRecord, expected: PeerLea
 }
 
 /** Authorization provenance, excluding presentation metadata. */
-export function samePeerLeadAuthority(actual: PeerLeadRecord, expected: PeerLeadRecord): boolean {
+export function samePeerLeadAuthority(
+  actual: CoordinatorPresence,
+  expected: CoordinatorPresence,
+): boolean {
   return (
     samePeerLeadGeneration(actual, expected) &&
     actual.sessionKind === expected.sessionKind &&
     (actual.role ?? "lead") === (expected.role ?? "lead") &&
     actual.socket === expected.socket &&
     actual.workspaceId === expected.workspaceId &&
+    actual.paneId === expected.paneId &&
+    actual.tabId === expected.tabId &&
+    actual.expectedSessionPath === expected.expectedSessionPath &&
     isDeepStrictEqual(actual.group, expected.group)
   );
 }
@@ -1839,7 +1866,7 @@ export function samePeerLeadAuthority(actual: PeerLeadRecord, expected: PeerLead
 export function readPeerLeadRecord(
   runtime: PeerRuntime,
   piSessionId: string,
-): PeerLeadRecord | undefined {
+): CoordinatorPresence | undefined {
   const path = peerLeadRecordPath(runtime, piSessionId);
   let value: unknown;
   try {
@@ -1859,7 +1886,7 @@ export function readPeerLeadRecord(
   return value;
 }
 
-export function writePeerLeadRecord(runtime: PeerRuntime, record: PeerLeadRecord): string {
+export function writePeerLeadRecord(runtime: PeerRuntime, record: CoordinatorPresence): string {
   if (!record.build) throw new Error("Peer lead build identity is required");
   if (!validPeerLeadRecord(record)) throw new Error("Invalid peer lead record");
   const live = livePeerClaim(runtime, record.piSessionId);
@@ -1876,7 +1903,7 @@ export function writePeerLeadRecord(runtime: PeerRuntime, record: PeerLeadRecord
 export function removePeerLeadRecord(
   runtime: PeerRuntime,
   piSessionId: string,
-  expected?: PeerLeadRecord,
+  expected?: CoordinatorPresence,
 ): void {
   const path = peerLeadRecordPath(runtime, piSessionId);
   try {
@@ -1891,7 +1918,7 @@ export function removePeerLeadRecord(
   }
 }
 
-export function listPeerLeadRecords(runtime: PeerRuntime = peerRuntime()): PeerLeadRecord[] {
+export function listPeerLeadRecords(runtime: PeerRuntime = peerRuntime()): CoordinatorPresence[] {
   let entries: string[];
   try {
     entries = readdirSync(runtime.peers);
@@ -1916,6 +1943,49 @@ export function listPeerLeadRecords(runtime: PeerRuntime = peerRuntime()): PeerL
         return [];
       }
     });
+}
+
+export function coordinatorPlacementKey(presence: CoordinatorPresence): string {
+  return JSON.stringify([presence.socket, presence.workspaceId, presence.tabId, presence.paneId]);
+}
+
+/** Count all live claims, including records whose current role or state cannot be proven. */
+export function uniqueCoordinatorPlacements(
+  presences: CoordinatorPresence[],
+): CoordinatorPresence[] {
+  const counts = new Map<string, number>();
+  for (const presence of presences) {
+    const key = coordinatorPlacementKey(presence);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return presences.filter((presence) => counts.get(coordinatorPlacementKey(presence)) === 1);
+}
+
+/** The claim is checked by the registry reader; the state binds its published role and generation. */
+export function coordinatorPresenceState(
+  presence: CoordinatorPresence,
+): CoordinatorState | undefined {
+  const state = readLeadCoordinationState(
+    supervisionRuntime(presence.socket),
+    presence.piSessionId,
+  );
+  return state?.instanceId === presence.instanceId &&
+    (state.role ?? "lead") === (presence.role ?? "lead") &&
+    isRuntimeBuild(state.build) &&
+    sameRuntimeBuildEvidence(state.build, presence.build)
+    ? state
+    : undefined;
+}
+
+export function hasCurrentCoordinatorPresence(presence: CoordinatorPresence): boolean {
+  try {
+    if (!coordinatorPresenceState(presence)) return false;
+    const savedId =
+      presence.expectedSessionPath && readPiSessionHeaderId(presence.expectedSessionPath);
+    return !savedId || savedId === presence.piSessionId;
+  } catch {
+    return false;
+  }
 }
 
 function validDescriptor(value: unknown): value is ChiefDescriptor {
@@ -4072,6 +4142,9 @@ export function supervisorStateMessage(
 }
 
 export type SupervisedLead = {
+  /** Internal: native identity, not evidence of a saved transcript. */
+  expectedSessionPath?: string;
+  presenceClaimId?: string;
   relationship?: "assigned" | "supervised";
   lead: string;
   branch?: string;
@@ -4103,6 +4176,8 @@ export function staffToolName(action: "inspect" | "transcript" | "message"): str
 }
 /** Chief can act on these Managers only; nested Leads are observational. */
 export type SupervisedManager = {
+  /** Internal: native identity, not evidence of a saved transcript. */
+  expectedSessionPath?: string;
   session: string;
   /** Internal: path to a non-empty persisted session candidate. */
   piSessionFile?: string;
@@ -4118,6 +4193,8 @@ export type SupervisedManager = {
   incompatibleLeadCount?: number;
   leads: Array<{
     session: string;
+    expectedSessionPath?: string;
+    presenceClaimId?: string;
     instanceId?: string;
     paneId?: string;
     tabId?: string;
@@ -4284,6 +4361,9 @@ export type RuntimeState =
   | "unknown"
   | "lost";
 export type LiveAgent = {
+  /** Internal: native identity, not evidence of a saved transcript. */
+  expectedSessionPath?: string;
+  presenceClaimId?: string;
   sessionId: string;
   /** Internal: path to a non-empty persisted session candidate. */
   piSessionFile?: string;
@@ -4545,6 +4625,8 @@ export function projectSupervision(options: {
     const contextPercent = metadataInteger(agent.tokens, "pi_herdsman_context_percent");
     leads.push({
       lead: agent.sessionId,
+      ...(agent.expectedSessionPath ? { expectedSessionPath: agent.expectedSessionPath } : {}),
+      ...(agent.presenceClaimId ? { presenceClaimId: agent.presenceClaimId } : {}),
       ...(herdRunStartedAt !== undefined ? { herdRunStartedAt } : {}),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       instanceId: state.instanceId,

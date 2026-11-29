@@ -34,6 +34,7 @@ import {
   listCoordinationMessagePaths,
   invalidateLeadCoordinationState,
   readPeerLeadRecord,
+  listPeerLeadRecords,
   removePeerLeadRecord,
   removeProjectAssignment,
   removeProjectMessage,
@@ -49,7 +50,7 @@ import {
   writeLeadCoordinationState,
   peerLeadLockPath,
   peerRuntime,
-  writePeerLeadRecord,
+  writePeerLeadRecord as writePresence,
   writeProjectAssignment,
 } from "./supervision.ts";
 import type { AskRecord, RequestRecord } from "./mailbox.ts";
@@ -95,6 +96,18 @@ import { parseHerdrVersion } from "./herdr.ts";
 import { supervisorMessageDiagnostics } from "../scripts/smoke.mjs";
 
 const { AUTHORITY_GUIDANCE, WORK_CONTINUATION_GUIDANCE } = await import("./agent-controller.ts");
+
+const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
+  writeLeadCoordinationState(supervisionRuntime(presence.socket), {
+    version: 1,
+    piSessionId: presence.piSessionId,
+    instanceId: presence.instanceId,
+    role: presence.role ?? "lead",
+    build: presence.build,
+    updatedAt: presence.updatedAt,
+  });
+  return writePresence(runtime, presence);
+};
 
 test("hierarchy traversal stops every child first and preserves owner on failure", async () => {
   // Load through the module graph initialized by support.ts after installing mocks.
@@ -1545,7 +1558,22 @@ test("managed agents receive no peer tool and Chiefs expose only staff actively"
   }
 });
 
-test("list peers and message use global peer presence, not caller inventory", async () => {
+function peerAgentList(runtime: ReturnType<typeof peerRuntime>, duplicate?: string) {
+  const agents = listPeerLeadRecords(runtime).flatMap((presence) => {
+    const agent = {
+      agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: presence.piSessionId },
+      workspace_id: presence.workspaceId,
+      tab_id: presence.tabId,
+      pane_id: presence.paneId,
+    };
+    return duplicate === presence.piSessionId
+      ? [agent, { ...agent, pane_id: "conflicting-pane" }]
+      : [agent];
+  });
+  return { stdout: JSON.stringify({ id: AGENT_ID, result: { agents } }), stderr: "", code: 0 };
+}
+
+test("list peers and message verify same-socket peer presence against inventory", async () => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "lead-a-pane";
   process.env.HERDR_TAB_ID = "lead-a-tab";
@@ -1579,6 +1607,7 @@ test("list peers and message use global peer presence, not caller inventory", as
     const record = {
       version: 2 as const,
       build: HERDSMAN_BUILD,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: sessionId,
       paneId,
@@ -1606,24 +1635,27 @@ test("list peers and message use global peer presence, not caller inventory", as
   const unenrichedTarget = claim(unenrichedTargetId, "lead-c-pane", "lead-c-tab");
   const unverifiedTarget = claim(unverifiedTargetId, "lead-d-pane", "lead-d-tab");
   writePeerLeadRecord(runtime, { ...unverifiedTarget.record, group: null });
+  let duplicate: string | undefined;
   const pi = fakePi({
     entries: [resultEntry],
     exec: (_command, args) =>
       args[0] === "worktree" && args[1] === "list"
         ? peerTopology()
-        : isAgentList(args) || isApiSnapshot(args)
-          ? {
-              stdout: JSON.stringify({
-                id: AGENT_ID,
-                result: {
-                  agents: [],
-                  snapshot: { agents: [], panes: [], workspaces: [] },
-                },
-              }),
-              stderr: "",
-              code: 0,
-            }
-          : { stdout: "{}", stderr: "", code: 0 },
+        : isAgentList(args)
+          ? peerAgentList(runtime, duplicate)
+          : isApiSnapshot(args)
+            ? {
+                stdout: JSON.stringify({
+                  id: AGENT_ID,
+                  result: {
+                    agents: [],
+                    snapshot: { agents: [], panes: [], workspaces: [] },
+                  },
+                }),
+                stderr: "",
+                code: 0,
+              }
+            : { stdout: "{}", stderr: "", code: 0 },
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(pi.entries) as any;
@@ -1738,6 +1770,26 @@ test("list peers and message use global peer presence, not caller inventory", as
         true,
       );
     }
+    duplicate = targetId;
+    const ambiguous = await peerList.execute("list", {}, undefined, undefined, context);
+    assert.ok(!JSON.stringify(ambiguous.details).includes(coordinatorTarget("lead", targetId)));
+    for (duplicate of [targetId, senderId]) {
+      await assert.rejects(
+        peerMessage.execute(
+          "message",
+          {
+            target: coordinatorTarget("lead", targetId),
+            message: "Do not queue ambiguous peers",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
+        /changed before the message was queued/,
+      );
+      assert.deepEqual(listCoordinationMessagePaths(runtime, targetId), []);
+    }
+    duplicate = undefined;
     // Ordinary peers do not need a worktree group; the exact ID is still
     // authorized only after the complete global no-assignment proof.
     writePeerLeadRecord(runtime, {
@@ -1850,6 +1902,8 @@ test("Lead startup publishes minimal peer presence before provenance resolves", 
       "build",
       "claim",
       "cwd",
+      "expectedSessionPath",
+      "instanceId",
       "paneId",
       "piSessionId",
       "role",
@@ -2129,6 +2183,7 @@ test("peer publication rejects sender and target generation replacement during a
     const record = {
       version: 2 as const,
       build: HERDSMAN_BUILD,
+      instanceId: randomUUID(),
       sessionKind,
       piSessionId: sessionId,
       paneId,
@@ -2144,6 +2199,7 @@ test("peer publication rejects sender and target generation replacement during a
   };
   const pi = fakePi({
     exec: (_command, args) => {
+      if (isAgentList(args)) return peerAgentList(runtime);
       if (args[0] === "worktree" && args[1] === "list") {
         if (rewriteTargetDuringTopology) {
           rewriteTargetDuringTopology = false;
@@ -2269,6 +2325,7 @@ test("peer publication rejects sender and target generation replacement during a
       // Managed target identity must agree with the exact assignment under test.
       writePeerLeadRecord(runtime, {
         ...target.record,
+        instanceId: randomUUID(),
         sessionKind: "managed",
       });
       process.env.HERDR_WORKSPACE_ID = WORKSPACE;
@@ -2351,6 +2408,7 @@ test("peer publication tolerates sender and target presentation enrichment durin
     const record = {
       version: 2 as const,
       build: HERDSMAN_BUILD,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: sessionId,
       paneId,
@@ -2371,9 +2429,11 @@ test("peer publication tolerates sender and target presentation enrichment durin
   };
   const pi = fakePi({
     exec: (_command, args) =>
-      args[0] === "worktree" && args[1] === "list"
-        ? peerTopology()
-        : { stdout: "{}", stderr: "", code: 0 },
+      isAgentList(args)
+        ? peerAgentList(runtime)
+        : args[0] === "worktree" && args[1] === "list"
+          ? peerTopology()
+          : { stdout: "{}", stderr: "", code: 0 },
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(pi.entries) as any;
@@ -2527,6 +2587,7 @@ test("stale peer publication cannot replace a same-session lifecycle generation"
     const replacement = {
       version: 2 as const,
       build: HERDSMAN_BUILD,
+      instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: sessionId,
       paneId: "replacement-pane",
@@ -2938,12 +2999,8 @@ test("read staff transcript advertises persisted candidates and revalidates the 
       },
     },
   ];
-  writeFileSync(
-    leadPath,
-    transcriptEntries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    "utf8",
-  );
   nativeSessions.set(leadPath, { id: leadId, path: leadPath, entries: [] });
+  let duplicateLead = false;
   let leadAgent: any = {
     agent_session: {
       source: "herdr:pi",
@@ -2958,15 +3015,18 @@ test("read staff transcript advertises persisted candidates and revalidates the 
     agent_status: "idle",
   };
   const leadPeerRuntime = peerRuntime();
+  const leadInstance = randomUUID();
   const leadPeerLease = acquireProcessLock(peerLeadLockPath(leadPeerRuntime, leadId), {
     name: "Lead peer presence",
   });
   writePeerLeadRecord(leadPeerRuntime, {
     version: 2,
     build: HERDSMAN_BUILD,
+    instanceId: leadInstance,
     sessionKind: "ordinary",
     role: "lead",
     piSessionId: leadId,
+    expectedSessionPath: leadPath,
     paneId: leadAgent.pane_id,
     tabId: leadAgent.tab_id,
     workspaceId: leadAgent.workspace_id,
@@ -3019,7 +3079,11 @@ test("read staff transcript advertises persisted candidates and revalidates the 
           result: {
             snapshot: {
               workspaces: [],
-              agents: [leadAgent, chiefAgent],
+              agents: [
+                leadAgent,
+                chiefAgent,
+                ...(duplicateLead ? [{ ...leadAgent, pane_id: "conflicting-pane" }] : []),
+              ],
               panes: [leadAgent, chiefAgent],
             },
           },
@@ -3062,10 +3126,12 @@ test("read staff transcript advertises persisted candidates and revalidates the 
   writeLeadCoordinationState(supervisionRuntime(), {
     version: 1,
     build: HERDSMAN_BUILD,
-    instanceId: randomUUID(),
+    instanceId: leadInstance,
     piSessionId: leadId,
     updatedAt: Date.now(),
   });
+  const { updateConfig } = await import("./config.ts");
+  updateConfig("peerCommunicationEnabled", false);
   registerExtension!(pi.pi as never);
   try {
     await pi.events.get("session_start")![0](undefined, context);
@@ -3074,6 +3140,25 @@ test("read staff transcript advertises persisted candidates and revalidates the 
     assert.ok(listTool);
     assert.ok(tool);
 
+    const fresh = await listTool.execute("list", {}, undefined, undefined, context);
+    assertToolResult(fresh);
+    assert.ok(Array.isArray(fresh.details?.reports));
+    const freshLead = fresh.details.reports[0];
+    assert.equal(freshLead.target, coordinatorTarget("lead", leadId));
+    assert.deepEqual(freshLead.available_tools, ["inspect_staff", "message_staff"]);
+    assert.equal(realFs.existsSync(leadPath), false);
+
+    // A second observation of the same native identity is ambiguous even in another pane.
+    duplicateLead = true;
+    const conflict = await listTool.execute("list", {}, undefined, undefined, context);
+    assert.deepEqual(conflict.details?.reports, []);
+    duplicateLead = false;
+
+    writeFileSync(
+      leadPath,
+      transcriptEntries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+      "utf8",
+    );
     const { SessionManager: observedSessionManager } =
       await import("@earendil-works/pi-coding-agent");
     const observedManager = observedSessionManager as any;
@@ -3094,7 +3179,7 @@ test("read staff transcript advertises persisted candidates and revalidates the 
     assert.ok(listed.details?.reports);
     const listedLead = (listed.details.reports as any[])[0];
     assert.ok(listedLead);
-    assert.equal(listedLead.target, coordinatorTarget("lead", leadId));
+    assert.equal(listedLead.target, freshLead.target);
     assert.equal(listedLead.role, "lead");
     assert.equal("lead" in listedLead, false);
     assert.deepEqual(
@@ -3147,14 +3232,10 @@ test("read staff transcript advertises persisted candidates and revalidates the 
       const mismatched = await listTool.execute("list", {}, undefined, undefined, context);
       assertToolResult(mismatched);
       assert.ok(mismatched.details?.reports);
-      const mismatchedLead = (mismatched.details.reports as any[]).find(
-        (report) => report.target === listedLead.target,
-      );
-      assert.ok(mismatchedLead);
-      assert.ok(mismatchedLead.available_tools.includes("read_staff_transcript"));
+      assert.deepEqual(mismatched.details.reports, []);
       await assert.rejects(
         tool.execute("transcript", { target: listedLead.target }, undefined, undefined, context),
-        /Persisted Pi session is missing a matching current session header/,
+        /Staff target was not found or is no longer eligible/,
       );
     } finally {
       leadAgent.agent_session = originalSession;
