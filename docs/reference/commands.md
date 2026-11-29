@@ -36,9 +36,6 @@ command; use Tab to complete a command before supplying arguments.
 This flat palette is an expert-access path, not a replacement for progressive
 discovery. New users should start with `/herdsman`.
 
-The former `/agents` alias and space-separated subcommand dispatch are not
-registered; fixed actions use hyphenated command names.
-
 `/herdsman` opens the native Pi menu titled with the loaded Pi Herdsman version
 and the first 12 characters of its SHA-256 fingerprint. Ordinary Leads see six
 destinations: `Lead mode`, `Agents & definitions`, `Project management`,
@@ -388,8 +385,8 @@ leave Manager mode suspended rather than grant Manager tools.
 and is refused only when a Lead is waiting for this Manager's answer or the
 Manager's own ask to Chief remains pending; otherwise it
 clears only the matching session's recovery reference, relinquishes the
-lease, and restores the exact Lead tool baseline, including
-`agent`, and Lead instruction profile. Invoking `/manager` while already active
+lease, and restores the saved ordinary Lead tool baseline and instruction
+profile. Invoking `/manager` while already active
 opens the overview without refreshing the profile or waiting for the current
 turn to become idle. `/manager-refresh` revalidates and applies the active
 Manager definition after the current turn becomes idle; a failed refresh keeps

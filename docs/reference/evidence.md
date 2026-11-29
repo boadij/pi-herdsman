@@ -145,7 +145,7 @@ Pi Herdsman has two text-file mechanisms with different purposes:
 
 - `files` supplies evidence to the coordination operations that accept it:
   `delegate_agent`, `resume_agent`, `steer_agent`, `interrupt_agent`,
-  `reply_agent`, `delegate_work`, `message_staff`,
+  `reply_agent`, `delegate_work`, `resume_work`, `message_staff`,
   `message_manager`, `message_chief`, `message_peer`, `notify_owner`, and `await_owner`.
 - whole-line body `@file` references put definition-owned text into the agent
   system prompt when a new agent generation is built.
@@ -237,7 +237,7 @@ physical path attribute, and observed byte size. File content remains raw text. 
 markup frames evidence for the model and is not a security boundary.
 
 `files` is supported by `delegate_agent`, `resume_agent`, `steer_agent`,
-`interrupt_agent`, `reply_agent`, `delegate_work`, `message_staff`,
+`interrupt_agent`, `reply_agent`, `delegate_work`, `resume_work`, `message_staff`,
 `message_manager`, `message_chief`, `message_peer`, `notify_owner`, and `await_owner`. For controller actions,
 relative paths resolve from the calling controller's cwd; for `await_owner`, they
 resolve from the managed agent's cwd. Accepted ordinary filesystem paths retain

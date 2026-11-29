@@ -48,29 +48,6 @@ Use `/herdsman` to discover controls. See [Getting started](docs/getting-started
 for prerequisites and model login, [Recovery](docs/guides/recovery.md) for
 troubleshooting, or [Container deployment](docs/guides/container-deployment.md) for Docker Compose.
 
-## Emergent agentic workflows
-
-**Define the boundaries, not the workflow.**
-
-Fixed agent pipelines prescribe the next handoff. Pi Herdsman instead lets models
-decide how to split work, delegate to permitted Agents or Leads, and sequence or
-parallelize tasks as results arrive. The execution path emerges at runtime,
-while Herdsman enforces delegation permissions, ownership, project assignments,
-and supervision.
-
-Specialize Agents by responsibility and compose their execution capabilities
-through models, instructions, tools, and Pi extensions. Reuse shared expertise
-as preloaded instructions or on-demand skills. Herdsman coordinates bounded
-work without owning domain-specific behavior. Bring your own definitions or
-workflows; see [Agent definitions](docs/guides/agent-definitions.md) and
-[Coordination](docs/concepts/coordination.md#emergent-workflows-explicit-boundaries).
-
-## Demo
-
-_Advanced orchestration: a live Manager → Lead → Agent workflow._
-
-[![Live demo](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
-
 ## What Pi Herdsman gives you
 
 - **Background Agents.** Delegate bounded work without blocking your conversation.
@@ -111,6 +88,29 @@ Start with [Working with Agents](docs/guides/working-with-agents.md) for ordinar
 Use [Project orchestration](docs/guides/project-orchestration.md) for branch-based work or
 [Chief supervision](docs/guides/chief-supervision.md) for multiple projects.
 [Coordination](docs/concepts/coordination.md) explains the authority boundaries.
+
+## Emergent agentic workflows
+
+**Define the boundaries, not the workflow.**
+
+Fixed agent pipelines prescribe the next handoff. Pi Herdsman instead lets models
+decide how to split work, delegate to permitted Agents or Leads, and sequence or
+parallelize tasks as results arrive. The execution path emerges at runtime,
+while Herdsman enforces delegation permissions, ownership, project assignments,
+and supervision.
+
+Specialize Agents by responsibility and compose their execution capabilities
+through models, instructions, tools, and Pi extensions. Reuse shared expertise
+as preloaded instructions or on-demand skills. Herdsman coordinates bounded
+work without owning domain-specific behavior. Bring your own definitions or
+workflows; see [Agent definitions](docs/guides/agent-definitions.md) and
+[Coordination](docs/concepts/coordination.md#emergent-workflows-explicit-boundaries).
+
+## Demo
+
+_Advanced orchestration: a live Manager → Lead → Agent workflow._
+
+[![Live demo](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
 ## Project status & roadmap
 
