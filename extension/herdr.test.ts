@@ -23,6 +23,7 @@ import {
   listHerdrAgents,
   listAllHerdrAgents,
   herdrSessionSnapshot,
+  coordinatorLaunchPaneAbsent,
   worktreeGroupScope,
   worktreeGroupScopeFromTopology,
   localRepositoryScope,
@@ -279,6 +280,66 @@ test("lists all Herdr agents without changing the current-workspace view", async
   } finally {
     if (previous === undefined) delete environment.HERDR_WORKSPACE_ID;
     else environment.HERDR_WORKSPACE_ID = previous;
+  }
+});
+
+test("Coordinator pane absence requires ruling out the same Pi session at other paths", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "coordinator-absence-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = {
+    workspaceId: "old-workspace",
+    paneId: "old-pane",
+    sessionId: randomUUID(),
+    sessionFile: join(dir, "exact.jsonl"),
+  };
+  const header = (id: string) => JSON.stringify({ type: "session", id }) + "\n";
+  writeFileSync(target.sessionFile, header(target.sessionId));
+  const observedPath = join(dir, "other.jsonl");
+  const otherId = randomUUID();
+  for (const [name, content, absent] of [
+    ["copied UUID", header(target.sessionId), false],
+    ["different UUID", header(otherId), true],
+    ["empty header", "", false],
+    ["invalid header", "not JSON", false],
+    ["missing file", undefined, false],
+  ] as const) {
+    await t.test(name, async () => {
+      if (content === undefined) unlinkSync(observedPath);
+      else writeFileSync(observedPath, content);
+      const agent_session = { source: "herdr:pi", agent: "pi", kind: "path", value: observedPath };
+      const pi = {
+        exec: async (_command: string, args: string[]) => {
+          if (args.join(" ") === "pane process-info --pane old-pane")
+            return {
+              code: 1,
+              stdout: "",
+              stderr: JSON.stringify({
+                error: { code: "pane_not_found", message: "Pane is absent" },
+              }),
+            };
+          assert.deepEqual(args, ["api", "snapshot"]);
+          return {
+            code: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              id: 1,
+              result: {
+                snapshot: {
+                  panes: [{ pane_id: "other-pane", agent_session }],
+                  agents: [],
+                  workspaces: [],
+                },
+              },
+            }),
+          };
+        },
+      } as any;
+      assert.equal(
+        matchesExpectedSession(agent_session, { id: target.sessionId, path: target.sessionFile }),
+        false,
+      );
+      assert.equal(await coordinatorLaunchPaneAbsent(pi, { cwd: dir } as any, target), absent);
+    });
   }
 });
 

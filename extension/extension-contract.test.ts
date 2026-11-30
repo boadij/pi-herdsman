@@ -52,6 +52,9 @@ import {
   peerRuntime,
   writePeerLeadRecord as writePresence,
   writeProjectAssignment,
+  readCoordinatorStartAttempt,
+  writeCoordinatorStartAttempt,
+  settleCoordinatorStartAttempt,
 } from "./supervision.ts";
 import type { AskRecord, RequestRecord } from "./mailbox.ts";
 import support, {
@@ -94,6 +97,13 @@ import support, {
 } from "./support.ts";
 import { parseHerdrVersion } from "./herdr.ts";
 import { supervisorMessageDiagnostics } from "../scripts/smoke.mjs";
+
+const {
+  coordinatorLaunchConfiguration,
+  EXPECTED_COORDINATOR_LAUNCH_ENV,
+  FLEXIBLE_LEAD_DEFINITION_NAME,
+  resolveDefinition,
+} = await import("./agent-definitions.ts");
 
 const { AUTHORITY_GUIDANCE, WORK_CONTINUATION_GUIDANCE } = await import("./agent-controller.ts");
 
@@ -6730,6 +6740,152 @@ test("delegating agents do not receive Manager supervisor projections", async ()
     delete process.env.HERDR_PANE_ID;
     delete process.env.HERDR_SOCKET_PATH;
     resetAgentMailbox(mailbox);
+  }
+});
+
+test("supervised Coordinator defers startup, then publishes only with exact launch proof", async (t) => {
+  for (const scenario of [
+    "stale launch ID",
+    "wrong terminal",
+    "cancelled",
+    "execution failure",
+    "ready",
+  ]) {
+    await t.test(scenario, async () => {
+      setLeadEnvironment();
+      const launchEnv = "PI_HERDSMAN_COORDINATOR_LAUNCH_ID";
+      const paneId = "coordinator-pane";
+      const tabId = "coordinator-tab";
+      const terminalId = "coordinator-terminal";
+      const sessionId = randomUUID();
+      const sessionFile = join(testTmpRoot, `${sessionId}.jsonl`);
+      const launchId = randomUUID();
+      process.env[launchEnv] = scenario === "stale launch ID" ? randomUUID() : launchId;
+      process.env.HERDR_PANE_ID = paneId;
+      process.env.HERDR_TAB_ID = tabId;
+      writeFileSync(
+        sessionFile,
+        `${JSON.stringify({ type: "session", id: sessionId, cwd: "/tmp" })}
+`,
+      );
+      const entries: unknown[] = [];
+      const abort = new AbortController();
+      const context = { ...fakeContext(entries), signal: abort.signal };
+      context.sessionManager.getSessionId = () => sessionId;
+      context.sessionManager.getSessionFile = () => sessionFile;
+      if (scenario === "ready")
+        process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = coordinatorLaunchConfiguration(
+          resolveDefinition("lead", FLEXIBLE_LEAD_DEFINITION_NAME, { projectRoot: context.cwd }),
+          context.cwd,
+        );
+      const agent = {
+        name: "pi",
+        pane_id: paneId,
+        tab_id: tabId,
+        workspace_id: WORKSPACE,
+        cwd: context.cwd,
+        agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: sessionId },
+      };
+      const base = leadExec("coordinator", "idle", sessionId);
+      const admission = acquireCoordinatorAdmission();
+      let admissionReleased = false;
+      const runtime = supervisionRuntime();
+      const pi = fakePi({
+        entries,
+        exec: (command, args) => {
+          if (
+            scenario === "ready" &&
+            !admissionReleased &&
+            command === "herdr" &&
+            args[0] === "pane" &&
+            args[1] === "get" &&
+            readCoordinatorStartAttempt(runtime, sessionId)?.phase === "claimed"
+          ) {
+            assert.equal(
+              readLeadCoordinationState(runtime, sessionId)?.startupAttestation,
+              undefined,
+            );
+            // Parent timed out after claim; a verified child can still finish.
+            admission.release();
+            admissionReleased = true;
+          }
+          const result =
+            command !== "herdr"
+              ? undefined
+              : isAgentList(args)
+                ? { agents: [agent] }
+                : args[0] === "agent" && args[1] === "get"
+                  ? { agent }
+                  : args[0] === "pane" && args[1] === "get"
+                    ? {
+                        pane: {
+                          ...agent,
+                          terminal_id: scenario === "wrong terminal" ? "replacement" : terminalId,
+                        },
+                      }
+                    : undefined;
+          return result
+            ? { stdout: JSON.stringify({ id: AGENT_ID, result }), stderr: "", code: 0 }
+            : base(command, args);
+        },
+      });
+      try {
+        writeCoordinatorStartAttempt(runtime, {
+          version: 2,
+          phase: "pending",
+          role: "lead",
+          sessionId,
+          sessionFile,
+          launchId,
+          paneId,
+          tabId,
+          terminalId,
+          workspaceId: WORKSPACE,
+          checkoutPath: context.cwd,
+          createdAt: Date.now(),
+          admission: admission.claim,
+        });
+        registerExtension(pi.pi as never);
+        await pi.events.get("session_start")![0]({ reason: "startup" }, context);
+        assert.equal(entries.length, 0);
+        assert.equal(readCoordinatorStartAttempt(runtime, sessionId)?.phase, "pending");
+        assert.equal(readLeadCoordinationState(runtime, sessionId), undefined);
+        if (scenario === "cancelled") abort.abort();
+        await pi.events.get("resources_discover")![0]({}, context);
+        const attempt = readCoordinatorStartAttempt(runtime, sessionId);
+        assert.equal(
+          attempt?.phase,
+          scenario === "execution failure"
+            ? "failed"
+            : scenario === "ready"
+              ? "claimed"
+              : "pending",
+          JSON.stringify(entries),
+        );
+        if (attempt?.phase === "failed") assert.equal(attempt.failure.stage, "execution");
+        const state = readLeadCoordinationState(runtime, sessionId);
+        if (scenario === "ready") {
+          assert.equal(admissionReleased, true);
+          assert.equal(state?.startupAttestation?.launchId, launchId);
+          assert.equal(state?.startupAttestation?.generation, state?.instanceId);
+          assert.ok(attempt);
+          assert.equal(settleCoordinatorStartAttempt(runtime, attempt), true);
+          await pi.events.get("session_start")![0]({ reason: "reload" }, context);
+          const restored = readLeadCoordinationState(runtime, sessionId);
+          assert.notEqual(restored?.instanceId, state?.instanceId);
+          assert.equal(restored?.startupAttestation, undefined);
+        } else assert.equal(state, undefined);
+        assert.equal(pi.sentMessageCalls.length, 0);
+      } finally {
+        await pi.events.get("session_shutdown")?.[0]({}, context);
+        if (!admissionReleased) admission.release();
+        delete process.env[launchEnv];
+        delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
+        delete process.env.HERDR_PANE_ID;
+        delete process.env.HERDR_TAB_ID;
+        realFs.rmSync(sessionFile, { force: true });
+      }
+    });
   }
 });
 

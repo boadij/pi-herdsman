@@ -17,7 +17,11 @@ import { basename, dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import support, { PI_AGENT_ROOT, realFs } from "./support.ts";
-import { acquireProcessLock, ProcessLockOccupiedError } from "./lock.ts";
+import {
+  acquireCoordinatorAdmission,
+  acquireProcessLock,
+  ProcessLockOccupiedError,
+} from "./lock.ts";
 import { test } from "node:test";
 import { readPeerPolicy, updateConfig } from "./config.ts";
 const {
@@ -31,6 +35,14 @@ const {
   claimChiefLease,
   claimManagerLease,
   claimManagerStartupLock,
+  writeCoordinatorStartAttempt,
+  readCoordinatorStartAttempt,
+  getPendingCoordinatorStartAttempt,
+  claimCoordinatorStartAttempt,
+  reportCoordinatorStartupFailure,
+  settleCoordinatorStartAttempt,
+  listCoordinatorStartAttempts,
+  matchesStartupAttestation,
   writeManagerRecoveryReference,
   readManagerRecoveryReference,
   removeManagerRecoveryReference,
@@ -110,6 +122,7 @@ const {
 } = await import("./supervision.ts");
 import type {
   ChiefInboxDrainOptions,
+  CoordinatorStartAttempt,
   GlobalProjectAssignment,
   LiveAgent,
   LeadCoordinationState,
@@ -1469,6 +1482,226 @@ test("lead coordination state is strict, private, bounded, and atomic", () => {
   );
   writeFileSync(path, JSON.stringify({ ...value, piSessionId: "other" }));
   assert.throws(() => readLeadCoordinationState(runtime, "lead"), /Unable to read/);
+});
+
+test("Coordinator startup authorization is one-shot and exact; readiness matches only the claimed launch", (t) => {
+  const originalSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = socket();
+  t.after(() => {
+    if (originalSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = originalSocket;
+  });
+  const runtime = supervisionRuntime();
+  const admission = acquireCoordinatorAdmission();
+  try {
+    const attempt = {
+      version: 2,
+      sessionId: id(),
+      role: "lead",
+      checkoutPath: "/checkout",
+      workspaceId: "workspace",
+      tabId: "tab",
+      paneId: "pane",
+      terminalId: "terminal",
+      createdAt: Date.now(),
+      admission: admission.claim,
+      launchId: id(),
+      sessionFile: "/sessions/exact.jsonl",
+      phase: "pending",
+    } satisfies Extract<CoordinatorStartAttempt, { phase: "pending" }>;
+    const failure = { stage: "execution", message: "Execution profile invalid" } as const;
+    const ready = {
+      ...state(attempt.sessionId),
+      role: "lead" as const,
+    };
+    const attested = {
+      ...ready,
+      startupAttestation: {
+        kind: "model_restore" as const,
+        assignmentId: attempt.sessionId,
+        generation: ready.instanceId,
+        result: "verified" as const,
+        launchId: attempt.launchId,
+      },
+    };
+    for (const invalid of [
+      { ...attempt, launchId: attempt.sessionId },
+      { ...attempt, launchId: "not-a-uuid" },
+      { ...attempt, sessionFile: "/sessions/../exact.jsonl" },
+      { ...attempt, terminalId: "" },
+      { ...attempt, tabId: undefined },
+      { ...attempt, admission: undefined },
+      { ...attempt, failure },
+    ])
+      assert.throws(
+        () => writeCoordinatorStartAttempt(runtime, invalid as typeof attempt),
+        /Invalid pending/,
+      );
+
+    assert.equal(readCoordinatorStartAttempt(runtime, attempt.sessionId), undefined);
+    writeCoordinatorStartAttempt(runtime, { ...attempt, definition: undefined });
+    assert.throws(() => writeCoordinatorStartAttempt(runtime, attempt), /already exists/);
+    assert.deepEqual(getPendingCoordinatorStartAttempt(runtime, attempt.sessionId), attempt);
+    const changed = { ...attempt, terminalId: "other" };
+    assert.throws(() => claimCoordinatorStartAttempt(runtime, changed), /changed before claim/);
+    assert.throws(
+      () => reportCoordinatorStartupFailure(runtime, changed, failure),
+      /changed before failure/,
+    );
+    assert.throws(
+      () => settleCoordinatorStartAttempt(runtime, changed),
+      /changed before settlement/,
+    );
+
+    const claimed = claimCoordinatorStartAttempt(runtime, { ...attempt, definition: undefined });
+    assert.deepEqual(readCoordinatorStartAttempt(runtime, attempt.sessionId), claimed);
+    assert.equal(getPendingCoordinatorStartAttempt(runtime, attempt.sessionId), undefined);
+    assert.throws(() => claimCoordinatorStartAttempt(runtime, attempt), /changed before claim/);
+    assert.throws(
+      () => settleCoordinatorStartAttempt(runtime, attempt),
+      /changed before settlement/,
+    );
+
+    writeLeadCoordinationState(runtime, attested);
+    assert.deepEqual(readLeadCoordinationState(runtime, attempt.sessionId), attested);
+    assert.equal(matchesStartupAttestation(attested, claimed, BUILD), true);
+    assert.equal(matchesStartupAttestation(attested, attempt, BUILD), false);
+    assert.equal(matchesStartupAttestation(ready, claimed, BUILD), false);
+    assert.equal(
+      matchesStartupAttestation(attested, claimed, { ...BUILD, sha256: "b".repeat(64) }),
+      false,
+    );
+    assert.equal(
+      matchesStartupAttestation({ ...attested, role: "manager" }, claimed, BUILD),
+      false,
+    );
+    assert.equal(
+      matchesStartupAttestation({ ...attested, instanceId: id() }, claimed, BUILD),
+      false,
+    );
+    assert.throws(() =>
+      writeLeadCoordinationState(runtime, {
+        ...attested,
+        startupAttestation: { ...attested.startupAttestation, launchId: "invalid" },
+      }),
+    );
+
+    for (const message of ["", "invalid\nline", "é".repeat(513)])
+      assert.throws(
+        () => reportCoordinatorStartupFailure(runtime, claimed, { ...failure, message }),
+        /Invalid.*diagnostic/,
+      );
+    const failed = reportCoordinatorStartupFailure(runtime, claimed, failure);
+    assert.deepEqual(listCoordinatorStartAttempts(runtime), { attempts: [failed], complete: true });
+    assert.equal(matchesStartupAttestation(attested, failed, BUILD), false);
+    assert.throws(
+      () => reportCoordinatorStartupFailure(runtime, claimed, failure),
+      /changed before failure/,
+    );
+    assert.equal(settleCoordinatorStartAttempt(runtime, failed), true);
+    assert.equal(settleCoordinatorStartAttempt(runtime, failed), false);
+
+    const next = { ...attempt, launchId: id() };
+    writeCoordinatorStartAttempt(runtime, next);
+    assert.throws(() => claimCoordinatorStartAttempt(runtime, attempt), /changed before claim/);
+    assert.throws(
+      () => reportCoordinatorStartupFailure(runtime, claimed, failure),
+      /changed before failure/,
+    );
+    assert.throws(
+      () => settleCoordinatorStartAttempt(runtime, failed),
+      /changed before settlement/,
+    );
+    assert.equal(matchesStartupAttestation(attested, { ...next, phase: "claimed" }, BUILD), false);
+    const preClaimFailure = reportCoordinatorStartupFailure(runtime, next, {
+      stage: "identity",
+      message: "Assignment scope could not be verified",
+    });
+    assert.equal(settleCoordinatorStartAttempt(runtime, preClaimFailure), true);
+  } finally {
+    admission.release();
+  }
+});
+
+test("Coordinator startup inventory retains expired attempts and fails closed on incompatible records", (t) => {
+  const originalSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = socket();
+  t.after(() => {
+    if (originalSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = originalSocket;
+  });
+  const runtime = supervisionRuntime();
+  const admission = acquireCoordinatorAdmission();
+  const attempt = {
+    version: 2,
+    sessionId: id(),
+    role: "manager",
+    checkoutPath: "/checkout",
+    canonicalRepoKey: "/checkout/.git",
+    workspaceId: "workspace",
+    tabId: "tab",
+    paneId: "pane",
+    terminalId: "terminal",
+    createdAt: Date.now(),
+    admission: admission.claim,
+    launchId: id(),
+    sessionFile: "/sessions/exact.jsonl",
+    phase: "pending",
+  } satisfies Extract<CoordinatorStartAttempt, { phase: "pending" }>;
+  try {
+    assert.throws(
+      () =>
+        writeCoordinatorStartAttempt(runtime, {
+          ...attempt,
+          recoverySessionFile: "/sessions/other.jsonl",
+        }),
+      /Invalid pending/,
+    );
+    writeCoordinatorStartAttempt(runtime, attempt);
+    const clock = t.mock.method(Date, "now", () => attempt.createdAt + 11 * 60 * 1000);
+    try {
+      assert.equal(getPendingCoordinatorStartAttempt(runtime, attempt.sessionId), undefined);
+      assert.throws(
+        () => claimCoordinatorStartAttempt(runtime, attempt),
+        /no longer has current admission/,
+      );
+      assert.deepEqual(listCoordinatorStartAttempts(runtime), {
+        attempts: [attempt],
+        complete: true,
+      });
+    } finally {
+      clock.mock.restore();
+    }
+  } finally {
+    admission.release();
+  }
+  assert.equal(getPendingCoordinatorStartAttempt(runtime, attempt.sessionId), undefined);
+  assert.throws(
+    () => claimCoordinatorStartAttempt(runtime, attempt),
+    /no longer has current admission/,
+  );
+
+  const directory = join(runtime.root, "manager-start-intents");
+  const incompatible = id();
+  const path = join(directory, `${createHash("sha256").update(incompatible).digest("hex")}.json`);
+  const legacyRecord = JSON.stringify({
+    version: 1,
+    sessionId: incompatible,
+    canonicalRepoKey: attempt.canonicalRepoKey,
+    checkoutPath: attempt.checkoutPath,
+    workspaceId: attempt.workspaceId,
+    paneId: attempt.paneId,
+    createdAt: attempt.createdAt,
+  });
+  writeFileSync(path, legacyRecord);
+  assert.throws(() => readCoordinatorStartAttempt(runtime, incompatible), /Incompatible/);
+  assert.throws(
+    () => writeCoordinatorStartAttempt(runtime, { ...attempt, sessionId: incompatible }),
+    /already exists/,
+  );
+  assert.deepEqual(listCoordinatorStartAttempts(runtime), { attempts: [attempt], complete: false });
+  assert.equal(settleCoordinatorStartAttempt(runtime, attempt), true);
+  assert.equal(readFileSync(path, "utf8"), legacyRecord);
 });
 
 test("lead coordination reader ignores only the retired pendingAsk field", () => {
@@ -3667,7 +3900,7 @@ test("global assignment authority finds cross-socket matches and serializes the 
           "--experimental-strip-types",
           "--input-type=module",
           "-e",
-          `import { acquireProcessLock, ProcessLockOccupiedError } from ${JSON.stringify(lockModule.href)}; try { const lease = acquireProcessLock(process.argv[1], { name: "project assignment authority" }); lease.release(); console.log("acquired"); } catch (error) { console.log(error.message); }`,
+          `import { acquireCoordinatorAdmission, acquireProcessLock, ProcessLockOccupiedError } from ${JSON.stringify(lockModule.href)}; try { const lease = acquireProcessLock(process.argv[1], { name: "project assignment authority" }); lease.release(); console.log("acquired"); } catch (error) { console.log(error.message); }`,
           lockPath,
         ],
         { encoding: "utf8", timeout: 10_000 },

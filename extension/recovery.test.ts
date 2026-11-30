@@ -1427,6 +1427,21 @@ test("recovery requires the official session and retries one failed delivery", a
     piSessionFile: join(testTmpRoot, `${label}-session.jsonl`),
   };
   const mailbox = agentMailboxPath(WORKSPACE, label);
+  nativeSessions.set(identity.piSessionFile, {
+    id: identity.piSessionId,
+    path: identity.piSessionFile,
+    cwd: "/tmp",
+    entries: [
+      {
+        type: "custom",
+        customType: "pi-herdsman-agent-definition",
+        data: { sessionId: identity.piSessionId, definition: "agent", label },
+      },
+    ],
+  });
+  t.after(() => {
+    nativeSessions.delete(identity.piSessionFile);
+  });
   writeFileSync(identity.piSessionFile, "{}", "utf8");
   resetAgentMailbox(mailbox);
   const retryState = managedState(label, undefined, identity);

@@ -19,14 +19,18 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createChiefProjectRuntime } from "./chief-project.ts";
+import { reserveCoordinatorSession } from "./coordinator-session.ts";
+import { sameDirectory } from "./herdr.ts";
 import { updateConfig } from "./config.ts";
 import { AGENT_COORDINATION_TOOLS, EXPECTED_COORDINATOR_LAUNCH_ENV } from "./agent-definitions.ts";
 import { fakeContext, PI_AGENT_ROOT } from "./support.ts";
 import {
   COORDINATOR_DEFINITION_ENTRY,
   claimManagerLease,
-  getManagerStartIntent,
+  readCoordinatorStartAttempt,
+  claimCoordinatorStartAttempt,
   managerDescriptorPath,
+  readCoordinatorDefinitionBinding,
   readManagerDescriptorStatus,
   type ManagerLease,
   supervisionRuntime,
@@ -36,6 +40,29 @@ import {
 
 test.before(() => {
   process.env.HERDR_SOCKET_PATH = join(PI_AGENT_ROOT, "test-herdr.sock");
+});
+
+test("native Coordinator reservation persists exact Lead identity before conversation", (t) => {
+  const checkout = realpathSync(mkdtempSync(join(tmpdir(), "coordinator-session-")));
+  t.after(() => rmSync(checkout, { recursive: true, force: true }));
+  const sessionDir = join(checkout, "sessions");
+  const id = randomUUID();
+  const session = reserveCoordinatorSession(checkout, sessionDir, id, "named-lead");
+  const saved = SessionManager.open(session.path);
+  assert.equal(saved.getSessionId(), id);
+  assert.ok(sameDirectory(saved.getCwd(), checkout));
+  assert.equal(SessionManager.findById(checkout, id, sessionDir), session.path);
+  assert.deepEqual(
+    saved.getEntries().map((entry) => entry.type),
+    ["custom"],
+  );
+  assert.deepEqual(readCoordinatorDefinitionBinding(saved.getEntries(), id), {
+    version: 1,
+    sessionId: id,
+    category: "lead",
+    name: "named-lead",
+  });
+  if (process.platform !== "win32") assert.equal(statSync(session.path).mode & 0o777, 0o600);
 });
 
 test("Chief prepares Git independently and preserves existing files and repositories", async (t) => {
@@ -218,6 +245,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
     "clone origin mismatch",
     "uncertain",
     "uncertain resume",
+    "ordinary Lead late readiness",
     "safe refusal",
     "missing integration",
     "missing workspace",
@@ -343,6 +371,9 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       }
       if (unrelated) existingPanes.push(unrelatedPane);
       if (scenario === "non-Git workspace") existingPanes.push(pane);
+      let launchId: string | undefined;
+      const ordinary = scenario === "ordinary Lead late readiness";
+      let ordinaryAgent: Record<string, unknown> | undefined;
       function activate(piSessionId: string, piSessionFile?: string) {
         manager = claimManagerLease(
           {
@@ -369,6 +400,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             ? {
                 startupAttestation: {
                   kind: "model_restore",
+                  launchId: readCoordinatorStartAttempt(runtime, piSessionId)?.launchId,
                   assignmentId: piSessionId,
                   generation: instanceId,
                   result: scenario === "named" ? "definition_override" : "no_saved_model",
@@ -453,7 +485,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             case "api snapshot":
               return response({
                 snapshot: {
-                  agents: [],
+                  agents: ordinaryAgent ? [ordinaryAgent] : [],
                   panes: tabCreated ? [...existingPanes, pane] : existingPanes,
                   workspaces:
                     scenario === "missing workspace" || cloneFromCheckout
@@ -509,6 +541,10 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                 .find((arg) => arg.startsWith(`${EXPECTED_COORDINATOR_LAUNCH_ENV}=`))
                 ?.split("=")[1];
               assert.match(launchConfiguration ?? "", /^[0-9a-f]{64}$/);
+              launchId = args
+                .find((arg) => arg.startsWith("PI_HERDSMAN_COORDINATOR_LAUNCH_ID="))
+                ?.split("=")[1];
+              assert.ok(launchId);
               tabCreated = true;
               return response({
                 tab: { tab_id: pane.tab_id },
@@ -551,6 +587,19 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             case "agent start": {
               launches++;
               assert.ok(args.includes(join(agentDir, hook)));
+              if (ordinary) {
+                file = args.at(-1)!;
+                const saved = SessionManager.open(file);
+                id = saved.getSessionId();
+                const attempt = readCoordinatorStartAttempt(runtime, id);
+                assert.ok(attempt?.phase === "pending");
+                assert.equal(attempt.role, "lead");
+                assert.equal(attempt.launchId, launchId);
+                assert.equal(attempt.sessionFile, file);
+                assert.ok(!existsSync(guardPath));
+                claimCoordinatorStartAttempt(runtime, attempt);
+                throw new Error("lost launch acknowledgement");
+              }
               if (scenario === "named") {
                 assert.ok(args.includes("--model"), JSON.stringify(args));
                 assert.ok(args.includes("test-provider/test-model"));
@@ -582,9 +631,9 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                 assert.equal(saved.getEntries().length, 0);
                 assert.equal(readFileSync(path, "utf8").trim().split("\n").length, 1);
                 if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
-                assert.equal(getManagerStartIntent(runtime, id)?.paneId, pane.pane_id);
+                assert.equal(readCoordinatorStartAttempt(runtime, id)?.paneId, pane.pane_id);
                 assert.equal(
-                  getManagerStartIntent(runtime, id)?.definition,
+                  readCoordinatorStartAttempt(runtime, id)?.definition,
                   scenario === "named" ? "custom-manager" : "manager",
                 );
                 if (scenario === "safe refusal" && launches === 1) {
@@ -618,11 +667,16 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               } else {
                 assert.equal(path, file);
                 assert.equal(saved.getSessionId(), id);
-                const intent = getManagerStartIntent(runtime, saved.getSessionId());
+                const intent = readCoordinatorStartAttempt(runtime, saved.getSessionId());
                 assert.equal(intent?.recoverySessionFile, path);
                 assert.equal(intent?.paneId, pane.pane_id);
                 assert.ok(intent?.admission);
               }
+              const attempt = readCoordinatorStartAttempt(runtime, saved.getSessionId());
+              assert.equal(attempt?.phase, "pending");
+              assert.ok(attempt?.phase === "pending");
+              assert.equal(attempt.launchId, launchId);
+              claimCoordinatorStartAttempt(runtime, attempt);
               if (
                 (scenario === "uncertain" || scenario === "uncertain resume") &&
                 !lostAcknowledgement
@@ -663,7 +717,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assertChief: async () => {
           if (denyChief) throw new Error("Chief authority lost");
         },
-        remoteIdentity: async () => manager,
+        remoteIdentity: async () => ordinaryAgent ?? manager,
         runtime: () => currentRuntime,
         build,
         extensionPath: "/extension.ts",
@@ -680,6 +734,42 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         );
         assert.deepEqual(placementCalls, []);
         assert.deepEqual(remainingIntents(), []);
+      }
+      if (ordinary) {
+        const startLead = () =>
+          chief.startCoordinator({ role: "lead", workspace: workspace.workspace_id }, ctx);
+        assert.equal((await startLead()).status, "partial_failure");
+        assert.ok(id && file && launchId && launchConfiguration);
+        assert.equal((await startLead()).status, "partial_failure");
+        assert.equal(launches, 1);
+        ordinaryAgent = {
+          ...pane,
+          agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: file },
+        };
+        const instanceId = randomUUID();
+        writeLeadCoordinationState(runtime, {
+          version: 1,
+          role: "lead",
+          piSessionId: id,
+          build,
+          instanceId,
+          updatedAt: Date.now(),
+          startupAttestation: {
+            kind: "model_restore",
+            assignmentId: id,
+            generation: instanceId,
+            launchId,
+            launchConfiguration,
+            result: "verified",
+          },
+        });
+        const ready = await startLead();
+        assert.equal(ready.status, "lead_started", JSON.stringify(ready));
+        assert.ok("session" in ready && ready.session?.id === id);
+        assert.ok("reused" in ready && ready.reused);
+        assert.equal(launches, 1);
+        assert.equal(readCoordinatorStartAttempt(runtime, id), undefined);
+        return;
       }
       const start = () =>
         chief.startCoordinator(
@@ -848,7 +938,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.equal(first.status, "partial_failure");
         assert.equal(existsSync(guardPath), true);
         if (scenario === "uncertain")
-          assert.equal(getManagerStartIntent(runtime, id)?.paneId, pane.pane_id);
+          assert.equal(readCoordinatorStartAttempt(runtime, id)?.paneId, pane.pane_id);
         const guardBefore = readFileSync(guardPath, "utf8");
         process.env.PI_CODING_AGENT_DIR = join(root, "other-profile");
         currentRuntime = supervisionRuntime(join(root, "socket"));
@@ -904,7 +994,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         });
         assert.equal(launches, 1);
         assert.equal(existsSync(guardPath), false);
-        assert.equal(getManagerStartIntent(runtime, id), undefined);
+        assert.equal(readCoordinatorStartAttempt(runtime, id), undefined);
         return;
       }
       if (scenario === "malformed" || scenario === "foreign") {
@@ -928,7 +1018,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.equal(managerPublished, true);
         return;
       }
-      assert.equal(getManagerStartIntent(runtime, id), undefined);
+      assert.equal(readCoordinatorStartAttempt(runtime, id), undefined);
       assert.deepEqual(await start(), {
         status: "already_running",
         repository,

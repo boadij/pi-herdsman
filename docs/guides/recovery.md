@@ -174,6 +174,26 @@ extension configuration. If it mentions Herdr readiness, check shell startup.
 A timeout does not establish that Pi has exited. Herdsman only removes
 startup resources it can identify safely.
 
+## Coordinator startup recovery
+
+For example, a supervised Lead might report
+`Lead startup failed (execution)` with a cause, session, pane, and confirmation
+that the assignment was preserved. Fix the reported initialization problem,
+then retry through the responsible supervisor: use `resume_work` for an
+assigned Lead, `resume_manager` for a saved Manager session, or
+`start_coordinator` for a Chief-launched ordinary Lead. A timeout means readiness
+was not verified by the deadline, not that initialization failed or Pi exited.
+
+A retry can recognize and reuse the exact Coordinator if it became ready
+late. Otherwise, recovery requires proof that the original pane is absent
+and no matching session or pane appears in fresh Herdr inventories. A missing
+Agent listing alone is not enough. Herdr 0.9.5 cannot guard a stop against a
+change of process generation, so Herdsman does not stop or replace a surviving
+occupant during startup reconciliation, even after a reported failure.
+Inspect the exact session and pane in the initiating Herdr runtime. If the
+occupant remains unverified, have an operator establish ownership and resolve
+it before retrying. Do not delete retained launch records to force a retry.
+
 ## `pane_not_ready`
 
 Herdr panes need to reach a shell prompt without interactive setup questions.

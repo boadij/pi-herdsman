@@ -162,7 +162,9 @@ import {
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
-  listCoordinatorStartIntents,
+  listCoordinatorStartAttempts,
+  matchesStartupAttestation,
+  settleCoordinatorStartAttempt,
   sameManagerDescriptor,
   writeProjectAssignment,
   readProjectAssignment,
@@ -1425,7 +1427,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       sessionIdentity,
       captureStartupDiagnostic,
       appendDurableError,
-      stopHerdrAgentPreservingPane,
       expectedSession,
       build: HERDSMAN_BUILD,
       extensionPath: HERDSMAN_EXTENSION_PATH,
@@ -1785,7 +1786,53 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         };
       },
       admission: acquireCoordinatorAdmission,
-      startupIntents: () => listCoordinatorStartIntents(supervisionRuntime()),
+      startupAttempts: () => listCoordinatorStartAttempts(supervisionRuntime()),
+      async reconcileReadyAttempt(ctx, attempt, target, settle, revalidate) {
+        // The repository-scoped Manager guard remains Chief's reconciliation boundary.
+        if (attempt.role === "manager") return false;
+        const runtime = supervisionRuntime();
+        const state = readLeadCoordinationState(runtime, attempt.sessionId);
+        if (
+          state?.instanceId !== target.instanceId ||
+          !matchesStartupAttestation(state, attempt, HERDSMAN_BUILD)
+        )
+          return false;
+        const snapshot = await herdrSessionSnapshot(pi, ctx, ctx.signal);
+        const panes = snapshot.panes.filter((pane) => pane?.pane_id === attempt.paneId);
+        const agents = snapshot.agents.filter(
+          (agent) =>
+            agent?.pane_id === attempt.paneId ||
+            matchesExpectedSession(agent?.agent_session, {
+              id: attempt.sessionId,
+              path: attempt.sessionFile,
+            }),
+        );
+        if (
+          panes.length !== 1 ||
+          panes[0]?.terminal_id !== attempt.terminalId ||
+          panes[0]?.workspace_id !== attempt.workspaceId ||
+          panes[0]?.tab_id !== attempt.tabId ||
+          agents.length !== 1 ||
+          agents[0]?.pane_id !== attempt.paneId ||
+          agents[0]?.tab_id !== attempt.tabId ||
+          agents[0]?.workspace_id !== attempt.workspaceId ||
+          !matchesExpectedSession(agents[0]?.agent_session, {
+            id: attempt.sessionId,
+            path: attempt.sessionFile,
+          })
+        )
+          return false;
+        if (settle) {
+          await revalidate?.();
+          if (
+            readLeadCoordinationState(runtime, attempt.sessionId)?.instanceId !== target.instanceId
+          )
+            return false;
+          return settleCoordinatorStartAttempt(runtime, attempt);
+        }
+        return true;
+      },
+      reconcileReadyManagerLaunch: chiefProject.reconcileReadyManagerLaunch,
       managerLaunches: () => chiefProject.unsettledManagerLaunches(),
       projectGroup: (ctx, workspace) => worktreeGroupScope(pi, ctx, workspace, ctx.signal),
       resolveTarget: resolveCoordinatorTarget,
