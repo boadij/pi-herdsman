@@ -255,11 +255,10 @@ test("Agent status observer publishes freshness and invalidates old refreshes", 
   runtime.shutdown();
 });
 
-test("Agent status observer can opt into headless refresh without watching descendants", async (t) => {
+test("Agent status observer requires TUI mode and UI availability", async (t) => {
   const { createAgentStatusRuntime } = await import("./agent-controller.ts");
   const runtime = createAgentStatusRuntime();
   t.after(() => runtime.shutdown());
-  const ctx = { mode: "rpc", hasUI: false } as ExtensionContext;
   let loads = 0;
   runtime.configure({
     loadSnapshot: async () => {
@@ -276,13 +275,15 @@ test("Agent status observer can opt into headless refresh without watching desce
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
   });
-  runtime.startObserver(ctx, () => {});
-  assert.equal(loads, 0);
-  runtime.startObserver(ctx, () => {}, true);
-  await t.waitFor(() => assert.equal(runtime.getSnapshot().unavailable, false));
-  assert.equal(loads, 1, "no descendant watcher catch-up refresh in headless mode");
-  runtime.requestRefresh();
-  assert.equal(loads, 2);
+  for (const ctx of [
+    { mode: "rpc", hasUI: false },
+    { mode: "rpc", hasUI: true },
+    { mode: "tui", hasUI: false },
+  ]) {
+    runtime.startObserver(ctx as ExtensionContext, () => {});
+    runtime.requestRefresh();
+    assert.equal(loads, 0);
+  }
 });
 
 test("clearing status before same-session restart prevents Chief fallback", async (t) => {

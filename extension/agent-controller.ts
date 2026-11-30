@@ -138,7 +138,7 @@ import {
   watchHerdrLifecycle,
   parseHerdrVersion,
   runHerdr,
-  readPiSessionHeaderIdentity,
+  readAssignmentSessionCheckout,
   resolveAssignmentCheckout,
   stopHerdrAgentPreservingPane,
   verifyRetainedHerdrPane,
@@ -623,8 +623,8 @@ export function createAgentStatusRuntime() {
     getSnapshot: () => presentedStatus,
     invalidateWidget: () => statusWidget?.invalidate(),
     isWidgetActive: () => !!statusWidget,
-    startObserver: (ctx: ExtensionContext, onChange: () => void, observeWithoutUI = false) => {
-      if (!observeWithoutUI && (ctx.mode !== "tui" || !ctx.hasUI)) return;
+    startObserver: (ctx: ExtensionContext, onChange: () => void) => {
+      if (ctx.mode !== "tui" || !ctx.hasUI) return;
       const primed = statusPrimed && ctx === statusContext;
       const generation =
         ctx === statusContext && requestActive ? statusGeneration : ++statusGeneration;
@@ -3679,12 +3679,9 @@ function cwdIsWithin(checkout: string, cwd: string): boolean {
 }
 
 function legacyAssignmentCheckout(assignment: { id: string; piSessionFile?: string }) {
-  if (!assignment.piSessionFile || !isAbsolute(assignment.piSessionFile)) return undefined;
   try {
-    if (!statSync(assignment.piSessionFile).isFile()) return undefined;
-    const saved = readPiSessionHeaderIdentity(assignment.piSessionFile);
-    if (saved?.id === assignment.id && saved.cwd && isAbsolute(saved.cwd))
-      return realpathSync.native(saved.cwd);
+    const saved = readAssignmentSessionCheckout(assignment);
+    if (saved.status === "verified") return realpathSync.native(saved.cwd);
   } catch {
     // Missing exact-session provenance is not evidence of an assigned path.
   }
@@ -4370,7 +4367,7 @@ export type AgentControllerOptions = {
   managedAgentState?(ctx: ExtensionContext): ManagedAgentState;
   /** Current verified root-role delegation policy; managed-Agent scope ignores it. */
   rootDelegationPolicy?(): RootDelegationPolicy;
-  /** Local root shutdown gate, checked under that owner's delegation lock. */
+  /** Root lifecycle exclusion, checked at delegation and execution-delivery boundaries. */
   rootAgentAdmissionBlocked?(): boolean;
   /** Stable authority/profile generation captured across assignment preflight. */
   rootDelegationGeneration?(): RootDelegationGeneration;
@@ -9664,7 +9661,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           if (
             (p.action === "delegate" || p.action === "continue") &&
             value.ok === true &&
-            !assignGuidanceSent
+            !assignGuidanceSent &&
+            !options.rootAgentAdmissionBlocked?.()
           ) {
             try {
               pi.sendMessage(
@@ -10003,7 +10001,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         );
         try {
           if (options.rootAgentAdmissionBlocked?.())
-            fail("agent_busy", "Hierarchy shutdown is in progress", "lifecycle");
+            fail("agent_busy", "A hierarchy shutdown or role switch is in progress", "lifecycle");
           return await actionUnsafeWithRetentionOutcome();
         } finally {
           release();

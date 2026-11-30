@@ -14,6 +14,10 @@ type Snapshot = RemotePeerSnapshot;
 const machines: Machine[] = [];
 let listMachinesImpl: () => Promise<Machine[]> = async () => machines;
 const correspondences: any[] = [];
+let localInventoryCalls = 0;
+let peerPresenceListCalls = 0;
+let machineListCalls = 0;
+let probeCalls = 0;
 let correspondenceListCalls = 0;
 let outboundListCalls = 0;
 let outboundReadCalls = 0;
@@ -30,13 +34,14 @@ let failNextDiagnosticAppend = false;
 let nextSnapshots: Snapshot[] = [];
 let failRecoveryForB = false;
 let abortRecoveryForB: (() => void) | undefined;
-let cReplyAcknowledged = false;
+const acknowledgedReplies = new Set<string>();
 const cReply = {
   id: "reply-C",
   text: "reply from C",
   digest: realTransport.peerPayloadDigest({ text: "reply from C" }),
   createdAt: 1,
 };
+let pendingCReply = cReply;
 const endpointCalls: { action: string; recipientSession?: string }[] = [];
 const acceptedEnvelopes: string[] = [];
 let outboundStatus: unknown;
@@ -64,8 +69,14 @@ mock.module("./peer-transport.ts", {
       outboundReadCalls++;
       return currentOutbound(id);
     },
-    listSavedPeerMachines: () => listMachinesImpl(),
-    probePeerEndpoint: (machine: Machine) => probeImpl(machine),
+    listSavedPeerMachines: () => {
+      machineListCalls++;
+      return listMachinesImpl();
+    },
+    probePeerEndpoint: (machine: Machine) => {
+      probeCalls++;
+      return probeImpl(machine);
+    },
     runPeerEndpoint: async (_machine: Machine, action: string, input?: string) => {
       onEndpointCall(action);
       const request = JSON.parse(input ?? "{}") as {
@@ -96,11 +107,14 @@ mock.module("./peer-transport.ts", {
       if (action === "poll")
         return JSON.stringify({
           dataRoot,
-          replies: request.recipientSession === "peer-C" && !cReplyAcknowledged ? [cReply] : [],
+          replies:
+            request.recipientSession === "peer-C" && !acknowledgedReplies.has(pendingCReply.id)
+              ? [pendingCReply]
+              : [],
         });
       if (action === "ack") {
-        if (request.recipientSession === "peer-C" && request.replyId === cReply.id)
-          cReplyAcknowledged = true;
+        if (request.recipientSession === "peer-C" && request.replyId)
+          acknowledgedReplies.add(request.replyId);
         return JSON.stringify({ acknowledged: true });
       }
       const id = request.record?.id;
@@ -201,6 +215,10 @@ function fixture(
   listMachinesImpl = async () => machines;
   correspondences.length = 0;
   outboundInventory = [];
+  localInventoryCalls = 0;
+  peerPresenceListCalls = 0;
+  machineListCalls = 0;
+  probeCalls = 0;
   correspondenceListCalls = 0;
   outboundListCalls = 0;
   outboundReadCalls = 0;
@@ -218,7 +236,8 @@ function fixture(
   outboundStatus = {};
   failRecoveryForB = false;
   abortRecoveryForB = undefined;
-  cReplyAcknowledged = false;
+  acknowledgedReplies.clear();
+  pendingCReply = cReply;
   nextSnapshots = [];
   deliveries.length = 0;
   outboundCorrespondence = undefined;
@@ -277,15 +296,21 @@ function fixture(
     peerRuntime: () => supervision.peerRuntime(),
     readPeerLeadRecord: (_runtime: unknown, id: string) =>
       id === self ? sender : localTarget && id === "local-target" ? target : undefined,
-    runHerdr: async () => ({
-      agents: [sender, ...(localTarget ? [target] : [])].map((peer) => ({
-        agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: peer.piSessionId },
-        pane_id: peer.paneId,
-        tab_id: peer.tabId,
-        workspace_id: peer.workspaceId,
-      })),
-    }),
-    listPeerLeadRecords: () => [],
+    runHerdr: async () => {
+      localInventoryCalls++;
+      return {
+        agents: [sender, ...(localTarget ? [target] : [])].map((peer) => ({
+          agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: peer.piSessionId },
+          pane_id: peer.paneId,
+          tab_id: peer.tabId,
+          workspace_id: peer.workspaceId,
+        })),
+      };
+    },
+    listPeerLeadRecords: () => {
+      peerPresenceListCalls++;
+      return [];
+    },
     hasCurrentCoordinatorPresence: () => true,
     samePeerLeadGeneration: supervision.samePeerLeadGeneration,
     currentManager: async () => manager,
@@ -343,7 +368,7 @@ const list = async (
   if (!details || !("peers" in details)) throw new Error("list_peers did not return peer details");
   return { ...value, details };
 };
-const send = (
+const send = async (
   runtime: ReturnType<typeof createLeadCoordinationRuntime>,
   context: any,
   session: string,
@@ -362,13 +387,16 @@ const send = (
     context.activeRole,
     session,
   );
-  return runtime.peerMessage(
+  const result = await runtime.peerMessage(
     "send",
     { action: "message", target, message: "test" },
     undefined,
     undefined,
     context,
   );
+  const { details } = result;
+  if (!details || "peers" in details) throw new Error("message_peer did not return send details");
+  return { ...result, details };
 };
 
 test("federation disabled during discovery discards remote results and cached routes", async (t) => {
@@ -486,7 +514,7 @@ test("remote inventories are loaded once per reconciliation, including empty sna
   await list(f.runtime, f.context);
 
   assert.equal(outboundListCalls, 1);
-  assert.equal(correspondenceListCalls, 2, "one local-discovery read plus one remote read");
+  assert.equal(correspondenceListCalls, 1, "one shared correspondence inventory");
   const id = "33333333-3333-4333-8333-333333333333";
   const newRecord = {
     id,
@@ -509,7 +537,7 @@ test("remote inventories are loaded once per reconciliation, including empty sna
   await list(f.runtime, f.context);
   assert.equal(outboundListCalls, 2, "a later invocation takes a fresh inventory");
   assert.equal(outboundReadCalls, 1, "the new record is visible next invocation");
-  assert.equal(correspondenceListCalls, 4);
+  assert.equal(correspondenceListCalls, 2);
 });
 
 test("stale correspondence inventory entries are revalidated before polling", async (t) => {
@@ -580,7 +608,7 @@ test("later machine skips correspondence finalized during earlier machine proces
 
   await list(f.runtime, f.context);
 
-  assert.equal(correspondenceListCalls, 2);
+  assert.equal(correspondenceListCalls, 1);
   assert.ok(
     endpointCalls.some((call) => call.action === "poll" && call.recipientSession === "peer-B"),
     "machine one processes the first correspondence and finalizes the later durable record",
@@ -635,12 +663,12 @@ test("outbound delivery pauses with federation and resumes using the current env
   nextSnapshots = [snapshot([remote("peer-B", "current-generation")])];
 
   updateConfig("peerFederationEnabled", false);
-  await list(f.runtime, f.context);
+  await f.runtime.reconcileRemotePeers(f.context);
   assert.deepEqual(endpointCalls, []);
   assert.equal(outboundListCalls, 0);
 
   updateConfig("peerFederationEnabled", true);
-  await list(f.runtime, f.context);
+  await f.runtime.reconcileRemotePeers(f.context);
 
   assert.deepEqual(acceptedEnvelopes, [envelope("current-generation")]);
 });
@@ -805,29 +833,166 @@ test("removed outbound candidates are ignored after the delivery claim", async (
   );
 });
 
-test("internal peer reconciliation does not persist model-facing target bindings", async (t) => {
+test("background reconciliation skips discovery for empty and unrelated durable inventories", async (t) => {
   const f = fixture();
   t.after(f.close);
   machines.push(machine("one"));
-  probeImpl = async () => snapshot([remote("remote-manager")]);
+
+  await f.runtime.reconcileRemotePeers(f.context);
+  outboundInventory = [{ session: "another-session" }];
+  correspondences.push(
+    { originSession: "another-session", recipientSession: "peer-B" },
+    { originSession: self, recipientSession: "peer-B", finalized: true },
+    { originSession: self, recipientSession: "peer-B", role: "lead" },
+  );
+  await f.runtime.reconcileRemotePeers(f.context);
+
+  assert.equal(outboundListCalls, 2);
+  assert.equal(correspondenceListCalls, 2);
+  assert.equal(peerPresenceListCalls, 0);
+  assert.equal(localInventoryCalls, 0);
+  assert.equal(machineListCalls, 0);
+  assert.equal(probeCalls, 0);
+});
+
+test("recipient-only obligation repairs the local generation without remote discovery", async (t) => {
+  const f = fixture();
+  t.after(f.close);
+  machines.push(machine("one"));
+  correspondences.push({
+    id: "recipient-correspondence",
+    originSession: "peer-B",
+    recipientSession: self,
+    recipientGeneration: "old-local-generation",
+  });
+
+  await f.runtime.reconcileRemotePeers(f.context);
+
+  assert.equal(correspondences[0].recipientGeneration, claim.id);
+  assert.equal(peerPresenceListCalls, 1);
+  assert.equal(localInventoryCalls, 0);
+  assert.equal(machineListCalls, 0);
+  assert.equal(probeCalls, 0);
+});
+
+test("background reconciliation polls without publishing routes or target bindings", async (t) => {
+  const f = fixture();
+  t.after(f.close);
+  machines.push(machine("one"));
+  probeImpl = async () => snapshot([remote("peer-C")]);
+  correspondences.push({
+    id: "active-correspondence",
+    capability: "capability",
+    originSession: self,
+    originGeneration: "before-restart",
+    recipientSession: "peer-C",
+    recipientGeneration: "peer-C-generation",
+  });
   const entries = f.context.sessionManager.getEntries();
   const before = entries.slice();
-  await f.runtime.peerMessage(
-    "remote-reconciliation",
-    { action: "list", internal: true },
-    undefined,
-    undefined,
-    f.context,
+
+  await f.runtime.reconcileRemotePeers(f.context);
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.deepEqual(
+    endpointCalls.map((call) => call.action),
+    ["recover", "poll", "ack", "poll"],
   );
+  assert.equal(correspondences[0].originGeneration, claim.id);
+  assert.deepEqual(
+    deliveredReplies.map((reply) => reply.id),
+    [cReply.id],
+  );
+
+  pendingCReply = { ...cReply, id: "later-reply-C", createdAt: 2 };
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.deepEqual(
+    deliveredReplies.map((reply) => reply.id),
+    [cReply.id, pendingCReply.id],
+  );
+  assert.ok(acknowledgedReplies.has(pendingCReply.id));
+  assert.equal(localInventoryCalls, 0);
+  assert.equal(machineListCalls, 3);
+  assert.equal(probeCalls, 3);
   assert.deepEqual(entries, before);
+  await assert.rejects(send(f.runtime, f.context, "peer-C"), /no_authorized_target/u);
+  assert.equal(probeCalls, 3, "background observation did not publish a sendable route");
   const visible = await list(f.runtime, f.context);
-  assert.ok(visible.details && "peers" in visible.details);
-  assert.ok(visible.details.peers[0] && "target" in visible.details.peers[0]);
-  assert.equal(visible.details?.peers[0].target, coordinatorTarget("manager", "remote-manager"));
-  assert.equal(
-    entries.filter((entry: any) => entry.customType === "pi-herdsman-coordinator-target-v1").length,
-    1,
+  assert.equal(visible.details.peers[0]?.target, coordinatorTarget("manager", "peer-C"));
+});
+
+test("background reconciliation stops on opt-out and preserves the pending correspondence", async (t) => {
+  const f = fixture();
+  t.after(f.close);
+  machines.push(machine("one"), machine("two"));
+  const record = {
+    id: "active-correspondence",
+    originSession: self,
+    originGeneration: claim.id,
+    recipientSession: "peer-C",
+    recipientGeneration: "peer-C-generation",
+  };
+  correspondences.push({ ...record });
+  probeImpl = async () => {
+    updateConfig("peerFederationEnabled", false);
+    return snapshot([remote("peer-C")]);
+  };
+
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(probeCalls, 1);
+  assert.deepEqual(endpointCalls, []);
+  assert.deepEqual(correspondences, [record]);
+  updateConfig("peerFederationEnabled", true);
+});
+
+test("background refusal invalidates a route without letting overlapping discovery restore it", async (t) => {
+  const f = fixture();
+  t.after(f.close);
+  machines.push(machine("one"), machine("two"));
+  nextSnapshots = [snapshot([remote("peer-C")]), snapshot([])];
+  await list(f.runtime, f.context);
+  correspondences.push({
+    id: "active-correspondence",
+    originSession: self,
+    originGeneration: claim.id,
+    recipientSession: "peer-C",
+    recipientGeneration: "peer-C-generation",
+  });
+
+  const probing = gate<void>();
+  const response = gate<Snapshot>();
+  probeImpl = async (item) => {
+    if (item.id === "one") return snapshot([remote("peer-C"), remote("never-bound")]);
+    probing.resolve();
+    return response.promise;
+  };
+  const discovering = list(f.runtime, f.context);
+  await probing.promise;
+
+  probeImpl = async (item) => {
+    if (item.id === "one") throw new realTransport.PeerFederationDisabledError();
+    return snapshot([]);
+  };
+  await f.runtime.reconcileRemotePeers(f.context);
+  response.resolve(snapshot([remote("healthy-peer")]));
+  const discovered = await discovering;
+  const healthyTarget = coordinatorTarget("manager", "healthy-peer");
+  assert.deepEqual(
+    discovered.details.peers.map((peer) => peer.target),
+    [healthyTarget],
   );
+  assert.deepEqual(
+    JSON.parse(discovered.content[0].text).peers.map((peer: { target: string }) => peer.target),
+    [healthyTarget],
+  );
+  const boundSessions = f.context.sessionManager
+    .getEntries()
+    .filter((entry: any) => entry.customType === "pi-herdsman-coordinator-target-v1")
+    .map((entry: any) => entry.data.sessionId);
+  assert.deepEqual(boundSessions, ["peer-C", "healthy-peer"]);
+  probeImpl = async () => snapshot([remote("healthy-peer")]);
+  assert.equal((await send(f.runtime, f.context, "healthy-peer")).details.accepted, true);
+  await assert.rejects(send(f.runtime, f.context, "peer-C"), /no_authorized_target/u);
+  assert.deepEqual(diagnostics, []);
 });
 
 test("Lead rejects a bound remote peer that becomes managed", async (t) => {
@@ -958,6 +1123,26 @@ test("published route remains sendable during refresh and a stale discovery cann
   await oldDiscovery;
   assert.equal((await send(f.runtime, f.context, "peer-newer")).details?.accepted, true);
   await assert.rejects(send(f.runtime, f.context, "peer-stale"), /not found|unavailable/);
+});
+
+test("a rejected preflight does not supersede eligible discovery", async (t) => {
+  const f = fixture();
+  t.after(f.close);
+  machines.push(machine("one"));
+  const probing = gate<void>();
+  const response = gate<Snapshot>();
+  probeImpl = async () => {
+    probing.resolve();
+    return response.promise;
+  };
+  const valid = list(f.runtime, f.context);
+  await probing.promise;
+
+  await assert.rejects(list(f.runtime, f.context, AbortSignal.abort()), /no longer current/);
+  response.resolve(snapshot([remote("healthy-peer")]));
+  await valid;
+  assert.equal(probeCalls, 1);
+  assert.equal((await send(f.runtime, f.context, "healthy-peer")).details.accepted, true);
 });
 
 test("outbound correspondence merges newly captured partial origin metadata", async (t) => {

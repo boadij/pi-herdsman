@@ -267,7 +267,10 @@ test("Chief rejects Agent admission after tree quiescence and through native shu
     ];
     for (const attempt of attempts) {
       assert.equal(attempt.details.error?.category, "agent_busy");
-      assert.equal(attempt.details.error?.message, "Hierarchy shutdown is in progress");
+      assert.equal(
+        attempt.details.error?.message,
+        "A hierarchy shutdown or role switch is in progress",
+      );
     }
     assert.throws(() => acquireCoordinatorAdmission().release(), /Coordinator admission is busy/);
   } finally {
@@ -2693,7 +2696,7 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   const context = fakeContext(entries) as any;
   context.ui.notify = () => undefined;
   await pi.events.get("session_start")![0](undefined, context);
-  assert.deepEqual([...activeIntervals.values()], [10_000], "one headless status observer");
+  assert.deepEqual([...activeIntervals.values()], [], "headless session has no periodic observer");
   const tool = pi.tools.find((candidate) => candidate.name === "message_staff");
   const inspectTool = pi.tools.find((candidate) => candidate.name === "inspect_staff");
   const transcriptTool = pi.tools.find((candidate) => candidate.name === "read_staff_transcript");
@@ -2816,7 +2819,7 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   );
   const chiefPrompt = beforeStart?.systemPrompt;
   assert.equal(beforeStart?.message, undefined);
-  assert.deepEqual([...activeIntervals.values()], [10_000], "preflight adds no periodic observer");
+  assert.deepEqual([...activeIntervals.values()], [], "preflight adds no periodic observer");
   assert.ok(pi.calls.filter(isApiSnapshot).length > snapshotsBeforePreparation);
   const contextCall = [...pi.sentMessageCalls]
     .reverse()
@@ -3510,20 +3513,15 @@ test("chief activation reports unresolved mailbox state instead of owned work", 
       JSON.stringify(notices),
     );
     writeFileSync(flexibleRole, "---\nname: [invalid\n---\nBroken profile\n");
+    await pi.commandOptions.get("lead-flexible").handler("", context);
+    assert.equal(pi.pi.getSessionName(), "Chief");
+    assert.ok(pi.pi.getActiveTools().includes("list_staff"));
+    assert.ok(!pi.pi.getActiveTools().includes("read"));
+
+    writeFileSync(flexibleRole, "---\nname: flexible-lead\n---\nRepaired profile\n");
     await pi.commandOptions.get("chief-leave").handler("", context);
+    assert.equal(pi.pi.getSessionName(), "Flexible Lead");
     assert.ok(pi.pi.getActiveTools().includes("read"));
-    assert.ok(pi.pi.getActiveTools().includes("bash"));
-    assert.ok(!pi.pi.getActiveTools().includes("delegate_agent"));
-    const denied = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "invalid-flexible-profile",
-        { definition: "agent", task: "must not start" },
-        undefined,
-        undefined,
-        context,
-      );
-    assert.match(denied.details.error.message, /not allowed/);
     const restoredEvent = {
       systemPrompt: "base",
       systemPromptOptions: {
@@ -3739,7 +3737,7 @@ test("an obsolete background supervision refresh cannot publish after chief tran
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(entries) as any;
-  context.mode = "rpc";
+  context.hasUI = true;
   context.sessionManager = {
     ...context.sessionManager,
     getSessionId: () => sessionId,

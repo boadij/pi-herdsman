@@ -318,15 +318,26 @@ closed when evidence is stale, missing, duplicated, or ambiguous.
 
 ## Role transitions
 
-`/manager` enters Manager mode from an eligible Lead in the primary workspace.
-`/manager-leave` returns to Lead while preserving project work.
+An eligible ordinary Coordinator session can switch directly among Lead,
+Manager, and Chief without restarting Pi or losing durable work. For example,
+use `/chief` from Manager, `/manager` from Chief in an eligible primary
+workspace, or `/lead-flexible` to return to Lead with the Flexible profile.
+Managed Leads and managed Agents cannot switch roles.
 
-`/chief` enters Chief mode from an eligible ordinary Lead. A Manager cannot
-activate Chief. `/chief-leave` returns to Lead.
+Manager authority still requires the verified primary workspace and an
+exclusive repository lease; Chief requires verified Herdr placement and an
+exclusive lease for that runtime. Switching releases the old supervisory
+authority before acquiring the new one. An unavailable destination detected
+before departure leaves the source role active. If the destination fails after
+departure, Herdsman falls back to Lead when it can verify that state, or
+suspends coordination when it cannot verify safe authority.
 
-Both special roles restore the Lead tool baseline when they are left. Exact
-eligibility and command behavior are documented in
-[Commands](../reference/commands.md).
+Returning to Lead restores the ordinary Lead tool baseline. A session bound
+to a named Lead definition keeps that binding and can select it with `/lead`;
+it cannot replace the binding with a reserved mode. The explicit leave commands
+restore the established Lead profile without requiring another selection.
+See [Commands](../reference/commands.md#project-manager-and-chief) for
+eligibility and command behavior.
 
 ## See also
 

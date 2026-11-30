@@ -78,6 +78,7 @@ import {
   tryClaimRemotePeerOutbound,
   runPeerEndpoint,
   tryPollPeerReplies,
+  type RemotePeerSnapshot,
   type SavedPeerMachine,
 } from "../peer-transport.ts";
 import {
@@ -1148,7 +1149,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     };
   };
   type PeerOperation =
-    | { action: "list"; internal?: boolean }
+    | { action: "list" }
     | { action: "message"; target: string; message: string; files?: string[] };
   type RemoteDiagnostic = {
     machine?: string;
@@ -1185,6 +1186,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     correspondence.recipientSession === recipient.piSessionId &&
     correspondence.recipientGeneration === recipient.claim.id;
   let latestPeerDiscovery = 0;
+  // Refusals must also invalidate observations staged by overlapping lists.
+  const discoveryRefusals = new Set<Set<string>>();
   let remoteRouteGeneration = 0;
   const peerPolicy = () => {
     const policy = readPeerPolicy();
@@ -1202,6 +1205,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     if (!peerPolicy().remote) throw new PeerFederationDisabledError();
   };
   const forgetMachineRoutes = (machine: SavedPeerMachine): void => {
+    for (const refused of discoveryRefusals) refused.add(machine.id);
     for (const [session, route] of remotePeerRoutes)
       if (route.machine.id === machine.id) remotePeerRoutes.delete(session);
   };
@@ -1460,174 +1464,609 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           .join("\n")}`
       : "";
 
-  const executePeerMessage = async (
-    _id: string,
-    raw: unknown,
-    signal: AbortSignal | undefined,
-    _update: unknown,
-    ctx: ExtensionContext,
-  ) => {
-    const params = raw as PeerOperation;
-    if (
-      controllerScope.kind !== "root" ||
-      leadRuntime.chiefMode !== "inactive" ||
-      leadRuntime.roleSuspended
-    )
-      throw new Error("Peer is unavailable in this role");
+  const peerRoleAvailable = () =>
+    controllerScope.kind === "root" &&
+    leadRuntime.chiefMode === "inactive" &&
+    !leadRuntime.roleSuspended;
+
+  const verifyPeerRole = async (ctx: ExtensionContext) => {
+    if (!peerRoleAvailable()) throw new Error("Peer is unavailable in this role");
     if (
       leadRuntime.controllerRole === "manager" &&
       (!leadRuntime.managerLease ||
         (await currentManager(ctx))?.leaseId !== leadRuntime.managerLease.descriptor.leaseId)
     )
       throw new Error("Manager lease is no longer active");
-    if (params.action === "list") {
-      requireLocalPeerCommunication();
-      await peerPresencePublication;
+  };
 
-      const discovery = ++latestPeerDiscovery;
-      const self = ctx.sessionManager.getSessionId();
-      const assignmentSnapshot =
-        activeRole() === "manager" ? undefined : globalProjectAssignmentSnapshot();
-      const own = await livePeerLead(ctx, self);
-      const ownContext =
-        own &&
-        (await peerContext(
-          own,
-          ctx,
-          assignmentSnapshot,
-          (assignmentSnapshot?.get(self)?.length ?? 0) > 0,
-        ));
-      if (!ownContext) throw new Error("Peer eligibility could not be verified; retry list_peers.");
-      const remoteDiscoveryEligible =
-        peerPolicy().remote &&
-        (activeRole() === "manager" ||
-          (activeRole() === "lead" &&
-            assignmentSnapshot !== undefined &&
-            isRemoteOrdinaryLead(own, assignmentSnapshot)));
+  const peerOperation = (ctx: ExtensionContext, signal?: AbortSignal) => {
+    const self = ctx.sessionManager.getSessionId();
+    const role = activeRole();
+    const presenceGeneration = peerPresenceGeneration;
+    const sameCoordinator = () =>
+      peerRoleAvailable() &&
+      ctx.sessionManager.getSessionId() === self &&
+      activeRole() === role &&
+      presenceGeneration === peerPresenceGeneration;
+    const current = () => !signal?.aborted && !ctx.signal?.aborted && sameCoordinator();
+    return { self, role, current, sameCoordinator };
+  };
 
-      const correspondences =
-        peerPolicy().remote &&
-        (activeRole() === "manager" || activeRole() === "lead") &&
-        own.role === activeRole()
-          ? listPeerCorrespondences().filter(
-              (correspondence) => (correspondence.role ?? "manager") === activeRole(),
-            )
-          : [];
-      for (const correspondence of correspondences) {
+  const verifyPeerEligibility = async (
+    ctx: ExtensionContext,
+    { self, role }: ReturnType<typeof peerOperation>,
+  ) => {
+    await verifyPeerRole(ctx);
+    requireLocalPeerCommunication();
+    await peerPresencePublication;
+    const assignmentSnapshot = role === "manager" ? undefined : globalProjectAssignmentSnapshot();
+    const own = await livePeerLead(ctx, self);
+    const ownContext =
+      own &&
+      (await peerContext(
+        own,
+        ctx,
+        assignmentSnapshot,
+        (assignmentSnapshot?.get(self)?.length ?? 0) > 0,
+      ));
+    if (!own || !ownContext || ownContext.role !== role)
+      throw new Error("Peer eligibility could not be verified; retry list_peers.");
+    const remoteDiscoveryEligible =
+      peerPolicy().remote &&
+      (role === "manager" ||
+        (role === "lead" &&
+          assignmentSnapshot !== undefined &&
+          isRemoteOrdinaryLead(own, assignmentSnapshot)));
+    return { own, ownContext, assignmentSnapshot, remoteDiscoveryEligible };
+  };
+
+  const outstandingCorrespondences = (self: string, role: ReturnType<typeof activeRole>) =>
+    listPeerCorrespondences().filter(
+      (item) =>
+        !item.finalized &&
+        (item.role ?? "manager") === role &&
+        (item.originSession === self || item.recipientSession === self),
+    );
+
+  const repairPeerRecipients = (
+    correspondences: PeerCorrespondence[],
+    own: CoordinatorPresence,
+  ) => {
+    const self = own.piSessionId;
+    for (const correspondence of correspondences) {
+      if (
+        !correspondence.finalized &&
+        correspondence.recipientSession === self &&
+        correspondence.recipientGeneration !== own.claim.id
+      ) {
+        updatePeerRecipientGeneration(
+          correspondence.id,
+          correspondence.capability,
+          self,
+          correspondence.recipientGeneration,
+          own.claim.id,
+        );
+        correspondence.recipientGeneration = own.claim.id;
+      }
+    }
+  };
+
+  const reconcileMachine = async (
+    machine: SavedPeerMachine,
+    snapshot: RemotePeerSnapshot,
+    own: CoordinatorPresence,
+    outbounds: ReturnType<typeof listRemotePeerOutbounds>,
+    originating: PeerCorrespondence[],
+    ctx: ExtensionContext,
+    allowed: () => boolean,
+    signal?: AbortSignal,
+  ) => {
+    const self = own.piSessionId;
+    for (const candidate of outbounds) {
+      if (!allowed()) break;
+      if (
+        candidate.machine.id !== machine.id ||
+        candidate.session !== self ||
+        candidate.dataRoot !== snapshot.dataRoot
+      )
+        continue;
+      const releaseOutbound = tryClaimRemotePeerOutbound(candidate.id);
+      if (!releaseOutbound) {
+        continue;
+      }
+      try {
+        const outbound = readRemotePeerOutbound(candidate.id);
         if (
-          !correspondence.finalized &&
-          correspondence.recipientSession === self &&
-          correspondence.recipientGeneration !== own.claim.id
-        ) {
+          !outbound ||
+          outbound.machine.id !== machine.id ||
+          outbound.session !== self ||
+          outbound.claimId !== candidate.claimId ||
+          outbound.recipientSession !== candidate.recipientSession ||
+          outbound.digest !== candidate.digest ||
+          outbound.dataRoot !== candidate.dataRoot ||
+          outbound.dataRoot !== snapshot.dataRoot
+        )
+          continue;
+        let envelope = outbound.envelope;
+        const status = JSON.parse(
+          await runPeerEndpoint(
+            machine,
+            "status",
+            JSON.stringify({
+              id: outbound.id,
+              originSession: outbound.session,
+              recipientSession: outbound.recipientSession,
+              digest: outbound.digest,
+              expectedDataRoot: outbound.dataRoot,
+            }),
+            signal,
+          ),
+        ) as {
+          dataRoot?: unknown;
+          id?: unknown;
+          digest?: unknown;
+          status?: unknown;
+        };
+        const retry = resolveRemotePeerOutboundRetry(outbound, status, snapshot);
+        if (retry.kind === "accepted") {
+          removeRemotePeerOutbound(outbound.id);
+          continue;
+        }
+        if (retry.kind !== "retry") continue;
+        if (!allowed()) break;
+        if (retry.envelope !== envelope) {
+          envelope = retry.envelope;
+          retargetRemotePeerOutbound(
+            outbound.id,
+            outbound.digest,
+            outbound.recipientSession,
+            envelope,
+          );
+        }
+        await deliverRemoteOutbound(machine, outbound.id, envelope, signal);
+      } catch (error) {
+        if (error instanceof PeerFederationDisabledError) throw error;
+        // Keep ambiguous acceptance durable; retry status on a later reconciliation.
+      } finally {
+        releaseOutbound();
+      }
+    }
+    for (const candidate of originating) {
+      if (!allowed()) break;
+      if (candidate.originSession !== self || (candidate.role ?? "manager") !== activeRole())
+        continue;
+      const remote = snapshot.peers.find(
+        (peer) =>
+          peer.role === (candidate.role ?? "manager") &&
+          ((candidate.role ?? "manager") !== "lead" ||
+            (snapshot.ordinaryLeadsComplete === true && peer.sessionKind === "ordinary")) &&
+          peer.piSessionId === candidate.recipientSession,
+      );
+      if (!remote) continue;
+      const correspondence = (() => {
+        try {
+          return readPeerCorrespondence(candidate.id);
+        } catch {
+          return undefined;
+        }
+      })();
+      if (!correspondence) continue;
+      try {
+        if (
+          correspondence.finalized ||
+          correspondence.capability !== candidate.capability ||
+          correspondence.acceptanceId !== candidate.acceptanceId ||
+          correspondence.originSession !== candidate.originSession ||
+          correspondence.recipientSession !== candidate.recipientSession ||
+          (correspondence.role ?? "manager") !== (candidate.role ?? "manager")
+        )
+          continue;
+        if (remote.claim.id !== correspondence.recipientGeneration) {
+          const recovery = JSON.parse(
+            await runPeerEndpoint(
+              machine,
+              "recover-recipient",
+              JSON.stringify({
+                id: correspondence.id,
+                expectedDataRoot: snapshot.dataRoot,
+                capability: correspondence.capability,
+                originSession: correspondence.originSession,
+                originGeneration: correspondence.originGeneration,
+                recipientSession: correspondence.recipientSession,
+                recipientGeneration: correspondence.recipientGeneration,
+                newRecipientGeneration: remote.claim.id,
+              }),
+              signal,
+            ),
+          ) as { recovered?: unknown };
+          if (recovery.recovered !== true) continue;
           updatePeerRecipientGeneration(
             correspondence.id,
             correspondence.capability,
-            self,
+            correspondence.recipientSession,
             correspondence.recipientGeneration,
+            remote.claim.id,
+          );
+          correspondence.recipientGeneration = remote.claim.id;
+        }
+        if (!allowed()) break;
+        if (correspondence.originGeneration !== own.claim.id) {
+          const recovery = JSON.parse(
+            await runPeerEndpoint(
+              machine,
+              "recover",
+              peerRecoveryRequest(
+                {
+                  id: correspondence.id,
+                  capability: correspondence.capability,
+                  originSession: correspondence.originSession,
+                  originGeneration: own.claim.id,
+                  previousOriginGeneration: correspondence.originGeneration,
+                  recipientSession: correspondence.recipientSession,
+                  recipientGeneration: correspondence.recipientGeneration,
+                },
+                snapshot.dataRoot,
+              ),
+              signal,
+            ),
+          ) as { recovered?: unknown };
+          if (recovery.recovered !== true) continue;
+          updatePeerOriginGeneration(
+            correspondence.id,
+            correspondence.capability,
+            self,
+            correspondence.originGeneration,
             own.claim.id,
           );
-          correspondence.recipientGeneration = own.claim.id;
+          correspondence.originGeneration = own.claim.id;
         }
-      }
-      const peers = [];
-      const inventory = await peerObservationInventory(ctx);
-      for (const record of uniqueCoordinatorPlacements(listPeerLeadRecords(peerRuntime()))) {
-        if (
-          (record.role ?? "lead") !== activeRole() ||
-          record.piSessionId === self ||
-          !hasCurrentCoordinatorPresence(record) ||
-          !observedPeer(record, inventory)
-        )
-          continue;
-        const candidateManaged = (assignmentSnapshot?.get(record.piSessionId)?.length ?? 0) > 0;
-        const requireFreshGroup =
-          ownContext.role === "lead" && (ownContext.managed || candidateManaged);
-        const currentOwnContext = requireFreshGroup
-          ? await peerContext(own!, ctx, assignmentSnapshot, true)
-          : ownContext;
-        const context = await peerContext(record, ctx, assignmentSnapshot, requireFreshGroup).catch(
-          () => undefined,
-        );
-        if (!context || !currentOwnContext || !canMessagePeer(currentOwnContext, context)) continue;
-        peers.push({
-          session: record.piSessionId,
-          name: record.name ?? (activeRole() === "manager" ? "Manager peer" : "Lead peer"),
-          cwd: record.cwd ?? "",
-          repo: record.repo ?? "",
-          branch: record.branch ?? "",
-          workspace_label: record.workspaceLabel ?? "",
+        const request = JSON.stringify({
+          id: correspondence.id,
+          expectedDataRoot: snapshot.dataRoot,
+          capability: correspondence.capability,
+          originSession: correspondence.originSession,
+          originGeneration: correspondence.originGeneration,
+          recipientSession: correspondence.recipientSession,
+          recipientGeneration: correspondence.recipientGeneration,
         });
+        if (!allowed()) break;
+        const polled = await tryPollPeerReplies(() =>
+          runPeerEndpoint(machine, "poll", request, signal),
+        );
+        if (polled === undefined) continue;
+        const response = JSON.parse(polled) as {
+          dataRoot?: unknown;
+          hasReplies?: unknown;
+          replies?: Array<{
+            id?: unknown;
+            digest?: unknown;
+            text?: unknown;
+            attachments?: unknown;
+            resultBindings?: unknown;
+            createdAt?: unknown;
+            acknowledged?: unknown;
+          }>;
+        };
+        if (!Array.isArray(response.replies)) throw new Error("invalid remote peer reply batch");
+        if (typeof response.dataRoot !== "string")
+          throw new Error("peer reply endpoint omitted its data root");
+        assertPeerDataRoot(response.dataRoot, snapshot.dataRoot);
+        for (const reply of response.replies) {
+          if (!allowed()) break;
+          if (
+            typeof reply.id !== "string" ||
+            typeof reply.text !== "string" ||
+            typeof reply.digest !== "string" ||
+            typeof reply.createdAt !== "number" ||
+            !Number.isFinite(reply.createdAt) ||
+            (reply.attachments !== undefined && !Array.isArray(reply.attachments)) ||
+            (reply.resultBindings !== undefined &&
+              (!Array.isArray(reply.resultBindings) ||
+                !reply.resultBindings.every(isResultBinding))) ||
+            peerPayloadDigest({
+              text: reply.text,
+              ...(reply.attachments?.length ? { attachments: reply.attachments } : {}),
+              ...(Array.isArray(reply.resultBindings)
+                ? { resultBindings: reply.resultBindings }
+                : {}),
+            }) !== reply.digest
+          )
+            throw new Error("invalid remote peer reply");
+          let replyText = reply.text;
+          const receivedRefs: string[] = [];
+          for (const rawAttachment of (reply.attachments ?? []) as Array<{
+            name?: unknown;
+            ref?: unknown;
+            marker?: unknown;
+            text?: unknown;
+            sha256?: unknown;
+          }>) {
+            if (
+              typeof rawAttachment.name !== "string" ||
+              typeof rawAttachment.marker !== "string" ||
+              typeof rawAttachment.text !== "string" ||
+              typeof rawAttachment.sha256 !== "string" ||
+              createHash("sha256").update(rawAttachment.text, "utf8").digest("hex") !==
+                rawAttachment.sha256
+            )
+              throw new Error("invalid remote reply attachment");
+            const markerIndex = replyText.indexOf(rawAttachment.marker);
+            if (markerIndex < 0 || replyText.indexOf(rawAttachment.marker, markerIndex + 1) !== -1)
+              throw new Error("reply attachment marker is ambiguous");
+            replyText =
+              replyText.slice(0, markerIndex) +
+              rawAttachment.text +
+              replyText.slice(markerIndex + rawAttachment.marker.length);
+            const binding = Array.isArray(reply.resultBindings)
+              ? (reply.resultBindings as ResultBinding[]).find(
+                  (item) => item.ref === rawAttachment.ref,
+                )
+              : undefined;
+            const localPath = binding
+              ? persistPeerResultArtifact(binding.canonicalRef, rawAttachment.text)
+              : persistPeerAttachment(rawAttachment.name, rawAttachment.text);
+            receivedRefs.push(
+              `${rawAttachment.name}: ${binding ? `${binding.ref} (canonical ${binding.canonicalRef})` : localPath}`,
+            );
+          }
+          const resultBindings = Array.isArray(reply.resultBindings)
+            ? (reply.resultBindings as ResultBinding[])
+            : [];
+          const resolution = resolvePeerResultBindings(ctx, resultBindings);
+          replyText += describePeerResultConflicts(resolution.conflicts);
+          const record: ChiefMessageRecord = {
+            version: 2,
+            build: HERDSMAN_BUILD,
+            id: reply.id,
+            leaseId: correspondence.recipientGeneration,
+            kind: "peer_message",
+            fromSessionId: correspondence.recipientSession,
+            toSessionId: self,
+            leadSessionId: correspondence.recipientSession,
+            peerSource:
+              (correspondence.role ?? "manager") === "lead"
+                ? { role: "lead", remoteOrdinary: true }
+                : { role: "manager" },
+            text: `${replyText}${receivedRefs.length ? `\n\nForwardable received files:\n${receivedRefs.join("\n")}` : ""}`,
+            ...(resolution.bindings.length ? { resultBindings: resolution.bindings } : {}),
+            createdAt: reply.createdAt,
+          };
+          requireFederation();
+          writeCoordinationMessage(record, peerRuntime());
+          importResultBindings(pi, ctx, resolution.bindings, "peer.reply");
+          const ack = JSON.parse(
+            await runPeerEndpoint(
+              machine,
+              "ack",
+              JSON.stringify({
+                ...JSON.parse(request),
+                replyId: reply.id,
+              }),
+              signal,
+            ),
+          ) as { acknowledged?: unknown };
+          if (ack.acknowledged !== true)
+            throw new Error("remote peer reply acknowledgement failed");
+        }
+        // A reply is progress, not route retirement. Keep the verified
+        // Manager-pair correspondence until explicit retirement.
+        lastPeerCorrespondenceErrors.delete(correspondence.id);
+      } catch (error) {
+        if (error instanceof PeerFederationDisabledError) throw error;
+        if (signal?.aborted) break;
+        const message = error instanceof Error ? error.message : String(error);
+        if (lastPeerCorrespondenceErrors.get(correspondence.id) !== message) {
+          try {
+            appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
+            lastPeerCorrespondenceErrors.set(correspondence.id, message);
+          } catch {
+            // One diagnostic failure must not block other correspondences.
+          }
+        }
       }
-      const remoteDiagnostics: RemoteDiagnostic[] = [];
-      let remoteDiagnosticsOmitted = 0;
-      const addRemoteDiagnostic = (diagnostic: RemoteDiagnostic) => {
-        if (remoteDiagnostics.length < maxRemoteDiagnostics) remoteDiagnostics.push(diagnostic);
-        else remoteDiagnosticsOmitted++;
-      };
-      const diagnosticLabel = (value: unknown, fallback: string): string => {
-        const text =
-          typeof value === "string"
-            ? value
-                .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
-                .replace(/\s+/gu, " ")
-                .trim()
-            : "";
-        if (!text) return fallback;
-        const characters = Array.from(text);
-        return characters.length > 80 ? `${characters.slice(0, 79).join("")}…` : text;
-      };
-      const diagnosticBuild = (build: RuntimeBuild): string =>
-        diagnosticLabel(formatRuntimeBuild(build), "unknown");
-      const localPeerSessions = new Set(peers.map((peer) => peer.session));
-      const discoveredRemotePeerRoutes = new Map(remotePeerRoutes);
-      const previousAmbiguousSessions = new Set(ambiguousRemoteSessions);
-      const discoveredAmbiguousSessions = new Set<string>();
-      let machineListingFailed = false;
-      let machineDiscoveryIncomplete = false;
-      let pendingOutbounds: ReturnType<typeof listRemotePeerOutbounds> | undefined;
-      let pendingCorrespondences: ReturnType<typeof listPeerCorrespondences> | undefined;
-      const routeGeneration = remoteRouteGeneration;
-      const remoteDiscoveryAllowed = () =>
-        !signal?.aborted && peerPolicy().remote && routeGeneration === remoteRouteGeneration;
-      if (remoteDiscoveryEligible && remoteDiscoveryAllowed()) {
-        let machines: SavedPeerMachine[];
-        let machineListingSucceeded = false;
-        try {
-          machines = await listSavedPeerMachines(signal);
-          machineListingSucceeded = true;
-        } catch {
-          machines = [];
-          machineListingFailed = true;
-          machineDiscoveryIncomplete = true;
-          addRemoteDiagnostic({ reason: "machine_list_failed" });
+    }
+  };
+
+  const visitRemotePeerMachines = async (
+    ctx: ExtensionContext,
+    allowed: () => boolean,
+    reconcile: (machine: SavedPeerMachine, snapshot: RemotePeerSnapshot) => Promise<void>,
+    signal: AbortSignal | undefined,
+    discovery?: {
+      listed(machines: SavedPeerMachine[] | undefined): void;
+      unreachable(machine: SavedPeerMachine): void;
+      observed(machine: SavedPeerMachine, snapshot: RemotePeerSnapshot): void;
+      refused(machine: SavedPeerMachine): void;
+      probeFailed(machine: SavedPeerMachine): void;
+    },
+  ) => {
+    let machines: SavedPeerMachine[];
+    try {
+      machines = await listSavedPeerMachines(signal);
+    } catch {
+      discovery?.listed(undefined);
+      return;
+    }
+    discovery?.listed(machines);
+    for (const machine of machines) {
+      if (!allowed()) break;
+      if (!machine.reachable) {
+        discovery?.unreachable(machine);
+        continue;
+      }
+      let identityEstablished = false;
+      try {
+        const snapshot = await probePeerEndpoint(machine, signal);
+        if (!allowed()) break;
+        identityEstablished = true;
+        discovery?.observed(machine, snapshot);
+        await reconcile(machine, snapshot);
+      } catch (error) {
+        if (error instanceof PeerFederationDisabledError) {
+          forgetMachineRoutes(machine);
+          discovery?.refused(machine);
+        } else if (identityEstablished) {
+          appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
+        } else {
+          discovery?.probeFailed(machine);
         }
-        if (machineListingSucceeded) {
-          const listedMachines = new Map(machines.map((machine) => [machine.id, machine]));
-          for (const [session, route] of discoveredRemotePeerRoutes) {
-            const listed = listedMachines.get(route.machine.id);
-            if (!listed || listed.reachable) discoveredRemotePeerRoutes.delete(session);
-          }
-          for (const [session, route] of remotePeerRoutes) {
-            const listed = listedMachines.get(route.machine.id);
-            if (listed && !listed.reachable) discoveredRemotePeerRoutes.set(session, route);
-          }
-        }
-        for (const machine of machines) {
-          if (!remoteDiscoveryAllowed()) break;
-          if (!machine.reachable) {
+      }
+    }
+  };
+
+  const reconcileRemotePeers = async (ctx: ExtensionContext, signal?: AbortSignal) => {
+    const operation = peerOperation(ctx, signal);
+    const { self, role, current } = operation;
+    if (!peerPolicy().remote || !current() || (role !== "manager" && role !== "lead")) return;
+
+    const outbounds = listRemotePeerOutbounds().filter((item) => item.session === self);
+    const correspondences = outstandingCorrespondences(self, role);
+    if (!outbounds.length && !correspondences.length) return;
+
+    const routeGeneration = remoteRouteGeneration;
+    const allowed = () =>
+      peerPolicy().remote && routeGeneration === remoteRouteGeneration && current();
+    try {
+      const { own, remoteDiscoveryEligible } = await verifyPeerEligibility(ctx, operation);
+      if (!allowed() || own.role !== role) return;
+      repairPeerRecipients(correspondences, own);
+      const originating = correspondences.filter((item) => item.originSession === self);
+      if (!remoteDiscoveryEligible || (!outbounds.length && !originating.length)) return;
+      await visitRemotePeerMachines(
+        ctx,
+        allowed,
+        (machine, snapshot) =>
+          reconcileMachine(machine, snapshot, own, outbounds, originating, ctx, allowed, signal),
+        signal,
+      );
+    } catch (error) {
+      if (peerPolicy().local) throw error;
+    }
+  };
+
+  const discoverPeers = async (ctx: ExtensionContext, signal?: AbortSignal) => {
+    const operation = peerOperation(ctx, signal);
+    const { self, role, current, sameCoordinator } = operation;
+    const { own, ownContext, assignmentSnapshot, remoteDiscoveryEligible } =
+      await verifyPeerEligibility(ctx, operation);
+    if (!current()) throw new Error("Peer discovery is no longer current; retry list_peers.");
+    const correspondences =
+      peerPolicy().remote && own.role === role ? outstandingCorrespondences(self, role) : [];
+    repairPeerRecipients(correspondences, own);
+    const discovery = ++latestPeerDiscovery;
+    const peers: {
+      session: string;
+      name: string;
+      cwd: string;
+      repo: string;
+      branch: string;
+      workspace_label: string;
+      machine?: SavedPeerMachine;
+    }[] = [];
+    const inventory = await peerObservationInventory(ctx);
+    for (const record of uniqueCoordinatorPlacements(listPeerLeadRecords(peerRuntime()))) {
+      if (
+        (record.role ?? "lead") !== activeRole() ||
+        record.piSessionId === self ||
+        !hasCurrentCoordinatorPresence(record) ||
+        !observedPeer(record, inventory)
+      )
+        continue;
+      const candidateManaged = (assignmentSnapshot?.get(record.piSessionId)?.length ?? 0) > 0;
+      const requireFreshGroup =
+        ownContext.role === "lead" && (ownContext.managed || candidateManaged);
+      const currentOwnContext = requireFreshGroup
+        ? await peerContext(own, ctx, assignmentSnapshot, true)
+        : ownContext;
+      const context = await peerContext(record, ctx, assignmentSnapshot, requireFreshGroup).catch(
+        () => undefined,
+      );
+      if (!context || !currentOwnContext || !canMessagePeer(currentOwnContext, context)) continue;
+      peers.push({
+        session: record.piSessionId,
+        name: record.name ?? (activeRole() === "manager" ? "Manager peer" : "Lead peer"),
+        cwd: record.cwd ?? "",
+        repo: record.repo ?? "",
+        branch: record.branch ?? "",
+        workspace_label: record.workspaceLabel ?? "",
+      });
+    }
+    const remoteDiagnostics: RemoteDiagnostic[] = [];
+    let remoteDiagnosticsOmitted = 0;
+    const addRemoteDiagnostic = (diagnostic: RemoteDiagnostic) => {
+      if (remoteDiagnostics.length < maxRemoteDiagnostics) remoteDiagnostics.push(diagnostic);
+      else remoteDiagnosticsOmitted++;
+    };
+    const diagnosticLabel = (value: unknown, fallback: string): string => {
+      const text =
+        typeof value === "string"
+          ? value
+              .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
+              .replace(/\s+/gu, " ")
+              .trim()
+          : "";
+      if (!text) return fallback;
+      const characters = Array.from(text);
+      return characters.length > 80 ? `${characters.slice(0, 79).join("")}…` : text;
+    };
+    const diagnosticBuild = (build: RuntimeBuild): string =>
+      diagnosticLabel(formatRuntimeBuild(build), "unknown");
+    const localPeerSessions = new Set(peers.map((peer) => peer.session));
+    const discoveredRemotePeerRoutes = new Map(remotePeerRoutes);
+    const previousAmbiguousSessions = new Set(ambiguousRemoteSessions);
+    const discoveredAmbiguousSessions = new Set<string>();
+    let machineListingFailed = false;
+    let machineDiscoveryIncomplete = false;
+    let pendingOutbounds: ReturnType<typeof listRemotePeerOutbounds> | undefined;
+    const originating = correspondences.filter((item) => item.originSession === self);
+    const routeGeneration = remoteRouteGeneration;
+    const remoteDiscoveryAllowed = () =>
+      peerPolicy().remote && routeGeneration === remoteRouteGeneration && current();
+    const refusedSessions = new Set<string>();
+    if (remoteDiscoveryEligible && remoteDiscoveryAllowed()) {
+      const refusedMachines = new Set<string>();
+      discoveryRefusals.add(refusedMachines);
+      const observing = visitRemotePeerMachines(
+        ctx,
+        remoteDiscoveryAllowed,
+        (machine, snapshot) =>
+          reconcileMachine(
+            machine,
+            snapshot,
+            own,
+            (pendingOutbounds ??= listRemotePeerOutbounds()),
+            originating,
+            ctx,
+            remoteDiscoveryAllowed,
+            signal,
+          ),
+        signal,
+        {
+          listed(machines) {
+            if (!machines) {
+              machineListingFailed = true;
+              machineDiscoveryIncomplete = true;
+              addRemoteDiagnostic({ reason: "machine_list_failed" });
+              return;
+            }
+            const listedMachines = new Map(machines.map((machine) => [machine.id, machine]));
+            for (const [session, route] of discoveredRemotePeerRoutes) {
+              const listed = listedMachines.get(route.machine.id);
+              if (!listed || listed.reachable) discoveredRemotePeerRoutes.delete(session);
+            }
+            for (const [session, route] of remotePeerRoutes) {
+              const listed = listedMachines.get(route.machine.id);
+              if (listed && !listed.reachable) discoveredRemotePeerRoutes.set(session, route);
+            }
+          },
+          unreachable(machine) {
             machineDiscoveryIncomplete = true;
             addRemoteDiagnostic({
               machine: diagnosticLabel(machine.label, "machine"),
               reason: "herdr_not_reachable",
             });
-            continue;
-          }
-          let identityEstablished = false;
-          const machinePeersStart = peers.length;
-          try {
-            const snapshot = await probePeerEndpoint(machine, signal);
-            if (!remoteDiscoveryAllowed()) break;
-            identityEstablished = true;
+          },
+          observed(machine, snapshot) {
             const ordinaryLeadScanIncomplete =
               activeRole() === "lead" && snapshot.ordinaryLeadsComplete !== true;
             if (ordinaryLeadScanIncomplete) {
@@ -1702,495 +2141,185 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
               peers.push({
                 session: remote.piSessionId,
                 name: remote.name ?? (remoteRole === "lead" ? "Lead peer" : "Manager peer"),
-                machine: machine.label,
+                machine,
                 cwd: remote.cwd ?? "",
                 repo: remote.repo ?? "",
                 branch: remote.branch ?? "",
                 workspace_label: remote.workspaceLabel ?? "",
               });
             }
-            if (activeRole() === "manager" || activeRole() === "lead") {
-              if (!pendingOutbounds) pendingOutbounds = listRemotePeerOutbounds();
-              for (const candidate of pendingOutbounds) {
-                if (!remoteDiscoveryAllowed()) break;
-                if (
-                  candidate.machine.id !== machine.id ||
-                  candidate.session !== self ||
-                  candidate.dataRoot !== snapshot.dataRoot
-                )
-                  continue;
-                const releaseOutbound = tryClaimRemotePeerOutbound(candidate.id);
-                if (!releaseOutbound) {
-                  continue;
-                }
-                try {
-                  const outbound = readRemotePeerOutbound(candidate.id);
-                  if (
-                    !outbound ||
-                    outbound.machine.id !== machine.id ||
-                    outbound.session !== self ||
-                    outbound.claimId !== candidate.claimId ||
-                    outbound.recipientSession !== candidate.recipientSession ||
-                    outbound.digest !== candidate.digest ||
-                    outbound.dataRoot !== candidate.dataRoot ||
-                    outbound.dataRoot !== snapshot.dataRoot
-                  )
-                    continue;
-                  let envelope = outbound.envelope;
-                  const status = JSON.parse(
-                    await runPeerEndpoint(
-                      machine,
-                      "status",
-                      JSON.stringify({
-                        id: outbound.id,
-                        originSession: outbound.session,
-                        recipientSession: outbound.recipientSession,
-                        digest: outbound.digest,
-                        expectedDataRoot: outbound.dataRoot,
-                      }),
-                      signal,
-                    ),
-                  ) as {
-                    dataRoot?: unknown;
-                    id?: unknown;
-                    digest?: unknown;
-                    status?: unknown;
-                  };
-                  const retry = resolveRemotePeerOutboundRetry(outbound, status, snapshot);
-                  if (retry.kind === "accepted") {
-                    removeRemotePeerOutbound(outbound.id);
-                    continue;
-                  }
-                  if (retry.kind !== "retry") continue;
-                  if (!remoteDiscoveryAllowed()) break;
-                  if (retry.envelope !== envelope) {
-                    envelope = retry.envelope;
-                    retargetRemotePeerOutbound(
-                      outbound.id,
-                      outbound.digest,
-                      outbound.recipientSession,
-                      envelope,
-                    );
-                  }
-                  await deliverRemoteOutbound(machine, outbound.id, envelope, signal);
-                } catch (error) {
-                  if (error instanceof PeerFederationDisabledError) throw error;
-                  // Keep ambiguous acceptance durable; retry status on a later reconciliation.
-                } finally {
-                  releaseOutbound();
-                }
-              }
-              if (!pendingCorrespondences) pendingCorrespondences = listPeerCorrespondences();
-              for (const candidate of pendingCorrespondences) {
-                if (!remoteDiscoveryAllowed()) break;
-                if (
-                  candidate.originSession !== self ||
-                  (candidate.role ?? "manager") !== activeRole()
-                )
-                  continue;
-                const remote = snapshot.peers.find(
-                  (peer) =>
-                    peer.role === (candidate.role ?? "manager") &&
-                    ((candidate.role ?? "manager") !== "lead" ||
-                      (snapshot.ordinaryLeadsComplete === true &&
-                        peer.sessionKind === "ordinary")) &&
-                    peer.piSessionId === candidate.recipientSession,
-                );
-                if (!remote) continue;
-                const correspondence = (() => {
-                  try {
-                    return readPeerCorrespondence(candidate.id);
-                  } catch {
-                    return undefined;
-                  }
-                })();
-                if (!correspondence) continue;
-                try {
-                  if (
-                    correspondence.finalized ||
-                    correspondence.capability !== candidate.capability ||
-                    correspondence.acceptanceId !== candidate.acceptanceId ||
-                    correspondence.originSession !== candidate.originSession ||
-                    correspondence.recipientSession !== candidate.recipientSession ||
-                    (correspondence.role ?? "manager") !== (candidate.role ?? "manager")
-                  )
-                    continue;
-                  if (remote.claim.id !== correspondence.recipientGeneration) {
-                    const recovery = JSON.parse(
-                      await runPeerEndpoint(
-                        machine,
-                        "recover-recipient",
-                        JSON.stringify({
-                          id: correspondence.id,
-                          expectedDataRoot: snapshot.dataRoot,
-                          capability: correspondence.capability,
-                          originSession: correspondence.originSession,
-                          originGeneration: correspondence.originGeneration,
-                          recipientSession: correspondence.recipientSession,
-                          recipientGeneration: correspondence.recipientGeneration,
-                          newRecipientGeneration: remote.claim.id,
-                        }),
-                        signal,
-                      ),
-                    ) as { recovered?: unknown };
-                    if (recovery.recovered !== true) continue;
-                    updatePeerRecipientGeneration(
-                      correspondence.id,
-                      correspondence.capability,
-                      correspondence.recipientSession,
-                      correspondence.recipientGeneration,
-                      remote.claim.id,
-                    );
-                    correspondence.recipientGeneration = remote.claim.id;
-                  }
-                  if (!remoteDiscoveryAllowed()) break;
-                  if (correspondence.originGeneration !== own.claim.id) {
-                    const recovery = JSON.parse(
-                      await runPeerEndpoint(
-                        machine,
-                        "recover",
-                        peerRecoveryRequest(
-                          {
-                            id: correspondence.id,
-                            capability: correspondence.capability,
-                            originSession: correspondence.originSession,
-                            originGeneration: own.claim.id,
-                            previousOriginGeneration: correspondence.originGeneration,
-                            recipientSession: correspondence.recipientSession,
-                            recipientGeneration: correspondence.recipientGeneration,
-                          },
-                          snapshot.dataRoot,
-                        ),
-                        signal,
-                      ),
-                    ) as { recovered?: unknown };
-                    if (recovery.recovered !== true) continue;
-                    updatePeerOriginGeneration(
-                      correspondence.id,
-                      correspondence.capability,
-                      self,
-                      correspondence.originGeneration,
-                      own.claim.id,
-                    );
-                    correspondence.originGeneration = own.claim.id;
-                  }
-                  const request = JSON.stringify({
-                    id: correspondence.id,
-                    expectedDataRoot: snapshot.dataRoot,
-                    capability: correspondence.capability,
-                    originSession: correspondence.originSession,
-                    originGeneration: correspondence.originGeneration,
-                    recipientSession: correspondence.recipientSession,
-                    recipientGeneration: correspondence.recipientGeneration,
-                  });
-                  if (!remoteDiscoveryAllowed()) break;
-                  const polled = await tryPollPeerReplies(() =>
-                    runPeerEndpoint(machine, "poll", request, signal),
-                  );
-                  if (polled === undefined) continue;
-                  const response = JSON.parse(polled) as {
-                    dataRoot?: unknown;
-                    hasReplies?: unknown;
-                    replies?: Array<{
-                      id?: unknown;
-                      digest?: unknown;
-                      text?: unknown;
-                      attachments?: unknown;
-                      resultBindings?: unknown;
-                      createdAt?: unknown;
-                      acknowledged?: unknown;
-                    }>;
-                  };
-                  if (!Array.isArray(response.replies))
-                    throw new Error("invalid remote peer reply batch");
-                  if (typeof response.dataRoot !== "string")
-                    throw new Error("peer reply endpoint omitted its data root");
-                  assertPeerDataRoot(response.dataRoot, snapshot.dataRoot);
-                  for (const reply of response.replies) {
-                    if (!remoteDiscoveryAllowed()) break;
-                    if (
-                      typeof reply.id !== "string" ||
-                      typeof reply.text !== "string" ||
-                      typeof reply.digest !== "string" ||
-                      typeof reply.createdAt !== "number" ||
-                      !Number.isFinite(reply.createdAt) ||
-                      (reply.attachments !== undefined && !Array.isArray(reply.attachments)) ||
-                      (reply.resultBindings !== undefined &&
-                        (!Array.isArray(reply.resultBindings) ||
-                          !reply.resultBindings.every(isResultBinding))) ||
-                      peerPayloadDigest({
-                        text: reply.text,
-                        ...(reply.attachments?.length ? { attachments: reply.attachments } : {}),
-                        ...(Array.isArray(reply.resultBindings)
-                          ? { resultBindings: reply.resultBindings }
-                          : {}),
-                      }) !== reply.digest
-                    )
-                      throw new Error("invalid remote peer reply");
-                    let replyText = reply.text;
-                    const receivedRefs: string[] = [];
-                    for (const rawAttachment of (reply.attachments ?? []) as Array<{
-                      name?: unknown;
-                      ref?: unknown;
-                      marker?: unknown;
-                      text?: unknown;
-                      sha256?: unknown;
-                    }>) {
-                      if (
-                        typeof rawAttachment.name !== "string" ||
-                        typeof rawAttachment.marker !== "string" ||
-                        typeof rawAttachment.text !== "string" ||
-                        typeof rawAttachment.sha256 !== "string" ||
-                        createHash("sha256").update(rawAttachment.text, "utf8").digest("hex") !==
-                          rawAttachment.sha256
-                      )
-                        throw new Error("invalid remote reply attachment");
-                      const markerIndex = replyText.indexOf(rawAttachment.marker);
-                      if (
-                        markerIndex < 0 ||
-                        replyText.indexOf(rawAttachment.marker, markerIndex + 1) !== -1
-                      )
-                        throw new Error("reply attachment marker is ambiguous");
-                      replyText =
-                        replyText.slice(0, markerIndex) +
-                        rawAttachment.text +
-                        replyText.slice(markerIndex + rawAttachment.marker.length);
-                      const binding = Array.isArray(reply.resultBindings)
-                        ? (reply.resultBindings as ResultBinding[]).find(
-                            (item) => item.ref === rawAttachment.ref,
-                          )
-                        : undefined;
-                      const localPath = binding
-                        ? persistPeerResultArtifact(binding.canonicalRef, rawAttachment.text)
-                        : persistPeerAttachment(rawAttachment.name, rawAttachment.text);
-                      receivedRefs.push(
-                        `${rawAttachment.name}: ${binding ? `${binding.ref} (canonical ${binding.canonicalRef})` : localPath}`,
-                      );
-                    }
-                    const resultBindings = Array.isArray(reply.resultBindings)
-                      ? (reply.resultBindings as ResultBinding[])
-                      : [];
-                    const resolution = resolvePeerResultBindings(ctx, resultBindings);
-                    replyText += describePeerResultConflicts(resolution.conflicts);
-                    const record: ChiefMessageRecord = {
-                      version: 2,
-                      build: HERDSMAN_BUILD,
-                      id: reply.id,
-                      leaseId: correspondence.recipientGeneration,
-                      kind: "peer_message",
-                      fromSessionId: correspondence.recipientSession,
-                      toSessionId: self,
-                      leadSessionId: correspondence.recipientSession,
-                      peerSource:
-                        (correspondence.role ?? "manager") === "lead"
-                          ? { role: "lead", remoteOrdinary: true }
-                          : { role: "manager" },
-                      text: `${replyText}${receivedRefs.length ? `\n\nForwardable received files:\n${receivedRefs.join("\n")}` : ""}`,
-                      ...(resolution.bindings.length
-                        ? { resultBindings: resolution.bindings }
-                        : {}),
-                      createdAt: reply.createdAt,
-                    };
-                    requireFederation();
-                    writeCoordinationMessage(record, peerRuntime());
-                    importResultBindings(pi, ctx, resolution.bindings, "peer.reply");
-                    const ack = JSON.parse(
-                      await runPeerEndpoint(
-                        machine,
-                        "ack",
-                        JSON.stringify({
-                          ...JSON.parse(request),
-                          replyId: reply.id,
-                        }),
-                        signal,
-                      ),
-                    ) as { acknowledged?: unknown };
-                    if (ack.acknowledged !== true)
-                      throw new Error("remote peer reply acknowledgement failed");
-                  }
-                  // A reply is progress, not route retirement. Keep the verified
-                  // Manager-pair correspondence until explicit retirement.
-                  lastPeerCorrespondenceErrors.delete(correspondence.id);
-                } catch (error) {
-                  if (error instanceof PeerFederationDisabledError) throw error;
-                  if (signal?.aborted) break;
-                  const message = error instanceof Error ? error.message : String(error);
-                  if (lastPeerCorrespondenceErrors.get(correspondence.id) !== message) {
-                    try {
-                      appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
-                      lastPeerCorrespondenceErrors.set(correspondence.id, message);
-                    } catch {
-                      // One diagnostic failure must not block other correspondences.
-                    }
-                  }
-                }
+          },
+          refused(machine) {
+            addRemoteDiagnostic({
+              machine: diagnosticLabel(machine.label, "machine"),
+              reason: "federation_disabled",
+            });
+          },
+          probeFailed(machine) {
+            machineDiscoveryIncomplete = true;
+            addRemoteDiagnostic({
+              machine: diagnosticLabel(machine.label, "machine"),
+              reason: "probe_failed",
+            });
+            for (const [session, route] of discoveredRemotePeerRoutes)
+              if (route.machine.id === machine.id) discoveredRemotePeerRoutes.delete(session);
+            for (const [session, route] of remotePeerRoutes) {
+              if (route.machine.id !== machine.id) continue;
+              const current = discoveredRemotePeerRoutes.get(session);
+              if (current) {
+                discoveredAmbiguousSessions.add(session);
+                discoveredRemotePeerRoutes.delete(session);
+              } else {
+                discoveredRemotePeerRoutes.set(session, route);
               }
             }
-          } catch (error) {
-            if (error instanceof PeerFederationDisabledError) {
-              forgetMachineRoutes(machine);
-              for (const [session, route] of discoveredRemotePeerRoutes)
-                if (route.machine.id === machine.id) discoveredRemotePeerRoutes.delete(session);
-              peers.splice(machinePeersStart);
-              addRemoteDiagnostic({
-                machine: diagnosticLabel(machine.label, "machine"),
-                reason: "federation_disabled",
-              });
-            } else if (identityEstablished) {
-              appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
-            } else {
-              machineDiscoveryIncomplete = true;
-              addRemoteDiagnostic({
-                machine: diagnosticLabel(machine.label, "machine"),
-                reason: "probe_failed",
-              });
-              for (const [session, route] of discoveredRemotePeerRoutes)
-                if (route.machine.id === machine.id) discoveredRemotePeerRoutes.delete(session);
-              for (const [session, route] of remotePeerRoutes) {
-                if (route.machine.id !== machine.id) continue;
-                const current = discoveredRemotePeerRoutes.get(session);
-                if (current) {
-                  discoveredAmbiguousSessions.add(session);
-                  discoveredRemotePeerRoutes.delete(session);
-                } else {
-                  discoveredRemotePeerRoutes.set(session, route);
-                }
-              }
-            }
-          }
-        }
-        if (machineDiscoveryIncomplete) {
-          for (const session of previousAmbiguousSessions) discoveredAmbiguousSessions.add(session);
-        }
-        for (const session of discoveredAmbiguousSessions)
-          discoveredRemotePeerRoutes.delete(session);
-        for (const session of discoveredAmbiguousSessions) {
-          const index = peers.findIndex((peer) => peer.session === session && "machine" in peer);
-          if (index >= 0) peers.splice(index, 1);
-        }
+          },
+        },
+      );
+      try {
+        await observing;
+      } finally {
+        discoveryRefusals.delete(refusedMachines);
       }
-      const policy = peerPolicy();
-      if (!policy.local) requireLocalPeerCommunication();
-      const remoteResultsValid = policy.remote && remoteRouteGeneration === routeGeneration;
-      if (!remoteResultsValid) {
-        for (let i = peers.length - 1; i >= 0; i--) if ("machine" in peers[i]) peers.splice(i, 1);
-        remoteDiagnostics.length = 0;
-        remoteDiagnosticsOmitted = 0;
+      for (const [session, route] of discoveredRemotePeerRoutes) {
+        if (!refusedMachines.has(route.machine.id)) continue;
+        refusedSessions.add(session);
+        discoveredRemotePeerRoutes.delete(session);
       }
-      if (
-        remoteResultsValid &&
-        (activeRole() === "manager" || activeRole() === "lead") &&
-        discovery === latestPeerDiscovery &&
-        !signal?.aborted &&
-        !machineListingFailed
-      ) {
-        remotePeerRoutes.clear();
-        for (const [session, route] of discoveredRemotePeerRoutes)
-          remotePeerRoutes.set(session, route);
-        ambiguousRemoteSessions.clear();
-        for (const session of discoveredAmbiguousSessions) ambiguousRemoteSessions.add(session);
+      for (let i = peers.length - 1; i >= 0; i--) {
+        const { machine, session } = peers[i];
+        if (!machine || !refusedMachines.has(machine.id)) continue;
+        refusedSessions.add(session);
+        peers.splice(i, 1);
       }
-      if (
-        remoteResultsValid &&
-        discovery === latestPeerDiscovery &&
-        activeRole() === "lead" &&
-        !remoteDiscoveryEligible
-      ) {
-        for (const [session, route] of remotePeerRoutes)
-          if (route.role === "lead") remotePeerRoutes.delete(session);
-        ambiguousRemoteSessions.clear();
+      if (machineDiscoveryIncomplete) {
+        for (const session of previousAmbiguousSessions) discoveredAmbiguousSessions.add(session);
       }
-      const discovered = new Set(peers.map((peer) => peer.session));
-      const replyCorrespondences = new Map<string, PeerCorrespondence | null>();
-      if (
-        remoteResultsValid &&
-        (activeRole() === "manager" || activeRole() === "lead") &&
-        own.role === activeRole()
+      for (const session of discoveredAmbiguousSessions) discoveredRemotePeerRoutes.delete(session);
+      for (const session of discoveredAmbiguousSessions) {
+        const index = peers.findIndex(
+          (peer) => peer.session === session && peer.machine !== undefined,
+        );
+        if (index >= 0) peers.splice(index, 1);
+      }
+    }
+    if (!sameCoordinator())
+      throw new Error("Peer discovery is no longer current; retry list_peers.");
+    const policy = peerPolicy();
+    if (!policy.local) requireLocalPeerCommunication();
+    const remoteResultsValid =
+      policy.remote && remoteRouteGeneration === routeGeneration && current();
+    if (!remoteResultsValid) {
+      for (let i = peers.length - 1; i >= 0; i--) if (peers[i].machine) peers.splice(i, 1);
+      remoteDiagnostics.length = 0;
+      remoteDiagnosticsOmitted = 0;
+    }
+    if (
+      remoteResultsValid &&
+      (activeRole() === "manager" || activeRole() === "lead") &&
+      discovery === latestPeerDiscovery &&
+      !machineListingFailed
+    ) {
+      remotePeerRoutes.clear();
+      for (const [session, route] of discoveredRemotePeerRoutes)
+        remotePeerRoutes.set(session, route);
+      ambiguousRemoteSessions.clear();
+      for (const session of discoveredAmbiguousSessions) ambiguousRemoteSessions.add(session);
+    }
+    if (
+      remoteResultsValid &&
+      discovery === latestPeerDiscovery &&
+      activeRole() === "lead" &&
+      !remoteDiscoveryEligible
+    ) {
+      for (const [session, route] of remotePeerRoutes)
+        if (route.role === "lead") remotePeerRoutes.delete(session);
+      ambiguousRemoteSessions.clear();
+    }
+    const discovered = new Set(peers.map((peer) => peer.session));
+    const replyCorrespondences = new Map<string, PeerCorrespondence | null>();
+    if (
+      remoteResultsValid &&
+      (activeRole() === "manager" || activeRole() === "lead") &&
+      own.role === activeRole()
+    )
+      for (const correspondence of correspondences) {
+        if (!matchesReturnRecipient(correspondence, own)) continue;
+        replyCorrespondences.set(
+          correspondence.originSession,
+          replyCorrespondences.has(correspondence.originSession) ? null : correspondence,
+        );
+      }
+    const replyOnly = [...replyCorrespondences]
+      .filter(
+        (entry): entry is [string, PeerCorrespondence] =>
+          entry[1] !== null &&
+          (activeRole() !== "lead" ||
+            (!!own &&
+              assignmentSnapshot !== undefined &&
+              isRemoteOrdinaryLead(own, assignmentSnapshot))) &&
+          entry[0] !== self &&
+          !discovered.has(entry[0]) &&
+          !refusedSessions.has(entry[0]) &&
+          !remotePeerRoutes.has(entry[0]) &&
+          !ambiguousRemoteSessions.has(entry[0]),
       )
-        for (const correspondence of correspondences) {
-          if (!matchesReturnRecipient(correspondence, own)) continue;
-          replyCorrespondences.set(
-            correspondence.originSession,
-            replyCorrespondences.has(correspondence.originSession) ? null : correspondence,
-          );
-        }
-      const replyOnly = [...replyCorrespondences]
-        .filter(
-          (entry): entry is [string, PeerCorrespondence] =>
-            entry[1] !== null &&
-            (activeRole() !== "lead" ||
-              (!!own &&
-                assignmentSnapshot !== undefined &&
-                isRemoteOrdinaryLead(own, assignmentSnapshot))) &&
-            entry[0] !== self &&
-            !discovered.has(entry[0]) &&
-            !remotePeerRoutes.has(entry[0]) &&
-            !ambiguousRemoteSessions.has(entry[0]),
-        )
-        .map(([session, correspondence]) => ({
-          session,
-          ...(correspondence.originDisplay?.name
-            ? { name: correspondence.originDisplay.name }
-            : {}),
-          ...(correspondence.originDisplay?.workspaceLabel
-            ? { workspace_label: correspondence.originDisplay.workspaceLabel }
-            : {}),
-        }));
-      const discoveryPayload = {
-        self,
-        peers,
-        ...(replyOnly.length ? { reply_only: replyOnly } : {}),
-        ...(remoteDiagnostics.length
-          ? {
-              remote_diagnostics: remoteDiagnostics,
-              ...(remoteDiagnosticsOmitted
-                ? { remote_diagnostics_omitted: remoteDiagnosticsOmitted }
-                : {}),
-            }
+      .map(([session, correspondence]) => ({
+        session,
+        ...(correspondence.originDisplay?.name ? { name: correspondence.originDisplay.name } : {}),
+        ...(correspondence.originDisplay?.workspaceLabel
+          ? { workspace_label: correspondence.originDisplay.workspaceLabel }
           : {}),
-      };
-      const presentedPayload = params.internal
-        ? discoveryPayload
-        : {
-            ...discoveryPayload,
-            self: { role: activeRole() },
-            peers: peers.map(({ session, ...peer }) => ({
-              target: rememberCoordinatorTarget(
-                pi,
-                ctx,
-                activeRole() as "lead" | "manager",
-                session,
-              ),
+      }));
+    const presentedPayload = {
+      self: { role },
+      peers: peers.map(({ session, machine, ...peer }) => ({
+        target: rememberCoordinatorTarget(pi, ctx, role as "lead" | "manager", session),
+        ...peer,
+        ...(machine ? { machine: machine.label } : {}),
+      })),
+      ...(replyOnly.length
+        ? {
+            reply_only: replyOnly.map(({ session, ...peer }) => ({
+              target: rememberCoordinatorTarget(pi, ctx, role as "lead" | "manager", session),
               ...peer,
             })),
-            ...(replyOnly.length
-              ? {
-                  reply_only: replyOnly.map(({ session, ...peer }) => ({
-                    target: rememberCoordinatorTarget(
-                      pi,
-                      ctx,
-                      activeRole() as "lead" | "manager",
-                      session,
-                    ),
-                    ...peer,
-                  })),
-                }
+          }
+        : {}),
+      ...(remoteDiagnostics.length
+        ? {
+            remote_diagnostics: remoteDiagnostics,
+            ...(remoteDiagnosticsOmitted
+              ? { remote_diagnostics_omitted: remoteDiagnosticsOmitted }
               : {}),
-          };
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(presentedPayload),
-          },
-        ],
-        details: {
-          ok: true,
-          action: "list",
-          ...presentedPayload,
+          }
+        : {}),
+    };
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(presentedPayload),
         },
-      };
-    }
+      ],
+      details: {
+        ok: true,
+        action: "list",
+        ...presentedPayload,
+      },
+    };
+  };
+
+  const executePeerMessage = async (
+    _id: string,
+    raw: unknown,
+    signal: AbortSignal | undefined,
+    _update: unknown,
+    ctx: ExtensionContext,
+  ) => {
+    const params = raw as PeerOperation;
+    if (params.action === "list") return discoverPeers(ctx, signal);
+    await verifyPeerRole(ctx);
     const resolvedTarget = resolveCoordinatorTarget(ctx, params.target);
     if (resolvedTarget.role !== activeRole())
       throw new Error("Peer target role does not match the current role; run `list_peers` again.");
@@ -2886,20 +3015,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     },
     supervisorMessage: executeSupervisorMessage,
     peerMessage: executePeerMessage,
-    reconcileRemotePeers: async (ctx: ExtensionContext, signal?: AbortSignal): Promise<void> => {
-      if (!peerPolicy().remote) return;
-      try {
-        await executePeerMessage(
-          "remote-reconciliation",
-          { action: "list", internal: true },
-          signal,
-          undefined,
-          ctx,
-        );
-      } catch (error) {
-        if (peerPolicy().local) throw error;
-      }
-    },
+    reconcileRemotePeers,
     latestCustomMessageText,
     prepareLeadSupervisorStateMessage,
     prepareCoordinationInput,

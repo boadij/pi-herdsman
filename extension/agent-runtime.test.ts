@@ -8455,10 +8455,10 @@ test("owner ask delivery is branch-local and recovers on tree navigation", async
     piSessionId: identity.piSessionId,
   });
   branch.push({ customType: "pi-herdsman-agent-ask", details: ask });
-  pi.events.get("session_tree")![0](undefined, context);
+  await pi.events.get("session_tree")![0](undefined, context);
   assert.equal(pi.sent.length, 1);
   branch.length = 0;
-  pi.events.get("session_tree")![0](undefined, context);
+  await pi.events.get("session_tree")![0](undefined, context);
   assert.equal(pi.sent.length, 2);
   assert.deepEqual(pi.sentMessageCalls[0]?.options, {
     triggerTurn: true,

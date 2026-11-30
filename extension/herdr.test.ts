@@ -47,6 +47,7 @@ import {
   prepareHerdrManagerPane,
   startHerdrManagerInPane,
   matchesExpectedSession,
+  readAssignmentSessionCheckout,
   readPiSessionHeaderId,
   sameObservedSessionPath,
   sessionIdentity,
@@ -4420,6 +4421,35 @@ test("Pi session header reads are bounded, handle short reads, and close descrip
     syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("assignment session checkout requires an exact header and absolute persisted CWD", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-assignment-header-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const piSessionFile = join(root, "session.jsonl");
+  const id = "assigned-lead";
+  const assignment = { id, piSessionFile };
+  // The checkout may have already been removed.
+  const cwd = join(root, "removed");
+  assert.deepEqual(readAssignmentSessionCheckout({ id }), { status: "unrecorded" });
+  assert.deepEqual(readAssignmentSessionCheckout(assignment), { status: "unavailable" });
+  for (const scenario of [
+    { header: { id, cwd }, status: { status: "verified", cwd } },
+    { header: { id: "different", cwd }, status: { status: "conflict" } },
+    { header: { id }, status: { status: "unavailable" } },
+    { header: { id, cwd: "relative" }, status: { status: "unavailable" } },
+    { header: { id, cwd: 42 }, status: { status: "unavailable" } },
+    { header: { id, cwd: cwd + "\0invalid" }, status: { status: "unavailable" } },
+  ]) {
+    writeFileSync(
+      piSessionFile,
+      JSON.stringify({ type: "session", ...scenario.header }) + "\n" + "body\n".repeat(512_000),
+    );
+    assert.deepEqual(readAssignmentSessionCheckout(assignment), scenario.status);
+  }
+  assert.deepEqual(readAssignmentSessionCheckout({ id, piSessionFile: "relative.jsonl" }), {
+    status: "unavailable",
+  });
 });
 
 test("session matching keeps id and canonical path observations kind-aware", () => {

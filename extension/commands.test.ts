@@ -28,9 +28,11 @@ import {
   acquireProcessLock,
   ProcessLockOccupiedError,
   readLiveProcessLock,
+  readProcessLockStatus,
 } from "./lock.ts";
 import {
   claimChiefLease as claimChiefLeaseRaw,
+  chiefLeaseIsHeld,
   COORDINATOR_DEFINITION_ENTRY,
   coordinationMessageDigest,
   coordinationMessagePath,
@@ -432,7 +434,7 @@ test("registered Manager command removes persisted required evidence through the
       return respond({});
     },
   });
-  const context = fakeContext() as any;
+  const context = fakeContext(pi.entries) as any;
   context.sessionManager.getSessionId = () => LEAD_SESSION_ID;
   context.mode = "rpc";
   context.hasUI = true;
@@ -1895,7 +1897,7 @@ test("session tree restoration respects checkpoint order and tool policies", asy
         activeTools: ["read", "bash"],
         allTools: [{ name: "history" }, ...(scenario.extraTools ?? []).map((name) => ({ name }))],
       });
-      let selectedBranch = "chiefToLead" in scenario ? [] : scenario.branch;
+      let selectedBranch = "chiefToLead" in scenario ? pi.entries : scenario.branch;
       const context = fakeContext(pi.entries, selectedBranch) as any;
       context.sessionManager.getBranch = () => selectedBranch;
       context.cwd = cwd;
@@ -2106,12 +2108,12 @@ test("Manager transitions and mode changes preserve the ordinary Lead baseline",
       removePeerLeadRecord(peerRuntime(), targetId);
     }
     await pi.commandOptions.get("lead-flexible").handler("", context);
-    assert.deepEqual(pi.pi.getActiveTools(), managerTools);
+    assert.equal(sessionLeadRoleState(pi.entries)?.role, "lead");
+    assert.deepEqual(pi.pi.getActiveTools(), [...baseline, ...leadToolsWithSkill]);
     assert.deepEqual(sessionLeadExecutionState(pi.entries), {
       mode: "flexible",
       leadTools: [...baseline],
     });
-    await pi.commandOptions.get("manager-leave").handler("", context);
     assert.deepEqual(pi.pi.getActiveTools(), [...baseline, ...leadToolsWithSkill]);
     assert.deepEqual(sessionLeadExecutionState(pi.entries)?.leadTools, [...baseline]);
     pi.pi.setActiveTools([...baseline, "history", "notes", ...leadTools]);
@@ -2148,15 +2150,12 @@ test("Manager transitions and mode changes preserve the ordinary Lead baseline",
     const refresh = pi.commandOptions.get("manager-refresh").handler("", context);
     await waiting;
     await pi.commandOptions.get("manager-leave").handler("", context);
-    assert.deepEqual(pi.pi.getActiveTools(), [
-      ...baseline,
-      "history",
-      "notes",
-      ...leadToolsWithSkill,
-    ]);
+    assert.deepEqual(pi.pi.getActiveTools(), managerTools);
+    assert.match(notices.at(-1)!, /already in progress/);
     releaseIdle();
     await refresh;
-    assert.ok(notices.some((message) => message.includes("mode changed")));
+    assert.match(notices.at(-1)!, /Manager profile refreshed/);
+    await pi.commandOptions.get("manager-leave").handler("", context);
     assert.deepEqual(pi.pi.getActiveTools(), [
       ...baseline,
       "history",
@@ -3110,12 +3109,12 @@ test("Chief transitions and mode changes preserve the ordinary Lead baseline", a
     ]);
     assert.deepEqual(pi.pi.getActiveTools(), chiefTools);
     await pi.commandOptions.get("lead-flexible").handler("", context);
-    assert.deepEqual(pi.pi.getActiveTools(), chiefTools);
+    assert.equal(sessionLeadRoleState(pi.entries)?.role, "lead");
+    assert.deepEqual(pi.pi.getActiveTools(), [...baseline, ...leadToolsWithSkill]);
     assert.deepEqual(sessionLeadExecutionState(pi.entries), {
       mode: "flexible",
       leadTools: [...baseline],
     });
-    await pi.commandOptions.get("chief-leave").handler("", context);
     await t.waitFor(() => assert.equal(tabLabel, "Lead"));
     assert.deepEqual(tabRenames, ["Lead", "Chief", "Lead"]);
     assert.deepEqual(renameArgs.at(-1), ["tab", "rename", "chief-baseline-tab", "Lead"]);
@@ -3165,16 +3164,6 @@ test("persisted Chief restores the saved ordinary execution profile on exit", as
     );
 
     const restoredTools = leadToolsWithSkill;
-    const setActiveTools = pi.pi.setActiveTools;
-    let failRestore = true;
-    pi.pi.setActiveTools = (next: string[]) => {
-      if (failRestore && next.join("|") === restoredTools.join("|")) {
-        failRestore = false;
-        throw new Error("ordinary profile restoration failed");
-      }
-      setActiveTools(next);
-    };
-
     await pi.commandOptions.get("chief-leave").handler("", context);
 
     assert.deepEqual(pi.pi.getActiveTools(), restoredTools);
@@ -3182,13 +3171,6 @@ test("persisted Chief restores the saved ordinary execution profile on exit", as
       mode: "orchestrate",
       leadTools: baseline,
     });
-    assert.ok(
-      entries.some(
-        (entry: any) =>
-          entry.customType === "pi_herdsman_role_error" &&
-          entry.data.error.includes("ordinary profile restoration failed"),
-      ),
-    );
     const promptEvent = {
       systemPrompt: "base",
       systemPromptOptions: { sections: {} as Record<string, string> },
@@ -3462,15 +3444,16 @@ test("active Manager stats aggregates unique assigned Lead trees and omits unava
     totalTokens: amount,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   });
-  const manager = fakeRepositoryChiefPi({ activeTools: ["read"], exec }, testTmpRoot);
-  const context = fakeContext([
+  const entries = [
     {
       type: "usage",
       provider: "test",
       model: "manager",
       usage: currentUsage(2),
     },
-  ]) as any;
+  ];
+  const manager = fakeRepositoryChiefPi({ activeTools: ["read"], exec, entries }, testTmpRoot);
+  const context = fakeContext(entries) as any;
   context.cwd = testTmpRoot;
   context.hasUI = true;
   const notices: string[] = [];
@@ -3855,7 +3838,7 @@ test("active Manager supervision refreshes serialize and coalesce concurrent req
     },
     testTmpRoot,
   );
-  const context = fakeContext() as any;
+  const context = fakeContext(pi.entries) as any;
   context.cwd = testTmpRoot;
   context.mode = "rpc";
   registerExtension!(pi.pi as never);
@@ -4431,12 +4414,15 @@ test("root Lead explicitly enters Manager; a competing root session stays Lead",
     assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "manager");
     assert.ok(readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native(projectCwd)));
     await first.commandOptions.get("chief").handler("", ctx1);
-    assert.ok(
-      managerNotices.some((message) =>
-        /Chief mode is unavailable to a project Manager/.test(message),
-      ),
+    assert.deepEqual(first.pi.getActiveTools(), chiefTools);
+    assert.equal(
+      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native(projectCwd)),
+      undefined,
     );
+    assert.equal(readManagerRecoveryReference(runtime, repo), undefined);
+    await first.commandOptions.get("manager").handler("", ctx1);
     assert.deepEqual(first.pi.getActiveTools(), managerTools);
+    assert.equal(readManagerRecoveryReference(runtime, repo)?.piSessionFile, sessionFile);
     const collisionNotices: string[] = [];
     ctx2.ui.notify = (message: string) => collisionNotices.push(message);
     identitySessionId = secondSessionId;
@@ -4991,7 +4977,7 @@ test("Manager leave suspends authority when lease release fails", async (t) => {
     },
     projectCwd,
   );
-  const ctx = fakeContext() as any;
+  const ctx = fakeContext(pi.entries) as any;
   ctx.cwd = projectCwd;
   const notices: string[] = [];
   ctx.ui.notify = (message: string) => notices.push(message);
@@ -6025,6 +6011,216 @@ function managerBootstrapLockPath(cwd: string): string {
   );
 }
 
+test("direct Coordinator switches preserve the session, retire claims, and cannot restore old Manager branches", async (t) => {
+  const cwd = realFs.mkdtempSync(join(tmpdir(), "direct-role-switching-"));
+  const harness = managerBootstrapHarness(cwd);
+  const { pi, context, notices } = harness;
+  const runtime = supervisionRuntime();
+  const gitDir = join(cwd, ".git");
+  const canonicalRepoKey = () => realFs.realpathSync.native(gitDir);
+  const sessionId = context.sessionManager.getSessionId();
+  const command = (name: string) => pi.commandOptions.get(name)!.handler("", context);
+  const assertRole = (role: "lead" | "chief" | "manager", mode?: "flexible" | "orchestrate") => {
+    assert.equal(sessionLeadRoleState(pi.entries)?.role, role, notices.join("\n"));
+    assert.equal(context.sessionManager.getSessionId(), sessionId);
+    assert.equal(chiefLeaseIsHeld(runtime), role === "chief");
+    const descriptor = realFs.existsSync(gitDir)
+      ? readManagerDescriptor(runtime, canonicalRepoKey())
+      : undefined;
+    assert.equal(descriptor?.piSessionId, role === "manager" ? sessionId : undefined);
+    if (mode) assert.equal(sessionLeadExecutionState(pi.entries)?.mode, mode);
+    assert.equal(pi.pi.getActiveTools().includes("list_staff"), role !== "lead");
+    assert.equal(pi.pi.getActiveTools().includes("delegate_work"), role === "manager");
+  };
+  const label = `role-switch-agent-${randomUUID().slice(0, 8)}`;
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  const agent = { ...managedState(label), ownerSessionId: sessionId };
+  t.after(async () => {
+    resetAgentMailbox(mailbox);
+    await harness.cleanup();
+  });
+  await pi.events.get("session_start")![0](undefined, context);
+  writeAgentState(mailbox, agent);
+  await command("chief");
+  assertRole("chief");
+  harness.confirm(false);
+  await command("manager");
+  assertRole("chief");
+  assert.equal(realFs.existsSync(gitDir), false);
+  assert.match(notices.at(-1)!, /cancelled/);
+
+  harness.confirm(true);
+  await command("manager");
+  assertRole("manager");
+  const managerBranch = [...pi.entries];
+  await command("chief");
+  assertRole("chief");
+  const competingManager = claimManagerLease({
+    build: HERDSMAN_BUILD,
+    canonicalRepoKey: canonicalRepoKey(),
+    repoKey: canonicalRepoKey(),
+    piSessionId: randomUUID(),
+    paneId: "other-manager-pane",
+    tabId: "other-manager-tab",
+    workspaceId: WORKSPACE,
+  });
+  try {
+    await command("manager");
+    assert.equal(
+      readManagerDescriptor(runtime, canonicalRepoKey())?.leaseId,
+      competingManager.descriptor.leaseId,
+    );
+    assert.equal(chiefLeaseIsHeld(runtime), true);
+    assert.equal(sessionLeadRoleState(pi.entries)?.role, "chief");
+    assert.match(notices.at(-1)!, /already has an active Manager/);
+  } finally {
+    competingManager.release();
+  }
+  await command("lead-orchestrate");
+  assertRole("lead", "orchestrate");
+  await command("manager");
+  assertRole("manager");
+  await command("lead-flexible");
+  assertRole("lead", "flexible");
+
+  assert.equal(readAgentState(mailbox)?.runId, agent.runId);
+  assert.equal(readAgentState(mailbox)?.ownerSessionId, sessionId);
+
+  context.sessionManager.getBranch = () => managerBranch;
+  await invokeEventHandlers(pi, "session_tree")({}, context);
+  assertRole("lead");
+});
+
+test("role switches recover dead Chief and Manager locks without descriptors", async (t) => {
+  const cwd = realFs.mkdtempSync(join(tmpdir(), "role-switch-stale-locks-"));
+  const harness = managerBootstrapHarness(cwd);
+  t.after(harness.cleanup);
+  const { pi, context, notices } = harness;
+  const runtime = supervisionRuntime();
+  const command = (name: string) => pi.commandOptions.get(name)!.handler("", context);
+  const deadOwner = (lock: string) => {
+    const pid = 2147483647;
+    const id = randomUUID();
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, `${pid}-${id}`), JSON.stringify({ pid, id }));
+    assert.deepEqual(readProcessLockStatus(lock), { claim: { pid, id }, live: false });
+  };
+
+  assert.equal(harness.git(["init"]).status, 0);
+  assert.equal(harness.git(["commit", "--allow-empty", "-m", "initial"]).status, 0);
+  const repo = realFs.realpathSync.native(join(cwd, ".git"));
+  await pi.events.get("session_start")![0](undefined, context);
+  deadOwner(runtime.lock);
+  assert.equal(realFs.existsSync(runtime.descriptor), false);
+  await command("chief");
+  assert.equal(chiefLeaseIsHeld(runtime), true, notices.join("; "));
+
+  const descriptor = managerDescriptorPath(runtime, repo);
+  deadOwner(`${descriptor}.lock`);
+  assert.equal(realFs.existsSync(descriptor), false);
+  await command("manager");
+  assert.equal(sessionLeadRoleState(pi.entries)?.role, "manager", notices.join("; "));
+  assert.equal(readManagerDescriptor(runtime, repo)?.claim.pid, process.pid);
+  assert.equal(chiefLeaseIsHeld(runtime), false);
+});
+
+test("a role switch excludes competing commands and does not commit after navigation", async (t) => {
+  const cwd = realFs.mkdtempSync(join(tmpdir(), "role-switch-navigation-"));
+  const harness = managerBootstrapHarness(cwd);
+  const { pi, context, notices } = harness;
+  t.after(harness.cleanup);
+  await pi.events.get("session_start")![0](undefined, context);
+  const command = (name: string) => pi.commandOptions.get(name)!.handler("", context);
+  await command("chief");
+  const idle = testGate<void>();
+  context.waitForIdle = () => idle.promise;
+  const pending = command("lead-orchestrate");
+  assert.deepEqual(await pi.events.get("input")![0]({ text: "start a new turn" }, context), {
+    action: "handled",
+  });
+  await command("lead-flexible");
+  assert.match(notices.at(-1)!, /already in progress/);
+  assert.equal(await pi.events.get("session_before_tree")![0]({}, context), undefined);
+  idle.resolve();
+  await pending;
+  assert.match(notices.at(-1)!, /branch changed/);
+  assert.equal(chiefLeaseIsHeld(supervisionRuntime()), true);
+  assert.equal(sessionLeadRoleState(pi.entries)?.role, "chief");
+  assert.equal(
+    await pi.events.get("input")![0]({ text: "resume normal input" }, context),
+    undefined,
+  );
+});
+
+test("late Manager verification gates execution and navigation then falls back to Lead", async (t) => {
+  const cwd = realFs.mkdtempSync(join(tmpdir(), "role-switch-late-failure-"));
+  const harness = managerBootstrapHarness(cwd);
+  const { pi, context, notices } = harness;
+  const runtime = supervisionRuntime();
+  const gitDir = join(cwd, ".git");
+  const canonicalRepoKey = () => realFs.realpathSync.native(gitDir);
+  const paused = testGate<void>();
+  const resume = testGate<void>();
+  t.after(() => {
+    resume.resolve();
+    return harness.cleanup();
+  });
+  await pi.events.get("session_start")![0](undefined, context);
+  await pi.commandOptions.get("chief")!.handler("", context);
+  const originalExec = pi.pi.exec;
+  let failed = false;
+  pi.pi.exec = async (command: string, args: string[], options: any) => {
+    if (
+      !failed &&
+      command === "herdr" &&
+      args[0] === "agent" &&
+      args[1] === "get" &&
+      realFs.existsSync(gitDir) &&
+      readManagerDescriptor(runtime, canonicalRepoKey())
+    ) {
+      failed = true;
+      paused.resolve();
+      await resume.promise;
+      harness.setHerdrIdentity("replaced-pane", WORKSPACE);
+    }
+    return originalExec(command, args, options);
+  };
+  const switching = pi.commandOptions.get("manager")!.handler("", context);
+  await Promise.race([
+    paused.promise,
+    switching.then(() =>
+      assert.fail(`Manager verification did not reach the gate: ${notices.join("; ")}`),
+    ),
+  ]);
+  try {
+    for (const event of [
+      "session_before_tree",
+      "session_before_switch",
+      "session_before_fork",
+      "session_before_compact",
+    ])
+      assert.deepEqual(await pi.events.get(event)![0]({}, context), { cancel: true });
+    let aborted = false;
+    context.abort = () => {
+      aborted = true;
+    };
+    await invokeEventHandlers(pi, "before_agent_start")({}, context);
+    assert.equal(aborted, true);
+    assert.deepEqual(await pi.events.get("cache_warming_decision")![0]({}, context), {
+      action: "stop",
+    });
+  } finally {
+    resume.resolve();
+  }
+  await switching;
+  assert.equal(chiefLeaseIsHeld(runtime), false);
+  assert.equal(readManagerDescriptor(runtime, canonicalRepoKey()), undefined);
+  assert.equal(readManagerRecoveryReference(runtime, canonicalRepoKey()), undefined);
+  assert.equal(sessionLeadRoleState(pi.entries)?.role, "lead");
+  assert.equal(pi.pi.getActiveTools().includes("list_staff"), false);
+  assert.match(notices.at(-1)!, /Current role: Flexible Lead/);
+});
+
 test("Manager bootstrap Git diagnostics redact config arguments but retain failed operation status", (t) => {
   const cwd = realFs.mkdtempSync(join(tmpdir(), "manager-bootstrap-diagnostic-"));
   const harness = managerBootstrapHarness(cwd);
@@ -6198,12 +6394,12 @@ test("a named ordinary Lead can enter, restore and leave default Manager mode", 
     harness.notices.join("\n"),
   );
 
-  const choices = ["Project management  Active", "Leave Manager mode"];
-  harness.context.ui.select = async (_title: string, options: string[]) => {
-    const choice = choices.shift();
-    return options.find((option) => option === choice);
-  };
-  await harness.pi.commandOptions.get("herdsman")!.handler("", harness.context);
+  await harness.pi.commandOptions.get("lead-flexible")!.handler("", harness.context);
+  assert.match(harness.notices.at(-1)!, /bound to custom-lead/);
+  assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "manager");
+  harness.context.ui.select = async (_title: string, options: string[]) =>
+    options.find((option) => option === "custom-lead");
+  await harness.pi.commandOptions.get("lead")!.handler("", harness.context);
   assert.equal(
     readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role,
     "lead",
@@ -7307,6 +7503,19 @@ async function managerRemovalFixture(
     leaseId: "manager-lease",
     piSessionId: "manager-session",
   };
+  const piSessionFile = join(repoKey, "persisted-session.jsonl");
+  const persistedCwd = options.primaryCheckoutAsWorktree
+    ? repoKey
+    : (persistedCheckoutPath ?? checkoutPath);
+  if (!options.missingSessionProvenance)
+    realFs.writeFileSync(
+      piSessionFile,
+      JSON.stringify({
+        type: "session",
+        id: options.persistedSessionId ?? "assigned-lead",
+        cwd: persistedCwd,
+      }) + "\n",
+    );
   let assignment: any = {
     version: 2,
     id: "assigned-lead",
@@ -7318,7 +7527,20 @@ async function managerRemovalFixture(
           checkoutPath: options.primaryCheckoutAsWorktree ? repoKey : checkoutPath,
         }
       : {}),
-    ...(!options.missingSessionProvenance ? { piSessionFile: "persisted-session.jsonl" } : {}),
+    ...(!options.missingSessionProvenance ? { piSessionFile } : {}),
+  };
+  const replaceAssignment = () => {
+    const id = "replacement-assignment";
+    if (!assignment.piSessionFile) {
+      assignment = { ...assignment, id };
+      return;
+    }
+    const replacementFile = join(repoKey, "replacement-session.jsonl");
+    realFs.writeFileSync(
+      replacementFile,
+      JSON.stringify({ type: "session", id, cwd: persistedCwd }) + "\n",
+    );
+    assignment = { ...assignment, id, piSessionFile: replacementFile };
   };
   let checkoutPresent = !options.absentCheckout;
   let checkoutDirty = false;
@@ -7498,8 +7720,7 @@ async function managerRemovalFixture(
           if (runOptions.cwd === checkoutPath)
             return { code: 0, stdout: `${sourceBranch}\n`, stderr: "" };
           if (options.replaceManagerBeforeFinalReconcile) managerReplaced = true;
-          if (options.replaceAssignmentBeforeFinalReconcile)
-            assignment = { ...assignment, id: "replacement-assignment" };
+          if (options.replaceAssignmentBeforeFinalReconcile) replaceAssignment();
           const branches = options.targetBranchSequence ?? ["main"];
           const branch = branches[Math.min(targetBranchReads++, branches.length - 1)];
           return { code: 0, stdout: `${branch}\n`, stderr: "" };
@@ -7510,8 +7731,7 @@ async function managerRemovalFixture(
             ? (options.divergentHead ?? "5".repeat(40))
             : args.at(-1);
           if (options.revokeMergeAfterMutation) mergeEnabled = false;
-          if (options.replaceAssignmentOnMerge)
-            assignment = { ...assignment, id: "replacement-assignment" };
+          if (options.replaceAssignmentOnMerge) replaceAssignment();
           return { code: 0, stdout: "", stderr: "" };
         }
         if (args[0] === "merge-tree" && args[1] === "--write-tree") {
@@ -7751,8 +7971,7 @@ async function managerRemovalFixture(
         removals.push(args[args.indexOf("--workspace") + 1]!);
         checkoutPresent = false;
         rmSync(checkoutPath, { recursive: true });
-        if (options.replaceAssignmentAfterRemoval)
-          assignment = { ...assignment, id: "replacement-assignment" };
+        if (options.replaceAssignmentAfterRemoval) replaceAssignment();
         return { worktree_removed: true, forced: false };
       }
       throw new Error(`Unexpected Herdr command: ${args.join(" ")}`);
@@ -7919,8 +8138,7 @@ async function managerRemovalFixture(
     assert.equal(lockCount, 0, "no operation lock may span human confirmation");
     confirmationCount++;
     if (options.replaceManagerAfterConfirmation) managerReplaced = true;
-    if (options.changeAssignmentAfterConfirmation)
-      assignment = { ...assignment, id: "replacement-assignment" };
+    if (options.changeAssignmentAfterConfirmation) replaceAssignment();
     if (options.primaryWorkspaceAfterConfirmation) topologyWorkspaceId = "manager-workspace";
     return options.confirmationResponse ?? "remove";
   };
@@ -7932,9 +8150,7 @@ async function managerRemovalFixture(
     setCheckoutDirty: (dirty: boolean) => {
       checkoutDirty = dirty;
     },
-    replaceAssignment: () => {
-      assignment = { ...assignment, id: "replacement-assignment" };
-    },
+    replaceAssignment,
     assignment: () => assignment,
     checkoutPath,
     switchObservedBranch: (nextBranch: string) => {
@@ -10700,9 +10916,9 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     });
     registerExtension!(manager.pi as never);
     const managerCtx = fakeContext(manager.entries) as any;
-    managerCtx.isIdle = () => false;
     await manager.events.get("session_start")![0](undefined, managerCtx);
     await manager.commandOptions.get("manager").handler("", managerCtx);
+    managerCtx.isIdle = () => false;
     const originalManagerExec = manager.pi.exec.bind(manager.pi);
     (manager.pi as any).exec = async (
       command: string,
@@ -12007,7 +12223,25 @@ test("queued peer traffic stays durable through Chief mode and drains after leav
     };
     writeCoordinationMessage(record, runtime);
 
-    await receiver.commandOptions.get("chief").handler("", receiverContext);
+    const idle = testGate<void>();
+    receiverContext.waitForIdle = () => idle.promise;
+    const activating = receiver.commandOptions.get("chief").handler("", receiverContext);
+    try {
+      await invokeEventHandlers(receiver, "agent_before_settle")(
+        { outcome: "completed" },
+        receiverContext,
+      );
+      assert.equal(listCoordinationMessagePaths(runtime, receiverId).length, 1);
+      assert.equal(
+        receiver.sentMessageCalls.some((call) =>
+          String((call.message as any)?.content ?? "").includes("queued peer"),
+        ),
+        false,
+      );
+    } finally {
+      idle.resolve();
+      await activating;
+    }
     assert.equal(
       receiver.sentMessageCalls.filter((call) =>
         String((call.message as any)?.content ?? "").includes("queued peer"),
@@ -13114,7 +13348,7 @@ test("Chief leave cancellation preserves Chief tools", async () => {
   process.env.HERDR_PANE_ID = "chief-pane";
   process.env.HERDR_TAB_ID = "chief-tab";
   const pi = fakeChiefPi({ activeTools: ["read", "bash"] });
-  const context = fakeContext() as any;
+  const context = fakeContext(pi.entries) as any;
   context.hasUI = true;
   const confirmations: string[][] = [];
   context.ui.confirm = async (title: string, message: string) => {
@@ -13709,7 +13943,7 @@ test("Chief profile drives the turn-start tools, prompt, and tool-call guard", a
   resetAgentMailbox(ownerMailbox);
   try {
     const pi = fakeChiefPi({ activeTools: ["read"] });
-    const ctx = fakeContext() as any;
+    const ctx = fakeContext(pi.entries) as any;
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, ctx);
     writeAgentState(ownerMailbox, {
@@ -13779,11 +14013,13 @@ test("Chief profile drives the turn-start tools, prompt, and tool-call guard", a
     const refresh = pi.commandOptions.get("chief-refresh").handler("", ctx);
     await waiting;
     await pi.commandOptions.get("chief-leave").handler("", ctx);
-    const leadToolsAfterLeave = pi.pi.getActiveTools();
+    assert.match(notices.at(-1)!, /already in progress/);
+    assert.equal(sessionLeadRoleState(pi.entries)?.role, "chief");
     releaseIdle();
     await refresh;
-    assert.ok(notices.some((message) => message.includes("mode changed")));
-    assert.deepEqual(pi.pi.getActiveTools(), leadToolsAfterLeave);
+    assert.match(notices.at(-1)!, /Chief profile refreshed/);
+    await pi.commandOptions.get("chief-leave").handler("", ctx);
+    assert.equal(sessionLeadRoleState(pi.entries)?.role, "lead");
     resetAgentMailbox(ownerMailbox);
     await pi.events.get("session_shutdown")?.[0](undefined, ctx);
   } finally {
@@ -14002,7 +14238,7 @@ test("root assignment keeps role activation out while an Agent start is admitted
   }
 });
 
-test("Lead profile switch during Agent startup rejects and rolls back stale assignment", async () => {
+test("Lead profile switch is excluded while Agent startup is admitted", async () => {
   setLeadEnvironment();
   const previousEnvironment = new Map(
     ["HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"].map((key) => [
@@ -14093,23 +14329,16 @@ test("Lead profile switch during Agent startup rejects and rolls back stale assi
     await startEntered;
     assert.equal(paused, true);
     await pi.commandOptions.get("lead-orchestrate").handler("", context);
-    assert.ok(!pi.pi.getActiveTools().includes("delegate_agent"));
+    assert.ok(pi.pi.getActiveTools().includes("delegate_agent"));
     releaseStart();
 
     const result = await pending;
-    assert.equal(
-      result.details.error.category,
-      "invalid_request",
-      JSON.stringify(result.details.error),
-    );
-    assert.match(result.details.error.message, /role or authority changed/i);
-    assert.equal(taskAccepted, false);
-    assert.equal(stopped, true, "the unauthorized started Agent must be stopped");
-    assert.equal(
-      readAgentState(agentMailboxPath(WORKSPACE, label)),
-      undefined,
-      "rollback must leave no unresolved live Agent generation",
-    );
+    assert.equal(result.details.ok, true, JSON.stringify(result.details));
+    assert.equal(taskAccepted, true);
+    assert.equal(stopped, false);
+    assert.ok(readAgentState(agentMailboxPath(WORKSPACE, label)));
+    await pi.commandOptions.get("lead-orchestrate").handler("", context);
+    assert.ok(!pi.pi.getActiveTools().includes("delegate_agent"));
     assert.equal(
       realFs.existsSync(startup.mailbox) &&
         realFs.readdirSync(startup.mailbox).some((entry) => entry.startsWith("request-")),
@@ -14276,7 +14505,7 @@ test("Chief activation replaces the lead widget and overview selection is intera
   assert.equal(pi.pi.getActiveTools().includes("read_evidence"), false);
   assert.ok(widgetCalls.some(({ key }) => key === "pi-herdsman"));
   assert.ok(widgetCalls.some(({ key }) => key === "pi-herdsman-staff"));
-  assert.equal(pi.commandOptions.get("chief").description, "Activate Chief mode or open overview");
+  assert.equal(pi.commandOptions.get("chief").description, "Switch to Chief or open overview");
   assert.equal(pi.commandOptions.get("chief").getArgumentCompletions, undefined);
   assert.equal(pi.commandOptions.get("chief-refresh").description, "Refresh active Chief profile");
   assert.equal(customCalls, 0);
@@ -16493,7 +16722,7 @@ async function openChiefOverview(
       claim: overviewPeerLease.claim,
       updatedAt: Date.now(),
     });
-  const context = fakeContext([]) as any;
+  const context = fakeContext(pi.entries) as any;
   context.hasUI = !options.headless;
   if (options.headless) context.mode = "rpc";
   let component: any;
@@ -16799,7 +17028,10 @@ test("combined Chief status shares one acquisition and publishes owned Agents du
 });
 
 for (const headless of [false, true]) {
-  test(`Chief observation continues ${headless ? "headless" : "after widget registration fails"}`, async (t) => {
+  const name = headless
+    ? "headless Chief observes on preflight, not periodically"
+    : "Chief observation continues after widget registration fails";
+  test(name, async (t) => {
     const ticks = new Map<object, () => void>();
     t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
       const timer = { unref: () => undefined };
@@ -16813,12 +17045,21 @@ for (const headless of [false, true]) {
       failSetWidget: !headless,
     });
     try {
-      assert.equal(ticks.size, 1);
+      assert.equal(ticks.size, headless ? 0 : 1);
       const before = harness.pi.calls.filter(isApiSnapshot).length;
-      ticks.values().next().value!();
-      await t.waitFor(() =>
-        assert.equal(harness.pi.calls.filter(isApiSnapshot).length, before + 1),
-      );
+      if (headless) {
+        const preflight = invokeEventHandlers(harness.pi, "before_agent_start");
+        const result = await preflight({ systemPrompt: "base" }, harness.context);
+        assert.ok(isRecord(result) && typeof result.systemPrompt === "string");
+        assert.match(result.systemPrompt, /Current environment/u);
+        assert.ok(harness.pi.calls.filter(isApiSnapshot).length > before);
+        assert.equal(ticks.size, 0);
+      } else {
+        ticks.values().next().value!();
+        await t.waitFor(() =>
+          assert.equal(harness.pi.calls.filter(isApiSnapshot).length, before + 1),
+        );
+      }
     } finally {
       await harness.cleanup();
     }
@@ -17003,7 +17244,7 @@ test("active chief shutdown clears its role before releasing the lease", async (
           }
         : { stdout: "{}", stderr: "", code: 0 },
   });
-  const context = fakeContext() as any;
+  const context = fakeContext(pi.entries) as any;
   context.ui.notify = () => undefined;
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, context);
@@ -17489,14 +17730,11 @@ test("Herdsman root contextual help follows the selected row", async () => {
     }
     const help = (index: number) =>
       observed[index]?.find((line) =>
-        /Choose whether this Lead works directly|Configure Agent definitions|Emergency stop|Coordinate independent project work|Supervise Managers|Change Herdsman preferences|View token usage and model costs/u.test(
+        /Select or switch to a Lead execution profile|Configure Agent definitions|Emergency stop|Coordinate independent project work|Supervise Managers|Change Herdsman preferences|View token usage and model costs/u.test(
           line,
         ),
       ) ?? "";
-    assert.match(
-      help(0),
-      /Choose whether this Lead works directly or primarily delegates tasks\./u,
-    );
+    assert.match(help(0), /Select or switch to a Lead execution profile\./u);
     assert.match(help(1), /Configure Agent definitions and Coordinator profiles\./u);
     assert.match(help(2), /Emergency stop for the current session/);
     assert.match(help(3), /Coordinate independent project work across Git branches\./u);
@@ -20553,7 +20791,7 @@ for (const role of ["chief", "manager"] as const)
         return executor(command, args, options);
       },
     });
-    const ctx = fakeContext() as any;
+    const ctx = fakeContext(pi.entries) as any;
     ctx.mode = "tui";
     ctx.hasUI = true;
     let widget: any;

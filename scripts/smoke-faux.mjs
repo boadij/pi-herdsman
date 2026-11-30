@@ -22,6 +22,86 @@ export function matchesProjectMessageContent(actual, expected) {
   );
 }
 
+const switchRoleProfiles = {
+  flexible: {
+    identity: "lead",
+    instruction: "Delegate bounded execution work when an Agent can reasonably own it",
+  },
+  orchestrate: {
+    identity: "lead",
+    instruction:
+      "Delegate bounded execution work to Agents whenever an Agent can reasonably own it",
+  },
+  chief: {
+    identity: "chief",
+    instruction: "Coordinate verified Managers and eligible independent Leads",
+  },
+  manager: {
+    identity: "manager",
+    instruction: "Coordinate assigned project work through Leads.",
+  },
+};
+
+function verifySwitchRolePrompt(profile, prompt, tools) {
+  const expected = switchRoleProfiles[profile];
+  const identities = [
+    ["lead", "You are an ordinary Lead for this Pi session."],
+    ["managed", "You are a Managed Lead for this Pi session."],
+    ["chief", "You are the verified workspace-neutral Chief"],
+    ["manager", "You are the verified Manager for this Pi session."],
+  ];
+  if (
+    !expected ||
+    prompt.includes("<pi_herdsman_role>") !== (profile !== "chief") ||
+    identities.some(([role, marker]) => prompt.includes(marker) !== (role === expected.identity)) ||
+    Object.entries(switchRoleProfiles).some(
+      ([role, { instruction }]) => prompt.includes(instruction) !== (role === profile),
+    )
+  )
+    throw new Error(`Unexpected native system prompt for role-switching profile ${profile}`);
+
+  if (!tools.includes("codemode"))
+    throw new Error(`Native provider request did not expose codemode for ${profile}`);
+}
+
+function verifySwitchRoleCallableTools(profile, tools) {
+  for (const [tool, required] of [
+    ["read", profile === "flexible"],
+    ["prepare_repository", profile === "chief"],
+    ["delegate_work", profile === "manager"],
+    ["message_staff", profile === "chief" || profile === "manager"],
+  ]) {
+    if (tools.includes(tool) !== required)
+      throw new Error(`Unexpected native callable tool projection for ${profile}: ${tool}`);
+  }
+}
+
+export function roleSwitchingProbe(messages) {
+  const request = text(lastUser(messages));
+  const match = request.match(/^SMOKE_ROLE_SWITCH (\d+) (flexible|orchestrate|chief|manager)$/u);
+  if (!match) throw new Error("Unexpected role-switching request");
+  const [, step, profile] = match;
+  verifySwitchRolePrompt(
+    profile,
+    getCurrentSystemPrompt(messages),
+    getCurrentTools(messages).map(({ name }) => name),
+  );
+
+  const turn = currentTurn(messages);
+  if (!turn.some(({ role }) => role === "assistant"))
+    return call("codemode", {
+      code: 'text("SMOKE_ROLE_TOOLS " + JSON.stringify(ALL_TOOLS.map(({ name }) => name).sort()));',
+    });
+  const { result } = successfulResult(turn, "codemode");
+  const output = text(result).match(/^SMOKE_ROLE_TOOLS (\[.*\])$/mu)?.[1];
+  if (!output) throw new Error("Missing native codemode tool inventory");
+  const tools = JSON.parse(output);
+  if (!Array.isArray(tools) || !tools.every((name) => typeof name === "string"))
+    throw new Error("Invalid native codemode tool inventory");
+  verifySwitchRoleCallableTools(profile, tools);
+  return fauxAssistantMessage(`SMOKE_ROLE_SWITCH_VERIFIED_${step}_${profile}`);
+}
+
 const MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED = "MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED";
 
 const modelIds = [
@@ -30,6 +110,7 @@ const modelIds = [
   "active-stop",
   "deep-chain",
   "chief-tree",
+  "role-switching",
   "chief-manager",
   "supervisor-agent",
   "terminal-failure",
@@ -1826,6 +1907,7 @@ export default function install(pi) {
       );
       recordedSessions.add(currentSessionId);
     }
+    if (model.id === "role-switching") return roleSwitchingProbe(context.messages);
     if (model.id === "chief-tree") {
       const systemPrompt = getCurrentSystemPrompt(context.messages);
       const request = text(lastUser(context.messages));

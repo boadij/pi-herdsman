@@ -5,6 +5,8 @@ export function managerHandoffSupervisorToolAvailable(messages: TranscriptMessag
 
 export function decide(model: string, context: { messages: readonly unknown[] }): AssistantMessage;
 
+export function roleSwitchingProbe(messages: TranscriptMessages): AssistantMessage;
+
 export function waitForSmokeObservation(
   directory: string,
   filename: string,

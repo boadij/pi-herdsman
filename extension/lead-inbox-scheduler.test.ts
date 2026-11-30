@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { createLeadInboxRuntime } from "./lead-runtime.ts";
 import {
+  drainCoordinationInbox,
   listChiefMessagePaths,
   readChiefMessage,
   supervisionRuntime,
@@ -117,14 +118,27 @@ const flush = async () => {
   for (let i = 0; i < 12; i++) await Promise.resolve();
 };
 
-test("scheduled peer inbox drains without valid presence", async (t) => {
+test("scheduled peer inbox drains independently of lazy presence diagnostics", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const previousSocket = process.env.HERDR_SOCKET_PATH;
   process.env.HERDR_SOCKET_PATH = "/unused-scheduler-test-socket";
 
   try {
-    for (const valid of [false, true]) {
+    for (const { enabled, exhausted, valid } of [
+      { enabled: false, exhausted: false, valid: false },
+      { enabled: true, exhausted: true, valid: true },
+      { enabled: true, exhausted: false, valid: false },
+      { enabled: true, exhausted: false, valid: true },
+    ]) {
       let peerDrains = 0;
+      let presenceChecks = 0;
+      let candidateScans = 0;
+      const emitted = new Map<string, Record<string, unknown>>();
+      const managerDiagnosticEnabled = (event: string) =>
+        enabled &&
+        !exhausted &&
+        !emitted.has(event) &&
+        (event === "inbox_peer_presence" || event === "inbox_candidates");
       const peerRuntime = {};
       const context = fakeContext();
       const runtime = createLeadInboxRuntime({
@@ -138,14 +152,22 @@ test("scheduled peer inbox drains without valid presence", async (t) => {
         supervisionRuntime: () => ({}),
         peerRuntime: () => peerRuntime,
         pi: {},
-        managerDiagnostic: () => {},
-        managerDiagnosticEvents: new Set(),
-        listChiefMessagePaths: () => [],
+        managerDiagnostic: (event: string, details: Record<string, unknown>) => {
+          if (managerDiagnosticEnabled(event)) emitted.set(event, details);
+        },
+        managerDiagnosticEnabled,
+        listChiefMessagePaths: () => {
+          candidateScans++;
+          return [];
+        },
         drainCoordinationInbox: async (options: { runtime: unknown }) => {
           if (options.runtime === peerRuntime) peerDrains++;
           return 0;
         },
-        currentPeerPresenceValid: async () => valid,
+        currentPeerPresenceValid: async () => {
+          presenceChecks++;
+          return valid;
+        },
         drainProjectMessages: async () => 0,
       } as any);
 
@@ -153,9 +175,19 @@ test("scheduled peer inbox drains without valid presence", async (t) => {
         runtime.beginSession();
         runtime.start(context as any);
         await flush();
+        const expectedChecks = enabled && !exhausted ? 1 : 0;
+        assert.equal(peerDrains, 1);
+        assert.equal(presenceChecks, expectedChecks);
+        assert.equal(candidateScans, expectedChecks);
+        assert.deepEqual(
+          emitted.get("inbox_peer_presence"),
+          expectedChecks ? { reason: valid ? "pass" : "missing" } : undefined,
+        );
         t.mock.timers.tick(500);
         await flush();
         assert.equal(peerDrains, 2);
+        assert.equal(presenceChecks, expectedChecks);
+        assert.equal(candidateScans, expectedChecks);
       } finally {
         runtime.beginShutdown();
         runtime.shutdown();
@@ -165,6 +197,92 @@ test("scheduled peer inbox drains without valid presence", async (t) => {
     if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
     else process.env.HERDR_SOCKET_PATH = previousSocket;
   }
+});
+
+test("Manager departure invalidates an inbox drain paused in final authorization", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "lead-inbox-role-switch-"));
+  const socket = join(directory, "sock");
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = socket;
+  const storage = supervisionRuntime(socket);
+  const context = fakeContext();
+  const sessionId = context.sessionManager.getSessionId();
+  const authority = { piSessionId: randomUUID(), leaseId: randomUUID() };
+  const build = { version: "0.57.0", sha256: "a".repeat(64) };
+  const parked = deferred<void>();
+  const resume = deferred<void>();
+  const state = {
+    chiefMode: "inactive",
+    roleSuspended: false,
+    sessionGeneration: 0,
+    chiefModeGeneration: 0,
+    managerModeGeneration: 1,
+  };
+  let role = "manager";
+  let authorityChecks = 0;
+  const effects: string[] = [];
+  const runtime = createLeadInboxRuntime({
+    leadRuntime: state,
+    leadInstanceId: () => "same-instance",
+    activeRole: () => role,
+    controllerScope: { kind: "root" },
+    supervisionRuntime: () => storage,
+    peerRuntime: () => supervisionRuntime(join(directory, "peer.sock")),
+    pi: { getSessionName: () => undefined, sendMessage: () => effects.push("submit") },
+    HERDSMAN_BUILD: build,
+    sameRuntimeBuild: () => true,
+    coordinationHealthy: () => true,
+    assertCurrentLeadCoordination: () => {},
+    managerDiagnostic: () => {},
+    managerDiagnosticEnabled: () => false,
+    listChiefMessagePaths,
+    drainCoordinationInbox,
+    currentChiefAuthority: async () => {
+      if (++authorityChecks === 3) {
+        parked.resolve();
+        await resume.promise;
+      }
+      return authority;
+    },
+    currentPeerPresenceValid: async () => true,
+    drainProjectMessages: async () => 0,
+    importResultBindings: () => effects.push("import"),
+  } as any);
+  t.after(() => {
+    resume.resolve();
+    runtime.beginShutdown();
+    runtime.shutdown();
+    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocket;
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  runtime.beginSession();
+  runtime.start(context);
+  await flush();
+  const record = {
+    version: 2 as const,
+    build,
+    id: randomUUID(),
+    leaseId: authority.leaseId,
+    kind: "chief_message" as const,
+    fromSessionId: authority.piSessionId,
+    toSessionId: sessionId,
+    leadSessionId: sessionId,
+    text: "For the current Manager",
+    createdAt: Date.now(),
+  };
+  writeChiefMessage(record, storage);
+  const draining = runtime.drainBoundary(context, "turn", { count: 0, bytes: 0 });
+  await parked.promise;
+  // Manager departure changes neither the session identity nor Chief mode.
+  state.managerModeGeneration++;
+  role = "lead";
+  resume.resolve();
+  await draining;
+
+  assert.deepEqual(effects, []);
+  assert.deepEqual(listChiefMessagePaths(storage, sessionId).map(readChiefMessage), [record]);
 });
 
 test("recipient boundary drains preserve steering eligibility and disable extra triggers", async () => {
@@ -189,7 +307,7 @@ test("recipient boundary drains preserve steering eligibility and disable extra 
     pi: {},
     coordinationHealthy: () => true,
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async (options: any) => {
       if (options.runtime === peerRuntime) captured = options;
@@ -251,7 +369,7 @@ test("busy polling preserves safe supervisor and peer boundary delivery", async 
     pi: {},
     coordinationHealthy: () => true,
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async (options: any) => {
       const candidates =
@@ -302,6 +420,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
   const peerInboxRuntime = {};
   const sent: unknown[] = [];
   let peerOptions: any;
+  let presenceChecks = 0;
   const runtime = createLeadInboxRuntime({
     leadRuntime: {
       chiefMode: "inactive",
@@ -317,7 +436,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
     pi: { sendMessage: (message: unknown) => sent.push(message) },
     coordinationHealthy: () => true,
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async (options: any) => {
       if (options.runtime === peerInboxRuntime) peerOptions = options;
@@ -326,7 +445,10 @@ test("peer send boundary rejects unavailable local presence", async () => {
     authorizePeerRecord: async () => true,
     livePeerLead: async () => ({ piSessionId: "recipient", role: "manager" }),
     peerContext: async () => ({ role: "manager" }),
-    currentPeerPresenceValid: async () => false,
+    currentPeerPresenceValid: async () => {
+      presenceChecks++;
+      return false;
+    },
     drainProjectMessages: async () => 0,
   } as any);
 
@@ -335,6 +457,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
     runtime.start(context as any);
     await flush();
     assert.ok(peerOptions, "peer inbox options were passed to the drain");
+    assert.equal(presenceChecks, 0);
     await assert.rejects(
       peerOptions.sendMessage(
         "queued peer",
@@ -349,6 +472,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
       ),
       /Peer presence is unavailable before delivery/,
     );
+    assert.equal(presenceChecks, 1);
     assert.deepEqual(sent, []);
   } finally {
     runtime.beginShutdown();
@@ -377,7 +501,7 @@ test("ordinary Lead peer reconciliation starts automatically", async (t) => {
     peerRuntime: () => ({}),
     pi: {},
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async () => 0,
     currentPeerPresenceValid: async () => false,
@@ -426,7 +550,7 @@ test("Manager peer reconciliation is automatic, fixed-cadence, and single-flight
     peerRuntime: () => ({}),
     pi: {},
     managerDiagnostic: (...args: unknown[]) => diagnostics.push(args),
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async () => 0,
     currentPeerPresenceValid: async () => false,
