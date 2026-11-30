@@ -7503,6 +7503,19 @@ async function managerRemovalFixture(
     leaseId: "manager-lease",
     piSessionId: "manager-session",
   };
+  const piSessionFile = join(repoKey, "persisted-session.jsonl");
+  const persistedCwd = options.primaryCheckoutAsWorktree
+    ? repoKey
+    : (persistedCheckoutPath ?? checkoutPath);
+  if (!options.missingSessionProvenance)
+    realFs.writeFileSync(
+      piSessionFile,
+      JSON.stringify({
+        type: "session",
+        id: options.persistedSessionId ?? "assigned-lead",
+        cwd: persistedCwd,
+      }) + "\n",
+    );
   let assignment: any = {
     version: 2,
     id: "assigned-lead",
@@ -7514,7 +7527,20 @@ async function managerRemovalFixture(
           checkoutPath: options.primaryCheckoutAsWorktree ? repoKey : checkoutPath,
         }
       : {}),
-    ...(!options.missingSessionProvenance ? { piSessionFile: "persisted-session.jsonl" } : {}),
+    ...(!options.missingSessionProvenance ? { piSessionFile } : {}),
+  };
+  const replaceAssignment = () => {
+    const id = "replacement-assignment";
+    if (!assignment.piSessionFile) {
+      assignment = { ...assignment, id };
+      return;
+    }
+    const replacementFile = join(repoKey, "replacement-session.jsonl");
+    realFs.writeFileSync(
+      replacementFile,
+      JSON.stringify({ type: "session", id, cwd: persistedCwd }) + "\n",
+    );
+    assignment = { ...assignment, id, piSessionFile: replacementFile };
   };
   let checkoutPresent = !options.absentCheckout;
   let checkoutDirty = false;
@@ -7694,8 +7720,7 @@ async function managerRemovalFixture(
           if (runOptions.cwd === checkoutPath)
             return { code: 0, stdout: `${sourceBranch}\n`, stderr: "" };
           if (options.replaceManagerBeforeFinalReconcile) managerReplaced = true;
-          if (options.replaceAssignmentBeforeFinalReconcile)
-            assignment = { ...assignment, id: "replacement-assignment" };
+          if (options.replaceAssignmentBeforeFinalReconcile) replaceAssignment();
           const branches = options.targetBranchSequence ?? ["main"];
           const branch = branches[Math.min(targetBranchReads++, branches.length - 1)];
           return { code: 0, stdout: `${branch}\n`, stderr: "" };
@@ -7706,8 +7731,7 @@ async function managerRemovalFixture(
             ? (options.divergentHead ?? "5".repeat(40))
             : args.at(-1);
           if (options.revokeMergeAfterMutation) mergeEnabled = false;
-          if (options.replaceAssignmentOnMerge)
-            assignment = { ...assignment, id: "replacement-assignment" };
+          if (options.replaceAssignmentOnMerge) replaceAssignment();
           return { code: 0, stdout: "", stderr: "" };
         }
         if (args[0] === "merge-tree" && args[1] === "--write-tree") {
@@ -7947,8 +7971,7 @@ async function managerRemovalFixture(
         removals.push(args[args.indexOf("--workspace") + 1]!);
         checkoutPresent = false;
         rmSync(checkoutPath, { recursive: true });
-        if (options.replaceAssignmentAfterRemoval)
-          assignment = { ...assignment, id: "replacement-assignment" };
+        if (options.replaceAssignmentAfterRemoval) replaceAssignment();
         return { worktree_removed: true, forced: false };
       }
       throw new Error(`Unexpected Herdr command: ${args.join(" ")}`);
@@ -8115,8 +8138,7 @@ async function managerRemovalFixture(
     assert.equal(lockCount, 0, "no operation lock may span human confirmation");
     confirmationCount++;
     if (options.replaceManagerAfterConfirmation) managerReplaced = true;
-    if (options.changeAssignmentAfterConfirmation)
-      assignment = { ...assignment, id: "replacement-assignment" };
+    if (options.changeAssignmentAfterConfirmation) replaceAssignment();
     if (options.primaryWorkspaceAfterConfirmation) topologyWorkspaceId = "manager-workspace";
     return options.confirmationResponse ?? "remove";
   };
@@ -8128,9 +8150,7 @@ async function managerRemovalFixture(
     setCheckoutDirty: (dirty: boolean) => {
       checkoutDirty = dirty;
     },
-    replaceAssignment: () => {
-      assignment = { ...assignment, id: "replacement-assignment" };
-    },
+    replaceAssignment,
     assignment: () => assignment,
     checkoutPath,
     switchObservedBranch: (nextBranch: string) => {

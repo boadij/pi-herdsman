@@ -1183,7 +1183,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         const file = statSync(path, { throwIfNoEntry: false });
         return !!file?.isFile() && file.size > 0;
       }),
-    SessionManager,
   };
   const resetSupervisionSnapshot = (): void => leadRuntimes?.supervisionUiRuntime?.reset();
   let prepareSupervisionMessage: (
@@ -1278,7 +1277,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     paneId: () => process.env.HERDR_PANE_ID,
     getSessionName: () => pi.getSessionName(),
     runHerdr,
-    SessionManager,
     reportLeadMetadata,
     workspaceId: () => process.env.HERDR_WORKSPACE_ID,
     identity: {

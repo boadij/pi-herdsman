@@ -138,7 +138,7 @@ import {
   watchHerdrLifecycle,
   parseHerdrVersion,
   runHerdr,
-  readPiSessionHeaderIdentity,
+  readAssignmentSessionCheckout,
   resolveAssignmentCheckout,
   stopHerdrAgentPreservingPane,
   verifyRetainedHerdrPane,
@@ -3677,12 +3677,9 @@ function cwdIsWithin(checkout: string, cwd: string): boolean {
 }
 
 function legacyAssignmentCheckout(assignment: { id: string; piSessionFile?: string }) {
-  if (!assignment.piSessionFile || !isAbsolute(assignment.piSessionFile)) return undefined;
   try {
-    if (!statSync(assignment.piSessionFile).isFile()) return undefined;
-    const saved = readPiSessionHeaderIdentity(assignment.piSessionFile);
-    if (saved?.id === assignment.id && saved.cwd && isAbsolute(saved.cwd))
-      return realpathSync.native(saved.cwd);
+    const saved = readAssignmentSessionCheckout(assignment);
+    if (saved.status === "verified") return realpathSync.native(saved.cwd);
   } catch {
     // Missing exact-session provenance is not evidence of an assigned path.
   }
