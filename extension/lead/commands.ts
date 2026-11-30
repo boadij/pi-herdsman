@@ -110,11 +110,11 @@ type LeadCommandHost = {
   expandDefinitionBodyFragmentsWithSources?: typeof expandDefinitionBodyFragmentsWithSources;
   expandAgentBodyFiles: typeof import("../agent-definitions.ts").expandAgentBodyFiles;
   selectedAgentContextFiles: typeof selectedAgentContextFiles;
-  setLeadExecutionMode(ctx: ExtensionCommandContext, mode: LeadExecutionMode): Promise<void>;
   leadExecutionPresentation(): {
     managed: boolean;
     mode: LeadExecutionMode;
     nativeOnly?: boolean;
+    boundProfile?: string;
     lifecycle?: "assigned" | "unavailable" | "retired";
   };
   agentDefinitionEnabled(definition: AgentDefinition): boolean;
@@ -145,20 +145,23 @@ type LeadCommandHost = {
   isLead(): boolean;
   openSupervisionOverview(ctx: ExtensionCommandContext): Promise<void>;
   roleActive(role: "manager" | "chief"): boolean;
-  transitionRole(
-    role: "manager" | "chief",
-    leave: boolean,
-    ctx: ExtensionCommandContext,
-  ): Promise<string>;
+  switchRole(ctx: ExtensionCommandContext, target: RoleTarget): Promise<void>;
+  refreshRole(ctx: ExtensionCommandContext, role: "manager" | "chief"): Promise<void>;
   maybeFinishHerdRun(ctx: ExtensionContext): Promise<void>;
   getThinkingLevel(): string;
 };
+export type RoleTarget =
+  | { role: "lead"; mode?: LeadExecutionMode }
+  | { role: "manager" }
+  | { role: "chief" };
+
 export type LeadCommandBaseHost = Omit<
   LeadCommandHost,
   | "isLead"
   | "openSupervisionOverview"
   | "roleActive"
-  | "transitionRole"
+  | "switchRole"
+  | "refreshRole"
   | "maybeFinishHerdRun"
   | "getThinkingLevel"
 >;
@@ -1143,31 +1146,34 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       const mode = await host.selectMenu(
         ctx,
         "Lead mode",
-        [
-          {
-            value: "flexible",
-            label: "flexible",
-            description:
-              execution.mode === "flexible"
-                ? execution.nativeOnly
-                  ? "current · native tools only · delegation unavailable"
-                  : "current"
-                : undefined,
-            help: execution.nativeOnly
-              ? "The Flexible Lead profile could not be applied. Native Pi tools remain available, but new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it."
-              : undefined,
-          },
-          {
-            value: "orchestrate",
-            label: "orchestrate",
-            description: execution.mode === "orchestrate" ? "current" : undefined,
-          },
-        ],
-        execution.mode,
+        execution.boundProfile
+          ? [{ value: "bound", label: execution.boundProfile }]
+          : [
+              {
+                value: "flexible",
+                label: "flexible",
+                description:
+                  host.isLead() && execution.mode === "flexible"
+                    ? execution.nativeOnly
+                      ? "current · native tools only · delegation unavailable"
+                      : "current"
+                    : undefined,
+                help: execution.nativeOnly
+                  ? "The Flexible Lead profile could not be applied. Native Pi tools remain available, but new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it."
+                  : undefined,
+              },
+              {
+                value: "orchestrate",
+                label: "orchestrate",
+                description:
+                  host.isLead() && execution.mode === "orchestrate" ? "current" : undefined,
+              },
+            ],
+        execution.boundProfile ? "bound" : execution.mode,
       );
-      if (mode === "flexible" || mode === "orchestrate") {
+      if (mode === "bound" || mode === "flexible" || mode === "orchestrate") {
         try {
-          await host.setLeadExecutionMode(ctx, mode);
+          await host.switchRole(ctx, { role: "lead", ...(mode !== "bound" ? { mode } : {}) });
         } catch (error) {
           ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
         }
@@ -1970,8 +1976,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       let selectedSection = "execution";
       while (true) {
         const execution = host.leadExecutionPresentation();
-        const showLeadMode = host.isLead() && !execution.managed;
-        if (!showLeadMode && selectedSection === "execution") selectedSection = "agents";
+        const showLeadMode = !execution.managed;
+        const leadActive = host.isLead();
+        if ((!showLeadMode || !leadActive) && selectedSection === "execution")
+          selectedSection = "agents";
         const selected = await host.selectMenu(
           ctx,
           `Pi Herdsman · ${formatRuntimeBuild(host.build)}`,
@@ -1981,12 +1989,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   {
                     value: "execution",
                     label: "Lead mode",
-                    description: execution.nativeOnly
-                      ? `${execution.mode} · native tools only`
-                      : execution.mode,
+                    description:
+                      execution.boundProfile ??
+                      (execution.nativeOnly
+                        ? `${execution.mode} · native tools only`
+                        : execution.mode),
                     help: execution.nativeOnly
                       ? "The Flexible Lead profile could not be applied. Native Pi tools remain available, but new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it."
-                      : "Choose whether this Lead works directly or primarily delegates tasks.",
+                      : "Select or switch to a Lead execution profile.",
                   },
                 ]
               : []),
@@ -2066,7 +2076,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 },
                 { value: "leave", label: `Leave ${name} mode` },
               ]
-            : [{ value: "start", label: `Start ${name} mode` }],
+            : [
+                {
+                  value: "start",
+                  label: host.roleActive(role === "manager" ? "chief" : "manager")
+                    ? `Switch to ${name}`
+                    : `Start ${name} mode`,
+                },
+              ],
           selectedAction,
         );
         if (!selected) return;
@@ -2088,11 +2105,23 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           await host.openSupervisionOverview(ctx);
           return;
         }
-        if (action === "refresh" && !host.roleActive(role)) {
-          ctx.ui.notify(`/${role}-refresh requires active ${role} mode`, "error");
-          return;
+        if (action !== "open" && !host.roleActive(role))
+          throw new Error(`/${role}-${action} requires active ${role} mode`);
+        if (action === "refresh") await host.refreshRole(ctx, role);
+        else {
+          if (
+            action === "leave" &&
+            role === "chief" &&
+            ctx.hasUI &&
+            !(await ctx.ui.confirm("Leave chief mode?", "Supervised leads will not be changed."))
+          ) {
+            ctx.ui.notify("Chief leave cancelled.");
+            return;
+          }
+          if (action === "leave" && !host.roleActive(role))
+            throw new Error(`/${role}-leave requires active ${role} mode`);
+          await host.switchRole(ctx, action === "leave" ? { role: "lead" } : { role });
         }
-        ctx.ui.notify(await host.transitionRole(role, action === "leave", ctx));
       } catch (error) {
         ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
       }
@@ -2106,8 +2135,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     },
     async setLeadMode(mode: LeadExecutionMode, ctx: ExtensionCommandContext): Promise<void> {
       try {
-        await host.setLeadExecutionMode(ctx, mode);
-        ctx.ui.notify(`Lead execution: ${mode}`);
+        await host.switchRole(ctx, { role: "lead", mode });
       } catch (error) {
         ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
       }

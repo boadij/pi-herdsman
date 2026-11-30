@@ -6,7 +6,11 @@ import {
   captureSenderEnvironment,
   type LeadProjectHost,
 } from "./lead/project.ts";
-import { createLeadCommandRuntime, type LeadCommandBaseHost } from "./lead/commands.ts";
+import {
+  createLeadCommandRuntime,
+  type LeadCommandBaseHost,
+  type RoleTarget,
+} from "./lead/commands.ts";
 import {
   COORDINATOR_DEFINITION_ENTRY,
   EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
@@ -86,6 +90,7 @@ import {
   readManagerRecoveryReference,
   removeManagerRecoveryReference,
   writeManagerRecoveryReference,
+  managerDescriptorPath,
 } from "./supervision.ts";
 
 import { OperationError } from "./errors.ts";
@@ -117,6 +122,7 @@ import {
   acquireCoordinatorAdmission,
   coordinatorAdmissionClaimIsCurrent,
   ProcessLockOccupiedError,
+  readProcessLockStatus,
   type ProcessLockClaim,
 } from "./lock.ts";
 import { DEFAULT_STATUS_WIDGET_MAX_ROWS, readConfig, readPeerPolicy } from "./config.ts";
@@ -225,7 +231,7 @@ type LeadTransitionHost = {
   restoreLeadExecution?(ctx: ExtensionContext): Promise<void>;
   invalidateLeadCoordinationState: typeof import("./supervision.ts").invalidateLeadCoordinationState;
   enterChief(ctx: ExtensionContext, lease: ChiefLease, generation: number): void;
-  enterLead(ctx?: ExtensionContext, persist?: boolean): void;
+  enterLead(ctx?: ExtensionContext, persist?: boolean): unknown;
   enterSuspended(ctx?: ExtensionContext): void;
   resetSupervisionSnapshot(): void;
   unlinkLeadCoordinationState(
@@ -276,7 +282,19 @@ type LeadTransitionHost = {
   currentChiefAuthority: LeadRoleTransitionRuntime["currentChiefAuthority"];
 };
 
+type PreparedLead = { mode: LeadExecutionMode; definition: AgentDefinition };
+type PreparedManager = {
+  scope: Awaited<ReturnType<typeof localRepositoryScope>>;
+  profile: SupervisoryProfile;
+};
+
 type LeadRoleTransitionHost = LeadTransitionHost & {
+  explicitSessionCurrent?(ctx: ExtensionContext): boolean;
+  explicitLifecycleBlocked?(): boolean;
+  prepareLead?(ctx: ExtensionContext, mode?: LeadExecutionMode): PreparedLead;
+  applyLead?(ctx: ExtensionContext, profile: PreparedLead): void;
+  ordinaryProfileName?(): string | undefined;
+  resumeExecutionDelivery?(ctx: ExtensionContext): void;
   activationGuard(sessionId: string, role: "Chief" | "Manager"): void;
   advanceChiefInboxGeneration(): void;
   advancePeerPresenceGeneration(): void;
@@ -1123,8 +1141,8 @@ export function createLeadShutdownRuntime(host: {
 }
 
 export function createLeadSessionTreeRuntime(host: {
-  controller: Pick<LeadController, "sessionActive" | "sessionTreeChanged" | "sessionSignal">;
-  roleTransitions: Pick<LeadRoleTransitionRuntime, "branchRoleObservation" | "reconcileBranchRole">;
+  controller: Pick<LeadController, "sessionActive">;
+  roleTransitions: Pick<LeadRoleTransitionRuntime, "reconcileBranchRole">;
   reconcileBranchExecution(ctx: ExtensionContext): Promise<void>;
   failClosedBranchExecution(ctx: ExtensionContext): void;
   isRoot(): boolean;
@@ -1134,12 +1152,6 @@ export function createLeadSessionTreeRuntime(host: {
   return {
     async sessionTree(ctx: ExtensionContext): Promise<void> {
       if (!host.controller.sessionActive()) return;
-      const watchActiveAsks = (): void => {
-        host.controller.sessionTreeChanged(ctx, host.controller.sessionSignal());
-      };
-      // Ordinary Lead tree changes need synchronous ask watching before reconciliation.
-      const roleAtTreeChange = host.roleTransitions.branchRoleObservation();
-      if (roleAtTreeChange.watchBeforeReconcile) watchActiveAsks();
       if (isRoot()) {
         try {
           await host.reconcileBranchExecution(ctx);
@@ -1151,7 +1163,6 @@ export function createLeadSessionTreeRuntime(host: {
             host.appendRoleError(ctx, roleError);
           }
           host.failClosedBranchExecution(ctx);
-          if (roleAtTreeChange.wasChief) watchActiveAsks();
           return;
         }
         try {
@@ -1160,7 +1171,6 @@ export function createLeadSessionTreeRuntime(host: {
           host.appendRoleError(ctx, error);
         }
       }
-      if (roleAtTreeChange.wasChief) watchActiveAsks();
     },
   };
 }
@@ -2092,6 +2102,13 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       return new Set<string>();
     }
   };
+  const ordinaryProfileName = (mode: LeadExecutionMode, definition?: AgentDefinition) =>
+    definition &&
+    ![FLEXIBLE_LEAD_DEFINITION_NAME, ORCHESTRATOR_LEAD_DEFINITION_NAME].includes(definition.name)
+      ? definition.name
+      : mode === "orchestrate"
+        ? "Orchestrator Lead"
+        : "Flexible Lead";
   const syncRootSessionName = (ctx: ExtensionContext): void => {
     try {
       if (
@@ -2116,7 +2133,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         syncAutomaticSessionName(
           pi,
           ctx,
-          leadExecution.mode === "orchestrate" ? "Orchestrator Lead" : "Flexible Lead",
+          ordinaryProfileName(
+            leadExecution.mode,
+            leadExecution.valid ? leadExecution.definition : undefined,
+          ),
         );
     } catch {
       // Optional presentation must not interrupt the caller.
@@ -2308,6 +2328,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const remoteChiefAgent: typeof identityRuntime.remoteChiefAgent = (...args) =>
     identityRuntime.remoteChiefAgent(...args);
   const liveLead: typeof identityRuntime.liveLead = (...args) => identityRuntime.liveLead(...args);
+  let reconcilingTree = false;
+  const transitionBlocksDelivery = () => roleTransitions.explicitInProgress() || reconcilingTree;
   const coordinationServices = {
     withProjectAssignmentLock: <T>(
       repoKey: string,
@@ -2318,6 +2340,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     withProjectWorkLock: <T>(key: string, operation: () => Promise<T>) =>
       roleTransitions.withProjectWorkLock(key, operation),
     ...options.coordinationHost,
+    executionDeliveryBlocked: () =>
+      transitionBlocksDelivery() || !!options.coordinationHost.executionDeliveryBlocked?.(),
     workspaceId: () => options.roleTransitionHost.workspaceId(),
     currentManager: (...args: Parameters<typeof roleTransitions.currentManager>) =>
       roleTransitions.currentManager(...args),
@@ -2717,7 +2741,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     appendRoleError: (ctx, error) =>
       roleHost.appendDurableError(pi, ctx, "pi_herdsman_role_error", error),
   };
-  const enterLead = (ctx?: ExtensionContext, persist = true): void =>
+  const enterLead = (ctx?: ExtensionContext, persist = true) =>
     enterLeadRole(leadRuntime, leadEntryEffects, ctx, persist);
   const enterChief = (ctx: ExtensionContext, lease: ChiefLease, generation: number): void =>
     enterChiefRole(leadRuntime, leadEntryEffects, ctx, lease, generation);
@@ -2868,6 +2892,21 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   roleTransitions = createLeadRoleTransitions(leadRuntime, {
     ...roleTransitionServices,
     isQuarantinedSession: () => isQuarantinedSession(),
+    explicitSessionCurrent: (ctx) =>
+      sessionKind?.kind === "ordinary" &&
+      sessionKind.sessionId === ctx.sessionManager.getSessionId() &&
+      controller.sessionActive() &&
+      !controller.sessionSignal()?.aborted &&
+      !isQuarantinedSession(ctx),
+    explicitLifecycleBlocked: () =>
+      reconcilingTree || !!options.controllerServices.rootAgentAdmissionBlocked?.(),
+    prepareLead: (ctx, mode) => prepareLead(ctx, mode),
+    applyLead: (ctx, profile) => applyLead(ctx, profile),
+    ordinaryProfileName: () =>
+      leadExecution?.valid && !leadExecution.managed
+        ? ordinaryProfileName(leadExecution.mode, leadExecution.definition)
+        : undefined,
+    resumeExecutionDelivery: (ctx) => inboxRuntime.resumeDelivery(ctx),
     invalidateManagerRemovalRequests: (ctx: ExtensionContext) =>
       projectRuntime.invalidatePendingRemovals(ctx),
     ownedAgentManagementTools,
@@ -2888,6 +2927,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const inboxServices = {
     ...options.inboxHost,
+    executionDeliveryBlocked: () =>
+      transitionBlocksDelivery() || !!options.inboxHost.executionDeliveryBlocked?.(),
     SessionManager: options.projectHost.SessionManager,
     projectAssignmentInstruction,
     leadRuntime,
@@ -3108,6 +3149,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   };
   const controller = createAgentController(pi, {
     ...options.controllerServices,
+    rootAgentAdmissionBlocked: () =>
+      transitionBlocksDelivery() || !!options.controllerServices.rootAgentAdmissionBlocked?.(),
     registerRecipientFanIn: false,
     scope: { kind: "root" },
     managerEvidence,
@@ -3751,23 +3794,20 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         selectMenu: options.commandHost.selectMenu,
       }),
     roleActive: (role: "manager" | "chief") =>
-      role === "manager"
-        ? activeLeadRole(leadRuntime) === "manager" && !leadRuntime.roleSuspended
-        : leadRuntime.chiefMode === "active",
-    transitionRole: async (
-      role: "manager" | "chief",
-      leave: boolean,
-      ctx: ExtensionCommandContext,
-    ) => {
-      const result = await (role === "manager"
-        ? leave
-          ? roleTransitions.leaveManager(ctx)
-          : roleTransitions.activateManager(ctx)
-        : leave
-          ? roleTransitions.leaveChief(ctx)
-          : roleTransitions.activateChief(ctx));
-      syncRootSessionName(ctx);
-      return result;
+      !leadRuntime.roleSuspended &&
+      (role === "manager"
+        ? leadRuntime.controllerRole === "manager"
+        : leadRuntime.chiefMode === "active"),
+    switchRole: async (ctx, target) => {
+      try {
+        const result = await roleTransitions.switchRole(ctx, target);
+        if (result) ctx.ui.notify(result);
+      } finally {
+        syncRootSessionName(ctx);
+      }
+    },
+    refreshRole: async (ctx, role) => {
+      ctx.ui.notify(await roleTransitions.switchRole(ctx, { role }, true));
     },
     runHerdr: options.commandHost.runHerdr,
     maybeFinishHerdRun: (ctx: ExtensionContext) => herdRunRuntime!.maybeFinish(ctx),
@@ -4044,17 +4084,16 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       throw error;
     }
   };
-  const resolveExecutionDefinition = (
-    ctx: ExtensionContext,
-    mode: LeadExecutionMode,
-  ): AgentDefinition => {
-    const binding =
-      sessionKind?.kind === "ordinary"
-        ? readCoordinatorDefinitionBinding(
-            ctx.sessionManager.getEntries(),
-            ctx.sessionManager.getSessionId(),
-          )
-        : undefined;
+  const ordinaryDefinitionBinding = (ctx: ExtensionContext) =>
+    sessionKind?.kind === "ordinary"
+      ? readCoordinatorDefinitionBinding(
+          ctx.sessionManager.getEntries(),
+          ctx.sessionManager.getSessionId(),
+        )
+      : undefined;
+  const boundLeadName = (
+    binding: ReturnType<typeof ordinaryDefinitionBinding>,
+  ): string | undefined => {
     if (
       binding?.category === "lead" &&
       ![
@@ -4062,8 +4101,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         ORCHESTRATOR_LEAD_DEFINITION_NAME,
         MANAGED_LEAD_DEFINITION_NAME,
       ].includes(binding.name)
-    ) {
-      const custom = options.commandHost.resolveDefinition("lead", binding.name, {
+    )
+      return binding.name;
+  };
+  const resolveExecutionDefinition = (
+    ctx: ExtensionContext,
+    mode: LeadExecutionMode,
+  ): AgentDefinition => {
+    const binding = ordinaryDefinitionBinding(ctx);
+    const bound = boundLeadName(binding);
+    if (bound) {
+      const custom = options.commandHost.resolveDefinition("lead", bound, {
         ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
         onWarning: (message) => notifyDefinitionWarning(ctx, message),
       });
@@ -4368,20 +4416,16 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       options.sessionStartOptions.appendDefinitionError(ctx, error);
     }
   };
-  const setLeadExecutionMode = async (
-    ctx: ExtensionCommandContext,
-    mode: LeadExecutionMode,
-  ): Promise<void> => {
-    if (!sessionKind || sessionKind.kind === "managed")
-      throw new Error(
-        "Managed Leads use managed-lead; use Pi /fork or /clone to continue independently (same Git checkout).",
-      );
-    if (leadExecution?.managed) await restoreLeadExecution(ctx);
-    const identity = sessionKind;
-    await ctx.waitForIdle();
-    if (sessionKind !== identity || identity.sessionId !== ctx.sessionManager.getSessionId())
-      throw new Error("Session changed during execution-profile selection");
-    const definition = resolveExecutionDefinition(ctx, mode);
+  const prepareLead = (ctx: ExtensionContext, mode?: LeadExecutionMode): PreparedLead => {
+    const bound = boundLeadName(ordinaryDefinitionBinding(ctx));
+    if (bound && mode)
+      throw new Error(`This Lead session is bound to ${bound}; use /lead to select it.`);
+    const selected = mode ?? leadExecution?.mode ?? "flexible";
+    const definition = resolveExecutionDefinition(ctx, selected);
+    leadDelegationPolicy(ctx, definition);
+    return { mode: selected, definition };
+  };
+  const applyLead = (ctx: ExtensionContext, { mode, definition }: PreparedLead): void => {
     captureInheritedTools();
     const saved =
       leadToolState.getLeadTools() ?? leadToolState.normalizeBaseTools(pi.getActiveTools());
@@ -4436,7 +4480,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }
       throw error;
     }
-    syncRootSessionName(ctx);
   };
   const reconcileBranchExecution = async (ctx: ExtensionContext) => {
     inheritedProjection = undefined;
@@ -4681,12 +4724,26 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   pi.on("turn_start", () => controller.resetAssignmentGuidance());
   registerRecipientFanIn(pi, async (ctx, phase, budget) => {
-    if (isQuarantinedSession(ctx)) return 0;
+    if (isQuarantinedSession(ctx) || transitionBlocksDelivery()) return 0;
     const agentNotifications = await controller.drainReadyOwnerNotifications(ctx, phase, budget);
     const inboxMessages = await inboxRuntime.drainBoundary(ctx, phase, budget);
     return agentNotifications + inboxMessages;
   });
+  // Pi can schedule cache replay even for a run whose provider request is aborted.
+  let abortedRoleChangeRun = false;
+  pi.on("cache_warming_decision", () => (abortedRoleChangeRun ? { action: "stop" } : undefined));
   pi.on("before_agent_start", (event: any, ctx: ExtensionContext) => {
+    // Pi input may already be past its input hooks, or a custom turn may have
+    // been deferred by Pi. Abort before the provider observes intermediate tools.
+    abortedRoleChangeRun = roleTransitions.mutationInProgress() || reconcilingTree;
+    if (abortedRoleChangeRun) {
+      ctx.abort();
+      ctx.ui.notify(
+        "Coordinator role is changing. Wait for it to settle before starting a turn.",
+        "warning",
+      );
+      return;
+    }
     if (!isQuarantinedSession(ctx)) {
       controller.refreshDelegateSchema();
       return agentEvents.beforeAgentStart(event, ctx);
@@ -4802,17 +4859,45 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   pi.on("session_compact", (_event: unknown, ctx: ExtensionContext) =>
     options.queueLeadPresentation(ctx),
   );
+  const beforeNavigation = () =>
+    reconcilingTree ? { cancel: true } : roleTransitions.beforeNavigation();
+  pi.on("session_before_tree", beforeNavigation);
+  pi.on("session_before_switch", beforeNavigation);
+  pi.on("session_before_fork", beforeNavigation);
+  pi.on("session_before_compact", () =>
+    roleTransitions.mutationInProgress() || reconcilingTree ? { cancel: true } : undefined,
+  );
+  pi.on("input", (_event, ctx) => {
+    if (!transitionBlocksDelivery()) return;
+    ctx.ui.notify(
+      "Coordinator role is changing. Resubmit your message after it settles.",
+      "warning",
+    );
+    return { action: "handled" };
+  });
   pi.on("session_tree", async (_event: unknown, ctx: ExtensionContext) => {
+    roleTransitions.invalidateNavigation();
     if (isQuarantinedSession(ctx)) {
       pi.setActiveTools([]);
       return;
     }
-    inheritedProjection = undefined;
-    projectRuntime.updateRemovalStatus(ctx);
-    await sessionTree.sessionTree(ctx);
-    syncRootSessionName(ctx);
+    const signal = controller.sessionSignal();
+    reconcilingTree = true;
+    try {
+      inheritedProjection = undefined;
+      projectRuntime.updateRemovalStatus(ctx);
+      await sessionTree.sessionTree(ctx);
+      syncRootSessionName(ctx);
+    } finally {
+      reconcilingTree = false;
+    }
+    // Recheck branch-local receipts once execution is allowed on the new branch.
+    if (controller.sessionActive() && !signal?.aborted && controller.sessionSignal() === signal)
+      controller.sessionTreeChanged(ctx, signal);
   });
   pi.on("session_shutdown", (_event: unknown, ctx: ExtensionContext) => {
+    roleTransitions.invalidateNavigation();
+    abortedRoleChangeRun = false;
     pendingManagerStartup = undefined;
     inheritedProjection = undefined;
     return shutdown.shutdown(ctx);
@@ -4839,7 +4924,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     liveAgent,
     remoteChiefAgent,
     liveLead,
-    setLeadExecutionMode,
     sessionKindForPrompt: (ctx: ExtensionContext) =>
       sessionKind?.sessionId === ctx.sessionManager.getSessionId() ? sessionKind.kind : undefined,
     executionPrompt: () =>
@@ -4858,6 +4942,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             managed: false,
             mode: leadExecution?.mode ?? "flexible",
             nativeOnly: verifiedNativeOnlyFlexibleExecution(),
+            boundProfile:
+              leadRuntime.leadContext &&
+              boundLeadName(ordinaryDefinitionBinding(leadRuntime.leadContext)),
           },
     supervisoryProfileBody: (ctx: ExtensionContext, role: "manager" | "chief") =>
       currentSupervisoryProfile(ctx, role)?.valid
@@ -8124,8 +8211,8 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
   let remoteReconciliationInFlight = false;
   let currentSubmittedAt: Map<string, number> | undefined;
   let settledSubmissions = new Set<string>();
-  let runBoundaryDrain:
-    | ((ctx: ExtensionContext, phase: DeliveryPhase, budget: DeliveryBudget) => Promise<number>)
+  let runInboxDrain:
+    | ((ctx: ExtensionContext, phase?: DeliveryPhase, budget?: DeliveryBudget) => Promise<number>)
     | undefined;
   type ChiefStartPreflight = {
     sessionId: string;
@@ -8592,7 +8679,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
     }
   };
   const startChiefInbox = (ctx: ExtensionContext): void => {
-    runBoundaryDrain = undefined;
+    runInboxDrain = undefined;
     const generation = ++chiefInboxGeneration;
     const socket = process.env.HERDR_SOCKET_PATH;
     if (!socket) return;
@@ -8607,6 +8694,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         id: string;
         record: ChiefMessageRecord;
         generation: number;
+        managerGeneration: number;
         sessionId: string;
         instanceId: string;
         role: typeof leadRuntime.chiefMode;
@@ -8644,28 +8732,22 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       const stored = transactions.get(token.id);
       if (!stored || stored !== token || stored.record !== token.record)
         throw new Error(`Stale inbox transaction (${phase})`);
-      const transaction = {
-        generation: token.generation,
-        sessionId: token.sessionId,
-        instanceId: token.instanceId,
-        role: token.role,
-        signal: token.signal,
-      };
       if (
         host.executionDeliveryBlocked?.() ||
-        transaction?.generation !== chiefInboxGeneration ||
-        transaction.sessionId !== ctx.sessionManager.getSessionId() ||
-        transaction.instanceId !== getLeadInstanceId() ||
+        stored.generation !== chiefInboxGeneration ||
+        stored.managerGeneration !== leadRuntime.managerModeGeneration ||
+        stored.sessionId !== ctx.sessionManager.getSessionId() ||
+        stored.instanceId !== getLeadInstanceId() ||
         chiefInboxAbortController?.signal.aborted ||
-        chiefInboxAbortController?.signal !== transaction.signal ||
-        leadRuntime.chiefMode !== transaction.role ||
-        (transaction.role === "active" && chiefStartPreflightHeld(ctx)) ||
-        (transaction.role === "inactive" &&
+        chiefInboxAbortController?.signal !== stored.signal ||
+        leadRuntime.chiefMode !== stored.role ||
+        (stored.role === "active" && chiefStartPreflightHeld(ctx)) ||
+        (stored.role === "inactive" &&
           (!coordinationHealthy() || (leadRuntime.roleSuspended && activeRole() !== "manager")))
       ) {
         throw new Error(`Stale inbox transaction (${phase})`);
       }
-      if (transaction.role === "inactive" && activeRole() !== "manager")
+      if (stored.role === "inactive" && activeRole() !== "manager")
         assertCurrentLeadCoordination(ctx);
     };
     const inboxOptions = (
@@ -8786,6 +8868,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           options: Parameters<ChiefInboxDrainOptions["sendMessage"]>[1],
           record: ChiefMessageRecord,
         ) => {
+          const transaction = transactions.get(record.id);
           let reservedContent: string | undefined;
           const projectAssignment =
             typeof message === "object" &&
@@ -8811,6 +8894,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                 record.id !== assignment.id
               )
                 throw new Error("Project assignment changed before delivery");
+              revalidateTransaction(transaction, "before-assignment-presentation");
               syncAutomaticSessionName(pi, ctx, `Lead · ${assignment.branch}`);
               resultBindings = assignment.resultBindings;
               payload = {
@@ -8962,6 +9046,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                     throw new Error("Peer eligibility changed before delivery");
                   if (!readPeerPolicy().local)
                     throw new Error("Peer communication is disabled in Herdsman settings");
+                  revalidateTransaction(transaction, "at-submission");
                   importResultBindings(pi, ctx, resultBindings, record.kind);
                   reservePayload();
                   submitted = pi.sendMessage(payload, options);
@@ -8970,6 +9055,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                 else withProjectAssignmentAuthority(submit);
                 result = submitted;
               } else {
+                revalidateTransaction(transaction, "at-submission");
                 importResultBindings(pi, ctx, resultBindings, record.kind);
                 reservePayload();
                 result = pi.sendMessage(payload, options);
@@ -9018,6 +9104,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
               id: record.id,
               record,
               generation,
+              managerGeneration: leadRuntime.managerModeGeneration,
               sessionId: ctx.sessionManager.getSessionId(),
               instanceId: getLeadInstanceId(),
               role: leadRuntime.chiefMode,
@@ -9147,7 +9234,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       const project = await drainProjectMessages(ctx, phase ?? "idle", budget);
       return complete(phase ? (budget?.count ?? 0) : chief + peer + project);
     };
-    runBoundaryDrain = (boundaryCtx, phase, budget) =>
+    runInboxDrain = (boundaryCtx, phase, budget) =>
       boundaryCtx.sessionManager.getSessionId() === ctx.sessionManager.getSessionId()
         ? drainInbox(false, phase, budget)
         : Promise.resolve(0);
@@ -9207,7 +9294,12 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
   return {
     start: startChiefInbox,
     drainBoundary: (ctx: ExtensionContext, phase: DeliveryPhase, budget: DeliveryBudget) =>
-      runBoundaryDrain?.(ctx, phase, budget) ?? Promise.resolve(0),
+      runInboxDrain?.(ctx, phase, budget) ?? Promise.resolve(0),
+    resumeDelivery: (ctx: ExtensionContext) => {
+      void runInboxDrain?.(ctx).catch(() =>
+        managerDiagnostic("inbox_catch", { category: "drain" }),
+      );
+    },
     cleanupManagedPeerInbox,
     isStartPreflightHeld: chiefStartPreflightHeld,
     clearStartPreflight,
@@ -9276,7 +9368,7 @@ export function enterLeadRole(
   effects: LeadEntryEffects,
   ctx?: ExtensionContext,
   persist = true,
-): void {
+) {
   effects.advancePresenceGeneration();
   let lifecycleError: unknown;
   const chief = state.chiefLease;
@@ -9302,6 +9394,7 @@ export function enterLeadRole(
     lifecycleError = captureLifecycleError(effects.persistCoordinatorState, lifecycleError);
   if (lifecycleError && ctx) effects.appendRoleError(ctx, lifecycleError);
   if (ctx) effects.publishLeadRole(ctx, "inactive", state.chiefModeGeneration);
+  return lifecycleError;
 }
 
 export function enterChiefRole(
@@ -10358,32 +10451,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       ).then(finish);
     return finish();
   };
-  const activateChief = async (...args: ChiefActivationArgs): Promise<string> => {
-    const ctx = args[0];
-    const refreshSnapshot =
-      !args[1] && state.chiefMode === "active" && host.isCurrentChief(ctx)
-        ? {
-            sessionId: ctx.sessionManager.getSessionId(),
-            lease: state.chiefLease,
-            generation: state.chiefModeGeneration,
-          }
-        : undefined;
-    if (refreshSnapshot) {
-      await (ctx as ExtensionCommandContext).waitForIdle();
-      if (
-        ctx.sessionManager.getSessionId() !== refreshSnapshot.sessionId ||
-        state.chiefMode !== "active" ||
-        state.roleSuspended ||
-        !refreshSnapshot.lease ||
-        state.chiefLease !== refreshSnapshot.lease ||
-        state.chiefModeGeneration !== refreshSnapshot.generation ||
-        !host.isCurrentChief(ctx)
-      )
-        throw new Error("Chief mode changed during profile refresh");
-    }
-    let admission: ReturnType<typeof acquireCoordinatorAdmission>;
+  const acquireRoleAdmission = (ctx: ExtensionContext) => {
     try {
-      admission = acquireCoordinatorAdmission();
+      return acquireCoordinatorAdmission();
     } catch (error) {
       if (!(error instanceof ProcessLockOccupiedError)) {
         state.roleSuspended = true;
@@ -10392,9 +10462,12 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       }
       throw error;
     }
+  };
+  const activateChief = async (...args: ChiefActivationArgs): Promise<string> => {
+    const admission = acquireRoleAdmission(args[0]);
     try {
       return await withRootDelegationExclusion(args[0], () =>
-        activateChiefUnderAdmission(args[0], args[1], refreshSnapshot),
+        activateChiefUnderAdmission(args[0], args[1]),
       );
     } finally {
       admission.release();
@@ -10403,59 +10476,17 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const activateChiefUnderAdmission = async (
     ctx: ExtensionContext,
     resumed: boolean | undefined,
-    refreshSnapshot?: {
-      sessionId: string;
-      lease: typeof state.chiefLease;
-      generation: number;
-    },
+    prepared?: SupervisoryProfile,
+    verify = () => {},
   ): Promise<string> => {
     if (host.processRole !== "lead") throw new Error("Only a lead can activate chief");
-    if (refreshSnapshot || (!resumed && state.chiefMode === "active" && host.isCurrentChief(ctx))) {
-      const sessionId = refreshSnapshot?.sessionId ?? ctx.sessionManager.getSessionId();
-      const lease = refreshSnapshot?.lease ?? state.chiefLease;
-      const generation = refreshSnapshot?.generation ?? state.chiefModeGeneration;
-      if (!refreshSnapshot) await (ctx as ExtensionCommandContext).waitForIdle();
-      if (
-        ctx.sessionManager.getSessionId() !== sessionId ||
-        state.chiefMode !== "active" ||
-        state.roleSuspended ||
-        !lease ||
-        state.chiefLease !== lease ||
-        state.chiefModeGeneration !== generation ||
-        !host.isCurrentChief(ctx)
-      )
-        throw new Error("Chief mode changed during profile refresh");
-      const replacement = host.prepareSupervisoryProfile(ctx, "chief");
-      const previous = host.currentSupervisoryProfile(ctx, "chief");
-      const previousTools = host.pi.getActiveTools();
-      const stillCurrent = () =>
-        ctx.sessionManager.getSessionId() === sessionId &&
-        state.chiefMode === "active" &&
-        !state.roleSuspended &&
-        state.chiefLease === lease &&
-        state.chiefModeGeneration === generation &&
-        host.isCurrentChief(ctx);
-      try {
-        host.commitSupervisoryProfile(replacement);
-        host.reconcileRoleTools();
-      } catch (error) {
-        if (stillCurrent()) {
-          host.commitSupervisoryProfile(previous);
-          try {
-            host.pi.setActiveTools(previousTools);
-          } catch {}
-        }
-        throw error;
-      }
-      return "Chief profile refreshed.";
-    }
     if (state.controllerRole !== "lead" || state.roleSuspended)
       throw new Error("Chief mode is unavailable to a project Manager");
     const sessionId = ctx.sessionManager.getSessionId();
     host.activationGuard(sessionId, "Chief");
     let profile: SupervisoryProfile;
     try {
-      profile = host.prepareSupervisoryProfile(ctx, "chief");
+      profile = prepared ?? host.prepareSupervisoryProfile(ctx, "chief");
     } catch (error) {
       if (!resumed) throw error;
       profile = host.fallbackSupervisoryProfile(ctx, "chief");
@@ -10488,8 +10519,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
             host.appendDurableError(host.pi, ctx, "pi_herdsman_state_error", invalidationError);
           }
           host.enterSuspended(ctx);
-        } else if (ctx.mode === "tui" && ctx.hasUI) await host.focusExistingChief(ctx);
-        return "A chief is already active in this herdr runtime.";
+          return "A chief is already active in this herdr runtime.";
+        }
+        throw new Error("A Chief is already active in this Herdr runtime.");
       }
       throw error;
     }
@@ -10499,7 +10531,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       } catch (error) {
         host.appendDurableError(host.pi, ctx, "pi_herdsman_role_error", error);
       }
-      return "Chief activation cancelled.";
+      throw new Error("Chief activation cancelled.");
     }
     let enteredChief = false;
     try {
@@ -10516,6 +10548,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       host.clearNormalUI();
       host.clearSupervisionUI();
       host.startSupervisionUI(ctx);
+      verify();
     } catch (error) {
       state.chiefActivationRollback = true;
       try {
@@ -10550,6 +10583,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       try {
         lease.release();
       } catch (releaseError) {
+        state.roleSuspended = true;
+        host.markLeadCoordinationUnhealthy(ctx);
+        host.reconcileRoleTools();
         host.appendDurableError(host.pi, ctx, "pi_herdsman_role_error", releaseError);
       }
       try {
@@ -10561,98 +10597,15 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     }
     return "Chief mode active.";
   };
-  const activateManager = async (ctx: ExtensionCommandContext): Promise<string> => {
-    if (state.controllerRole === "manager" && !state.roleSuspended) {
-      const sessionId = ctx.sessionManager.getSessionId();
-      const lease = state.managerLease;
-      await ctx.waitForIdle();
-      if (
-        ctx.sessionManager.getSessionId() !== sessionId ||
-        state.controllerRole !== "manager" ||
-        state.roleSuspended ||
-        !lease ||
-        state.managerLease !== lease
-      )
-        throw new Error("Manager mode changed during profile refresh");
-      const replacement = host.prepareSupervisoryProfile(ctx, "manager");
-      const previous = host.currentSupervisoryProfile(ctx, "manager");
-      const previousTools = host.pi.getActiveTools();
-      const stillCurrent = () =>
-        ctx.sessionManager.getSessionId() === sessionId &&
-        state.controllerRole === "manager" &&
-        !state.roleSuspended &&
-        state.managerLease === lease;
-      try {
-        host.commitSupervisoryProfile(replacement);
-        host.reconcileRoleTools();
-      } catch (error) {
-        if (stillCurrent()) {
-          host.commitSupervisoryProfile(previous);
-          try {
-            host.pi.setActiveTools(previousTools);
-          } catch {}
-        }
-        throw error;
-      }
-      return "Manager profile refreshed.";
-    }
-    return withRootDelegationExclusion(ctx, () => establishManager(ctx));
-  };
-  const establishManager = async (
-    ctx: ExtensionCommandContext,
-    intent?: ManagerStartIntent,
-  ): Promise<string> => {
-    if (intent) {
-      if (!intent.admission || !coordinatorAdmissionClaimIsCurrent(intent.admission))
-        throw new Error("Manager startup intent has no current Coordinator admission claim");
-      return establishManagerUnderAdmission(ctx, intent);
-    }
-    let admission: ReturnType<typeof acquireCoordinatorAdmission>;
-    try {
-      admission = acquireCoordinatorAdmission();
-    } catch (error) {
-      if (!(error instanceof ProcessLockOccupiedError)) {
-        state.roleSuspended = true;
-        host.markLeadCoordinationUnhealthy(ctx);
-        reconcileRoleTools();
-      }
-      throw error;
-    }
-    try {
-      return await establishManagerUnderAdmission(ctx);
-    } finally {
-      admission.release();
-    }
-  };
-  const establishManagerUnderAdmission = async (
+  const prepareManagerScope = async (
     ctx: ExtensionContext,
+    checkCurrent: () => void,
     intent?: ManagerStartIntent,
-  ): Promise<string> => {
-    if (
-      host.processRole !== "lead" ||
-      host.controllerScope?.kind !== "root" ||
-      state.chiefMode !== "inactive" ||
-      state.controllerRole !== "lead" ||
-      state.roleSuspended
-    )
-      throw new Error("/manager requires an ordinary Lead");
-    host.activationGuard(ctx.sessionManager.getSessionId(), "Manager");
+  ) => {
     const { paneId, tabId, workspaceId } = host.identity;
     if (!paneId || !tabId || !workspaceId)
       throw new Error("/manager requires a Herdr Lead identity");
     const sessionId = ctx.sessionManager.getSessionId();
-    if (
-      intent &&
-      ((intent.role !== undefined && intent.role !== "manager") ||
-        !intent.canonicalRepoKey ||
-        intent.sessionId !== sessionId ||
-        intent.workspaceId !== workspaceId ||
-        intent.paneId !== paneId ||
-        (intent.tabId !== undefined && intent.tabId !== tabId) ||
-        !sameDirectory(intent.checkoutPath, ctx.cwd) ||
-        host.sessionLeadRoleState(ctx.sessionManager.getBranch(), sessionId))
-    )
-      throw new Error("Manager startup intent does not match the current session and placement");
     let scope: Awaited<ReturnType<typeof localRepositoryScope>> | undefined;
     try {
       scope = await localRepositoryScope(host.pi, ctx, workspaceId, ctx.signal);
@@ -10667,6 +10620,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (!ctx.hasUI && !skipConfirmation)
         throw new Error("/manager requires interactive confirmation to initialize Git");
       const verifyHerdrTarget = async (target: string) => {
+        checkCurrent();
         if (!sameDirectory(ctx.cwd, target))
           throw new Error("Manager activation cancelled because the workspace changed");
         const pane = (
@@ -10679,6 +10633,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
             signal: ctx.signal,
           })
         )?.workspace;
+        checkCurrent();
         const paneCwd = pane?.cwd;
         if (
           pane?.pane_id !== paneId ||
@@ -10697,6 +10652,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
             "Manager activation cancelled because Herdr workspace identity does not match the approved directory",
           );
       };
+      checkCurrent();
       const prepared = await ensureManagerGitRepository(host.pi, ctx.cwd, {
         signal: ctx.signal,
         createIfMissing: true,
@@ -10718,6 +10674,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       });
       if (!prepared) throw new Error("Manager activation cancelled.");
     }
+    checkCurrent();
     if (!scope) throw new Error("Manager workspace could not be verified in Herdr");
     if (!scope.isPrimary) throw new Error("/manager is available only in the primary workspace");
     if (
@@ -10736,8 +10693,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       }))
     )
       throw new Error("Manager identity changed during activation");
-    if (ctx.sessionManager.getSessionId() !== sessionId)
-      throw new Error("Manager activation cancelled because the session changed");
+    checkCurrent();
     await requireNoLiveLegacyManager(
       host.pi,
       host.supervisionRuntime(),
@@ -10745,9 +10701,49 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       workspaceId,
       ctx.signal,
     );
-    if (ctx.sessionManager.getSessionId() !== sessionId)
-      throw new Error("Manager activation cancelled because the session changed");
-    host.activationGuard(sessionId, "Manager");
+    checkCurrent();
+    return scope;
+  };
+  const establishManagerUnderAdmission = async (
+    ctx: ExtensionContext,
+    intent?: ManagerStartIntent,
+    prepared?: PreparedManager,
+    checkCurrent = () => {},
+    verify = () => {},
+  ): Promise<string> => {
+    if (
+      host.processRole !== "lead" ||
+      host.controllerScope.kind !== "root" ||
+      state.chiefMode !== "inactive" ||
+      state.controllerRole !== "lead" ||
+      state.roleSuspended
+    )
+      throw new Error("/manager requires an ordinary Lead");
+    const { paneId, tabId, workspaceId } = host.identity;
+    if (!paneId || !tabId || !workspaceId)
+      throw new Error("/manager requires a Herdr Lead identity");
+    const sessionId = ctx.sessionManager.getSessionId();
+    const assertCurrent = () => {
+      checkCurrent();
+      if (ctx.sessionManager.getSessionId() !== sessionId)
+        throw new Error("Manager activation cancelled because the session changed");
+      host.activationGuard(sessionId, "Manager");
+    };
+    assertCurrent();
+    if (
+      intent &&
+      ((intent.role !== undefined && intent.role !== "manager") ||
+        !intent.canonicalRepoKey ||
+        intent.sessionId !== sessionId ||
+        intent.workspaceId !== workspaceId ||
+        intent.paneId !== paneId ||
+        (intent.tabId !== undefined && intent.tabId !== tabId) ||
+        !sameDirectory(intent.checkoutPath, ctx.cwd) ||
+        host.sessionLeadRoleState(ctx.sessionManager.getBranch(), sessionId))
+    )
+      throw new Error("Manager startup intent does not match the current session and placement");
+    const scope = prepared?.scope ?? (await prepareManagerScope(ctx, assertCurrent, intent));
+    assertCurrent();
     if (intent) {
       if (host.sessionLeadRoleState(ctx.sessionManager.getBranch(), sessionId))
         throw new Error("Manager startup requires a session with no persisted role");
@@ -10771,7 +10767,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         });
       consumeManagerStartIntent(host.supervisionRuntime(), intent);
     }
-    const profile = host.prepareSupervisoryProfile(ctx, "manager");
+    const profile = prepared?.profile ?? host.prepareSupervisoryProfile(ctx, "manager");
     host.captureInheritedTools?.();
     const previousTools = host.getLeadTools() ?? host.normalizeLeadTools(host.pi.getActiveTools());
     let lease: ManagerLease;
@@ -10803,7 +10799,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         throw new Error("Manager coordination state could not be persisted");
       if (!(await host.remoteChiefAgent(ctx, lease.descriptor)))
         throw new Error("Manager could not be verified in Herdr");
+      assertCurrent();
       const currentScope = await localRepositoryScope(host.pi, ctx, workspaceId, ctx.signal);
+      assertCurrent();
       if (
         !currentScope.isPrimary ||
         !sameDirectory(currentScope.repoKey, scope.repoKey) ||
@@ -10812,12 +10810,16 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         ctx.sessionManager.getSessionId() !== sessionId
       )
         throw new Error("Manager identity changed during activation");
+      assertCurrent();
       host.reconcileRoleTools();
       host.clearNormalUI();
       host.startSupervisionUI(ctx);
       host.advancePeerPresenceGeneration();
       if (host.coordinationHealthy()) await host.scheduleCoordinatorPresence(ctx);
+      assertCurrent();
       await host.publishLeadRole(ctx, "inactive", state.chiefModeGeneration);
+      assertCurrent();
+      verify();
       if (!publishManagerRecovery(ctx, lease, !!intent) && lease.descriptor.piSessionFile)
         pendingManagerRecovery = lease;
     } catch (error) {
@@ -10858,15 +10860,10 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     }
     return "Manager mode active.";
   };
-  const leaveManager = async (ctx: ExtensionCommandContext): Promise<string> => {
-    const admission = acquireCoordinatorAdmission();
-    try {
-      return await leaveManagerUnderAdmission(ctx);
-    } finally {
-      admission.release();
-    }
-  };
-  const leaveManagerUnderAdmission = async (ctx: ExtensionCommandContext): Promise<string> => {
+  const leaveManagerUnderAdmission = async (
+    ctx: ExtensionContext,
+    checkCurrent?: () => void,
+  ): Promise<void> => {
     if (state.controllerRole !== "manager" || !state.managerLease)
       throw new Error("Manager mode is not active");
     host.invalidateManagerRemovalRequests?.(ctx);
@@ -10914,37 +10911,300 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     host.clearSupervisionUI();
     host.startNormalUI(ctx);
     if (host.coordinationHealthy()) await host.scheduleCoordinatorPresence(ctx);
+    checkCurrent?.();
     await host.publishLeadRole(ctx, "inactive", state.chiefModeGeneration);
-    return "Manager mode left.";
   };
-  const deactivateChief = async (ctx: ExtensionContext): Promise<void> => {
+  const deactivateChief = async (ctx: ExtensionContext, checkCurrent?: () => void) => {
     state.chiefModeGeneration++;
     host.advanceChiefInboxGeneration();
     host.clearChiefInboxTimer();
     host.clearSupervisionUI?.();
-    host.commitSupervisoryProfile(undefined);
     if (state.leadContext)
       await host.publishLeadRole(state.leadContext, "suspended", state.chiefModeGeneration);
-    await host.restoreLeadExecution?.(ctx);
-    host.enterLead(ctx);
+    checkCurrent?.();
+    // Explicit transitions already own the ordinary execution projection.
+    if (!checkCurrent) await host.restoreLeadExecution?.(ctx);
+    checkCurrent?.();
+    host.commitSupervisoryProfile(undefined);
+    const error = host.enterLead(ctx);
     await host.waitForPeerPresence();
+    checkCurrent?.();
     if (process.env.HERDR_SOCKET_PATH) host.startChiefInbox(ctx);
     host.startNormalUI?.(ctx);
+    return error;
   };
-  const leaveChief = async (ctx?: ExtensionCommandContext): Promise<string> => {
-    if (ctx?.hasUI) {
-      if (!(await ctx.ui.confirm("Leave chief mode?", "Supervised leads will not be changed.")))
-        return "Chief leave cancelled.";
+  const preflightManager = (scope: PreparedManager["scope"]): void => {
+    if (host.readManagerDescriptorStatus(host.supervisionRuntime(), scope.canonicalRepoKey)?.live)
+      throw new Error("This project already has an active Manager");
+  };
+  const readLeaseLock = (path: string) => {
+    try {
+      host.statSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
     }
-    if (ctx) {
-      const admission = acquireCoordinatorAdmission();
+    return readProcessLockStatus(path);
+  };
+  const preflightChief = (): void => {
+    const runtime = host.supervisionRuntime();
+    const lock = readLeaseLock(runtime.lock);
+    if (!lock) return;
+    const { claim } = host.readChiefDescriptor(runtime.descriptor);
+    if (claim.pid !== lock.claim.pid || claim.id !== lock.claim.id)
+      throw new Error("Unable to verify Chief supervision lease");
+    if (lock.live)
+      throw new ProcessLockOccupiedError("A Chief is already active in this Herdr runtime.");
+  };
+  let explicitTransition: { mutating: boolean } | undefined;
+  let navigationGeneration = 0;
+  const explicitInProgress = () => !!explicitTransition;
+  const mutationInProgress = () => explicitTransition?.mutating === true;
+  const invalidateNavigation = () => {
+    navigationGeneration++;
+  };
+  const beforeNavigation = () => {
+    if (mutationInProgress()) return { cancel: true };
+    invalidateNavigation();
+  };
+  const switchRole = async (
+    ctx: ExtensionCommandContext,
+    target: RoleTarget,
+    refresh = false,
+  ): Promise<string> => {
+    if (explicitTransition) throw new Error("A role switch is already in progress");
+    if (
+      host.processRole !== "lead" ||
+      host.controllerScope.kind !== "root" ||
+      !host.explicitSessionCurrent?.(ctx)
+    )
+      throw new Error(
+        "Role selection requires an ordinary Lead session. Managed Leads use managed-lead; use Pi /fork or /clone to continue independently (same Git checkout).",
+      );
+    const sessionId = ctx.sessionManager.getSessionId();
+    const generation = state.sessionGeneration;
+    const navigation = navigationGeneration;
+    const source = activeLeadRole(state);
+    const chiefGeneration = state.chiefModeGeneration;
+    const managerGeneration = state.managerModeGeneration;
+    const chiefLease = state.chiefLease;
+    const managerLease = state.managerLease;
+    const token = { mutating: false };
+    explicitTransition = token;
+    const sameSession = () =>
+      explicitTransition === token &&
+      state.sessionGeneration === generation &&
+      navigationGeneration === navigation &&
+      ctx.sessionManager.getSessionId() === sessionId &&
+      host.explicitSessionCurrent?.(ctx);
+    const checkIdentity = () => {
+      if (!sameSession())
+        throw new Error(
+          "Role selection cancelled because the session changed or the branch changed",
+        );
+    };
+    const checkHealthy = () => {
+      checkIdentity();
+      if (state.roleSuspended || !host.coordinationHealthy() || host.explicitLifecycleBlocked?.())
+        throw new Error("Role selection requires healthy coordination and no hierarchy shutdown");
+    };
+    const checkSource = () => {
+      checkHealthy();
+      if (
+        source !== activeLeadRole(state) ||
+        chiefGeneration !== state.chiefModeGeneration ||
+        managerGeneration !== state.managerModeGeneration ||
+        chiefLease !== state.chiefLease ||
+        managerLease !== state.managerLease
+      )
+        throw new Error("Source role changed during role selection");
+    };
+    const verifyRole = (role: SessionRole): void => {
+      checkHealthy();
+      const branch = host.sessionLeadRoleState(ctx.sessionManager.getBranch(), sessionId);
+      if (activeLeadRole(state) !== role || (branch?.role ?? "lead") !== role)
+        throw new Error("Runtime and saved role do not agree");
+      if (role === "manager") {
+        const lease = state.managerLease;
+        if (!lease || state.chiefLease) throw new Error("Manager authority is unavailable");
+        const status = host.readManagerDescriptorStatus(
+          lease.runtime,
+          lease.descriptor.canonicalRepoKey,
+        );
+        if (!status?.live || !host.sameManagerDescriptor(status.descriptor, lease.descriptor))
+          throw new Error("Manager authority could not be verified");
+      } else if (role === "chief") {
+        const lease = state.chiefLease;
+        if (
+          !lease ||
+          state.managerLease ||
+          !host.chiefLeaseIsHeld(lease.runtime) ||
+          !host.sameChiefDescriptor(
+            host.readChiefDescriptor(lease.runtime.descriptor),
+            lease.descriptor,
+          )
+        )
+          throw new Error("Chief authority could not be verified");
+      } else if (state.chiefLease || state.managerLease) {
+        throw new Error("Supervisory authority was not released");
+      }
+    };
+    const verifyReleased = () => {
+      const claim = chiefLease?.descriptor.claim ?? managerLease?.descriptor.claim;
+      if (!claim) return;
+      const path = chiefLease
+        ? chiefLease.runtime.lock
+        : managerLease &&
+          `${managerDescriptorPath(managerLease.runtime, managerLease.descriptor.canonicalRepoKey)}.lock`;
+      const status = path ? readLeaseLock(path) : undefined;
+      if (status?.live && status.claim.pid === claim.pid && status.claim.id === claim.id)
+        throw new Error("Original supervisory lease was not released");
+    };
+    let departed = false;
+    try {
+      checkSource();
+      await ctx.waitForIdle();
+      checkSource();
+      verifyRole(source);
+      if (refresh && (target.role === "lead" || target.role !== source))
+        throw new Error(`/${target.role}-refresh requires active ${target.role} mode`);
+
+      const lead = target.role === "lead" ? host.prepareLead?.(ctx, target.mode) : undefined;
+      const supervisor =
+        target.role === "lead" ? undefined : host.prepareSupervisoryProfile(ctx, target.role);
+      const managerScope =
+        target.role === "manager" && source !== "manager"
+          ? await prepareManagerScope(ctx, checkSource)
+          : undefined;
+      if (
+        target.role === "chief" &&
+        managerLease &&
+        !(await host.remoteChiefAgent(ctx, managerLease.descriptor))
+      )
+        throw new Error("Herdr placement changed before Chief activation");
+      const revalidateTarget = () => {
+        if (managerScope) preflightManager(managerScope);
+        if (target.role === "chief" && source !== "chief") {
+          const { paneId, tabId, workspaceId } = host.identity;
+          if (!paneId || !tabId || !workspaceId)
+            throw new Error("Chief requires a Herdr Lead identity");
+          preflightChief();
+        }
+      };
+      checkSource();
       try {
-        await deactivateChief(ctx);
+        revalidateTarget();
+      } catch (error) {
+        if (
+          target.role === "chief" &&
+          error instanceof ProcessLockOccupiedError &&
+          ctx.mode === "tui" &&
+          ctx.hasUI
+        )
+          await host.focusExistingChief(ctx);
+        throw error;
+      }
+
+      const admission = acquireRoleAdmission(ctx);
+      try {
+        return await withRootDelegationExclusion(ctx, async () => {
+          checkSource();
+          verifyRole(source);
+          revalidateTarget();
+          if (!ctx.isIdle()) throw new Error("Pi is no longer idle; retry role selection");
+          token.mutating = true;
+          if (source === target.role && target.role !== "lead") {
+            const previous = host.currentSupervisoryProfile(ctx, target.role);
+            const previousTools = host.pi.getActiveTools();
+            try {
+              host.commitSupervisoryProfile(supervisor);
+              host.reconcileRoleTools();
+            } catch (error) {
+              host.commitSupervisoryProfile(previous);
+              host.pi.setActiveTools(previousTools);
+              throw error;
+            }
+            verifyRole(target.role);
+            return target.role === "manager"
+              ? "Manager profile refreshed."
+              : "Chief profile refreshed.";
+          }
+          if (source === "lead" && target.role === "chief") host.captureInheritedTools?.();
+          if (source === "manager") await leaveManagerUnderAdmission(ctx, checkIdentity);
+          if (source === "chief") {
+            const error = await deactivateChief(ctx, checkIdentity);
+            if (error) throw error;
+          }
+          if (source !== "lead") {
+            departed = true;
+            checkIdentity();
+            verifyReleased();
+          }
+          verifyRole("lead");
+
+          // After departure only session/navigation identity is invariant;
+          // activation deliberately changes role and generation.
+          if (target.role === "manager" && managerScope && supervisor) {
+            const result = await establishManagerUnderAdmission(
+              ctx,
+              undefined,
+              { scope: managerScope, profile: supervisor },
+              checkIdentity,
+              () => verifyRole("manager"),
+            );
+            checkIdentity();
+            return result;
+          }
+          if (target.role === "chief" && supervisor)
+            return activateChiefUnderAdmission(ctx, false, supervisor, () => verifyRole("chief"));
+          if (target.role !== "lead" || !lead || !host.applyLead)
+            throw new Error("Destination profile is unavailable");
+          host.applyLead(ctx, lead);
+          verifyRole("lead");
+          return `Lead execution: ${lead.definition.name === FLEXIBLE_LEAD_DEFINITION_NAME || lead.definition.name === ORCHESTRATOR_LEAD_DEFINITION_NAME ? lead.mode : lead.definition.name}`;
+        });
       } finally {
         admission.release();
       }
+    } catch (error) {
+      if (token.mutating && sameSession()) {
+        if (!state.roleSuspended) {
+          try {
+            verifyRole(departed || activeLeadRole(state) === "lead" ? "lead" : source);
+            if (activeLeadRole(state) === "lead") {
+              verifyReleased();
+              if (source !== "lead" && !host.ordinaryProfileName?.())
+                throw new Error("Ordinary Lead execution could not be verified");
+            }
+          } catch {
+            state.roleSuspended = true;
+            host.markLeadCoordinationUnhealthy(ctx);
+            host.reconcileRoleTools();
+          }
+        }
+        const active = activeLeadRole(state);
+        const actual = state.roleSuspended
+          ? "suspended"
+          : active === "lead"
+            ? (host.ordinaryProfileName?.() ?? "Lead")
+            : active === "chief"
+              ? "Chief"
+              : "Manager";
+        if (source !== "lead" || state.roleSuspended)
+          throw new Error(
+            `${String(error).replace(/^Error: /, "")}
+Current role: ${actual}.`,
+            { cause: error },
+          );
+      }
+      throw error;
+    } finally {
+      if (explicitTransition === token) {
+        const resume = sameSession();
+        explicitTransition = undefined;
+        if (resume) host.resumeExecutionDelivery?.(ctx);
+      }
     }
-    return "Chief mode left.";
   };
   const failClosedRole = async (ctx: ExtensionContext, error: unknown): Promise<void> => {
     host.appendDurableError(host.pi, ctx, "pi_herdsman_role_error", error);
@@ -10976,6 +11236,30 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       );
     } catch (error) {
       await failClosedRole(ctx, error);
+      return;
+    }
+    // Manager recovery is exact-session startup only. A historical checkpoint
+    // cannot reacquire its prior lease. Leaving a live Manager on a different
+    // branch of the session must also revoke its current lease and projection.
+    if (state.controllerRole === "manager" && branchRole?.role !== "manager") {
+      try {
+        const admission = acquireCoordinatorAdmission();
+        try {
+          await withRootDelegationExclusion(ctx, async () => leaveManagerUnderAdmission(ctx));
+        } finally {
+          admission.release();
+        }
+      } catch (error) {
+        state.roleSuspended = true;
+        host.markLeadCoordinationUnhealthy(ctx);
+        host.reconcileRoleTools();
+        throw error;
+      }
+      return;
+    }
+    if (branchRole?.role === "manager" && state.controllerRole !== "manager") {
+      if (state.chiefMode !== "inactive") await deactivateChief(ctx);
+      else host.enterLead(ctx);
       return;
     }
     if (branchRole?.role === "chief") {
@@ -11487,13 +11771,13 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   return {
     beginShutdownRole,
     shutdownRole,
-    branchRoleObservation: () => ({
-      watchBeforeReconcile: state.chiefMode === "inactive",
-      wasChief: state.chiefMode !== "inactive",
-    }),
     beginSessionRole,
     activateChief,
-    activateManager,
+    switchRole,
+    explicitInProgress,
+    mutationInProgress,
+    beforeNavigation,
+    invalidateNavigation,
     managerStartIntent: (sessionId: string) => {
       if (!process.env.HERDR_SOCKET_PATH) return undefined;
       const intent = getManagerStartIntent(host.supervisionRuntime(), sessionId);
@@ -11505,13 +11789,14 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         : undefined,
     activateLeadFromIntent,
     activateAssignedLeadFromIntent,
-    activateManagerFromIntent: (ctx: ExtensionContext, intent: ManagerStartIntent) =>
-      establishManager(ctx as ExtensionCommandContext, intent),
+    activateManagerFromIntent: (ctx: ExtensionContext, intent: ManagerStartIntent) => {
+      if (!intent.admission || !coordinatorAdmissionClaimIsCurrent(intent.admission))
+        throw new Error("Manager startup intent has no current Coordinator admission claim");
+      return establishManagerUnderAdmission(ctx, intent);
+    },
     restoreManagerFromIntent: (ctx: ExtensionContext, intent: ManagerStartIntent) =>
       resolveControllerRoleUnderAdmission(ctx, "manager", false, false, intent),
-    leaveManager,
     deactivateChief,
-    leaveChief,
     failClosedRole,
     reconcileBranchRole,
     reconcileRoleTools,

@@ -497,10 +497,10 @@ In a lead session with UI:
 ### Herdsman menu and native command discovery
 
 Open `/herdsman` in ordinary Lead, Managed Lead, Manager, and Chief sessions.
-Verify ordinary Leads see seven destinations: `Lead mode`, `Agents & definitions`,
-`Stop hierarchy…`, `Project management`, `Chief coordination`, `Settings`, and
-`Usage & costs`. The other roles see six destinations without `Lead mode`; verify `Agents &
-definitions` remains available in each. Verify `/herdsman` opens the same menu,
+Verify ordinary Lead, Manager, and Chief sessions see seven destinations:
+`Lead mode`, `Agents & definitions`, `Stop hierarchy…`, `Project management`,
+`Chief coordination`, `Settings`, and `Usage & costs`. Verify Managed Leads see
+the same destinations except `Lead mode`. Verify `/herdsman` opens the same menu,
 active role state is secondary metadata, and selected-row contextual help updates
 in the TUI. Verify `Agents & definitions` lists only `Agent definitions` and `Coordinator profiles`. Open both editors and verify
 cancelling returns to the category. Verify `Settings` has `Sessions & agents`,
@@ -510,12 +510,16 @@ is selected first under `Delegation options`. At a normal terminal width, move
 to `Delegate Agents to other directories (cwd)` and check the full label,
 effective value, and wrapped help. Open a numeric selector and verify that the
 current choice remains marked when moving the cursor. For disposable settings,
-verify `Use default` removes an override even if it already equals the default. `Lead mode` shows the current ordinary mode and opens the
-`flexible` / `orchestrate` selector. `/lead` opens that selector directly, while
-`/lead-flexible` and `/lead-orchestrate` select directly through that control.
-For a Managed Lead, `/lead` shows managed orchestration with no ordinary
-mode choices. Verify Managed Leads cannot select ordinary modes or activate
-Manager/Chief.
+verify `Use default` removes an override even if it already equals the default.
+In ordinary Lead, Manager, and Chief sessions, verify `Lead mode` and `/lead`
+open the same selector: `flexible` and `orchestrate`, or the sole bound
+profile for a session with a custom Lead definition. Verify selecting a profile
+from Manager or Chief enters Lead mode with that profile. For a Managed Lead,
+`/lead` shows managed orchestration with no ordinary mode choices. Verify
+Managed Leads cannot select ordinary modes or activate Manager/Chief.
+
+Use `npm run smoke -- role-switching --simulated` to exercise slash-command
+transitions separately from this manual menu check.
 
 In a disposable Lead session, delegate at least two Agents and verify that
 clicking each visible widget row focuses its exact pane. Lower the widget

@@ -2663,11 +2663,13 @@ for (const reachable of [true, false]) {
         );
         // Preserve the original handoff/replacement fixture after the retirement regression.
         writeProjectAssignment(runtime, { ...retired, id: leadId });
-        await pi.commandOptions.get("manager").handler("leave", ctx);
+        await pi.commandOptions.get("manager-leave").handler("", ctx);
+        assert.equal(readManagerDescriptor(runtime, realpathSync.native(tmpdir())), undefined);
         const replacementId = randomUUID();
         managerSessionFile = join(tmpdir(), `${replacementId}.jsonl`);
         managerAgent.agent_session.value = managerSessionFile;
-        managerHistory = [];
+        pi.entries.length = 0;
+        managerHistory = pi.entries;
         managerBranch = managerHistory;
         ctx.sessionManager = {
           ...ctx.sessionManager,
@@ -2695,11 +2697,13 @@ for (const reachable of [true, false]) {
         assert.equal((backlogSend.options as any).triggerTurn, false);
         assert.deepEqual(listProjectMessages(runtime, realpathSync(tmpdir()), branch), []);
 
-        await pi.commandOptions.get("manager").handler("leave", ctx);
+        await pi.commandOptions.get("manager-leave").handler("", ctx);
+        assert.equal(readManagerDescriptor(runtime, realpathSync.native(tmpdir())), undefined);
         const managerCId = randomUUID();
         managerSessionFile = join(tmpdir(), `${managerCId}.jsonl`);
         managerAgent.agent_session.value = managerSessionFile;
-        managerHistory = [];
+        pi.entries.length = 0;
+        managerHistory = pi.entries;
         managerBranch = managerHistory;
         ctx.sessionManager = {
           ...ctx.sessionManager,

@@ -55,7 +55,6 @@ import {
   FILE_HANDOFF_GUIDANCE,
   displayIdentity,
   isSpawnPlacement,
-  type LeadExecutionMode,
   type SpawnPlacement,
 } from "./core.ts";
 import {
@@ -1835,8 +1834,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       expandDefinitionBodyFragmentsWithSources,
       expandAgentBodyFiles,
       selectedAgentContextFiles,
-      setLeadExecutionMode: (ctx: ExtensionCommandContext, mode: LeadExecutionMode) =>
-        leadRuntimes.setLeadExecutionMode(ctx, mode),
       leadExecutionPresentation: () => leadRuntimes.leadExecutionPresentation(),
       agentDefinitionEnabled,
       agentDefinitionMetadata,
@@ -1891,13 +1888,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           return [];
         }
       };
-      registerNoArgs("lead", "Choose Lead execution profile", (ctx) =>
+      registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
         leadCommandRuntime.openExecutionMenu(ctx),
       );
-      registerNoArgs("lead-flexible", "Select or refresh Flexible Lead profile", (ctx) =>
+      registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
         leadCommandRuntime.setLeadMode("flexible", ctx),
       );
-      registerNoArgs("lead-orchestrate", "Select or refresh Orchestrator Lead profile", (ctx) =>
+      registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
         leadCommandRuntime.setLeadMode("orchestrate", ctx),
       );
       registerNoArgs(
@@ -1950,7 +1947,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       if (process.env.HERDR_PANE_ID) {
         for (const role of ["manager", "chief"] as const) {
           const label = role === "manager" ? "Manager" : "Chief";
-          registerNoArgs(role, `Activate ${label} mode or open overview`, (ctx) =>
+          registerNoArgs(role, `Switch to ${label} or open overview`, (ctx) =>
             leadCommandRuntime.runRoleCommand(role, "open", ctx),
           );
           registerNoArgs(`${role}-refresh`, `Refresh active ${label} profile`, (ctx) =>
