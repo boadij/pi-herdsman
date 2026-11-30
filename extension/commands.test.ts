@@ -12549,6 +12549,94 @@ test("peer delivery revalidates queued sender assignment context", async (t) => 
   }
 });
 
+test("ordinary startup failures keep queued peer mail gated", async (t) => {
+  for (const failure of ["preparation", "tool reconciliation"]) {
+    await t.test(failure, async (t) => {
+      setLeadEnvironment();
+      process.env.HERDR_SOCKET_PATH = join(tmpdir(), `peer-startup-${randomUUID()}.sock`);
+      process.env.HERDR_PANE_ID = "startup-pane";
+      process.env.HERDR_TAB_ID = "startup-tab";
+      process.env.HERDR_WORKSPACE_ID = WORKSPACE;
+      const runtime = peerRuntime();
+      const recipientId = randomUUID();
+      const receiver = fakeChiefPi({ exec: peerTopologyExec, persistMessages: true });
+      const context = fakeContext(receiver.entries);
+      // Exercise recipient fan-in directly without waiting for the poll.
+      context.isIdle = () => false;
+      context.sessionManager.getSessionId = () => recipientId;
+      const record = {
+        version: 2 as const,
+        build: HERDSMAN_BUILD,
+        id: randomUUID(),
+        leaseId: randomUUID(),
+        kind: "peer_message" as const,
+        fromSessionId: randomUUID(),
+        toSessionId: recipientId,
+        leadSessionId: recipientId,
+        peerSource: { role: "lead" as const, remoteOrdinary: true as const },
+        text: "mail queued before startup",
+        createdAt: Date.now(),
+      };
+      const path = coordinationMessagePath(runtime, recipientId, record.id);
+      afterTestCleanup(
+        t,
+        () => receiver.events.get("session_shutdown")?.[0](undefined, context),
+        () => {
+          if (existsSync(path)) removeChiefMessage(runtime, recipientId, record.id, record);
+        },
+        () => {
+          delete process.env.HERDR_SOCKET_PATH;
+          delete process.env.HERDR_PANE_ID;
+          delete process.env.HERDR_TAB_ID;
+          delete process.env.HERDR_WORKSPACE_ID;
+          setLeadEnvironment();
+        },
+      );
+      const error = new Error(failure);
+      let prepared = false;
+      let failed = false;
+      const appendEntry = receiver.pi.appendEntry.bind(receiver.pi);
+      receiver.pi.appendEntry = (type, data) => {
+        if (type === "pi-herdsman-lead-execution") {
+          if (failure === "preparation") throw error;
+          prepared = true;
+        }
+        appendEntry(type, data);
+      };
+      const setActiveTools = receiver.pi.setActiveTools.bind(receiver.pi);
+      receiver.pi.setActiveTools = (tools) => {
+        if (prepared && !failed) {
+          failed = true;
+          throw error;
+        }
+        setActiveTools(tools);
+      };
+      registerExtension!(receiver.pi as never);
+      writeCoordinationMessageRaw(record, runtime);
+      const startup = Promise.resolve(receiver.events.get("session_start")![0](undefined, context));
+      if (failure === "preparation") await assert.rejects(startup, error);
+      else {
+        await startup;
+        assert.ok(failed, "startup reached final tool reconciliation");
+      }
+      assert.equal(readPeerLeadRecord(runtime, recipientId)?.piSessionId, recipientId);
+      assert.equal(existsSync(path), true);
+      await invokeEventHandlers(receiver, "before_agent_start")(
+        { systemPrompt: "base", systemPromptOptions: { sections: {}, contextFiles: [] } },
+        context,
+      );
+      assert.equal(existsSync(path), true, "fan-in leaves the message queued");
+      assert.equal(
+        hasPeerDeliveryReceipt(runtime, recipientId, record.id, coordinationMessageDigest(record)),
+        false,
+      );
+      assert.ok(
+        !receiver.sentMessageCalls.some(({ message }: any) => message?.details?.id === record.id),
+      );
+    });
+  }
+});
+
 test("remote ordinary-Lead inbox delivery is role-authorized and still requires an ordinary recipient", async (t) => {
   setLeadEnvironment();
   const socket = join(tmpdir(), `remote-lead-inbox-${randomUUID()}.sock`);

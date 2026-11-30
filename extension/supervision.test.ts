@@ -1486,7 +1486,8 @@ test("lead coordination state is strict, private, bounded, and atomic", () => {
 
 test("Coordinator startup authorization is one-shot and exact; readiness matches only the claimed launch", (t) => {
   const originalSocket = process.env.HERDR_SOCKET_PATH;
-  process.env.HERDR_SOCKET_PATH = socket();
+  const socketPath = socket();
+  process.env.HERDR_SOCKET_PATH = socketPath;
   t.after(() => {
     if (originalSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
     else process.env.HERDR_SOCKET_PATH = originalSocket;
@@ -1498,7 +1499,7 @@ test("Coordinator startup authorization is one-shot and exact; readiness matches
       version: 2,
       sessionId: id(),
       role: "lead",
-      checkoutPath: "/checkout",
+      checkoutPath: join(dirname(socketPath), "checkout"),
       workspaceId: "workspace",
       tabId: "tab",
       paneId: "pane",
@@ -1506,7 +1507,7 @@ test("Coordinator startup authorization is one-shot and exact; readiness matches
       createdAt: Date.now(),
       admission: admission.claim,
       launchId: id(),
-      sessionFile: "/sessions/exact.jsonl",
+      sessionFile: join(dirname(socketPath), "sessions", "exact.jsonl"),
       phase: "pending",
     } satisfies Extract<CoordinatorStartAttempt, { phase: "pending" }>;
     const failure = { stage: "execution", message: "Execution profile invalid" } as const;
@@ -1527,7 +1528,7 @@ test("Coordinator startup authorization is one-shot and exact; readiness matches
     for (const invalid of [
       { ...attempt, launchId: attempt.sessionId },
       { ...attempt, launchId: "not-a-uuid" },
-      { ...attempt, sessionFile: "/sessions/../exact.jsonl" },
+      { ...attempt, sessionFile: [dirname(attempt.sessionFile), "..", "exact.jsonl"].join(sep) },
       { ...attempt, terminalId: "" },
       { ...attempt, tabId: undefined },
       { ...attempt, admission: undefined },
@@ -1625,7 +1626,8 @@ test("Coordinator startup authorization is one-shot and exact; readiness matches
 
 test("Coordinator startup inventory retains expired attempts and fails closed on incompatible records", (t) => {
   const originalSocket = process.env.HERDR_SOCKET_PATH;
-  process.env.HERDR_SOCKET_PATH = socket();
+  const socketPath = socket();
+  process.env.HERDR_SOCKET_PATH = socketPath;
   t.after(() => {
     if (originalSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
     else process.env.HERDR_SOCKET_PATH = originalSocket;
@@ -1636,8 +1638,8 @@ test("Coordinator startup inventory retains expired attempts and fails closed on
     version: 2,
     sessionId: id(),
     role: "manager",
-    checkoutPath: "/checkout",
-    canonicalRepoKey: "/checkout/.git",
+    checkoutPath: join(dirname(socketPath), "checkout"),
+    canonicalRepoKey: join(dirname(socketPath), "checkout", ".git"),
     workspaceId: "workspace",
     tabId: "tab",
     paneId: "pane",
@@ -1645,7 +1647,7 @@ test("Coordinator startup inventory retains expired attempts and fails closed on
     createdAt: Date.now(),
     admission: admission.claim,
     launchId: id(),
-    sessionFile: "/sessions/exact.jsonl",
+    sessionFile: join(dirname(socketPath), "sessions", "exact.jsonl"),
     phase: "pending",
   } satisfies Extract<CoordinatorStartAttempt, { phase: "pending" }>;
   try {
@@ -1653,7 +1655,7 @@ test("Coordinator startup inventory retains expired attempts and fails closed on
       () =>
         writeCoordinatorStartAttempt(runtime, {
           ...attempt,
-          recoverySessionFile: "/sessions/other.jsonl",
+          recoverySessionFile: join(dirname(attempt.sessionFile), "other.jsonl"),
         }),
       /Invalid pending/,
     );

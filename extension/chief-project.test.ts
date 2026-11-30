@@ -20,7 +20,7 @@ import { test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createChiefProjectRuntime } from "./chief-project.ts";
 import { reserveCoordinatorSession } from "./coordinator-session.ts";
-import { sameDirectory } from "./herdr.ts";
+import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
 import { updateConfig } from "./config.ts";
 import { AGENT_COORDINATION_TOOLS, EXPECTED_COORDINATOR_LAUNCH_ENV } from "./agent-definitions.ts";
 import { fakeContext, PI_AGENT_ROOT } from "./support.ts";
@@ -43,7 +43,7 @@ test.before(() => {
 });
 
 test("native Coordinator reservation persists exact Lead identity before conversation", (t) => {
-  const checkout = realpathSync(mkdtempSync(join(tmpdir(), "coordinator-session-")));
+  const checkout = realpathSync.native(mkdtempSync(join(tmpdir(), "coordinator-session-")));
   t.after(() => rmSync(checkout, { recursive: true, force: true }));
   const sessionDir = join(checkout, "sessions");
   const id = randomUUID();
@@ -51,7 +51,8 @@ test("native Coordinator reservation persists exact Lead identity before convers
   const saved = SessionManager.open(session.path);
   assert.equal(saved.getSessionId(), id);
   assert.ok(sameDirectory(saved.getCwd(), checkout));
-  assert.equal(SessionManager.findById(checkout, id, sessionDir), session.path);
+  const discovered = SessionManager.findById(checkout, id, sessionDir);
+  assert.ok(discovered && sameObservedSessionPath(discovered, session.path));
   assert.deepEqual(
     saved.getEntries().map((entry) => entry.type),
     ["custom"],

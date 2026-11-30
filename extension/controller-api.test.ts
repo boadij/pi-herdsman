@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
 import { test, type TestContext } from "node:test";
@@ -3725,14 +3725,15 @@ async function runManagerStartupScenario(
   const closeOrder: string[] = [];
   let leadStopAttempts = 0;
   const originalNow = Date.now;
+  const reportsChildPath = pathIdentity || mode === "active-live";
   const childIdentity = () => ({
     source: "herdr:pi",
     agent: "pi",
-    kind: pathIdentity ? "path" : "id",
+    kind: reportsChildPath ? "path" : "id",
     value:
       mode === "identity-mismatched-path"
         ? untouchedOccupantPath
-        : pathIdentity
+        : reportsChildPath
           ? childSessionPath
           : childSession,
   });
@@ -5446,6 +5447,25 @@ async function runManagerStartupScenario(
       if (mode === "active-live") {
         uiSessionId = ctx.sessionManager.getSessionId();
         ctx.sessionManager.getSessionId = () => uiSessionId;
+        const historical = nativeSessions.get(staleId)!;
+        const duplicatePath = childSessionPath + ".duplicate";
+        realFs.copyFileSync(childSessionPath, duplicatePath);
+        nativeSessions.set(staleId, {
+          ...historical,
+          cwd: realFs.realpathSync.native(childPath),
+          path: duplicatePath,
+        });
+        const queuedBeforeConflict = listChiefMessagePaths(supervisionRuntime(), staleId);
+        await assert.rejects(execute(), /conflicts with native Pi session discovery/);
+        assert.equal(
+          listProjectAssignments(supervisionRuntime(), repoKey)[0]?.piSessionFile,
+          undefined,
+        );
+        assert.deepEqual(
+          listChiefMessagePaths(supervisionRuntime(), staleId),
+          queuedBeforeConflict,
+        );
+        nativeSessions.set(staleId, { ...historical, sessionDir: dirname(childSessionPath) });
         const running = await execute();
         assert.equal(running.details.action, "resume");
         assert.equal(running.details.already_running, true);

@@ -15,7 +15,7 @@ import {
   realFs,
 } from "../support.ts";
 import { rememberCoordinatorTarget } from "../coordinator-target.ts";
-import { coordinatorAdmissionClaimIsCurrent } from "../lock.ts";
+import { acquireProcessLock, coordinatorAdmissionClaimIsCurrent } from "../lock.ts";
 import { OperationError } from "../errors.ts";
 import {
   herdsmanDataRoot,
@@ -31,6 +31,7 @@ const {
   claimCoordinatorStartAttempt,
   getPendingCoordinatorStartAttempt,
   listCoordinatorStartAttempts,
+  projectAssignmentAuthorityLockPath,
   readCoordinatorStartAttempt,
   reportCoordinatorStartupFailure,
   readProjectAssignment,
@@ -43,6 +44,7 @@ const {
   HerdrStartFailure,
   herdrAgentAlias,
   herdrSessionId,
+  sameDirectory,
   sameObservedSessionPath,
   sessionIdentity,
   startHerdrCoordinatorInPane,
@@ -1110,7 +1112,7 @@ test("fresh delegation launches the named profile in a Manager-trusted undecided
       const saved = SessionManager.open(options.session.path);
       assert.equal(options.session.path, lifecycle.published?.piSessionFile);
       assert.equal(saved.getSessionId(), lifecycle.published?.id);
-      assert.equal(saved.getCwd(), lifecycle.worktreePath);
+      assert.ok(sameDirectory(saved.getCwd(), lifecycle.worktreePath));
       assert.deepEqual(
         saved.getEntries().map((entry) => entry.type),
         ["custom"],
@@ -1786,9 +1788,14 @@ test("resume revalidates checkout placement after async preparation", async (t) 
   let failPostPrepareManagerRevalidation = false;
   const observedSession = { source: "herdr:pi", agent: "pi", kind: "id", value: id };
   let liveLead = false;
+  let contendBinding = false;
+  let liveObservations = 0;
+  let authorityLock: ReturnType<typeof acquireProcessLock> | undefined;
+  let leaseLost = false;
   let reconciliations = 0;
   const ctx = fakeContext() as any;
   ctx.cwd = repoKey;
+  ctx.sessionManager.getSessionId = () => manager.piSessionId;
   const runtime = createLeadProjectRuntime({
     pi: {
       exec: async (command: string) => ({
@@ -1822,7 +1829,11 @@ test("resume revalidates checkout placement after async preparation", async (t) 
       }
       return manager;
     },
-    managerLease: () => ({ descriptor: manager }),
+    managerLease: () => (leaseLost ? undefined : managerLease),
+    onProjectAssignmentAuthorityWaitOccupied: () => {
+      leaseLost = true;
+      authorityLock?.release();
+    },
     sameManagerDescriptor: () => true,
     supervisionRuntime: () => supervision,
     worktreeGroupScope: async () => ({
@@ -1865,8 +1876,13 @@ test("resume revalidates checkout placement after async preparation", async (t) 
     withProjectWorkLock: (_key: string, op: () => unknown) => op(),
     withProjectAssignmentLock: async (_repo: string, _branch: string, op: () => unknown) => op(),
     herdrSessionSnapshot: async () => ({ agents: [] }),
-    liveAgent: async () =>
-      liveLead ? [{ workspace_id: "resume-workspace", agent_session: observedSession }] : [],
+    liveAgent: async () => {
+      if (contendBinding && ++liveObservations === 2)
+        authorityLock = acquireProcessLock(projectAssignmentAuthorityLockPath(), {
+          name: "project assignment authority",
+        });
+      return liveLead ? [{ workspace_id: "resume-workspace", agent_session: observedSession }] : [];
+    },
     readLeadCoordinationState: () => ({ role: "lead", piSessionId: id }),
     requireCompatibleBuild: () => {},
     supervisedSessionFile: () => undefined,
@@ -1988,6 +2004,37 @@ test("resume revalidates checkout placement after async preparation", async (t) 
   nativeSessions.set(id, { id, cwd: checkout, path: nativePath, entries: [] });
   t.after(() => {
     nativeSessions.delete(id);
+  });
+  await t.test("live historical binding rejects Manager lease loss during contention", async () => {
+    liveLead = true;
+    contendBinding = true;
+    try {
+      const error = await runtime
+        .activateProjectLead(
+          { action: "resume", branch: assignment.branch, message: "do not bind" },
+          ctx,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      assert.equal(leaseLost, true);
+      assert.deepEqual(
+        readProjectAssignment(supervision as any, repoKey, assignment.branch),
+        assignment,
+      );
+      assert.equal(writes, 0);
+      assert.equal(launches, 0);
+      assert.match(
+        String(error),
+        /Manager authority changed before recording the saved Lead session/,
+      );
+    } finally {
+      authorityLock?.release();
+      contendBinding = false;
+      liveLead = false;
+      leaseLost = false;
+    }
   });
   const result = (await runtime.activateProjectLead(
     {

@@ -1943,6 +1943,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     piSessionFile: string,
     checkout: string,
     assertAuthority: () => Promise<void>,
+    verifyAuthority: () => void,
     signal?: AbortSignal,
   ): Promise<ProjectAssignment> =>
     host.withProjectAssignmentLock(
@@ -1978,7 +1979,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           current,
           bound,
           signal,
-          undefined,
+          verifyAuthority,
           host.onProjectAssignmentAuthorityWaitOccupied,
         );
         return bound;
@@ -3163,6 +3164,21 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       throw new Error("Manager checkout is not the verified primary checkout");
     const primaryWorkspaceId = manager.workspaceId;
     const runtime = supervisionRuntime();
+    const verifyManagerAuthority = (before: string) => {
+      const currentLease = host.managerLease();
+      const liveManager = readManagerDescriptor(runtime, manager.canonicalRepoKey);
+      if (
+        host.activeRole() !== "manager" ||
+        host.leadRuntime.roleSuspended ||
+        ctx.sessionManager.getSessionId() !== manager.piSessionId ||
+        !currentLease ||
+        !host.sameManagerDescriptor(currentLease.descriptor, manager) ||
+        currentLease.descriptor.leaseId !== manager.leaseId ||
+        !liveManager ||
+        !host.sameManagerDescriptor(liveManager, manager)
+      )
+        throw new Error("Manager authority changed before " + before);
+    };
     const branch = operation.branch;
     const agentDir = resolve(getAgentDir());
     const topology = await runHerdr(
@@ -3338,6 +3354,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       resumeMessageQueued = true;
     };
     const live = operation.action === "resume" ? await liveAgent(ctx, currentAssignment!.id) : [];
+    if (live.length > 1) throw new Error(`Assignment ${id} has ambiguous live Lead identity`);
+    const runningLead =
+      live.length === 1 && !readCoordinatorStartAttempt(runtime, id) ? live[0] : undefined;
     let savedSessionCwd: string | undefined;
     let resumeSessionPath = currentAssignment?.piSessionFile;
     if (operation.action === "resume") {
@@ -3355,6 +3374,16 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             id,
             coordinatorSessionDirectory(checkout, agentDir),
           );
+        }
+        if (runningLead) {
+          const observedPath = host.supervisedSessionFile(runningLead, id);
+          if (
+            resumeSessionPath &&
+            observedPath &&
+            !sameObservedSessionPath(resumeSessionPath, observedPath)
+          )
+            throw new Error("Running Lead session conflicts with native Pi session discovery");
+          resumeSessionPath ??= observedPath;
         }
       }
       if (resumeSessionPath) {
@@ -3384,19 +3413,24 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       throw new Error(
         "Named Lead session binding is not recoverable on disk; verify its original Pi session directory before retrying. Existing work was preserved.",
       );
-    if (resumeSessionPath && placement?.status === "matched" && !currentAssignment!.piSessionFile) {
+    const persistResumeSession = async (revalidateLive?: (path: string) => Promise<void>) => {
+      const path = resumeSessionPath;
+      if (!path || placement?.status !== "matched" || currentAssignment!.piSessionFile) return;
       currentAssignment = await persistLeadSessionFile(
         currentAssignment!,
-        resumeSessionPath,
+        path,
         placement.path,
         async () => {
+          if (revalidateLive) await revalidateLive(path);
           const fresh = await currentManager(ctx);
           if (!fresh || !sameManagerDescriptor(fresh, manager))
             throw new Error("Manager changed before recording the saved Lead session");
         },
+        () => verifyManagerAuthority("recording the saved Lead session"),
         signal,
       );
-    }
+    };
+    if (!runningLead) await persistResumeSession();
     if (currentAssignment && operation.action === "resume") {
       const migrated = await migrateProjectAssignmentEvidenceAfter(
         runtime,
@@ -3458,13 +3492,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     };
     if (branchWorktrees.length > 1)
       throw new Error(`Multiple Herdr worktrees match branch ${branch}`);
-    if (live.length > 1) throw new Error(`Assignment ${id} has ambiguous live Lead identity`);
-    if (live.length === 1 && !readCoordinatorStartAttempt(runtime, id)) {
+    if (runningLead) {
+      if (readCoordinatorStartAttempt(runtime, id))
+        throw new Error("Lead startup attempt changed during project activation");
       const state = readLeadCoordinationState(runtime, id);
       requireCompatibleBuild(HERDSMAN_BUILD, state?.build, operationName, `Lead ${id}`);
       if (
         !branchWorktrees[0]?.open_workspace_id ||
-        live[0].workspace_id !== branchWorktrees[0].open_workspace_id ||
+        runningLead.workspace_id !== branchWorktrees[0].open_workspace_id ||
         !state ||
         (state.role ?? "lead") !== "lead" ||
         state.piSessionId !== id ||
@@ -3480,7 +3515,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       requireCompatibleBuild(HERDSMAN_BUILD, latestState?.build, operationName, `Lead ${id}`);
       if (
         resumeSessionPath &&
-        !matchesExpectedSession(live[0].agent_session, { id, path: resumeSessionPath })
+        !matchesExpectedSession(runningLead.agent_session, { id, path: resumeSessionPath })
       )
         throw new Error("Running Lead session conflicts with the exact saved session file");
       const stillAssigned = readProjectAssignment(runtime, manager.repoKey, branch);
@@ -3489,6 +3524,18 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const current = await currentManager(ctx);
       if (!current || !sameManagerDescriptor(current, manager))
         throw new Error("Manager changed during project activation");
+      await persistResumeSession(async (path) => {
+        const candidates = await liveAgent(ctx, id);
+        if (
+          candidates.length !== 1 ||
+          candidates[0].workspace_id !== runningLead.workspace_id ||
+          candidates[0].tab_id !== runningLead.tab_id ||
+          candidates[0].pane_id !== runningLead.pane_id ||
+          !matchesExpectedSession(candidates[0].agent_session, { id, path }) ||
+          readCoordinatorStartAttempt(runtime, id)
+        )
+          throw new Error("Running Lead changed before recording the saved session");
+      });
       const partial = await prepareResumeHandoff();
       if (partial) return partial;
       try {
@@ -3938,21 +3985,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
               assignment,
               signal,
               () => {
-                const currentLease = host.managerLease();
-                const liveManager = readManagerDescriptor(runtime, manager.canonicalRepoKey);
-                if (
-                  host.activeRole() !== "manager" ||
-                  host.leadRuntime.roleSuspended ||
-                  ctx.sessionManager.getSessionId() !== manager.piSessionId ||
-                  !currentLease ||
-                  !host.sameManagerDescriptor(currentLease.descriptor, manager) ||
-                  currentLease.descriptor.leaseId !== manager.leaseId ||
-                  !liveManager ||
-                  !host.sameManagerDescriptor(liveManager, manager)
-                )
-                  throw new Error(
-                    "Manager authority changed before project assignment was published",
-                  );
+                verifyManagerAuthority("project assignment was published");
                 evidenceScope?.verify();
                 evidenceScope?.verifyProvenance();
                 const competingClaim = host

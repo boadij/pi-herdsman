@@ -1197,6 +1197,9 @@ function isFreshLeadSession(ctx: ExtensionContext, reason?: SessionStartEvent["r
 
 const COORDINATOR_LAUNCH_ID_ENV = "PI_HERDSMAN_COORDINATOR_LAUNCH_ID";
 
+// Only runtime-authored, static reasons are safe to publish to the supervisor.
+class CoordinatorStartupError extends Error {}
+
 type PendingCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "pending" }>;
 type ClaimedCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "claimed" }>;
 type ExplicitCoordinatorStartup = {
@@ -1220,6 +1223,7 @@ export function createLeadSessionStartRuntime(host: {
     projectTrusted: boolean;
   }>;
   setLeadExecutionPending(pending: boolean): void;
+  resumeStartupDelivery?(ctx: ExtensionContext): void;
   clearLeadExecution(ctx: ExtensionContext): void;
   hasLeadExecutionState(ctx: ExtensionContext): boolean;
   diagnostic(): void;
@@ -1337,7 +1341,10 @@ export function createLeadSessionStartRuntime(host: {
       }
       host.resetNativeAgentRestoreQuarantine?.(ctx);
       if (isRoot() && host.rejectNativeAgentRestore?.(ctx)) {
-        if (explicit) throw new Error("Coordinator startup cannot restore a managed Agent session");
+        if (explicit)
+          throw new CoordinatorStartupError(
+            "Coordinator startup cannot restore a managed Agent session",
+          );
         host.quarantineNativeAgentRestore?.(ctx);
         host.setLeadExecutionPending(false);
         return;
@@ -1408,7 +1415,8 @@ export function createLeadSessionStartRuntime(host: {
           leadStateValid = host.roleTransitions.restoreChiefState(ctx);
           leadStateRestored = true;
           if (!leadStateValid) {
-            if (explicit) throw new Error("Coordinator role state could not be restored");
+            if (explicit)
+              throw new CoordinatorStartupError("Coordinator role state could not be restored");
             malformedRole = true;
           }
         }
@@ -1419,7 +1427,9 @@ export function createLeadSessionStartRuntime(host: {
                 persistedRole === "chief" ||
                 (persistedRole === "manager" && startupIntent.role !== "manager")
               )
-                throw new Error("Saved supervisory role conflicts with this Coordinator launch");
+                throw new CoordinatorStartupError(
+                  "Saved supervisory role conflicts with this Coordinator launch",
+                );
               if (startupIntent.role === "assigned-lead")
                 host.roleTransitions.verifyAssignedLeadIntent(ctx, startupIntent);
               const claimed = explicit.claim(startupIntent);
@@ -1429,7 +1439,7 @@ export function createLeadSessionStartRuntime(host: {
                   await host.roleTransitions.restoreManagerFromIntent(ctx, claimed);
                 else await host.roleTransitions.activateManagerFromIntent(ctx, claimed);
                 if (!host.roleTransitions.activeManager())
-                  throw new Error(
+                  throw new CoordinatorStartupError(
                     "Coordinator could not establish the requested Manager authority",
                   );
               } else {
@@ -1466,7 +1476,8 @@ export function createLeadSessionStartRuntime(host: {
           !host.roleTransitions.restoreChiefState(ctx)
         )
           malformedRole = true;
-        if (explicit && malformedRole) throw new Error("Coordinator role state is invalid");
+        if (explicit && malformedRole)
+          throw new CoordinatorStartupError("Coordinator role state is invalid");
         try {
           if (!explicit) await host.verifyManagedLeadModelRestoration?.(ctx, sessionSignal);
         } catch (error) {
@@ -1514,7 +1525,8 @@ export function createLeadSessionStartRuntime(host: {
       if (explicit) explicit.stage = "delivery";
       if (isRoot() && process.env.HERDR_SOCKET_PATH && host.roleTransitions.canStartChiefInbox())
         host.leadInboxRuntime.start(ctx);
-      else if (explicit) throw new Error("Coordinator inbox could not be initialized");
+      else if (explicit)
+        throw new CoordinatorStartupError("Coordinator inbox could not be initialized");
       if (isRoot() && process.env.HERDR_PANE_ID && host.roleTransitions.chiefModeInactive())
         present(() => host.queueLeadPresentation(ctx));
       host.setOwnTools(host.isManagedAgent() ? host.activeTools() : undefined);
@@ -1559,7 +1571,9 @@ export function createLeadSessionStartRuntime(host: {
       }
       if (sessionSignal.aborted) return;
       let attestation: LeadStartupAttestation | undefined;
+      let startupExecutionApplied = false;
       if (isRoot()) {
+        let startupExecutionPrepared = false;
         if (explicit) explicit.stage = "execution";
         try {
           await host.prepareLeadExecution(
@@ -1569,15 +1583,18 @@ export function createLeadSessionStartRuntime(host: {
             malformedRole,
             !!explicit && explicit.attempt?.role !== "manager",
           );
+          startupExecutionPrepared = true;
           if (!sessionSignal.aborted && explicit?.attempt?.phase === "claimed") {
             attestation = host.verifyCoordinatorLaunch?.(ctx, explicit.attempt, explicit);
-            if (!attestation) throw new Error("Coordinator execution evidence is unavailable");
+            if (!attestation)
+              throw new CoordinatorStartupError("Coordinator execution evidence is unavailable");
           }
         } finally {
           if (!sessionSignal.aborted && !explicit) {
             host.setLeadExecutionPending(false);
             try {
               host.roleTransitions.reconcileRoleTools();
+              startupExecutionApplied = startupExecutionPrepared;
             } catch (error) {
               host.appendRoleError(ctx, error);
             }
@@ -1627,6 +1644,7 @@ export function createLeadSessionStartRuntime(host: {
         explicit.stage = "publication";
         await host.completeCoordinatorLaunch?.(ctx, explicit.attempt, attestation, sessionSignal);
         if (!sessionSignal.aborted && !ctx.signal?.aborted) {
+          startupExecutionApplied = true;
           present(() => host.herdRun.finishIfIdle(ctx));
           try {
             await host.publishLeadRole(
@@ -1640,6 +1658,14 @@ export function createLeadSessionStartRuntime(host: {
           if (needsLeadRoster) present(() => host.leadStatusRuntime.requestRefresh());
         }
       }
+      // Startup already attempted an initial drain while execution was gated.
+      if (
+        startupExecutionApplied &&
+        !sessionSignal.aborted &&
+        !ctx.signal?.aborted &&
+        !malformedRole
+      )
+        host.resumeStartupDelivery?.(ctx);
     },
   };
 }
@@ -1989,6 +2015,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let managedLifecycle: "assigned" | "unavailable" | "retired" = "unavailable";
   let assignmentVerificationGeneration = 0;
   let leadExecutionPending = false;
+  let startupExecutionDeliveryBlocked = false;
   let coordinatorStartupDeliveryBlocked = false;
   let startupTools: string[] = [];
   let startupWasManaged = false;
@@ -2401,7 +2428,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let reconcilingTree = false;
   const transitionBlocksDelivery = () => roleTransitions.explicitInProgress() || reconcilingTree;
   const executionDeliveryBlocked = () =>
-    coordinatorStartupDeliveryBlocked || leadExecutionPending || transitionBlocksDelivery();
+    coordinatorStartupDeliveryBlocked ||
+    startupExecutionDeliveryBlocked ||
+    transitionBlocksDelivery();
   const coordinationServices = {
     withProjectAssignmentLock: <T>(
       repoKey: string,
@@ -4266,14 +4295,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const expected = process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
     delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
     const profile = attempt.role === "manager" ? supervisoryProfile : leadExecution;
-    if (!profile?.valid) throw new Error("Coordinator execution profile is unavailable");
+    if (!profile?.valid)
+      throw new CoordinatorStartupError("Coordinator execution profile is unavailable");
     const actual = coordinatorLaunchConfiguration(profile.definition, ctx.cwd);
     if (expected !== undefined && actual !== expected)
-      throw new Error(
+      throw new CoordinatorStartupError(
         "Coordinator launch configuration differs from the effective definition. Verify target project trust and definition overrides before retrying.",
       );
     if (attempt.role !== "assigned-lead" && expected === undefined)
-      throw new Error("Coordinator launch configuration was not supplied");
+      throw new CoordinatorStartupError("Coordinator launch configuration was not supplied");
     startup.stage = "model_restore";
     const model = ctx.model;
     const explicitModel = configuredModel(profile.definition.frontmatter);
@@ -4281,7 +4311,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     // shorthand) before startup. Unlike saved model restoration, an invalid
     // explicit selection does not fall back to an unrelated default.
     if (explicitModel && !model)
-      throw new Error("Pi did not select a model for the Coordinator definition.");
+      throw new CoordinatorStartupError(
+        "Pi did not select a model for the Coordinator definition.",
+      );
     const savedThinking = explicitModel
       ? undefined
       : [...ctx.sessionManager.getBranch()]
@@ -4758,11 +4790,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       if (attempt.role === "assigned-lead") {
         const assignment = await currentProjectAssignment(ctx);
         if (!assignment || assignment.id !== attempt.sessionId)
-          throw new Error("Exact project assignment is unavailable");
+          throw new CoordinatorStartupError("Exact project assignment is unavailable");
       } else if (attempt.role === "manager") {
         const manager = await roleTransitions.currentManager(ctx);
         if (!manager || manager.canonicalRepoKey !== attempt.canonicalRepoKey)
-          throw new Error("Current Manager authority is unavailable");
+          throw new CoordinatorStartupError("Current Manager authority is unavailable");
       }
       if (signal.aborted || ctx.signal?.aborted) return;
       // Live launcher admission was required for the one-shot claim. A claimed
@@ -4776,13 +4808,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         leadRuntime.roleSuspended ||
         activeLeadRole(leadRuntime) !== (attempt.role === "manager" ? "manager" : "lead")
       )
-        throw new Error("Coordinator authority or initialization generation changed");
+        throw new CoordinatorStartupError(
+          "Coordinator authority or initialization generation changed",
+        );
       const tools =
         attempt.role === "manager" ? supervisoryTools(ctx, "manager") : executionTools();
       if (!tools || !sameToolSelection(pi.getActiveTools(), tools))
-        throw new Error("Coordinator execution tools were not applied");
+        throw new CoordinatorStartupError("Coordinator execution tools were not applied");
       if (!coordinationRuntime.persistCoordinatorState(attestation))
-        throw new Error("Coordinator readiness publication failed");
+        throw new CoordinatorStartupError("Coordinator readiness publication failed");
       coordinatorStartupDeliveryBlocked = false;
     },
     quarantineNativeAgentRestore: (ctx: ExtensionContext) => {
@@ -4808,6 +4842,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     },
     setLeadExecutionPending: (pending: boolean) => {
       leadExecutionPending = pending;
+      // Reconciliation needs the execution projection, but delivery must wait for success.
+      if (pending) startupExecutionDeliveryBlocked = true;
+    },
+    resumeStartupDelivery: (ctx) => {
+      startupExecutionDeliveryBlocked = false;
+      if (
+        process.env.HERDR_SOCKET_PATH &&
+        roleTransitions.canStartChiefInbox() &&
+        !inboxServices.executionDeliveryBlocked()
+      )
+        inboxRuntime.resumeDelivery(ctx);
     },
     restoreLeadExecution,
     hasLeadExecutionState: () => leadExecution !== undefined,
@@ -5023,7 +5068,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             reportCoordinatorStartupFailure(roleHost.supervisionRuntime(), explicit.attempt, {
               stage: explicit.stage,
               message:
-                "Coordinator initialization failed. Inspect the exact Pi session for details.",
+                error instanceof CoordinatorStartupError
+                  ? error.message
+                  : "Coordinator initialization failed. Inspect the exact Pi session for details.",
             });
           } catch (publicationError) {
             options.sessionStartOptions.appendRoleError(ctx, publicationError);
@@ -9471,10 +9518,11 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       const project = await drainProjectMessages(ctx, phase ?? "idle", budget);
       return complete(phase ? (budget?.count ?? 0) : chief + peer + project);
     };
-    runInboxDrain = (boundaryCtx, phase, budget) =>
+    // Keep identity validation inside the drain promise, including on resume.
+    runInboxDrain = async (boundaryCtx, phase, budget) =>
       boundaryCtx.sessionManager.getSessionId() === ctx.sessionManager.getSessionId()
         ? drainInbox(false, phase, budget)
-        : Promise.resolve(0);
+        : 0;
     const schedule = (): void => {
       if (generation !== chiefInboxGeneration || chiefInboxAbortController?.signal.aborted) return;
       chiefInboxTimer = setTimeout(() => {

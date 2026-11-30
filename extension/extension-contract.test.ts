@@ -31,6 +31,7 @@ import {
   COORDINATION_MESSAGE_KINDS,
   claimChiefLease,
   claimManagerLease,
+  chiefMessagePath,
   listCoordinationMessagePaths,
   invalidateLeadCoordinationState,
   readPeerLeadRecord,
@@ -6748,7 +6749,9 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "stale launch ID",
     "wrong terminal",
     "cancelled",
-    "execution failure",
+    "missing launch configuration",
+    "launch configuration mismatch",
+    "unexpected execution failure",
     "ready",
   ]) {
     await t.test(scenario, async () => {
@@ -6765,19 +6768,34 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       process.env.HERDR_TAB_ID = tabId;
       writeFileSync(
         sessionFile,
-        `${JSON.stringify({ type: "session", id: sessionId, cwd: "/tmp" })}
+        `${JSON.stringify({ type: "session", id: sessionId, cwd: testTmpRoot })}
 `,
       );
       const entries: unknown[] = [];
       const abort = new AbortController();
-      const context = { ...fakeContext(entries), signal: abort.signal };
+      const baseContext = fakeContext(entries);
+      const context = {
+        ...baseContext,
+        cwd: testTmpRoot,
+        signal: abort.signal,
+        get model() {
+          if (
+            scenario === "unexpected execution failure" &&
+            !process.env[EXPECTED_COORDINATOR_LAUNCH_ENV]
+          )
+            throw new Error("Private provider diagnostic must not be published");
+          return baseContext.model;
+        },
+      };
       context.sessionManager.getSessionId = () => sessionId;
       context.sessionManager.getSessionFile = () => sessionFile;
-      if (scenario === "ready")
+      if (scenario === "ready" || scenario === "unexpected execution failure")
         process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = coordinatorLaunchConfiguration(
           resolveDefinition("lead", FLEXIBLE_LEAD_DEFINITION_NAME, { projectRoot: context.cwd }),
           context.cwd,
         );
+      if (scenario === "launch configuration mismatch")
+        process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = "different configuration";
       const agent = {
         name: "pi",
         pane_id: paneId,
@@ -6790,6 +6808,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const admission = acquireCoordinatorAdmission();
       let admissionReleased = false;
       const runtime = supervisionRuntime();
+      const inboxPath = chiefMessagePath(runtime, sessionId, randomUUID());
       const pi = fakePi({
         entries,
         exec: (command, args) => {
@@ -6805,6 +6824,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
               readLeadCoordinationState(runtime, sessionId)?.startupAttestation,
               undefined,
             );
+            assert.equal(realFs.existsSync(inboxPath), true);
             // Parent timed out after claim; a verified child can still finish.
             admission.release();
             admissionReleased = true;
@@ -6830,6 +6850,9 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         },
       });
       try {
+        // Observe an inbox drain without needing an authorized sender fixture.
+        realFs.mkdirSync(dirname(inboxPath), { recursive: true });
+        writeFileSync(inboxPath, "{}");
         writeCoordinatorStartAttempt(runtime, {
           version: 2,
           phase: "pending",
@@ -6848,21 +6871,33 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         registerExtension(pi.pi as never);
         await pi.events.get("session_start")![0]({ reason: "startup" }, context);
         assert.equal(entries.length, 0);
+        assert.equal(realFs.existsSync(inboxPath), true);
         assert.equal(readCoordinatorStartAttempt(runtime, sessionId)?.phase, "pending");
         assert.equal(readLeadCoordinationState(runtime, sessionId), undefined);
         if (scenario === "cancelled") abort.abort();
         await pi.events.get("resources_discover")![0]({}, context);
         const attempt = readCoordinatorStartAttempt(runtime, sessionId);
+        const failureReason =
+          scenario === "missing launch configuration"
+            ? "Coordinator launch configuration was not supplied"
+            : scenario === "launch configuration mismatch"
+              ? "Coordinator launch configuration differs from the effective definition. Verify target project trust and definition overrides before retrying."
+              : scenario === "unexpected execution failure"
+                ? "Coordinator initialization failed. Inspect the exact Pi session for details."
+                : undefined;
         assert.equal(
           attempt?.phase,
-          scenario === "execution failure"
-            ? "failed"
-            : scenario === "ready"
-              ? "claimed"
-              : "pending",
+          failureReason ? "failed" : scenario === "ready" ? "claimed" : "pending",
           JSON.stringify(entries),
         );
-        if (attempt?.phase === "failed") assert.equal(attempt.failure.stage, "execution");
+        if (attempt?.phase === "failed") {
+          assert.equal(
+            attempt.failure.stage,
+            scenario === "unexpected execution failure" ? "model_restore" : "execution",
+          );
+          assert.equal(attempt.failure.message, failureReason);
+        }
+        assert.equal(realFs.existsSync(inboxPath), scenario !== "ready");
         const state = readLeadCoordinationState(runtime, sessionId);
         if (scenario === "ready") {
           assert.equal(admissionReleased, true);
@@ -6884,6 +6919,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         delete process.env.HERDR_PANE_ID;
         delete process.env.HERDR_TAB_ID;
         realFs.rmSync(sessionFile, { force: true });
+        realFs.rmSync(inboxPath, { force: true });
       }
     });
   }
