@@ -234,7 +234,7 @@ test("Manager departure invalidates an inbox drain paused in final authorization
     coordinationHealthy: () => true,
     assertCurrentLeadCoordination: () => {},
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths,
     drainCoordinationInbox,
     currentChiefAuthority: async () => {
