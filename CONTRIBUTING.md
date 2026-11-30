@@ -109,22 +109,43 @@ manage releases. Merging an eligible release PR into `main` can create a GitHub
 Release and publish to npm and the GitHub Container Registry (GHCR), even if
 the release notes are not updated.
 
-Run the project-local `/release` prompt from a trusted Pi Herdsman checkout
-root in a Herdsman Lead. It coordinates verification, drafting, a guarded
-squash merge, a release-body update, and a final Discord announcement draft
+Run [`/release`](.pi/prompts/release.md) from a trusted Pi Herdsman checkout
+root in an eligible Herdsman Lead with an authenticated GitHub CLI (`gh`).
+The project-local [release coordinator](.pi/agents/release-coordinator.md)
+owns the procedure and must be able to delegate to the project
+`release-drafter` and bundled `ship` Agents.
+
+Review the complete proposal and reply `Approved` once. This authorizes the
+displayed guarded squash merge and body-only update of the resulting GitHub
+Release, and confirms no competing release writer is active. Invocation does
+not authorize writes. Only an authorized human operator may approve a
+workflow run when GitHub requires it. Project trust and Agent tool allowlists
+do not isolate shell credentials.
+
+The procedure finishes when the GitHub Release and approved notes are
+verified; it does not wait for npm or GHCR. It returns a Discord draft
 without posting it.
 
-Use an authenticated GitHub CLI (`gh`) and confirm the project
-`release-drafter` Agent and bundled `ship` Agent are enabled and available
-for delegation in the Lead's effective configuration.
+### Recover partial publication
 
-Running `/release` does not authorize mutations. The squash merge and the
-body-only update require separate explicit maintainer authorization. Only an
-authorized human operator may approve a workflow. Project trust and Agent
-tool allowlists do not isolate shell credentials.
+Recovery is a separate human operation, not covered by `/release` approval.
+Identify the exact published stable GitHub Release, its tag and the relevant
+Actions run. Check npm and GHCR independently for the exact version and
+relevant aliases. For example, using hypothetical version `1.2.3`:
 
-See [the release prompt](.pi/prompts/release.md) for the authoritative
-procedure and operation-specific safeguards.
+```sh
+npm view pi-herdsman@1.2.3 version
+npm view pi-herdsman dist-tags --json
+docker buildx imagetools inspect ghcr.io/boadij/pi-herdsman:1.2.3
+docker buildx imagetools inspect ghcr.io/boadij/pi-herdsman:latest
+```
+
+If publication needs recovery, an authorized human can dispatch the existing
+workflow for that exact tag (`gh workflow run release.yml --ref main -f
+tag=v1.2.3`) and recheck the affected registry outcomes. The workflow evaluates
+both channels, skips an already published npm version, and may rebuild the
+container. It distinguishes the current stable release from historical
+backfills and is not a general repair tool for registry alias inconsistencies.
 
 ## AI-assisted contributions
 
