@@ -615,7 +615,7 @@ type LeadInboxHost = LeadInboxBaseHost & {
   pi: ExtensionAPI;
   coordinationHealthy(): boolean;
   managerDiagnostic(event: string, details?: Record<string, unknown>): void;
-  managerDiagnosticEvents: ReadonlySet<string>;
+  managerDiagnosticEnabled(event: string): boolean;
   assignmentDelivered?(ctx: ExtensionContext): void;
   isCurrentChief(ctx: ExtensionContext): boolean;
   prepareSupervisionMessage(
@@ -2464,17 +2464,16 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     "inbox_drain_complete",
     "inbox_catch",
   ]);
+  const managerDiagnosticEnabled = (event: string): boolean =>
+    process.env.PI_HERDSMAN_MANAGER_DIAGNOSTICS === "1" &&
+    managerDiagnosticAllowlist.has(event) &&
+    !managerDiagnosticEvents.has(event) &&
+    managerDiagnosticEvents.size < 16;
   const managerDiagnostic = (
     event: string,
     details: Record<string, boolean | string | number> = {},
   ): void => {
-    if (
-      process.env.PI_HERDSMAN_MANAGER_DIAGNOSTICS !== "1" ||
-      !managerDiagnosticAllowlist.has(event) ||
-      managerDiagnosticEvents.has(event) ||
-      managerDiagnosticEvents.size >= 16
-    )
-      return;
+    if (!managerDiagnosticEnabled(event)) return;
     managerDiagnosticEvents.add(event);
     console.error(`[pi-herdsman-manager-diagnostic] ${JSON.stringify({ event, ...details })}`);
   };
@@ -2935,7 +2934,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     pi,
     coordinationHealthy: () => coordinationRuntime.coordinationHealthy(),
     managerDiagnostic,
-    managerDiagnosticEvents,
+    managerDiagnosticEnabled,
     assignmentDelivered: (ctx: ExtensionContext) =>
       void publishLeadRole(ctx, "inactive", leadRuntime.chiefModeGeneration),
     isCurrentChief: (ctx: ExtensionContext) =>
@@ -8268,7 +8267,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
     currentPeerPresenceValid,
     drainProjectMessages,
     basename,
-    managerDiagnosticEvents,
+    managerDiagnosticEnabled,
   } = host;
   const chiefStartPreflightHeld = (ctx: ExtensionContext): boolean => {
     if (leadRuntime.chiefMode !== "active") return false;
@@ -9202,11 +9201,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         reason: !current ? "stale" : recheckHeld ? "held" : "pass",
       });
       if (!current || recheckHeld) return complete(0);
-      if (
-        controllerScope?.kind === "root" &&
-        process.env.PI_HERDSMAN_MANAGER_DIAGNOSTICS === "1" &&
-        !managerDiagnosticEvents.has("inbox_candidates")
-      ) {
+      if (controllerScope?.kind === "root" && managerDiagnosticEnabled("inbox_candidates")) {
         try {
           managerDiagnostic("inbox_candidates", {
             count: Math.min(listChiefMessagePaths(runtime, sessionId).length, 1000),
@@ -9215,24 +9210,14 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           managerDiagnostic("inbox_catch", { category: "candidate_scan" });
         }
       }
-      if (initial) {
-        const chief = await drainCoordinationInbox(inboxOptions(false, runtime, phase, budget));
+      const active = !initial && (leadRuntime.chiefMode === "active" || activeRole() === "manager");
+      const chief = await drainCoordinationInbox(inboxOptions(active, runtime, phase, budget));
+      if (managerDiagnosticEnabled("inbox_peer_presence")) {
         const peerPresent = await currentPeerPresenceValid(ctx);
         managerDiagnostic("inbox_peer_presence", {
           reason: peerPresent ? "pass" : "missing",
         });
-        const peer = await drainCoordinationInbox(
-          inboxOptions(false, peerInboxRuntime, phase, budget),
-        );
-        const project = await drainProjectMessages(ctx, phase ?? "idle", budget);
-        return complete(phase ? (budget?.count ?? 0) : chief + peer + project);
       }
-      const active = leadRuntime.chiefMode === "active" || activeRole() === "manager";
-      const chief = await drainCoordinationInbox(inboxOptions(active, runtime, phase, budget));
-      const peerPresent = await currentPeerPresenceValid(ctx);
-      managerDiagnostic("inbox_peer_presence", {
-        reason: peerPresent ? "pass" : "missing",
-      });
       const peer = await drainCoordinationInbox(
         inboxOptions(active, peerInboxRuntime, phase, budget),
       );
