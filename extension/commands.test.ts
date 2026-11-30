@@ -28,6 +28,7 @@ import {
   acquireProcessLock,
   ProcessLockOccupiedError,
   readLiveProcessLock,
+  readProcessLockStatus,
 } from "./lock.ts";
 import {
   claimChiefLease as claimChiefLeaseRaw,
@@ -6015,17 +6016,18 @@ test("direct Coordinator switches preserve the session, retire claims, and canno
   const harness = managerBootstrapHarness(cwd);
   const { pi, context, notices } = harness;
   const runtime = supervisionRuntime();
-  const repo = join(cwd, ".git");
+  const gitDir = join(cwd, ".git");
+  const canonicalRepoKey = () => realFs.realpathSync.native(gitDir);
   const sessionId = context.sessionManager.getSessionId();
   const command = (name: string) => pi.commandOptions.get(name)!.handler("", context);
   const assertRole = (role: "lead" | "chief" | "manager", mode?: "flexible" | "orchestrate") => {
     assert.equal(sessionLeadRoleState(pi.entries)?.role, role, notices.join("\n"));
     assert.equal(context.sessionManager.getSessionId(), sessionId);
     assert.equal(chiefLeaseIsHeld(runtime), role === "chief");
-    assert.equal(
-      readManagerDescriptor(runtime, repo)?.piSessionId,
-      role === "manager" ? sessionId : undefined,
-    );
+    const descriptor = realFs.existsSync(gitDir)
+      ? readManagerDescriptor(runtime, canonicalRepoKey())
+      : undefined;
+    assert.equal(descriptor?.piSessionId, role === "manager" ? sessionId : undefined);
     if (mode) assert.equal(sessionLeadExecutionState(pi.entries)?.mode, mode);
     assert.equal(pi.pi.getActiveTools().includes("list_staff"), role !== "lead");
     assert.equal(pi.pi.getActiveTools().includes("delegate_work"), role === "manager");
@@ -6044,7 +6046,7 @@ test("direct Coordinator switches preserve the session, retire claims, and canno
   harness.confirm(false);
   await command("manager");
   assertRole("chief");
-  assert.equal(realFs.existsSync(repo), false);
+  assert.equal(realFs.existsSync(gitDir), false);
   assert.match(notices.at(-1)!, /cancelled/);
 
   harness.confirm(true);
@@ -6055,8 +6057,8 @@ test("direct Coordinator switches preserve the session, retire claims, and canno
   assertRole("chief");
   const competingManager = claimManagerLease({
     build: HERDSMAN_BUILD,
-    canonicalRepoKey: repo,
-    repoKey: repo,
+    canonicalRepoKey: canonicalRepoKey(),
+    repoKey: canonicalRepoKey(),
     piSessionId: randomUUID(),
     paneId: "other-manager-pane",
     tabId: "other-manager-tab",
@@ -6065,7 +6067,7 @@ test("direct Coordinator switches preserve the session, retire claims, and canno
   try {
     await command("manager");
     assert.equal(
-      readManagerDescriptor(runtime, repo)?.leaseId,
+      readManagerDescriptor(runtime, canonicalRepoKey())?.leaseId,
       competingManager.descriptor.leaseId,
     );
     assert.equal(chiefLeaseIsHeld(runtime), true);
@@ -6087,6 +6089,39 @@ test("direct Coordinator switches preserve the session, retire claims, and canno
   context.sessionManager.getBranch = () => managerBranch;
   await invokeEventHandlers(pi, "session_tree")({}, context);
   assertRole("lead");
+});
+
+test("role switches recover dead Chief and Manager locks without descriptors", async (t) => {
+  const cwd = realFs.mkdtempSync(join(tmpdir(), "role-switch-stale-locks-"));
+  const harness = managerBootstrapHarness(cwd);
+  t.after(harness.cleanup);
+  const { pi, context, notices } = harness;
+  const runtime = supervisionRuntime();
+  const command = (name: string) => pi.commandOptions.get(name)!.handler("", context);
+  const deadOwner = (lock: string) => {
+    const pid = 2147483647;
+    const id = randomUUID();
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, `${pid}-${id}`), JSON.stringify({ pid, id }));
+    assert.deepEqual(readProcessLockStatus(lock), { claim: { pid, id }, live: false });
+  };
+
+  assert.equal(harness.git(["init"]).status, 0);
+  assert.equal(harness.git(["commit", "--allow-empty", "-m", "initial"]).status, 0);
+  const repo = realFs.realpathSync.native(join(cwd, ".git"));
+  await pi.events.get("session_start")![0](undefined, context);
+  deadOwner(runtime.lock);
+  assert.equal(realFs.existsSync(runtime.descriptor), false);
+  await command("chief");
+  assert.equal(chiefLeaseIsHeld(runtime), true, notices.join("; "));
+
+  const descriptor = managerDescriptorPath(runtime, repo);
+  deadOwner(`${descriptor}.lock`);
+  assert.equal(realFs.existsSync(descriptor), false);
+  await command("manager");
+  assert.equal(sessionLeadRoleState(pi.entries)?.role, "manager", notices.join("; "));
+  assert.equal(readManagerDescriptor(runtime, repo)?.claim.pid, process.pid);
+  assert.equal(chiefLeaseIsHeld(runtime), false);
 });
 
 test("a role switch excludes competing commands and does not commit after navigation", async (t) => {
@@ -6122,7 +6157,8 @@ test("late Manager verification gates execution and navigation then falls back t
   const harness = managerBootstrapHarness(cwd);
   const { pi, context, notices } = harness;
   const runtime = supervisionRuntime();
-  const repo = join(cwd, ".git");
+  const gitDir = join(cwd, ".git");
+  const canonicalRepoKey = () => realFs.realpathSync.native(gitDir);
   const paused = testGate<void>();
   const resume = testGate<void>();
   t.after(() => {
@@ -6139,7 +6175,8 @@ test("late Manager verification gates execution and navigation then falls back t
       command === "herdr" &&
       args[0] === "agent" &&
       args[1] === "get" &&
-      readManagerDescriptor(runtime, repo)
+      realFs.existsSync(gitDir) &&
+      readManagerDescriptor(runtime, canonicalRepoKey())
     ) {
       failed = true;
       paused.resolve();
@@ -6149,7 +6186,12 @@ test("late Manager verification gates execution and navigation then falls back t
     return originalExec(command, args, options);
   };
   const switching = pi.commandOptions.get("manager")!.handler("", context);
-  await paused.promise;
+  await Promise.race([
+    paused.promise,
+    switching.then(() =>
+      assert.fail(`Manager verification did not reach the gate: ${notices.join("; ")}`),
+    ),
+  ]);
   try {
     for (const event of [
       "session_before_tree",
@@ -6172,8 +6214,8 @@ test("late Manager verification gates execution and navigation then falls back t
   }
   await switching;
   assert.equal(chiefLeaseIsHeld(runtime), false);
-  assert.equal(readManagerDescriptor(runtime, repo), undefined);
-  assert.equal(readManagerRecoveryReference(runtime, repo), undefined);
+  assert.equal(readManagerDescriptor(runtime, canonicalRepoKey()), undefined);
+  assert.equal(readManagerRecoveryReference(runtime, canonicalRepoKey()), undefined);
   assert.equal(sessionLeadRoleState(pi.entries)?.role, "lead");
   assert.equal(pi.pi.getActiveTools().includes("list_staff"), false);
   assert.match(notices.at(-1)!, /Current role: Flexible Lead/);

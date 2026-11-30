@@ -10933,10 +10933,6 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     host.startNormalUI?.(ctx);
     return error;
   };
-  const preflightManager = (scope: PreparedManager["scope"]): void => {
-    if (host.readManagerDescriptorStatus(host.supervisionRuntime(), scope.canonicalRepoKey)?.live)
-      throw new Error("This project already has an active Manager");
-  };
   const readLeaseLock = (path: string) => {
     try {
       host.statSync(path);
@@ -10946,14 +10942,16 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     }
     return readProcessLockStatus(path);
   };
-  const preflightChief = (): void => {
+  const preflightManager = (scope: PreparedManager["scope"]): void => {
     const runtime = host.supervisionRuntime();
-    const lock = readLeaseLock(runtime.lock);
-    if (!lock) return;
-    const { claim } = host.readChiefDescriptor(runtime.descriptor);
-    if (claim.pid !== lock.claim.pid || claim.id !== lock.claim.id)
-      throw new Error("Unable to verify Chief supervision lease");
-    if (lock.live)
+    const key = scope.canonicalRepoKey;
+    if (!readLeaseLock(`${managerDescriptorPath(runtime, key)}.lock`)?.live) return;
+    // Preserve live cross-profile and cross-socket conflict diagnostics.
+    host.readManagerDescriptorStatus(runtime, key);
+    throw new Error("This project already has an active Manager");
+  };
+  const preflightChief = (): void => {
+    if (readLeaseLock(host.supervisionRuntime().lock)?.live)
       throw new ProcessLockOccupiedError("A Chief is already active in this Herdr runtime.");
   };
   let explicitTransition: { mutating: boolean } | undefined;

@@ -9438,7 +9438,7 @@ async function runManagerRecoverySmoke(ctx) {
     "wait-output",
     ctx.rootPaneId,
     "--match",
-    "Manager mode left.",
+    "Lead execution: flexible",
     "--timeout",
     "15000",
   ]);
@@ -12213,7 +12213,7 @@ async function runSupervisorAgentSmoke(ctx) {
     "wait-output",
     ctx.rootPaneId,
     "--match",
-    "Chief mode left.",
+    "Lead execution: flexible",
     "--timeout",
     "15000",
   ]);
