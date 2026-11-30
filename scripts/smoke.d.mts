@@ -12,6 +12,7 @@ type Scenario =
   | "core"
   | "continuation"
   | "chief-tree"
+  | "role-switching"
   | "supervisor-agent"
   | "manager-bootstrap"
   | "manager-recovery"

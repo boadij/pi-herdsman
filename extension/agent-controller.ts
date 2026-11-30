@@ -4250,7 +4250,7 @@ export type AgentControllerOptions = {
   managedAgentState?(ctx: ExtensionContext): ManagedAgentState;
   /** Current verified root-role delegation policy; managed-Agent scope ignores it. */
   rootDelegationPolicy?(): RootDelegationPolicy;
-  /** Local root shutdown gate, checked under that owner's delegation lock. */
+  /** Root lifecycle exclusion, checked at delegation and execution-delivery boundaries. */
   rootAgentAdmissionBlocked?(): boolean;
   /** Stable authority/profile generation captured across assignment preflight. */
   rootDelegationGeneration?(): RootDelegationGeneration;
@@ -9524,7 +9524,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           if (
             (p.action === "delegate" || p.action === "continue") &&
             value.ok === true &&
-            !assignGuidanceSent
+            !assignGuidanceSent &&
+            !options.rootAgentAdmissionBlocked?.()
           ) {
             try {
               pi.sendMessage(
@@ -9863,7 +9864,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         );
         try {
           if (options.rootAgentAdmissionBlocked?.())
-            fail("agent_busy", "Hierarchy shutdown is in progress", "lifecycle");
+            fail("agent_busy", "A hierarchy shutdown or role switch is in progress", "lifecycle");
           return await actionUnsafeWithRetentionOutcome();
         } finally {
           release();

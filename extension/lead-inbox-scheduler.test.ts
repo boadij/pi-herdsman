@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { createLeadInboxRuntime } from "./lead-runtime.ts";
 import {
+  drainCoordinationInbox,
   listChiefMessagePaths,
   readChiefMessage,
   supervisionRuntime,
@@ -165,6 +166,92 @@ test("scheduled peer inbox drains without valid presence", async (t) => {
     if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
     else process.env.HERDR_SOCKET_PATH = previousSocket;
   }
+});
+
+test("Manager departure invalidates an inbox drain paused in final authorization", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "lead-inbox-role-switch-"));
+  const socket = join(directory, "sock");
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = socket;
+  const storage = supervisionRuntime(socket);
+  const context = fakeContext();
+  const sessionId = context.sessionManager.getSessionId();
+  const authority = { piSessionId: randomUUID(), leaseId: randomUUID() };
+  const build = { version: "0.57.0", sha256: "a".repeat(64) };
+  const parked = deferred<void>();
+  const resume = deferred<void>();
+  const state = {
+    chiefMode: "inactive",
+    roleSuspended: false,
+    sessionGeneration: 0,
+    chiefModeGeneration: 0,
+    managerModeGeneration: 1,
+  };
+  let role = "manager";
+  let authorityChecks = 0;
+  const effects: string[] = [];
+  const runtime = createLeadInboxRuntime({
+    leadRuntime: state,
+    leadInstanceId: () => "same-instance",
+    activeRole: () => role,
+    controllerScope: { kind: "root" },
+    supervisionRuntime: () => storage,
+    peerRuntime: () => supervisionRuntime(join(directory, "peer.sock")),
+    pi: { getSessionName: () => undefined, sendMessage: () => effects.push("submit") },
+    HERDSMAN_BUILD: build,
+    sameRuntimeBuild: () => true,
+    coordinationHealthy: () => true,
+    assertCurrentLeadCoordination: () => {},
+    managerDiagnostic: () => {},
+    managerDiagnosticEvents: new Set(),
+    listChiefMessagePaths,
+    drainCoordinationInbox,
+    currentChiefAuthority: async () => {
+      if (++authorityChecks === 3) {
+        parked.resolve();
+        await resume.promise;
+      }
+      return authority;
+    },
+    currentPeerPresenceValid: async () => true,
+    drainProjectMessages: async () => 0,
+    importResultBindings: () => effects.push("import"),
+  } as any);
+  t.after(() => {
+    resume.resolve();
+    runtime.beginShutdown();
+    runtime.shutdown();
+    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocket;
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  runtime.beginSession();
+  runtime.start(context);
+  await flush();
+  const record = {
+    version: 2 as const,
+    build,
+    id: randomUUID(),
+    leaseId: authority.leaseId,
+    kind: "chief_message" as const,
+    fromSessionId: authority.piSessionId,
+    toSessionId: sessionId,
+    leadSessionId: sessionId,
+    text: "For the current Manager",
+    createdAt: Date.now(),
+  };
+  writeChiefMessage(record, storage);
+  const draining = runtime.drainBoundary(context, "turn", { count: 0, bytes: 0 });
+  await parked.promise;
+  // Manager departure changes neither the session identity nor Chief mode.
+  state.managerModeGeneration++;
+  role = "lead";
+  resume.resolve();
+  await draining;
+
+  assert.deepEqual(effects, []);
+  assert.deepEqual(listChiefMessagePaths(storage, sessionId).map(readChiefMessage), [record]);
 });
 
 test("recipient boundary drains preserve steering eligibility and disable extra triggers", async () => {

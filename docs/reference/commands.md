@@ -21,12 +21,12 @@ session with UI.
 | [`/herdsman-definitions`](#herdsman-definitions)                        | Inspect and edit definitions           |
 | [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]`    | Choose Agent layout                    |
 | [`/herdsman-stop`](#herdsman-stop)                                      | Emergency hierarchy stop               |
-| [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Select or refresh ordinary mode        |
-| [`/manager`, `/manager-refresh`, `/manager-leave`](#manager-activation) | Activate, refresh or leave Manager     |
+| [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Switch or refresh Lead profile         |
+| [`/manager`, `/manager-refresh`, `/manager-leave`](#manager-activation) | Switch, refresh or leave Manager       |
 | [`/manager-remove`](#worktree-removal) `[<branch>]`                     | Review or request worktree removal     |
 | [`/manager-removal-confirmation`](#worktree-removal) `[required\|skip]` | Configure removal confirmation         |
 | [`/manager-forget`](#worktree-removal) `<branch>`                       | Forget an eligible orphaned assignment |
-| [`/chief`, `/chief-refresh`, `/chief-leave`](#chief-activation)         | Activate, refresh or leave Chief       |
+| [`/chief`, `/chief-refresh`, `/chief-leave`](#chief-activation)         | Switch, refresh or leave Chief         |
 
 Type `/flex` to discover `/lead-flexible`. Type `/leave` to discover Manager
 and Chief leave commands. Type `/manager` to discover Manager-related actions,
@@ -37,12 +37,12 @@ This flat palette is an expert-access path, not a replacement for progressive
 discovery. New users should start with `/herdsman`.
 
 `/herdsman` opens the native Pi menu titled with the loaded Pi Herdsman version
-and the first 12 characters of its SHA-256 fingerprint. Ordinary Leads see six
-destinations: `Lead mode`, `Agents & definitions`, `Project management`,
-`Chief coordination`, `Settings`, and `Usage & costs`.
-Managed Leads, Managers, and Chiefs see the same menu without `Lead mode` (five
-destinations). Active role state is secondary row metadata; the TUI updates
-contextual help for the selected row.
+and the first 12 characters of its SHA-256 fingerprint. Ordinary Coordinator
+sessions see `Lead mode`, `Agents & definitions`, `Stop hierarchy…`,
+`Project management`, `Chief coordination`, `Settings`, and `Usage & costs`,
+including while Manager or Chief is active. Managed Leads do not see `Lead mode`.
+Active role state is secondary row metadata; the TUI updates contextual help
+for the selected row.
 
 In the TUI, every Herdsman selection menu supports fuzzy filtering. Type to
 narrow the current menu by label, visible setting value, or additional search
@@ -53,19 +53,23 @@ Herdsman retains Pi's native selection prompt.
 
 ### Lead mode
 
-`Lead mode` shows the current ordinary Lead mode (`flexible` or `orchestrate`).
-Selecting it opens the same selector as `/lead`. For a dedicated Managed Lead,
-`/lead` instead shows `managed`, `managed · unavailable`, or `managed · retired`
-according to verified assignment evidence, and offers no ordinary mode choices.
+`Lead mode` opens the same profile selector as `/lead`. Select a profile to
+enter Lead mode from Manager or Chief, or to change or refresh the profile
+while already a Lead. `/lead-flexible` and `/lead-orchestrate` select their
+respective profiles directly. Ordinary profile changes are saved for the
+current session.
 
-`/lead` directly opens the Lead mode selector. `/lead-flexible` and `/lead-orchestrate`
-select that mode directly; repeating the current mode explicitly refreshes its
-effective definition. Ordinary mode changes are persisted for the current
-session. Managed Leads reject `/lead-flexible` and `/lead-orchestrate`, and
-cannot activate Manager or Chief, including after retirement. Use native Pi
-`/fork` or `/clone` for a new ordinary session with copied history, not a
-separate Git checkout or fresh process configuration. In Manager or Chief mode, `/lead` changes the
-underlying ordinary Lead preference without replacing the active role tools.
+If the session is bound to a named Lead definition, the selector offers only
+that profile. For example, after switching from a bound `release-coordinator`
+Lead to Manager, select `release-coordinator` in `/lead` to return to it.
+Direct commands that would replace the binding are rejected.
+
+For a Managed Lead, `/lead` shows `managed`, `managed · unavailable`, or
+`managed · retired` according to verified assignment evidence, with no ordinary
+profile choices. Managed Leads cannot select ordinary profiles or switch to
+Manager or Chief, even after retirement. Use native Pi `/fork` or `/clone` for a
+new ordinary session with copied history, not a separate Git checkout or
+fresh process configuration. Managed Agents do not switch roles.
 
 Selecting `Agents & definitions` opens `Agent definitions` and `Coordinator
 profiles`. Select `Stop hierarchy…` in the main menu for emergency shutdown.
@@ -340,19 +344,20 @@ branches, Pi history, and recovery references. A partial or blocked result
 means execution may remain. Use [`stop_agent`](agent.md#stop_agent) for normal
 targeted Agent control.
 
-`Project management` offers `Start Manager mode` when inactive, or `Project
-overview`, `Pending removal requests`, `Refresh Manager profile`, and `Leave Manager
-mode` while active. `Chief coordination` offers the corresponding Chief actions. These menu actions
-use the same commands as `/manager` and `/chief`; they do not add role
-eligibility or authority rules.
+`Project management` offers `Start Manager mode` from Lead or `Switch to Manager`
+from Chief. While Manager is active it offers the overview, pending removal
+requests, refresh, and leave actions. `Chief coordination` offers the
+corresponding Chief role actions. The menus use the same role eligibility and
+authority rules as the slash commands.
 
 ## Native Pi session names
 
 Ordinary Lead sessions are automatically named **Flexible Lead** or
-**Orchestrator Lead** according to the effective profile. Verified active
-Managers and Chiefs use **Manager** and **Chief**. Herdsman updates names it
-owns after successful profile and role changes, including when restoring
-session state or reconciling it after tree navigation.
+**Orchestrator Lead** according to the effective profile, or use the name of
+their bound Lead definition. Verified active Managers and Chiefs use
+**Manager** and **Chief**. Herdsman updates names it owns after successful
+profile and role changes, including when restoring session state or
+reconciling it after tree navigation.
 
 A name set with Pi's `/name <name>` takes precedence, even when it matches the
 automatic name. Herdsman also preserves an explicit clear recorded in Pi's
@@ -364,28 +369,37 @@ A native name replaces Pi's first-message preview in the session selector.
 
 ## Project Manager and Chief
 
+Use the destination command to switch the current eligible Coordinator session:
+for example, `/chief` from Manager, `/manager` from Chief in an eligible primary
+workspace, or `/lead-orchestrate` from either. No intermediate leave command
+or Pi restart is required. Switching preserves the Pi session and durable work.
+
+Herdsman checks destination eligibility before leaving the source role. If it
+detects an occupied lease or an invalid profile before departure, the source
+role stays active. If activation fails
+after departure, Herdsman reports the resulting role: Lead if it can verify
+that state, or suspended if it cannot verify safe authority.
+
 ### Manager activation
 
-By default, a session starts as a Lead. A Lead in an ordinary Git primary Herdr
-workspace can use `/manager` to claim the exclusive Manager lease for the
-physical Git repository and enter the Manager profile. This lease is shared
+By default, a session starts as a Lead. An ordinary Coordinator session in a
+primary Git workspace in Herdr can use `/manager` to claim the exclusive
+Manager lease for the physical Git repository and enter the Manager profile. This lease is shared
 across local Pi profiles and Herdr sockets under the same OS account; see
 [Chief project lifecycle](staff.md#chief-project-lifecycle). No prior chat turn or
 existing linked worktree is required; the first project delegation can create
-the first linked worktree. Leads in linked-worktree workspaces cannot enter
-Manager mode. If another live Manager
-holds the lease, activation fails and the
-caller remains an ordinary Lead. When an eligible `/manager` activation is
-requested in a non-Git workspace, `/manager` and **Start Manager mode** ask for
-confirmation naming the exact directory by default. The global Settings option
+the first linked worktree. Linked-worktree workspaces are ineligible. An
+occupied Manager lease blocks the switch. In an eligible non-Git workspace,
+explicit Manager activation asks for confirmation naming the exact directory
+by default. The global Settings option
 **Confirm Git initialization** requires confirmation by default; choosing to skip it requires
 confirmation and skips
 only this prompt for explicit starts. Either way, initialization creates a local
 Git repository and one empty initial commit; existing files remain uncommitted
 and absent from new worktrees until separately committed. Automatic startup and
 restoration never bootstrap Git.
-Declining or a failed initialization does not activate Manager. Role activation
-does not abandon the session's directly owned Agent work.
+Declining or a failed initialization leaves the current role unchanged. Role
+activation does not abandon the session's directly owned Agent work.
 
 A restored Manager uses the same profile,
 supervision UI, context, and applicable ownership/recovery access as explicit
@@ -395,14 +409,11 @@ file and authority are verified. Stopping Pi retains that reference in the
 originating Pi profile; another profile cannot use it to recover that session. A
 restored role must reestablish live authority; conflicting authority can
 leave Manager mode suspended rather than grant Manager tools.
-`/manager-leave` preserves project work
-and is refused only when a Lead is waiting for this Manager's answer or the
-Manager's own ask to Chief remains pending; otherwise it
+`/manager-leave` requires active Manager mode. It preserves project work,
 clears only the matching session's recovery reference, relinquishes the
-lease, and restores the saved ordinary Lead tool baseline and instruction
-profile. Invoking `/manager` while already active
-opens the overview without refreshing the profile or waiting for the current
-turn to become idle. `/manager-refresh` revalidates and applies the active
+lease, and restores the established ordinary Lead profile and tool baseline.
+Invoking `/manager` while already active opens the overview without refreshing
+the profile or waiting for the current turn to become idle. `/manager-refresh` revalidates and applies the active
 Manager definition after the current turn becomes idle; a failed refresh keeps
 the previous profile. Refresh requires active Manager mode.
 Manager definitions accept trusted project and global overlays; omitted fields
@@ -527,16 +538,17 @@ configuration. See
 
 ### Chief activation
 
-An eligible ordinary Lead can activate runtime Chief mode with `/chief`.
-While Chief, `/chief` opens the overview without refreshing the profile or
+An eligible ordinary Coordinator session can switch to Chief with `/chief`.
+Chief requires verified Herdr placement and an exclusive lease for the Herdr
+runtime. While Chief, `/chief` opens the overview without refreshing the profile or
 waiting for the current turn to become idle. `/chief-refresh` revalidates and
 applies the active Chief definition after the current turn becomes idle; a
 failed refresh keeps the previous profile. Refresh requires active Chief mode.
 Chief accepts global definition overrides only and defaults to staff
 coordination and [Chief project lifecycle tools](staff.md#chief-project-lifecycle).
-`/chief-leave` exits the mode without stopping Managers or changing project
-assignments.
-A Manager cannot activate Chief. Chief's staff roster contains active
+`/chief-leave` requires active Chief mode and asks for confirmation in the TUI.
+It restores the established Lead profile without stopping Managers or changing
+project assignments. Chief's staff roster contains active
 Managers and ordinary Leads without an active project Manager. Ordinary Leads
 in a Manager's verified worktree group appear under that Manager instead. A
 Manager's roster contains eligible project-group Leads; exact current

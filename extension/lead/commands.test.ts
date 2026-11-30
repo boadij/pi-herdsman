@@ -453,7 +453,7 @@ test("Herdsman root renders when status and definition metadata fail", async () 
     { role: "manager", managed: false, mode: "flexible" },
     { role: "chief", managed: false, mode: "flexible" },
   ]) {
-    const showLeadMode = scenario.role === "lead" && !scenario.managed;
+    const showLeadMode = !scenario.managed;
     const notices: string[] = [];
     let calls = 0;
     let discoveryCalls = 0;
@@ -492,7 +492,7 @@ test("Herdsman root renders when status and definition metadata fail", async () 
             "Usage & costs",
           ],
         );
-        assert.equal(selected, showLeadMode ? "execution" : "agents");
+        assert.equal(selected, showLeadMode && scenario.role === "lead" ? "execution" : "agents");
         if (showLeadMode) assert.equal(items[0].description, scenario.mode);
         assert.equal(
           items.find((item) => item.value === "manager").description,
@@ -591,10 +591,10 @@ test("Role menus retain selection and refresh active state after operations", as
   const answers = ["refresh", "leave", undefined];
   const runtime = createLeadCommandRuntime({
     roleActive: () => active,
-    transitionRole: async (_role: string, leave: boolean) => {
-      if (leave) active = false;
-      return "ok";
+    switchRole: async (_ctx: unknown, target: { role: string }) => {
+      if (target.role === "lead") active = false;
     },
+    refreshRole: async () => undefined,
     selectMenu: async (
       _ctx: unknown,
       _title: string,
@@ -832,7 +832,7 @@ test("Herdsman role menus dispatch shared role commands", async () => {
         ],
       },
     ]) {
-      const dispatched: [string, boolean][] = [];
+      const dispatched: [string, string][] = [];
       const menus: { title: string; labels: string[] }[] = [];
       const overviews: string[] = [];
       let rootSelection = true;
@@ -846,9 +846,11 @@ test("Herdsman role menus dispatch shared role commands", async () => {
           mode: "flexible",
         }),
         roleActive: (selectedRole: string) => selectedRole === role && scenario.active,
-        transitionRole: async (selectedRole: string, leave: boolean) => {
-          dispatched.push([selectedRole, leave]);
-          return "transition requested";
+        switchRole: async (_ctx: unknown, target: { role: string }) => {
+          dispatched.push(["switch", target.role]);
+        },
+        refreshRole: async (_ctx: unknown, selectedRole: string) => {
+          dispatched.push(["refresh", selectedRole]);
         },
         openSupervisionOverview: async () => {
           overviews.push(role);
@@ -869,7 +871,7 @@ test("Herdsman role menus dispatch shared role commands", async () => {
       const notices: string[] = [];
       await runtime.openHerdsmanMenu({
         hasUI: true,
-        ui: { notify: (message: string) => notices.push(message) },
+        ui: { notify: (message: string) => notices.push(message), confirm: async () => true },
       } as any);
       const title = role === "manager" ? "Project management" : "Chief mode";
       assert.ok(
@@ -881,15 +883,15 @@ test("Herdsman role menus dispatch shared role commands", async () => {
       assert.deepEqual(
         dispatched,
         scenario.action === "start"
-          ? [[role, false]]
+          ? [["switch", role]]
           : scenario.action === "leave"
-            ? [[role, true]]
+            ? [["switch", "lead"]]
             : scenario.action === "refresh"
-              ? [[role, false]]
+              ? [["refresh", role]]
               : [],
       );
       assert.deepEqual(overviews, scenario.action === "overview" ? [role] : []);
-      assert.deepEqual(notices, scenario.action === "overview" ? [] : ["transition requested"]);
+      assert.deepEqual(notices, []);
     }
   }
 });
@@ -906,10 +908,12 @@ test("role overview bypasses the idle-gated refresh and invalid commands do noth
     const notices: [string, string | undefined][] = [];
     const runtime = createLeadCommandRuntime({
       roleActive: () => active,
-      transitionRole: async () => {
+      refreshRole: async () => {
         transitions++;
         await idle;
-        return "refreshed";
+      },
+      switchRole: async () => {
+        transitions++;
       },
       openSupervisionOverview: async () => {
         overviews++;
@@ -938,12 +942,16 @@ test("role overview bypasses the idle-gated refresh and invalid commands do noth
       clearTimeout(timer);
       release();
     }
-    assert.deepEqual(notices.splice(0), [["refreshed", undefined]]);
+    assert.deepEqual(notices, []);
     active = false;
     await runtime.runRoleCommand(role, "refresh", ctx);
+    await runtime.runRoleCommand(role, "leave", ctx);
     assert.equal(transitions, 1);
     assert.equal(overviews, 1);
-    assert.deepEqual(notices, [[`/${role}-refresh requires active ${role} mode`, "error"]]);
+    assert.deepEqual(notices, [
+      [`/${role}-refresh requires active ${role} mode`, "error"],
+      [`/${role}-leave requires active ${role} mode`, "error"],
+    ]);
   }
 });
 

@@ -53,6 +53,7 @@ const scenarioNames = [
   "core",
   "continuation",
   "chief-tree",
+  "role-switching",
   "chief-manager",
   "supervisor-agent",
   "manager-bootstrap",
@@ -130,6 +131,7 @@ export function parseSmokeArgs(args) {
     !simulated &&
     [
       "chief-manager",
+      "role-switching",
       "agent-terminal-failure",
       "manager-handoff",
       "manager-merge",
@@ -3575,6 +3577,7 @@ async function startCandidate(ctx) {
       : {}),
     model: ctx.model,
   });
+  if (ctx.scenario === "role-switching") args.push("--extension", "builtin:codemode");
   let candidateCommand = worktreePiCommand([...args, ...(prompt === undefined ? [] : [prompt])]);
   if (ctx.scenario === "manager-bootstrap") {
     const diagnosticDir = join(ctx.paths.root, "manager-bootstrap-diagnostics");
@@ -5597,6 +5600,8 @@ export function initialPromptForScenario(scenario, ctx) {
       return continuationPrompt();
     case "chief-tree":
       return "Reply exactly with PI_HERDSMAN_CHIEF_TREE_STARTUP.";
+    case "role-switching":
+      return "SMOKE_ROLE_SWITCH 0 flexible";
     case "supervisor-agent":
       return "Reply exactly with PI_HERDSMAN_SUPERVISOR_AGENT_STARTUP.";
     case "chief-manager":
@@ -5631,6 +5636,8 @@ export async function runScenario(ctx, scenario) {
       return runContinuationSmoke(ctx);
     case "chief-tree":
       return runChiefTreeSmoke(ctx);
+    case "role-switching":
+      return runRoleSwitchingSmoke(ctx);
     case "chief-manager":
       return runChiefManagerSmoke(ctx);
     case "supervisor-agent":
@@ -9431,7 +9438,7 @@ async function runManagerRecoverySmoke(ctx) {
     "wait-output",
     ctx.rootPaneId,
     "--match",
-    "Manager mode left.",
+    "Lead execution: flexible",
     "--timeout",
     "15000",
   ]);
@@ -11365,6 +11372,205 @@ async function runChiefManagerSmoke(ctx) {
   );
 }
 
+async function runRoleSwitchingSmoke(ctx) {
+  const paneId = ctx.rootPaneId;
+  const pane = async () => (await nestedCommand(ctx, ["pane", "get", paneId])).pane;
+  const placement = await pane();
+  assert.equal(placement.pane_id, paneId);
+  assert.equal(placement.workspace_id, ctx.rootWorkspaceId);
+  assert.ok(placement.tab_id);
+  assertManagerFreshPrimary(
+    ctx.rootWorkspaceId,
+    ctx.rootCwd,
+    (await nestedCommand(ctx, ["workspace", "get", ctx.rootWorkspaceId])).workspace,
+    await nestedCommand(ctx, ["worktree", "list", "--workspace", ctx.rootWorkspaceId]),
+  );
+
+  const runtime = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
+  const socket = nestedHerdrApiSocketPath(ctx.paths, ctx.sessionName);
+  const supervision = join(
+    runtime,
+    "supervision-v2",
+    createHash("sha256").update(socket).digest("hex"),
+  );
+  const chiefPath = join(supervision, "chief.json");
+  const chiefLock = join(supervision, "chief.lock");
+  const managerPath = await smokeManagerDescriptorPath(ctx);
+  const recoveryPath = join(
+    runtime,
+    "manager-authority-v1",
+    "manager-recovery",
+    basename(managerPath),
+  );
+  const readRecord = async (path) => {
+    try {
+      return JSON.parse(await readFile(path, "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  const verifyLock = async (path, claim) => {
+    if (claim) {
+      const owner = await readRecord(join(path, `${claim.pid}-${claim.id}`));
+      assert.equal(owner?.pid, claim.pid, "lease descriptor does not match its lock PID");
+      assert.equal(owner?.id, claim.id, "lease descriptor does not match its lock claim");
+    } else {
+      await assert.rejects(lstat(path), { code: "ENOENT" }, "retired lease lock still exists");
+    }
+  };
+  const custom = (entries, type) => entries.findLast((entry) => entry.customType === type);
+  const wait = (stage, poll) =>
+    waitForEvidence(ctx, `role-switching-${stage}`, poll, {
+      timeoutMs: 30_000,
+      stallMs: CONTROL_STALL_MS,
+    });
+  const names = {
+    flexible: "Flexible Lead",
+    orchestrate: "Orchestrator Lead",
+    chief: "Chief",
+    manager: "Manager",
+  };
+  let original;
+  let step = 0;
+  const leaseIds = new Set();
+
+  async function verify(profile, { command, rejected = false } = {}) {
+    const role = profile === "flexible" || profile === "orchestrate" ? "lead" : profile;
+    const before = step > 0 ? await rootSessionSnapshot(ctx) : null;
+    if (step > 0) assert.ok(before, "source Pi session disappeared before switching");
+    const beforeRole = before && custom(sessionEntries(before.contents), "pi-herdsman-role");
+    const beforeChief = rejected && (await readRecord(chiefPath));
+    if (command) {
+      markStage(ctx, `role-switching-command-${step}-${profile}`);
+      await submitPaneCommand(ctx, paneId, command);
+    }
+    if (rejected) {
+      assert.ok(beforeChief, "rejection must start with an owned Chief lease");
+      await nestedCommand(ctx, [
+        "pane",
+        "wait-output",
+        paneId,
+        "--match",
+        "smoke-missing-manager-body",
+        "--timeout",
+        "15000",
+      ]);
+    } else if (command) {
+      await wait(`checkpoint-${step}-${profile}`, async () => {
+        const session = await rootSessionSnapshot(ctx);
+        const entries = session ? sessionEntries(session.contents) : [];
+        const checkpoint = custom(entries, "pi-herdsman-role");
+        const execution = custom(entries, "pi-herdsman-lead-execution");
+        const name = entries.findLast((entry) => entry.type === "session_info")?.name;
+        return {
+          done:
+            checkpoint?.id !== beforeRole?.id &&
+            checkpoint?.data?.role === role &&
+            (role !== "lead" || execution?.data?.mode === profile) &&
+            name === names[profile],
+          progress: { persistedRole: checkpoint?.data?.role, mode: execution?.data?.mode, name },
+        };
+      });
+    }
+
+    const prompt = `SMOKE_ROLE_SWITCH ${step} ${profile}`;
+    const marker = `SMOKE_ROLE_SWITCH_VERIFIED_${step}_${profile}`;
+    if (step > 0) await nestedCommand(ctx, ["agent", "prompt", paneId, prompt]);
+    const session = await wait(`prompt-${step}-${profile}`, async () => {
+      const snapshot = await rootSessionSnapshot(ctx);
+      const answered = !!snapshot && !!assistantResultForSession(snapshot, prompt, marker);
+      return {
+        done: answered && snapshot.status === "idle",
+        value: snapshot,
+        progress: { answered, status: snapshot?.status },
+        evidence: snapshot && summarizeSession(snapshot.contents),
+      };
+    });
+    const entries = sessionEntries(session.contents);
+    const sessionId = entries[0]?.id;
+    assert.ok(sessionId);
+    const currentPane = await pane();
+    for (const key of ["pane_id", "workspace_id", "tab_id", "cwd"])
+      assert.equal(currentPane[key], placement[key], `Herdr ${key} changed`);
+    if (!original) {
+      const provenance = await readFile(join(runtime, "smoke-faux-provenance.jsonl"), "utf8");
+      const records = scenarioVersionProvenance(provenance, [sessionId], ctx.expectedPiVersion)[0];
+      assert.equal(records.length, 1);
+      original = { sessionId, path: session.path, pid: records[0].pid };
+    }
+    assert.equal(sessionId, original.sessionId);
+    assert.equal(session.path, original.path);
+    const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+    assert.ok(info.process_info?.foreground_processes?.some(({ pid }) => pid === original.pid));
+
+    const checkpoint = custom(entries, "pi-herdsman-role");
+    if (step > 0 || checkpoint) {
+      assert.equal(checkpoint?.data?.role, role);
+      assert.equal(checkpoint.data.sessionId, sessionId);
+    }
+    if (rejected)
+      assert.equal(checkpoint?.id, beforeRole?.id, "rejection changed the persisted role");
+    assert.equal(entries.findLast((entry) => entry.type === "session_info")?.name, names[profile]);
+    if (role === "lead") {
+      const execution = custom(entries, "pi-herdsman-lead-execution");
+      assert.equal(execution?.data?.mode, profile);
+      assert.equal(execution.data.sessionId, sessionId);
+    }
+    const chief = await readRecord(chiefPath);
+    const manager = await readRecord(managerPath);
+    const recovery = await readRecord(recoveryPath);
+    const lease = role === "chief" ? chief : role === "manager" ? manager : null;
+    assert.equal(!!chief, role === "chief", "unexpected Chief authority");
+    assert.equal(!!manager, role === "manager", "unexpected Manager authority");
+    assert.equal(!!recovery, role === "manager", "unexpected Manager recovery reference");
+    await verifyLock(chiefLock, chief?.claim);
+    await verifyLock(`${managerPath}.lock`, manager?.claim);
+    if (lease) {
+      assert.equal(lease.piSessionId, sessionId);
+      assert.equal(lease.piSessionFile, session.path);
+      assert.equal(lease.paneId, paneId);
+      assert.equal(lease.workspaceId, ctx.rootWorkspaceId);
+      assert.equal(lease.tabId, placement.tab_id);
+      assert.equal(lease.claim.pid, original.pid);
+      assert.ok(lease.leaseId);
+      if (rejected) assert.deepEqual(chief, beforeChief, "rejection altered the Chief lease");
+      else {
+        assert.ok(!leaseIds.has(lease.leaseId), "reentry reused a retired role lease");
+        leaseIds.add(lease.leaseId);
+      }
+    }
+    if (recovery) {
+      assert.equal(recovery.piSessionId, sessionId);
+      assert.equal(recovery.piSessionFile, session.path);
+      assert.equal(recovery.canonicalRepoKey, await canonicalGitCommonDirectory(ctx.rootCwd));
+    }
+    console.log(
+      `role-switching: ${command ?? "startup"} -> ${names[profile]}${rejected ? " (rejected; source retained)" : ""}: PASS`,
+    );
+    step++;
+  }
+
+  await verify("flexible");
+  await verify("chief", { command: "/chief" });
+  // Reject during target preparation, without replacing the repository or starting a second Pi.
+  const managers = join(ctx.paths.piAgent, "coordinators", "managers");
+  const invalidManager = join(managers, "manager.md");
+  await mkdir(managers, { recursive: true });
+  await writeFile(
+    invalidManager,
+    "---\nname: manager\ntools: [codemode]\n---\n@./smoke-missing-manager-body\n",
+    { flag: "wx" },
+  );
+  await verify("chief", { command: "/manager", rejected: true });
+  await unlink(invalidManager);
+  await verify("manager", { command: "/manager" });
+  await verify("chief", { command: "/chief" });
+  await verify("orchestrate", { command: "/lead-orchestrate" });
+  await verify("manager", { command: "/manager" });
+  await verify("flexible", { command: "/lead-flexible" });
+}
+
 async function runChiefTreeSmoke(ctx) {
   const deadline = Date.now() + 90_000;
   const startupTurn = (session) => {
@@ -12007,7 +12213,7 @@ async function runSupervisorAgentSmoke(ctx) {
     "wait-output",
     ctx.rootPaneId,
     "--match",
-    "Chief mode left.",
+    "Lead execution: flexible",
     "--timeout",
     "15000",
   ]);
@@ -13775,6 +13981,7 @@ async function main() {
                 scenario === "terminal-failure" ||
                 scenario === "agent-terminal-failure" ||
                 scenario === "manager-handoff" ||
+                scenario === "role-switching" ||
                 scenario === "manager-merge" ||
                 scenario === "supervisor-agent"
               ? await prepareManagerRepository(paths)
@@ -13789,6 +13996,7 @@ async function main() {
       scenario === "agent-terminal-failure" ||
       scenario === "manager-handoff" ||
       scenario === "manager-merge" ||
+      scenario === "role-switching" ||
       scenario === "supervisor-agent"
     ) {
       ctx.primaryCheckoutPath = ctx.rootCwd;
@@ -13999,7 +14207,9 @@ async function main() {
     await runScenario(ctx, scenario);
     if (
       ctx.simulated &&
-      ["core", "continuation", "chief-tree", "terminal-failure"].includes(scenario)
+      ["core", "continuation", "chief-tree", "role-switching", "terminal-failure"].includes(
+        scenario,
+      )
     ) {
       const root = await rootSessionSnapshot(ctx);
       const rootId =
