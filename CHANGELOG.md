@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.57.0](https://github.com/boadij/pi-herdsman/compare/v0.56.0...v0.57.0) (2026-11-29)
+
+
+### Features
+
+* **chief:** provide ambient environment awareness ([#1194](https://github.com/boadij/pi-herdsman/issues/1194)) ([374d4d7](https://github.com/boadij/pi-herdsman/commit/374d4d735e72726f7f4f42ab10a4069d095fc3d0))
+* **chief:** unify repository, workspace and Coordinator lifecycles ([#1196](https://github.com/boadij/pi-herdsman/issues/1196)) ([e385f19](https://github.com/boadij/pi-herdsman/commit/e385f1908fbe058d7bd81f4a8e50f2cd34f0a40a))
+* **ui:** make herdsman-stop role-relative across execution hierarchies ([#1189](https://github.com/boadij/pi-herdsman/issues/1189)) ([00cfef0](https://github.com/boadij/pi-herdsman/commit/00cfef0e0302ba6925e91761c3b3f08e1d67f1b5))
+
+
+### Fixes
+
+* **agent:** prevent transient owner-message failures ([#1190](https://github.com/boadij/pi-herdsman/issues/1190)) ([f678f03](https://github.com/boadij/pi-herdsman/commit/f678f0393afc344f7a5f0b75553a3492786deba4))
+
 ## [0.56.0](https://github.com/boadij/pi-herdsman/compare/v0.55.0...v0.56.0) (2026-11-29)
 
 
