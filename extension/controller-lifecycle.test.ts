@@ -10,6 +10,7 @@ import type { TestContext } from "node:test";
 import { Value } from "typebox/value";
 import type {
   BeforeAgentStartEvent,
+  ExtensionContext,
   BuildSystemPromptOptions,
   InputEventResult,
   NormalizedBuildSystemPromptOptions,
@@ -252,6 +253,37 @@ test("Agent status observer publishes freshness and invalidates old refreshes", 
   runtime.start(ctx);
   assert.equal(typeof widgets.at(-1), "function");
   runtime.shutdown();
+});
+
+test("Agent status observer requires TUI mode and UI availability", async (t) => {
+  const { createAgentStatusRuntime } = await import("./agent-controller.ts");
+  const runtime = createAgentStatusRuntime();
+  t.after(() => runtime.shutdown());
+  let loads = 0;
+  runtime.configure({
+    loadSnapshot: async () => {
+      loads++;
+      return {
+        agents: [{ label: "scout", definition: "scout", state: "working" }],
+        stale: false,
+        unavailable: false,
+      };
+    },
+    pendingStartEntries: () => [],
+    hasPendingStart: () => false,
+    clearPendingStart: () => false,
+    runtimeForLabel: () => undefined,
+    ownToolsSnapshot: () => ({}),
+  });
+  for (const ctx of [
+    { mode: "rpc", hasUI: false },
+    { mode: "rpc", hasUI: true },
+    { mode: "tui", hasUI: false },
+  ]) {
+    runtime.startObserver(ctx as ExtensionContext, () => {});
+    runtime.requestRefresh();
+    assert.equal(loads, 0);
+  }
 });
 
 test("clearing status before same-session restart prevents Chief fallback", async (t) => {

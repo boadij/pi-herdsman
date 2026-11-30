@@ -2657,7 +2657,7 @@ test("stale peer publication cannot replace a same-session lifecycle generation"
   }
 });
 
-test("active chief describes authoritative remote ask projection", async () => {
+test("active chief describes authoritative remote ask projection", async (t) => {
   setLeadEnvironment();
   realFs.mkdirSync(join(PI_AGENT_ROOT, "coordinators"), {
     recursive: true,
@@ -2685,24 +2685,18 @@ test("active chief describes authoritative remote ask projection", async () => {
     activeTools: REGISTERED_ROLE_TOOLS.map(({ name }) => name),
     allTools: REGISTERED_ROLE_TOOLS,
   });
-  const originalSetInterval = globalThis.setInterval;
-  const installedIntervals: number[] = [];
-  globalThis.setInterval = ((callback: TimerHandler, delay?: number) => {
-    installedIntervals.push(delay ?? 0);
-    return {} as unknown as ReturnType<typeof setInterval>;
-  }) as unknown as typeof setInterval;
-  const restoreSetInterval = () => {
-    globalThis.setInterval = originalSetInterval;
-  };
+  const activeIntervals = new Map<object, number>();
+  t.mock.method(globalThis, "setInterval", (_callback: TimerHandler, delay: number) => {
+    const timer = {};
+    activeIntervals.set(timer, delay);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearInterval", (timer: object) => activeIntervals.delete(timer));
   registerExtension!(pi.pi as never);
   const context = fakeContext(entries) as any;
   context.ui.notify = () => undefined;
-  try {
-    await pi.events.get("session_start")![0](undefined, context);
-  } finally {
-    restoreSetInterval();
-  }
-  assert.deepEqual(installedIntervals, []);
+  await pi.events.get("session_start")![0](undefined, context);
+  assert.deepEqual([...activeIntervals.values()], [], "headless session has no periodic observer");
   const tool = pi.tools.find((candidate) => candidate.name === "message_staff");
   const inspectTool = pi.tools.find((candidate) => candidate.name === "inspect_staff");
   const transcriptTool = pi.tools.find((candidate) => candidate.name === "read_staff_transcript");
@@ -2825,7 +2819,7 @@ test("active chief describes authoritative remote ask projection", async () => {
   );
   const chiefPrompt = beforeStart?.systemPrompt;
   assert.equal(beforeStart?.message, undefined);
-  assert.deepEqual(installedIntervals, []);
+  assert.deepEqual([...activeIntervals.values()], [], "preflight adds no periodic observer");
   assert.ok(pi.calls.filter(isApiSnapshot).length > snapshotsBeforePreparation);
   const contextCall = [...pi.sentMessageCalls]
     .reverse()
@@ -3680,6 +3674,11 @@ test("an obsolete background supervision refresh cannot publish after chief tran
   let failRefresh = false;
   let blockNextRefresh = false;
   let releaseBlocked!: () => void;
+  let observe: TimerHandler | undefined;
+  t.mock.method(globalThis, "setInterval", (callback: TimerHandler, delay: number) => {
+    if (delay === 10_000) observe = callback;
+    return {};
+  });
   const leadAgent = {
     agent: "pi",
     agent_session: {
@@ -3738,7 +3737,7 @@ test("an obsolete background supervision refresh cannot publish after chief tran
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(entries) as any;
-  context.mode = "rpc";
+  context.hasUI = true;
   context.sessionManager = {
     ...context.sessionManager,
     getSessionId: () => sessionId,
@@ -3757,18 +3756,18 @@ test("an obsolete background supervision refresh cannot publish after chief tran
     assert.deepEqual(call.options, { triggerTurn: false });
     assert.equal((call.message as any).display, false);
     assert.match(String((call.message as any).content), /status="fresh"/);
+    assert.equal(typeof observe, "function");
     blockNextRefresh = true;
-    const command = pi.commandOptions.get("chief");
-    assert.ok(command);
-    const background = command.handler("", context);
+    (observe as () => void)();
     await t.waitFor(() => assert.ok(releaseBlocked, "refresh did not start"));
 
+    // The new generation must not independently acquire a successful baseline.
+    failRefresh = true;
     sessionId = chiefB;
     await sessionStart(undefined, context);
     await pi.commandOptions.get("chief").handler("", context);
-    failRefresh = true;
     releaseBlocked();
-    await background;
+    await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal((await beforeStart())?.message, undefined);
     call = [...pi.sentMessageCalls]
       .reverse()

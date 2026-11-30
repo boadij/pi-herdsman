@@ -5143,6 +5143,11 @@ async function runManagerStartupScenario(
         });
       }
     }
+    if (activeMode && started) {
+      // Already-running Leads have inventory and presence before any staff action.
+      startupObservations = 3;
+      publishChildPresence(childSession);
+    }
     if (mode === "invalid-topology")
       writeProjectAssignment(supervisionRuntime(), {
         version: 2,
