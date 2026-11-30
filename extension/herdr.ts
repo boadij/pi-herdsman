@@ -11,7 +11,7 @@ import {
   statSync,
 } from "node:fs";
 import { createConnection, type Socket } from "node:net";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
@@ -590,6 +590,17 @@ export function sameDirectory(left: string, right: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Compare persisted checkout paths even after the directory has been removed. */
+export function sameAssignmentCheckoutPath(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  return (
+    a === b ||
+    (process.platform === "win32" && toNamespacedPath(a) === toNamespacedPath(b)) ||
+    sameDirectory(a, b)
+  );
 }
 
 /** Resolve an assignment only from its persisted physical checkout provenance. */
@@ -2944,6 +2955,30 @@ export function readPiSessionHeaderIdentity(
     ...(typeof header.cwd === "string" ? { cwd: header.cwd } : {}),
   };
 }
+export function readAssignmentSessionCheckout(assignment: {
+  id: string;
+  piSessionFile?: string;
+}):
+  | { status: "unrecorded" }
+  | { status: "unavailable" }
+  | { status: "conflict" }
+  | { status: "verified"; cwd: string } {
+  const file = assignment.piSessionFile;
+  if (file === undefined) return { status: "unrecorded" };
+  if (!isAbsolute(file)) return { status: "unavailable" };
+  try {
+    if (!statSync(file).isFile()) return { status: "unavailable" };
+    const header = readPiSessionHeaderIdentity(file);
+    if (!header) return { status: "unavailable" };
+    if (header.id !== assignment.id) return { status: "conflict" };
+    if (!header.cwd || !isAbsolute(header.cwd) || header.cwd.includes("\0"))
+      return { status: "unavailable" };
+    return { status: "verified", cwd: resolve(header.cwd) };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
 export function matchesExpectedSession(
   observed: unknown,
   expected: ExpectedSession | undefined,

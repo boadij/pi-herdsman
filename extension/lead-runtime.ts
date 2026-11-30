@@ -110,6 +110,8 @@ import {
   localRepositoryScope,
   sameDirectory,
   sameObservedSessionPath,
+  readAssignmentSessionCheckout,
+  sameAssignmentCheckoutPath,
   resolveAssignmentCheckout,
   verifiedHerdrAgent,
   matchesCoordinatorObservation,
@@ -192,7 +194,7 @@ import {
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, resolve, toNamespacedPath } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
 import { ensureManagerGitRepository, requireNoLiveLegacyManager } from "./manager-git.ts";
 
@@ -215,7 +217,6 @@ type LeadIdentityHost = {
 type LeadTransitionHost = {
   isQuarantinedSession?(): boolean;
   runHerdr: typeof import("./herdr.ts").runHerdr;
-  SessionManager: Pick<typeof import("@earendil-works/pi-coding-agent").SessionManager, "open">;
   processRole: string;
   paneId(): string | undefined;
   getSessionName(): string | undefined;
@@ -606,7 +607,6 @@ type LeadInboxBaseHost = {
 };
 
 type LeadInboxHost = LeadInboxBaseHost & {
-  SessionManager: Pick<typeof import("@earendil-works/pi-coding-agent").SessionManager, "open">;
   projectAssignmentInstruction(assignment: Pick<ProjectAssignment, "text">): string;
   leadRuntime: LeadRuntimeState;
   leadInstanceId(): string;
@@ -710,7 +710,6 @@ type LeadSupervisionHost = {
   readLeadCoordinationState: typeof import("./supervision.ts").readLeadCoordinationState;
   remoteChiefAgent: ReturnType<typeof createLeadIdentityRuntime>["remoteChiefAgent"];
   runHerdr: typeof runHerdr;
-  SessionManager: Pick<typeof import("@earendil-works/pi-coding-agent").SessionManager, "open">;
   sameChiefDescriptor: typeof import("./supervision.ts").sameChiefDescriptor;
   sameManagerDescriptor: typeof import("./supervision.ts").sameManagerDescriptor;
   state: LeadRuntimeState;
@@ -2373,7 +2372,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const supervisionUiRuntime = createLeadSupervisionRuntime({
     ...options.supervisionHost,
-    SessionManager: options.projectHost.SessionManager,
     build: options.build,
     state: leadRuntime,
     activeRole: () => activeLeadRole(leadRuntime),
@@ -2929,7 +2927,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ...options.inboxHost,
     executionDeliveryBlocked: () =>
       transitionBlocksDelivery() || !!options.inboxHost.executionDeliveryBlocked?.(),
-    SessionManager: options.projectHost.SessionManager,
     projectAssignmentInstruction,
     leadRuntime,
     leadInstanceId: () => leadRuntime.instanceId,
@@ -3978,16 +3975,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           (assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME) !== assignedLeadDefinitionName
         )
           throw new Error("Project assignment conflicts with permanent session identity");
-        let expectedCheckout = assignment.checkoutPath;
-        if (!expectedCheckout) {
-          if (!assignment.piSessionFile)
-            throw new Error("Managed Lead checkout provenance is unavailable");
-          const saved = projectHost.SessionManager.open(assignment.piSessionFile);
-          if (saved.getSessionId() !== identity.sessionId)
-            throw new Error("Managed Lead session provenance does not match assignment");
-          expectedCheckout = saved.getCwd();
-          if (!expectedCheckout || !isAbsolute(expectedCheckout))
-            throw new Error("Managed Lead checkout provenance is unavailable");
+        const saved = readAssignmentSessionCheckout(assignment);
+        if (saved.status === "conflict")
+          throw new Error("Managed Lead session provenance does not match assignment");
+        const sessionCwd = saved.status === "verified" ? saved.cwd : undefined;
+        const expectedCheckout = assignment.checkoutPath ?? sessionCwd;
+        if (!expectedCheckout) throw new Error("Managed Lead checkout provenance is unavailable");
+        if (sessionCwd && !sameDirectory(sessionCwd, expectedCheckout))
+          throw new Error("Managed Lead session provenance does not match assignment");
+        if (!assignment.checkoutPath) {
           const common = await pi.exec(
             "git",
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -4027,17 +4023,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           );
           if (sessionKind !== identity || ctx.sessionManager.getSessionId() !== identity.sessionId)
             throw new Error("Session changed while verifying retirement");
-          let checkoutPath = pendingRecord?.checkoutPath;
-          if (!checkoutPath && pendingRecord?.piSessionFile) {
-            try {
-              const saved = roleHost.SessionManager.open(pendingRecord.piSessionFile);
-              if (saved.getSessionId() === identity.sessionId) checkoutPath = saved.getCwd();
-            } catch {
-              // Without exact session provenance retirement remains uncertain.
-            }
-          }
+          const saved = readAssignmentSessionCheckout(pendingRecord);
+          const recorded = pendingRecord.checkoutPath;
+          const sessionCwd = saved.status === "verified" ? saved.cwd : undefined;
+          const checkoutPath =
+            saved.status === "conflict" ||
+            (recorded && sessionCwd && !sameAssignmentCheckoutPath(recorded, sessionCwd))
+              ? undefined
+              : (recorded ?? sessionCwd);
           const checkoutAbsent =
             typeof checkoutPath === "string" &&
+            isAbsolute(checkoutPath) &&
             topology?.source?.repo_key === identity.repoKey &&
             Array.isArray(topology.worktrees) &&
             !topology.worktrees.some(
@@ -5157,18 +5153,19 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         );
       const assignments = host.listProjectAssignments(host.supervisionRuntime(), group.repoKey);
       const placements = new Map<string, ReturnType<typeof resolveAssignmentCheckout>>();
+      const incompleteSessions = new Map<string, "conflict" | "unknown">();
       for (const assignment of assignments) {
-        let sessionCwd: string | undefined;
-        if (assignment.piSessionFile) {
-          try {
-            const saved = host.SessionManager.open(assignment.piSessionFile);
-            if (saved.getSessionId() === assignment.id) sessionCwd = saved.getCwd();
-          } catch {
-            // Missing exact-session provenance remains unknown; branch is not identity.
-          }
-        }
-        const placement = resolveAssignmentCheckout(assignment, topology.worktrees, sessionCwd);
-        placements.set(assignment.id, placement);
+        const saved = readAssignmentSessionCheckout(assignment);
+        if (saved.status === "conflict") incompleteSessions.set(assignment.id, "conflict");
+        if (saved.status === "unavailable") incompleteSessions.set(assignment.id, "unknown");
+        placements.set(
+          assignment.id,
+          resolveAssignmentCheckout(
+            assignment,
+            topology.worktrees,
+            saved.status === "verified" ? saved.cwd : undefined,
+          ),
+        );
       }
       const conflictingAssignments = new Set<string>();
       for (let i = 0; i < assignments.length; i++) {
@@ -5192,6 +5189,17 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           status: "conflict",
           reason: "multiple assignments claim the same checkout",
         });
+      // Recorded paths still participate in duplicate detection before projection.
+      for (const [id, status] of incompleteSessions) {
+        if (placements.get(id)?.status === "conflict") continue;
+        placements.set(id, {
+          status,
+          reason:
+            status === "conflict"
+              ? "session identity conflicts with assignment"
+              : "session provenance unavailable",
+        });
+      }
       const openWorkspaces = topology.worktrees.flatMap((worktree: any) =>
         typeof worktree?.open_workspace_id === "string" && worktree.open_workspace_id
           ? [
@@ -8366,17 +8374,14 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       );
       managerDiagnostic("project_assignment_live_lead_complete");
       if (live.length !== 1) return projectAssignmentAuthorized(false, "live_lead_mismatch");
-      let savedSessionCwd: string | undefined;
+      const saved = readAssignmentSessionCheckout(assignment);
+      if (saved.status === "conflict")
+        return projectAssignmentAuthorized(false, "session_provenance_mismatch");
+      const savedSessionCwd = saved.status === "verified" ? saved.cwd : undefined;
       if (!assignment.checkoutPath) {
-        if (!assignment.piSessionFile)
+        if (!savedSessionCwd)
           return projectAssignmentAuthorized(false, "session_provenance_unavailable");
         try {
-          const saved = host.SessionManager.open(assignment.piSessionFile);
-          if (saved.getSessionId() !== assignment.id)
-            return projectAssignmentAuthorized(false, "session_provenance_mismatch");
-          savedSessionCwd = saved.getCwd();
-          if (!savedSessionCwd || !isAbsolute(savedSessionCwd))
-            return projectAssignmentAuthorized(false, "session_provenance_unavailable");
           const common = await pi.exec(
             "git",
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -10166,7 +10171,12 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     const manager = await currentManager(ctx);
     if (!manager || manager.repoKey !== repoKey || manager.workspaceId !== primaryWorkspaceId)
       return;
-    const assignments = listProjectAssignments(host.supervisionRuntime(), repoKey);
+    const assignments = listProjectAssignments(host.supervisionRuntime(), repoKey).filter(
+      (assignment) =>
+        (!onlyBranch || assignment.branch === onlyBranch) &&
+        (!expectedAssignmentId || assignment.id === expectedAssignmentId),
+    );
+    if (!assignments.length) return;
     const initialInventory = await gitWorktreeInventory(
       ctx,
       repoKey,
@@ -10175,35 +10185,21 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       knownScope,
     );
     if (!initialInventory) return;
-    const knownSessionCheckoutPath = (assignment: ProjectAssignment): string | undefined => {
-      if (!assignment.piSessionFile) return undefined;
-      try {
-        const session = host.SessionManager.open(assignment.piSessionFile);
-        if (session.getSessionId() !== assignment.id) return undefined;
-        return resolve(session.getCwd());
-      } catch {
-        return undefined;
-      }
-    };
     const checkoutProvenance = (assignment: ProjectAssignment) => {
       const recorded = assignment.checkoutPath ? resolve(assignment.checkoutPath) : undefined;
-      const session = knownSessionCheckoutPath(assignment);
+      const saved = readAssignmentSessionCheckout(assignment);
+      const session = saved.status === "verified" ? saved.cwd : undefined;
       return {
         path: recorded ?? session,
+        unavailable: saved.status === "unavailable" && !recorded,
         conflicting:
-          !!recorded &&
-          !!session &&
-          recorded !== session &&
-          !(
-            process.platform === "win32" && toNamespacedPath(recorded) === toNamespacedPath(session)
-          ) &&
-          !sameDirectory(recorded, session),
+          saved.status === "conflict" ||
+          (!!recorded && !!session && !sameAssignmentCheckoutPath(recorded, session)),
       };
     };
     const checkoutMaySurvive = (
-      assignment: ProjectAssignment,
       inventory: NonNullable<typeof initialInventory>,
-      checkoutPath = checkoutProvenance(assignment).path,
+      checkoutPath: string | undefined,
     ): boolean => {
       if (checkoutPath)
         return (
@@ -10222,11 +10218,6 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       );
     };
     for (const observed of assignments) {
-      if (
-        (onlyBranch && observed.branch !== onlyBranch) ||
-        (expectedAssignmentId && observed.id !== expectedAssignmentId)
-      )
-        continue;
       const observedProvenance = checkoutProvenance(observed);
       if (observedProvenance.conflicting) {
         host.appendDurableError(
@@ -10237,7 +10228,11 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         );
         continue;
       }
-      if (checkoutMaySurvive(observed, initialInventory, observedProvenance.path)) continue;
+      if (
+        observedProvenance.unavailable ||
+        checkoutMaySurvive(initialInventory, observedProvenance.path)
+      )
+        continue;
       const retireIfAbsent = async () => {
         const latestManager = await currentManager(ctx);
         if (!latestManager || !host.sameManagerDescriptor(latestManager, manager)) return;
@@ -10266,7 +10261,8 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
           const currentProvenance = checkoutProvenance(current);
           if (
             currentProvenance.conflicting ||
-            checkoutMaySurvive(current, inventory, currentProvenance.path)
+            currentProvenance.unavailable ||
+            checkoutMaySurvive(inventory, currentProvenance.path)
           )
             return;
           removeProjectAssignmentState(current, ctx);

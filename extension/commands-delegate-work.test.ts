@@ -597,6 +597,7 @@ async function managerDelegateAssignmentTest(
           JSON.stringify({
             type: "session",
             id: childSession,
+            cwd: realFs.realpathSync.native(childCwd),
           }),
         );
         nativeSessions.set(childSessionPath(), {
