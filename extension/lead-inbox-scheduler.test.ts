@@ -118,14 +118,27 @@ const flush = async () => {
   for (let i = 0; i < 12; i++) await Promise.resolve();
 };
 
-test("scheduled peer inbox drains without valid presence", async (t) => {
+test("scheduled peer inbox drains independently of lazy presence diagnostics", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const previousSocket = process.env.HERDR_SOCKET_PATH;
   process.env.HERDR_SOCKET_PATH = "/unused-scheduler-test-socket";
 
   try {
-    for (const valid of [false, true]) {
+    for (const { enabled, exhausted, valid } of [
+      { enabled: false, exhausted: false, valid: false },
+      { enabled: true, exhausted: true, valid: true },
+      { enabled: true, exhausted: false, valid: false },
+      { enabled: true, exhausted: false, valid: true },
+    ]) {
       let peerDrains = 0;
+      let presenceChecks = 0;
+      let candidateScans = 0;
+      const emitted = new Map<string, Record<string, unknown>>();
+      const managerDiagnosticEnabled = (event: string) =>
+        enabled &&
+        !exhausted &&
+        !emitted.has(event) &&
+        (event === "inbox_peer_presence" || event === "inbox_candidates");
       const peerRuntime = {};
       const context = fakeContext();
       const runtime = createLeadInboxRuntime({
@@ -139,14 +152,22 @@ test("scheduled peer inbox drains without valid presence", async (t) => {
         supervisionRuntime: () => ({}),
         peerRuntime: () => peerRuntime,
         pi: {},
-        managerDiagnostic: () => {},
-        managerDiagnosticEvents: new Set(),
-        listChiefMessagePaths: () => [],
+        managerDiagnostic: (event: string, details: Record<string, unknown>) => {
+          if (managerDiagnosticEnabled(event)) emitted.set(event, details);
+        },
+        managerDiagnosticEnabled,
+        listChiefMessagePaths: () => {
+          candidateScans++;
+          return [];
+        },
         drainCoordinationInbox: async (options: { runtime: unknown }) => {
           if (options.runtime === peerRuntime) peerDrains++;
           return 0;
         },
-        currentPeerPresenceValid: async () => valid,
+        currentPeerPresenceValid: async () => {
+          presenceChecks++;
+          return valid;
+        },
         drainProjectMessages: async () => 0,
       } as any);
 
@@ -154,9 +175,19 @@ test("scheduled peer inbox drains without valid presence", async (t) => {
         runtime.beginSession();
         runtime.start(context as any);
         await flush();
+        const expectedChecks = enabled && !exhausted ? 1 : 0;
+        assert.equal(peerDrains, 1);
+        assert.equal(presenceChecks, expectedChecks);
+        assert.equal(candidateScans, expectedChecks);
+        assert.deepEqual(
+          emitted.get("inbox_peer_presence"),
+          expectedChecks ? { reason: valid ? "pass" : "missing" } : undefined,
+        );
         t.mock.timers.tick(500);
         await flush();
         assert.equal(peerDrains, 2);
+        assert.equal(presenceChecks, expectedChecks);
+        assert.equal(candidateScans, expectedChecks);
       } finally {
         runtime.beginShutdown();
         runtime.shutdown();
@@ -276,7 +307,7 @@ test("recipient boundary drains preserve steering eligibility and disable extra 
     pi: {},
     coordinationHealthy: () => true,
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async (options: any) => {
       if (options.runtime === peerRuntime) captured = options;
@@ -338,7 +369,7 @@ test("busy polling preserves safe supervisor and peer boundary delivery", async 
     pi: {},
     coordinationHealthy: () => true,
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async (options: any) => {
       const candidates =
@@ -389,6 +420,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
   const peerInboxRuntime = {};
   const sent: unknown[] = [];
   let peerOptions: any;
+  let presenceChecks = 0;
   const runtime = createLeadInboxRuntime({
     leadRuntime: {
       chiefMode: "inactive",
@@ -404,7 +436,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
     pi: { sendMessage: (message: unknown) => sent.push(message) },
     coordinationHealthy: () => true,
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async (options: any) => {
       if (options.runtime === peerInboxRuntime) peerOptions = options;
@@ -413,7 +445,10 @@ test("peer send boundary rejects unavailable local presence", async () => {
     authorizePeerRecord: async () => true,
     livePeerLead: async () => ({ piSessionId: "recipient", role: "manager" }),
     peerContext: async () => ({ role: "manager" }),
-    currentPeerPresenceValid: async () => false,
+    currentPeerPresenceValid: async () => {
+      presenceChecks++;
+      return false;
+    },
     drainProjectMessages: async () => 0,
   } as any);
 
@@ -422,6 +457,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
     runtime.start(context as any);
     await flush();
     assert.ok(peerOptions, "peer inbox options were passed to the drain");
+    assert.equal(presenceChecks, 0);
     await assert.rejects(
       peerOptions.sendMessage(
         "queued peer",
@@ -436,6 +472,7 @@ test("peer send boundary rejects unavailable local presence", async () => {
       ),
       /Peer presence is unavailable before delivery/,
     );
+    assert.equal(presenceChecks, 1);
     assert.deepEqual(sent, []);
   } finally {
     runtime.beginShutdown();
@@ -464,7 +501,7 @@ test("ordinary Lead peer reconciliation starts automatically", async (t) => {
     peerRuntime: () => ({}),
     pi: {},
     managerDiagnostic: () => {},
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async () => 0,
     currentPeerPresenceValid: async () => false,
@@ -513,7 +550,7 @@ test("Manager peer reconciliation is automatic, fixed-cadence, and single-flight
     peerRuntime: () => ({}),
     pi: {},
     managerDiagnostic: (...args: unknown[]) => diagnostics.push(args),
-    managerDiagnosticEvents: new Set(),
+    managerDiagnosticEnabled: () => false,
     listChiefMessagePaths: () => [],
     drainCoordinationInbox: async () => 0,
     currentPeerPresenceValid: async () => false,
