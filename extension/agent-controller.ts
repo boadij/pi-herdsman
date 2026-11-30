@@ -515,7 +515,7 @@ export function createAgentStatusRuntime() {
       return;
     }
     statusInFlight = true;
-    refreshWidgetConfig(ctx);
+    if (ctx.mode === "tui" && ctx.hasUI) refreshWidgetConfig(ctx);
     try {
       const snapshot = await configured.loadSnapshot(ctx);
       if (generation !== statusGeneration || ctx !== statusContext) return;
@@ -572,7 +572,7 @@ export function createAgentStatusRuntime() {
   // not reported as new, so starting the watcher also requests one catch-up
   // refresh.
   const syncNewAgentWatch = (ctx: ExtensionContext, generation: number): void => {
-    if (!presentedStatus.agents.length || !statusTimer) {
+    if (ctx.mode !== "tui" || !ctx.hasUI || !presentedStatus.agents.length || !statusTimer) {
       stopNewAgentWatch?.();
       stopNewAgentWatch = undefined;
       return;
@@ -623,8 +623,8 @@ export function createAgentStatusRuntime() {
     getSnapshot: () => presentedStatus,
     invalidateWidget: () => statusWidget?.invalidate(),
     isWidgetActive: () => !!statusWidget,
-    startObserver: (ctx: ExtensionContext, onChange: () => void) => {
-      if (ctx.mode !== "tui" || !ctx.hasUI) return;
+    startObserver: (ctx: ExtensionContext, onChange: () => void, observeWithoutUI = false) => {
+      if (!observeWithoutUI && (ctx.mode !== "tui" || !ctx.hasUI)) return;
       const primed = statusPrimed && ctx === statusContext;
       const generation =
         ctx === statusContext && requestActive ? statusGeneration : ++statusGeneration;
@@ -1946,12 +1946,14 @@ export type VerifiedRootOwner = {
   role: "lead" | "manager" | "chief";
 };
 
+export type AgentBreadcrumbSnapshot = {
+  agents: Pick<ManagedAgentSnapshot, "state" | "agentDefinition">[];
+  mailboxes: { state: ManagedAgentState }[];
+  rootOwners: VerifiedRootOwner[];
+};
+
 export function statusBreadcrumb(
-  snapshot: {
-    agents: ManagedAgentSnapshot[];
-    mailboxes: { state: ManagedAgentState }[];
-    rootOwners: VerifiedRootOwner[];
-  },
+  snapshot: AgentBreadcrumbSnapshot,
   candidate: ManagedAgentState | undefined,
   identity: { definition?: string; label?: string },
   sameIdentity: (left: ManagedAgentState, right: ManagedAgentState) => boolean,
@@ -3970,6 +3972,78 @@ export type AgentSnapshotDependencies = {
   staleAfterMs: number;
 };
 
+export type ManagedAgentObservation = {
+  inventory: HerdrSessionSnapshot;
+  mailboxes: ReturnType<typeof scanAgentStates>["states"];
+  stateIssues: ReturnType<typeof scanAgentStates>["issues"];
+};
+
+type ManagedAgentProjectionOptions = {
+  proveRoot?: boolean;
+  allWorkspaces?: boolean;
+  // Supply whole workspaces so pending child work remains visible to its parent.
+  mailboxes?: ManagedAgentObservation["mailboxes"];
+  allowTranscriptDefinitionFallback?: boolean;
+};
+
+function agentWorkspaceId(ctx: ExtensionContext): string {
+  return process.env.HERDR_WORKSPACE_ID ?? ctx.cwd;
+}
+
+export async function observeManagedAgents(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+  suppliedInventory?: HerdrSessionSnapshot,
+): Promise<ManagedAgentObservation> {
+  const inventory = suppliedInventory ?? (await herdrSessionSnapshot(pi, ctx, signal));
+  const { states: mailboxes, issues: stateIssues } = scanAgentStates();
+  return { inventory, mailboxes, stateIssues };
+}
+
+export async function managedAgentIdentitySnapshot(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  dependencies: AgentSnapshotDependencies,
+  signal?: AbortSignal,
+): Promise<AgentBreadcrumbSnapshot> {
+  const { inventory, mailboxes: allMailboxes } = await observeManagedAgents(pi, ctx, signal);
+  const workspaceId = agentWorkspaceId(ctx);
+  const mailboxes = allMailboxes.filter(({ state }) => state.workspaceId === workspaceId);
+  const agents = mailboxes.map(({ state }) => {
+    let agentDefinition = "unknown";
+    try {
+      const cached =
+        state.agentDefinition === undefined
+          ? dependencies.runtimeForLabel(state.agentLabel)
+          : undefined;
+      const presence = cached ? managedAgentPresence(state, inventory) : undefined;
+      agentDefinition = agentDefinitionForRuntime(
+        presence?.kind === "live" ? presence.agent : undefined,
+        state,
+        cached,
+        false,
+      );
+    } catch {
+      // Invalid identity evidence must remain unknown.
+    }
+    return { state, agentDefinition };
+  });
+  const managedSessions = new Set(allMailboxes.map(({ state }) => state.piSessionId));
+  const rootCandidates = mailboxes.filter(
+    ({ state }) => !managedSessions.has(state.ownerSessionId),
+  );
+  let rootOwners: VerifiedRootOwner[] = [];
+  if (rootCandidates.length) {
+    try {
+      rootOwners = dependencies.readRootOwners(inventory, rootCandidates, workspaceId);
+    } catch {
+      // Missing root evidence must remain an unknown breadcrumb.
+    }
+  }
+  return { agents, mailboxes, rootOwners };
+}
+
 export async function managedAgentSnapshots(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -3980,12 +4054,30 @@ export async function managedAgentSnapshots(
   suppliedInventory?: HerdrSessionSnapshot,
   allowTranscriptDefinitionFallback = true,
 ): Promise<ManagedAgentSnapshotCollection> {
-  const inventory = suppliedInventory ?? (await herdrSessionSnapshot(pi, ctx, signal));
-  const currentWorkspaceId = process.env.HERDR_WORKSPACE_ID ?? ctx.cwd;
-  const { states: allMailboxes, issues: stateIssues } = scanAgentStates();
-  const mailboxes = allWorkspaces
-    ? allMailboxes
-    : allMailboxes.filter(({ state }) => state.workspaceId === currentWorkspaceId);
+  const observation = await observeManagedAgents(pi, ctx, signal, suppliedInventory);
+  return projectManagedAgentSnapshots(pi, ctx, dependencies, observation, signal, {
+    proveRoot,
+    allWorkspaces,
+    allowTranscriptDefinitionFallback,
+  });
+}
+
+export async function projectManagedAgentSnapshots(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  dependencies: AgentSnapshotDependencies,
+  observation: ManagedAgentObservation,
+  signal?: AbortSignal,
+  options: ManagedAgentProjectionOptions = {},
+): Promise<ManagedAgentSnapshotCollection> {
+  const { inventory, mailboxes: allMailboxes, stateIssues } = observation;
+  const currentWorkspaceId = agentWorkspaceId(ctx);
+  const mailboxes =
+    options.mailboxes ??
+    (options.allWorkspaces
+      ? allMailboxes
+      : allMailboxes.filter(({ state }) => state.workspaceId === currentWorkspaceId));
+  const { proveRoot = false, allowTranscriptDefinitionFallback = true } = options;
   const pendingOwners = new Set<string>();
   const completedResultsPending = mailboxes.map(({ path, state }) => {
     let pending = false;
@@ -4136,6 +4228,34 @@ export async function managedAgentSnapshots(
     stateIssues,
     liveAgents: inventory.agents,
     rootOwners,
+  };
+}
+
+export function assembleManagedAgentSnapshots(
+  observation: ManagedAgentObservation,
+  ...projections: ManagedAgentSnapshotCollection[]
+): ManagedAgentSnapshotCollection {
+  const projected = new Map<ManagedAgentObservation["mailboxes"][number], ManagedAgentSnapshot>();
+  for (const { agents, mailboxes } of projections) {
+    for (const [index, mailbox] of mailboxes.entries()) {
+      const agent = agents[index];
+      if (agent?.state !== mailbox.state || projected.has(mailbox))
+        throw new Error("Invalid managed Agent projection");
+      projected.set(mailbox, agent);
+    }
+  }
+  const agents = observation.mailboxes.map((mailbox) => {
+    const agent = projected.get(mailbox);
+    if (!agent) throw new Error("Incomplete managed Agent projection");
+    return agent;
+  });
+  if (projected.size !== agents.length) throw new Error("Unexpected managed Agent projection");
+  return {
+    agents,
+    mailboxes: observation.mailboxes,
+    stateIssues: observation.stateIssues,
+    liveAgents: observation.inventory.agents,
+    rootOwners: projections.flatMap(({ rootOwners }) => rootOwners),
   };
 }
 
@@ -4484,6 +4604,29 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       for (const release of releases.reverse()) release();
     }
   };
+  const snapshotDependencies: AgentSnapshotDependencies = {
+    ...options.snapshotDependencies,
+    runtimeForLabel: (label) => runtimes.get(label),
+  };
+  const observe = (
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+    suppliedInventory?: HerdrSessionSnapshot,
+  ) => observeManagedAgents(pi, ctx, signal, suppliedInventory);
+  const project = (
+    ctx: ExtensionContext,
+    observation: ManagedAgentObservation,
+    signal?: AbortSignal,
+    projectionOptions?: ManagedAgentProjectionOptions,
+  ) =>
+    projectManagedAgentSnapshots(
+      pi,
+      ctx,
+      snapshotDependencies,
+      observation,
+      signal,
+      projectionOptions,
+    );
   const snapshot = (
     context: ExtensionContext,
     signal?: AbortSignal,
@@ -4495,10 +4638,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     managedAgentSnapshots(
       pi,
       context,
-      {
-        ...options.snapshotDependencies,
-        runtimeForLabel: (label) => runtimes.get(label),
-      },
+      snapshotDependencies,
       signal,
       proveRoot,
       allWorkspaces,
@@ -10047,14 +10187,28 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   ): Promise<void> => {
     if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
     const ownerSessionId = ctx.sessionManager.getSessionId();
-    const snapshot = await snapshots(ctx, signal, false, false);
+    const { states: mailboxes, issues: stateIssues } = scanAgentStates();
+    const workspaceId = agentWorkspaceId(ctx);
+    const unresolvedMailboxState = options.scope?.kind === "root" && stateIssues.length > 0;
+    if (
+      !unresolvedMailboxState &&
+      !mailboxes.some(
+        ({ state }) => state.workspaceId === workspaceId && state.ownerSessionId === ownerSessionId,
+      )
+    ) {
+      attentionReminders.clear();
+      return;
+    }
+    const inventory = await herdrSessionSnapshot(pi, ctx, signal);
+    if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
+    const snapshot = await project(ctx, { inventory, mailboxes, stateIssues }, signal, {
+      allowTranscriptDefinitionFallback: false,
+    });
     if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
     const view: ManagedAgentSnapshotView = {
       ...snapshot,
       visible: visibleAgentSnapshots(snapshot, options.scope, ownerSessionId),
     };
-    const unresolvedMailboxState =
-      options.scope?.kind === "root" && snapshot.stateIssues.length > 0;
     const now = Date.now();
     const ownedRuns = new Set(
       snapshot.agents
@@ -10751,6 +10905,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   });
   return {
     listAgentStates,
+    observeManagedAgents: observe,
+    projectManagedAgentSnapshots: project,
     managedAgentSnapshots: snapshot,
     agentSnapshotView: snapshotView,
     listedAgentRecord: listRecord,

@@ -10,6 +10,7 @@ import type { TestContext } from "node:test";
 import { Value } from "typebox/value";
 import type {
   BeforeAgentStartEvent,
+  ExtensionContext,
   BuildSystemPromptOptions,
   InputEventResult,
   NormalizedBuildSystemPromptOptions,
@@ -252,6 +253,36 @@ test("Agent status observer publishes freshness and invalidates old refreshes", 
   runtime.start(ctx);
   assert.equal(typeof widgets.at(-1), "function");
   runtime.shutdown();
+});
+
+test("Agent status observer can opt into headless refresh without watching descendants", async (t) => {
+  const { createAgentStatusRuntime } = await import("./agent-controller.ts");
+  const runtime = createAgentStatusRuntime();
+  t.after(() => runtime.shutdown());
+  const ctx = { mode: "rpc", hasUI: false } as ExtensionContext;
+  let loads = 0;
+  runtime.configure({
+    loadSnapshot: async () => {
+      loads++;
+      return {
+        agents: [{ label: "scout", definition: "scout", state: "working" }],
+        stale: false,
+        unavailable: false,
+      };
+    },
+    pendingStartEntries: () => [],
+    hasPendingStart: () => false,
+    clearPendingStart: () => false,
+    runtimeForLabel: () => undefined,
+    ownToolsSnapshot: () => ({}),
+  });
+  runtime.startObserver(ctx, () => {});
+  assert.equal(loads, 0);
+  runtime.startObserver(ctx, () => {}, true);
+  await t.waitFor(() => assert.equal(runtime.getSnapshot().unavailable, false));
+  assert.equal(loads, 1, "no descendant watcher catch-up refresh in headless mode");
+  runtime.requestRefresh();
+  assert.equal(loads, 2);
 });
 
 test("clearing status before same-session restart prevents Chief fallback", async (t) => {

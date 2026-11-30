@@ -129,16 +129,20 @@ import {
   ownedAssignmentChildren,
   resolveAssignmentSession,
   resolveSavedSessionModelSelection,
+  assembleManagedAgentSnapshots,
   buildAgentStatusSnapshot,
   createAgentStatusRuntime,
   observeLocalHeaderActivity,
+  visibleAgentSnapshots,
   type AgentControllerOptions,
   type AgentStatusSnapshotHost,
   type PendingStart,
   type ControllerScope,
   type RootDelegationPolicy,
   type RootDelegationGeneration,
+  type ManagedAgentObservation,
   type ManagedAgentSnapshotCollection,
+  type ManagedAgentSnapshotView,
 } from "./agent-controller.ts";
 import type {
   ExpectedSession,
@@ -2384,20 +2388,23 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         return !!file?.isFile() && file.size > 0;
       }),
   });
+  let combinedStatusContext: ExtensionContext | undefined;
   const writeProjectAssignment = (
     ...args: Parameters<typeof options.projectHost.writeProjectAssignment>
   ) => {
     options.projectHost.writeProjectAssignment(...args);
-    supervisionUiRuntime.requestRefresh();
+    if (combinedStatusContext) statusRuntime.requestRefresh();
   };
   const retireProjectAssignment = (
     ...args: Parameters<typeof options.roleTransitionHost.retireProjectAssignment>
   ) => {
     const retired = options.roleTransitionHost.retireProjectAssignment(...args);
-    supervisionUiRuntime.requestRefresh();
+    if (combinedStatusContext) statusRuntime.requestRefresh();
     return retired;
   };
   const clearSupervisionUI = (removeWidget = true): void => {
+    if (combinedStatusContext) statusRuntime.clear();
+    combinedStatusContext = undefined;
     supervisionUiRuntime.stopPeriodic();
     if (removeWidget && leadRuntime.leadContext)
       supervisionUiRuntime.removeWidget(leadRuntime.leadContext);
@@ -2405,22 +2412,23 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const startSupervisionUI = (ctx: ExtensionContext): void => {
     statusRuntime.clear();
     clearSupervisionUI();
+    combinedStatusContext = ctx;
     supervisionUiRuntime.startPeriodic(ctx);
-    if (ctx.mode !== "tui" || !ctx.hasUI) return;
-    try {
-      supervisionUiRuntime.registerWidget(
-        ctx,
-        activeLeadRole(leadRuntime) === "manager" ? "manager" : "chief",
-        {
-          getSnapshot: () => statusRuntime.getSnapshot(),
-          onFocus: (intent, isCurrent) => focusTarget(ctx, intent, isCurrent),
-        },
-      );
-      statusRuntime.startObserver(ctx, () => supervisionUiRuntime.invalidateWidget());
-    } catch {
-      return;
+    if (ctx.mode === "tui" && ctx.hasUI) {
+      try {
+        supervisionUiRuntime.registerWidget(
+          ctx,
+          activeLeadRole(leadRuntime) === "manager" ? "manager" : "chief",
+          {
+            getSnapshot: () => statusRuntime.getSnapshot(),
+            onFocus: (intent, isCurrent) => focusTarget(ctx, intent, isCurrent),
+          },
+        );
+      } catch {
+        // Rendering is optional; observation and reconciliation must continue.
+      }
     }
-    void supervisionUiRuntime.refresh(ctx);
+    statusRuntime.startObserver(ctx, () => supervisionUiRuntime.invalidateWidget(), true);
   };
   let inboxRuntime: ReturnType<typeof createLeadInboxRuntime>;
   const managerDiagnosticEvents = new Set<string>();
@@ -3176,7 +3184,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     build: options.build,
     onChanged: () => {
       statusRuntime.requestRefresh();
-      supervisionUiRuntime.requestRefresh();
       roleTransitions?.reconcileRoleTools();
     },
     onWorkChanged: (ctx: ExtensionContext) => herdRunRuntime?.maybeFinish(ctx),
@@ -3225,6 +3232,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ctx: ExtensionContext,
     signal = controller.sessionSignal(),
     allowTranscriptDefinitionFallback = true,
+    suppliedView?: ManagedAgentSnapshotView,
   ): Promise<StatusSnapshot> => {
     const isLead = roleTransitions && activeLeadRole(leadRuntime) === "lead";
     let assignmentVerified = false;
@@ -3267,13 +3275,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         }
       }
     }
-    const view = await controller.agentSnapshotView(
-      ctx,
-      { kind: "root" },
-      signal,
-      true,
-      allowTranscriptDefinitionFallback,
-    );
+    const view =
+      suppliedView ??
+      (await controller.agentSnapshotView(
+        ctx,
+        { kind: "root" },
+        signal,
+        true,
+        allowTranscriptDefinitionFallback,
+      ));
     if (
       isLead &&
       process.env.HERDR_WORKSPACE_ID &&
@@ -3571,6 +3581,48 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     });
     leadGitSampling = sampling;
   };
+  const observeStatus = async (ctx: ExtensionContext): Promise<StatusSnapshot> => {
+    const signal = controller.sessionSignal();
+    if (combinedStatusContext !== ctx) return loadStatusSnapshot(ctx, signal, false);
+
+    const current = supervisionUiRuntime.captureRefresh(ctx);
+    const sessionId = ctx.sessionManager.getSessionId();
+    const isCurrent = () => current() && !signal?.aborted;
+    const isCurrentObservation = supervisionUiRuntime.captureObservation(isCurrent);
+    let observation: ManagedAgentObservation;
+    let local: ManagedAgentSnapshotCollection;
+    try {
+      observation = await controller.observeManagedAgents(ctx, signal);
+      if (!isCurrent()) throw new Error("Supervision observation is obsolete");
+      local = await controller.projectManagedAgentSnapshots(ctx, observation, signal, {
+        proveRoot: true,
+        allowTranscriptDefinitionFallback: false,
+      });
+    } catch (error) {
+      if (isCurrent()) void supervisionUiRuntime.refreshObserved(ctx, isCurrentObservation);
+      throw error;
+    }
+    if (!isCurrent()) throw new Error("Supervision observation is obsolete");
+    void supervisionUiRuntime.refreshObserved(ctx, isCurrentObservation, {
+      inventory: observation.inventory,
+      projectAgents: async () => {
+        const localMailboxes = new Set(local.mailboxes);
+        const mailboxes = observation.mailboxes.filter((mailbox) => !localMailboxes.has(mailbox));
+        if (!mailboxes.length) return assembleManagedAgentSnapshots(observation, local);
+        const elsewhere = await controller.projectManagedAgentSnapshots(ctx, observation, signal, {
+          mailboxes,
+          allowTranscriptDefinitionFallback: false,
+        });
+        return assembleManagedAgentSnapshots(observation, local, elsewhere);
+      },
+    });
+    const status = await loadStatusSnapshot(ctx, signal, false, {
+      ...local,
+      visible: visibleAgentSnapshots(local, { kind: "root" }, sessionId),
+    });
+    if (!isCurrent()) throw new Error("Supervision observation is obsolete");
+    return status;
+  };
   statusRuntime.configure({
     getLocalActivity: (ctx) => getLocalActivity(ctx),
     ...options.statusSnapshotHost,
@@ -3578,8 +3630,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     hasPendingStart: (label: string) => controller.hasPendingStart(label),
     clearPendingStart: (label: string, expected: PendingStart) =>
       controller.clearPendingStart(label, expected),
-    loadSnapshot: (ctx: ExtensionContext) =>
-      loadStatusSnapshot(ctx, controller.sessionSignal(), false),
+    loadSnapshot: observeStatus,
     runtimeForLabel: (label: string) => controller.runtimeForLabel(label),
     focusTarget,
     getGitSummary: () => {
@@ -5951,7 +6002,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
   let known = false;
   let generationId: string | undefined;
   let stale = false;
-  let timer: ReturnType<typeof setInterval> | undefined;
   let redrawTimer: ReturnType<typeof setInterval> | undefined;
   let animationTimer: ReturnType<typeof setInterval> | undefined;
   let animationFrame = 0;
@@ -5963,7 +6013,33 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     | undefined;
   let uiContext: ExtensionContext | undefined;
   let inFlight: Promise<void> | undefined;
-  let pending: { ctx: ExtensionContext; inventory?: HerdrSessionSnapshot } | undefined;
+  type SharedObservation = {
+    inventory: HerdrSessionSnapshot;
+    projectAgents(): Promise<ManagedAgentSnapshotCollection>;
+  };
+  type RefreshRequest = {
+    ctx: ExtensionContext;
+    current(): boolean;
+  } & (
+    | { kind: "manual"; inventory?: HerdrSessionSnapshot }
+    | { kind: "observed"; observation?: SharedObservation }
+  );
+  type RefreshResult = {
+    snapshot: SupervisionPresentationSnapshot;
+    status: ReturnType<typeof status>;
+  };
+  const pendingManual: {
+    run(): Promise<void>;
+    preflight?: {
+      ctx: ExtensionContext;
+      signal: AbortSignal | undefined;
+      current(): boolean;
+      result: Promise<RefreshResult | undefined>;
+    };
+  }[] = [];
+  let manualGeneration = 0;
+  let pendingObserved: RefreshRequest | undefined;
+  let observationGeneration = 0;
   let overviewGeneration = 0;
   let renderOverview: (() => void) | undefined;
   let renderWidget: (() => void) | undefined;
@@ -6174,15 +6250,23 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     });
     gitSampling = sampling;
   };
-  const refreshOnce = async ({
-    ctx,
-    inventory: suppliedInventory,
-  }: NonNullable<typeof pending>): Promise<void> => {
-    if (
-      host.state.chiefMode !== "active" &&
-      !(host.activeRole() === "manager" && !host.state.roleSuspended)
-    )
-      return;
+  const captureRefresh = (ctx: ExtensionContext): (() => boolean) => {
+    const captured = generation(ctx);
+    const lifecycle = observationGeneration;
+    return () =>
+      !ctx.signal?.aborted &&
+      lifecycle === observationGeneration &&
+      generation(ctx) === captured &&
+      (host.state.chiefMode === "active" ||
+        (host.activeRole() === "manager" && !host.state.roleSuspended));
+  };
+  const captureObservation = (current: () => boolean): (() => boolean) => {
+    const captured = manualGeneration;
+    return () => current() && captured === manualGeneration;
+  };
+  const refreshOnce = async (request: RefreshRequest): Promise<RefreshResult | undefined> => {
+    const { ctx, current } = request;
+    if (!current()) return;
     try {
       statusWidgetMaxRows = readConfig().statusWidgetMaxRows;
       statusConfigError = undefined;
@@ -6192,19 +6276,28 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       statusConfigError = message;
     }
     const currentGeneration = generation(ctx);
-    const current = (): boolean => generation(ctx) === currentGeneration;
     try {
-      const inventory =
-        suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
-      const agents = await host.managedAgentSnapshots(
-        host.pi,
-        ctx,
-        ctx.signal,
-        false,
-        true,
-        inventory,
-        false,
-      );
+      let inventory: HerdrSessionSnapshot;
+      let agents: ManagedAgentSnapshotCollection;
+      if (request.kind === "observed") {
+        if (!request.observation) throw new Error("Shared Agent observation unavailable");
+        inventory = request.observation.inventory;
+        agents = await request.observation.projectAgents();
+      } else {
+        inventory =
+          request.inventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
+        if (!current()) return;
+        agents = await host.managedAgentSnapshots(
+          host.pi,
+          ctx,
+          ctx.signal,
+          false,
+          true,
+          inventory,
+          false,
+        );
+      }
+      if (!current()) return;
       const value = await loadSnapshot(ctx, inventory, agents);
       if (!current()) return;
       snapshot = value;
@@ -6227,20 +6320,66 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         /* A failed redraw must not reject observation. */
       }
     }
+    if (current()) return { snapshot, status: status(ctx) };
   };
-  const refresh = (ctx: ExtensionContext, inventory?: HerdrSessionSnapshot): Promise<void> => {
-    pending = { ctx, inventory };
+  const drainRefreshes = (): Promise<void> => {
     if (inFlight) return inFlight;
     inFlight = (async () => {
-      while (pending) {
-        const next = pending;
-        pending = undefined;
-        await refreshOnce(next);
+      try {
+        while (pendingManual.length || pendingObserved) {
+          const manual = pendingManual.shift();
+          if (manual) {
+            await manual.run();
+          } else if (pendingObserved) {
+            const next = pendingObserved;
+            pendingObserved = undefined;
+            await refreshOnce(next);
+          }
+        }
+      } finally {
+        inFlight = undefined;
       }
-    })().finally(() => {
-      inFlight = undefined;
-    });
+    })();
     return inFlight;
+  };
+  const refresh = (
+    ctx: ExtensionContext,
+    inventory?: HerdrSessionSnapshot,
+    coalescePreflight = false,
+  ): Promise<RefreshResult | undefined> => {
+    const current = captureRefresh(ctx);
+    if (!current()) return Promise.resolve(undefined);
+    // Supersede widget evidence acquired before this explicit refresh.
+    manualGeneration++;
+    pendingObserved = undefined;
+    const coalesce = coalescePreflight && !inventory && host.activeRole() === "manager";
+    const signal = ctx.signal;
+    const tail = pendingManual.at(-1)?.preflight;
+    // Only share a trailing acquisition that has not started. An intervening
+    // explicit request keeps its place in the queue and its own evidence.
+    if (coalesce && tail?.ctx === ctx && tail.signal === signal && tail.current())
+      return tail.result;
+    let resolve!: (result: RefreshResult | undefined) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<RefreshResult | undefined>((fulfill, fail) => {
+      resolve = fulfill;
+      reject = fail;
+    });
+    pendingManual.push({
+      run: () => refreshOnce({ kind: "manual", ctx, inventory, current }).then(resolve, reject),
+      ...(coalesce ? { preflight: { ctx, signal, current, result: promise } } : {}),
+    });
+    void drainRefreshes();
+    return promise;
+  };
+  const refreshObserved = (
+    ctx: ExtensionContext,
+    current: () => boolean,
+    observation?: SharedObservation,
+  ): Promise<void> => {
+    if (!current()) return Promise.resolve();
+    pendingObserved = { kind: "observed", ctx, current, observation };
+    return drainRefreshes();
   };
   const focusLead = async (
     ctx: ExtensionContext,
@@ -6496,8 +6635,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     },
   ): Promise<void> => {
     if (ctx.mode !== "tui") {
-      await refresh(ctx);
-      ctx.ui.notify(host.formatSupervisionNotification(snapshot, status(ctx)));
+      const result = await refresh(ctx);
+      if (result) ctx.ui.notify(host.formatSupervisionNotification(result.snapshot, result.status));
       return;
     }
     type Selection =
@@ -6979,6 +7118,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     generation,
     reset,
     refresh,
+    captureRefresh,
+    captureObservation,
+    refreshObserved,
     openOverview,
     loadSnapshot: loadSupervisionSnapshot,
     directReports,
@@ -7008,9 +7150,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         (host.isCurrentChief(ctx) || host.activeRole() === "manager") &&
         generation(ctx) === currentGeneration;
       try {
-        await refresh(ctx, inventory);
-        if (!isCurrent()) return;
-        const contextStatus = status(ctx);
+        const result = await refresh(ctx, inventory, true);
+        if (!result || !isCurrent()) return;
+        const { snapshot, status: contextStatus } = result;
         const targets = new Map<string, string>();
         let git:
           | {
@@ -7309,26 +7451,17 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       }
     },
     startPeriodic: (ctx: ExtensionContext) => {
-      if (timer) clearInterval(timer);
       if (redrawTimer) clearInterval(redrawTimer);
-      timer = undefined;
       redrawTimer = undefined;
       uiContext = undefined;
       if (ctx.mode !== "tui" || !ctx.hasUI) return;
       uiContext = ctx;
-      timer = setInterval(() => {
-        if (uiContext === ctx) void refresh(ctx);
-      }, 10_000);
-      timer.unref?.();
       if (host.activeRole() === "manager") {
         redrawTimer = setInterval(() => {
           if (uiContext === ctx) renderWidget?.();
         }, 2000);
         redrawTimer.unref?.();
       }
-    },
-    requestRefresh: () => {
-      if (uiContext) void refresh(uiContext);
     },
     invalidateWidget: () => {
       const snapshot = ownedAgents?.getSnapshot();
@@ -7351,12 +7484,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     },
     stopPeriodic: () => {
       cancelGitSampling();
-      pending = undefined;
+      observationGeneration++;
+      pendingObserved = undefined;
       uiContext = undefined;
       renderOverview = undefined;
       renderWidget = undefined;
-      if (timer) clearInterval(timer);
-      timer = undefined;
       if (redrawTimer) clearInterval(redrawTimer);
       redrawTimer = undefined;
       if (animationTimer) clearInterval(animationTimer);
