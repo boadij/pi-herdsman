@@ -7505,6 +7505,19 @@ async function managerRemovalFixture(
     leaseId: "manager-lease",
     piSessionId: "manager-session",
   };
+  const piSessionFile = join(repoKey, "persisted-session.jsonl");
+  const persistedCwd = options.primaryCheckoutAsWorktree
+    ? repoKey
+    : (persistedCheckoutPath ?? checkoutPath);
+  if (!options.missingSessionProvenance)
+    realFs.writeFileSync(
+      piSessionFile,
+      JSON.stringify({
+        type: "session",
+        id: options.persistedSessionId ?? "assigned-lead",
+        cwd: persistedCwd,
+      }) + "\n",
+    );
   let assignment: any = {
     version: 2,
     id: "assigned-lead",
@@ -7516,7 +7529,20 @@ async function managerRemovalFixture(
           checkoutPath: options.primaryCheckoutAsWorktree ? repoKey : checkoutPath,
         }
       : {}),
-    ...(!options.missingSessionProvenance ? { piSessionFile: "persisted-session.jsonl" } : {}),
+    ...(!options.missingSessionProvenance ? { piSessionFile } : {}),
+  };
+  const replaceAssignment = () => {
+    const id = "replacement-assignment";
+    if (!assignment.piSessionFile) {
+      assignment = { ...assignment, id };
+      return;
+    }
+    const replacementFile = join(repoKey, "replacement-session.jsonl");
+    realFs.writeFileSync(
+      replacementFile,
+      JSON.stringify({ type: "session", id, cwd: persistedCwd }) + "\n",
+    );
+    assignment = { ...assignment, id, piSessionFile: replacementFile };
   };
   let checkoutPresent = !options.absentCheckout;
   let checkoutDirty = false;
@@ -7696,8 +7722,7 @@ async function managerRemovalFixture(
           if (runOptions.cwd === checkoutPath)
             return { code: 0, stdout: `${sourceBranch}\n`, stderr: "" };
           if (options.replaceManagerBeforeFinalReconcile) managerReplaced = true;
-          if (options.replaceAssignmentBeforeFinalReconcile)
-            assignment = { ...assignment, id: "replacement-assignment" };
+          if (options.replaceAssignmentBeforeFinalReconcile) replaceAssignment();
           const branches = options.targetBranchSequence ?? ["main"];
           const branch = branches[Math.min(targetBranchReads++, branches.length - 1)];
           return { code: 0, stdout: `${branch}\n`, stderr: "" };
@@ -7708,8 +7733,7 @@ async function managerRemovalFixture(
             ? (options.divergentHead ?? "5".repeat(40))
             : args.at(-1);
           if (options.revokeMergeAfterMutation) mergeEnabled = false;
-          if (options.replaceAssignmentOnMerge)
-            assignment = { ...assignment, id: "replacement-assignment" };
+          if (options.replaceAssignmentOnMerge) replaceAssignment();
           return { code: 0, stdout: "", stderr: "" };
         }
         if (args[0] === "merge-tree" && args[1] === "--write-tree") {
@@ -7949,8 +7973,7 @@ async function managerRemovalFixture(
         removals.push(args[args.indexOf("--workspace") + 1]!);
         checkoutPresent = false;
         rmSync(checkoutPath, { recursive: true });
-        if (options.replaceAssignmentAfterRemoval)
-          assignment = { ...assignment, id: "replacement-assignment" };
+        if (options.replaceAssignmentAfterRemoval) replaceAssignment();
         return { worktree_removed: true, forced: false };
       }
       throw new Error(`Unexpected Herdr command: ${args.join(" ")}`);
@@ -8117,8 +8140,7 @@ async function managerRemovalFixture(
     assert.equal(lockCount, 0, "no operation lock may span human confirmation");
     confirmationCount++;
     if (options.replaceManagerAfterConfirmation) managerReplaced = true;
-    if (options.changeAssignmentAfterConfirmation)
-      assignment = { ...assignment, id: "replacement-assignment" };
+    if (options.changeAssignmentAfterConfirmation) replaceAssignment();
     if (options.primaryWorkspaceAfterConfirmation) topologyWorkspaceId = "manager-workspace";
     return options.confirmationResponse ?? "remove";
   };
@@ -8130,9 +8152,7 @@ async function managerRemovalFixture(
     setCheckoutDirty: (dirty: boolean) => {
       checkoutDirty = dirty;
     },
-    replaceAssignment: () => {
-      assignment = { ...assignment, id: "replacement-assignment" };
-    },
+    replaceAssignment,
     assignment: () => assignment,
     checkoutPath,
     switchObservedBranch: (nextBranch: string) => {
@@ -16221,6 +16241,8 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   runtime.removeWidget(ctx);
 
   diffMode = "cancelDeferred";
+  const sampleAbort = new AbortController();
+  ctx.signal = sampleAbort.signal;
   assignedHead = runGit(["rev-parse", "HEAD"], assignedCheckout);
   testNow += 30_001;
   sampleRefresh = true;
@@ -16230,7 +16252,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
     { timeout: 5_000 },
   );
   try {
-    contextAbort.abort();
+    sampleAbort.abort();
     assert.equal(
       samplerSignal?.aborted,
       true,
@@ -16246,6 +16268,10 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
     /(?:\+11 -4|\*)/,
     "cancelled sample must not publish its late result",
   );
+  const callsAfterCancellation = gitCalls.length;
+  assert.equal(await runtime.refresh(ctx), undefined);
+  assert.equal(gitCalls.length, callsAfterCancellation, "aborted refresh cannot start new probes");
+  ctx.signal = contextAbort.signal;
 
   diffMode = "text";
   runGit(["reset", "--hard", "HEAD"], assignedCheckout);
@@ -16494,8 +16520,10 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
       globalThis.clearInterval = originalClearInterval;
     });
 
+    currentRole = "manager";
+    currentState.chiefMode = "inactive";
     runtime.startPeriodic(ctx);
-    assert.ok(activeIntervals.size > 0, "Manager periodic interval started");
+    assert.equal(activeIntervals.size, 1, "only the Manager redraw interval started");
     const samplingCallStart = gitCalls.length;
     await assert.rejects(
       timeoutTest.waitFor(
@@ -16671,6 +16699,9 @@ async function openChiefOverview(
   populated: boolean,
   options: {
     failSetWidget?: boolean;
+    headless?: boolean;
+    retainedAgents?: ManagedAgentState[];
+    onPaneProbe?(paneId: string): Promise<void>;
     failRender?: boolean;
     failRefresh?: boolean;
     openOverview?: boolean;
@@ -16699,10 +16730,24 @@ async function openChiefOverview(
         },
       ]
     : [];
+  const retained = options.retainedAgents ?? [];
+  const mailboxes = retained.map((state) => agentMailboxPath(state.workspaceId, state.agentLabel));
+  retained.forEach((state, index) => writeAgentState(mailboxes[index]!, state));
+  const panes = [
+    ...agents,
+    ...retained.map((state) => ({
+      pane_id: state.paneId,
+      workspace_id: state.workspaceId,
+      terminal_id: state.terminalId,
+      cwd: state.cwd,
+    })),
+  ];
+  const workspaces = retained.map((state) => ({ workspace_id: state.workspaceId }));
   const pi = fakeChiefPi({
     activeTools: ["agent", "chief", "read"],
     entries: [],
-    exec: (_command, args) => {
+    exec: async (_command, args) => {
+      if (args[0] === "pane" && args[1] === "process-info") await options.onPaneProbe?.(args[3]!);
       if (failRefresh && isApiSnapshot(args)) throw new Error("supervision unavailable");
       if (args[0] === "worktree" && args[1] === "list")
         return {
@@ -16725,7 +16770,7 @@ async function openChiefOverview(
             stdout: JSON.stringify({
               id: AGENT_ID,
               result: {
-                snapshot: { agents, panes: agents, workspaces: [] },
+                snapshot: { agents, panes, workspaces },
               },
             }),
             stderr: "",
@@ -16768,7 +16813,8 @@ async function openChiefOverview(
       updatedAt: Date.now(),
     });
   const context = fakeContext(pi.entries) as any;
-  context.hasUI = true;
+  context.hasUI = !options.headless;
+  if (options.headless) context.mode = "rpc";
   let component: any;
   let customCalls = 0;
   let doneCalls = 0;
@@ -16845,6 +16891,7 @@ async function openChiefOverview(
     widgetRegistrations,
     async cleanup() {
       await pi.events.get("session_shutdown")?.[0]();
+      mailboxes.forEach(resetAgentMailbox);
       if (overviewPeerLease) {
         removePeerLeadRecord(overviewPeerRuntime, PARENT_SESSION_ID);
         overviewPeerLease.release();
@@ -16953,7 +17000,6 @@ test("Chief overview redraws identical herds when freshness changes", async () =
       assert.doesNotMatch(harness.component.render(120).join("\n"), /stale|unavailable/);
 
       harness.setFailRefresh(true);
-      // The supervision interval precedes the independent Agent observer.
       callbacks.values().next().value!();
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.match(harness.component.render(120).join("\n"), /1 herd · stale/);
@@ -16991,9 +17037,8 @@ test("Chief overview redraws after a background refresh", async () => {
   }) as typeof clearInterval;
   try {
     const harness = await openChiefOverview(true);
-    assert.equal(intervalCalls, 3);
-    // Supervision and owned-Agent observation each retain an interval.
-    assert.equal(activeTimers.size, 2);
+    assert.equal(intervalCalls, 2);
+    assert.equal(activeTimers.size, 1);
     const before = harness.renderRequests;
     callbacks.values().next().value!();
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -17005,6 +17050,268 @@ test("Chief overview redraws after a background refresh", async () => {
     globalThis.clearInterval = originalClearInterval;
   }
 });
+
+test("combined Chief status shares one acquisition and publishes owned Agents during enrichment", async (t) => {
+  const ticks = new Map<object, () => void>();
+  t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+    const timer = { unref: () => undefined };
+    if (delay === 10_000) ticks.set(timer, callback);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearInterval", (timer: object) => ticks.delete(timer));
+  const owned = {
+    ...managedState("combined-owned"),
+    paneId: "owned-retained-pane",
+    terminalId: "owned-terminal",
+    launchShellPid: 123,
+  };
+  const other = {
+    ...managedState("combined-elsewhere"),
+    workspaceId: "other-workspace",
+    paneId: "other-retained-pane",
+    terminalId: "other-terminal",
+    launchShellPid: 456,
+  };
+  const paused = testGate();
+  const release = testGate();
+  let measure = false;
+  const probes: string[] = [];
+  const harness = await openChiefOverview(false, {
+    openOverview: false,
+    retainedAgents: [owned, other],
+    onPaneProbe: async (pane) => {
+      if (!measure) return;
+      probes.push(pane);
+      if (pane === other.paneId) {
+        paused.resolve();
+        await release.promise;
+      }
+    },
+  });
+  try {
+    assert.equal(ticks.size, 1);
+    const tick = ticks.values().next().value!;
+    const widgetText = () => harness.component.render(120).join("\n");
+    assert.match(widgetText(), /combined-owned/u);
+    harness.setFailRefresh(true);
+    tick();
+    await t.waitFor(() => assert.match(widgetText(), /Agents · stale/u));
+
+    const before = harness.pi.calls.filter(isApiSnapshot).length;
+    measure = true;
+    harness.setFailRefresh(false);
+    tick();
+    await paused.promise;
+    await t.waitFor(() => assert.doesNotMatch(widgetText(), /Agents · stale/u));
+    assert.match(widgetText(), /combined-owned/u);
+    assert.doesNotMatch(widgetText(), /combined-elsewhere/u);
+    assert.deepEqual(probes, [owned.paneId, other.paneId]);
+    assert.equal(
+      harness.pi.calls.filter(isApiSnapshot).length - before,
+      3,
+      "one common inventory and one independent retained-pane proof per Agent",
+    );
+  } finally {
+    release.resolve();
+    await harness.cleanup();
+  }
+});
+
+for (const headless of [false, true]) {
+  const name = headless
+    ? "headless Chief observes on preflight, not periodically"
+    : "Chief observation continues after widget registration fails";
+  test(name, async (t) => {
+    const ticks = new Map<object, () => void>();
+    t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+      const timer = { unref: () => undefined };
+      if (delay === 10_000) ticks.set(timer, callback);
+      return timer;
+    });
+    t.mock.method(globalThis, "clearInterval", (timer: object) => ticks.delete(timer));
+    const harness = await openChiefOverview(false, {
+      openOverview: false,
+      headless,
+      failSetWidget: !headless,
+    });
+    try {
+      assert.equal(ticks.size, headless ? 0 : 1);
+      const before = harness.pi.calls.filter(isApiSnapshot).length;
+      if (headless) {
+        const preflight = invokeEventHandlers(harness.pi, "before_agent_start");
+        const result = await preflight({ systemPrompt: "base" }, harness.context);
+        assert.ok(isRecord(result) && typeof result.systemPrompt === "string");
+        assert.match(result.systemPrompt, /Current environment/u);
+        assert.ok(harness.pi.calls.filter(isApiSnapshot).length > before);
+        assert.equal(ticks.size, 0);
+      } else {
+        ticks.values().next().value!();
+        await t.waitFor(() =>
+          assert.equal(harness.pi.calls.filter(isApiSnapshot).length, before + 1),
+        );
+      }
+    } finally {
+      await harness.cleanup();
+    }
+    assert.equal(ticks.size, 0);
+  });
+}
+
+test("supervision discards superseded and obsolete pending observations", async () => {
+  const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
+  const ctx = fakeContext() as any;
+  const state = { chiefMode: "active", sessionGeneration: 1, chiefModeGeneration: 1 };
+  const calls: string[] = [];
+  let loads = 0;
+  const runtime = createLeadSupervisionRuntime({
+    state,
+    activeRole: () => "chief",
+    loadSnapshot: async () => {
+      loads++;
+      return { managers: [], leads: [] };
+    },
+  } as any);
+  const queue = (name: string, gate?: { entered: () => void; release: Promise<void> }) =>
+    runtime.refreshObserved(ctx, runtime.captureRefresh(ctx), {
+      inventory: { agents: [], panes: [], workspaces: [] },
+      projectAgents: async () => {
+        calls.push(name);
+        if (gate) {
+          gate.entered();
+          await gate.release;
+        }
+        return { agents: [], mailboxes: [], stateIssues: [], liveAgents: [], rootOwners: [] };
+      },
+    });
+  const block = async (name: string) => {
+    const entered = testGate();
+    const release = testGate();
+    const running = queue(name, { entered: entered.resolve, release: release.promise });
+    await entered.promise;
+    return { running, release: release.resolve };
+  };
+
+  const first = await block("first");
+  void queue("superseded");
+  void queue("newest");
+  first.release();
+  await first.running;
+  assert.deepEqual(calls, ["first", "newest"]);
+  assert.equal(loads, 2);
+
+  const second = await block("old in flight");
+  void queue("obsolete");
+  state.sessionGeneration++;
+  second.release();
+  await second.running;
+  assert.deepEqual(calls, ["first", "newest", "old in flight"]);
+  assert.equal(loads, 2);
+  assert.equal(runtime.status(ctx), "unavailable");
+  await queue("replacement");
+  assert.equal(loads, 3);
+  assert.equal(runtime.status(ctx), "fresh");
+});
+
+test("manual supervision preserves each explicitly supplied inventory", async () => {
+  const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
+  const ctx = fakeContext() as any;
+  ctx.mode = "rpc";
+  const release = testGate();
+  const inventories = Array.from({ length: 3 }, () => ({ agents: [], panes: [], workspaces: [] }));
+  const snapshots = inventories.map(() => ({ managers: [], leads: [] }));
+  const seen: unknown[] = [];
+  const runtime = createLeadSupervisionRuntime({
+    state: { chiefMode: "inactive", sessionGeneration: 1 },
+    activeRole: () => "manager",
+    isCurrentChief: () => false,
+    managedAgentSnapshots: async () => ({ agents: [] }),
+    loadSnapshot: async (_ctx: unknown, inventory: (typeof inventories)[number]) => {
+      seen.push(inventory);
+      await release.promise;
+      return snapshots[inventories.indexOf(inventory)];
+    },
+    presentationReports: () => [],
+    formatContext: (value: (typeof snapshots)[number]) => `inventory ${snapshots.indexOf(value)}`,
+    latestMessageText: async () => undefined,
+  } as any);
+  const requests = inventories.map((inventory) => runtime.prepareMessage(ctx, inventory));
+  release.resolve();
+  const messages = await Promise.all(requests);
+  assert.deepEqual(seen, inventories);
+  assert.deepEqual(
+    messages.map((message) => message?.content),
+    ["inventory 0", "inventory 1", "inventory 2"],
+  );
+});
+
+for (const widget of ["older success", "older failure", "newer success"]) {
+  test(`manual supervision context is independent of late widget ${widget}`, async (t) => {
+    const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
+    const ctx = fakeContext() as any;
+    ctx.mode = "rpc";
+    const manualEntered = testGate();
+    const releaseManual = testGate();
+    const releaseWidget = testGate();
+    const newer = widget === "newer success";
+    const manualInventory = { agents: [], panes: [], workspaces: [] };
+    const widgetInventory = { agents: [], panes: [], workspaces: [] };
+    const manualSnapshot = { managers: [], leads: [] };
+    const widgetSnapshot = { managers: [], leads: [] };
+    const projected: string[] = [];
+    const runtime = createLeadSupervisionRuntime({
+      state: { chiefMode: "active", sessionGeneration: 1, chiefModeGeneration: 1 },
+      activeRole: () => "chief",
+      isCurrentChief: () => true,
+      herdrSessionSnapshot: async () => manualInventory,
+      managedAgentSnapshots: async () => {
+        manualEntered.resolve();
+        await releaseManual.promise;
+        return { agents: [] };
+      },
+      loadSnapshot: async (_ctx: unknown, inventory: unknown) =>
+        inventory === manualInventory ? manualSnapshot : widgetSnapshot,
+      presentationReports: () => [],
+      formatContext: (value: unknown, { status }: { status: string }) =>
+        `${value === manualSnapshot ? "manual" : "widget"} ${status}`,
+      latestMessageText: async () => undefined,
+    } as any);
+
+    const captureWidget = () => runtime.captureObservation(runtime.captureRefresh(ctx));
+    const older = captureWidget();
+    let content: string | undefined;
+    const context = runtime.prepareMessage(ctx).then((message) => {
+      content = message?.content;
+    });
+    await manualEntered.promise;
+    const lateWidget = runtime.refreshObserved(
+      ctx,
+      newer ? captureWidget() : older,
+      widget === "older failure"
+        ? undefined
+        : {
+            inventory: widgetInventory,
+            projectAgents: async () => {
+              projected.push("widget");
+              await releaseWidget.promise;
+              return { agents: [], mailboxes: [], stateIssues: [], liveAgents: [], rootOwners: [] };
+            },
+          },
+    );
+    releaseManual.resolve();
+
+    try {
+      await t.waitFor(() => assert.equal(content, "manual fresh"));
+      assert.equal(runtime.snapshot, manualSnapshot);
+      assert.equal(runtime.status(ctx), "fresh");
+    } finally {
+      releaseWidget.resolve();
+      await Promise.all([context, lateWidget]);
+    }
+    assert.deepEqual(projected, newer ? ["widget"] : []);
+    assert.equal(runtime.snapshot, newer ? widgetSnapshot : manualSnapshot);
+    assert.equal(runtime.status(ctx), "fresh");
+  });
+}
 
 test("active chief shutdown clears its role before releasing the lease", async () => {
   setLeadEnvironment();
@@ -20974,7 +21281,8 @@ test("managed Lead sampler requires a verified assignment, caches its sample, an
   for (let i = 0; i < 3; i++) widget!.render(120);
   assert.equal(gitCalls.length, probesAfterSample, "rendering uses the cached sample");
 
-  const clickManaged = () =>
+  const clickManaged = () => {
+    widget!.render(120);
     widget!.handleMouse({
       type: "click",
       button: "left",
@@ -20982,6 +21290,7 @@ test("managed Lead sampler requires a verified assignment, caches its sample, an
       y: 0,
       width: 120,
     });
+  };
   clickManaged();
   await t.waitFor(() => assert.deepEqual(focused, [managerPaneId], notices.join(" | ")));
 

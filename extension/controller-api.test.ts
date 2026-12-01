@@ -2956,7 +2956,7 @@ for (const scenario of [
       recursive: true,
     });
     if (scenario.mismatchedPath) writeFileSync(sessionPath, "");
-    if ("legacy" in scenario && scenario.legacy) {
+    if (preparedAssignment || ("legacy" in scenario && scenario.legacy)) {
       writeFileSync(
         sessionPath,
         `${JSON.stringify({
@@ -3631,6 +3631,9 @@ async function runManagerStartupScenario(
     | "active-missing-legacy"
     | "active-missing-ambiguous"
     | "active-closed"
+    | "reconcile-empty"
+    | "reconcile-wrong-session"
+    | "reconcile-missing-session-recorded"
     | "reconcile-absent"
     | "reconcile-present"
     | "reconcile-locked"
@@ -3686,6 +3689,7 @@ async function runManagerStartupScenario(
   let childSession = "";
   const repoKey = realFs.mkdtempSync(join(tmpdir(), "herdsman-repo-key-"));
   const reconciliationId = randomUUID();
+  const reconciliationFile = join(repoKey, "reconciliation.jsonl");
   let childSessionPath = join(tmpdir(), `lead-${randomUUID()}.jsonl`);
   const contextCwdObservationStart = projectContextCwds.length;
   const existingGitWorktree = join(tmpdir(), `git-worktree-${randomUUID()}`);
@@ -3879,6 +3883,8 @@ async function runManagerStartupScenario(
             "reconcile-replacement",
             "reconcile-detached-unrelated",
             "reconcile-session-unreadable",
+            "reconcile-wrong-session",
+            "reconcile-missing-session-recorded",
             "reconcile-conflicting-provenance",
             "reconcile-assignment-lock",
           ].includes(mode) &&
@@ -4008,8 +4014,7 @@ async function runManagerStartupScenario(
     if (command === "herdr" && args[0] === "worktree" && args[1] === "create") {
       createCalls++;
       created = true;
-      if (mode === "delegate-reconciles-absent-assignment")
-        realFs.mkdirSync(childPath, { recursive: true });
+      realFs.mkdirSync(childPath, { recursive: true });
       const branch = args[args.indexOf("--branch") + 1];
       assert.ok(branch);
       if (mode === "existing-git-branch")
@@ -4271,7 +4276,7 @@ async function runManagerStartupScenario(
       )
         assert.deepEqual(args, ["agent", "send-keys", "child-pane", "ctrl+c", "ctrl+d"]);
       if (mode === "close-failure") throw new Error("stop refused");
-      publishChildPresence(staleId);
+      publishChildPresence(mode === "reported-session-path" ? childSession : staleId);
       if (mode === "close-tree") {
         assert.equal(
           closedTreePanes.size,
@@ -4667,6 +4672,8 @@ async function runManagerStartupScenario(
     gitCwd = ctx.cwd;
     if (["reconcile-present", "reconcile-detached", "reconcile-aliased-provenance"].includes(mode))
       realFs.mkdirSync(existingGitWorktree, { recursive: true });
+    if (["preexisting", "preexisting-closed", "occupied", "multiple"].includes(mode))
+      realFs.mkdirSync(childPath, { recursive: true });
     const checkoutAlias =
       process.platform === "win32"
         ? toNamespacedPath(existingGitWorktree)
@@ -4716,7 +4723,10 @@ async function runManagerStartupScenario(
         piSessionId: secondSession,
         updatedAt: Date.now(),
       });
-    if (mode.startsWith("reconcile-")) {
+    // Reconciliation and placement must not open the retained transcript.
+    const openSession =
+      mode.startsWith("reconcile-") && t ? t.mock.method(SessionManager, "open") : undefined;
+    if (mode.startsWith("reconcile-") && mode !== "reconcile-empty") {
       writeProjectAssignment(supervisionRuntime(), {
         version: 2,
         id: reconciliationId,
@@ -4726,10 +4736,12 @@ async function runManagerStartupScenario(
         ...([
           "reconcile-detached-unrelated",
           "reconcile-session-unreadable",
+          "reconcile-wrong-session",
+          "reconcile-missing-session-recorded",
           "reconcile-conflicting-provenance",
           "reconcile-aliased-provenance",
         ].includes(mode)
-          ? { piSessionFile: `/tmp/${reconciliationId}.jsonl` }
+          ? { piSessionFile: reconciliationFile }
           : {}),
         ...([
           "reconcile-present",
@@ -4737,6 +4749,8 @@ async function runManagerStartupScenario(
           "reconcile-locked",
           "reconcile-stale-unprunable",
           "reconcile-prunable-absent",
+          "reconcile-wrong-session",
+          "reconcile-missing-session-recorded",
           "reconcile-aliased-provenance",
         ].includes(mode)
           ? { checkoutPath: existingGitWorktree }
@@ -4747,17 +4761,24 @@ async function runManagerStartupScenario(
       if (mode === "reconcile-reassociated") {
         realFs.mkdirSync(existingGitWorktree, { recursive: true });
       } else if (
+        mode === "reconcile-wrong-session" ||
         mode === "reconcile-detached-unrelated" ||
         mode === "reconcile-conflicting-provenance" ||
         mode === "reconcile-aliased-provenance"
       ) {
-        nativeSessions.set(reconciliationId, {
-          id: reconciliationId,
-          path: `/tmp/${reconciliationId}.jsonl`,
-          cwd:
-            mode === "reconcile-aliased-provenance" ? checkoutAlias : "/removed/original-checkout",
-          entries: [],
-        });
+        realFs.writeFileSync(
+          reconciliationFile,
+          JSON.stringify({
+            type: "session",
+            id: mode === "reconcile-wrong-session" ? randomUUID() : reconciliationId,
+            cwd:
+              mode === "reconcile-aliased-provenance"
+                ? checkoutAlias
+                : mode === "reconcile-wrong-session"
+                  ? existingGitWorktree
+                  : join(repoKey, "removed"),
+          }) + "\n",
+        );
       }
       writeProjectMessage(
         {
@@ -4786,7 +4807,15 @@ async function runManagerStartupScenario(
       await pi.tools
         .find((tool) => tool.name === "list_staff")!
         .execute("list", {}, undefined, undefined, ctx);
+      assert.ok(
+        !openSession?.mock.calls.some(({ arguments: [path] }) => path === reconciliationFile),
+      );
       let assignments = listProjectAssignments(supervisionRuntime(), repoKey);
+      if (mode === "reconcile-empty") {
+        assert.deepEqual(assignments, []);
+        assert.deepEqual(gitInventories, []);
+        return;
+      }
       if (mode === "reconcile-aliased-provenance" || mode === "reconcile-conflicting-provenance")
         assert.equal(
           pi.entries.some(
@@ -4825,7 +4854,7 @@ async function runManagerStartupScenario(
         mode === "reconcile-absent" ||
         mode === "reconcile-prunable-absent" ||
         mode === "reconcile-detached-unrelated" ||
-        mode === "reconcile-session-unreadable"
+        mode === "reconcile-missing-session-recorded"
       ) {
         if (mode === "reconcile-absent") {
           assert.ok(gitInventories.length >= 2);
@@ -5060,6 +5089,11 @@ async function runManagerStartupScenario(
           entries: [],
         });
       }
+    }
+    if (activeMode && started) {
+      // Already-running Leads have inventory and presence before any staff action.
+      startupObservations = 3;
+      publishChildPresence(childSession);
     }
     if (mode === "invalid-topology")
       writeProjectAssignment(supervisionRuntime(), {
@@ -5584,7 +5618,10 @@ async function runManagerStartupScenario(
         assert.equal(await drain(), 0);
         assert.deepEqual(delivered, []);
         const conflictingPath = join(tmpdir(), `conflicting-${staleId}.jsonl`);
-        writeFileSync(conflictingPath, "");
+        writeFileSync(
+          conflictingPath,
+          JSON.stringify({ type: "session", id: randomUUID(), cwd: childPath }) + "\n",
+        );
         writeProjectAssignment(supervisionRuntime(), {
           ...assignment,
           piSessionFile: conflictingPath,
@@ -6923,6 +6960,16 @@ async function runManagerStartupScenario(
         ),
       );
     }
+    if (mode === "reported-session-path") {
+      assert.equal(realFs.existsSync(childSessionPath), true);
+      assert.equal(assignment.id, childSession);
+      const closed = await pi.tools
+        .find((tool) => tool.name === "stop_lead")!
+        .execute("close", { branch: assignment.branch }, undefined, undefined, ctx);
+      assert.equal(closed.details.ok, true);
+      assert.equal(started, false);
+      assert.equal(listProjectAssignments(supervisionRuntime(), repoKey)[0]?.id, childSession);
+    }
     if (capture?.assignment) {
       await pi.commandOptions.get("manager").handler("leave", ctx);
       removeProjectAssignment(
@@ -7008,7 +7055,7 @@ test("Manager startup rejects conflicting role promptly", () =>
   runManagerStartupScenario("conflict"));
 test("Manager startup rejects managed Agent identity without Lead state", () =>
   runManagerStartupScenario("managed-agent"));
-test("Manager verifies the reserved Lead when Herdr reports its session path", () =>
+test("Manager verifies the reserved Lead's reported path and can immediately close it", () =>
   runManagerStartupScenario("reported-session-path"));
 for (const [mode, expectation] of [
   ["identity-manager-lost", "Manager authority changes"],
@@ -7277,6 +7324,9 @@ test("resume_work retires verified-absent work instead of recreating it", () =>
 test("delegate_work reconciles an absent failed-start assignment before branch reuse", () =>
   runManagerStartupScenario("delegate-reconciles-absent-assignment"));
 for (const mode of [
+  "reconcile-empty",
+  "reconcile-wrong-session",
+  "reconcile-missing-session-recorded",
   "reconcile-absent",
   "reconcile-present",
   "reconcile-changed-branch",

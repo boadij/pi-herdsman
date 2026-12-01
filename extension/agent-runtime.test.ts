@@ -45,6 +45,7 @@ import support, {
   fakeAgentContext,
   invokeEventHandlers,
   isTabList,
+  isApiSnapshot,
   managedState,
   agentControllerExecutor,
   assignmentLockPathForTest,
@@ -576,12 +577,195 @@ const {
   AUTHORITY_GUIDANCE,
   SHARED_AGENT_INSTRUCTIONS,
   rootStatusBreadcrumb,
+  assembleManagedAgentSnapshots,
+  createAgentController,
+  managedAgentIdentitySnapshot,
+  observeManagedAgents,
+  projectManagedAgentSnapshots,
   resolveMessageFiles,
   importResultBindings,
   statusBreadcrumb,
   visibleAgentSnapshots,
   validateIdentity,
 } = await import("./agent-controller.ts");
+
+test("leaf identity observes ancestry without reading requests, results or retained pane processes", async () => {
+  setLeadEnvironment();
+  const parent = {
+    ...managedState("identity-parent", undefined, recoveryIdentity("identity-parent")),
+    agentDefinition: "researcher",
+    completedRequestId: REQUEST_ID,
+    terminalId: "retained-terminal",
+    launchShellPid: 1,
+  };
+  const child = {
+    ...managedState("identity-child", undefined, recoveryIdentity("identity-child")),
+    piSessionId: randomUUID(),
+    ownerSessionId: parent.piSessionId,
+    agentDefinition: "scout",
+  };
+  for (const state of [parent, child])
+    writeAgentState(agentMailboxPath(WORKSPACE, state.agentLabel), state);
+  const parentPath = agentMailboxPath(WORKSPACE, parent.agentLabel);
+  for (const kind of ["request", "result"])
+    realFs.writeFileSync(join(parentPath, `${kind}-${REQUEST_ID}.json`), "{}");
+  const pi = fakePi({
+    exec: () => ({
+      stdout: JSON.stringify({
+        id: AGENT_ID,
+        result: {
+          snapshot: {
+            agents: [],
+            panes: [{ pane_id: parent.paneId, workspace_id: WORKSPACE }],
+            workspaces: [],
+          },
+        },
+      }),
+      stderr: "",
+      code: 0,
+    }),
+  });
+  const fileReads: unknown[] = [];
+  const rootCandidates: string[][] = [];
+  support.fileReadHook = (path) => fileReads.push(path);
+  try {
+    const snapshot = await managedAgentIdentitySnapshot(pi.pi as never, fakeContext(), {
+      runtimeForLabel: () => {
+        assert.fail("Persisted definitions do not need a runtime lookup");
+      },
+      readRootOwners: (_inventory, mailboxes) => {
+        rootCandidates.push(mailboxes.map(({ state }) => state.ownerSessionId));
+        return [{ sessionId: LEAD_SESSION_ID, role: "lead" }];
+      },
+      staleAfterMs: 60_000,
+    });
+    assert.deepEqual(pi.calls, [["api", "snapshot"]]);
+    assert.deepEqual(rootCandidates, [[LEAD_SESSION_ID]]);
+    assert.equal(snapshot.mailboxes.length, 2);
+    assert.deepEqual(
+      fileReads.filter((path) => String(path).startsWith(parentPath)),
+      [join(parentPath, "state.json")],
+    );
+    assert.deepEqual(
+      statusBreadcrumb(snapshot, child, {}, sameManagedAgentIdentity).map(({ text }) => text),
+      ["lead", "researcher:identity-parent", "scout:identity-child"],
+    );
+  } finally {
+    support.fileReadHook = undefined;
+  }
+});
+
+test("workspace projections reuse one observation and assemble in mailbox order", async () => {
+  setLeadEnvironment();
+  const make = (label: string, workspaceId: string) => ({
+    ...managedState(label, undefined, recoveryIdentity(label)),
+    workspaceId,
+    agentDefinition: "scout",
+  });
+  const parent = make("project-parent", WORKSPACE);
+  const foreign = make("project-foreign", "foreign");
+  const child = make("project-child", WORKSPACE);
+  for (const state of [parent, foreign, child])
+    writeAgentState(agentMailboxPath(state.workspaceId, state.agentLabel), state);
+  const pi = fakePi();
+  const ctx = fakeContext();
+  const dependencies = {
+    runtimeForLabel: () => undefined,
+    readRootOwners: () => [],
+    staleAfterMs: 60_000,
+  };
+  const reads: string[] = [];
+  support.agentStateReadHook = (path) => reads.push(path);
+  try {
+    const observation = await observeManagedAgents(pi.pi as never, ctx);
+    const ordered = [parent, foreign, child].map((state) =>
+      observation.mailboxes.find(
+        ({ state: observed }) => observed.agentLabel === state.agentLabel,
+      )!,
+    );
+    const orderedObservation = { ...observation, mailboxes: ordered };
+    const current = await projectManagedAgentSnapshots(
+      pi.pi as never,
+      ctx,
+      dependencies,
+      orderedObservation,
+    );
+    const other = await projectManagedAgentSnapshots(
+      pi.pi as never,
+      ctx,
+      dependencies,
+      orderedObservation,
+      undefined,
+      {
+        mailboxes: ordered.filter(({ state }) => state.workspaceId !== WORKSPACE),
+      },
+    );
+    const combined = assembleManagedAgentSnapshots(orderedObservation, other, current);
+    assert.deepEqual(combined.agents, [current.agents[0], other.agents[0], current.agents[1]]);
+    assert.equal(combined.mailboxes, ordered);
+    assert.equal(combined.stateIssues, observation.stateIssues);
+    assert.deepEqual(
+      reads
+        .filter((path) => ordered.some((mailbox) => path === join(mailbox.path, "state.json")))
+        .sort(),
+      ordered.map((mailbox) => join(mailbox.path, "state.json")).sort(),
+    );
+    assert.equal(pi.calls.filter(isApiSnapshot).length, 1);
+  } finally {
+    support.agentStateReadHook = undefined;
+    resetAgentMailbox(agentMailboxPath(foreign.workspaceId, foreign.agentLabel));
+  }
+});
+
+test("health scans skip Herdr when only foreign ownership exists", async () => {
+  setLeadEnvironment();
+  const state = { ...managedState("foreign-health"), ownerSessionId: randomUUID() };
+  const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
+  writeAgentState(mailbox, state);
+  const pi = fakePi();
+  const controller = createAgentController(pi.pi as never, {
+    scope: { kind: "root" },
+    registerRecipientFanIn: false,
+    build: HERDSMAN_BUILD,
+    extensionPath: "test",
+    isContextRetired: () => false,
+    snapshotDependencies: {
+      runtimeForLabel: () => undefined,
+      readRootOwners: () => [],
+      staleAfterMs: 60_000,
+    },
+    persistedTranscriptReady: () => false,
+    agentDefinitions: async () => [],
+    readTranscript: () => ({ transcript: "", truncated: false }),
+    workspaceId: () => WORKSPACE,
+    sendResultMessage: () => undefined,
+    sendAskMessage: () => undefined,
+    sendOwnerMessage: () => undefined,
+    sessionRetired: () => false,
+    appendError: () => undefined,
+    onChanged: () => undefined,
+    onWorkChanged: () => undefined,
+    reportWatcherError: () => undefined,
+  });
+  const socket = process.env.HERDR_SOCKET_PATH!;
+  delete process.env.HERDR_SOCKET_PATH;
+  const abort = new AbortController();
+  const reads: string[] = [];
+  support.agentStateReadHook = (path) => {
+    if (path === join(mailbox, "state.json")) reads.push(path);
+  };
+  try {
+    controller.startHealthScanner(fakeContext(), abort.signal);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(reads.length, 1);
+    assert.equal(pi.calls.filter(isApiSnapshot).length, 0);
+  } finally {
+    support.agentStateReadHook = undefined;
+    process.env.HERDR_SOCKET_PATH = socket;
+    abort.abort();
+    controller.abortSession();
+  }
+});
 
 test("root status breadcrumb uses only the supplied verified role", () => {
   assert.deepEqual(rootStatusBreadcrumb("manager"), [{ text: "manager", role: "manager" }]);

@@ -60,10 +60,10 @@ import {
   hasPendingDirectChildWork,
   allDirectChildrenAskBlocked,
   hasUndeliveredDirectChildWork,
-  managedAgentSnapshots,
+  managedAgentIdentitySnapshot,
   visibleAgentCapabilities,
   type AgentControllerOptions,
-  type ManagedAgentSnapshotCollection,
+  type AgentBreadcrumbSnapshot,
 } from "./agent-controller.ts";
 import { herdrSessionId, listAllHerdrAgents, runHerdr, sameCwd } from "./herdr.ts";
 import {
@@ -1081,7 +1081,7 @@ function metadataArgs(desired: MetadataDesiredState, published: MetadataPublishe
 }
 
 export function createManagedAgentLeafStatus(options: {
-  snapshot(ctx: ExtensionContext, signal?: AbortSignal): Promise<ManagedAgentSnapshotCollection>;
+  snapshot(ctx: ExtensionContext, signal?: AbortSignal): Promise<AgentBreadcrumbSnapshot>;
   ownToolsSnapshot(): { ownTools?: string[] };
   identity(ctx: ExtensionContext): ManagedAgentState | undefined;
   sameIdentity(left: ManagedAgentState, right: ManagedAgentState): boolean;
@@ -2797,18 +2797,10 @@ export function registerManagedAgentRuntime(
       };
   });
   const metadataPublisher = createManagedAgentMetadataPublisher(pi);
+  const leafIdentitySnapshot = (ctx: ExtensionContext, signal?: AbortSignal) =>
+    managedAgentIdentitySnapshot(pi, ctx, options.controllerOptions.snapshotDependencies, signal);
   leafStatus = createManagedAgentLeafStatus({
-    snapshot: (ctx, signal) =>
-      managedAgentSnapshots(
-        pi,
-        ctx,
-        options.controllerOptions.snapshotDependencies,
-        signal,
-        true,
-        false,
-        undefined,
-        false,
-      ),
+    snapshot: leafIdentitySnapshot,
     identity: (ctx) => managedAgentEnvironmentIdentity(ctx, options.build),
     sameIdentity: sameManagedAgentIdentity,
     signal: () => metadataPublisher.signal,
@@ -2819,16 +2811,7 @@ export function registerManagedAgentRuntime(
         throw new Error("Manager navigation is unavailable from an Agent.");
       const signal = metadataPublisher.signal;
       const sessionId = ctx.sessionManager.getSessionId();
-      const snapshot = await managedAgentSnapshots(
-        pi,
-        ctx,
-        options.controllerOptions.snapshotDependencies,
-        signal,
-        true,
-        false,
-        undefined,
-        false,
-      );
+      const snapshot = await leafIdentitySnapshot(ctx, signal);
       const identity = managedAgentEnvironmentIdentity(ctx, options.build);
       const breadcrumb = identity
         ? statusBreadcrumb(

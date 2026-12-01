@@ -58,6 +58,8 @@ import {
   matchesCoordinatorObservation,
   sameDirectory,
   sameObservedSessionPath,
+  readAssignmentSessionCheckout,
+  sameAssignmentCheckoutPath,
   resolveAssignmentCheckout,
   requireHerdrPiIntegration,
   prepareHerdrCoordinatorPane,
@@ -700,21 +702,26 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       .filter((assignment) => assignment.branch === branch);
     if (assignments.length !== 1)
       throw new Error("Branch is not one exact current project assignment");
-    const assignment = assignments[0]!;
-    const current = host.readProjectAssignment(host.supervisionRuntime(), manager.repoKey, branch);
-    if (!current || current.id !== assignment.id || current.repoKey !== manager.repoKey)
+    const assignment = host.readProjectAssignment(
+      host.supervisionRuntime(),
+      manager.repoKey,
+      branch,
+    );
+    if (
+      !assignment ||
+      assignment.id !== assignments[0]!.id ||
+      assignment.branch !== branch ||
+      assignment.repoKey !== manager.repoKey
+    )
       throw new Error("Project assignment changed during removal");
-    let sessionCwd: string | undefined;
-    if (assignment.piSessionFile) {
-      try {
-        const session = host.SessionManager.open(assignment.piSessionFile);
-        if (session.getSessionId() !== assignment.id) throw new Error();
-        sessionCwd = session.getCwd();
-      } catch {
-        throw new Error("Persisted project session provenance is unavailable; worktree preserved");
-      }
-    }
-    const placement = resolveAssignmentCheckout(assignment, topology.worktrees, sessionCwd);
+    const saved = readAssignmentSessionCheckout(assignment);
+    if (saved.status === "unavailable" || saved.status === "conflict")
+      throw new Error("Persisted project session provenance is unavailable; worktree preserved");
+    const placement = resolveAssignmentCheckout(
+      assignment,
+      topology.worktrees,
+      saved.status === "verified" ? saved.cwd : undefined,
+    );
     if (placement.status !== "matched")
       throw new Error(
         `Assigned checkout is not verified (${placement.reason}); worktree preserved`,
@@ -732,19 +739,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       throw new Error("The Manager's primary checkout cannot be removed");
     if (worktree.open_workspace_id === manager.workspaceId)
       throw new Error("The Manager's primary workspace cannot be removed");
-    if (assignment.piSessionFile) {
-      try {
-        const session = host.SessionManager.open(assignment.piSessionFile);
-        if (
-          session.getSessionId() !== assignment.id ||
-          !sameDirectory(session.getCwd(), checkoutPath)
-        )
-          throw new Error();
-      } catch {
+    if (saved.status === "verified") {
+      const fresh = readAssignmentSessionCheckout(assignment);
+      if (fresh.status !== "verified" || !sameDirectory(fresh.cwd, checkoutPath))
         throw new Error(
           "Persisted project session provenance does not match the checkout; worktree preserved",
         );
-      }
     }
     const [gitRoot, gitCommonDir, gitInventory] = await Promise.all([
       host.pi.exec("git", ["rev-parse", "--show-toplevel"], {
@@ -1576,21 +1576,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         throw new Error(
           "Checkout provenance exists; automatic reconciliation owns this assignment",
         );
-      if (current.piSessionFile) {
-        try {
-          const session = host.SessionManager.open(current.piSessionFile);
-          if (session.getSessionId() !== current.id)
-            throw new Error("Assignment session identity conflicts");
-          throw new Error("Checkout provenance exists; assignment preserved");
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            /Checkout provenance|identity conflicts/u.test(error.message)
-          )
-            throw error;
-          throw new Error("Assignment session provenance is unavailable or conflicting");
-        }
-      }
+      const saved = readAssignmentSessionCheckout(current);
+      if (saved.status === "verified")
+        throw new Error("Checkout provenance exists; assignment preserved");
+      if (saved.status === "conflict") throw new Error("Assignment session identity conflicts");
+      if (saved.status === "unavailable")
+        throw new Error("Assignment session provenance is unavailable or conflicting");
       const [git, common, root] = await Promise.all([
         host.pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
           cwd: topology.source.source_checkout_path,
@@ -2373,15 +2364,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const targetBranch = String(branchResult.stdout ?? "").trim();
       const targetHead = String(targetResult.stdout ?? "").trim();
       if (!targetBranch || !targetHead) throw sourceError;
-      if (!assignment.piSessionFile || !Array.isArray(topology.worktrees)) throw sourceError;
-      let sourcePath: string;
-      try {
-        const session = host.SessionManager.open(assignment.piSessionFile);
-        if (session.getSessionId() !== assignment.id) throw new Error();
-        sourcePath = resolve(session.getCwd());
-      } catch {
+      const saved = readAssignmentSessionCheckout(assignment);
+      if (saved.status !== "verified" || !Array.isArray(topology.worktrees)) throw sourceError;
+      const sourcePath = saved.cwd;
+      if (
+        assignment.checkoutPath &&
+        !sameAssignmentCheckoutPath(assignment.checkoutPath, sourcePath)
+      )
         throw sourceError;
-      }
       if (
         gitPathStatus(sourcePath) !== "absent" ||
         topology.worktrees.some(
@@ -3993,13 +3983,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   .find((existing) => {
                     if (existing.id === assignment.id) return false;
                     let claimedPath = existing.checkoutPath;
-                    if (!claimedPath && existing.piSessionFile) {
-                      try {
-                        const saved = host.SessionManager.open(existing.piSessionFile);
-                        if (saved.getSessionId() === existing.id) claimedPath = saved.getCwd();
-                      } catch {
-                        // Unverifiable legacy records do not establish a checkout claim.
-                      }
+                    if (!claimedPath) {
+                      const saved = readAssignmentSessionCheckout(existing);
+                      if (saved.status === "verified") claimedPath = saved.cwd;
                     }
                     return !!claimedPath && sameDirectory(claimedPath, assignment.checkoutPath!);
                   });
