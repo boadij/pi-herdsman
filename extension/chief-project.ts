@@ -18,11 +18,21 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { acquireCoordinatorAdmission, type ProcessLockClaim } from "./lock.ts";
+import {
+  acquireCoordinatorAdmission,
+  coordinatorAdmissionClaimIsCurrent,
+  type ProcessLockClaim,
+} from "./lock.ts";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { requireCompatibleBuild, type RuntimeBuild } from "./compatibility.ts";
 import { coordinatorSessionDirectory, reserveCoordinatorSession } from "./coordinator-session.ts";
 import { readConfig } from "./config.ts";
+import {
+  describeStartupInventoryProblems,
+  isCoordinatorStartupDispatchObsolete,
+  reconcileCoordinatorStartup,
+} from "./coordinator-startup.ts";
 import {
   HerdrManagerPreparationFailure,
   HerdrStartFailure,
@@ -57,10 +67,14 @@ import {
 } from "./repository.ts";
 import {
   claimManagerStartupLock,
+  coordinatorPresenceState,
   managerDescriptorPath,
+  peerRuntime,
   readLeadCoordinationState,
   readManagerDescriptorStatus,
   readManagerRecoveryReference,
+  readPeerLeadRecord,
+  samePeerLeadGeneration,
   settleCoordinatorStartAttempt,
   readCoordinatorStartAttempt,
   matchesStartupAttestation,
@@ -68,10 +82,14 @@ import {
   verifyManagerCoordinationAuthority,
   writeCoordinatorStartAttempt,
   type ChiefDescriptor,
+  type LeadCoordinationState,
   type ManagerDescriptor,
   type ManagerRecoveryReference,
   type SupervisionRuntime,
-  listCoordinatorStartAttempts,
+  listCoordinatorStartupRecords,
+  readCoordinatorStartupRecord,
+  settleCoordinatorStartupRecord,
+  type CoordinatorStartupRecord,
   type CoordinatorStartAttempt,
 } from "./supervision.ts";
 import {
@@ -119,6 +137,29 @@ function matchesManagerGuard(attempt: CoordinatorStartAttempt, guard: LaunchGuar
     attempt.tabId === guard.tabId &&
     attempt.paneId === guard.paneId &&
     attempt.terminalId === guard.terminalId
+  );
+}
+
+function matchesManagerGuardRecord(
+  record: CoordinatorStartupRecord,
+  guard: LaunchGuard,
+  repository: Repository,
+): boolean {
+  if (
+    record.canonicalRepoKey !== repository.canonicalRepoKey ||
+    !sameDirectory(record.checkoutPath, repository.checkoutPath)
+  )
+    return false;
+  if (record.version === 2) return matchesManagerGuard(record, guard);
+  return (
+    guard.launchId === undefined &&
+    (record.role === undefined || record.role === "manager") &&
+    record.sessionId === guard.session.id &&
+    record.workspaceId === guard.workspaceId &&
+    record.paneId === guard.paneId &&
+    (record.tabId === undefined || record.tabId === guard.tabId) &&
+    (record.recoverySessionFile === undefined ||
+      sameObservedSessionPath(record.recoverySessionFile, guard.session.path))
   );
 }
 
@@ -456,12 +497,59 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       throw new Error("Manager lease owner is not the exact running Herdr pane process");
   }
 
+  async function verifyStartupGeneration(
+    ctx: ExtensionContext,
+    state: LeadCoordinationState,
+    placement: Pick<CoordinatorStartAttempt, "sessionFile" | "workspaceId" | "tabId" | "paneId">,
+    role: "manager" | "lead",
+    options: { managerPid?: number; admission?: ProcessLockClaim } = {},
+  ): Promise<boolean> {
+    // Outside Linux the process lock cannot distinguish a reused PID from its
+    // original owner; only a fresh launch has an independently current credential.
+    const verifiable = () =>
+      process.platform === "linux" ||
+      (!!options.admission && coordinatorAdmissionClaimIsCurrent(options.admission));
+    if (!verifiable()) return false;
+    const peers = peerRuntime();
+    const observe = () => {
+      const peer = readPeerLeadRecord(peers, state.piSessionId);
+      if (
+        !peer ||
+        peer.socket !== process.env.HERDR_SOCKET_PATH ||
+        peer.role !== role ||
+        peer.sessionKind !== "ordinary" ||
+        peer.instanceId !== state.instanceId ||
+        peer.workspaceId !== placement.workspaceId ||
+        peer.tabId !== placement.tabId ||
+        peer.paneId !== placement.paneId ||
+        !peer.expectedSessionPath ||
+        !sameObservedSessionPath(peer.expectedSessionPath, placement.sessionFile)
+      )
+        return undefined;
+      const current = coordinatorPresenceState(peer);
+      return current?.startupAttestation &&
+        isDeepStrictEqual(current.startupAttestation, state.startupAttestation)
+        ? peer
+        : undefined;
+    };
+    const peer = observe();
+    if (!peer) return false;
+    // Manager readiness already verified its repository lease owner in this pane.
+    if (options.managerPid !== undefined) return peer.claim.pid === options.managerPid;
+    const paneOwner = await paneProcess(pi, ctx, placement.paneId, ctx.signal, undefined, true);
+    if (!paneOwner?.foreground_processes?.some((entry) => entry.pid === peer.claim.pid))
+      return false;
+    const current = observe();
+    return !!current && samePeerLeadGeneration(current, peer) && verifiable();
+  }
+
   async function verifyLaunchReady(
     ctx: ExtensionContext,
     runtime: SupervisionRuntime,
     repository: Repository,
     descriptor: ManagerDescriptor,
     guard: LaunchGuard,
+    admission?: ProcessLockClaim,
   ): Promise<boolean> {
     const { session } = guard;
     if (
@@ -479,11 +567,12 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     if (recovery && !matchesSession(recovery, session))
       throw new Error("Manager recovery reference does not match the requested Pi session");
     const coordinator = readLeadCoordinationState(runtime, session.id);
-    const attempt = readCoordinatorStartAttempt(runtime, session.id);
+    const attempt = readCoordinatorStartupRecord(runtime, session.id);
     if (
       !guard.launchId ||
       (attempt
-        ? !matchesManagerGuard(attempt, guard) ||
+        ? attempt.version !== 2 ||
+          !matchesManagerGuardRecord(attempt, guard, repository) ||
           !matchesStartupAttestation(coordinator, attempt, host.build)
         : // The parent can crash between exact settlement and guard removal.
           coordinator?.startupAttestation?.launchId !== guard.launchId)
@@ -508,7 +597,19 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     const confirmed = currentRecovery();
     if (!confirmed || !matchesSession(confirmed, session))
       throw new Error("Manager recovery reference changed during readiness verification");
-    return true;
+    return verifyStartupGeneration(
+      ctx,
+      coordinator,
+      { ...guard, sessionFile: session.path },
+      "manager",
+      {
+        managerPid: descriptor.claim.pid,
+        admission:
+          attempt?.version === 2 && isDeepStrictEqual(attempt.admission, admission)
+            ? admission
+            : undefined,
+      },
+    );
   }
 
   async function reconcileReadyManagerLaunch(
@@ -530,27 +631,31 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     try {
       const guardPath = managerDescriptorPath(runtime, repository.canonicalRepoKey) + ".unsettled";
       const guard = readLaunchGuard(guardPath);
-      const active = readManagerDescriptorStatus(runtime, repository.canonicalRepoKey);
       if (
         guard?.chiefRoot !== runtime.root ||
-        !active?.live ||
         guard.session.id !== target.sessionId ||
         guard.workspaceId !== target.workspaceId ||
         guard.tabId !== target.tabId ||
-        guard.paneId !== target.paneId ||
-        !(await verifyLaunchReady(ctx, runtime, repository, active.descriptor, guard))
+        guard.paneId !== target.paneId
       )
         return false;
-      if (readLeadCoordinationState(runtime, target.sessionId)?.instanceId !== target.instanceId)
-        return false;
+      const attempt = readCoordinatorStartupRecord(runtime, target.sessionId);
+      const ready = async () => {
+        const active = readManagerDescriptorStatus(runtime, repository.canonicalRepoKey);
+        return (
+          active?.live &&
+          (await verifyLaunchReady(ctx, runtime, repository, active.descriptor, guard)) &&
+          readLeadCoordinationState(runtime, target.sessionId)?.instanceId === target.instanceId &&
+          isDeepStrictEqual(readCoordinatorStartupRecord(runtime, target.sessionId), attempt) &&
+          isDeepStrictEqual(readLaunchGuard(guardPath), guard)
+        );
+      };
+      if (!(await ready())) return false;
       if (settle) {
         await revalidate?.();
         await host.assertChief(ctx);
-        const attempt = readCoordinatorStartAttempt(runtime, target.sessionId);
-        if (attempt) {
-          if (!matchesManagerGuard(attempt, guard) || attempt.phase !== "claimed") return false;
-          settleCoordinatorStartAttempt(runtime, attempt);
-        }
+        if (!(await ready())) return false;
+        if (attempt && !settleCoordinatorStartupRecord(runtime, attempt)) return false;
         clearLaunchGuard(guardPath);
       }
       return true;
@@ -655,6 +760,11 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     };
     const repository = await resolvePrimaryWorkspace();
     const repositoryPath = repository.checkoutPath;
+    const verifyAdmission = () => {
+      signal?.throwIfAborted();
+      if (!coordinatorAdmissionClaimIsCurrent(admissionClaim))
+        throw new Error("Coordinator admission changed during Manager startup reconciliation");
+    };
     const verifyPrimaryWorkspace = async () => {
       const current = await resolvePrimaryWorkspace();
       if (
@@ -695,24 +805,32 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
                 signal,
               );
               const active = readManagerDescriptorStatus(runtime, canonicalRepoKey);
-              const prior = readCoordinatorStartAttempt(runtime, guard.session.id);
+              const prior = readCoordinatorStartupRecord(runtime, guard.session.id);
+              const verifyGuard = () => {
+                if (
+                  !isDeepStrictEqual(readLaunchGuard(guardPath), guard) ||
+                  !isDeepStrictEqual(readCoordinatorStartupRecord(runtime, guard.session.id), prior)
+                )
+                  throw new Error("Manager guard or startup record changed during reconciliation");
+              };
+              if (prior && !matchesManagerGuardRecord(prior, guard, repository))
+                throw new Error(
+                  "Manager startup record does not match the repository launch guard",
+                );
               if (
                 active?.live &&
                 (await verifyLaunchReady(ctx, runtime, repository, active.descriptor, guard))
               ) {
-                await host.assertChief(ctx);
-                if (prior) settleCoordinatorStartAttempt(runtime, prior);
+                verifyAdmission();
+                verifyGuard();
+                if (prior && !settleCoordinatorStartupRecord(runtime, prior))
+                  throw new Error("Manager startup record disappeared during settlement");
                 clearLaunchGuard(guardPath);
                 return { status: "already_running", repository: repositoryPath };
               }
-              if (
-                active?.live ||
-                !guard.launchId ||
-                (prior &&
-                  (!matchesManagerGuard(prior, guard) ||
-                    prior.canonicalRepoKey !== canonicalRepoKey ||
-                    !sameDirectory(prior.checkoutPath, repositoryPath))) ||
-                !(await coordinatorLaunchPaneAbsent(
+              await verifyPrimaryWorkspace();
+              const absent = () =>
+                coordinatorLaunchPaneAbsent(
                   pi,
                   ctx,
                   {
@@ -722,14 +840,27 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
                     sessionFile: guard.session.path,
                   },
                   signal,
-                ))
+                );
+              if (
+                active?.live ||
+                (prior ? !isCoordinatorStartupDispatchObsolete(prior) : !guard.launchId) ||
+                !(await absent())
               )
                 throw new Error("The exact Manager is neither verified ready nor proven absent");
               await host.assertChief(ctx);
+              if (!(await absent()))
+                throw new Error("Manager placement changed during startup reconciliation");
+              verifyAdmission();
               // Keep the guard until both native absence and exact settlement are known.
               if (readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live)
                 throw new Error("Manager authority appeared during startup reconciliation");
-              if (prior) settleCoordinatorStartAttempt(runtime, prior);
+              verifyGuard();
+              if (
+                prior &&
+                (!isCoordinatorStartupDispatchObsolete(prior) ||
+                  !settleCoordinatorStartupRecord(runtime, prior))
+              )
+                throw new Error("Manager dispatch or exact startup record settlement is uncertain");
               clearLaunchGuard(guardPath);
             } catch (error) {
               return partial(
@@ -751,19 +882,55 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           );
         }
         await requireNoLiveLegacyManager(pi, runtime, canonicalRepoKey, workspaceId, signal);
-        const attempts = listCoordinatorStartAttempts(runtime);
-        if (!attempts.complete) throw new Error("Cannot verify retained Manager startup attempts");
-        for (const prior of attempts.attempts) {
-          if (prior.role !== "manager" || prior.canonicalRepoKey !== canonicalRepoKey) continue;
+        const inventory = listCoordinatorStartupRecords(runtime);
+        if (inventory.problems.length)
+          throw new Error(describeStartupInventoryProblems(inventory.problems));
+        const requestedSessionId = readManagerRecoveryReference(
+          runtime,
+          canonicalRepoKey,
+        )?.piSessionId;
+        for (const prior of inventory.records) {
+          const managerRecord = prior.role === "manager" || prior.role === undefined;
           if (
+            !(managerRecord && prior.canonicalRepoKey === canonicalRepoKey) &&
+            prior.sessionId !== requestedSessionId
+          )
+            continue;
+          await verifyPrimaryWorkspace();
+          const absent = () =>
+            coordinatorLaunchPaneAbsent(
+              pi,
+              ctx,
+              {
+                workspaceId: prior.workspaceId,
+                paneId: prior.paneId,
+                sessionId: prior.sessionId,
+                sessionFile: prior.version === 2 ? prior.sessionFile : prior.recoverySessionFile,
+              },
+              signal,
+            );
+          if (
+            !managerRecord ||
+            prior.canonicalRepoKey !== canonicalRepoKey ||
+            !sameDirectory(prior.checkoutPath, repositoryPath) ||
             readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live ||
-            !(await coordinatorLaunchPaneAbsent(pi, ctx, prior, signal))
+            !isCoordinatorStartupDispatchObsolete(prior) ||
+            !(await absent())
           )
             throw new Error(
               `Manager session ${prior.sessionId} has an unsettled startup without a verified repository guard`,
             );
           await host.assertChief(ctx);
-          settleCoordinatorStartAttempt(runtime, prior);
+          if (!(await absent()))
+            throw new Error("Manager placement changed during startup reconciliation");
+          verifyAdmission();
+          if (
+            readLaunchGuard(guardPath) ||
+            readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live ||
+            !isCoordinatorStartupDispatchObsolete(prior) ||
+            !settleCoordinatorStartupRecord(runtime, prior)
+          )
+            throw new Error("Manager authority or startup evidence changed during reconciliation");
         }
         const active = readManagerDescriptorStatus(runtime, canonicalRepoKey);
         if (active?.live && action === "start") {
@@ -990,7 +1157,14 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           }
           if (
             status?.live &&
-            (await verifyLaunchReady(ctx, runtime, repository, status.descriptor, guard))
+            (await verifyLaunchReady(
+              ctx,
+              runtime,
+              repository,
+              status.descriptor,
+              guard,
+              admissionClaim,
+            ))
           ) {
             await host.assertChief(ctx);
             settleCoordinatorStartAttempt(runtime, current);
@@ -1112,17 +1286,18 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     });
     const launchConfiguration = coordinatorLaunchConfiguration(definition, checkout);
     const runtime = host.runtime();
-    const inventory = listCoordinatorStartAttempts(runtime);
-    if (!inventory.complete)
-      throw new Error("Cannot verify Coordinator startup reservations; no Lead was launched");
-    const prior = inventory.attempts.filter(
-      (attempt) => attempt.role === "lead" && attempt.workspaceId === workspaceId,
+    const inventory = listCoordinatorStartupRecords(runtime);
+    if (inventory.problems.length)
+      throw new Error(describeStartupInventoryProblems(inventory.problems));
+    const prior = inventory.records.filter(
+      (record) => record.role === "lead" && record.workspaceId === workspaceId,
     );
     if (prior.length > 1) throw new Error("Multiple ordinary Lead startups remain unsettled");
 
     const verifyLeadReady = async (
       attempt: CoordinatorStartAttempt,
       expectedConfiguration?: string,
+      admission?: ProcessLockClaim,
     ) => {
       const state = readLeadCoordinationState(runtime, attempt.sessionId);
       if (
@@ -1156,6 +1331,9 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           paneId: attempt.paneId,
           tabId: attempt.tabId,
           workspaceId: attempt.workspaceId,
+        })) &&
+        (await verifyStartupGeneration(ctx, state, attempt, "lead", {
+          admission: isDeepStrictEqual(attempt.admission, admission) ? admission : undefined,
         }))
       );
     };
@@ -1165,28 +1343,42 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     try {
       const existing = prior[0];
       if (existing) {
-        session = { id: existing.sessionId, path: existing.sessionFile };
-        pane = existing;
+        if (existing.version === 2)
+          session = { id: existing.sessionId, path: existing.sessionFile };
+        pane = existing.tabId ? { paneId: existing.paneId, tabId: existing.tabId } : undefined;
         if (!sameDirectory(existing.checkoutPath, checkout))
           throw new Error("The retained ordinary Lead attempt has a different checkout");
-        if (await verifyLeadReady(existing)) {
-          if (requestedDefinition && requestedDefinition !== existing.definition)
-            throw new Error(
-              "The existing ordinary Lead has a different definition; no Lead was launched",
-            );
-          await host.assertChief(ctx);
-          settleCoordinatorStartAttempt(runtime, existing);
-        } else {
-          if (!(await coordinatorLaunchPaneAbsent(pi, ctx, existing, signal))) {
-            requireLaunchAttempt(runtime, existing);
-            throw new Error(
-              `Ordinary Lead ${existing.sessionId} in pane ${existing.paneId} remains unsettled; inspect that exact process before retrying`,
-            );
-          }
-          await host.assertChief(ctx);
-          settleCoordinatorStartAttempt(runtime, existing);
-          session = undefined;
+        let definitionMismatch = false;
+        const outcome = await reconcileCoordinatorStartup(pi, ctx, existing, {
+          mode: "settle",
+          signal,
+          admission: admissionClaim,
+          revalidate: async () => {
+            await host.assertChief(ctx);
+            const current = await resolveWorkspaceCheckout(workspaceId, ctx);
+            if (!sameDirectory(current.checkout, checkout))
+              throw new Error("The ordinary Lead workspace changed during startup reconciliation");
+          },
+          verifyReady: async (record) => {
+            if (!(await verifyLeadReady(record))) return false;
+            if (requestedDefinition && requestedDefinition !== record.definition) {
+              definitionMismatch = true;
+              throw new Error("The retained ordinary Lead uses a different definition");
+            }
+            return true;
+          },
+        });
+        if (definitionMismatch)
+          throw new Error(
+            "The existing ordinary Lead has a different definition; no Lead was launched",
+          );
+        if (outcome.status === "unresolved") {
+          if (existing.version === 2) requireLaunchAttempt(runtime, existing);
+          throw new Error(
+            `Ordinary Lead ${existing.sessionId} in pane ${existing.paneId} remains unsettled: ${outcome.reason} Inspect that exact process before retrying.`,
+          );
         }
+        if (outcome.status === "absent") session = undefined;
       }
       if (!session) {
         const launchId = randomUUID();
@@ -1260,7 +1452,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           signal?.throwIfAborted();
           await host.assertChief(ctx);
           const current = requireLaunchAttempt(runtime, attempt);
-          if (await verifyLeadReady(current, launchConfiguration)) {
+          if (await verifyLeadReady(current, launchConfiguration, admissionClaim)) {
             await host.assertChief(ctx);
             settleCoordinatorStartAttempt(runtime, current);
             ready = true;

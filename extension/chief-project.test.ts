@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -21,6 +21,7 @@ import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-age
 import { createChiefProjectRuntime } from "./chief-project.ts";
 import { reserveCoordinatorSession } from "./coordinator-session.ts";
 import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
+import { acquireProcessLock } from "./lock.ts";
 import { updateConfig } from "./config.ts";
 import { AGENT_COORDINATION_TOOLS, EXPECTED_COORDINATOR_LAUNCH_ENV } from "./agent-definitions.ts";
 import { fakeContext, PI_AGENT_ROOT } from "./support.ts";
@@ -28,14 +29,18 @@ import {
   COORDINATOR_DEFINITION_ENTRY,
   claimManagerLease,
   readCoordinatorStartAttempt,
+  readCoordinatorStartupRecord,
   claimCoordinatorStartAttempt,
   managerDescriptorPath,
+  peerLeadLockPath,
+  peerRuntime,
   readCoordinatorDefinitionBinding,
   readManagerDescriptorStatus,
   type ManagerLease,
   supervisionRuntime,
   writeLeadCoordinationState,
   writeManagerRecoveryReference,
+  writePeerLeadRecord,
 } from "./supervision.ts";
 
 test.before(() => {
@@ -247,6 +252,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
     "uncertain",
     "uncertain resume",
     "ordinary Lead late readiness",
+    "legacy guarded Manager",
+    "unrelated legacy evidence",
     "safe refusal",
     "missing integration",
     "missing workspace",
@@ -297,17 +304,23 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const nativeOnly = scenario === "subdirectory pane" || scenario === "mixed pane directories";
       const subdirectory = join(repository, "src");
       if (nativeOnly) mkdirSync(subdirectory);
-      const runtime = supervisionRuntime(join(root, "socket"));
+      const priorSocket = process.env.HERDR_SOCKET_PATH;
+      process.env.HERDR_SOCKET_PATH = join(root, "socket");
+      const runtime = supervisionRuntime();
       let currentRuntime = runtime;
       const build = { version: "test", sha256: "a".repeat(64) };
       let manager: ManagerLease | undefined;
       let sourceManager: ManagerLease | undefined;
+      let presenceLease: ReturnType<typeof acquireProcessLock> | undefined;
       t.after(() => {
         if (manager && !managerPublished && ["malformed", "foreign"].includes(scenario))
           renameSync(delayedDescriptor, descriptorPath);
         manager?.release();
         sourceManager?.release();
+        presenceLease?.release();
         rmSync(guardPath, { force: true });
+        if (priorSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+        else process.env.HERDR_SOCKET_PATH = priorSocket;
         if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prior;
         rmSync(root, { force: true, recursive: true });
@@ -328,6 +341,26 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const guardPath = descriptorPath + ".unsettled";
       const intents = join(runtime.root, "manager-start-intents");
       const remainingIntents = () => (existsSync(intents) ? readdirSync(intents) : []);
+      const retain = <T extends { sessionId: string }>(record: T) => {
+        mkdirSync(intents, { recursive: true });
+        const name = createHash("sha256").update(record.sessionId).digest("hex") + ".json";
+        writeFileSync(join(intents, name), JSON.stringify(record));
+        assert.equal(readCoordinatorStartupRecord(runtime, record.sessionId)?.version, 1);
+        return join(intents, name);
+      };
+      const unrelatedRecord = {
+        version: 1,
+        sessionId: randomUUID(),
+        checkoutPath: sourceCheckout,
+        canonicalRepoKey: sourceKey,
+        workspaceId: "unrelated-workspace",
+        paneId: "unrelated-pane",
+        tabId: "unrelated-tab",
+        createdAt: 0,
+        role: "assigned-lead",
+        assignmentRepoKey: sourceKey,
+        branch: "legacy-assignment",
+      };
       let lostAcknowledgement = false;
       const workspace = {
         workspace_id: "manager-workspace",
@@ -375,6 +408,31 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       let launchId: string | undefined;
       const ordinary = scenario === "ordinary Lead late readiness";
       let ordinaryAgent: Record<string, unknown> | undefined;
+      const publishPresence = (
+        role: "manager" | "lead",
+        piSessionId: string,
+        expectedSessionPath: string,
+        instanceId: string,
+      ) => {
+        const peers = peerRuntime();
+        presenceLease?.release();
+        presenceLease = acquireProcessLock(peerLeadLockPath(peers, piSessionId));
+        writePeerLeadRecord(peers, {
+          version: 2,
+          build,
+          role,
+          sessionKind: "ordinary",
+          piSessionId,
+          expectedSessionPath,
+          instanceId,
+          workspaceId: pane.workspace_id,
+          tabId: pane.tab_id,
+          paneId: pane.pane_id,
+          socket: process.env.HERDR_SOCKET_PATH!,
+          claim: presenceLease.claim,
+          updatedAt: Date.now(),
+        });
+      };
       function activate(piSessionId: string, piSessionFile?: string) {
         manager = claimManagerLease(
           {
@@ -411,6 +469,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               }
             : {}),
         });
+        if (piSessionFile) publishPresence("manager", piSessionId, piSessionFile, instanceId);
+        return instanceId;
       }
       const response = (result: unknown) => ({
         code: 0,
@@ -560,6 +620,14 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             case "agent list":
               return response({ agents: [] });
             case "pane process-info":
+              if (args.includes("legacy-pane"))
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr: JSON.stringify({
+                    error: { code: "pane_not_found", message: "Pane is absent" },
+                  }),
+                };
               if (
                 manager &&
                 !managerPublished &&
@@ -573,9 +641,10 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                   pane_id: pane.pane_id,
                   shell_pid: 12,
                   foreground_process_group_id: 12,
-                  foreground_processes: manager
-                    ? [{ pid: observedPid }]
-                    : [{ pid: 12, argv0: "/bin/sh" }],
+                  foreground_processes:
+                    manager || ordinaryAgent
+                      ? [{ pid: observedPid }]
+                      : [{ pid: 12, argv0: "/bin/sh" }],
                 },
               });
             case "pane run":
@@ -739,7 +808,27 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       if (ordinary) {
         const startLead = () =>
           chief.startCoordinator({ role: "lead", workspace: workspace.workspace_id }, ctx);
+        const foreignPath = retain(unrelatedRecord);
+        const historical = {
+          version: 1,
+          sessionId: randomUUID(),
+          checkoutPath: repository,
+          workspaceId: workspace.workspace_id,
+          paneId: "legacy-pane",
+          tabId: "legacy-tab",
+          createdAt: 0,
+          role: "lead",
+          admission: { pid: process.pid, id: randomUUID() },
+        };
+        const historicalPath = retain(historical);
+        const blocked = await startLead();
+        assert.ok("reason" in blocked && blocked.reason.includes("recorded launcher"));
+        assert.equal(launches, 0);
+        assert.ok(existsSync(historicalPath));
+        retain({ ...historical, admission: { ...historical.admission, pid: 0x7fffffff } });
         assert.equal((await startLead()).status, "partial_failure");
+        assert.ok(!existsSync(historicalPath));
+        assert.equal(readFileSync(foreignPath, "utf8"), JSON.stringify(unrelatedRecord));
         assert.ok(id && file && launchId && launchConfiguration);
         assert.equal((await startLead()).status, "partial_failure");
         assert.equal(launches, 1);
@@ -764,7 +853,20 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             result: "verified",
           },
         });
+        // Same saved session and native placement, but a different live Pi generation.
+        publishPresence("lead", id, file, randomUUID());
+        const stale = await startLead();
+        assert.ok("reason" in stale && stale.reason.includes("remains unsettled"));
+        assert.equal(launches, 1);
+        assert.equal(readCoordinatorStartAttempt(runtime, id)?.launchId, launchId);
+        publishPresence("lead", id, file, instanceId);
         const ready = await startLead();
+        if (process.platform !== "linux") {
+          assert.ok("reason" in ready && ready.reason.includes("remains unsettled"));
+          assert.equal(launches, 1);
+          assert.equal(readCoordinatorStartAttempt(runtime, id)?.launchId, launchId);
+          return;
+        }
         assert.equal(ready.status, "lead_started", JSON.stringify(ready));
         assert.ok("session" in ready && ready.session?.id === id);
         assert.ok("reused" in ready && ready.reused);
@@ -904,6 +1006,64 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           piSessionFile: file,
         });
       }
+      if (scenario === "unrelated legacy evidence") {
+        const path = retain(unrelatedRecord);
+        const unknownPath = join(intents, "a".repeat(64) + ".json");
+        writeFileSync(unknownPath, JSON.stringify({ ...unrelatedRecord, version: 3 }));
+        await assert.rejects(start(), /unknown scope/);
+        assert.equal(launches, 0);
+        assert.ok(existsSync(unknownPath));
+        rmSync(unknownPath);
+        assert.deepEqual(await start(), { status: "started", repository, definition: "manager" });
+        assert.equal(readFileSync(path, "utf8"), JSON.stringify(unrelatedRecord));
+        return;
+      }
+      if (scenario === "legacy guarded Manager") {
+        const saved = reserveCoordinatorSession(repository, join(repository, "sessions"));
+        const record = {
+          version: 1,
+          sessionId: saved.id,
+          canonicalRepoKey,
+          checkoutPath: repository,
+          workspaceId: workspace.workspace_id,
+          paneId: "legacy-pane",
+          createdAt: 0,
+          admission: { pid: 0x7fffffff, id: randomUUID() },
+        };
+        const path = retain(record);
+        mkdirSync(dirname(guardPath), { recursive: true });
+        const guard = {
+          version: 1,
+          chiefRoot: runtime.root,
+          action: "start",
+          session: saved,
+          workspaceId: workspace.workspace_id,
+          paneId: "mismatched-pane",
+          tabId: "legacy-tab",
+          terminalId: "legacy-terminal",
+        };
+        writeFileSync(guardPath, JSON.stringify(guard));
+        const blocked = await start();
+        assert.ok("reason" in blocked && blocked.reason.includes("does not match"));
+        assert.equal(launches, 0);
+        assert.equal(readFileSync(guardPath, "utf8"), JSON.stringify(guard));
+        assert.equal(readFileSync(path, "utf8"), JSON.stringify(record));
+        const matchingGuard = JSON.stringify({ ...guard, paneId: record.paneId });
+        writeFileSync(guardPath, matchingGuard);
+        const liveLauncher = { ...record, admission: { ...record.admission, pid: process.pid } };
+        retain(liveLauncher);
+        const uncertain = await start();
+        assert.ok("stage" in uncertain && uncertain.stage === "unsettled_launch");
+        assert.equal(launches, 0);
+        assert.equal(readFileSync(guardPath, "utf8"), matchingGuard);
+        assert.equal(readFileSync(path, "utf8"), JSON.stringify(liveLauncher));
+        retain(record);
+        assert.deepEqual(await start(), { status: "started", repository, definition: "manager" });
+        assert.equal(launches, 1);
+        assert.ok(!existsSync(path));
+        assert.ok(!existsSync(guardPath));
+        return;
+      }
       const first = await (scenario === "uncertain resume" ? resume() : start());
       if (scenario === "denied") {
         assert.equal(first.status, "partial_failure");
@@ -982,14 +1142,29 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             role: "manager",
             leadTools: [],
           });
-        activate(id, file);
+        const instance = activate(id, file);
         writeManagerRecoveryReference(runtime, {
           version: 1,
           canonicalRepoKey,
           piSessionId: id,
           piSessionFile: file,
         });
-        assert.deepEqual(await resume(), {
+        publishPresence("manager", id, file, randomUUID());
+        const stale = await resume();
+        assert.ok("stage" in stale && stale.stage === "unsettled_launch");
+        assert.ok(existsSync(guardPath));
+        assert.ok(readCoordinatorStartAttempt(runtime, id));
+        assert.equal(launches, 1);
+        publishPresence("manager", id, file, instance);
+        const ready = await resume();
+        if (process.platform !== "linux") {
+          assert.ok("stage" in ready && ready.stage === "unsettled_launch");
+          assert.ok(existsSync(guardPath));
+          assert.ok(readCoordinatorStartAttempt(runtime, id));
+          assert.equal(launches, 1);
+          return;
+        }
+        assert.deepEqual(ready, {
           status: "already_running",
           repository,
         });

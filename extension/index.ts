@@ -1,3 +1,4 @@
+import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -77,6 +78,7 @@ import { sessionAgentModelCatalog } from "./agent-model-overrides.ts";
 import {
   captureStartupDiagnostic,
   herdrSessionSnapshot,
+  paneProcess,
   matchesCoordinatorObservation,
   listAllHerdrAgents,
   runHerdr,
@@ -85,6 +87,7 @@ import {
   herdrSessionId,
   supervisedSessionFile,
   matchesExpectedSession,
+  sameObservedSessionPath,
   sameCwd,
   inspectHerdrAgent,
   stopHerdrAgentPreservingPane,
@@ -162,9 +165,8 @@ import {
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
-  listCoordinatorStartAttempts,
+  listCoordinatorStartupRecords,
   matchesStartupAttestation,
-  settleCoordinatorStartAttempt,
   sameManagerDescriptor,
   writeProjectAssignment,
   readProjectAssignment,
@@ -1370,6 +1372,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         target: HerdrRecord,
         session: string,
         signal?: AbortSignal,
+        revalidate?: () => Promise<void>,
       ) => {
         const presence = readPeerLeadRecord(peerRuntime(), session);
         const expectedPath =
@@ -1394,6 +1397,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             session: expectedSession(session, expectedPath),
           },
           signal,
+          revalidate,
         );
       },
       sameManagerDescriptor,
@@ -1786,26 +1790,42 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         };
       },
       admission: acquireCoordinatorAdmission,
-      startupAttempts: () => listCoordinatorStartAttempts(supervisionRuntime()),
-      async reconcileReadyAttempt(ctx, attempt, target, settle, revalidate) {
-        // The repository-scoped Manager guard remains Chief's reconciliation boundary.
-        if (attempt.role === "manager") return false;
-        const runtime = supervisionRuntime();
-        const state = readLeadCoordinationState(runtime, attempt.sessionId);
-        if (
-          state?.instanceId !== target.instanceId ||
-          !matchesStartupAttestation(state, attempt, HERDSMAN_BUILD)
-        )
-          return false;
+      startupRecords: () => listCoordinatorStartupRecords(supervisionRuntime()),
+      reconcileStartup: (ctx, record, options) =>
+        reconcileCoordinatorStartup(pi, ctx, record, {
+          ...options,
+          signal: ctx.signal,
+        }),
+      async verifyStartupReady(ctx, attempt, target) {
+        // A saved session can be reopened in the same pane by another Pi generation.
+        if (process.platform !== "linux" || !target.presenceClaimId) return false;
+        const peers = peerRuntime();
+        const matchingPresence = () => {
+          const presence = readPeerLeadRecord(peers, attempt.sessionId);
+          if (
+            presence &&
+            presence.claim.id === target.presenceClaimId &&
+            presence.instanceId === target.instanceId &&
+            presence.socket === process.env.HERDR_SOCKET_PATH &&
+            (presence.role ?? "lead") === "lead" &&
+            presence.workspaceId === attempt.workspaceId &&
+            presence.paneId === attempt.paneId &&
+            presence.tabId === attempt.tabId &&
+            presence.expectedSessionPath &&
+            sameObservedSessionPath(presence.expectedSessionPath, attempt.sessionFile) &&
+            hasCurrentCoordinatorPresence(presence)
+          )
+            return presence;
+        };
+        const presence = matchingPresence();
+        if (!presence) return false;
         const snapshot = await herdrSessionSnapshot(pi, ctx, ctx.signal);
         const panes = snapshot.panes.filter((pane) => pane?.pane_id === attempt.paneId);
+        const session = { id: attempt.sessionId, path: attempt.sessionFile };
         const agents = snapshot.agents.filter(
           (agent) =>
             agent?.pane_id === attempt.paneId ||
-            matchesExpectedSession(agent?.agent_session, {
-              id: attempt.sessionId,
-              path: attempt.sessionFile,
-            }),
+            matchesExpectedSession(agent?.agent_session, session),
         );
         if (
           panes.length !== 1 ||
@@ -1816,21 +1836,19 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           agents[0]?.pane_id !== attempt.paneId ||
           agents[0]?.tab_id !== attempt.tabId ||
           agents[0]?.workspace_id !== attempt.workspaceId ||
-          !matchesExpectedSession(agents[0]?.agent_session, {
-            id: attempt.sessionId,
-            path: attempt.sessionFile,
-          })
+          !matchesExpectedSession(agents[0]?.agent_session, session)
         )
           return false;
-        if (settle) {
-          await revalidate?.();
-          if (
-            readLeadCoordinationState(runtime, attempt.sessionId)?.instanceId !== target.instanceId
-          )
-            return false;
-          return settleCoordinatorStartAttempt(runtime, attempt);
-        }
-        return true;
+        const processInfo = await paneProcess(pi, ctx, attempt.paneId, ctx.signal, undefined, true);
+        const state = readLeadCoordinationState(supervisionRuntime(), attempt.sessionId);
+        return (
+          processInfo?.pane_id === attempt.paneId &&
+          processInfo.shell_pid !== presence.claim.pid &&
+          !!processInfo.foreground_processes?.some(({ pid }) => pid === presence.claim.pid) &&
+          matchingPresence()?.claim.pid === presence.claim.pid &&
+          state?.instanceId === target.instanceId &&
+          matchesStartupAttestation(state, attempt, HERDSMAN_BUILD)
+        );
       },
       reconcileReadyManagerLaunch: chiefProject.reconcileReadyManagerLaunch,
       managerLaunches: () => chiefProject.unsettledManagerLaunches(),

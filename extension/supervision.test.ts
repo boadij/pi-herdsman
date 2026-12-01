@@ -41,7 +41,9 @@ const {
   claimCoordinatorStartAttempt,
   reportCoordinatorStartupFailure,
   settleCoordinatorStartAttempt,
-  listCoordinatorStartAttempts,
+  listCoordinatorStartupRecords,
+  readCoordinatorStartupRecord,
+  settleCoordinatorStartupRecord,
   matchesStartupAttestation,
   writeManagerRecoveryReference,
   readManagerRecoveryReference,
@@ -123,6 +125,7 @@ const {
 import type {
   ChiefInboxDrainOptions,
   CoordinatorStartAttempt,
+  HistoricalCoordinatorStartIntent,
   GlobalProjectAssignment,
   LiveAgent,
   LeadCoordinationState,
@@ -1593,7 +1596,7 @@ test("Coordinator startup authorization is one-shot and exact; readiness matches
         /Invalid.*diagnostic/,
       );
     const failed = reportCoordinatorStartupFailure(runtime, claimed, failure);
-    assert.deepEqual(listCoordinatorStartAttempts(runtime), { attempts: [failed], complete: true });
+    assert.deepEqual(listCoordinatorStartupRecords(runtime), { records: [failed], problems: [] });
     assert.equal(matchesStartupAttestation(attested, failed, BUILD), false);
     assert.throws(
       () => reportCoordinatorStartupFailure(runtime, claimed, failure),
@@ -1624,7 +1627,7 @@ test("Coordinator startup authorization is one-shot and exact; readiness matches
   }
 });
 
-test("Coordinator startup inventory retains expired attempts and fails closed on incompatible records", (t) => {
+test("Coordinator startup inventory retains expired attempts and separates historical evidence from authorization", (t) => {
   const originalSocket = process.env.HERDR_SOCKET_PATH;
   const socketPath = socket();
   process.env.HERDR_SOCKET_PATH = socketPath;
@@ -1667,9 +1670,9 @@ test("Coordinator startup inventory retains expired attempts and fails closed on
         () => claimCoordinatorStartAttempt(runtime, attempt),
         /no longer has current admission/,
       );
-      assert.deepEqual(listCoordinatorStartAttempts(runtime), {
-        attempts: [attempt],
-        complete: true,
+      assert.deepEqual(listCoordinatorStartupRecords(runtime), {
+        records: [attempt],
+        problems: [],
       });
     } finally {
       clock.mock.restore();
@@ -1684,26 +1687,139 @@ test("Coordinator startup inventory retains expired attempts and fails closed on
   );
 
   const directory = join(runtime.root, "manager-start-intents");
-  const incompatible = id();
-  const path = join(directory, `${createHash("sha256").update(incompatible).digest("hex")}.json`);
-  const legacyRecord = JSON.stringify({
+  const historical = {
     version: 1,
-    sessionId: incompatible,
+    sessionId: id(),
     canonicalRepoKey: attempt.canonicalRepoKey,
     checkoutPath: attempt.checkoutPath,
-    workspaceId: attempt.workspaceId,
+    workspaceId: "unrelated-workspace",
     paneId: attempt.paneId,
-    createdAt: attempt.createdAt,
-  });
+    tabId: attempt.tabId,
+    role: "assigned-lead",
+    assignmentRepoKey: "assignment-repository",
+    branch: "feature/work",
+    createdAt: 0,
+    admission: attempt.admission,
+  } satisfies HistoricalCoordinatorStartIntent;
+  const path = join(directory, startupRecordName(historical.sessionId));
+  const legacyRecord = JSON.stringify(historical);
   writeFileSync(path, legacyRecord);
-  assert.throws(() => readCoordinatorStartAttempt(runtime, incompatible), /Incompatible/);
+  assert.deepEqual(readCoordinatorStartupRecord(runtime, historical.sessionId), historical);
+  assert.throws(() => readCoordinatorStartAttempt(runtime, historical.sessionId), /Incompatible/);
   assert.throws(
-    () => writeCoordinatorStartAttempt(runtime, { ...attempt, sessionId: incompatible }),
+    () => getPendingCoordinatorStartAttempt(runtime, historical.sessionId),
+    /Incompatible/,
+  );
+  assert.throws(
+    () => writeCoordinatorStartAttempt(runtime, { ...attempt, sessionId: historical.sessionId }),
     /already exists/,
   );
-  assert.deepEqual(listCoordinatorStartAttempts(runtime), { attempts: [attempt], complete: false });
+  const inventory = listCoordinatorStartupRecords(runtime);
+  assert.deepEqual(inventory.problems, []);
+  assert.deepEqual(new Set(inventory.records), new Set([attempt, historical]));
+
+  const replaced = { ...historical, paneId: "replacement-pane" };
+  writeFileSync(path, JSON.stringify(replaced));
+  assert.throws(
+    () => settleCoordinatorStartupRecord(runtime, historical),
+    /changed before settlement/,
+  );
+  assert.deepEqual(readCoordinatorStartupRecord(runtime, historical.sessionId), replaced);
+
+  writeFileSync(path, JSON.stringify({ ...attempt, sessionId: historical.sessionId }));
+  assert.throws(
+    () => settleCoordinatorStartupRecord(runtime, replaced),
+    /changed before settlement/,
+  );
+  assert.equal(
+    readCoordinatorStartAttempt(runtime, historical.sessionId)?.launchId,
+    attempt.launchId,
+  );
+
+  writeFileSync(path, legacyRecord);
+  assert.equal(
+    settleCoordinatorStartupRecord(runtime, { ...historical, definition: undefined }),
+    true,
+  );
+  assert.equal(settleCoordinatorStartupRecord(runtime, historical), false);
+  assert.equal(readCoordinatorStartupRecord(runtime, historical.sessionId), undefined);
+  assert.deepEqual(listCoordinatorStartupRecords(runtime), { records: [attempt], problems: [] });
   assert.equal(settleCoordinatorStartAttempt(runtime, attempt), true);
-  assert.equal(readFileSync(path, "utf8"), legacyRecord);
+});
+
+function startupRecordName(sessionId: string): string {
+  return createHash("sha256").update(sessionId).digest("hex") + ".json";
+}
+
+test("Coordinator startup inventory classifies untrusted observations without accepting their scope", (t) => {
+  const runtime = supervisionRuntime(socket());
+  const directory = join(runtime.root, "manager-start-intents");
+  assert.deepEqual(listCoordinatorStartupRecords(runtime), { records: [], problems: [] });
+  mkdirSync(directory, { recursive: true });
+  const sessionId = id();
+  const recordName = startupRecordName(sessionId);
+  const path = join(directory, recordName);
+  const historical = {
+    version: 1,
+    sessionId,
+    canonicalRepoKey: join(runtime.root, "checkout", ".git"),
+    checkoutPath: join(runtime.root, "checkout"),
+    workspaceId: "workspace",
+    paneId: "pane",
+    createdAt: 0,
+  } satisfies HistoricalCoordinatorStartIntent;
+  writeFileSync(path, JSON.stringify(historical));
+  assert.deepEqual(readCoordinatorStartupRecord(runtime, sessionId), historical);
+  for (const [content, reason] of [
+    ["{", "invalid"],
+    [JSON.stringify({ ...historical, version: 3 }), "unsupported_version"],
+    [JSON.stringify({ ...historical, version: "1" }), "invalid"],
+    [JSON.stringify({ ...historical, sessionId: id() }), "invalid"],
+    [JSON.stringify({ ...historical, role: "assigned-lead" }), "invalid"],
+    [JSON.stringify({ ...historical, recoverySessionFile: historical.checkoutPath }), "invalid"],
+    [JSON.stringify({ ...historical, launchId: id() }), "invalid"],
+    [" ".repeat(8193), "unsafe_record"],
+  ] as const) {
+    writeFileSync(path, content);
+    assert.deepEqual(listCoordinatorStartupRecords(runtime), {
+      records: [],
+      problems: [{ reason, recordName }],
+    });
+    assert.throws(() => readCoordinatorStartupRecord(runtime, sessionId));
+  }
+  unlinkSync(path);
+  mkdirSync(path);
+  assert.deepEqual(listCoordinatorStartupRecords(runtime), {
+    records: [],
+    problems: [{ reason: "unsafe_record", recordName }],
+  });
+  assert.throws(() => readCoordinatorStartupRecord(runtime, sessionId));
+  rmSync(path, { recursive: true });
+  if (process.platform !== "win32") {
+    const target = join(directory, "ignored-target");
+    writeFileSync(target, JSON.stringify(historical));
+    symlinkSync(target, path);
+    assert.deepEqual(listCoordinatorStartupRecords(runtime), {
+      records: [],
+      problems: [{ reason: "unsafe_record", recordName }],
+    });
+    assert.throws(() => readCoordinatorStartupRecord(runtime, sessionId));
+    unlinkSync(path);
+    unlinkSync(target);
+  }
+  for (let i = 0; i < 2_001; i++) writeFileSync(join(directory, "ignored-" + i), "");
+  assert.deepEqual(listCoordinatorStartupRecords(runtime), {
+    records: [],
+    problems: [{ reason: "incomplete_scan" }],
+  });
+  rmSync(directory, { recursive: true });
+  writeFileSync(directory, "not a directory");
+  t.after(() => unlinkSync(directory));
+  assert.deepEqual(listCoordinatorStartupRecords(runtime), {
+    records: [],
+    problems: [{ reason: "unsafe_record" }],
+  });
+  assert.throws(() => readCoordinatorStartupRecord(runtime, sessionId), /Unsafe.*directory/);
 });
 
 test("lead coordination reader ignores only the retired pendingAsk field", () => {

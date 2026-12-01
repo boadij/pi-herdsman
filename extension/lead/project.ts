@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { StopOwnedAgentsResult } from "../agent-controller.ts";
 export type CoordinatorStopTarget = {
   role: "lead" | "manager";
@@ -28,6 +29,7 @@ import {
   projectTaskSummary,
   listPeerLeadRecords,
   readPeerLeadRecord,
+  samePeerLeadAuthority,
   peerRuntime,
   coordinatorPresenceState,
   migrateProjectAssignmentEvidenceAfter,
@@ -39,15 +41,22 @@ import {
   normalizeHerdrLifecycleState,
   EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
   readCoordinatorDefinitionBinding,
-  settleCoordinatorStartAttempt,
+  settleCoordinatorStartupRecord,
   readCoordinatorStartAttempt,
   matchesStartupAttestation,
-  listCoordinatorStartAttempts,
+  listCoordinatorStartupRecords,
+  readCoordinatorStartupRecord,
+  type CoordinatorStartupRecord,
   type CoordinatorStartAttempt,
   verifyAssignedLeadDefinition,
   writeCoordinatorStartAttempt,
 } from "../supervision.ts";
 import { coordinatorSessionDirectory, reserveCoordinatorSession } from "../coordinator-session.ts";
+import {
+  describeStartupInventoryProblems,
+  isCoordinatorStartupDispatchObsolete,
+  reconcileCoordinatorStartup,
+} from "../coordinator-startup.ts";
 import { OperationError } from "../errors.ts";
 import {
   canonicalCwd,
@@ -65,7 +74,6 @@ import {
   prepareHerdrCoordinatorPane,
   startHerdrCoordinatorInPane,
   HerdrStartFailure,
-  coordinatorLaunchPaneAbsent,
 } from "../herdr.ts";
 import { readResult, unacknowledgedRequestExists } from "../mailbox.ts";
 import {
@@ -216,7 +224,7 @@ export type LeadProjectHost = {
     ctx: ExtensionContext,
     sessionId: string,
     sessionPath?: string,
-    mode?: "activation",
+    mode?: "activation" | "presence",
   ): Promise<HerdrRecord[]>;
   liveAgent(ctx: ExtensionContext, sessionId: string, sessionPath?: string): Promise<HerdrRecord[]>;
   runHerdr: typeof import("../herdr.ts").runHerdr;
@@ -271,6 +279,7 @@ export type LeadProjectHost = {
     target: HerdrRecord,
     sessionId: string,
     signal?: AbortSignal,
+    revalidate?: () => Promise<void>,
   ): Promise<void>;
   stopProjectLead(
     sessionId: string,
@@ -477,6 +486,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     signal?: AbortSignal,
     heldLocks?: ReadonlySet<string>,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
+    revalidate?: () => Promise<void>,
+    guardStop?: () => Promise<void>,
   ) => {
     const result = await host.stopOwnedAgentsForSession(
       ctx,
@@ -487,7 +498,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     );
     observe?.(result, 0);
     if (!result.complete) throw new Error(`Agent-tree cleanup failed: ${result.summary}`);
-    await host.stopProjectLeadPane(ctx, target, session, signal);
+    // Full supervision revalidation may itself acquire a workspace lifecycle lock.
+    await revalidate?.();
+    await host.stopProjectLeadPane(ctx, target, session, signal, guardStop);
     if ((await host.liveLead(ctx, session)).length)
       throw new Error("Lead remains live after stop; work was preserved");
     let persisted = 0;
@@ -505,6 +518,22 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     observe?.(result, persisted);
     return { result, persisted };
   };
+  const assertStopGeneration = (session: string, role: "lead" | "manager", instanceId: string) => {
+    const state = host.readLeadCoordinationState(host.supervisionRuntime(), session);
+    if (
+      !state ||
+      state.piSessionId !== session ||
+      state.role !== role ||
+      state.instanceId !== instanceId
+    )
+      throw new Error("Coordinator role or generation changed before stop");
+    host.requireCompatibleBuild(
+      host.HERDSMAN_BUILD,
+      state.build,
+      "stop_hierarchy",
+      role + " " + session,
+    );
+  };
   const stop = async (
     session: string,
     ctx: ExtensionContext,
@@ -518,6 +547,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     },
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
     revalidate?: () => Promise<void>,
+    guardStop?: () => Promise<void>,
   ) => {
     const manager = await host.currentManager(ctx);
     const lease = host.managerLease();
@@ -574,7 +604,21 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       )
         throw new Error("Manager or project assignment changed before stop");
       await revalidate?.();
-      const stopped = await stopExecution(session, live[0], ctx, signal, heldLocks, observe);
+      const stopped = await stopExecution(
+        session,
+        live[0],
+        ctx,
+        signal,
+        heldLocks,
+        observe,
+        revalidate,
+        revalidate && expectedLead
+          ? async () => {
+              await guardStop?.();
+              assertStopGeneration(session, "lead", expectedLead.instanceId);
+            }
+          : undefined,
+      );
       return {
         content: [
           {
@@ -616,23 +660,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     revalidate: () => Promise<void>,
     signal?: AbortSignal,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
+    guardStop?: () => Promise<void>,
   ) => {
     const verify = async () => {
       await revalidate();
-      const state = host.readLeadCoordinationState(host.supervisionRuntime(), target.sessionId);
-      if (
-        !state ||
-        state.piSessionId !== target.sessionId ||
-        state.role !== target.role ||
-        state.instanceId !== target.instanceId
-      )
-        throw new Error("Coordinator role or generation changed before stop");
-      host.requireCompatibleBuild(
-        host.HERDSMAN_BUILD,
-        state.build,
-        "stop_hierarchy",
-        `Coordinator ${target.sessionId}`,
-      );
+      assertStopGeneration(target.sessionId, target.role, target.instanceId);
       const live = await host.liveLead(ctx, target.sessionId);
       const exact = live[0];
       if (
@@ -659,6 +691,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           signal,
           heldLocks,
           observe,
+          async () => {
+            await verify();
+          },
+          async () => {
+            await guardStop?.();
+            assertStopGeneration(target.sessionId, target.role, target.instanceId);
+          },
         );
         return {
           closures: stopped.result.closures?.length ?? 0,
@@ -3295,7 +3334,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         };
       }
     };
-    const queueResumeHandoff = async (includeAssignment: boolean) => {
+    const queueResumeHandoff = async (
+      includeAssignment: boolean,
+      verifyDelivery?: () => Promise<void>,
+    ) => {
       if (operation.action !== "resume" || !preparedResumeMessage)
         throw new Error("Resume handoff was not prepared");
       const prepared = preparedResumeMessage;
@@ -3328,6 +3370,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             branch,
             async () => {
               await assertResumePlacement();
+              await verifyDelivery?.();
               resumeEvidenceScope?.verify();
               publish();
             },
@@ -3346,7 +3389,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const live = operation.action === "resume" ? await liveAgent(ctx, currentAssignment!.id) : [];
     if (live.length > 1) throw new Error(`Assignment ${id} has ambiguous live Lead identity`);
     const runningLead =
-      live.length === 1 && !readCoordinatorStartAttempt(runtime, id) ? live[0] : undefined;
+      live.length === 1 && !readCoordinatorStartupRecord(runtime, id) ? live[0] : undefined;
     let savedSessionCwd: string | undefined;
     let resumeSessionPath = currentAssignment?.piSessionFile;
     if (operation.action === "resume") {
@@ -3483,7 +3526,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (branchWorktrees.length > 1)
       throw new Error(`Multiple Herdr worktrees match branch ${branch}`);
     if (runningLead) {
-      if (readCoordinatorStartAttempt(runtime, id))
+      if (readCoordinatorStartupRecord(runtime, id))
         throw new Error("Lead startup attempt changed during project activation");
       const state = readLeadCoordinationState(runtime, id);
       requireCompatibleBuild(HERDSMAN_BUILD, state?.build, operationName, `Lead ${id}`);
@@ -3522,7 +3565,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           candidates[0].tab_id !== runningLead.tab_id ||
           candidates[0].pane_id !== runningLead.pane_id ||
           !matchesExpectedSession(candidates[0].agent_session, { id, path }) ||
-          readCoordinatorStartAttempt(runtime, id)
+          readCoordinatorStartupRecord(runtime, id)
         )
           throw new Error("Running Lead changed before recording the saved session");
       });
@@ -4003,20 +4046,23 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       let lead: any;
       // The worktree may have been reopened. Reconcile the attempt at its
       // original placement; use the newly verified workspace for replacement.
-      let startup = readCoordinatorStartAttempt(runtime, assignment.id);
+      const retained = readCoordinatorStartupRecord(runtime, assignment.id);
+      let startup = retained?.version === 2 ? retained : undefined;
       if (
-        startup &&
-        (startup.role !== "assigned-lead" ||
-          startup.canonicalRepoKey !== manager.canonicalRepoKey ||
-          startup.assignmentRepoKey !== manager.repoKey ||
-          startup.branch !== assignment.branch ||
-          !sameDirectory(startup.checkoutPath, cwd!) ||
+        retained &&
+        (retained.role !== "assigned-lead" ||
+          retained.canonicalRepoKey !== manager.canonicalRepoKey ||
+          retained.assignmentRepoKey !== manager.repoKey ||
+          retained.branch !== assignment.branch ||
+          (retained.definition !== undefined && retained.definition !== name) ||
+          !sameDirectory(retained.checkoutPath, cwd!) ||
           !assignment.piSessionFile ||
-          !sameObservedSessionPath(startup.sessionFile, assignment.piSessionFile))
+          (retained.version === 2 &&
+            !sameObservedSessionPath(retained.sessionFile, assignment.piSessionFile)))
       )
         throw new Error("Retained startup attempt does not match the exact Lead assignment");
-      const startupFailure = (attempt: CoordinatorStartAttempt) => {
-        if (attempt.phase === "failed")
+      const startupFailure = (attempt: CoordinatorStartupRecord) => {
+        if (attempt.version === 2 && attempt.phase === "failed")
           throw new Error(
             `Lead startup failed (${attempt.failure.stage}) for session ${assignment.id}: ${attempt.failure.message}. Assignment preserved; inspect pane ${attempt.paneId} before retrying.`,
           );
@@ -4037,7 +4083,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const isCurrentCandidate = (agent: HerdrRecord) =>
         agent.workspace_id === workspaceId &&
         (agent.name === expectedName ||
-          (startup && agent.pane_id === startup.paneId) ||
+          (retained && agent.pane_id === retained.paneId) ||
           (isPiAgent(agent) &&
             (herdrSessionId(agent) === assignment.id ||
               (agent.pane_id === initialPaneId && agent.tab_id === initialTabId))));
@@ -4103,7 +4149,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           comparisonWarning = "Could not initialize the branch comparison target.";
         }
       }
-      const verifyLeadCandidate = (candidate: any, panes: HerdrRecord[]): boolean => {
+      const verifyLeadCandidate = (
+        candidate: any,
+        panes: HerdrRecord[],
+        attempt: CoordinatorStartAttempt | undefined,
+      ): boolean => {
         const reported = sessionIdentity(candidate?.agent_session);
         if (!reported) return false;
         const resolvedSessionId = herdrSessionId(candidate);
@@ -4134,7 +4184,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           (state && ((state.role ?? "lead") !== "lead" || state.piSessionId !== assignment.id))
         )
           throw new Error("Existing session in new worktree has a conflicting role or identity");
-        const attempt = currentStartup();
         if (attempt) {
           const placement = panes.filter((pane) => pane?.pane_id === attempt.paneId);
           if (
@@ -4167,28 +4216,167 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           candidate.pane_id !== initialPaneId || candidate.tab_id !== initialTabId;
         paneId = candidate.pane_id;
         tabId = candidate.tab_id;
-        if (verifyLeadCandidate(candidate, currentInventory.panes)) lead = candidate;
+        if (!retained && verifyLeadCandidate(candidate, currentInventory.panes, undefined))
+          lead = candidate;
       }
-      if (startup && !lead) {
-        if (!(await coordinatorLaunchPaneAbsent(pi, ctx, startup, signal))) {
-          startupFailure(currentStartup()!);
-          throw new Error(
-            `Lead startup remains unsettled for session ${assignment.id} in pane ${startup.paneId}; assignment preserved`,
-          );
-        }
-        await assertManagerCurrent();
+      const revalidateStartupAuthority = async () => {
         await assertResumePlacement();
-        settleCoordinatorStartAttempt(runtime, startup);
+        if (operation.action === "delegate") await assertAssignedGitCheckout(cwd!);
+        const latest = readProjectAssignment(runtime, manager.repoKey, branch);
+        if (
+          latest?.id !== assignment.id ||
+          latest.piSessionFile !== assignment.piSessionFile ||
+          latest.definition !== assignment.definition
+        )
+          throw new Error("Project assignment changed before startup settlement");
+        await assertManagerCurrent();
+      };
+      // Bind saved readiness to the currently live peer lock generation and to
+      // the actual foreground process in the observed pane, not just its ID.
+      const verifyCurrentLeadGeneration = async (
+        candidate: HerdrRecord,
+        attempt?: CoordinatorStartAttempt,
+      ): Promise<boolean> => {
+        // Peer locks bind process birth only on Linux. An orphaned launch
+        // cannot be attributed to an observed PID on other platforms.
+        if (process.platform !== "linux") return false;
+        const peers = peerRuntime();
+        const path = assignment.piSessionFile;
+        try {
+          const presence = readPeerLeadRecord(peers, id);
+          if (
+            !presence ||
+            !path ||
+            presence.role !== "lead" ||
+            presence.sessionKind !== "managed" ||
+            presence.socket !== process.env.HERDR_SOCKET_PATH ||
+            !presence.expectedSessionPath ||
+            !sameObservedSessionPath(path, presence.expectedSessionPath) ||
+            !matchesCoordinatorObservation(candidate, { ...presence, piSessionFile: path })
+          )
+            return false;
+          const observed = await runHerdr(
+            pi,
+            ctx,
+            ["pane", "process-info", "--pane", presence.paneId],
+            { signal },
+          );
+          const info = observed?.process_info;
+          if (
+            info?.pane_id !== presence.paneId ||
+            !Array.isArray(info.foreground_processes) ||
+            !info.foreground_processes.some(
+              (entry: HerdrRecord) => entry?.pid === presence.claim.pid,
+            )
+          )
+            return false;
+          const current = readPeerLeadRecord(peers, id);
+          if (!current || !samePeerLeadAuthority(current, presence)) return false;
+          const state = coordinatorPresenceState(current);
+          return !!state && (!attempt || matchesStartupAttestation(state, attempt, HERDSMAN_BUILD));
+        } catch {
+          signal?.throwIfAborted();
+          return false;
+        }
+      };
+      let verifiedStartupLead: HerdrRecord | undefined;
+      const verifyStartupReady = async (attempt: CoordinatorStartAttempt) => {
+        const observed = await herdrSessionSnapshot(pi, ctx, signal);
+        const candidates = observed.agents.filter(
+          (agent) =>
+            agent?.pane_id === attempt.paneId ||
+            herdrSessionId(agent) === attempt.sessionId ||
+            matchesExpectedSession(agent?.agent_session, {
+              id: attempt.sessionId,
+              path: attempt.sessionFile,
+            }),
+        );
+        verifiedStartupLead =
+          attempt.workspaceId === workspaceId &&
+          candidates.length === 1 &&
+          isPiAgent(candidates[0]) &&
+          verifyLeadCandidate(candidates[0], observed.panes, attempt) &&
+          ((startedLead && coordinatorAdmissionClaimIsCurrent(attempt.admission)) ||
+            (await verifyCurrentLeadGeneration(candidates[0], attempt)))
+            ? candidates[0]
+            : undefined;
+        return !!verifiedStartupLead;
+      };
+      const reconcileStartup = (record: CoordinatorStartupRecord, target = false) =>
+        reconcileCoordinatorStartup(pi, ctx, record, {
+          mode: "settle",
+          admission: admissionClaim,
+          signal,
+          revalidate: revalidateStartupAuthority,
+          verifyReady: target ? verifyStartupReady : undefined,
+        });
+      // Presence verifies the current execution generation independently of
+      // launch attestation. Delivery cannot settle unproven startup evidence.
+      const observeRetainedLiveLead = async (record: CoordinatorStartupRecord) => {
+        if (operation.action !== "resume" || record.workspaceId !== workspaceId) return;
+        const matches = await liveLead(ctx, id, assignment.piSessionFile, "presence");
+        const candidate = matches[0];
+        if (
+          matches.length === 1 &&
+          candidate.workspace_id === record.workspaceId &&
+          candidate.pane_id === record.paneId &&
+          candidate.tab_id === record.tabId &&
+          verifyLeadCandidate(candidate, [], undefined) &&
+          (await verifyCurrentLeadGeneration(candidate)) &&
+          coordinatorAdmissionClaimIsCurrent(admissionClaim) &&
+          isCoordinatorStartupDispatchObsolete(record) &&
+          isDeepStrictEqual(readCoordinatorStartupRecord(runtime, id), record)
+        )
+          return candidate;
+      };
+      let retainedLive: CoordinatorStartupRecord | undefined;
+      let verifyRetainedDelivery: (() => Promise<unknown>) | undefined;
+      if (retained) {
+        const result = await reconcileStartup(retained, true);
+        if (result.status === "unresolved") {
+          lead = await observeRetainedLiveLead(retained);
+          if (!lead) {
+            startupFailure(readCoordinatorStartupRecord(runtime, id) ?? retained);
+            throw new Error(
+              `Lead startup remains unsettled for session ${assignment.id} in pane ${retained.paneId}; assignment preserved. ${result.reason}`,
+            );
+          }
+          retainedLive = retained;
+          verifyRetainedDelivery = () => observeRetainedLiveLead(retained);
+        } else {
+          lead = result.status === "ready" ? verifiedStartupLead : undefined;
+          if (lead && retained.version === 2)
+            verifyRetainedDelivery = () => verifyStartupReady(retained);
+        }
+        paneId = lead?.pane_id ?? initialPaneId;
+        tabId = lead?.tab_id ?? initialTabId;
         startup = undefined;
       }
-      const startupInventory = listCoordinatorStartAttempts(runtime);
-      if (
-        !startupInventory.complete ||
-        startupInventory.attempts.some(
-          (attempt) => attempt.workspaceId === workspaceId && attempt.sessionId !== assignment.id,
-        )
-      )
-        throw new Error("Cannot rule out a competing Coordinator startup in the branch workspace");
+      if (!lead || retained) {
+        const { records, problems } = listCoordinatorStartupRecords(runtime);
+        if (problems.length) throw new Error(describeStartupInventoryProblems(problems));
+        for (const record of records) {
+          if (record.sessionId === id) {
+            if (retainedLive && isDeepStrictEqual(record, retainedLive)) continue;
+            throw new Error(
+              "Lead startup record appeared during project activation; reobserve retained evidence.",
+            );
+          }
+          if (
+            record.workspaceId !== workspaceId &&
+            record.paneId !== initialPaneId &&
+            record.paneId !== paneId &&
+            !(record.assignmentRepoKey === manager.repoKey && record.branch === branch) &&
+            !sameAssignmentCheckoutPath(record.checkoutPath, cwd!)
+          )
+            continue;
+          const result = await reconcileStartup(record);
+          if (result.status === "unresolved")
+            throw new Error(
+              `Cannot rule out a competing Coordinator startup for session ${record.sessionId} in pane ${record.paneId}. ${result.reason}`,
+            );
+        }
+      }
       await assertUnoccupied(workspaceId!);
       const originalPaneRunsPi = async () => {
         const processInfo = await runHerdr(
@@ -4378,7 +4566,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           }).catch((error: unknown) => {
             if (error instanceof HerdrStartFailure && !error.attempt.launchMayHaveStarted) {
               try {
-                settleCoordinatorStartAttempt(runtime, intent);
+                settleCoordinatorStartupRecord(runtime, intent);
               } catch (cleanupError) {
                 throw new Error(
                   `${error.message}; unused Lead startup intent could not be removed: ${String(cleanupError)}`,
@@ -4426,7 +4614,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
               operationName,
               `Lead ${assignment.id}`,
             );
-          if (verifyLeadCandidate(candidates[0], inventory.panes)) {
+          if (verifyLeadCandidate(candidates[0], inventory.panes, attempt)) {
             lead = candidates[0];
             break;
           }
@@ -4486,30 +4674,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         );
       }
       if (startup) {
-        const attempt = currentStartup()!;
-        const observed = await herdrSessionSnapshot(pi, ctx, signal);
-        const candidates = observed.agents.filter(
-          (agent) =>
-            agent?.pane_id === attempt.paneId ||
-            herdrSessionId(agent) === attempt.sessionId ||
-            matchesExpectedSession(agent?.agent_session, {
-              id: attempt.sessionId,
-              path: attempt.sessionFile,
-            }),
-        );
-        if (candidates.length !== 1 || !verifyLeadCandidate(candidates[0], observed.panes))
-          throw new Error("Could not reverify the exact Lead startup before handoff");
-        await assertManagerCurrent();
-        await assertResumePlacement();
-        if (operation.action === "delegate") await assertAssignedGitCheckout(cwd!);
-        const latest = readProjectAssignment(runtime, manager.repoKey, branch);
-        if (
-          latest?.id !== assignment.id ||
-          latest.piSessionFile !== assignment.piSessionFile ||
-          latest.definition !== assignment.definition
-        )
-          throw new Error("Project assignment changed before startup settlement");
-        settleCoordinatorStartAttempt(runtime, attempt);
+        const result = await reconcileStartup(currentStartup()!, true);
+        if (result.status !== "ready")
+          throw new Error(
+            "Could not reverify the exact Lead startup before handoff. " +
+              (result.status === "unresolved" ? result.reason : "Startup placement is absent."),
+          );
         startup = undefined;
       }
       if (operation.action === "resume" && !resumeMessageQueued) {
@@ -4533,7 +4703,18 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             "Manager or project assignment changed during resume handoff preparation",
           );
         await assertResumePlacement();
-        await queueResumeHandoff(false);
+        await queueResumeHandoff(
+          false,
+          verifyRetainedDelivery
+            ? async () => {
+                await assertManagerCurrent();
+                if (!(await verifyRetainedDelivery?.()))
+                  throw new Error(
+                    "Running Lead or retained startup evidence changed before resume delivery",
+                  );
+              }
+            : undefined,
+        );
       }
       await assertManagerCurrent();
       const latestState = readLeadCoordinationState(supervisionRuntime(), assignment.id);

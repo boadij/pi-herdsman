@@ -3414,6 +3414,7 @@ export async function stopHerdrAgentPreservingPane(
     session?: ExpectedSession;
   },
   signal?: AbortSignal,
+  revalidate?: () => Promise<void>,
 ): Promise<void> {
   const release = await lockLifecycleForWorkspace(expected?.workspaceId ?? workspace(ctx), signal);
   try {
@@ -3445,6 +3446,9 @@ export async function stopHerdrAgentPreservingPane(
     const alreadyAtShell = settledShell(proved.process, proved.process);
     if (!alreadyAtShell && sameShellProcessOwner(proved.process, proved.process))
       error("rollback", `pane ${proved.paneId} foreground shell has unproven occupants`);
+    // Recheck supervisory generation after child cleanup and the Herdr proofs,
+    // while still holding the workspace lock and before sending any keys.
+    if (revalidate) await revalidate();
     if (!alreadyAtShell)
       await runHerdr(pi, ctx, ["agent", "send-keys", proved.paneId, "ctrl+c", "ctrl+d"], {
         signal,
@@ -3700,12 +3704,18 @@ export async function rollbackHerdrStart(
   }
 }
 
+export type NativeStartupObservation = CoordinatorObservation & {
+  piSessionFile: string;
+  tabId: string;
+};
+
 /** A missing registry entry alone cannot rule out an in-flight launch. */
 export async function coordinatorLaunchPaneAbsent(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  target: { workspaceId: string; paneId: string; sessionId: string; sessionFile: string },
+  target: { workspaceId: string; paneId: string; sessionId: string; sessionFile?: string },
   signal?: AbortSignal,
+  native?: NativeStartupObservation,
 ): Promise<boolean> {
   const release = await lockLifecycleForWorkspace(target.workspaceId, signal);
   try {
@@ -3721,6 +3731,49 @@ export async function coordinatorLaunchPaneAbsent(
         throw error;
     }
     const snapshot = await herdrSessionSnapshot(pi, ctx, signal);
+    let selfPane: HerdrRecord | undefined;
+    let selfAgent: HerdrRecord | undefined;
+    if (native) {
+      if (native.paneId === target.paneId || native.piSessionId !== target.sessionId) return false;
+      const panes = snapshot.panes.filter((pane) => pane?.pane_id === native.paneId);
+      const agents = snapshot.agents.filter((agent) => agent?.pane_id === native.paneId);
+      const [pane] = panes;
+      const [agent] = agents;
+      const matchesSelf = (entry: HerdrRecord) => {
+        const session = sessionIdentity(entry.agent_session);
+        // A relative report has no authoritative cwd for resolving its path.
+        return (
+          !!session &&
+          (session.kind === "id" || isAbsolute(session.value)) &&
+          matchesCoordinatorObservation(entry, native)
+        );
+      };
+      if (
+        panes.length !== 1 ||
+        agents.length !== 1 ||
+        pane.workspace_id !== native.workspaceId ||
+        pane.tab_id !== native.tabId ||
+        typeof pane.terminal_id !== "string" ||
+        !pane.terminal_id ||
+        (pane.agent_session != null && !matchesSelf(pane)) ||
+        !matchesSelf(agent)
+      )
+        return false;
+      const owner = await paneProcess(pi, ctx, native.paneId, signal, undefined, true);
+      // Unlike an observed foreign PID, our own PID cannot have been reused
+      // while this code is running. The Herdr server must see the same PID space.
+      // The observing Herdr CLI can itself be another member of this group.
+      if (
+        !owner ||
+        owner.shell_pid === process.pid ||
+        owner.foreground_process_group_id !== process.pid ||
+        (owner as PaneProcessWithCompleteness)[foregroundProcessesComplete] !== true ||
+        owner.foreground_processes?.filter(({ pid }) => pid === process.pid).length !== 1
+      )
+        return false;
+      selfPane = pane;
+      selfAgent = agent;
+    }
     const conflicts = (entry: HerdrRecord) => {
       if (entry?.pane_id === target.paneId) return true;
       if (entry?.agent_session == null) return false;
@@ -3732,7 +3785,8 @@ export async function coordinatorLaunchPaneAbsent(
       try {
         if (
           !isAbsolute(session.value) ||
-          sameObservedSessionPath(session.value, target.sessionFile) ||
+          (target.sessionFile !== undefined &&
+            sameObservedSessionPath(session.value, target.sessionFile)) ||
           !statSync(session.value).isFile()
         )
           return true;
@@ -3742,7 +3796,10 @@ export async function coordinatorLaunchPaneAbsent(
         return true;
       }
     };
-    return !snapshot.panes.some(conflicts) && !snapshot.agents.some(conflicts);
+    return (
+      !snapshot.panes.some((entry) => entry !== selfPane && conflicts(entry)) &&
+      !snapshot.agents.some((entry) => entry !== selfAgent && conflicts(entry))
+    );
   } finally {
     release();
   }
