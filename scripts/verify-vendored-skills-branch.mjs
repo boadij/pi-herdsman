@@ -66,12 +66,10 @@ function apiTree(tree, label) {
       }
       continue;
     }
-    if (
-      !(
-        (entry.type === "blob" && ["100644", "100755", "120000"].includes(entry.mode)) ||
-        (entry.type === "commit" && entry.mode === "160000")
-      )
-    ) {
+    if (!(
+      (entry.type === "blob" && ["100644", "100755", "120000"].includes(entry.mode)) ||
+      (entry.type === "commit" && entry.mode === "160000")
+    )) {
       throw new Error(`Cannot verify reserved branch: unsupported ${label} tree entry`);
     }
     result.set(entry.path, {

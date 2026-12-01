@@ -8857,12 +8857,10 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         try {
           scope = await worktreeGroupScope(pi, ctx, sender.workspace_id, ctx.signal);
         } catch (error) {
-          if (
-            !(
-              error instanceof OperationError &&
-              error.detail.details?.herdrCode === "not_git_worktree"
-            )
-          )
+          if (!(
+            error instanceof OperationError &&
+            error.detail.details?.herdrCode === "not_git_worktree"
+          ))
             throw error;
         }
         const state = readLeadCoordinationState(supervisionRuntime(), record.leadSessionId);
@@ -8969,12 +8967,9 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       try {
         localScope = await localRepositoryScope(pi, ctx, workspaceId, ctx.signal);
       } catch (error) {
-        if (
-          !(
-            error instanceof OperationError &&
-            error.detail.details?.herdrCode === "not_git_worktree"
-          )
-        )
+        if (!(
+          error instanceof OperationError && error.detail.details?.herdrCode === "not_git_worktree"
+        ))
           throw error;
       }
       const supervisor = await host.resolveEffectiveSupervisor(
@@ -10452,12 +10447,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       try {
         scope = await host.worktreeGroupScope(ctx, workspaceId, ctx.signal);
       } catch (error) {
-        if (
-          !(
-            error instanceof OperationError &&
-            error.detail.details?.herdrCode === "not_git_worktree"
-          )
-        )
+        if (!(
+          error instanceof OperationError && error.detail.details?.herdrCode === "not_git_worktree"
+        ))
           throw error;
         const chief = await currentChiefAuthority(ctx, true);
         return chief
