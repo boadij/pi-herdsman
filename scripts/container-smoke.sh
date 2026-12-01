@@ -382,11 +382,13 @@ verify_optional_packages() {
       if (!fs.lstatSync(tarball).isFile() || !fs.readFileSync(tarball).equals(bytes))
         throw new Error(name + " retained tarball differs from the image seed");
       validateSeedMetadata(npm, spec, tarball);
-      const imageSeed = path.join("/opt/pi-herdsman-npm-seed/node_modules", name);
-      execFileSync("diff", ["-qr", "--no-dereference", "--", imageSeed, installed], { stdio: "inherit" });
+      if (process.argv[2] === "pristine") {
+        const imageSeed = path.join("/opt/pi-herdsman-npm-seed/node_modules", name);
+        execFileSync("diff", ["-qr", "--no-dereference", "--", imageSeed, installed], { stdio: "inherit" });
+      }
       console.log(source + "@" + version);
     }
-  ' "${1:-/home/herdsman/.pi/agent}"
+  ' "${2:-/home/herdsman/.pi/agent}" "${1:-}"
 }
 
 verify_no_optional_packages() {
@@ -528,7 +530,7 @@ NODE
 echo 'stage: offline seed, restart, and recreation'
 start_offline "$offline_home" "$offline_ssh"
 verify_seeded_package
-verify_optional_packages
+verify_optional_packages pristine
 client_key_sha="$(docker exec "$name" sha256sum /home/herdsman/.ssh/id_ed25519 | cut -d' ' -f1)"
 client_public="$(docker exec "$name" awk '{print $2}' /home/herdsman/.ssh/id_ed25519.pub)"
 test -n "$client_public"
@@ -549,7 +551,7 @@ test "$(docker exec "$name" sha256sum /home/herdsman/.ssh/id_ed25519 | cut -d' '
 test "$(docker exec "$name" awk '{print $2}' /home/herdsman/.ssh/id_ed25519.pub)" = "$client_public"
 test "$(seed_state)" = "$initial_seed_state"
 docker exec --user herdsman "$name" sh -c \
-  'test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/.smoke-preserve)" = persistent-copy'
+  'for package in pi-herdsman pi-file; do test "$(cat "/home/herdsman/.pi/agent/npm/node_modules/$package/.smoke-preserve")" = persistent-copy || exit; done'
 before_recreation="$(seed_state)"
 docker rm -f "$name" >/dev/null
 start_offline "$offline_home" "$offline_ssh"
@@ -559,7 +561,7 @@ test "$(docker exec "$name" sha256sum /home/herdsman/.ssh/id_ed25519 | cut -d' '
 test "$(docker exec "$name" awk '{print $2}' /home/herdsman/.ssh/id_ed25519.pub)" = "$client_public"
 test "$(seed_state)" = "$before_recreation"
 docker exec --user herdsman "$name" sh -c \
-  'test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/.smoke-preserve)" = persistent-copy'
+  'for package in pi-herdsman pi-file; do test "$(cat "/home/herdsman/.pi/agent/npm/node_modules/$package/.smoke-preserve")" = persistent-copy || exit; done'
 docker exec "$name" sh -c \
   'printf replacement-image-seed > /opt/pi-herdsman-npm-seed/node_modules/pi-herdsman/README.md; mkdir /tmp/replacement-package; tar -xzf /opt/pi-herdsman-seed.tgz -C /tmp/replacement-package; printf replacement >> /tmp/replacement-package/package/README.md; tar -czf /opt/pi-herdsman-seed.tgz -C /tmp/replacement-package package'
 docker exec "$name" sh -ec '
@@ -608,7 +610,7 @@ echo 'stage: custom agent directory'
 custom_agent=/home/herdsman/custom-agent
 docker volume rm "$damaged_home" "$damaged_ssh" >/dev/null 2>&1 || true
 start_offline "$damaged_home" "$damaged_ssh" "$image" "$custom_agent"
-verify_optional_packages "$custom_agent"
+verify_optional_packages pristine "$custom_agent"
 verify_no_optional_packages
 custom_seed_state="$(seed_state "$custom_agent")"
 docker exec --user herdsman "$name" sh -ec '
