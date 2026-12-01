@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG NODE_IMAGE=node:26.14.0-trixie-slim
-ARG MISE_VERSION=2026.11.16
+ARG MISE_VERSION=2026.12.0
 
 FROM ${NODE_IMAGE} AS package
 
