@@ -3105,7 +3105,10 @@ test("result delivery reports retirement-policy uncertainty without losing resul
     hasSessionFile = true,
     resultStatus: "completed" | "failed" = "completed",
   ): Promise<any> => {
-    const identity = recoveryIdentity(label);
+    const identity = {
+      ...recoveryIdentity(label),
+      piSessionFile: join(testTmpRoot, `${label}-agent.jsonl`),
+    };
     const child = {
       ...managedState(label, undefined, identity),
       ...(hasSessionFile ? {} : { piSessionFile: undefined }),

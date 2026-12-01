@@ -1,7 +1,7 @@
 import { lstatSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { coordinatorLaunchPaneAbsent } from "./herdr.ts";
+import { coordinatorLaunchPaneAbsent, type NativeStartupObservation } from "./herdr.ts";
 import {
   coordinatorAdmissionClaimIsCurrent,
   coordinatorAdmissionLockPath,
@@ -35,6 +35,8 @@ type ReconciliationOptions = {
       admission: ProcessLockClaim;
       /** Throw if operation-specific authority or target identity has changed. */
       revalidate: () => void | Promise<void>;
+      /** Only the restoring Pi may exclude its own verified foreground execution. */
+      nativeExecution?: () => NativeStartupObservation;
     }
 );
 
@@ -120,6 +122,7 @@ export async function reconcileCoordinatorStartup(
           sessionFile: record.version === 2 ? record.sessionFile : record.recoverySessionFile,
         },
         signal,
+        options.mode === "settle" ? options.nativeExecution?.() : undefined,
       );
 
     failure = "Could not verify exact Coordinator readiness or Herdr placement.";
@@ -138,6 +141,7 @@ export async function reconcileCoordinatorStartup(
       failure = "Could not reobserve exact Coordinator readiness or Herdr placement.";
       if (!(await (status === "ready" ? ready() : absent())))
         return unresolved("Coordinator readiness or placement changed during reconciliation.");
+      if (status === "absent" && options.nativeExecution) await options.revalidate();
     }
 
     signal?.throwIfAborted();

@@ -234,6 +234,13 @@ the operation, leaving its record unchanged. Unknown scope is not proof that
 a record is unrelated. To retire an absent launch, Herdsman must verify in
 fresh Herdr observations that the original pane is absent and no matching
 execution appears elsewhere, and rule out dispatch by the previous launcher.
+During native Lead restoration in a different pane, the current Pi process
+does not count as a conflict if Herdr reports its exact saved session and
+placement and verifies that Pi leads that pane's foreground process group.
+If the Herdr server cannot provide that process evidence in Pi's PID namespace,
+or has not registered the current session, restoration preserves the record
+and refuses. This exception does not apply to supervisor recovery or a restart
+in the original pane.
 Settlement requires current authority and an unchanged record. A timeout,
 reported failure, expired record, incompatible build, or missing Agent listing
 does not by itself prove absence or justify deleting the record.

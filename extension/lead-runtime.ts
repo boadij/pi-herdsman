@@ -5084,6 +5084,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         (record.version === 2 && !sameObservedSessionPath(file, record.sessionFile))
       )
         throw new Error("Cannot verify the exact native Coordinator session for reconciliation.");
+      return file;
     };
     revalidate();
     const admission = acquireCoordinatorAdmission();
@@ -5092,7 +5093,18 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         mode: "settle",
         admission: admission.claim,
         signal: ctx.signal,
-        revalidate,
+        revalidate: () => {
+          revalidate();
+        },
+        nativeExecution: () => {
+          const piSessionFile = revalidate();
+          const paneId = roleHost.paneId();
+          const tabId = roleHost.identity.tabId;
+          const workspaceId = roleHost.workspaceId();
+          if (!paneId || !tabId || !workspaceId)
+            throw new Error("Cannot verify the current native Coordinator placement.");
+          return { piSessionId: record.sessionId, piSessionFile, paneId, tabId, workspaceId };
+        },
         verifyReady: async (attempt) => {
           // A different Pi process in the same pane cannot borrow our launch proof.
           const ownsStartup = () => {

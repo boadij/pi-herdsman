@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { createServer, type Socket } from "node:net";
@@ -6775,6 +6775,10 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "ready",
     "native same-pane ambiguity",
     "native absent launch",
+    "native absent launch with competing observation",
+    "native absent launch with late ambiguous observation",
+    "native absent launch with relative session observation",
+    "native absent launch without foreground ownership",
   ]) {
     await t.test(scenario, async () => {
       setLeadEnvironment();
@@ -6785,7 +6789,13 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const sessionId = randomUUID();
       const sessionFile = join(testTmpRoot, `${sessionId}.jsonl`);
       const launchId = randomUUID();
-      const absent = scenario === "native absent launch";
+      const competing = scenario === "native absent launch with competing observation";
+      const unverified = scenario === "native absent launch without foreground ownership";
+      const lateAmbiguous = scenario === "native absent launch with late ambiguous observation";
+      const relativeReport = scenario === "native absent launch with relative session observation";
+      const absent = scenario.startsWith("native absent launch");
+      const restoredFromAbsence = scenario === "native absent launch";
+      let snapshotCount = 0;
       const ambiguous = scenario === "native same-pane ambiguity";
       const native = absent || ambiguous;
       const attemptPaneId = absent ? "old-coordinator-pane" : paneId;
@@ -6840,6 +6850,23 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         entries,
         exec: (command, args) => {
           if (native && command === "herdr" && args[0] === "pane" && args[1] === "process-info") {
+            if (absent && args[3] === paneId) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  id: AGENT_ID,
+                  result: {
+                    process_info: {
+                      pane_id: paneId,
+                      shell_pid: process.pid + 1,
+                      foreground_process_group_id: unverified ? process.pid + 2 : process.pid,
+                      foreground_processes: [{ pid: process.pid }, { pid: process.pid + 2 }],
+                    },
+                  },
+                }),
+                stderr: "",
+              };
+            }
             assert.deepEqual(args, ["pane", "process-info", "--pane", attemptPaneId]);
             return absent
               ? {
@@ -6857,11 +6884,44 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
                 };
           }
           if (absent && command === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            snapshotCount++;
+            const relativeFile = relative(process.cwd(), sessionFile);
+            const current = relativeReport
+              ? {
+                  ...agent,
+                  agent_session: {
+                    ...agent.agent_session,
+                    kind: "path",
+                    value: isAbsolute(relativeFile) ? "unresolved.jsonl" : relativeFile,
+                  },
+                }
+              : agent;
+            const agents = [current];
+            if (competing || (lateAmbiguous && snapshotCount === 2))
+              agents.push({
+                ...agent,
+                pane_id: "competing-pane",
+                ...(lateAmbiguous
+                  ? {
+                      agent_session: {
+                        ...agent.agent_session,
+                        kind: "path",
+                        value: "unresolved.jsonl",
+                      },
+                    }
+                  : {}),
+              });
             return {
               code: 0,
               stdout: JSON.stringify({
                 id: AGENT_ID,
-                result: { snapshot: { panes: [], agents: [], workspaces: [] } },
+                result: {
+                  snapshot: {
+                    panes: [{ ...current, terminal_id: terminalId }],
+                    agents,
+                    workspaces: [],
+                  },
+                },
               }),
               stderr: "",
             };
@@ -6970,7 +7030,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
             ? "failed"
             : scenario === "ready" || ambiguous
               ? "claimed"
-              : absent
+              : restoredFromAbsence
                 ? undefined
                 : "pending",
           JSON.stringify(entries),
@@ -6982,7 +7042,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           );
           assert.equal(attempt.failure.message, failureReason);
         }
-        assert.equal(realFs.existsSync(inboxPath), scenario !== "ready" && !absent);
+        assert.equal(realFs.existsSync(inboxPath), scenario !== "ready" && !restoredFromAbsence);
         const state = readLeadCoordinationState(runtime, sessionId);
         if (scenario === "ready") {
           assert.equal(admissionReleased, true);
@@ -7000,14 +7060,19 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           assert.ok(restored);
           assert.notEqual(restored?.instanceId, state?.instanceId);
           assert.equal(restored?.startupAttestation, undefined);
-        } else if (absent) {
+        } else if (restoredFromAbsence) {
           assert.ok(state);
           assert.equal(state.startupAttestation, undefined);
-        } else if (ambiguous) {
+        } else if (ambiguous || absent) {
           assert.deepEqual(attempt, retained);
           assert.deepEqual(state, foreignReadiness);
           assert.match(JSON.stringify(entries), /Native Coordinator restoration is blocked/);
-          assert.match(JSON.stringify(entries), /Exact Herdr placement is not proven absent/);
+          assert.match(
+            JSON.stringify(entries),
+            lateAmbiguous
+              ? /placement changed during reconciliation/
+              : /Exact Herdr placement is not proven absent/,
+          );
           assert.doesNotMatch(JSON.stringify(entries), /does not match this launch/);
           assert.deepEqual(await pi.events.get("input")![0]({}, context), { action: "handled" });
         } else assert.equal(state, undefined);
