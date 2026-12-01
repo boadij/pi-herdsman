@@ -17,8 +17,8 @@ ssh_state="${name}-ssh"
 custom_volume="${name}-identity-home"
 offline_home="${name}-offline-home"
 offline_ssh="${name}-offline-ssh"
-web_home="${name}-web-home"
-web_ssh="${name}-web-ssh"
+filtered_home="${name}-filtered-home"
+filtered_ssh="${name}-filtered-ssh"
 migration_home="${name}-migration-home"
 migration_ssh="${name}-migration-ssh"
 damaged_home="${name}-damaged-home"
@@ -34,7 +34,7 @@ cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker image rm -f "$replacement_image" >/dev/null 2>&1 || true
   docker volume rm \
-    "$home" "$ssh_state" "$offline_home" "$offline_ssh" "$web_home" "$web_ssh" \
+    "$home" "$ssh_state" "$offline_home" "$offline_ssh" "$filtered_home" "$filtered_ssh" \
     "$migration_home" "$migration_ssh" "$damaged_home" "$damaged_ssh" "$update_home" \
     "$interrupted_home" "$interrupted_ssh" "${name}-local-home" "${name}-local-ssh" \
     >/dev/null 2>&1 || true
@@ -358,29 +358,53 @@ start_offline() {
   return 1
 }
 
-verify_web_access() {
+verify_optional_packages() {
+  docker exec --user herdsman -e HOME=/home/herdsman "$name" node -e '
+    const { execFileSync } = require("node:child_process");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { createHash } = require("node:crypto");
+    const { optionalPackages, validateOptionalPackage, validateSeedMetadata } =
+      require("/opt/pi-herdsman-bundled-extensions.cjs");
+    const agent = process.argv[1];
+    const npm = path.join(agent, "npm");
+    const settings = JSON.parse(fs.readFileSync(path.join(agent, "settings.json"), "utf8"));
+    for (const spec of optionalPackages) {
+      const { name, version } = spec;
+      const source = "npm:" + name;
+      const selections = settings.packages.filter((entry) => (typeof entry === "string" ? entry : entry?.source) === source);
+      if (selections.length !== 1 || selections[0] !== source) throw new Error(source + " must be declared once as a plain source");
+      const installed = path.join(npm, "node_modules", name);
+      validateOptionalPackage(installed, spec);
+      const bytes = fs.readFileSync(path.join("/opt/pi-herdsman-optional-seed", name + ".tgz"));
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const tarball = path.join(agent, ".pi-herdsman-seeds", sha256 + ".tgz");
+      if (!fs.lstatSync(tarball).isFile() || !fs.readFileSync(tarball).equals(bytes))
+        throw new Error(name + " retained tarball differs from the image seed");
+      validateSeedMetadata(npm, spec, tarball);
+      if (process.argv[2] === "pristine") {
+        const imageSeed = path.join("/opt/pi-herdsman-npm-seed/node_modules", name);
+        execFileSync("diff", ["-qr", "--no-dereference", "--", imageSeed, installed], { stdio: "inherit" });
+      }
+      console.log(source + "@" + version);
+    }
+  ' "${2:-/home/herdsman/.pi/agent}" "${1:-}"
+}
+
+verify_no_optional_packages() {
   docker exec --user herdsman -e HOME=/home/herdsman "$name" node -e '
     const fs = require("node:fs");
     const path = require("node:path");
-    const crypto = require("node:crypto");
-    const agent = path.join(process.env.HOME, ".pi", "agent");
-    const settings = JSON.parse(fs.readFileSync(path.join(agent, "settings.json"), "utf8"));
-    const sources = settings.packages.map((entry) => typeof entry === "string" ? entry : entry?.source);
-    if (sources.filter((source) => source === "npm:pi-web-access").length !== 1) throw new Error("pi-web-access must be declared exactly once");
-    const npm = path.join(agent, "npm");
-    const manifest = JSON.parse(fs.readFileSync(path.join(npm, "package.json"), "utf8"));
-    const lock = JSON.parse(fs.readFileSync(path.join(npm, "package-lock.json"), "utf8"));
-    const installed = JSON.parse(fs.readFileSync(path.join(npm, "node_modules/pi-web-access/package.json"), "utf8"));
-    const entry = lock.packages?.["node_modules/pi-web-access"];
-    if (manifest.dependencies["pi-web-access"] !== "*" || entry?.version !== installed.version || !entry.resolved.startsWith("file:")) throw new Error("pi-web-access npm metadata does not match the installed package");
-    if (!Array.isArray(installed.pi?.extensions) || !installed.pi.extensions.includes("./dist") || !fs.statSync(path.join(npm, "node_modules/pi-web-access/dist/index.js")).isFile()) throw new Error("pi-web-access extension entry is missing");
-    const tarball = path.resolve(npm, entry.resolved.slice(5));
-    const integrity = `sha512-${crypto.createHash("sha512").update(fs.readFileSync(tarball)).digest("base64")}`;
-    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tarball)).digest("hex");
-    if (path.dirname(tarball) !== path.join(agent, ".pi-herdsman-seeds") || path.basename(tarball) !== `${sha256}.tgz` || integrity !== entry.integrity) throw new Error("pi-web-access retained tarball resolution or integrity is invalid");
-    if (!fs.readFileSync(path.join(npm, "node_modules/pi-web-access/dist/index.js")).equals(fs.readFileSync("/opt/pi-herdsman-npm-seed/node_modules/pi-web-access/dist/index.js"))) throw new Error("installed pi-web-access differs from the image seed");
-    console.log(`npm:pi-web-access@${installed.version}`);
-  '
+    const { optionalPackages } = require("/opt/pi-herdsman-bundled-extensions.cjs");
+    const agent = process.argv[1];
+    const settingsPath = path.join(agent, "settings.json");
+    const packages = fs.existsSync(settingsPath) ? JSON.parse(fs.readFileSync(settingsPath, "utf8")).packages ?? [] : [];
+    for (const { name } of optionalPackages) {
+      if (packages.some((entry) => (typeof entry === "string" ? entry : entry?.source) === "npm:" + name) ||
+          fs.existsSync(path.join(agent, "npm/node_modules", name)))
+        throw new Error(name + " was unexpectedly seeded in " + agent);
+    }
+  ' "${1:-/home/herdsman/.pi/agent}"
 }
 
 verify_seeded_package() {
@@ -409,14 +433,16 @@ verify_seeded_package() {
 }
 
 seed_state() {
-  docker exec "$name" sha256sum \
-    /home/herdsman/.pi/agent/settings.json \
-    /home/herdsman/.pi/agent/npm/package.json \
-    /home/herdsman/.pi/agent/npm/package-lock.json \
-    /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/package.json \
-    /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/dist/index.js \
-    /home/herdsman/.pi/agent/npm/node_modules/pi-web-access/package.json \
-    /home/herdsman/.pi/agent/npm/node_modules/pi-web-access/dist/index.js
+  docker exec "$name" node -e '
+    const { execFileSync } = require("node:child_process");
+    const path = require("node:path");
+    const { optionalPackages } = require("/opt/pi-herdsman-bundled-extensions.cjs");
+    const files = ["settings.json", "npm/package.json", "npm/package-lock.json"];
+    for (const { name, file } of [{ name: "pi-herdsman", file: "dist/index.js" }, ...optionalPackages]) {
+      files.push(path.join("npm/node_modules", name, "package.json"), path.join("npm/node_modules", name, file));
+    }
+    execFileSync("sha256sum", files.map((file) => path.join(process.argv[1], file)), { stdio: "inherit" });
+  ' "${1:-/home/herdsman/.pi/agent}"
 }
 
 wait_after_restart() {
@@ -437,11 +463,74 @@ wait_after_restart() {
   return 1
 }
 
+verify_companion_commands() {
+  docker exec -i --user herdsman -e HOME=/home/herdsman "$name" node <<'NODE'
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createInterface } = require("node:readline");
+
+const bin = fs.mkdtempSync(path.join(os.tmpdir(), "companion-probe-"));
+const calls = path.join(bin, "gh-called");
+fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\nprintf called >> "$SMOKE_GH_CALLS"\nexit 1\n', { mode: 0o700 });
+const child = spawn("pi", ["--offline", "--mode", "rpc", "--no-session"], {
+  env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, SMOKE_GH_CALLS: calls },
+});
+const id = "companion-commands";
+let response;
+let stderr = "";
+const deadline = setTimeout(() => {
+  console.error("Pi RPC command probe timed out");
+  process.exitCode = 1;
+  child.kill("SIGKILL");
+  child.stdin.destroy();
+  child.stdout.destroy();
+  child.stderr.destroy();
+}, 20_000);
+
+function reportError(error) {
+  console.error(error);
+  process.exitCode = 1;
+}
+child.on("error", reportError);
+child.stdin.on("error", reportError);
+child.stderr.setEncoding("utf8").on("data", (chunk) => {
+  stderr += chunk;
+  process.stderr.write(chunk);
+});
+createInterface({ input: child.stdout }).on("line", (line) => {
+  try {
+    const message = JSON.parse(line);
+    if (message.type !== "response" || message.id !== id || message.command !== "get_commands") return;
+    response = message;
+    child.stdin.end();
+  } catch (error) {
+    reportError(error);
+    child.kill("SIGKILL");
+  }
+});
+child.on("close", (code, signal) => {
+  clearTimeout(deadline);
+  const ghCalled = fs.existsSync(calls);
+  fs.rmSync(bin, { recursive: true, force: true });
+  const commands = response?.success && response.data?.commands;
+  if (code !== 0 || stderr.includes("Failed to load extension") || !Array.isArray(commands) ||
+      !["file", "bot"].every((name) => commands.some((item) => item.name === name && item.source === "extension"))) {
+    reportError({ message: "Pi did not load the expected companion commands", code, signal, response });
+  }
+  if (ghCalled) reportError("Fresh Pi RPC session invoked gh without explicit bot activation");
+  if (!process.exitCode) console.log("Pi registered /file and /bot without invoking gh");
+});
+child.stdin.write(JSON.stringify({ id, type: "get_commands" }) + "\n");
+NODE
+}
+
 # A fresh home must seed and load entirely offline, then remain unchanged on restarts/recreation.
 echo 'stage: offline seed, restart, and recreation'
 start_offline "$offline_home" "$offline_ssh"
 verify_seeded_package
-verify_web_access
+verify_optional_packages pristine
 client_key_sha="$(docker exec "$name" sha256sum /home/herdsman/.ssh/id_ed25519 | cut -d' ' -f1)"
 client_public="$(docker exec "$name" awk '{print $2}' /home/herdsman/.ssh/id_ed25519.pub)"
 test -n "$client_public"
@@ -451,35 +540,37 @@ docker exec --user herdsman "$name" rm /home/herdsman/.ssh/id_ed25519.pub
 initial_seed_state="$(seed_state)"
 test "$(docker exec "$name" stat -c %u /home/herdsman/.pi/agent/settings.json)" = "$(docker exec "$name" id -u herdsman)"
 test "$(docker exec "$name" stat -c %u /home/herdsman/.pi/agent/npm/package-lock.json)" = "$(docker exec "$name" id -u herdsman)"
-docker exec --user herdsman -e HOME=/home/herdsman "$name" pi --offline --help >"$tmp/fresh-pi-help" 2>&1
-if grep -q 'Failed to load extension' "$tmp/fresh-pi-help"; then
-  cat "$tmp/fresh-pi-help" >&2
-  echo "offline pi-web-access extension loading failed" >&2
-  exit 1
-fi
+verify_companion_commands
 docker exec --user herdsman "$name" sh -c \
-  'printf persistent-copy > /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/.smoke-preserve'
+  'for package in pi-herdsman pi-file; do printf persistent-copy > "/home/herdsman/.pi/agent/npm/node_modules/$package/.smoke-preserve" || exit; done'
 docker restart "$name" >/dev/null
 wait_after_restart
 verify_seeded_package
-verify_web_access
+verify_optional_packages
 test "$(docker exec "$name" sha256sum /home/herdsman/.ssh/id_ed25519 | cut -d' ' -f1)" = "$client_key_sha"
 test "$(docker exec "$name" awk '{print $2}' /home/herdsman/.ssh/id_ed25519.pub)" = "$client_public"
 test "$(seed_state)" = "$initial_seed_state"
 docker exec --user herdsman "$name" sh -c \
-  'test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/.smoke-preserve)" = persistent-copy'
+  'for package in pi-herdsman pi-file; do test "$(cat "/home/herdsman/.pi/agent/npm/node_modules/$package/.smoke-preserve")" = persistent-copy || exit; done'
 before_recreation="$(seed_state)"
 docker rm -f "$name" >/dev/null
 start_offline "$offline_home" "$offline_ssh"
 verify_seeded_package
-verify_web_access
+verify_optional_packages
 test "$(docker exec "$name" sha256sum /home/herdsman/.ssh/id_ed25519 | cut -d' ' -f1)" = "$client_key_sha"
 test "$(docker exec "$name" awk '{print $2}' /home/herdsman/.ssh/id_ed25519.pub)" = "$client_public"
 test "$(seed_state)" = "$before_recreation"
 docker exec --user herdsman "$name" sh -c \
-  'test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/.smoke-preserve)" = persistent-copy'
+  'for package in pi-herdsman pi-file; do test "$(cat "/home/herdsman/.pi/agent/npm/node_modules/$package/.smoke-preserve")" = persistent-copy || exit; done'
 docker exec "$name" sh -c \
   'printf replacement-image-seed > /opt/pi-herdsman-npm-seed/node_modules/pi-herdsman/README.md; mkdir /tmp/replacement-package; tar -xzf /opt/pi-herdsman-seed.tgz -C /tmp/replacement-package; printf replacement >> /tmp/replacement-package/package/README.md; tar -czf /opt/pi-herdsman-seed.tgz -C /tmp/replacement-package package'
+docker exec "$name" sh -ec '
+  printf replacement-image-seed > /opt/pi-herdsman-npm-seed/node_modules/pi-file/.smoke-preserve
+  mkdir /tmp/replacement-companion
+  tar -xzf /opt/pi-herdsman-optional-seed/pi-file.tgz -C /tmp/replacement-companion
+  printf replacement-image-seed > /tmp/replacement-companion/package/.smoke-preserve
+  tar -czf /opt/pi-herdsman-optional-seed/pi-file.tgz -C /tmp/replacement-companion package
+'
 docker commit "$name" "$replacement_image" >/dev/null
 docker rm -f "$name" >/dev/null
 start_offline "$offline_home" "$offline_ssh" "$replacement_image"
@@ -487,34 +578,75 @@ verify_seeded_package
 test "$(seed_state)" = "$before_recreation"
 docker exec --user herdsman "$name" sh -c \
   'test "$(cat /opt/pi-herdsman-npm-seed/node_modules/pi-herdsman/README.md)" = replacement-image-seed && test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/.smoke-preserve)" = persistent-copy && ! grep -q replacement-image-seed /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/README.md'
+docker exec --user herdsman "$name" sh -ec '
+  test "$(cat /opt/pi-herdsman-npm-seed/node_modules/pi-file/.smoke-preserve)" = replacement-image-seed
+  test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-file/.smoke-preserve)" = persistent-copy
+'
 docker rm -f "$name" >/dev/null
 
-# Explicit removal is persistent across restarts.
+# Explicit removal is persistent across restarts and recreation.
+echo 'stage: optional package removal'
 start_offline "$offline_home" "$offline_ssh"
-docker exec --user herdsman "$name" sh -c 'pi remove npm:pi-web-access --no-approve'
+docker exec --user herdsman -e HOME=/home/herdsman -e npm_config_offline=true "$name" node -e '
+  const { execFileSync } = require("node:child_process");
+  const { optionalPackages } = require("/opt/pi-herdsman-bundled-extensions.cjs");
+  for (const { name } of optionalPackages) {
+    execFileSync("pi", ["remove", "npm:" + name, "--no-approve"], { stdio: "inherit" });
+  }
+'
+verify_no_optional_packages
 docker restart "$name" >/dev/null
 wait_after_restart
-docker exec --user herdsman -e HOME=/home/herdsman "$name" node -e '
-  const fs=require("node:fs"); const p=process.env.HOME+"/.pi/agent"; const s=JSON.parse(fs.readFileSync(p+"/settings.json","utf8"));
-  if(s.packages.some((entry)=> (typeof entry==="string"?entry:entry?.source)==="npm:pi-web-access")) throw Error("removed pi-web-access was restored on restart");'
+verify_no_optional_packages
+verify_seeded_package
+docker rm -f "$name" >/dev/null
+start_offline "$offline_home" "$offline_ssh"
+verify_no_optional_packages
+verify_seeded_package
 docker rm -f "$name" >/dev/null
 
 # Startup honors the configured Pi agent directory, including on restart.
 echo 'stage: custom agent directory'
+custom_agent=/home/herdsman/custom-agent
 docker volume rm "$damaged_home" "$damaged_ssh" >/dev/null 2>&1 || true
-start_offline "$damaged_home" "$damaged_ssh" "$image" /home/herdsman/custom-agent
-docker exec --user herdsman "$name" sh -c '
-  test -f /home/herdsman/custom-agent/npm/node_modules/pi-herdsman/dist/index.js
-  test -f /home/herdsman/custom-agent/npm/node_modules/pi-web-access/dist/index.js
-  grep -q npm:pi-herdsman /home/herdsman/custom-agent/settings.json
-  grep -q npm:pi-web-access /home/herdsman/custom-agent/settings.json
+start_offline "$damaged_home" "$damaged_ssh" "$image" "$custom_agent"
+verify_optional_packages pristine "$custom_agent"
+verify_no_optional_packages
+custom_seed_state="$(seed_state "$custom_agent")"
+docker exec --user herdsman "$name" sh -ec '
+  grep -q npm:pi-herdsman "$1/settings.json"
   test ! -e /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman
-'
+' sh "$custom_agent"
 docker restart "$name" >/dev/null
 wait_after_restart
-docker exec --user herdsman "$name" sh -c 'test -f /home/herdsman/custom-agent/npm/node_modules/pi-herdsman/dist/index.js && test -f /home/herdsman/custom-agent/npm/node_modules/pi-web-access/dist/index.js && grep -q npm:pi-herdsman /home/herdsman/custom-agent/settings.json && grep -q npm:pi-web-access /home/herdsman/custom-agent/settings.json'
+verify_no_optional_packages
+test "$(seed_state "$custom_agent")" = "$custom_seed_state"
 docker rm -f "$name" >/dev/null
 docker volume rm "$damaged_home" "$damaged_ssh" >/dev/null
+
+# A corrupt optional artifact must not publish a fresh settings file or npm tree.
+echo 'stage: malformed optional seed'
+docker run -d --network none --name "$name" --entrypoint /bin/sh \
+  -e SSH_AUTHORIZED_KEYS="$(cat "$tmp/id.pub")" \
+  -v "$interrupted_home:/home/herdsman" -v "$interrupted_ssh:/var/lib/herdsman/ssh" "$image" -ec '
+    printf malformed > /opt/pi-herdsman-optional-seed/pi-file.tgz
+    exec /usr/local/bin/container-entrypoint
+  ' >/dev/null
+for _ in $(seq 1 30); do
+  [ "$(docker inspect -f '{{.State.Status}}' "$name")" = exited ] && break
+  sleep 1
+done
+test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
+docker logs "$name" >"$tmp/malformed-optional.log" 2>&1
+grep -q 'pi-file image tarball does not match the npm seed lockfile' "$tmp/malformed-optional.log"
+docker rm "$name" >/dev/null
+docker run --rm --network none --entrypoint /bin/sh \
+  -v "$interrupted_home:/home/herdsman:ro" "$image" -ec '
+    agent=/home/herdsman/.pi/agent
+    test -s "$agent/.pi-herdsman-seed-attempt.json"
+    test ! -e "$agent/settings.json"
+    test ! -e "$agent/npm"
+  '
 
 # Failed and interrupted npm operations leave the original managed root untouched.
 echo 'stage: failed and interrupted npm operations'
@@ -560,19 +692,26 @@ for mode in failure interrupt; do
   '
 done
 
-# An established home that already selected web access retains its declaration and package copy.
-echo 'stage: existing web-access selection preservation'
+# An established home retains its filtered selections and installed packages byte for byte.
+echo 'stage: existing filtered package selection preservation'
 docker run --rm --network none --user herdsman -e HOME=/home/herdsman --entrypoint /bin/sh \
-  -v "$web_home:/home/herdsman" "$image" -c '
+  -v "$filtered_home:/home/herdsman" "$image" -ec '
     mkdir -p ~/.pi/agent
     cp -R /opt/pi-herdsman-npm-seed/. ~/.pi/agent/npm/
-    printf "%s\n" "{\"packages\":[{\"source\":\"npm:pi-herdsman\"},{\"source\":\"npm:pi-web-access\",\"extensions\":[\"./dist\"],\"skills\":[]}],\"marker\":\"preserve-web-selection\"}" > ~/.pi/agent/settings.json
+    node <<"NODE" > ~/.pi/agent/settings.json
+const { optionalPackages } = require("/opt/pi-herdsman-bundled-extensions.cjs");
+const packages = [{ source: "npm:pi-herdsman" }, ...optionalPackages.map(({ name, extension }) => ({
+  source: "npm:" + name, extensions: [extension], skills: [],
+}))];
+console.log(JSON.stringify({ packages, marker: "preserve-filtered-selections" }));
+NODE
+    cp ~/.pi/agent/settings.json ~/filtered-settings.before
   '
-start_offline "$web_home" "$web_ssh"
-docker exec --user herdsman -e HOME=/home/herdsman "$name" node -e '
-  const fs=require("node:fs"); const p=process.env.HOME+"/.pi/agent"; const s=JSON.parse(fs.readFileSync(p+"/settings.json","utf8")); const pkg=JSON.parse(fs.readFileSync(p+"/npm/node_modules/pi-web-access/package.json","utf8"));
-  const selected=s.packages.find((entry)=>entry?.source==="npm:pi-web-access");
-  if(!selected || JSON.stringify(selected.extensions)!==JSON.stringify(["./dist"]) || s.marker!=="preserve-web-selection" || pkg.version!==require("/opt/pi-herdsman-npm-seed/node_modules/pi-web-access/package.json").version) throw Error("existing pi-web-access state was modified");'
+start_offline "$filtered_home" "$filtered_ssh"
+docker exec --user herdsman -e HOME=/home/herdsman "$name" sh -ec '
+  cmp ~/filtered-settings.before ~/.pi/agent/settings.json
+  diff -qr /opt/pi-herdsman-npm-seed ~/.pi/agent/npm
+'
 docker rm -f "$name" >/dev/null
 
 # Migrate an object-form legacy declaration while preserving settings and another npm version.
@@ -592,9 +731,7 @@ docker run --rm --network none \
   '
 start_offline "$migration_home" "$migration_ssh"
 verify_seeded_package
-docker exec --user herdsman -e HOME=/home/herdsman "$name" node -e '
-  const fs=require("node:fs"); const path=process.env.HOME+"/.pi/agent"; const settings=JSON.parse(fs.readFileSync(path+"/settings.json","utf8")); const sources=settings.packages.map((entry)=>typeof entry==="string"?entry:entry?.source);
-  if(sources.includes("npm:pi-web-access") || fs.existsSync(path+"/npm/node_modules/pi-web-access")) throw Error("established home was automatically given pi-web-access");'
+verify_no_optional_packages
 docker exec --user herdsman -e HOME=/home/herdsman "$name" node -e '
   const fs=require("node:fs"); const path=require("node:path"); const home=process.env.HOME; const settings=JSON.parse(fs.readFileSync(path.join(home,".pi/agent/settings.json"),"utf8")); const packages=settings.packages;
   if(settings.marker!=="keep-this-setting" || JSON.stringify(settings.extensions)!==JSON.stringify(["./extensions/user.ts"])) throw Error("unrelated settings were not preserved");

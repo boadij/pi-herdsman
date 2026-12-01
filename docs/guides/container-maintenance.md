@@ -113,37 +113,56 @@ preserving the deployment's existing Compose files and persistent volumes.
 See [switching to a local checkout](container-deployment.md#use-a-local-development-package)
 for the commands to install and switch back.
 
-## Web access
+## Bundled Pi extensions
 
-Fresh Pi environments in the Docker distribution include the optional
-`pi-web-access` extension. Initialization only seeds it for a fresh Pi home:
-existing Docker volumes keep their package state, and restarts do not restore a
-package you remove.
+The Docker image seeds three optional packages only when the Pi agent directory
+does not yet exist:
 
-Pi remains the package manager. Remove the ordinary Pi installation with:
+- `pi-web-access` adds web search and browsing to Pi.
+- `pi-file` provides `/file` for turning text into Markdown files and Pi context.
+  The files are temporary; do not rely on them for durable storage or cross-host access.
+- `pi-bots` provides `/bot` for receiving tasks from GitHub.
+
+Existing Pi homes keep their package state. Restarting or replacing a container
+with the same home does not add these packages, update them or restore packages
+that you removed. Managed Agent and Lead extension discovery is unchanged.
+
+Use Pi to opt in on an existing home, update an installed package or remove it:
 
 ```sh
-pi remove npm:pi-web-access
+pi install npm:pi-file
+pi install npm:pi-bots
+pi install npm:pi-web-access
+pi update npm:pi-file
+pi remove npm:pi-file
 ```
+
+Use the corresponding `npm:<name>` source when updating or removing another
+package. Start a new Pi session or run `/reload` in an existing session to adopt
+changed extension resources.
+
+Extensions execute third-party code with the Pi process's permissions. Model
+tool restrictions are not an operating-system sandbox.
+
+### Pi Bots
+
+Pi Bots requires GitHub CLI (`gh`) authenticated to GitHub. Installing it does
+not start monitoring in a fresh session; explicitly activate it with
+`/bot <handle>`. The bundled version receives tasks but does not write to GitHub.
+Resuming the same saved Pi session with the extension loaded can restore its
+active listener. To pause monitoring and delivery before removing the package,
+run `/bot stop` in that session. `pi remove npm:pi-bots` removes the ordinary
+package selection; it is not a listener command or a reset of saved bot state.
+
+### Web access
 
 The bundled researcher explicitly requests `npm:pi-web-access` even after
-`pi remove`. To opt out of that request, use a
+`pi remove npm:pi-web-access`. To opt out of that request, use a
 [researcher definition overlay](agent-definitions.md#researcher-web-access) that removes
 `npm:pi-web-access` from `extensions`. If the effective definition enables
-ordinary extension discovery, also remove the ordinary installation as shown
-above so Pi does not discover it through that path.
-
-Install or restore the ordinary Pi package, or update it when desired:
-
-```sh
-pi install npm:pi-web-access
-pi update npm:pi-web-access
-```
-
-Start a new Pi session or run `/reload` in an existing session to adopt changed
-extension resources. Search providers may receive external requests. The
-extension executes third-party code in the Pi process with that process's
-permissions; its tool allowlist is not an operating-system sandbox.
+ordinary extension discovery, also remove the ordinary installation so Pi
+does not discover it through that path. Search providers may receive
+external requests.
 
 ## Install another tool
 

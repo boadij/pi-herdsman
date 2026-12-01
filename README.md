@@ -48,6 +48,15 @@ Use `/herdsman` to discover controls. See [Getting started](docs/getting-started
 for prerequisites and model login, [Recovery](docs/guides/recovery.md) for
 troubleshooting, or [Container deployment](docs/guides/container-deployment.md) for Docker Compose.
 
+## Recommended Pi extensions
+
+These companion extensions complement Pi Herdsman's orchestration capabilities:
+
+- [**pi-file**](https://github.com/boadij/pi-file) - Turn pasted requirements, logs and other text into Markdown files and embedded Pi context that can be shared with agents.
+- [**pi-bots**](https://github.com/boadij/pi-bots) - Turn Pi sessions into addressable bots. Send tasks to your Leads or Managers directly from GitHub issues, pull requests and discussions.
+
+Both extensions are preinstalled in fresh Pi Herdsman Docker environments and can also be installed independently in any compatible Pi environment.
+
 ## What Pi Herdsman gives you
 
 - **Background Agents.** Delegate bounded work without blocking your conversation.
