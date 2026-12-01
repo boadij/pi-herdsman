@@ -211,23 +211,39 @@ startup resources it can identify safely.
 
 ## Coordinator startup recovery
 
-For example, a supervised Lead might report
-`Lead startup failed (execution)` with a cause, session, pane, and confirmation
-that the assignment was preserved. Fix the reported initialization problem,
-then retry through the responsible supervisor: use `resume_work` for an
-assigned Lead, `resume_manager` for a saved Manager session, or
-`start_coordinator` for a Chief-launched ordinary Lead. A timeout means readiness
-was not verified by the deadline, not that initialization failed or Pi exited.
+An explicit supervisor launch must match its current launch authorization,
+exact Pi session, and Herdr placement. A failed authorization check does not
+fall back to native restoration. Restarting Pi in an existing session is not
+an explicit launch: a retained startup record does not authorize the restarted
+process. After an update or restart, verify the loaded build and refresh
+Coordinator discovery. Restoration still depends on verified session identity,
+role, placement, and current authority, with no unresolved competing execution.
+Manager recovery also checks repository-scoped authority and launch state.
 
-A retry can recognize and reuse the exact Coordinator if it became ready
-late. Otherwise, recovery requires proof that the original pane is absent
-and no matching session or pane appears in fresh Herdr inventories. A missing
-Agent listing alone is not enough. Herdr 0.9.5 cannot guard a stop against a
-change of process generation, so Herdsman does not stop or replace a surviving
-occupant during startup reconciliation, even after a reported failure.
-Inspect the exact session and pane in the initiating Herdr runtime. If the
-occupant remains unverified, have an operator establish ownership and resolve
-it before retrying. Do not delete retained launch records to force a retry.
+Use the existing operation through the responsible supervisor: `resume_work`
+for an assigned Lead, `resume_manager` for a saved Manager session, or
+`start_coordinator` for a Chief-launched ordinary Lead. A retry can reuse the
+exact Coordinator if it can verify current readiness and the requested
+operation permits reuse. Recovery preserves the existing assignment and exact
+Agent ownership. It does not stop, transfer, or relaunch a managed Agent just
+because its owner restarted, and it does not bypass build compatibility checks
+for managed execution or messaging.
+
+Herdsman can set aside validated startup evidence that cannot conflict with
+the operation, leaving its record unchanged. Unknown scope is not proof that
+a record is unrelated. To retire an absent launch, Herdsman must verify in
+fresh Herdr observations that the original pane is absent and no matching
+execution appears elsewhere, and rule out dispatch by the previous launcher.
+Settlement requires current authority and an unchanged record. A timeout,
+reported failure, expired record, incompatible build, or missing Agent listing
+does not by itself prove absence or justify deleting the record.
+
+If a surviving pane's execution cannot be verified, even in the same pane
+after a restart, Herdsman preserves the evidence and does not stop the occupant
+or launch a replacement. Ask the responsible supervisor or operator to inspect
+the exact session and pane in the initiating Herdr runtime, establish ownership,
+and resolve the conflict before retrying. Do not delete startup records to
+force a retry.
 
 ## `pane_not_ready`
 

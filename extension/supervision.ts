@@ -2291,6 +2291,37 @@ export type CoordinatorStartAttempt = Readonly<
   )
 >;
 
+/** Version 1 startup evidence cannot authorize a launch. */
+export type HistoricalCoordinatorStartIntent = Readonly<{
+  version: 1;
+  sessionId: string;
+  canonicalRepoKey?: string;
+  checkoutPath: string;
+  workspaceId: string;
+  paneId: string;
+  tabId?: string;
+  createdAt: number;
+  role?: "manager" | "lead" | "assigned-lead";
+  leadMode?: "flexible" | "orchestrate";
+  definition?: string;
+  admission?: ProcessLockClaim;
+  recoverySessionFile?: string;
+  assignmentRepoKey?: string;
+  branch?: string;
+}>;
+
+export type CoordinatorStartupRecord = CoordinatorStartAttempt | HistoricalCoordinatorStartIntent;
+
+export type StartupInventoryProblem = {
+  reason: "unreadable" | "invalid" | "unsupported_version" | "unsafe_record" | "incomplete_scan";
+  recordName?: string;
+};
+
+export type CoordinatorStartupInventory = {
+  records: CoordinatorStartupRecord[];
+  problems: StartupInventoryProblem[];
+};
+
 const COORDINATOR_START_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 const MANAGER_LIFECYCLE_MAX_BYTES = 8192;
 
@@ -2318,6 +2349,8 @@ function managerLifecyclePath(
   );
 }
 
+class UnsafeManagerLifecycleRecordError extends Error {}
+
 function readManagerLifecycleRecord(path: string): unknown {
   let fd: number;
   try {
@@ -2329,7 +2362,7 @@ function readManagerLifecycleRecord(path: string): unknown {
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > MANAGER_LIFECYCLE_MAX_BYTES)
-      throw new Error("Unsafe Manager lifecycle record");
+      throw new UnsafeManagerLifecycleRecordError("Unsafe Manager lifecycle record");
     const buffer = Buffer.alloc(MANAGER_LIFECYCLE_MAX_BYTES + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -2338,7 +2371,7 @@ function readManagerLifecycleRecord(path: string): unknown {
       length += count;
     }
     if (length > MANAGER_LIFECYCLE_MAX_BYTES)
-      throw new Error("Manager lifecycle record is too large");
+      throw new UnsafeManagerLifecycleRecordError("Manager lifecycle record is too large");
     return JSON.parse(buffer.toString("utf8", 0, length)) as unknown;
   } finally {
     closeSync(fd);
@@ -2501,49 +2534,68 @@ function coordinatorStartAttemptPath(runtime: SupervisionRuntime, sessionId: str
   return managerLifecyclePath(runtime, "manager-start-intents", sessionId);
 }
 
-/** Bounded read-only inventory; incompatibility is not evidence of absence. */
-export function listCoordinatorStartAttempts(runtime: SupervisionRuntime): {
-  attempts: CoordinatorStartAttempt[];
-  complete: boolean;
-} {
-  const attempts: CoordinatorStartAttempt[] = [];
+class CoordinatorStartupRecordError extends Error {
+  readonly reason: StartupInventoryProblem["reason"];
+
+  constructor(reason: StartupInventoryProblem["reason"], message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.reason = reason;
+  }
+}
+
+function coordinatorStartupDirectoryExists(directory: string): boolean {
+  const info = lstatSync(directory, { throwIfNoEntry: false });
+  if (!info) return false;
+  if (!info.isDirectory())
+    throw new CoordinatorStartupRecordError(
+      "unsafe_record",
+      "Unsafe Coordinator startup record directory",
+    );
+  return true;
+}
+
+/** Bounded, read-only inventory. Problems carry no trusted checkout or placement scope. */
+export function listCoordinatorStartupRecords(
+  runtime: SupervisionRuntime,
+): CoordinatorStartupInventory {
+  const records: CoordinatorStartupRecord[] = [];
+  const problems: StartupInventoryProblem[] = [];
   const directory = join(runtime.root, "manager-start-intents");
-  let complete = true;
   try {
-    const info = lstatSync(directory, { throwIfNoEntry: false });
-    if (!info) return { attempts, complete };
-    if (!info.isDirectory()) return { attempts, complete: false };
+    if (!coordinatorStartupDirectoryExists(directory)) return { records, problems };
     const entries = opendirSync(directory);
     try {
       for (let count = 0; ; count++) {
         const entry = entries.readSync();
         if (!entry) break;
         if (count === 2_000) {
-          complete = false;
+          problems.push({ reason: "incomplete_scan" });
           break;
         }
         if (!/^[0-9a-f]{64}\.json$/u.test(entry.name)) continue;
-        const path = join(directory, entry.name);
+        if (!entry.isFile()) {
+          problems.push({ reason: "unsafe_record", recordName: entry.name });
+          continue;
+        }
         try {
-          if (!entry.isFile()) throw new Error("Unsafe Coordinator startup record");
-          const record = readManagerLifecycleRecord(path);
-          if (
-            !validCoordinatorStartAttempt(record) ||
-            coordinatorStartAttemptPath(runtime, record.sessionId) !== path
-          )
-            throw new Error("Invalid Coordinator startup record");
-          attempts.push(record);
-        } catch {
-          complete = false;
+          const record = readCoordinatorStartupRecordAtPath(runtime, join(directory, entry.name));
+          if (record) records.push(record);
+        } catch (error) {
+          problems.push({
+            reason: error instanceof CoordinatorStartupRecordError ? error.reason : "unreadable",
+            recordName: entry.name,
+          });
         }
       }
     } finally {
       entries.closeSync();
     }
-  } catch {
-    complete = false;
+  } catch (error) {
+    problems.push({
+      reason: error instanceof CoordinatorStartupRecordError ? error.reason : "incomplete_scan",
+    });
   }
-  return { attempts, complete };
+  return { records, problems };
 }
 
 function validLaunchId(value: unknown): value is string {
@@ -2565,6 +2617,70 @@ function validCoordinatorStartupFailure(value: unknown): value is CoordinatorSta
     message.trim().length > 0 &&
     Buffer.byteLength(message) <= 1024 &&
     !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(message)
+  );
+}
+
+function validHistoricalCoordinatorStartIntent(
+  value: unknown,
+): value is HistoricalCoordinatorStartIntent {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    Object.keys(record).length >= 7 &&
+    Object.keys(record).length <= 15 &&
+    Object.keys(record).every((key) =>
+      [
+        "version",
+        "sessionId",
+        "canonicalRepoKey",
+        "checkoutPath",
+        "workspaceId",
+        "paneId",
+        "tabId",
+        "createdAt",
+        "role",
+        "leadMode",
+        "definition",
+        "admission",
+        "recoverySessionFile",
+        "assignmentRepoKey",
+        "branch",
+      ].includes(key),
+    ) &&
+    record.version === 1 &&
+    validSession(record.sessionId) &&
+    ((record.role === "lead" && record.canonicalRepoKey === undefined) ||
+      ((record.role === undefined || record.role === "manager") &&
+        validCanonicalRepoKey(record.canonicalRepoKey)) ||
+      (record.role === "assigned-lead" &&
+        validCanonicalRepoKey(record.canonicalRepoKey) &&
+        validNativeIdentity(record.assignmentRepoKey) &&
+        validNativeIdentity(record.branch))) &&
+    validCanonicalRepoKey(record.checkoutPath) &&
+    validNativeIdentity(record.workspaceId) &&
+    validNativeIdentity(record.paneId) &&
+    (record.tabId === undefined || validNativeIdentity(record.tabId)) &&
+    ((record.role !== "lead" && record.role !== "assigned-lead") ||
+      validNativeIdentity(record.tabId)) &&
+    (record.role === undefined ||
+      record.role === "manager" ||
+      record.role === "lead" ||
+      record.role === "assigned-lead") &&
+    (record.role === "assigned-lead" ||
+      (record.assignmentRepoKey === undefined && record.branch === undefined)) &&
+    (record.leadMode === undefined ||
+      record.leadMode === "flexible" ||
+      record.leadMode === "orchestrate") &&
+    typeof record.createdAt === "number" &&
+    Number.isSafeInteger(record.createdAt) &&
+    record.createdAt >= 0 &&
+    (record.definition === undefined || isDefinitionName(record.definition)) &&
+    (record.admission === undefined || isProcessLockClaim(record.admission)) &&
+    (record.recoverySessionFile === undefined ||
+      (record.role === "manager" &&
+        validCanonicalRepoKey(record.recoverySessionFile) &&
+        validNativeIdentity(record.tabId) &&
+        isProcessLockClaim(record.admission)))
   );
 }
 
@@ -2624,19 +2740,70 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
   );
 }
 
-/** Undefined means absent; unreadable or incompatible records must be reconciled explicitly. */
+function validCoordinatorStartupRecord(value: unknown): value is CoordinatorStartupRecord {
+  return validCoordinatorStartAttempt(value) || validHistoricalCoordinatorStartIntent(value);
+}
+
+function readCoordinatorStartupRecordAtPath(
+  runtime: SupervisionRuntime,
+  path: string,
+  sessionId?: string,
+): CoordinatorStartupRecord | undefined {
+  let value: unknown;
+  try {
+    value = readManagerLifecycleRecord(path);
+  } catch (cause) {
+    const reason =
+      cause instanceof UnsafeManagerLifecycleRecordError ||
+      (cause as NodeJS.ErrnoException | undefined)?.code === "ELOOP"
+        ? "unsafe_record"
+        : cause instanceof SyntaxError
+          ? "invalid"
+          : "unreadable";
+    throw new CoordinatorStartupRecordError(
+      reason,
+      "Unable to read unresolved Coordinator startup record",
+      { cause },
+    );
+  }
+  if (value === undefined) return undefined;
+  if (validCoordinatorStartupRecord(value)) {
+    if (
+      coordinatorStartAttemptPath(runtime, value.sessionId) === path &&
+      (sessionId === undefined || value.sessionId === sessionId)
+    )
+      return value;
+  } else if (value && typeof value === "object" && !Array.isArray(value)) {
+    const { version } = value as Record<string, unknown>;
+    if (Number.isSafeInteger(version) && version !== 1 && version !== 2)
+      throw new CoordinatorStartupRecordError(
+        "unsupported_version",
+        "Incompatible unresolved Coordinator startup record version",
+      );
+  }
+  throw new CoordinatorStartupRecordError(
+    "invalid",
+    "Incompatible or invalid unresolved Coordinator startup attempt",
+  );
+}
+
+/** Evidence only; undefined means absent. Untrusted observations throw. */
+export function readCoordinatorStartupRecord(
+  runtime: SupervisionRuntime,
+  sessionId: string,
+): CoordinatorStartupRecord | undefined {
+  const path = coordinatorStartAttemptPath(runtime, sessionId);
+  if (!coordinatorStartupDirectoryExists(dirname(path))) return undefined;
+  return readCoordinatorStartupRecordAtPath(runtime, path, sessionId);
+}
+
+/** Launch authorization never accepts historical records. */
 export function readCoordinatorStartAttempt(
   runtime: SupervisionRuntime,
   sessionId: string,
 ): CoordinatorStartAttempt | undefined {
-  const path = coordinatorStartAttemptPath(runtime, sessionId);
-  const directory = lstatSync(dirname(path), { throwIfNoEntry: false });
-  if (!directory) return undefined;
-  if (!directory.isDirectory()) throw new Error("Unsafe Coordinator startup record directory");
-  const record = readManagerLifecycleRecord(path);
-  if (record === undefined) return undefined;
-  if (!validCoordinatorStartAttempt(record) || record.sessionId !== sessionId)
-    throw new Error("Incompatible or invalid unresolved Coordinator startup attempt");
+  const record = readCoordinatorStartupRecord(runtime, sessionId);
+  if (record?.version === 1) throw new Error("Incompatible historical Coordinator startup record");
   return record;
 }
 
@@ -2644,12 +2811,13 @@ type PendingCoordinatorStartAttempt = Extract<CoordinatorStartAttempt, { phase: 
 type ClaimedCoordinatorStartAttempt = Extract<CoordinatorStartAttempt, { phase: "claimed" }>;
 type FailedCoordinatorStartAttempt = Extract<CoordinatorStartAttempt, { phase: "failed" }>;
 
-function sameCoordinatorStartAttempt(
-  current: CoordinatorStartAttempt,
-  expected: CoordinatorStartAttempt,
+function sameCoordinatorStartupRecord(
+  current: CoordinatorStartupRecord,
+  expected: CoordinatorStartupRecord,
 ): boolean {
   return (
-    validCoordinatorStartAttempt(expected) &&
+    current.version === expected.version &&
+    validCoordinatorStartupRecord(expected) &&
     isDeepStrictEqual(
       current,
       Object.fromEntries(Object.entries(expected).filter(([, value]) => value !== undefined)),
@@ -2714,7 +2882,7 @@ export function claimCoordinatorStartAttempt(
   const path = coordinatorStartAttemptPath(runtime, expected.sessionId);
   return withManagerLifecycleLock(path, () => {
     const current = readCoordinatorStartAttempt(runtime, expected.sessionId);
-    if (current?.phase !== "pending" || !sameCoordinatorStartAttempt(current, expected))
+    if (current?.phase !== "pending" || !sameCoordinatorStartupRecord(current, expected))
       throw new Error("Coordinator startup attempt changed before claim");
     // Observe (do not acquire) the launcher-held admission lock.
     if (!coordinatorStartAttemptIsFresh(current) || !coordinatorStartAdmissionIsCurrent(current))
@@ -2736,7 +2904,7 @@ export function reportCoordinatorStartupFailure(
   const path = coordinatorStartAttemptPath(runtime, expected.sessionId);
   return withManagerLifecycleLock(path, () => {
     const current = readCoordinatorStartAttempt(runtime, expected.sessionId);
-    if (!current || current.phase === "failed" || !sameCoordinatorStartAttempt(current, expected))
+    if (!current || current.phase === "failed" || !sameCoordinatorStartupRecord(current, expected))
       throw new Error("Coordinator startup attempt changed before failure publication");
     const failed = { ...current, phase: "failed" as const, failure };
     publishManagerLifecycleRecord(path, failed);
@@ -2745,19 +2913,26 @@ export function reportCoordinatorStartupFailure(
 }
 
 /** Settlement is authorized by the caller's verification, not by expiry or failure alone. */
+export function settleCoordinatorStartupRecord(
+  runtime: SupervisionRuntime,
+  expected: CoordinatorStartupRecord,
+): boolean {
+  const path = coordinatorStartAttemptPath(runtime, expected.sessionId);
+  return withManagerLifecycleLock(path, () => {
+    const current = readCoordinatorStartupRecord(runtime, expected.sessionId);
+    if (!current) return false;
+    if (!sameCoordinatorStartupRecord(current, expected))
+      throw new Error("Coordinator startup record changed before settlement");
+    unlinkManagerLifecycleRecord(path);
+    return true;
+  });
+}
+
 export function settleCoordinatorStartAttempt(
   runtime: SupervisionRuntime,
   expected: CoordinatorStartAttempt,
 ): boolean {
-  const path = coordinatorStartAttemptPath(runtime, expected.sessionId);
-  return withManagerLifecycleLock(path, () => {
-    const current = readCoordinatorStartAttempt(runtime, expected.sessionId);
-    if (!current) return false;
-    if (!sameCoordinatorStartAttempt(current, expected))
-      throw new Error("Coordinator startup attempt changed before settlement");
-    unlinkManagerLifecycleRecord(path);
-    return true;
-  });
+  return settleCoordinatorStartupRecord(runtime, expected);
 }
 
 function validManagerDescriptor(value: unknown): value is ManagerDescriptor {

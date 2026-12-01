@@ -53,9 +53,9 @@ import {
   peerRuntime,
   writePeerLeadRecord as writePresence,
   writeProjectAssignment,
+  claimCoordinatorStartAttempt,
   readCoordinatorStartAttempt,
   writeCoordinatorStartAttempt,
-  settleCoordinatorStartAttempt,
 } from "./supervision.ts";
 import type { AskRecord, RequestRecord } from "./mailbox.ts";
 import support, {
@@ -6773,6 +6773,8 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "launch configuration mismatch",
     "unexpected execution failure",
     "ready",
+    "native same-pane ambiguity",
+    "native absent launch",
   ]) {
     await t.test(scenario, async () => {
       setLeadEnvironment();
@@ -6783,7 +6785,12 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const sessionId = randomUUID();
       const sessionFile = join(testTmpRoot, `${sessionId}.jsonl`);
       const launchId = randomUUID();
-      process.env[launchEnv] = scenario === "stale launch ID" ? randomUUID() : launchId;
+      const absent = scenario === "native absent launch";
+      const ambiguous = scenario === "native same-pane ambiguity";
+      const native = absent || ambiguous;
+      const attemptPaneId = absent ? "old-coordinator-pane" : paneId;
+      if (!native)
+        process.env[launchEnv] = scenario === "stale launch ID" ? randomUUID() : launchId;
       process.env.HERDR_PANE_ID = paneId;
       process.env.HERDR_TAB_ID = tabId;
       writeFileSync(
@@ -6832,6 +6839,33 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const pi = fakePi({
         entries,
         exec: (command, args) => {
+          if (native && command === "herdr" && args[0] === "pane" && args[1] === "process-info") {
+            assert.deepEqual(args, ["pane", "process-info", "--pane", attemptPaneId]);
+            return absent
+              ? {
+                  code: 1,
+                  stdout: "",
+                  stderr: JSON.stringify({ error: { code: "pane_not_found", message: "absent" } }),
+                }
+              : {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    id: AGENT_ID,
+                    result: { process_info: { pane_id: paneId } },
+                  }),
+                  stderr: "",
+                };
+          }
+          if (absent && command === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: { snapshot: { panes: [], agents: [], workspaces: [] } },
+              }),
+              stderr: "",
+            };
+          }
           if (
             scenario === "ready" &&
             !admissionReleased &&
@@ -6873,28 +6907,53 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         // Observe an inbox drain without needing an authorized sender fixture.
         realFs.mkdirSync(dirname(inboxPath), { recursive: true });
         writeFileSync(inboxPath, "{}");
-        writeCoordinatorStartAttempt(runtime, {
+        const pending = {
           version: 2,
           phase: "pending",
           role: "lead",
           sessionId,
           sessionFile,
           launchId,
-          paneId,
+          paneId: attemptPaneId,
           tabId,
           terminalId,
           workspaceId: WORKSPACE,
           checkoutPath: context.cwd,
           createdAt: Date.now(),
           admission: admission.claim,
-        });
+        } as const;
+        writeCoordinatorStartAttempt(runtime, pending);
+        const retained = ambiguous ? claimCoordinatorStartAttempt(runtime, pending) : pending;
+        const instanceId = randomUUID();
+        const foreignReadiness = ambiguous
+          ? ({
+              version: 1,
+              role: "lead",
+              piSessionId: sessionId,
+              build: HERDSMAN_BUILD,
+              instanceId,
+              updatedAt: Date.now(),
+              startupAttestation: {
+                kind: "model_restore",
+                assignmentId: sessionId,
+                generation: instanceId,
+                launchId,
+                result: "no_saved_model",
+              },
+            } as const)
+          : undefined;
+        if (foreignReadiness) writeLeadCoordinationState(runtime, foreignReadiness);
         registerExtension(pi.pi as never);
         await pi.events.get("session_start")![0]({ reason: "startup" }, context);
         assert.equal(entries.length, 0);
         assert.equal(realFs.existsSync(inboxPath), true);
-        assert.equal(readCoordinatorStartAttempt(runtime, sessionId)?.phase, "pending");
-        assert.equal(readLeadCoordinationState(runtime, sessionId), undefined);
+        assert.deepEqual(readCoordinatorStartAttempt(runtime, sessionId), retained);
+        assert.deepEqual(readLeadCoordinationState(runtime, sessionId), foreignReadiness);
         if (scenario === "cancelled") abort.abort();
+        if (native) {
+          admission.release();
+          admissionReleased = true;
+        }
         await pi.events.get("resources_discover")![0]({}, context);
         const attempt = readCoordinatorStartAttempt(runtime, sessionId);
         const failureReason =
@@ -6907,7 +6966,13 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
                 : undefined;
         assert.equal(
           attempt?.phase,
-          failureReason ? "failed" : scenario === "ready" ? "claimed" : "pending",
+          failureReason
+            ? "failed"
+            : scenario === "ready" || ambiguous
+              ? "claimed"
+              : absent
+                ? undefined
+                : "pending",
           JSON.stringify(entries),
         );
         if (attempt?.phase === "failed") {
@@ -6917,18 +6982,34 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           );
           assert.equal(attempt.failure.message, failureReason);
         }
-        assert.equal(realFs.existsSync(inboxPath), scenario !== "ready");
+        assert.equal(realFs.existsSync(inboxPath), scenario !== "ready" && !absent);
         const state = readLeadCoordinationState(runtime, sessionId);
         if (scenario === "ready") {
           assert.equal(admissionReleased, true);
           assert.equal(state?.startupAttestation?.launchId, launchId);
           assert.equal(state?.startupAttestation?.generation, state?.instanceId);
           assert.ok(attempt);
-          assert.equal(settleCoordinatorStartAttempt(runtime, attempt), true);
+          writeFileSync(inboxPath, "{}");
           await pi.events.get("session_start")![0]({ reason: "reload" }, context);
+          assert.deepEqual(readCoordinatorStartAttempt(runtime, sessionId), attempt);
+          assert.equal(realFs.existsSync(inboxPath), true);
+          await pi.events.get("resources_discover")![0]({}, context);
+          assert.equal(readCoordinatorStartAttempt(runtime, sessionId), undefined);
+          assert.equal(realFs.existsSync(inboxPath), false);
           const restored = readLeadCoordinationState(runtime, sessionId);
+          assert.ok(restored);
           assert.notEqual(restored?.instanceId, state?.instanceId);
           assert.equal(restored?.startupAttestation, undefined);
+        } else if (absent) {
+          assert.ok(state);
+          assert.equal(state.startupAttestation, undefined);
+        } else if (ambiguous) {
+          assert.deepEqual(attempt, retained);
+          assert.deepEqual(state, foreignReadiness);
+          assert.match(JSON.stringify(entries), /Native Coordinator restoration is blocked/);
+          assert.match(JSON.stringify(entries), /Exact Herdr placement is not proven absent/);
+          assert.doesNotMatch(JSON.stringify(entries), /does not match this launch/);
+          assert.deepEqual(await pi.events.get("input")![0]({}, context), { action: "handled" });
         } else assert.equal(state, undefined);
         assert.equal(pi.sentMessageCalls.length, 0);
       } finally {

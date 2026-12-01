@@ -287,12 +287,12 @@ test("lists all Herdr agents without changing the current-workspace view", async
 test("Coordinator pane absence requires ruling out the same Pi session at other paths", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "coordinator-absence-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const target = {
+  const identity = {
     workspaceId: "old-workspace",
     paneId: "old-pane",
     sessionId: randomUUID(),
-    sessionFile: join(dir, "exact.jsonl"),
   };
+  const target = { ...identity, sessionFile: join(dir, "exact.jsonl") };
   const header = (id: string) => JSON.stringify({ type: "session", id }) + "\n";
   writeFileSync(target.sessionFile, header(target.sessionId));
   const observedPath = join(dir, "other.jsonl");
@@ -340,6 +340,7 @@ test("Coordinator pane absence requires ruling out the same Pi session at other 
         false,
       );
       assert.equal(await coordinatorLaunchPaneAbsent(pi, { cwd: dir } as any, target), absent);
+      assert.equal(await coordinatorLaunchPaneAbsent(pi, { cwd: dir } as any, identity), absent);
     });
   }
 });
@@ -4092,6 +4093,7 @@ test("preserving stop rejects a surviving original agent process", async () => {
     beforeMarker: unknown,
     afterMarker?: unknown,
     runningProcess: unknown = running,
+    revalidate?: () => Promise<void>,
   ) => {
     const calls: string[][] = [];
     let stopped = false;
@@ -4130,16 +4132,33 @@ test("preserving stop rejects a surviving original agent process", async () => {
     return {
       calls,
       stop: () =>
-        stopHerdrAgentPreservingPane(pi, { cwd: "/tmp" } as any, "pane-1", {
-          paneId: "pane-1",
-          tabId: "tab-1",
-          workspaceId: "workspace-1",
-          cwd: "/tmp",
-          session: { id: "session-1" },
-        }),
+        stopHerdrAgentPreservingPane(
+          pi,
+          { cwd: "/tmp" } as any,
+          "pane-1",
+          {
+            paneId: "pane-1",
+            tabId: "tab-1",
+            workspaceId: "workspace-1",
+            cwd: "/tmp",
+            session: { id: "session-1" },
+          },
+          undefined,
+          revalidate,
+        ),
     };
   };
   try {
+    const changed = stopWith(surviving, undefined, running, async () => {
+      assert.equal(changed.calls.filter((args) => args[1] === "process-info").length, 2);
+      throw new Error("Coordinator generation changed");
+    });
+    await assert.rejects(changed.stop(), /Coordinator generation changed/);
+    assert.equal(
+      changed.calls.some((args) => args[1] === "send-keys"),
+      false,
+    );
+
     // The captured original pid is still alive in the restored shell's
     // foreground group, so no observation settles the pane.
     const settlement = stopWith(surviving);

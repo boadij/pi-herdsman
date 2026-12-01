@@ -41,6 +41,7 @@ import type {
   ManagerRecoveryReference,
   CoordinatorStartAttempt,
   CoordinatorStartupFailure,
+  CoordinatorStartupRecord,
   LeadStartupAttestation,
   ProjectAssignment,
   UnverifiedLead,
@@ -86,6 +87,8 @@ import {
   peerRuntime,
   claimCoordinatorStartAttempt,
   readCoordinatorStartAttempt,
+  readCoordinatorStartupRecord,
+  matchesStartupAttestation,
   reportCoordinatorStartupFailure,
   readManagerRecoveryReference,
   removeManagerRecoveryReference,
@@ -93,6 +96,7 @@ import {
   managerDescriptorPath,
 } from "./supervision.ts";
 
+import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import { OperationError } from "./errors.ts";
 import {
   assertStartupModel,
@@ -1304,6 +1308,7 @@ export function createLeadSessionStartRuntime(host: {
       ctx: ExtensionContext,
       reason?: SessionStartEvent["reason"],
       explicit?: ExplicitCoordinatorStartup,
+      nativeReady?: () => void,
     ): Promise<void> {
       // Check history before startup can append session identity.
       const freshSession = isFreshLeadSession(ctx, reason);
@@ -1335,7 +1340,7 @@ export function createLeadSessionStartRuntime(host: {
       if (sessionSignal.aborted) return;
       if (previousChiefMode === "active" || previousControllerRole === "manager")
         present(() => host.clearSupervisionUI(true));
-      if (explicit && lifecycleError) throw lifecycleError;
+      if ((explicit || nativeReady) && lifecycleError) throw lifecycleError;
       if (lifecycleError) host.appendRoleError(ctx, lifecycleError);
       if (explicit) {
         const attempt = await explicit.verify();
@@ -1466,7 +1471,7 @@ export function createLeadSessionStartRuntime(host: {
           }
         } catch (error) {
           if (sessionSignal.aborted) return;
-          if (explicit) throw error;
+          if (explicit || nativeReady) throw error;
           host.appendRoleError(ctx, error);
         }
         if (sessionSignal.aborted || ctx.signal?.aborted) return;
@@ -1667,8 +1672,10 @@ export function createLeadSessionStartRuntime(host: {
         !sessionSignal.aborted &&
         !ctx.signal?.aborted &&
         !malformedRole
-      )
+      ) {
+        nativeReady?.();
         host.resumeStartupDelivery?.(ctx);
+      }
     },
   };
 }
@@ -4804,6 +4811,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     controller,
     consumeChiefStartPreflight: (ctx: ExtensionContext) => inboxRuntime.consumeStartPreflight(ctx),
   });
+  let ownStartup: { attestation: LeadStartupAttestation; signal: AbortSignal } | undefined;
   const sessionStart = createLeadSessionStartRuntime({
     ...options.sessionStartOptions,
     rootDelegationPolicy,
@@ -4863,6 +4871,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         throw new CoordinatorStartupError("Coordinator execution tools were not applied");
       if (!coordinationRuntime.persistCoordinatorState(attestation))
         throw new CoordinatorStartupError("Coordinator readiness publication failed");
+      ownStartup = { attestation, signal };
       coordinatorStartupDeliveryBlocked = false;
     },
     quarantineNativeAgentRestore: (ctx: ExtensionContext) => {
@@ -4876,6 +4885,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     },
     activeTools: () => (leadExecutionPending ? startupTools : pi.getActiveTools()),
     clearLeadExecution: (ctx: ExtensionContext) => {
+      ownStartup = undefined;
       coordinationRuntime.clearStartupAttestation();
       if (!quarantinedSessionId || quarantinedSessionId === ctx.sessionManager.getSessionId())
         startupTools = pi.getActiveTools();
@@ -5057,27 +5067,98 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     )
       throw new Error("Coordinator launch does not match the exact Herdr terminal");
   };
+  const reconcileNativeStartup = async (
+    ctx: ExtensionContext,
+    record: CoordinatorStartupRecord,
+    isCurrent: () => boolean,
+  ) => {
+    const revalidate = () => {
+      const file = ctx.sessionManager.getSessionFile();
+      const header = file && isAbsolute(file) ? readPiSessionHeaderIdentity(file) : undefined;
+      if (
+        !isCurrent() ||
+        !file ||
+        header?.id !== record.sessionId ||
+        !header.cwd ||
+        !sameDirectory(header.cwd, ctx.cwd) ||
+        (record.version === 2 && !sameObservedSessionPath(file, record.sessionFile))
+      )
+        throw new Error("Cannot verify the exact native Coordinator session for reconciliation.");
+    };
+    revalidate();
+    const admission = acquireCoordinatorAdmission();
+    try {
+      const result = await reconcileCoordinatorStartup(pi, ctx, record, {
+        mode: "settle",
+        admission: admission.claim,
+        signal: ctx.signal,
+        revalidate,
+        verifyReady: async (attempt) => {
+          // A different Pi process in the same pane cannot borrow our launch proof.
+          const ownsStartup = () => {
+            const published = roleHost.readLeadCoordinationState(
+              roleHost.supervisionRuntime(),
+              attempt.sessionId,
+            );
+            return (
+              isCurrent() &&
+              ownStartup?.signal === controller.sessionSignal() &&
+              ownStartup?.signal.aborted === false &&
+              ownStartup.attestation.launchId === attempt.launchId &&
+              ownStartup.attestation.generation === leadRuntime.instanceId &&
+              !leadRuntime.roleSuspended &&
+              activeLeadRole(leadRuntime) === "lead" &&
+              published?.instanceId === leadRuntime.instanceId &&
+              matchesStartupAttestation(published, attempt, roleHost.build)
+            );
+          };
+          if (!ownsStartup()) return false;
+          await verifyCoordinatorPlacement(ctx, attempt);
+          if (attempt.role === "assigned-lead" && !(await currentProjectAssignment(ctx)))
+            return false;
+          return ownsStartup();
+        },
+      });
+      if (result.status === "unresolved")
+        throw new Error(
+          "Native Coordinator restoration is blocked by retained startup evidence: " +
+            result.reason +
+            " Verify the recorded launch generation before retrying.",
+        );
+    } finally {
+      // Ordinary role restoration acquires its own admission.
+      admission.release();
+    }
+  };
   let pendingCoordinatorStartup: (() => Promise<void>) | undefined;
+  let startupGeneration = 0;
   pi.on("session_start", async (event, ctx) => {
     inheritedProjection = undefined;
     pendingCoordinatorStartup = undefined;
+    const generation = ++startupGeneration;
     const sessionId = ctx.sessionManager.getSessionId();
+    const isCurrent = () =>
+      generation === startupGeneration &&
+      !ctx.signal?.aborted &&
+      ctx.sessionManager.getSessionId() === sessionId;
     const launchId = process.env[COORDINATOR_LAUNCH_ID_ENV];
     if (launchId !== undefined) delete process.env[COORDINATOR_LAUNCH_ID_ENV];
-    let verifyExplicit = launchId !== undefined;
+    const verifyExplicit = launchId !== undefined;
+    let retained: CoordinatorStartupRecord | undefined;
+    let unreadable = false;
     if (
       !verifyExplicit &&
       options.hasPane() &&
       (event?.reason === "startup" || event?.reason === "reload")
     ) {
       try {
-        verifyExplicit = !!readCoordinatorStartAttempt(roleHost.supervisionRuntime(), sessionId);
+        retained = readCoordinatorStartupRecord(roleHost.supervisionRuntime(), sessionId);
       } catch {
-        // Incompatible or unreadable startup evidence cannot authorize native restoration.
-        verifyExplicit = true;
+        unreadable = true;
       }
     }
-    coordinatorStartupDeliveryBlocked = verifyExplicit;
+    const reconcileNative = retained !== undefined || unreadable;
+    coordinatorStartupDeliveryBlocked = verifyExplicit || reconcileNative;
     const explicit: ExplicitCoordinatorStartup | undefined = verifyExplicit
       ? {
           stage: "identity",
@@ -5093,24 +5174,31 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       : undefined;
     const completeStartup = async () => {
       try {
-        await sessionStart.sessionStart(ctx, event?.reason, explicit);
+        if (unreadable)
+          throw new Error(
+            "Native Coordinator restoration cannot read the exact session's retained startup evidence. Inspect it before retrying.",
+          );
+        if (retained) {
+          await reconcileNativeStartup(ctx, retained, isCurrent);
+          if (!isCurrent()) return;
+        }
+        await sessionStart.sessionStart(
+          ctx,
+          event?.reason,
+          explicit,
+          reconcileNative
+            ? () => {
+                if (isCurrent()) coordinatorStartupDeliveryBlocked = false;
+              }
+            : undefined,
+        );
       } catch (error) {
-        if (!explicit) throw error;
-        if (
-          ctx.signal?.aborted ||
-          explicit.signal?.aborted ||
-          ctx.sessionManager.getSessionId() !== sessionId
-        )
-          return;
-        if (explicit.attempt) {
+        if (!explicit && !reconcileNative) throw error;
+        if (!isCurrent() || explicit?.signal?.aborted) return;
+        if (explicit?.attempt) {
           try {
             await verifyCoordinatorPlacement(ctx, explicit.attempt);
-            if (
-              ctx.signal?.aborted ||
-              explicit.signal?.aborted ||
-              ctx.sessionManager.getSessionId() !== sessionId
-            )
-              return;
+            if (!isCurrent() || explicit.signal?.aborted) return;
             reportCoordinatorStartupFailure(roleHost.supervisionRuntime(), explicit.attempt, {
               stage: explicit.stage,
               message:
@@ -5122,13 +5210,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             options.sessionStartOptions.appendRoleError(ctx, publicationError);
           }
         }
-        if (
-          ctx.signal?.aborted ||
-          explicit.signal?.aborted ||
-          ctx.sessionManager.getSessionId() !== sessionId
-        )
-          return;
+        if (!isCurrent() || explicit?.signal?.aborted) return;
         options.sessionStartOptions.appendRoleError(ctx, error);
+        if (reconcileNative) controller.abortSession();
         coordinationRuntime.markLeadCoordinationUnhealthy(ctx);
         inboxRuntime.advanceGeneration();
         inboxRuntime.clearTimer();
@@ -5143,8 +5227,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         options.sessionStartOptions.appendRoleError(ctx, error);
       }
     };
-    if (explicit || (event?.reason === "startup" && options.hasPane())) {
-      let verifyAfterSessionStart = !!explicit;
+    if (explicit || reconcileNative || (event?.reason === "startup" && options.hasPane())) {
+      let verifyAfterSessionStart = !!explicit || reconcileNative;
       if (!verifyAfterSessionStart) {
         try {
           verifyAfterSessionStart =
@@ -5158,8 +5242,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         // Pi awaits session_start handlers sequentially. Herdr may report the
         // Pi session only after our handler returns.
         pendingCoordinatorStartup = async () => {
-          if (!ctx.signal?.aborted && ctx.sessionManager.getSessionId() === sessionId)
-            await completeStartup();
+          if (isCurrent()) await completeStartup();
         };
         return;
       }
@@ -5228,6 +5311,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   pi.on("session_shutdown", (_event: unknown, ctx: ExtensionContext) => {
     roleTransitions.invalidateNavigation();
     abortedRoleChangeRun = false;
+    startupGeneration++;
     pendingCoordinatorStartup = undefined;
     inheritedProjection = undefined;
     return shutdown.shutdown(ctx);

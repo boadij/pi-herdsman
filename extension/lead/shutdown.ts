@@ -1,10 +1,15 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { StopOwnedAgentsResult } from "../agent-controller.ts";
+import {
+  describeStartupInventoryProblems,
+  type reconcileCoordinatorStartup,
+} from "../coordinator-startup.ts";
 import type { registerLeadRuntime } from "../lead-runtime.ts";
 import type { acquireCoordinatorAdmission } from "../lock.ts";
 import type {
   IncompatibleStaff,
-  listCoordinatorStartAttempts,
+  CoordinatorStartupInventory,
+  CoordinatorStartupRecord,
   CoordinatorStartAttempt,
   ManagerDescriptor,
   ManagerLease,
@@ -47,6 +52,8 @@ type Outcome = {
   chief?: string;
 };
 type Admission = ReturnType<typeof acquireCoordinatorAdmission>;
+type StartupLeadTarget = CoordinatorStopTarget & { presenceClaimId?: string };
+type ClaimedStartup = Extract<CoordinatorStartAttempt, { phase: "claimed" }>;
 type Host = {
   controller(): NonNullable<Runtime["controller"]>;
   project(): NonNullable<Runtime["projectRuntime"]>;
@@ -54,13 +61,16 @@ type Host = {
   identity(ctx: ExtensionContext): Promise<Identity>;
   assertChief(ctx: ExtensionContext): Promise<void>;
   admission(): Admission;
-  startupAttempts(): ReturnType<typeof listCoordinatorStartAttempts>;
-  reconcileReadyAttempt?(
+  startupRecords(): CoordinatorStartupInventory;
+  reconcileStartup(
     ctx: ExtensionContext,
-    attempt: CoordinatorStartAttempt,
-    target: CoordinatorStopTarget,
-    settle: boolean,
-    revalidate?: () => Promise<unknown>,
+    record: CoordinatorStartupRecord,
+    options: Parameters<typeof reconcileCoordinatorStartup>[3],
+  ): ReturnType<typeof reconcileCoordinatorStartup>;
+  verifyStartupReady(
+    ctx: ExtensionContext,
+    record: ClaimedStartup,
+    target: StartupLeadTarget,
   ): Promise<boolean>;
   reconcileReadyManagerLaunch?(
     ctx: ExtensionContext,
@@ -74,6 +84,7 @@ type Host = {
 };
 
 type Candidate = {
+  presenceClaimId?: string;
   instanceId?: string;
   workspaceId?: string;
   paneId?: string;
@@ -163,22 +174,29 @@ export function createHierarchyShutdown(host: Host) {
   const inventory = async (
     ctx: ExtensionContext,
     identity: Identity,
-    revalidate?: () => Promise<unknown>,
+    execution?: {
+      admission: Admission;
+      revalidate: () => Promise<unknown>;
+      confirmedScope?: string;
+      targets?: readonly CoordinatorStopTarget[];
+      ready: Map<string, () => Promise<boolean>>;
+    },
   ) => {
-    const settle = revalidate !== undefined;
     const unresolved: ShutdownIssue[] = [];
     if (identity.role === "lead") return { reports: [] as Staff[], unresolved };
-    const intents = host.startupAttempts();
-    if (!intents.complete) throw new Error("Coordinator startup-attempt observation is incomplete");
-    const group = identity.manager
-      ? await host.projectGroup(ctx, identity.manager.workspaceId)
-      : undefined;
-    if (
-      identity.manager &&
-      (group?.repoKey !== identity.manager.repoKey ||
-        group.primaryWorkspaceId !== identity.manager.workspaceId)
-    )
-      throw new Error("Manager workspace is not the assigned project");
+    const { records, problems } = host.startupRecords();
+    if (problems.length) throw new Error(describeStartupInventoryProblems(problems));
+    const observeGroup = async () => {
+      if (!identity.manager) return undefined;
+      const group = await host.projectGroup(ctx, identity.manager.workspaceId);
+      if (
+        group.repoKey !== identity.manager.repoKey ||
+        group.primaryWorkspaceId !== identity.manager.workspaceId
+      )
+        throw new Error("Manager workspace is not the assigned project");
+      return group;
+    };
+    const group = await observeGroup();
     const incompatible: IncompatibleStaff[] = [];
     const reports = await host.reports(ctx, undefined, undefined, incompatible, {
       group,
@@ -193,7 +211,14 @@ export function createHierarchyShutdown(host: Host) {
           candidates.push({ role: "lead", session: lead.session, report: lead });
       }
     }
-    const readyManagerLaunches = new Set<string>();
+    if (
+      execution?.confirmedScope !== undefined &&
+      coordinatorScope(reports) !== execution.confirmedScope
+    )
+      throw new Error("The confirmed staff scope changed; review the current hierarchy");
+    const maySettle = (target: CoordinatorStopTarget | undefined) =>
+      !execution?.targets || (target && execution.targets.some((item) => sameTarget(item, target)));
+    const guardedManagerLaunches = new Set<string>();
     if (identity.role === "chief") {
       const launches = host.managerLaunches();
       if (!launches.complete)
@@ -203,20 +228,22 @@ export function createHierarchyShutdown(host: Host) {
           reason: "Unsettled Manager launches could not be fully verified",
         });
       for (const session of launches.sessions) {
+        guardedManagerLaunches.add(session);
         const matching = candidates.filter(
           (item) => item.role === "manager" && item.session === session,
         );
+        const target =
+          matching.length === 1 ? exactTarget("manager", session, matching[0]!.report) : undefined;
+        const settlement = maySettle(target) ? execution : undefined;
         if (
-          matching.length === 1 &&
-          (await host.reconcileReadyManagerLaunch?.(
+          !target ||
+          !(await host.reconcileReadyManagerLaunch?.(
             ctx,
-            exactTarget("manager", session, matching[0]!.report),
-            settle,
-            revalidate,
+            target,
+            !!settlement,
+            settlement?.revalidate,
           ))
         ) {
-          readyManagerLaunches.add(session);
-        } else {
           unresolved.push({
             role: "manager",
             session,
@@ -225,52 +252,71 @@ export function createHierarchyShutdown(host: Host) {
         }
       }
     }
-    for (const intent of intents.attempts) {
-      if (group) {
-        const repo = intent.assignmentRepoKey ?? intent.canonicalRepoKey;
-        if (
-          repo &&
-          repo !== group.repoKey &&
-          repo !== identity.manager?.canonicalRepoKey &&
-          !group.workspaceIds.includes(intent.workspaceId)
-        )
-          continue;
-        // Manager starts cannot themselves be subordinate Leads.
-        if (intent.role === "manager") continue;
-      }
-      if (
-        intent.role === "manager" &&
-        (readyManagerLaunches.has(intent.sessionId) ||
-          unresolved.some(
-            (issue) => issue.role === "manager" && issue.session === intent.sessionId,
-          ))
-      )
+    for (const record of records) {
+      if (record.role === "manager" || record.role === undefined) {
+        // Manager reservations are Chief's responsibility, even in historical records.
+        if (identity.role !== "chief" || guardedManagerLaunches.has(record.sessionId)) continue;
+        unresolved.push({
+          role: "manager",
+          session: record.sessionId,
+          reason: "Manager startup requires repository-scoped launch reconciliation",
+        });
         continue;
+      }
+      const outsideGroup = (scope: WorktreeGroupScope) => {
+        const keys = [record.assignmentRepoKey, record.canonicalRepoKey].filter(Boolean);
+        return (
+          keys.length > 0 &&
+          keys.every(
+            (key) => key !== scope.repoKey && key !== identity.manager?.canonicalRepoKey,
+          ) &&
+          !scope.workspaceIds.includes(record.workspaceId) &&
+          !candidates.some(({ session }) => session === record.sessionId)
+        );
+      };
+      if (group && outsideGroup(group)) continue;
       const matching = candidates.filter(
         ({ role, session, report }) =>
-          session === intent.sessionId &&
-          role === (intent.role === "manager" ? "manager" : "lead") &&
-          report.workspaceId === intent.workspaceId &&
-          report.paneId === intent.paneId &&
-          report.tabId === intent.tabId,
+          role === "lead" &&
+          session === record.sessionId &&
+          report.workspaceId === record.workspaceId &&
+          report.paneId === record.paneId &&
+          report.tabId === record.tabId,
+      );
+      const report = matching.length === 1 ? matching[0]!.report : undefined;
+      const target = report && {
+        ...exactTarget("lead", record.sessionId, report),
+        presenceClaimId: report.presenceClaimId,
+      };
+      const verifyReady =
+        target && ((attempt: ClaimedStartup) => host.verifyStartupReady(ctx, attempt, target));
+      const result = await host.reconcileStartup(
+        ctx,
+        record,
+        execution && maySettle(target)
+          ? {
+              mode: "settle",
+              verifyReady,
+              admission: execution.admission.claim,
+              revalidate: async () => {
+                await execution.revalidate();
+                const currentGroup = await observeGroup();
+                if (currentGroup && outsideGroup(currentGroup))
+                  throw new Error("Startup record is no longer in the Manager project scope");
+              },
+            }
+          : { mode: "preview", verifyReady },
       );
       if (
-        matching.length === 1 &&
-        intent.phase === "claimed" &&
-        (await host.reconcileReadyAttempt?.(
-          ctx,
-          intent,
-          exactTarget(matching[0]!.role, intent.sessionId, matching[0]!.report),
-          settle,
-          revalidate,
-        ))
+        result.status === "ready" &&
+        execution &&
+        record.version === 2 &&
+        record.phase === "claimed" &&
+        verifyReady
       )
-        continue;
-      unresolved.push({
-        role: intent.role,
-        session: intent.sessionId,
-        reason: `Coordinator startup remains unsettled for ${intent.workspaceId}/${intent.paneId}`,
-      });
+        execution.ready.set(record.sessionId, () => verifyReady(record));
+      if (result.status !== "unresolved") continue;
+      unresolved.push({ role: record.role, session: record.sessionId, reason: result.reason });
     }
     for (const item of incompatible)
       unresolved.push({
@@ -447,13 +493,27 @@ export function createHierarchyShutdown(host: Host) {
       }
       if (identity.role !== "lead") admission = host.admission();
       await verify();
-      const initial = await inventory(ctx, identity, verify);
+      const startupReady = new Map<string, () => Promise<boolean>>();
+      const initial = await inventory(
+        ctx,
+        identity,
+        !verifyEmpty && admission
+          ? {
+              admission,
+              revalidate: verify,
+              confirmedScope,
+              ready: startupReady,
+              targets: confirmed && [
+                confirmed.target,
+                ...(confirmed.children ?? []).map(({ target }) => target),
+              ],
+            }
+          : undefined,
+      );
       if (initial.unresolved.length) {
         remaining.push(...initial.unresolved);
         return incomplete("Supervision discovery is incomplete; no descendant was stopped");
       }
-      if (confirmedScope !== undefined && coordinatorScope(initial.reports) !== confirmedScope)
-        return incomplete("The confirmed staff scope changed; review the current hierarchy");
       const root = host.controller();
       const ownTree = async () => {
         const workspace = root.workspaceId();
@@ -525,6 +585,18 @@ export function createHierarchyShutdown(host: Host) {
         assignment?: Pick<ProjectAssignment, "branch" | "id" | "repoKey">,
       ) => {
         attempted = true;
+        const ready = startupReady.get(target.sessionId);
+        // Only the retained generation proof is safe inside Herdr's workspace
+        // lock. Inventory revalidation can itself take that lock for absence.
+        const guardStop =
+          ready &&
+          (async () => {
+            if (!(await ready())) throw new Error("Startup Lead generation changed before stop");
+          });
+        const verifyTarget = async () => {
+          await revalidate();
+          await guardStop?.();
+        };
         if (assignment)
           await host
             .project()
@@ -535,12 +607,20 @@ export function createHierarchyShutdown(host: Host) {
               assignment,
               target,
               observe(target.sessionId),
-              revalidate,
+              verifyTarget,
+              guardStop,
             );
         else
           await host
             .project()
-            .stopCoordinatorExecution(target, ctx, revalidate, signal, observe(target.sessionId));
+            .stopCoordinatorExecution(
+              target,
+              ctx,
+              verifyTarget,
+              signal,
+              observe(target.sessionId),
+              guardStop,
+            );
         stopped.push({ role: target.role, session: target.sessionId });
       };
       const failTarget = (role: string, session: string, error: unknown) =>

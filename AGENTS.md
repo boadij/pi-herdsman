@@ -132,6 +132,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/index.ts`: Pi extension composition, shared registration (including Chief project tools), and runtime selection.
 - `extension/chief-project.ts`: Chief repository preparation, Manager and ordinary Lead startup in existing workspaces, and exact Manager recovery, including unsettled launch reservations.
 - `extension/coordinator-session.ts`: Native exact-session reservation and assigned Lead definition binding before dispatch.
+- `extension/coordinator-startup.ts`: Shared startup evidence reconciliation, exact readiness/absence checks, and authorized settlement.
 - `extension/workspace-lifecycle.ts`: Chief workspace opening, verified reuse, and native renaming.
 - `extension/project-discovery.ts`: Shared read-only Chief environment discovery for the ambient snapshot and explicit tool, including verified checkout associations and Manager status.
 - `extension/manager-recovery.ts`: Shared read-only validation of saved Manager Pi sessions for exact recovery and discovery.

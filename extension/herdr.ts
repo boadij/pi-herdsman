@@ -3414,6 +3414,7 @@ export async function stopHerdrAgentPreservingPane(
     session?: ExpectedSession;
   },
   signal?: AbortSignal,
+  revalidate?: () => Promise<void>,
 ): Promise<void> {
   const release = await lockLifecycleForWorkspace(expected?.workspaceId ?? workspace(ctx), signal);
   try {
@@ -3445,6 +3446,9 @@ export async function stopHerdrAgentPreservingPane(
     const alreadyAtShell = settledShell(proved.process, proved.process);
     if (!alreadyAtShell && sameShellProcessOwner(proved.process, proved.process))
       error("rollback", `pane ${proved.paneId} foreground shell has unproven occupants`);
+    // Recheck supervisory generation after child cleanup and the Herdr proofs,
+    // while still holding the workspace lock and before sending any keys.
+    if (revalidate) await revalidate();
     if (!alreadyAtShell)
       await runHerdr(pi, ctx, ["agent", "send-keys", proved.paneId, "ctrl+c", "ctrl+d"], {
         signal,
@@ -3704,7 +3708,7 @@ export async function rollbackHerdrStart(
 export async function coordinatorLaunchPaneAbsent(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  target: { workspaceId: string; paneId: string; sessionId: string; sessionFile: string },
+  target: { workspaceId: string; paneId: string; sessionId: string; sessionFile?: string },
   signal?: AbortSignal,
 ): Promise<boolean> {
   const release = await lockLifecycleForWorkspace(target.workspaceId, signal);
@@ -3732,7 +3736,8 @@ export async function coordinatorLaunchPaneAbsent(
       try {
         if (
           !isAbsolute(session.value) ||
-          sameObservedSessionPath(session.value, target.sessionFile) ||
+          (target.sessionFile !== undefined &&
+            sameObservedSessionPath(session.value, target.sessionFile)) ||
           !statSync(session.value).isFile()
         )
           return true;

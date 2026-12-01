@@ -1,5 +1,6 @@
+import type { reconcileCoordinatorStartup, StartupReconciliation } from "../coordinator-startup.ts";
 import { createHierarchyShutdown } from "./shutdown.ts";
-import type { CoordinatorStartAttempt, listCoordinatorStartAttempts } from "../supervision.ts";
+import type { CoordinatorStartAttempt, CoordinatorStartupInventory } from "../supervision.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2094,7 +2095,7 @@ function shutdownFixture(role = "lead") {
   const stopped: string[] = [];
   let aborted = 0;
   let herdFinished = 0;
-  const lease = { release() {} };
+  const lease = { claim: { pid: 1, id: "shutdown-admission" }, release() {} };
   const signal = new AbortController().signal;
   const controller = {
     sessionSignal: () => signal,
@@ -2151,16 +2152,13 @@ function shutdownFixture(role = "lead") {
       _options?: { shutdown: Array<{ role: string; session: string; reason: string }> },
     ): Promise<any[]> => [],
     admission: () => lease,
-    startupAttempts: (): ReturnType<typeof listCoordinatorStartAttempts> => ({
-      complete: true,
-      attempts: [],
-    }),
-    reconcileReadyAttempt: async (
+    startupRecords: (): CoordinatorStartupInventory => ({ records: [], problems: [] }),
+    reconcileStartup: async (
       _ctx: unknown,
-      _attempt: CoordinatorStartAttempt,
-      _target: unknown,
-      _settle: boolean,
-    ) => false,
+      _record: CoordinatorStartupInventory["records"][number],
+      _options: Parameters<typeof reconcileCoordinatorStartup>[3],
+    ): Promise<StartupReconciliation> => ({ status: "unresolved", reason: "not verified" }),
+    verifyStartupReady: async (_ctx: unknown, _record: unknown, _target: unknown) => false,
     managerLaunches: () => ({ complete: true, sessions: [] }),
     resolveTarget: () => ({ role: "lead" as const, sessionId: "ordinary" }),
     controller: () => controller,
@@ -2182,8 +2180,12 @@ function shutdownFixture(role = "lead") {
         target: { sessionId: string },
         _ctx: unknown,
         verify: () => Promise<void>,
+        _signal: unknown,
+        _observe: unknown,
+        guardStop?: () => Promise<void>,
       ) => {
         await verify();
+        await guardStop?.();
         stopped.push(target.sessionId);
       },
     }),
@@ -2327,7 +2329,7 @@ test("Chief targeted shutdown stops only an exact, confirmed direct Lead subtree
       let admissions = 0;
       env.host.admission = () => {
         admissions++;
-        return { release() {} };
+        return { claim: { pid: 1, id: "shutdown-admission" }, release() {} };
       };
       env.host.reports = async () => {
         const visible = scenario === "remains" || !env.stopped.includes(ordinary.lead);
@@ -2370,7 +2372,8 @@ test("Chief targeted shutdown stops only an exact, confirmed direct Lead subtree
 });
 
 test("Chief shutdown settles only a verified ready attempt before stopping its exact Lead", async () => {
-  for (const verified of [false, true]) {
+  for (const scenario of ["unverified", "ready", "generation changed"] as const) {
+    const verified = scenario !== "unverified";
     const env = shutdownFixture("chief");
     const observation = {
       role: "lead",
@@ -2407,11 +2410,12 @@ test("Chief shutdown settles only a verified ready attempt before stopping its e
     };
     env.host.admission = () => {
       admitted = true;
-      return { release() {} };
+      return { claim: { pid: 1, id: "shutdown-admission" }, release() {} };
     };
-    env.host.startupAttempts = () => ({ complete: true, attempts: settled ? [] : [attempt] });
+    env.host.startupRecords = () => ({ records: settled ? [] : [attempt], problems: [] });
     env.host.reports = async () => (env.stopped.length ? [] : [observation]);
-    env.host.reconcileReadyAttempt = async (_ctx, current, target, settle) => {
+    let readinessChecks = 0;
+    env.host.verifyStartupReady = async (_ctx, current, target) => {
       assert.equal(current, attempt);
       assert.deepEqual(target, {
         role: "lead",
@@ -2420,20 +2424,121 @@ test("Chief shutdown settles only a verified ready attempt before stopping its e
         workspaceId: observation.workspaceId,
         tabId: observation.tabId,
         paneId: observation.paneId,
+        presenceClaimId: observation.presenceClaimId,
       });
+      readinessChecks++;
+      return verified && !(scenario === "generation changed" && readinessChecks > 3);
+    };
+    env.host.reconcileStartup = async (_ctx, current, options) => {
+      const settle = options.mode === "settle";
+      if (settle) {
+        assert.equal(options.admission.id, "shutdown-admission");
+        await options.revalidate();
+      }
+      assert.equal(current, attempt);
+      const ready = await options.verifyReady?.(attempt);
       assert.equal(admitted, settle);
       checks.push(settle);
-      settled = verified && settle;
-      return verified;
+      settled = !!ready && settle;
+      return ready ? { status: "ready" } : { status: "unresolved", reason: "not verified" };
     };
     const outcome = await env.hierarchyShutdown.execute(
       env.ctx,
       { kind: "chief_target", target: "lead:0000000000" },
       env.signal,
     );
-    assert.equal(outcome.status, verified ? "complete" : "blocked");
+    assert.equal(outcome.status, scenario === "ready" ? "complete" : "blocked");
     assert.deepEqual(checks, verified ? [false, true] : [false]);
-    assert.deepEqual(env.stopped, verified ? ["ordinary"] : []);
+    assert.deepEqual(env.stopped, scenario === "ready" ? ["ordinary"] : []);
+    if (scenario === "generation changed")
+      assert.match(outcome.remaining[0]?.reason ?? "", /generation changed/);
+  }
+});
+
+test("Shutdown reconciles relevant historical evidence without treating unknown scope as absent", async (t) => {
+  for (const scenario of [
+    "absent",
+    "changed",
+    "declined",
+    "outside project",
+    "unknown scope",
+    "Manager guard",
+    "empty shortcut",
+  ] as const) {
+    await t.test(scenario, async () => {
+      const env = shutdownFixture(scenario === "outside project" ? "manager" : "chief");
+      const record = {
+        version: 1,
+        ...(scenario === "Manager guard"
+          ? {}
+          : { role: "assigned-lead" as const, assignmentRepoKey: "other", branch: "other-branch" }),
+        sessionId: "historical",
+        canonicalRepoKey: "other",
+        checkoutPath: "/other",
+        workspaceId: "other-workspace",
+        paneId: "other-pane",
+        tabId: "other-tab",
+        createdAt: 1,
+      } as const;
+      let settled = false;
+      let confirmed = false;
+      const modes: string[] = [];
+      env.host.startupRecords = () => ({
+        records: settled ? [] : [record],
+        problems: scenario === "unknown scope" ? [{ reason: "unreadable" }] : [],
+      });
+      env.host.reconcileStartup = async (_ctx, current, options) => {
+        assert.equal(current, record);
+        assert.equal(options.verifyReady, undefined);
+        modes.push(options.mode);
+        if (options.mode === "settle") {
+          assert.equal(confirmed, true);
+          await options.revalidate();
+          if (scenario === "changed") return { status: "unresolved", reason: "Placement changed" };
+          settled = true;
+        }
+        return { status: "absent" };
+      };
+      env.ctx.hasUI = true;
+      env.ctx.ui.confirm = async () => {
+        assert.equal(settled, false);
+        confirmed = scenario !== "declined";
+        return confirmed;
+      };
+      if (scenario === "empty shortcut") {
+        await env.stop();
+        assert.deepEqual(modes, ["preview", "preview"]);
+        assert.equal(confirmed, false);
+        assert.equal(settled, false);
+        return;
+      }
+      const outcome = await env.hierarchyShutdown.execute(
+        env.ctx,
+        scenario === "outside project"
+          ? { kind: "human_descendants" }
+          : { kind: "chief_descendants" },
+        env.signal,
+      );
+      assert.deepEqual(
+        modes,
+        {
+          absent: ["preview", "settle"],
+          changed: ["preview", "settle"],
+          declined: ["preview"],
+          "outside project": [],
+          "unknown scope": [],
+          "Manager guard": [],
+        }[scenario],
+      );
+      assert.equal(
+        outcome.status,
+        ["absent", "outside project"].includes(scenario) ? "complete" : "blocked",
+      );
+      if (scenario === "changed") assert.equal(outcome.remaining[0]?.reason, "Placement changed");
+      if (scenario === "unknown scope") assert.match(outcome.reason ?? "", /unknown scope/);
+      if (scenario === "Manager guard")
+        assert.match(outcome.remaining[0]?.reason ?? "", /repository-scoped/);
+    });
   }
 });
 
@@ -2466,7 +2571,7 @@ test("Chief broad tool shutdown confirms staff identity before admission", async
               ];
         env.host.admission = () => {
           admissions++;
-          return { release() {} };
+          return { claim: { pid: 1, id: "shutdown-admission" }, release() {} };
         };
         env.controller.stopOwnedAgentsForSession = async () => {
           ownedStops++;

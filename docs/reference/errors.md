@@ -71,6 +71,14 @@ startup stage, bounded cause, and exact session and pane. An unverified startup
 means Herdsman could not establish final readiness; neither outcome proves
 process exit or authorizes stopping an occupant. Use the existing lifecycle
 operation to reconcile late readiness or verified absence before retrying.
+
+Startup reconciliation can report that it cannot rule out dispatch by the
+recorded launcher or cannot prove exact Herdr placement absent. A changed
+record calls for a fresh observation. An inventory diagnostic with unknown
+scope reports the kind of evidence problem, not an attributed session or pane.
+Use the cause and any identifiers included in the diagnostic to investigate.
+A refusal to replace a Coordinator does not establish that its execution ended.
+
 See [Coordinator startup recovery](../guides/recovery.md#coordinator-startup-recovery).
 
 ## Rollback

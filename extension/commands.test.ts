@@ -14730,8 +14730,10 @@ test("Chief targeted shutdown excludes an unrelated orphan assignment but blocks
     controller: () => ({}),
     identity: async () => ({ role: "chief", session: "chief", generation: "chief-instance" }),
     assertChief: async () => {},
-    admission: () => ({ release() {} }),
-    startupAttempts: () => ({ complete: true, attempts: [] }),
+    admission: () => ({ claim: { pid: 1, id: "shutdown-admission" }, release() {} }),
+    startupRecords: () => ({ records: [], problems: [] }),
+    reconcileStartup: async () => ({ status: "unresolved", reason: "not verified" }),
+    verifyStartupReady: async () => false,
     managerLaunches: () => ({ complete: true, sessions: [] }),
     resolveTarget: () => ({ role: "manager", sessionId: manager.piSessionId }),
     project: () => ({
