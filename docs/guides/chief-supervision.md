@@ -17,8 +17,9 @@ List my workspaces and project folders, and show which Managers are active.
 ```
 
 To change the scan and default clone root, open **Settings**, choose
-**Manager & repositories**, then select **Projects directory**.
-Changing it does not move or create repositories.
+**Chief**, then select **Projects directory**.
+Changing it does not move or create repositories. The projects directory is
+not a filesystem permission boundary.
 
 Observed Manager status is not proof that no Manager exists.
 
@@ -32,8 +33,13 @@ a Manager in that workspace.
 These are separate operations. Ask Chief to initialize or clone a repository
 if you need a checkout, and to open a workspace only when you want one.
 Repository preparation does not open a workspace or launch Pi. If Chief
-needs to initialize Git, explicitly confirm the exact path. Pi applies target project
-trust; Chief's trust is not inherited.
+needs to initialize Git, it asks you to confirm the exact path by default.
+To preauthorize future local initializations, choose **Settings > Chief > Confirm Git initialization**,
+select **Skip confirmation**, and confirm. This applies to any valid local
+path, including creating a missing directory outside the projects directory.
+Existing files are not committed, and the Manager setting is independent.
+Choose **Require confirmation** to restore prompting for future operations.
+Pi applies target project trust; Chief's trust is not inherited.
 
 To clone a known project into a separate checkout, specify the new destination.
 Chief can use the discovered checkout's configured remote; uncommitted

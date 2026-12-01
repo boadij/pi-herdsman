@@ -504,7 +504,12 @@ the same destinations except `Lead mode`. Verify `/herdsman` opens the same menu
 active role state is secondary metadata, and selected-row contextual help updates
 in the TUI. Verify `Agents & definitions` lists only `Agent definitions` and `Coordinator profiles`. Open both editors and verify
 cancelling returns to the category. Verify `Settings` has `Sessions & agents`,
-`Manager & repositories`, `Interface`, and `Delegation options`. Check that `Agent terminal
+`Manager`, `Chief`, `Interface`, `Delegation options`, and `Communication`.
+In a disposable profile, skip Git confirmation under `Chief` and verify
+`Manager` still requires it. Have Chief initialize a fresh local destination,
+then restore `Required` and decline a second initialization. Verify the first
+repository has an empty initial commit and the second directory was not created.
+Check that `Agent terminal
 layout` opens the placement selector under `Interface`, and `Agent nesting limit`
 is selected first under `Delegation options`. At a normal terminal width, move
 to `Delegate Agents to other directories (cwd)` and check the full label,

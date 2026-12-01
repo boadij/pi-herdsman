@@ -1187,7 +1187,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           "Settings",
           [
             { value: "sessions", label: "Sessions & agents" },
-            { value: "manager", label: "Manager & repositories" },
+            { value: "manager", label: "Manager" },
+            { value: "chief", label: "Chief" },
             { value: "interface", label: "Interface" },
             { value: "delegation", label: "Delegation options" },
             { value: "communication", label: "Communication" },
@@ -1205,11 +1206,13 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           ? "default-lead-execution"
           : category === "manager"
             ? "auto-activate-manager"
-            : category === "delegation"
-              ? "max-agent-depth"
-              : category === "communication"
-                ? "peer-communication"
-                : "agent-layout";
+            : category === "chief"
+              ? "projects-directory"
+              : category === "delegation"
+                ? "max-agent-depth"
+                : category === "communication"
+                  ? "peer-communication"
+                  : "agent-layout";
       const loadProjectState = () => {
         if (!ctx.isProjectTrusted()) return { trusted: false as const, overrides: {} };
         try {
@@ -1257,12 +1260,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           category === "sessions"
             ? "Sessions & agents"
             : category === "manager"
-              ? "Manager & repositories"
-              : category === "delegation"
-                ? "Delegation options"
-                : category === "communication"
-                  ? "Communication"
-                  : "Interface",
+              ? "Manager"
+              : category === "chief"
+                ? "Chief"
+                : category === "delegation"
+                  ? "Delegation options"
+                  : category === "communication"
+                    ? "Communication"
+                    : "Interface",
           [
             {
               value: "agent-layout",
@@ -1311,10 +1316,17 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             },
             {
               value: "projects-directory",
-              category: "manager",
+              category: "chief",
               label: "Projects directory",
               description: config.projectsDirectory,
               help: "Set the global projects root for this Pi profile. Enter an absolute or ~/ path. Changing this setting does not move or create repositories.",
+            },
+            {
+              value: "chief-git-bootstrap-confirmation",
+              category: "chief",
+              label: "Confirm Git initialization",
+              description: config.chiefGitBootstrapWithoutConfirmation ? "Skipped" : "Required",
+              help: "Ask before Chief initializes a local Git repository, including a missing destination directory. Applies to any valid destination, not only the projects directory.",
             },
             {
               value: "status-widget-rows",
@@ -1494,7 +1506,16 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           } catch (error) {
             ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
           }
-        } else if (selected === "manager-git-bootstrap-confirmation") {
+        } else if (
+          selected === "manager-git-bootstrap-confirmation" ||
+          selected === "chief-git-bootstrap-confirmation"
+        ) {
+          const chief = selected === "chief-git-bootstrap-confirmation";
+          const role = chief ? "Chief" : "Manager";
+          const key = chief
+            ? "chiefGitBootstrapWithoutConfirmation"
+            : "managerGitBootstrapWithoutConfirmation";
+          const current = config[key] ? "skip" : "required";
           const choice = await host.selectMenu(
             ctx,
             "Confirm Git initialization",
@@ -1503,27 +1524,37 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 { value: "required", label: "Require confirmation" },
                 {
                   value: "skip",
-                  label: "Skip confirmation on explicit Manager start",
+                  label: chief
+                    ? "Skip confirmation"
+                    : "Skip confirmation on explicit Manager start",
                 },
               ],
-              config.managerGitBootstrapWithoutConfirmation ? "skip" : "required",
+              current,
             ),
-            config.managerGitBootstrapWithoutConfirmation ? "skip" : "required",
+            current,
           );
-          if (choice && (choice === "skip") !== config.managerGitBootstrapWithoutConfirmation) {
+          if ((choice !== "skip" && choice !== "required") || ctx.signal?.aborted) continue;
+          try {
+            const skip = choice === "skip";
+            if (host.readConfig()[key] === skip) continue;
             if (
-              choice === "skip" &&
+              skip &&
               !(await ctx.ui.confirm(
-                "Skip Manager Git setup confirmation?",
-                "Explicit Manager activation may initialize a non-Git workspace without asking again.",
+                `Skip ${role} Git setup confirmation?`,
+                chief
+                  ? "Chief may initialize local Git repositories and create missing directories at any valid destination without asking again, including outside the projects directory. Existing files will not be committed; safety checks remain in effect."
+                  : "Explicit Manager activation may initialize a non-Git workspace without asking again.",
                 { signal: ctx.signal },
               ))
             )
               continue;
             if (ctx.signal?.aborted) continue;
-            host.updateConfig("managerGitBootstrapWithoutConfirmation", choice === "skip");
+            host.updateConfig(key, skip);
+            ctx.ui.notify(`Confirm Git initialization: ${skip ? "Skipped" : "Required"}.`);
+          } catch (error) {
             ctx.ui.notify(
-              `Confirm Git initialization: ${choice === "skip" ? "Skipped" : "Required"}.`,
+              `Could not update ${role} Git initialization confirmation: ${String(error)}`,
+              "error",
             );
           }
         } else if (selected === "status-widget-rows") {

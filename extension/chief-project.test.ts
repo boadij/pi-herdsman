@@ -99,13 +99,11 @@ test("Chief prepares Git independently and preserves existing files and reposito
     return { code: result.status, stdout: result.stdout, stderr: result.stderr };
   };
   let authorizations = 0;
-  let confirmations = 0;
+  updateConfig("chiefGitBootstrapWithoutConfirmation", true);
+  t.after(() => updateConfig("chiefGitBootstrapWithoutConfirmation", undefined));
   const ctx = fakeContext();
-  ctx.hasUI = true;
-  ctx.ui.confirm = async () => {
-    confirmations++;
-    return true;
-  };
+  ctx.hasUI = false;
+  ctx.ui.confirm = async () => assert.fail("unexpected Git initialization prompt");
   const source = "https://example.test/owner/project.git";
   const cloned = join(root, "clone");
   const chief = createChiefProjectRuntime(
@@ -143,7 +141,6 @@ test("Chief prepares Git independently and preserves existing files and reposito
   assert.equal(existsSync(join(existing, "hook-ran")), false);
   assert.equal(readFileSync(join(existing, "keep.txt"), "utf8"), "untouched");
   assert.equal(git(["ls-files"], existing).stdout, "");
-  assert.equal(confirmations, 2);
 
   assert.deepEqual(await chief.prepareRepository({ source, destination: cloned }, ctx), {
     status: "prepared",
@@ -157,10 +154,19 @@ test("Chief prepares Git independently and preserves existing files and reposito
   const nested = join(existing, "nested", "project");
   await assert.rejects(chief.prepareRepository({ destination: nested }, ctx), /enclosing Git/);
   assert.equal(existsSync(dirname(nested)), false);
-  assert.equal(confirmations, 2);
+
   assert.ok(authorizations >= 4);
 
+  updateConfig("chiefGitBootstrapWithoutConfirmation", false);
+  const revoked = join(root, "revoked");
+  await assert.rejects(
+    chief.prepareRepository({ destination: revoked }, ctx),
+    /requires interactive confirmation/,
+  );
+  assert.equal(existsSync(revoked), false);
+
   const concurrent = join(root, "concurrent");
+  ctx.hasUI = true;
   mkdirSync(concurrent);
   ctx.ui.confirm = async () => {
     assert.equal(git(["init", "--initial-branch=main"], concurrent).code, 0);
@@ -182,6 +188,7 @@ test("Chief Git initialization requires approval for the exact target despite Ma
     "missing symlink",
     "declined",
     "headless",
+    "preauthorized target change",
   ] as const) {
     await t.test(change, async (t) => {
       const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chief-approval-")));
@@ -194,7 +201,12 @@ test("Chief Git initialization requires approval for the exact target despite Ma
       const target = change === "existing" ? anchor : join(anchor, "missing", "project");
       let confirmations = 0;
       const context = fakeContext();
-      context.hasUI = change !== "headless";
+      const preauthorized = change === "preauthorized target change";
+      if (preauthorized) {
+        updateConfig("chiefGitBootstrapWithoutConfirmation", true);
+        t.after(() => updateConfig("chiefGitBootstrapWithoutConfirmation", undefined));
+      }
+      context.hasUI = change !== "headless" && !preauthorized;
       context.ui.confirm = async (_title, message) => {
         confirmations++;
         assert.ok(message.includes(target));
@@ -209,6 +221,10 @@ test("Chief Git initialization requires approval for the exact target despite Ma
           exec: async (command: string, args: string[]) => {
             assert.equal(command, "git");
             assert.equal(args[0], "rev-parse", "no mutating Git command");
+            if (preauthorized && !existsSync(retired)) {
+              renameSync(anchor, retired);
+              mkdirSync(anchor);
+            }
             return { code: 128, stdout: "", stderr: "" };
           },
         } as unknown as ExtensionAPI,
@@ -233,7 +249,7 @@ test("Chief Git initialization requires approval for the exact target despite Ma
       } else {
         await assert.rejects(prepare(), /changed|symlink/);
       }
-      assert.equal(confirmations, change === "headless" ? 0 : 1);
+      assert.equal(confirmations, change === "headless" || preauthorized ? 0 : 1);
       for (const path of [anchor, retired, replacement])
         assert.equal(existsSync(join(path, ".git")), false);
       if (change !== "existing") assert.equal(existsSync(dirname(target)), false);

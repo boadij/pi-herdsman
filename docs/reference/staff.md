@@ -103,10 +103,12 @@ authentication and host verification; Pi applies its own project trust to the
 target checkout. Chief's trust does not carry over.
 
 Preparing an existing verified primary checkout without a source leaves Git
-unchanged. If Chief needs to initialize Git, it always requires explicit
-interactive confirmation naming the exact path before creating the directory
-or initializing Git. Declining returns `cancelled` without initializing Git. New repositories get an empty
-initial commit; existing user files are not staged or committed.
+unchanged. By default Chief requires interactive confirmation naming the exact
+path before creating the directory or initializing Git. Declining returns
+`cancelled` without creating the directory or initializing Git. The independent
+global Chief preference can preauthorize valid local destinations; see
+[Configuration](configuration.md#schema-and-defaults). New repositories get an
+empty initial commit; existing user files are not staged or committed.
 
 The Manager lease and Chief launch serialization are shared across local Pi
 profiles and Herdr sockets under the same OS account, keyed by the verified

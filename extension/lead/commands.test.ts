@@ -519,7 +519,7 @@ test("Herdsman root renders when status and definition metadata fail", async () 
 
 test("Settings retain category selection and Agents & definitions lists its destinations", async () => {
   const calls: { title: string; labels: string[]; selected?: string }[] = [];
-  const answers = ["manager", undefined, "interface", undefined, undefined];
+  const answers = ["manager", undefined, "chief", undefined, undefined];
   const runtime = createLeadCommandRuntime({
     readConfig: () => readConfig(),
     placementSettings: async () => ({ effective: "tab" }),
@@ -531,13 +531,15 @@ test("Settings retain category selection and Agents & definitions lists its dest
   await runtime.openSettingsMenu({ isProjectTrusted: () => false } as any);
   assert.deepEqual(calls[0]?.labels, [
     "Sessions & agents",
-    "Manager & repositories",
+    "Manager",
+    "Chief",
     "Interface",
     "Delegation options",
     "Communication",
   ]);
   assert.equal(calls[2]?.selected, "manager");
-  assert.equal(calls[4]?.selected, "interface");
+  assert.equal(calls[3]?.selected, "projects-directory");
+  assert.equal(calls[4]?.selected, "chief");
 
   const agentCalls: string[][] = [];
   const agents = createLeadCommandRuntime({
@@ -973,8 +975,14 @@ test("Settings categories expose canonical rows, values and contextual help", as
         ["auto-activate-manager", "Start Manager automatically", "Off · Global"],
         ["manager-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
         ["manager-merge", "Merge accepted branches", "Repository unavailable"],
-        ["projects-directory", "Projects directory", "~/Projects"],
         ["removal-confirmation", "Confirm worktree removal", "Repository unavailable"],
+      ],
+    ],
+    [
+      "chief",
+      [
+        ["projects-directory", "Projects directory", "~/Projects"],
+        ["chief-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
       ],
     ],
     [
@@ -1079,7 +1087,7 @@ test("Settings identifies trusted project and verified repository sources", asyn
       selectMenu: async (_ctx: unknown, _title: string, items: any[]) => {
         assert.deepEqual(
           items.map(({ description }) => description),
-          [project, "Required", merge, "~/Projects", "Skipped · Repository"],
+          [project, "Required", merge, "Skipped · Repository"],
         );
       },
     } as any);
@@ -1120,7 +1128,7 @@ test("Projects directory edits use the active profile's global configuration", a
         return input;
       },
       selectMenu: async (_ctx: unknown, title: string, items: any[]) => {
-        assert.equal(title, "Manager & repositories");
+        assert.equal(title, "Chief");
         const row = items.find(({ value }) => value === "projects-directory");
         assert.equal(row?.description, visits === 0 ? before : after);
         if (visits++ === 0) return row.value;
@@ -1133,7 +1141,7 @@ test("Projects directory edits use the active profile's global configuration", a
           notify: (message: string, level: string) => notices.push([message, level]),
         },
       } as any,
-      "manager",
+      "chief",
     );
     assert.equal(visits, 2);
     assert.equal(writeCount, writes);
@@ -1325,46 +1333,85 @@ test("Removal selector passes verified identity and avoids unchanged writes", as
   assert.equal(writes, 1);
 });
 
-test("Git setup selector confirms new skip and revokes without confirmation", async () => {
-  for (const [initial, choice, accepted, expected, confirms] of [
-    [false, "skip", false, undefined, 1],
-    [false, "skip", true, true, 1],
-    [true, "required", false, false, 0],
-  ] as const) {
-    let selection = 0;
-    let confirmations = 0;
-    let written: boolean | undefined;
-    const runtime = createLeadCommandRuntime({
-      readConfig: () => ({
-        ...readConfig(),
-        managerGitBootstrapWithoutConfirmation: initial,
-      }),
-      placementSettings: async () => ({ effective: "tab" }),
-      updateConfig: (_key: string, value: boolean) => {
-        written = value;
-      },
-      selectMenu: async (_ctx: unknown, title: string) =>
-        title === "Manager & repositories"
-          ? selection++
-            ? undefined
-            : "manager-git-bootstrap-confirmation"
-          : choice,
-    } as any);
-    await runtime.openSettingsCategory(
-      {
-        isProjectTrusted: () => false,
-        ui: {
-          confirm: async () => {
-            confirmations++;
-            return accepted;
-          },
-          notify: () => undefined,
-        },
-      } as any,
+test("Git setup selectors confirm only new grants for the selected role", async (t) => {
+  for (const [category, role, key, other] of [
+    [
       "manager",
-    );
-    assert.equal(confirmations, confirms);
-    assert.equal(written, expected);
+      "Manager",
+      "managerGitBootstrapWithoutConfirmation",
+      "chiefGitBootstrapWithoutConfirmation",
+    ],
+    [
+      "chief",
+      "Chief",
+      "chiefGitBootstrapWithoutConfirmation",
+      "managerGitBootstrapWithoutConfirmation",
+    ],
+  ] as const) {
+    await t.test(role, async () => {
+      for (const [initial, choice, decision, expected, confirms] of [
+        [false, undefined, "decline", undefined, 0],
+        [false, "required", "decline", undefined, 0],
+        [true, "skip", "decline", undefined, 0],
+        [false, "skip", "decline", undefined, 1],
+        [false, "skip", "abort", undefined, 1],
+        [false, "skip", "accept", true, 1],
+        [true, "required", "decline", false, 0],
+        [true, "skip", "revoke while selecting", true, 1],
+      ] as const) {
+        let visits = 0;
+        let confirmations = 0;
+        const writes: unknown[] = [];
+        const config = { ...DEFAULT_CONFIG, [key]: initial, [other]: !initial };
+        const row = `${category}-git-bootstrap-confirmation`;
+        const abort = new AbortController();
+        const runtime = createLeadCommandRuntime({
+          readConfig: () => ({ ...config }),
+          updateConfig: (updated: typeof key, value: boolean) => {
+            writes.push([updated, value]);
+            config[updated] = value;
+          },
+          selectMenu: async (_ctx: unknown, title: string, items: any[], selected: string) => {
+            if (title === "Confirm Git initialization") {
+              assert.equal(selected, initial ? "skip" : "required");
+              if (decision === "revoke while selecting") config[key] = false;
+              return choice;
+            }
+            assert.equal(title, role);
+            const status = (visits === 0 ? initial : (expected ?? initial))
+              ? "Skipped"
+              : "Required";
+            assert.equal(items.find(({ value }) => value === row)?.description, status);
+            if (visits++ === 0) return row;
+            assert.equal(selected, row);
+          },
+        } as any);
+        await runtime.openSettingsCategory(
+          {
+            signal: abort.signal,
+            isProjectTrusted: () => false,
+            ui: {
+              confirm: async (
+                title: string,
+                _message: string,
+                options: { signal: AbortSignal },
+              ) => {
+                assert.equal(title, `Skip ${role} Git setup confirmation?`);
+                assert.equal(options.signal, abort.signal);
+                confirmations++;
+                if (decision === "abort") abort.abort();
+                return decision !== "decline";
+              },
+              notify: () => undefined,
+            },
+          } as any,
+          category,
+        );
+        assert.equal(confirmations, confirms);
+        assert.deepEqual(writes, expected === undefined ? [] : [[key, expected]]);
+        assert.equal(config[other], !initial);
+      }
+    });
   }
 });
 

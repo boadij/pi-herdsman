@@ -36,6 +36,7 @@ export type HerdsmanConfig = {
   allowAgentModelOverrides: boolean;
   allowedAgentModels: string[];
   managerGitBootstrapWithoutConfirmation: boolean;
+  chiefGitBootstrapWithoutConfirmation: boolean;
   inlineAttachmentLimitBytes: number;
   mailboxPayloadLimitBytes: number;
   worktreeRemovalPreapprovedRepos: string[];
@@ -63,6 +64,7 @@ export const DEFAULT_CONFIG: HerdsmanConfig = {
   allowAgentModelOverrides: false,
   allowedAgentModels: [],
   managerGitBootstrapWithoutConfirmation: false,
+  chiefGitBootstrapWithoutConfirmation: false,
   inlineAttachmentLimitBytes: DEFAULT_BYTE_LIMIT,
   mailboxPayloadLimitBytes: DEFAULT_BYTE_LIMIT,
   worktreeRemovalPreapprovedRepos: [],
@@ -108,6 +110,7 @@ const CONFIG_KEYS = new Set<ConfigKey>([
   "allowAgentModelOverrides",
   "allowedAgentModels",
   "managerGitBootstrapWithoutConfirmation",
+  "chiefGitBootstrapWithoutConfirmation",
   "inlineAttachmentLimitBytes",
   "mailboxPayloadLimitBytes",
   "worktreeRemovalPreapprovedRepos",
@@ -239,10 +242,15 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
       throw new Error("Invalid Pi Herdsman config field allowedAgentModels");
     result.allowedAgentModels = record.allowedAgentModels;
   }
-  if ("managerGitBootstrapWithoutConfirmation" in record) {
-    if (typeof record.managerGitBootstrapWithoutConfirmation !== "boolean")
-      throw new Error("Invalid Pi Herdsman config field managerGitBootstrapWithoutConfirmation");
-    result.managerGitBootstrapWithoutConfirmation = record.managerGitBootstrapWithoutConfirmation;
+  for (const key of [
+    "managerGitBootstrapWithoutConfirmation",
+    "chiefGitBootstrapWithoutConfirmation",
+  ] as const) {
+    if (key in record) {
+      const value = record[key];
+      if (typeof value !== "boolean") throw new Error(`Invalid Pi Herdsman config field ${key}`);
+      result[key] = value;
+    }
   }
   if ("managerMergeEnabled" in record) {
     if (!validManagerMergeSetting(record.managerMergeEnabled))
@@ -576,8 +584,12 @@ export function updateConfig<K extends ConfigKey>(
         throw new Error("Invalid Pi Herdsman config field allowAgentModelOverrides");
       if (key === "allowedAgentModels" && !validAllowedAgentModels(value))
         throw new Error("Invalid Pi Herdsman config field allowedAgentModels");
-      if (key === "managerGitBootstrapWithoutConfirmation" && typeof value !== "boolean")
-        throw new Error("Invalid Pi Herdsman config field managerGitBootstrapWithoutConfirmation");
+      if (
+        (key === "managerGitBootstrapWithoutConfirmation" ||
+          key === "chiefGitBootstrapWithoutConfirmation") &&
+        typeof value !== "boolean"
+      )
+        throw new Error(`Invalid Pi Herdsman config field ${key}`);
       if (key === "managerMergeEnabled" && !validManagerMergeSetting(value))
         throw new Error("Invalid Pi Herdsman config field managerMergeEnabled");
       if (key === "managerMergeOverrides" && !validManagerMergeOverrides(value))

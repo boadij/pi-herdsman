@@ -77,24 +77,25 @@ Neither menu depends on live Agent discovery or definition resolution to render.
 
 ### Settings menu
 
-| Category                 | Setting                                      |
-| ------------------------ | -------------------------------------------- |
-| `Sessions & agents`      | `Default Lead mode`                          |
-| `Sessions & agents`      | `Finish Agents near context limit`           |
-| `Sessions & agents`      | `Message and file limits`                    |
-| `Manager & repositories` | `Start Manager automatically`                |
-| `Manager & repositories` | `Confirm Git initialization`                 |
-| `Manager & repositories` | `Merge accepted branches`                    |
-| `Manager & repositories` | `Projects directory`                         |
-| `Manager & repositories` | `Confirm worktree removal`                   |
-| `Interface`              | `Agent terminal layout`                      |
-| `Interface`              | `Status widget lines`                        |
-| `Delegation options`     | `Agent nesting limit`                        |
-| `Delegation options`     | `Delegate Agents to other directories (cwd)` |
-| `Delegation options`     | `Agent model overrides`                      |
-| `Delegation options`     | `Allowed override models`                    |
-| `Communication`          | `Peer communication`                         |
-| `Communication`          | `Peer federation`                            |
+| Category             | Setting                                      |
+| -------------------- | -------------------------------------------- |
+| `Sessions & agents`  | `Default Lead mode`                          |
+| `Sessions & agents`  | `Finish Agents near context limit`           |
+| `Sessions & agents`  | `Message and file limits`                    |
+| `Manager`            | `Start Manager automatically`                |
+| `Manager`            | `Confirm Git initialization`                 |
+| `Manager`            | `Merge accepted branches`                    |
+| `Manager`            | `Confirm worktree removal`                   |
+| `Chief`              | `Projects directory`                         |
+| `Chief`              | `Confirm Git initialization`                 |
+| `Interface`          | `Agent terminal layout`                      |
+| `Interface`          | `Status widget lines`                        |
+| `Delegation options` | `Agent nesting limit`                        |
+| `Delegation options` | `Delegate Agents to other directories (cwd)` |
+| `Delegation options` | `Agent model overrides`                      |
+| `Delegation options` | `Allowed override models`                    |
+| `Communication`      | `Peer communication`                         |
+| `Communication`      | `Peer federation`                            |
 
 #### Working directory and model selection
 
@@ -491,7 +492,7 @@ explicitly preauthorized by a human.
 
 An interactive user can inspect or change repository-scoped removal approval with
 `/manager-removal-confirmation [required|skip]` or `Settings` →
-`Manager & repositories` → `Confirm worktree removal`, without activating Manager.
+`Manager` → `Confirm worktree removal`, without activating Manager.
 A verified repository identity is required. `skip` requests a native confirmation naming the
 verified repository; `required` restores per-removal confirmation immediately.
 The bare command reports the effective policy. The opt-in waives only the extra

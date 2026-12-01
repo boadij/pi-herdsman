@@ -232,6 +232,7 @@ test("missing config resolves to defaults without creating storage", () => {
   assert.equal(readConfig().defaultLeadExecution, "flexible");
   assert.equal(readConfig().autoActivateManager, false);
   assert.equal(readConfig().managerGitBootstrapWithoutConfirmation, false);
+  assert.equal(readConfig().chiefGitBootstrapWithoutConfirmation, false);
   assert.equal(realFs.existsSync(herdsmanDataRoot()), false);
 });
 
@@ -529,6 +530,7 @@ test("trusted project preferences override only the two supported global values"
       '{"piHerdsman":{"defaultLeadExecution":"flexible"}}',
       '{"piHerdsman":{"allowAgentCwdOverride":true}}',
       '{"piHerdsman":{"projectsDirectory":"~/Other"}}',
+      '{"piHerdsman":{"chiefGitBootstrapWithoutConfirmation":true}}',
       "{",
     ]) {
       realFs.writeFileSync(`${cwd}/.pi/settings.json`, content);
@@ -706,6 +708,7 @@ test("invalid values, malformed JSON, non-object roots, and unknown keys fail cl
     ['{"contextRetirement":"false"}', "contextRetirement"],
     ['{"autoActivateManager":"true"}', "autoActivateManager"],
     ['{"managerGitBootstrapWithoutConfirmation":1}', "managerGitBootstrapWithoutConfirmation"],
+    ['{"chiefGitBootstrapWithoutConfirmation":1}', "chiefGitBootstrapWithoutConfirmation"],
     ["{", "Invalid Pi Herdsman config JSON"],
     ["[]", "root must be an object"],
     ['{"typo":true}', "unknown field typo"],
@@ -721,10 +724,12 @@ test("invalid values, malformed JSON, non-object roots, and unknown keys fail cl
     () => updateConfig("defaultLeadExecution", "invalid" as never),
     /defaultLeadExecution/,
   );
-  assert.throws(
-    () => updateConfig("managerGitBootstrapWithoutConfirmation", "yes" as never),
-    /managerGitBootstrapWithoutConfirmation/,
-  );
+  for (const key of [
+    "managerGitBootstrapWithoutConfirmation",
+    "chiefGitBootstrapWithoutConfirmation",
+  ] as const) {
+    assert.throws(() => updateConfig(key, "yes" as never), new RegExp(key));
+  }
 });
 
 test("updates preserve configured keys, reset one key, and delete the final config", () => {
@@ -733,6 +738,8 @@ test("updates preserve configured keys, reset one key, and delete the final conf
   updateConfig("contextRetirement", false);
   updateConfig("autoActivateManager", true);
   updateConfig("managerGitBootstrapWithoutConfirmation", true);
+  assert.equal(readConfig().chiefGitBootstrapWithoutConfirmation, false);
+  updateConfig("chiefGitBootstrapWithoutConfirmation", true);
   updateConfig("mailboxPayloadLimitBytes", 64 * 1024);
   assert.deepEqual(JSON.parse(realFs.readFileSync(herdsmanConfigPath(), "utf8")), {
     spawnPlacement: "tab",
@@ -740,12 +747,16 @@ test("updates preserve configured keys, reset one key, and delete the final conf
     contextRetirement: false,
     autoActivateManager: true,
     managerGitBootstrapWithoutConfirmation: true,
+    chiefGitBootstrapWithoutConfirmation: true,
     mailboxPayloadLimitBytes: 64 * 1024,
   });
   assert.equal(readConfig().spawnPlacement, "tab");
   assert.equal(readConfig().defaultLeadExecution, "orchestrate");
   assert.equal(readConfig().contextRetirement, false);
   assert.equal(readConfig().autoActivateManager, true);
+  assert.equal(readConfig().managerGitBootstrapWithoutConfirmation, true);
+  updateConfig("chiefGitBootstrapWithoutConfirmation", undefined);
+  assert.equal(readConfig().chiefGitBootstrapWithoutConfirmation, false);
   assert.equal(readConfig().managerGitBootstrapWithoutConfirmation, true);
   updateConfig("managerGitBootstrapWithoutConfirmation", undefined);
   updateConfig("spawnPlacement", undefined);

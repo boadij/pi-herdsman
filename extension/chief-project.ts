@@ -409,14 +409,17 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       return { status: "prepared", repository: existing.checkoutPath };
     }
 
-    if (!ctx.hasUI) throw new Error("Chief requires interactive confirmation to initialize Git");
-    if (
-      !(await ctx.ui.confirm(
-        "Prepare Git repository?",
-        `Initialize Git at ${target}, creating the directory if missing? Existing files will not be committed.`,
-      ))
-    )
-      return { status: "cancelled", repository: target };
+    if (!readConfig().chiefGitBootstrapWithoutConfirmation) {
+      if (!ctx.hasUI) throw new Error("Chief requires interactive confirmation to initialize Git");
+      if (
+        !(await ctx.ui.confirm(
+          "Prepare Git repository?",
+          `Initialize Git at ${target}, creating the directory if missing? Existing files will not be committed.`,
+          { signal },
+        ))
+      )
+        return { status: "cancelled", repository: target };
+    }
     const verifyApprovedTarget = async () => {
       await host.assertChief(ctx);
       signal?.throwIfAborted();
