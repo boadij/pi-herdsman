@@ -132,6 +132,74 @@ B revalidated the exact disposable Core, settled the remaining fixture, and stop
 the socket disappeared and persisted holder metadata was null. No development executable was
 run. These results establish native state observations, not managed recovery.
 
+#### B fixture and RPC reproduction
+
+Use the verified Linux x86-64 Core 0.1.22 executable and a fresh private directory **R**
+with a disposable Git repo at **R/repo**. The retained launcher ran from that repo under
+`env -i` with `PATH=/usr/bin:/bin`, `LANG=C`, `umask 077`, private HOME, XDG and temp
+directories under **R**, `HC_SESSION` set to the root basename, and `HC_SOCKET` set to
+**R/run/core.sock**. In B, `herdr-core schema` under that launcher auto-started Core.
+Before running fixtures, verify the disposable endpoint as above: `hello` with
+`{"generation":1}`, `rpc.discover` with `{}`, and `terminal.list` with `{"all":true}`.
+
+The probe sent one JSON-RPC 2.0 request per line on the Unix socket, for example:
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "terminal.get", "params": { "terminal": "t1" } }
+```
+
+The sequences below compact the retained client calls, not a wire capture. Include
+`{"cwd":"<R>/repo","no_notify":true,"rm":false,"wait":false}` in every `terminal.run`
+parameter object, replacing `<R>` with the absolute lane path. `run`, `get`, `kill` and `subscribe`
+below stand for `terminal.run`, `terminal.get`, `terminal.kill` and `events.subscribe`. Use the
+addresses returned by `run`; the `tN` values below are from B. Each call opens a fresh
+connection; the subscription connection is held until the initial result is read.
+Where polling was used, the probe retried `get` every 75 ms within a 9-second window.
+
+- **B1:** `run {"argv":["/bin/sh","-c","exit 7"],"no_parent":true,"keep":false}`; poll
+  `get {"terminal":"t1"}` for `finished`.
+- **B2:** Remove `gate` if present. `run` the parent with `no_parent:true`, `keep:false`,
+  and argv `["/bin/sh","-c","while [ ! -f gate ]; do sleep .05; done"]`. Then send:
+
+  ```text
+  run {"argv":["/bin/sleep","60"],"parent":"t2","keep":false,"outlive_parent":false}
+  run {"argv":["/bin/sleep","60"],"parent":"t2","keep":false,"outlive_parent":true}
+  ```
+
+  `touch gate` in the repo, poll `get` for `t2` and `t3` to finish, then `get {"terminal":"t4"}`.
+  After rechecking Core identity, the probe sent `kill {"terminal":"t4"}` for cleanup.
+
+- **B3:** `run` with `no_parent:true`, `keep:false`, and argv
+  `["/bin/sh","-c","printf durable > crash-marker; kill -KILL $$"]`. Poll
+  `get {"terminal":"t5"}` for `finished`, then check that `crash-marker` contains exactly `durable`.
+- **B9** (before B7): `run {"argv":["/bin/sleep","60"],"no_parent":true,"keep":false}`.
+  Send `subscribe {"terminal":"t6"}` and close the connection after the first result. Recheck
+  Core identity, send `kill {"terminal":"t6"}` and poll `get {"terminal":"t6"}` for `finished`.
+  Send the same `subscribe` on a fresh connection and compare its initial snapshot with `get`.
+- **B7:** With no `recover` file in the fresh repo, `run` with `no_parent:true`, `keep:true`,
+  and argv `["/bin/sh","-c","while [ ! -f recover ]; do sleep .05; done; kill -KILL $$"]`.
+  Record the initial PID and its `/proc` start time, then `touch recover`. The poll of
+  `get {"terminal":"t7"}` stopped on `state == 'live' and pid != original_pid`. It lacked a
+  non-null check; subsequent lookup of `/proc/None/stat` aborted the probe. The later
+  read-only `terminal.list` with `{"all":true}` showed `t7` live with a different non-null PID
+  (paraphrase; numeric PIDs omitted). This was not a verified replacement generation.
+
+Selected **verbatim fragments of retained probe stdout** follow. The probe printed Python
+projections of decoded results (including `None` for null); full on-wire responses, including
+kill reply bodies, were not retained in the inspected artifacts. Case labels below identify
+which stdout line each quoted fragment came from.
+
+- B1: `'exit_code': 7, 'signal': None, 'reason': 'exited'`
+- B2 parent: `'exit_code': 0, 'signal': None, 'reason': 'exited'`
+- B2 default child: `'exit_code': None, 'signal': 1, 'reason': 'killed'`;
+  `'parent': 't2', 'die_with_parent': True`
+- B2 outliving child: `'address': 't4', 'state': 'live'`;
+  `'parent': 't2', 'die_with_parent': False`
+- B3: `'exit_code': None, 'signal': 9, 'reason': 'exited'`
+- B9: `B9 [(11, [('t6', 'live')]), (12, [('t6', 'finished')])]`; the inventory line included
+  `'address': 't6', 'state': 'finished'`.
+- B7 transient poll: `'address': 't7', 'state': 'live', 'pid': None, 'exit_code': None, 'signal': 9, 'reason': 'signaled'`
+
 ### Lifecycle and stop contracts — source evidence
 
 Core source distinguishes normal finish from lost execution and separates Core restart from
