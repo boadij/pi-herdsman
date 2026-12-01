@@ -156,6 +156,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/peer-correspondence.ts`: Durable peer correspondence, replies, and evidence exchange.
 - `bin/peer-bridge.ts`: Remote peer bridge protocol and durable acceptance.
 - `extension/storage.ts`: Persistent results, evidence artifacts, and data-root paths.
+- `extension/upgrade-notice.ts`: Advisory interactive build-change notification and profile-scoped observation.
 - `extension/compatibility.ts`: Runtime build identity and compatibility validation.
 - `extension/core.ts`: Shared lifecycle and message-preparation logic.
 - `extension/errors.ts`: Structured extension error categories.

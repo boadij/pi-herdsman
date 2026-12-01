@@ -74,7 +74,7 @@ If an issue already exists, link it from the pull request using `Fixes #123` or 
 - Avoid unrelated formatting or cleanup changes.
 - Use a Conventional Commit formatted pull request title.
 
-Pull requests are squash-merged, so the pull request title becomes the commit message on `main` and is used by the release workflow.
+Pull requests are squash-merged, so the pull request title becomes the squash commit subject on `main`. The release workflow reads the final commit, including its body.
 
 Examples:
 
@@ -89,7 +89,7 @@ test: cover interrupted delegation
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages.
 
-Individual commits should follow the same convention, although the pull request title is particularly important because it becomes the squash-merge commit.
+Individual commits should follow the same convention, although the pull request title is particularly important because it becomes the squash commit subject.
 
 ## Changelog ownership
 
@@ -100,7 +100,13 @@ Individual commits should follow the same convention, although the pull request 
 - Release Please release PRs are responsible for generating and updating changelog entries.
 - Manual corrections to existing changelog content are permitted only as explicitly scoped maintenance, not as part of routine feature or fix documentation.
 
-**In short:** Describe changes through Conventional Commits, not manual changelog entries.
+For user-facing breaking changes, include an actionable `BREAKING CHANGE:`
+footer on one logical line in the approved final squash commit body. Describe
+the previous and new behavior, who or what is affected, what users need to
+change, and any important preservation constraints. A footer only in a branch
+commit or PR description is not sufficient. Verify the resulting commit after
+merge and check that Release Please retains the guidance in the packaged
+changelog. Do not maintain a separate migration history.
 
 ## Maintainer releases
 

@@ -44,14 +44,49 @@ supervisory sessions have stricter recovery boundaries.
 See [Coordinator definitions](../reference/agent-definition-schema.md#coordinator-definitions)
 for exact resolution behavior.
 
+For configuration problems following a build change, see
+[Migration after a build change](#migration-after-a-build-change).
+
+## Migration after a build change
+
+Run `/skill:herdsman-upgrade` to inspect your configuration and plan any
+needed migration without changing it. The build-change notice is advisory and
+does not start migration. Backups and changes require a resolved plan and
+explicit execution authorization.
+
+After updating, use [`/herdsman-version`](../reference/commands.md#herdsman-version)
+to verify the loaded build. That identity tells you what Pi is running, not
+what is installed on disk. A successful `/reload` can still leave Pi running
+the old build when the extension was replaced at the same path. If the loaded
+build is not the intended one after reload, finish or safely pause affected
+work, restart the Pi process, and verify the loaded build again.
+
+If the skill is unavailable, the current role lacks the tools for maintenance,
+or Herdsman cannot initialize, start inspection in a standalone Pi session
+with only the native read-only tools. Use `pi list` and the configured package
+source to locate and verify the actual installation directory for your Pi profile.
+Substitute that directory for `$PACKAGE_ROOT` below; it is a placeholder,
+not a Pi or Herdsman setting.
+
+```sh
+pi --no-extensions --no-mcp --tools read,grep,find,ls \
+  --skill "$PACKAGE_ROOT/skills/herdsman-upgrade/SKILL.md"
+```
+
+Run `/skill:herdsman-upgrade` in that session. The tool selection is not a
+filesystem sandbox. Once the plan is resolved and execution is explicitly
+authorized, carry it into a maintenance session with the tools needed to
+execute and verify it, or hand it to an authorized executor. If Pi itself
+cannot start, use Pi's own installation and recovery procedures first.
+
 ## Coordinator is missing
 
 An eligible Lead or Manager can appear in its supervisor's overview before
 its first prompt. If an expected Coordinator is missing:
 
 1. Check that the session is still running and has initialized successfully.
-2. After a Herdsman update, finish or safely pause affected work, then reload
-   or restart sessions that still use an older build.
+2. After a Herdsman update, [verify the loaded build](#migration-after-a-build-change)
+   and restart Pi if reload did not adopt the intended build.
 3. Reopen the Manager or Chief overview to check the current staff.
 
 If clicking a staff entry fails, the session may have changed since the

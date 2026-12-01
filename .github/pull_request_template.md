@@ -1,5 +1,8 @@
 <!-- See CONTRIBUTING.md for PR title and contribution guidance. -->
 
+<!-- For user-facing breaking changes, prepare the actionable BREAKING CHANGE:
+footer for the final squash commit as described in CONTRIBUTING.md. -->
+
 <!-- Before publishing, review the diff and commit metadata, PR text,
 validation output, linked logs, screenshots, and artifacts for unauthorized
 disclosures. Redact sensitive material without changing legitimate attribution
