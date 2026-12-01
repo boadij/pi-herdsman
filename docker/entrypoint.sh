@@ -108,14 +108,13 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
+const { optionalPackages, validateOptionalPackage, validateSeedMetadata } =
+  require("/opt/pi-herdsman-bundled-extensions.cjs");
 
 const home = process.argv[2];
 const legacySource = "/opt/pi-herdsman";
 const npmSource = "npm:pi-herdsman";
-const webAccessSource = "npm:pi-web-access";
 const bundledPackage = "/opt/pi-herdsman";
-const webAccessPackage = "/opt/pi-herdsman-npm-seed/node_modules/pi-web-access";
-const webAccessVersion = JSON.parse(fs.readFileSync(path.join(webAccessPackage, "package.json"), "utf8")).version;
 const seedRoot = "/opt/pi-herdsman-npm-seed";
 const seedPackage = path.join(seedRoot, "node_modules", "pi-herdsman");
 const seedCache = "/opt/pi-herdsman-npm-cache";
@@ -336,7 +335,7 @@ function writeAtomically(filePath, contents, mode) {
 
 try {
   const agentDir = agentDirectory();
-  const seedWebAccess = !fs.existsSync(agentDir);
+  const optionalSeeds = fs.existsSync(agentDir) ? [] : optionalPackages;
   const npmDirectory = path.join(agentDir, "npm");
   const packageDirectory = path.join(npmDirectory, "node_modules", "pi-herdsman");
   const settingsPath = path.join(agentDir, "settings.json");
@@ -421,7 +420,19 @@ try {
       return artifact;
     }
     const seedArtifacts = [retainSeed("/opt/pi-herdsman-seed.tgz")];
-    if (seedWebAccess) seedArtifacts.push(retainSeed("/opt/pi-web-access-seed.tgz"));
+    if (optionalSeeds.length) {
+      const imageLock = readJson(path.join(seedRoot, "package-lock.json"));
+      for (const spec of optionalSeeds) {
+        const { name } = spec;
+        validateOptionalPackage(path.join(seedRoot, "node_modules", name), spec);
+        const artifact = retainSeed("/opt/pi-herdsman-optional-seed/" + name + ".tgz");
+        // The build proved that this lock entry and the validated seed tree match the tarball.
+        const integrity = createHash("sha512").update(fs.readFileSync(artifact)).digest("base64");
+        if (imageLock.packages?.["node_modules/" + name]?.integrity !== "sha512-" + integrity)
+          fail(name + " image tarball does not match the npm seed lockfile");
+        seedArtifacts.push(artifact);
+      }
+    }
     const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdsman-npm-seed-"));
     const cacheDirectory = path.join(temporaryRoot, "cache");
     try {
@@ -436,7 +447,7 @@ try {
       if (result.error) fail(`offline npm seed install failed: ${result.error.message}`);
       if (result.status !== 0) fail(`offline npm seed install failed with code ${result.status ?? "unknown"}`);
       const npmSetArgs = ["pkg", "set", "--prefix", stagingDirectory, "dependencies.pi-herdsman=*"];
-      if (seedWebAccess) npmSetArgs.push("dependencies.pi-web-access=*");
+      npmSetArgs.push(...optionalSeeds.map(({ name }) => "dependencies." + name + "=*"));
       const manifestResult = spawnSync("npm", npmSetArgs, { stdio: "inherit" });
       if (manifestResult.error || manifestResult.status !== 0)
         fail("cannot set unpinned npm seed dependency");
@@ -446,23 +457,9 @@ try {
     activeManifest = validateManagedPackage(path.join(stagingDirectory, "node_modules", "pi-herdsman"), stagingDirectory);
     if (activeManifest.version !== seedManifest.version)
       fail("offline npm seed installed a different Herdsman version");
-    if (seedWebAccess) {
-      const webDirectory = path.join(stagingDirectory, "node_modules", "pi-web-access");
-      const webManifest = readJson(path.join(webDirectory, "package.json"));
-      if (webManifest.name !== "pi-web-access" || webManifest.version !== webAccessVersion)
-        fail("offline npm seed installed an unexpected pi-web-access package");
-      if (!Array.isArray(webManifest.pi?.extensions) || !webManifest.pi.extensions.includes("./dist"))
-        fail("pi-web-access installation does not declare its ./dist extension entry");
-      try {
-        if (!fs.lstatSync(path.join(webDirectory, "dist", "index.js")).isFile()) throw new Error();
-      } catch {
-        fail("pi-web-access installation is missing dist/index.js");
-      }
-      const rootManifest = readJson(path.join(stagingDirectory, "package.json"));
-      const lock = readJson(path.join(stagingDirectory, "package-lock.json"));
-      const lockedVersion = lock.packages?.["node_modules/pi-web-access"]?.version ?? lock.dependencies?.["pi-web-access"]?.version;
-      if (rootManifest.dependencies?.["pi-web-access"] !== "*" || lockedVersion !== webManifest.version)
-        fail("pi-web-access npm metadata does not match the staged installation");
+    for (const [index, spec] of optionalSeeds.entries()) {
+      validateOptionalPackage(path.join(stagingDirectory, "node_modules", spec.name), spec);
+      validateSeedMetadata(stagingDirectory, spec, seedArtifacts[index + 1]);
     }
     if (fs.existsSync(npmDirectory)) {
       preserveManagedState(npmDirectory, stagingDirectory);
@@ -496,8 +493,11 @@ try {
       nextPackages = [...currentPackages, npmSource];
     }
   }
-  if (seedWebAccess && !nextPackages.some((entry) => packageSource(entry) === webAccessSource))
-    nextPackages = [...nextPackages, webAccessSource];
+  for (const { name } of optionalSeeds) {
+    const source = "npm:" + name;
+    if (!nextPackages.some((entry) => packageSource(entry) === source))
+      nextPackages = [...nextPackages, source];
+  }
 
   if (JSON.stringify(nextPackages) !== JSON.stringify(currentPackages)) {
     const nextSettings = { ...settings, packages: nextPackages };

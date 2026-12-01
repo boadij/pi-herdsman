@@ -150,8 +150,9 @@ for package-selection conflicts, peer launcher behavior and build updates.
 
 ## Web access
 
-See [Web access](container-maintenance.md#web-access) for the bundled extension,
-package removal and researcher-specific configuration.
+See [Bundled Pi extensions](container-maintenance.md#bundled-pi-extensions) for
+fresh-home seeding and package management. See
+[Web access](container-maintenance.md#web-access) for researcher-specific configuration.
 
 ## Install another tool
 
