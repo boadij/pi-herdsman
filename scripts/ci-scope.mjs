@@ -75,9 +75,14 @@ function classify(paths) {
       continue;
     }
 
+    if (path === "vendor/github-cli/SKILL.md" || path === "vendor/github-cli/source.json") {
+      format = true;
+      tests = true;
+      smoke();
+      continue;
+    }
+
     if (
-      path === "vendor/github-cli/SKILL.md" ||
-      path === "vendor/github-cli/source.json" ||
       path === "vendor/gh-stack/SKILL.md" ||
       path === "vendor/gh-stack/source.json" ||
       /^vendor\/gh-stack\/references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/u.test(
@@ -331,9 +336,19 @@ if (process.argv[2] === "--self-test") {
     peer: true,
   });
 
+  for (const path of ["vendor/github-cli/SKILL.md", "vendor/github-cli/source.json"]) {
+    assert.deepEqual(classify([path]), {
+      format: true,
+      tests: true,
+      package: false,
+      container: "smoke",
+      smoke: false,
+      bootstrap: false,
+      peer: false,
+    });
+  }
+
   for (const path of [
-    "vendor/github-cli/SKILL.md",
-    "vendor/github-cli/source.json",
     "vendor/gh-stack/SKILL.md",
     "vendor/gh-stack/source.json",
     "vendor/gh-stack/references/commands.md",

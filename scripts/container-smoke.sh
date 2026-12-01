@@ -72,6 +72,8 @@ bash scripts/docker-setup.test.sh
 
 echo 'stage: build'
 docker build --platform linux/amd64 -t "$image" .
+docker run --rm -i --network none --user herdsman \
+  --entrypoint /bin/sh "$image" -s < docker/cli-smoke.sh
 
 # Exercise the actual installer against an isolated Compose project and named volumes.
 echo 'stage: real guided Docker setup authorization'
@@ -1079,6 +1081,20 @@ start
 verify_runtime
 docker exec "$name" sh -c 'test "$PI_SELF_UPDATE_COMMAND" = "/usr/local/bin/pi-container-update {version}"'
 docker exec --user herdsman "$name" sh -c 'test "$(npm config get update-notifier)" = false'
+remote 'sh -se' <<'EOF'
+for cmd in gh rg fd fzf jq git-lfs; do
+  test "$(command -v "$cmd")" = "/usr/local/bin/$cmd"
+  "$cmd" --version
+done
+mkdir -p "$HOME/.local/bin"
+test ! -e "$HOME/.local/bin/gh"
+trap 'rm -f "$HOME/.local/bin/gh"' EXIT
+printf '%s\n' '#!/bin/sh' 'printf user-gh' > "$HOME/.local/bin/gh"
+chmod +x "$HOME/.local/bin/gh"
+hash -r
+test "$(command -v gh)" = "$HOME/.local/bin/gh"
+test "$(gh)" = user-gh
+EOF
 
 printf '%s\n' \
   '#!/bin/sh' \
