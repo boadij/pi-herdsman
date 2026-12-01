@@ -1424,7 +1424,7 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
   registerExtension!(unmanaged.pi as never);
   assert.deepEqual(unmanaged.commands.sort(), ["herdsman", "herdsman-version"]);
   assert.deepEqual(unmanaged.tools, []);
-  assert.equal(unmanaged.events.size, 0);
+  assert.deepEqual([...unmanaged.events.keys()], ["session_start"]);
   const notices: string[] = [];
   const context = fakeContext() as any;
   context.hasUI = true;
@@ -1457,6 +1457,17 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
   );
   await versionCommand.handler("version", context);
   assert.equal(notices.at(-1), "Usage: /herdsman-version");
+  const marker = join(PI_AGENT_ROOT, "pi-herdsman", "upgrade-notice.json");
+  realFs.rmSync(marker, { force: true });
+  try {
+    for (const start of unmanaged.events.get("session_start") ?? [])
+      await start({ type: "session_start", reason: "resume" }, context);
+    assert.match(notices.at(-1)!, /previous build unknown.*\nRun \/skill:herdsman-upgrade/);
+    assert.equal(levels.at(-1), "warning");
+    assert.deepEqual(JSON.parse(realFs.readFileSync(marker, "utf8")), HERDSMAN_BUILD);
+  } finally {
+    realFs.rmSync(marker, { force: true });
+  }
 });
 
 test("flat command handlers reject obsolete syntax and preserve argument completion boundaries", async () => {
@@ -4694,8 +4705,16 @@ test("invalid selected Flexible profile preserves native selection but no delega
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(pi.entries) as any;
+  const marker = join(PI_AGENT_ROOT, "pi-herdsman", "upgrade-notice.json");
+  const notices: string[] = [];
+  context.hasUI = true;
+  context.ui.notify = (message: string) => notices.push(message);
+  realFs.rmSync(marker, { force: true });
   try {
-    await pi.events.get("session_start")![0](undefined, context);
+    for (const start of pi.events.get("session_start") ?? [])
+      await start({ type: "session_start", reason: "startup" }, context);
+    assert.ok(notices.some((notice) => notice.includes("/skill:herdsman-upgrade")));
+    assert.deepEqual(JSON.parse(realFs.readFileSync(marker, "utf8")), HERDSMAN_BUILD);
     for (const name of ["read", "bash"]) assert.ok(pi.pi.getActiveTools().includes(name), name);
     for (const name of ["write", "delegate_agent", "resume_agent", "list_agents"])
       assert.ok(!pi.pi.getActiveTools().includes(name), name);
@@ -4706,6 +4725,7 @@ test("invalid selected Flexible profile preserves native selection but no delega
     };
     await invokeBeforeAgentStart(pi, event, context);
     assert.equal(event.systemPromptOptions.sections.pi_herdsman_lead_execution, undefined);
+    assert.match(event.systemPromptOptions.sections.pi_herdsman_role, /\/skill:herdsman-upgrade/);
     assert.doesNotMatch(event.systemPromptOptions.sections.agent_definitions, /Use list_agents/u);
 
     const delegate = pi.tools.find((tool) => tool.name === "delegate_agent")!;
@@ -4740,6 +4760,7 @@ test("invalid selected Flexible profile preserves native selection but no delega
     assert.deepEqual(saved?.data?.leadTools, ["read", "write"]);
     assert.ok(!pi.pi.getActiveTools().includes("delegate_agent"));
   } finally {
+    realFs.rmSync(marker, { force: true });
     await pi.events.get("session_shutdown")?.[0]();
     realFs.rmSync(role, { force: true });
     delete process.env.HERDR_PANE_ID;
@@ -8689,7 +8710,17 @@ test("agent input accepts only the v3 Herdr control marker", async () => {
   const context = fakeAgentContext();
   try {
     registerExtension!(agent.pi as never);
-    await agent.events.get("session_start")![0](undefined, context);
+    const starts = agent.events.get("session_start") ?? [];
+    const marker = join(PI_AGENT_ROOT, "pi-herdsman", "upgrade-notice.json");
+    const notices: string[] = [];
+    context.hasUI = true;
+    context.ui.notify = (message) => {
+      notices.push(message);
+    };
+    realFs.rmSync(marker, { force: true });
+    for (const start of starts) await start({ type: "session_start", reason: "startup" }, context);
+    assert.equal(realFs.existsSync(marker), false);
+    assert.ok(!notices.some((notice) => notice.includes("/skill:herdsman-upgrade")));
     const started = readAgentState(mailbox)!;
     const request: RequestRecord = {
       version: 5,

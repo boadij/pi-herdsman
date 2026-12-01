@@ -216,6 +216,7 @@ import {
 } from "./lead-runtime.ts";
 import { readRootOwners } from "./lead/coordination.ts";
 import { registerSkillLoader } from "./skill-loader.ts";
+import { registerUpgradeNotice } from "./upgrade-notice.ts";
 
 import {
   populateMenuFrame,
@@ -821,6 +822,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   };
   const processRole = role();
   if (processRole === "unmanaged") {
+    registerUpgradeNotice(pi, HERDSMAN_BUILD);
     registerNoArgs(
       "herdsman",
       "Set up Pi Herdsman",
@@ -1245,7 +1247,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     if (kind === "ordinary")
       return `${ORDINARY_LEAD_CHARTER}${
         leadRuntimes.leadExecutionPresentation().nativeOnly
-          ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it."
+          ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
           : ""
       }`;
     if (kind === "managed") return MANAGED_LEAD_CHARTER;
@@ -2807,6 +2809,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     }
   }
   if (processRole !== "managed-agent") {
+    registerUpgradeNotice(pi, HERDSMAN_BUILD);
     registerSkillLoader(pi, () => activeRole() === "chief");
     return;
   }

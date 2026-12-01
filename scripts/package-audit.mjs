@@ -27,6 +27,7 @@ const expectedRoot = new Set([
   "skills/agent-definitions/SKILL.md",
   "skills/agent-specialization-audit/SKILL.md",
   "skills/herdsman-guide/SKILL.md",
+  "skills/herdsman-upgrade/SKILL.md",
   "skills/machine-pairing/SKILL.md",
 ]);
 const definitionDirectories = [
@@ -161,6 +162,7 @@ try {
     ["agent-definitions", "skills/agent-definitions/SKILL.md"],
     ["agent-specialization-audit", "skills/agent-specialization-audit/SKILL.md"],
     ["herdsman-guide", "skills/herdsman-guide/SKILL.md"],
+    ["herdsman-upgrade", "skills/herdsman-upgrade/SKILL.md"],
     ["machine-pairing", "skills/machine-pairing/SKILL.md"],
   ];
   if (

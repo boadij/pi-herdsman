@@ -1,22 +1,10 @@
-import {
-  closeSync,
-  chmodSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { randomUUID } from "node:crypto";
-import { basename, dirname, join } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lockSync } from "proper-lockfile";
 import { claimProcessLock } from "./lock.ts";
 import { resolveClonePath } from "./repository-path.ts";
-import { herdsmanConfigPath } from "./storage.ts";
+import { herdsmanConfigPath, writeFileAtomically } from "./storage.ts";
 import {
   isLeadExecutionMode,
   isSpawnPlacement,
@@ -346,7 +334,7 @@ export function setManagerMergeOverride(
     if (Object.keys(overrides).length) current.managerMergeOverrides = overrides;
     else delete current.managerMergeOverrides;
     if (Object.keys(current).length)
-      writeConfigAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
+      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
     else {
       try {
         unlinkSync(path);
@@ -380,7 +368,7 @@ export function setWorktreeRemovalPreapproved(
     if (repos.size) current.worktreeRemovalPreapprovedRepos = [...repos];
     else delete current.worktreeRemovalPreapprovedRepos;
     if (Object.keys(current).length)
-      writeConfigAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
+      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
     else {
       try {
         unlinkSync(path);
@@ -519,7 +507,7 @@ export function updateProjectOverride(
       else overrides[key] = value;
       if (Object.keys(overrides).length) settings.piHerdsman = overrides;
       else delete settings.piHerdsman;
-      writeConfigAtomically(path, `${JSON.stringify(settings, null, 2)}\n`, mode);
+      writeFileAtomically(path, `${JSON.stringify(settings, null, 2)}\n`, mode);
       changed = true;
     }
   } finally {
@@ -543,34 +531,6 @@ export function updateProjectOverride(
 
 export function readEffectiveConfig(ctx: ProjectContext): HerdsmanConfig {
   return { ...readConfig(), ...readProjectOverrides(ctx) };
-}
-
-function writeConfigAtomically(path: string, content: string, mode = 0o600): void {
-  const directory = dirname(path);
-  const temporaryPath = join(directory, `.${basename(path)}.${randomUUID()}.tmp`);
-  let descriptor: number | undefined;
-  let cleanupError: unknown;
-  let cleanupFailed = false;
-  try {
-    descriptor = openSync(temporaryPath, "wx", 0o600);
-    writeFileSync(descriptor, content, "utf8");
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = undefined;
-    chmodSync(temporaryPath, mode);
-    renameSync(temporaryPath, path);
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-    try {
-      unlinkSync(temporaryPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        cleanupFailed = true;
-        cleanupError = error;
-      }
-    }
-  }
-  if (cleanupFailed) throw cleanupError;
 }
 
 export function updateConfig<K extends ConfigKey>(
@@ -637,7 +597,7 @@ export function updateConfig<K extends ConfigKey>(
       current[key] = value;
     } else delete current[key];
     if (Object.keys(current).length)
-      writeConfigAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
+      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
     else {
       try {
         unlinkSync(path);

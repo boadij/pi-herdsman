@@ -346,6 +346,34 @@ export function isResultBinding(value: unknown): value is ResultBinding {
   );
 }
 
+export function writeFileAtomically(path: string, content: string, mode = 0o600): void {
+  const directory = dirname(path);
+  const temporaryPath = join(directory, `.${basename(path)}.${randomUUID()}.tmp`);
+  let descriptor: number | undefined;
+  let cleanupError: unknown;
+  let cleanupFailed = false;
+  try {
+    descriptor = openSync(temporaryPath, "wx", 0o600);
+    writeFileSync(descriptor, content, "utf8");
+    fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+    chmodSync(temporaryPath, mode);
+    renameSync(temporaryPath, path);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    try {
+      unlinkSync(temporaryPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        cleanupFailed = true;
+        cleanupError = error;
+      }
+    }
+  }
+  if (cleanupFailed) throw cleanupError;
+}
+
 export function herdsmanDataRoot(): string {
   return join(nodeOnlyAgentDir(), "pi-herdsman");
 }
