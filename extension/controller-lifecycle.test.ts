@@ -19,7 +19,7 @@ import type {
 import type { JsonValue } from "@earendil-works/pi-ai";
 import type { RequestRecord, ManagedAgentState } from "./mailbox.ts";
 
-import { claimProcessLock, readProcessLockStatus } from "./lock.ts";
+import { acquireProcessLock, claimProcessLock, readProcessLockStatus } from "./lock.ts";
 import {
   semanticEvidenceRef,
   persistRequiredEvidenceSnapshot,
@@ -850,7 +850,7 @@ async function observeLifecycleStage<T>(stage: string, observation: Promise<T>):
   }
 }
 
-async function holdProjectAuthorityInChild(lockPath: string) {
+async function holdProjectAuthorityInChild(lockPath: string, onFirstContention?: () => void) {
   const name = "project assignment authority";
   const lockModule = pathToFileURL(join(process.cwd(), "extension/lock.ts"));
   const child = spawn(
@@ -860,10 +860,29 @@ async function holdProjectAuthorityInChild(lockPath: string) {
       "--input-type=module",
       "-e",
       `import { acquireProcessLock, readProcessLockStatus, ProcessLockOccupiedError } from ${JSON.stringify(lockModule.href)};
+       import { setTimeout as delay } from "node:timers/promises";
        const path = process.argv[1];
        const name = ${JSON.stringify(name)};
        try {
-         const lease = acquireProcessLock(path, { name });
+         const deadline = performance.now() + 2_000;
+         let lease;
+         let reportedContention = false;
+         while (true) {
+           try {
+             lease = acquireProcessLock(path, { name });
+             break;
+           } catch (error) {
+             if (!(error instanceof ProcessLockOccupiedError)) throw error;
+             if (!reportedContention) {
+               console.log("CONTENDED");
+               reportedContention = true;
+             }
+             const remaining = deadline - performance.now();
+             if (remaining <= 0) throw error;
+             await delay(Math.min(25, remaining));
+             if (performance.now() >= deadline) throw error;
+           }
+         }
          console.log("LOCKED");
          process.stdin.once("end", () => { lease.release(); console.log("RELEASED"); });
          process.stdin.resume();
@@ -883,8 +902,10 @@ async function holdProjectAuthorityInChild(lockPath: string) {
   let errors = "";
   let childError: Error | undefined;
   const locked = testGate();
+  const contended = testGate();
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
     output += chunk;
+    if (onFirstContention && /^CONTENDED\r?$/m.test(output)) contended.resolve();
     if (/^LOCKED\r?$/m.test(output)) locked.resolve();
   });
   child.stderr.setEncoding("utf8").on("data", (chunk) => (errors += chunk));
@@ -906,7 +927,9 @@ async function holdProjectAuthorityInChild(lockPath: string) {
   }, 5_000);
   try {
     await Promise.race([
-      locked.promise,
+      onFirstContention
+        ? Promise.all([contended.promise.then(onFirstContention), locked.promise])
+        : locked.promise,
       closed.then(({ code, signal }) => {
         throw closeFailure(code, signal);
       }),
@@ -938,6 +961,27 @@ async function holdProjectAuthorityInChild(lockPath: string) {
     },
   };
 }
+
+test("authority child waits for a parent-held native lock before acknowledging ownership", async (t) => {
+  const root = realFs.mkdtempSync(join(PI_AGENT_ROOT, "authority-contention-"));
+  t.after(() => realFs.rmSync(root, { recursive: true, force: true }));
+  const lockPath = join(root, "project-assignment-authority.lock");
+  const name = "project assignment authority";
+  const parent = acquireProcessLock(lockPath, { name });
+  let parentHolding = true;
+  try {
+    const child = await holdProjectAuthorityInChild(lockPath, () => {
+      const status = readProcessLockStatus(lockPath, name);
+      assert.deepEqual(status.claim, parent.claim);
+      assert.equal(status.live, true);
+      parent.release();
+      parentHolding = false;
+    });
+    await child.release();
+  } finally {
+    if (parentHolding) parent.release();
+  }
+});
 
 const ownedSessionContext = (id: string, label: string, terminal?: Record<string, unknown>) =>
   fakeContext([

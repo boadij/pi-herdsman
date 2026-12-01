@@ -1,31 +1,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { basename, join, toNamespacedPath } from "node:path";
+import { basename, dirname, join, toNamespacedPath } from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import { initTheme, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { Value } from "typebox/value";
-import { acquireProcessLock, claimProcessLock, readLiveProcessLock } from "./lock.ts";
+import { acquireProcessLock, claimProcessLock } from "./lock.ts";
 import {
   listPendingRetirements,
   listProjectAssignments,
-  listProjectMessages,
   projectAssignmentPath,
   listCoordinationMessagePaths,
-  removeChiefMessage,
   readChiefMessage,
   readProjectAssignment,
   readManagerDescriptor,
   supervisionRuntime,
   readLeadCoordinationState,
-  writeLeadCoordinationState as writeLeadCoordinationStateRaw,
+  readCoordinatorStartAttempt,
   writeProjectAssignment,
   removeProjectAssignment,
-  removeProjectMessagesForAssignment,
 } from "./supervision.ts";
 import { rememberCoordinatorTarget } from "./coordinator-target.ts";
 import { readRequiredEvidenceSnapshot } from "./storage.ts";
@@ -33,14 +30,12 @@ import {
   PI_AGENT_ROOT,
   LEAD_SESSION_ID,
   AGENT_ID,
-  HERDSMAN_BUILD,
   WORKSPACE,
   fakeChiefPi,
   fakeContext,
   invokeEventHandlers,
   isApiSnapshot,
   isAgentList,
-  nativeSessions,
   nonGitWorkspaceResponse,
   realFs,
   registerExtension,
@@ -69,20 +64,13 @@ const leadTools = [
   "message_peer",
 ];
 
-const writeLeadCoordinationState = (runtime: any, state: any) =>
-  writeLeadCoordinationStateRaw(runtime, {
-    ...state,
-    build: state.build ?? HERDSMAN_BUILD,
-  });
-
 async function managerDelegateAssignmentTest(
   t: TestContext,
   projectTrusted: boolean,
-  lockOrder?: "manager-first" | "lead-first",
   targetDecision: boolean | null = null,
   ancestorDecision: boolean | null = null,
   extendedPaths = false,
-  authorityContention?: "publication" | "binding" | "conflict" | "cancel",
+  authorityContention?: "publication" | "branch" | "conflict" | "cancel",
 ) {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "root-pane";
@@ -145,40 +133,18 @@ async function managerDelegateAssignmentTest(
   let childSession = `lead-${randomUUID()}`;
   let lead: any;
   let leadCtx: any;
-  let leadStarted = false;
   let initializeLeadRuntime!: () => Promise<void>;
-  let lockPhase = "";
-  let leadToolError: unknown;
-  let leadToolResult: unknown;
-  let leadPublication: Promise<void> | undefined;
+  let branchHolder: ReturnType<typeof acquireProcessLock> | undefined;
   let authorityHolder: ReturnType<typeof acquireProcessLock> | undefined;
   let signalAuthorityWait!: () => void;
   const authorityWait = new Promise<void>((resolve) => {
     signalAuthorityWait = resolve;
   });
-  let authorityWaitSeen = false;
   let authorityWaitController: AbortController | undefined;
-  let managerLockClaim: ReturnType<typeof readLiveProcessLock> | undefined;
-  let leadLockClaim: ReturnType<typeof readLiveProcessLock> | undefined;
-  let lockedAssignmentSnapshot: unknown;
-  let releaseLeadLock!: () => void;
-  const leadLockRelease = new Promise<void>((resolve) => {
-    releaseLeadLock = resolve;
-  });
-  let signalLeadLock!: () => void;
-  const leadLockHeld = new Promise<void>((resolve) => {
-    signalLeadLock = resolve;
-  });
-  let signalManagerWait!: () => void;
-  const managerWaitStarted = new Promise<void>((resolve) => {
-    signalManagerWait = resolve;
-  });
-  let signalLeadWait!: () => void;
-  const leadWaitStarted = new Promise<void>((resolve) => {
-    signalLeadWait = resolve;
-  });
   let primaryWorkspace = WORKSPACE;
-  const childSessionPath = () => join(tmpdir(), `${childSession}.jsonl`);
+  let savedSessionPath: string;
+  const childSessionPath = () => savedSessionPath;
+  const childLaunchEnvironment = new Map<string, string>();
   let created = false;
   let createdBranch = "";
   let coordinatorTabCreated = false;
@@ -381,6 +347,12 @@ async function managerDelegateAssignmentTest(
       createdBranch = args[branchIndex + 1]!;
       assert.ok(createdBranch);
       if (extendedPaths) git(["branch", "-m", createdBranch], childCwd);
+      if (authorityContention === "branch") {
+        branchHolder = acquireProcessLock(
+          `${projectAssignmentPath(supervisionRuntime(), repoKey, createdBranch)}.lock`,
+          { name: "test competing branch lock" },
+        );
+      }
       created = true;
       return respond({
         workspace: { workspace_id: childWorkspace },
@@ -397,6 +369,14 @@ async function managerDelegateAssignmentTest(
       assert.equal(sameDirectory(args[args.indexOf("--cwd") + 1]!, childCwd), true);
       assert.equal(args[args.indexOf("--env") + 1], `PI_CODING_AGENT_DIR=${PI_AGENT_ROOT}`);
       assert.ok(args.includes("--no-focus"));
+      for (const [index, arg] of args.entries()) {
+        if (arg !== "--env") continue;
+        const entry = args[index + 1]!;
+        const separator = entry.indexOf("=");
+        const name = entry.slice(0, separator);
+        if (name.startsWith("PI_HERDSMAN_"))
+          childLaunchEnvironment.set(name, entry.slice(separator + 1));
+      }
       coordinatorTabCreated = true;
       return respond({
         tab: { tab_id: "child-tab", workspace_id: childWorkspace },
@@ -470,18 +450,33 @@ async function managerDelegateAssignmentTest(
         { name: "test startup assignment lock release" },
       );
       assignmentLease();
-      const sessionIdIndex = args.indexOf("--session-id");
-      if (extendedPaths) {
-        const sessionDirIndex = args.indexOf("--session-dir");
-        assert.notEqual(sessionDirIndex, -1);
+      const sessionIndex = args.indexOf("--session");
+      assert.notEqual(sessionIndex, -1);
+      assert.equal(args.includes("--session-id"), false);
+      savedSessionPath = args[sessionIndex + 1]!;
+      assert.equal(savedSessionPath, assignment.piSessionFile);
+      const saved = SessionManager.open(savedSessionPath);
+      childSession = saved.getSessionId();
+      assert.equal(childSession, assignment.id);
+      assert.ok(sameDirectory(saved.getCwd(), childCwd));
+      const sessionDirIndex = args.indexOf("--session-dir");
+      assert.notEqual(sessionDirIndex, -1);
+      assert.equal(args[sessionDirIndex + 1], dirname(savedSessionPath));
+      if (extendedPaths)
         assert.equal(
           args[sessionDirIndex + 1],
           SessionManager.create(realFs.realpathSync.native(childCwd)).getSessionDir(),
         );
-      }
-      assert.notEqual(sessionIdIndex, -1);
-      childSession = args[sessionIdIndex + 1]!;
-      assert.equal(childSession, assignment.id);
+      const attempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
+      assert.ok(attempt);
+      assert.equal(attempt.version, 2);
+      assert.equal(attempt.phase, "pending");
+      assert.equal(attempt.sessionFile, savedSessionPath);
+      assert.equal(attempt.terminalId, "child-terminal");
+      assert.equal(
+        attempt.launchId,
+        childLaunchEnvironment.get("PI_HERDSMAN_COORDINATOR_LAUNCH_ID"),
+      );
       const toolsIndex = args.indexOf("--tools");
       assert.notEqual(toolsIndex, -1);
       assert.equal(args.includes("--no-tools"), false);
@@ -517,13 +512,6 @@ async function managerDelegateAssignmentTest(
       } else {
         assert.doesNotMatch(childPrompt, /TARGET_WORKTREE_MANAGED_LEAD/);
       }
-      writeLeadCoordinationState(supervisionRuntime(), {
-        version: 1,
-        role: "lead",
-        instanceId: randomUUID(),
-        piSessionId: childSession,
-        updatedAt: Date.now(),
-      });
       return respond({
         agent: {
           name: "lead",
@@ -554,6 +542,7 @@ async function managerDelegateAssignmentTest(
                   pane_id: "child-pane",
                   workspace_id: childWorkspace,
                   tab_id: "child-tab",
+                  terminal_id: "child-terminal",
                   cwd: childCwd,
                   ...(started
                     ? {
@@ -587,26 +576,6 @@ async function managerDelegateAssignmentTest(
         },
       });
     if (command === "herdr" && isAgentList(args)) {
-      if (
-        started &&
-        !realFs.existsSync(childSessionPath()) &&
-        listCoordinationMessagePaths(supervisionRuntime(), childSession).length
-      ) {
-        realFs.writeFileSync(
-          childSessionPath(),
-          JSON.stringify({
-            type: "session",
-            id: childSession,
-            cwd: realFs.realpathSync.native(childCwd),
-          }),
-        );
-        nativeSessions.set(childSessionPath(), {
-          id: childSession,
-          path: childSessionPath(),
-          cwd: realFs.realpathSync.native(childCwd),
-          entries: [],
-        });
-      }
       return respond({
         agents: [
           ...(managerAgent ? [managerAgent] : []),
@@ -667,90 +636,41 @@ async function managerDelegateAssignmentTest(
         },
       });
     const result = await exec(command, args, options);
-    if (
-      authorityContention === "binding" &&
-      command === "herdr" &&
-      args[0] === "agent" &&
-      args[1] === "start" &&
-      !leadStarted
-    ) {
-      await initializeLeadRuntime();
-      await lead.events.get("session_start")![0](undefined, leadCtx);
-      leadStarted = true;
-      process.env.HERDR_WORKSPACE_ID = WORKSPACE;
-      process.env.HERDR_PANE_ID = "root-pane";
-      process.env.HERDR_TAB_ID = "root-tab";
-    }
-    if (
-      authorityContention === "binding" &&
-      command === "herdr" &&
-      args[0] === "agent" &&
-      args[1] === "start"
-    ) {
-      const { projectAssignmentAuthorityLockPath } = await import("./supervision.ts");
-      authorityHolder = acquireProcessLock(projectAssignmentAuthorityLockPath(), {
-        name: "test session-binding contention",
-      });
-    }
-    if (
-      lockOrder === "lead-first" &&
-      command === "herdr" &&
-      args[0] === "agent" &&
-      args[1] === "start"
-    ) {
-      await initializeLeadRuntime();
-      lockPhase = "lead-publish";
-      const messageTool = lead.tools.find((tool: any) => tool.name === "message_manager")!;
-      leadPublication = messageTool
-        .execute(
-          "contention-ready",
-          { message: "ready under assignment contention" },
-          undefined,
-          undefined,
-          leadCtx,
-        )
-        .then((value: unknown) => {
-          leadToolResult = value;
-        })
-        .catch((error: unknown) => {
-          leadToolError = error;
-        });
-      await leadLockHeld;
-      lockPhase = "manager-bind";
-      process.env.HERDR_WORKSPACE_ID = WORKSPACE;
-      process.env.HERDR_PANE_ID = "root-pane";
-      process.env.HERDR_TAB_ID = "root-tab";
-    } else if (lockOrder && command === "herdr" && args[0] === "agent" && args[1] === "start") {
-      lockPhase = "manager-bind";
-    }
-    if (
-      !lockOrder &&
-      authorityContention !== "binding" &&
-      command === "herdr" &&
-      args[0] === "agent" &&
-      args[1] === "start" &&
-      !leadStarted
-    ) {
-      await initializeLeadRuntime();
-      await lead.events.get("session_start")![0](undefined, leadCtx);
-      leadStarted = true;
-      process.env.HERDR_WORKSPACE_ID = WORKSPACE;
-      process.env.HERDR_PANE_ID = "root-pane";
-      process.env.HERDR_TAB_ID = "root-tab";
-    }
     if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
-      const state = readLeadCoordinationState(supervisionRuntime(), childSession);
-      assert.ok(state);
-      writeLeadCoordinationState(supervisionRuntime(), {
-        ...state,
-        updatedAt: Date.now(),
-        startupAttestation: {
-          kind: "model_restore",
-          assignmentId: childSession,
-          generation: state.instanceId,
-          result: "verified",
-        },
-      });
+      const previous = new Map<string, string | undefined>();
+      try {
+        await initializeLeadRuntime();
+        for (const [key, value] of childLaunchEnvironment) {
+          previous.set(key, process.env[key]);
+          process.env[key] = value;
+        }
+        assert.equal(listCoordinationMessagePaths(supervisionRuntime(), childSession).length, 0);
+        await invokeEventHandlers(lead, "session_start")({ reason: "startup" }, leadCtx);
+        assert.equal(
+          readLeadCoordinationState(supervisionRuntime(), childSession)?.startupAttestation,
+          undefined,
+        );
+        await invokeEventHandlers(lead, "resources_discover")({}, leadCtx);
+        const state = readLeadCoordinationState(supervisionRuntime(), childSession);
+        const errors = lead.entries.filter(
+          (entry: any) => entry.customType === "pi_herdsman_role_error",
+        );
+        assert.equal(
+          state?.startupAttestation?.launchId,
+          childLaunchEnvironment.get("PI_HERDSMAN_COORDINATOR_LAUNCH_ID"),
+          JSON.stringify(errors),
+        );
+        // Complete the startup presentation while the mock still has the child's environment.
+        await t.waitFor(() => assert.equal(tabLabels.get("child-tab"), "Managed Lead"));
+      } finally {
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+        process.env.HERDR_WORKSPACE_ID = WORKSPACE;
+        process.env.HERDR_PANE_ID = "root-pane";
+        process.env.HERDR_TAB_ID = "root-tab";
+      }
     }
     return result;
   };
@@ -761,7 +681,6 @@ async function managerDelegateAssignmentTest(
   });
   const managerLockHooks = {
     onAuthorityWaitOccupied: () => {
-      authorityWaitSeen = true;
       signalAuthorityWait();
       if (authorityContention === "conflict" && authorityHolder) {
         authorityHolder.release();
@@ -777,54 +696,12 @@ async function managerDelegateAssignmentTest(
         authorityWaitController?.abort(new Error("cancel during authority wait"));
       }
     },
-    afterOccupied: async (lockedRepo: string) => {
-      if (lockedRepo === repoKey && lockOrder === "lead-first") {
-        signalManagerWait();
-      }
-    },
-    afterAcquired: async (lockedRepo: string, branch: string) => {
-      if (
-        lockedRepo !== repoKey ||
-        !lockOrder ||
-        !listProjectAssignments(supervisionRuntime(), repoKey).some(
-          (assignment) => assignment.branch === branch,
-        )
-      )
-        return;
-      if (lockOrder === "manager-first" && lockPhase === "manager-bind") {
-        lockPhase = "manager-held";
-        managerLockClaim = readLiveProcessLock(
-          `${projectAssignmentPath(supervisionRuntime(), repoKey, branch)}.lock`,
-        );
-        lockedAssignmentSnapshot = readProjectAssignment(supervisionRuntime(), repoKey, branch);
-        try {
-          await initializeLeadRuntime();
-          const messageTool = lead.tools.find((tool: any) => tool.name === "message_manager")!;
-          leadPublication = messageTool
-            .execute(
-              "contention-ready",
-              { message: "ready under assignment contention" },
-              undefined,
-              undefined,
-              leadCtx,
-            )
-            .then((value: unknown) => {
-              leadToolResult = value;
-            })
-            .catch((error: unknown) => {
-              leadToolError = error;
-            });
-          await leadWaitStarted;
-        } finally {
-          process.env.HERDR_WORKSPACE_ID = WORKSPACE;
-          process.env.HERDR_PANE_ID = "root-pane";
-          process.env.HERDR_TAB_ID = "root-tab";
-        }
-        return;
-      }
+    afterOccupied: async (lockedRepo: string, branch: string) => {
+      if (authorityContention === "branch" && lockedRepo === repoKey && branch === createdBranch)
+        signalAuthorityWait();
     },
   };
-  if (lockOrder || authorityContention) registerExtensionForTest(pi.pi as never, managerLockHooks);
+  if (authorityContention) registerExtensionForTest(pi.pi as never, managerLockHooks);
   else registerExtension!(pi.pi as never);
   initializeLeadRuntime = async () => {
     process.env.HERDR_WORKSPACE_ID = childWorkspace;
@@ -862,40 +739,21 @@ async function managerDelegateAssignmentTest(
       sessionName: "Existing session name",
       entries: [{ type: "session_info", name: "Existing session name" }],
     });
-    const leadLockHooks = {
-      afterOccupied: async (lockedRepo: string) => {
-        if (lockOrder === "manager-first" && lockedRepo === repoKey) signalLeadWait();
-      },
-      afterAcquired: async (lockedRepo: string, branch: string) => {
-        if (
-          lockOrder !== "lead-first" ||
-          lockPhase !== "lead-publish" ||
-          lockedRepo !== repoKey ||
-          !listProjectAssignments(supervisionRuntime(), repoKey).some(
-            (assignment) => assignment.branch === branch,
-          )
-        )
-          return;
-        leadLockClaim = readLiveProcessLock(
-          `${projectAssignmentPath(supervisionRuntime(), repoKey, branch)}.lock`,
-        );
-        lockedAssignmentSnapshot = readProjectAssignment(supervisionRuntime(), repoKey, branch);
-        signalLeadLock();
-        await leadLockRelease;
-      },
-    };
-    if (lockOrder) registerExtensionForTest(lead.pi as never, leadLockHooks);
-    else registerExtension!(lead.pi as never);
+    registerExtension!(lead.pi as never);
+    lead.entries.push(
+      ...SessionManager.open(savedSessionPath)
+        .getEntries()
+        .filter((entry) => entry.type === "custom"),
+    );
     leadCtx = fakeContext(lead.entries) as any;
     leadCtx.cwd = childCwd;
+    // With no selected model, Pi reports off even when a profile requests thinking.
+    leadCtx.thinkingLevel = "off";
     leadCtx.isProjectTrusted = () => projectTrusted;
     leadCtx.hasUI = true;
+    leadCtx.isIdle = () => false;
     leadCtx.sessionManager.getSessionId = () => childSession;
     leadCtx.sessionManager.getSessionFile = childSessionPath;
-    if (lockOrder && !leadStarted) {
-      await lead.events.get("session_start")![0](undefined, leadCtx);
-      leadStarted = true;
-    }
   };
   try {
     const ctx = fakeContext(pi.entries) as any;
@@ -942,27 +800,24 @@ async function managerDelegateAssignmentTest(
           delegationError = error;
         },
       );
-      await authorityWait;
-      assert.equal(authorityWaitSeen, true);
+      await Promise.race([
+        authorityWait,
+        settled.then(() =>
+          assert.fail(
+            `Delegation finished without observing lock contention: ${String(delegationError)}`,
+          ),
+        ),
+      ]);
       const pendingAssignments = listProjectAssignments(supervisionRuntime(), repoKey);
-      if (authorityContention === "publication") {
-        assert.equal(pendingAssignments.length, 0);
-        assert.equal(leadStarted, false);
-      } else if (authorityContention === "conflict") {
+      if (authorityContention === "conflict") {
         assert.equal(pendingAssignments.length, 1);
         assert.equal(pendingAssignments[0]!.text, "competing assignment");
-        assert.equal(leadStarted, false);
-      } else if (authorityContention === "cancel") {
-        assert.equal(pendingAssignments.length, 0);
-        assert.equal(leadStarted, false);
       } else {
-        assert.equal(pendingAssignments.length, 1);
-        assert.equal(pendingAssignments[0]!.piSessionFile, undefined);
-        assert.equal(
-          pi.calls.filter((args) => args[0] === "agent" && args[1] === "start").length,
-          1,
-        );
+        assert.equal(pendingAssignments.length, 0);
       }
+      assert.equal(started, false, "no native launch before exact assignment publication");
+      branchHolder?.release();
+      branchHolder = undefined;
       authorityHolder?.release();
       authorityHolder = undefined;
       await settled;
@@ -980,85 +835,12 @@ async function managerDelegateAssignmentTest(
         assert.equal(listProjectAssignments(supervisionRuntime(), repoKey).length, 0);
         return;
       }
-    } else if (lockOrder === "lead-first") {
-      const settled = delegate.then(
-        (value: unknown) => {
-          outcome = value;
-        },
-        (error: unknown) => {
-          delegationError = error;
-        },
-      );
-      await managerWaitStarted;
-      releaseLeadLock();
-      await settled;
     } else {
       try {
         outcome = await delegate;
       } catch (error) {
         delegationError = error;
       }
-    }
-    if (lockOrder === "lead-first") {
-      assert.equal(delegationError, undefined);
-      assert.equal(outcome.details.ok, true);
-      await leadPublication;
-      const assignment = listProjectAssignments(supervisionRuntime(), repoKey);
-      assert.equal(assignment.length, 1);
-      const boundAssignment = readProjectAssignment(
-        supervisionRuntime(),
-        repoKey,
-        assignment[0]!.branch,
-      );
-      const { piSessionFile: _piSessionFile, ...assignmentIdentity } = boundAssignment!;
-      assert.deepEqual(
-        assignmentIdentity,
-        lockedAssignmentSnapshot,
-        "Manager preserves assignment identity while binding the session",
-      );
-      assert.equal(assignment[0]!.id, childSession);
-      assert.equal(assignment[0]!.piSessionFile, realFs.realpathSync(childSessionPath()));
-      const assignmentNotifications = listCoordinationMessagePaths(
-        supervisionRuntime(),
-        childSession,
-      )
-        .map((path) => readChiefMessage(path))
-        .filter((message) => message.kind === "project_assignment");
-      assert.equal(assignmentNotifications.length, 1);
-      for (const notification of assignmentNotifications) {
-        assert.equal(notification.id, childSession);
-        assert.equal(notification.branch, assignment[0]!.branch);
-        assert.equal(notification.text, "Project assignment ready.");
-      }
-      assert.equal(leadLockClaim?.pid, process.pid);
-      assert.ok(leadLockClaim?.id);
-      assert.equal(leadToolError, undefined);
-      assert.match(JSON.stringify(leadToolResult), /Project message saved for Manager/);
-      assert.equal(created, true);
-      assert.equal(
-        pi.calls.filter((args) => args[0] === "worktree" && args[1] === "create").length,
-        1,
-      );
-      const messages = listProjectMessages(supervisionRuntime(), repoKey, assignment[0]!.branch);
-      assert.ok(messages.length <= 1, "handoff is not published more than once");
-      if (messages.length) {
-        assert.equal(messages[0]!.fromSessionId, childSession);
-        assert.equal(messages[0]!.repoKey, repoKey);
-        assert.equal(messages[0]!.branch, assignment[0]!.branch);
-        assert.equal(messages[0]!.text, "ready under assignment contention");
-      }
-      assert.match(JSON.stringify(leadToolResult), /Project message saved for Manager/);
-      assert.equal(leadToolError, undefined);
-      assert.equal(lockPhase, "manager-bind");
-      removeProjectMessagesForAssignment(supervisionRuntime(), assignment[0]!);
-      removeProjectAssignment(supervisionRuntime(), repoKey, assignment[0]!.branch);
-      assert.equal(
-        existsSync(
-          `${projectAssignmentPath(supervisionRuntime(), repoKey, assignment[0]!.branch)}.lock`,
-        ),
-        false,
-      );
-      return;
     }
     assert.equal(delegationError, undefined);
     assert.equal(outcome.details.ok, true);
@@ -1070,42 +852,7 @@ async function managerDelegateAssignmentTest(
     const assignment = listProjectAssignments(supervisionRuntime(), repoKey)[0];
     assert.equal(listProjectAssignments(supervisionRuntime(), repoKey).length, 1);
     assert.ok(assignment);
-    if (lockOrder === "manager-first") {
-      await leadPublication;
-      assert.equal(leadToolError, undefined);
-      assert.equal(assignment.id, childSession);
-      assert.ok(assignment.piSessionFile);
-      assert.equal(assignment.piSessionFile, realFs.realpathSync(childSessionPath()));
-      assert.equal(managerLockClaim?.pid, process.pid);
-      assert.ok(managerLockClaim?.id);
-      const messages = listProjectMessages(supervisionRuntime(), repoKey, assignment.branch);
-      assert.equal(messages.length, 1);
-      assert.equal(messages[0]!.fromSessionId, childSession);
-      assert.equal(messages[0]!.text, "ready under assignment contention");
-      const readyMessages = listCoordinationMessagePaths(supervisionRuntime(), childSession)
-        .map((path) => readChiefMessage(path))
-        .filter((message) => message.kind === "project_assignment");
-      assert.equal(readyMessages.length, 1);
-      assert.equal(readyMessages[0]!.id, childSession);
-      assert.equal(readyMessages[0]!.branch, assignment.branch);
-      assert.equal(created, true);
-      assert.equal(
-        pi.calls.filter((args) => args[0] === "worktree" && args[1] === "create").length,
-        1,
-      );
-      assert.equal(
-        existsSync(
-          `${projectAssignmentPath(supervisionRuntime(), repoKey, assignment.branch)}.lock`,
-        ),
-        false,
-      );
-      removeProjectAssignment(supervisionRuntime(), repoKey, assignment.branch);
-      for (const path of listCoordinationMessagePaths(supervisionRuntime(), childSession)) {
-        const message = readChiefMessage(path);
-        removeChiefMessage(supervisionRuntime(), childSession, message.id);
-      }
-      return;
-    }
+    assert.equal(readCoordinatorStartAttempt(supervisionRuntime(), childSession), undefined);
     assert.equal(assignment.text.match(/Implement focused change/g)?.length, 1);
     const brief = assignment.requiredEvidence?.find((entry) => entry.name === "project-brief.md");
     assert.ok(brief && "path" in brief);
@@ -1278,7 +1025,7 @@ async function managerDelegateAssignmentTest(
       false,
     );
     assert.ok(readProjectAssignment(supervisionRuntime(), repoKey, assignment.branch));
-    if (projectTrusted && !lockOrder && !extendedPaths && !authorityContention) {
+    if (projectTrusted && !extendedPaths && !authorityContention) {
       // Exercise both registered entry points against actual durable requests.
       ctx.mode = "rpc";
       const notices: string[] = [];
@@ -1427,8 +1174,7 @@ async function managerDelegateAssignmentTest(
           args[1] === "start" &&
           args.includes("--pane") &&
           args.includes("child-pane") &&
-          args.includes("--session-id") &&
-          args.includes(childSession),
+          args[args.indexOf("--session") + 1] === childSessionPath(),
       ),
     );
     const paths = listCoordinationMessagePaths(supervisionRuntime(), childSession);
@@ -1436,7 +1182,6 @@ async function managerDelegateAssignmentTest(
     const assignmentDeliveryPath = paths.find(
       (path) => readChiefMessage(path).kind === "project_assignment",
     )!;
-    const deliverySnapshot = readFileSync(assignmentDeliveryPath);
     const delivery = readChiefMessage(assignmentDeliveryPath);
     assert.equal(delivery.kind, "project_assignment");
     assert.equal(delivery.text, "Project assignment ready.");
@@ -1484,28 +1229,10 @@ async function managerDelegateAssignmentTest(
       }
     };
     try {
-      // Keep assignment delivery unavailable until after startup while the
-      // persisted assignment establishes immutable Managed Lead identity.
-      unlinkSync(assignmentDeliveryPath);
-      if (!leadStarted) {
-        await lead.events.get("session_start")![0](undefined, leadCtx);
-        leadStarted = true;
-      }
-      await waitForStage("initial Managed Lead tab rename", () =>
-        assert.ok(
-          tabCommands.some(
-            (args) =>
-              args[0] === "tab" &&
-              args[1] === "rename" &&
-              args[2] === "child-tab" &&
-              args[3] === "Managed Lead",
-          ),
-        ),
-      );
       assert.equal(tabLabels.get("child-tab"), "Managed Lead");
       assert.equal(lead.pi.getSessionName(), "Existing session name");
 
-      writeFileSync(assignmentDeliveryPath, deliverySnapshot);
+      leadCtx.isIdle = () => true;
       await waitForStage("assignment delivery", () =>
         assert.ok(
           lead.sent.some((message: any) => message.customType === "pi-herdsman-project_assignment"),
@@ -1759,15 +1486,14 @@ async function managerDelegateAssignmentTest(
       assert.ok(retirement, "the exact committed retirement record remains authoritative");
       assert.equal(retirement.repoKey, assignment!.repoKey);
       process.env.HERDR_WORKSPACE_ID = childWorkspace;
-      await lead.events.get("session_shutdown")?.[0]();
     } finally {
       await lead.events.get("session_shutdown")?.[0]();
+      lead = undefined;
     }
   } finally {
     authorityHolder?.release();
-    releaseLeadLock();
-    if (leadPublication) await leadPublication;
-    if (lockOrder) await lead?.events.get("session_shutdown")?.[0]();
+    branchHolder?.release();
+    await lead?.events.get("session_shutdown")?.[0]();
     if (!manager1Shutdown) await pi.events.get("session_shutdown")?.[0]();
     for (const client of lifecycleClients) client.destroy();
     if (lifecycleServer?.listening)
@@ -1786,32 +1512,26 @@ for (const projectTrusted of [true, false])
 test(
   "Manager delegation accepts Windows extended Herdr repository keys",
   { skip: process.platform !== "win32" },
-  (t) => managerDelegateAssignmentTest(t, true, undefined, undefined, undefined, true),
+  (t) => managerDelegateAssignmentTest(t, true, undefined, undefined, true),
 );
 
 test("trusted Manager approves an undecided delegated worktree", (t) =>
-  managerDelegateAssignmentTest(t, true, undefined, null));
+  managerDelegateAssignmentTest(t, true, null));
 test("trusted Manager overrides a saved target denial", (t) =>
-  managerDelegateAssignmentTest(t, true, undefined, false, true));
+  managerDelegateAssignmentTest(t, true, false, true));
 test("untrusted Manager restricts a saved-approved target", (t) =>
-  managerDelegateAssignmentTest(t, false, undefined, true));
+  managerDelegateAssignmentTest(t, false, true));
 test("untrusted Manager does not inherit saved ancestor approval", (t) =>
-  managerDelegateAssignmentTest(t, false, undefined, null, true));
+  managerDelegateAssignmentTest(t, false, null, true));
 
-test("Manager session binding holds the assignment lock before Lead publication", (t) =>
-  managerDelegateAssignmentTest(t, false, "manager-first"));
+test("registered delegate_work waits for the branch lock before publishing the exact assignment", (t) =>
+  managerDelegateAssignmentTest(t, true, true, null, false, "branch"));
 
 test("registered delegate_work waits for authority before initial assignment publication", (t) =>
-  managerDelegateAssignmentTest(t, true, undefined, true, null, false, "publication"));
-
-test("registered delegate_work waits for authority while binding the started Lead session", (t) =>
-  managerDelegateAssignmentTest(t, true, undefined, true, null, false, "binding"));
+  managerDelegateAssignmentTest(t, true, true, null, false, "publication"));
 
 test("registered delegate_work preserves a conflicting assignment created during authority wait", (t) =>
-  managerDelegateAssignmentTest(t, true, undefined, true, null, false, "conflict"));
+  managerDelegateAssignmentTest(t, true, true, null, false, "conflict"));
 
 test("registered delegate_work cancellation during authority wait publishes nothing", (t) =>
-  managerDelegateAssignmentTest(t, true, undefined, true, null, false, "cancel"));
-
-test("Lead publication holds the assignment lock before Manager session binding", (t) =>
-  managerDelegateAssignmentTest(t, false, "lead-first"));
+  managerDelegateAssignmentTest(t, true, true, null, false, "cancel"));

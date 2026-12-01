@@ -15,7 +15,7 @@ import {
   realFs,
 } from "../support.ts";
 import { rememberCoordinatorTarget } from "../coordinator-target.ts";
-import { coordinatorAdmissionClaimIsCurrent } from "../lock.ts";
+import { acquireProcessLock, coordinatorAdmissionClaimIsCurrent } from "../lock.ts";
 import { OperationError } from "../errors.ts";
 import {
   herdsmanDataRoot,
@@ -23,18 +23,17 @@ import {
   readRequiredEvidenceSnapshot,
 } from "../storage.ts";
 
-const {
-  createLeadProjectRuntime,
-  isFreshLeadStartupAttestation,
-  parseGitWorktreeInventory,
-  captureSenderEnvironment,
-} = await import("./project.ts");
+const { createLeadProjectRuntime, parseGitWorktreeInventory, captureSenderEnvironment } =
+  await import("./project.ts");
 const {
   COORDINATOR_DEFINITION_ENTRY,
   EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
-  consumeCoordinatorStartIntent,
-  getCoordinatorStartIntent,
-  listCoordinatorStartIntents,
+  claimCoordinatorStartAttempt,
+  getPendingCoordinatorStartAttempt,
+  listCoordinatorStartAttempts,
+  projectAssignmentAuthorityLockPath,
+  readCoordinatorStartAttempt,
+  reportCoordinatorStartupFailure,
   readProjectAssignment,
   writeProjectAssignment,
 } = await import("../supervision.ts");
@@ -45,10 +44,13 @@ const {
   HerdrStartFailure,
   herdrAgentAlias,
   herdrSessionId,
+  sameDirectory,
   sameObservedSessionPath,
   sessionIdentity,
   startHerdrCoordinatorInPane,
 } = await import("../herdr.ts");
+
+const { createLeadRoleTransitions } = await import("../lead-runtime.ts");
 
 const lifecycleStop = "stop after assignment publication";
 
@@ -71,96 +73,6 @@ function removeHerdrIntegrationForTest(t: TestContext) {
     return true;
   };
 }
-
-test("Lead startup attestation requires the exact session and a fresh generation", () => {
-  const priorGeneration = randomUUID();
-  const fresh = {
-    instanceId: randomUUID(),
-    piSessionId: "assigned-session",
-    updatedAt: 101,
-    startupAttestation: {
-      kind: "model_restore",
-      assignmentId: "assigned-session",
-      generation: "",
-      result: "verified",
-    },
-  };
-  fresh.startupAttestation.generation = fresh.instanceId;
-  assert.equal(
-    isFreshLeadStartupAttestation(fresh, "assigned-session", priorGeneration, 100),
-    true,
-  );
-  assert.equal(
-    isFreshLeadStartupAttestation(
-      {
-        instanceId: fresh.instanceId,
-        piSessionId: fresh.piSessionId,
-        updatedAt: fresh.updatedAt,
-      },
-      "assigned-session",
-      priorGeneration,
-      100,
-    ),
-    false,
-  );
-  assert.equal(
-    isFreshLeadStartupAttestation(
-      { ...fresh, piSessionId: "other-session" },
-      "assigned-session",
-      priorGeneration,
-      100,
-    ),
-    false,
-  );
-  assert.equal(
-    isFreshLeadStartupAttestation(
-      {
-        ...fresh,
-        startupAttestation: {
-          ...fresh.startupAttestation,
-          assignmentId: "other-session",
-        },
-      },
-      "assigned-session",
-      priorGeneration,
-      100,
-    ),
-    false,
-  );
-  assert.equal(
-    isFreshLeadStartupAttestation(
-      { ...fresh, instanceId: priorGeneration },
-      "assigned-session",
-      priorGeneration,
-      100,
-    ),
-    false,
-  );
-  assert.equal(
-    isFreshLeadStartupAttestation(
-      { ...fresh, updatedAt: 99 },
-      "assigned-session",
-      priorGeneration,
-      100,
-    ),
-    false,
-  );
-  assert.equal(
-    isFreshLeadStartupAttestation(
-      {
-        ...fresh,
-        startupAttestation: {
-          ...fresh.startupAttestation,
-          generation: priorGeneration,
-        },
-      },
-      "assigned-session",
-      priorGeneration,
-      100,
-    ),
-    false,
-  );
-});
 
 function settingsSessionProof(ctx: any) {
   let agent: any = {
@@ -954,6 +866,7 @@ function projectLifecycle(options: {
       primaryWorkspaceId: WORKSPACE,
       worktrees: topology.worktrees,
     }),
+    HERDSMAN_BUILD,
     supervisionRuntime: () => supervision as any,
     readProjectAssignment: () => readProjectAssignment(supervision as any, repoKey, branch),
     listProjectAssignments: () => [],
@@ -1023,7 +936,11 @@ function projectLifecycle(options: {
       throw new Error(`Unexpected Herdr request: ${args.join(" ")}`);
     },
     herdrSessionSnapshot: async () => {
-      if (simulateLaunch) return { agents: lead ? [lead] : [] };
+      if (simulateLaunch)
+        return {
+          agents: lead ? [lead] : [],
+          panes: lead ? [{ ...lead, terminal_id: "lead-terminal" }] : [],
+        };
       throw new Error(lifecycleStop);
     },
     scanAgentStates: () => ({ states: [] }),
@@ -1044,6 +961,8 @@ function projectLifecycle(options: {
     startHerdrCoordinatorInPane: async (_pi: unknown, _ctx: unknown, launch: any) => {
       options.launch?.(launch);
       const id = launch.session.id;
+      const attempt = getPendingCoordinatorStartAttempt(supervision, id)!;
+      claimCoordinatorStartAttempt(supervision, attempt);
       const instanceId = randomUUID();
       lead = {
         workspace_id: launch.workspaceId,
@@ -1057,6 +976,7 @@ function projectLifecycle(options: {
         },
       };
       leadState = {
+        version: 1,
         role: "lead",
         piSessionId: id,
         build: HERDSMAN_BUILD,
@@ -1064,6 +984,7 @@ function projectLifecycle(options: {
         updatedAt: Date.now(),
         startupAttestation: {
           kind: "model_restore",
+          launchId: attempt.launchId,
           assignmentId: id,
           generation: instanceId,
           result: "verified",
@@ -1188,10 +1109,45 @@ test("fresh delegation launches the named profile in a Manager-trusted undecided
     managerTrusted: true,
     launch: (options) => {
       assert.equal(lifecycle.published?.definition, definition);
-      const intent = getCoordinatorStartIntent(lifecycle.supervision, lifecycle.published!.id);
+      const saved = SessionManager.open(options.session.path);
+      assert.equal(options.session.path, lifecycle.published?.piSessionFile);
+      assert.equal(saved.getSessionId(), lifecycle.published?.id);
+      assert.ok(sameDirectory(saved.getCwd(), lifecycle.worktreePath));
+      assert.deepEqual(
+        saved.getEntries().map((entry) => entry.type),
+        ["custom"],
+      );
+      assert.deepEqual(saved.getEntries()[0], {
+        ...saved.getEntries()[0],
+        type: "custom",
+        customType: COORDINATOR_DEFINITION_ENTRY,
+        data: { version: 1, sessionId: options.session.id, category: "lead", name: definition },
+      });
+      const intent = getPendingCoordinatorStartAttempt(
+        lifecycle.supervision,
+        lifecycle.published!.id,
+      );
       assert.equal(intent?.role, "assigned-lead");
       assert.equal(intent?.assignmentRepoKey, lifecycle.manager.repoKey);
       assert.equal(intent?.branch, lifecycle.branch);
+      assert.equal(intent?.definition, definition);
+      const child = createLeadRoleTransitions(
+        {} as any,
+        {
+          identity: {
+            workspaceId: intent!.workspaceId,
+            paneId: intent!.paneId,
+            tabId: intent!.tabId,
+          },
+          isManagedSession: () => true,
+          supervisionRuntime: () => lifecycle.supervision,
+          findProjectAssignmentBySession: () => [lifecycle.published],
+        } as any,
+      );
+      child.verifyAssignedLeadIntent(
+        { cwd: lifecycle.worktreePath, sessionManager: saved } as any,
+        intent!,
+      );
       assert.deepEqual(intent?.admission, {
         pid: process.pid,
         id: intent?.admission?.id,
@@ -1230,7 +1186,10 @@ test("fresh delegation launches in the profile-aware worktree tab", async () => 
         options.agentArgs[options.agentArgs.indexOf("--model") + 1],
         `${model.provider}/${model.id}`,
       );
-      assert.deepEqual(options.agentArgs.slice(-2), ["--session-id", lifecycle.published?.id]);
+      assert.deepEqual(options.agentArgs.slice(-2), [
+        "--session",
+        lifecycle.published?.piSessionFile,
+      ]);
       throw new Error("launch observed");
     },
   });
@@ -1252,8 +1211,8 @@ test("fresh assigned Lead launch does not reserve startup if session directory p
   await assert.rejects(lifecycle.activate(), preparationError);
   assert.equal(create.mock.callCount(), 1);
   assert.equal(launch.mock.callCount(), 0);
-  assert.ok(lifecycle.published);
-  assert.deepEqual(listCoordinatorStartIntents(lifecycle.supervision).intents, []);
+  assert.equal(lifecycle.published, undefined);
+  assert.deepEqual(listCoordinatorStartAttempts(lifecycle.supervision).attempts, []);
 });
 
 test("fresh delegation initializes comparison metadata from an unambiguous creation base", async () => {
@@ -1782,7 +1741,7 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
   assert.deepEqual(observedCalls()[1]?.options, { signal, timeout: 180_000 });
 });
 
-test("resume revalidates checkout placement after async preparation", async () => {
+test("resume revalidates checkout placement after async preparation", async (t) => {
   const repoKey = realFs.realpathSync(process.cwd());
   const checkout = realFs.realpathSync.native(realFs.mkdtempSync(join(tmpdir(), "resume-")));
   const movedCheckout = join(tmpdir(), `resume-moved-${randomUUID()}`);
@@ -1827,10 +1786,16 @@ test("resume revalidates checkout placement after async preparation", async () =
   let placementRaceRequested = false;
   let failPreparation = false;
   let failPostPrepareManagerRevalidation = false;
+  const observedSession = { source: "herdr:pi", agent: "pi", kind: "id", value: id };
   let liveLead = false;
+  let contendBinding = false;
+  let liveObservations = 0;
+  let authorityLock: ReturnType<typeof acquireProcessLock> | undefined;
+  let leaseLost = false;
   let reconciliations = 0;
   const ctx = fakeContext() as any;
   ctx.cwd = repoKey;
+  ctx.sessionManager.getSessionId = () => manager.piSessionId;
   const runtime = createLeadProjectRuntime({
     pi: {
       exec: async (command: string) => ({
@@ -1855,6 +1820,7 @@ test("resume revalidates checkout placement after async preparation", async () =
     } as any,
     leadRuntime: { managerLease: { descriptor: manager } },
     SessionManager,
+    sameObservedSessionPath,
     activeRole: () => "manager",
     currentManager: async () => {
       if (failPostPrepareManagerRevalidation) {
@@ -1863,7 +1829,11 @@ test("resume revalidates checkout placement after async preparation", async () =
       }
       return manager;
     },
-    managerLease: () => ({ descriptor: manager }),
+    managerLease: () => (leaseLost ? undefined : managerLease),
+    onProjectAssignmentAuthorityWaitOccupied: () => {
+      leaseLost = true;
+      authorityLock?.release();
+    },
     sameManagerDescriptor: () => true,
     supervisionRuntime: () => supervision,
     worktreeGroupScope: async () => ({
@@ -1906,7 +1876,13 @@ test("resume revalidates checkout placement after async preparation", async () =
     withProjectWorkLock: (_key: string, op: () => unknown) => op(),
     withProjectAssignmentLock: async (_repo: string, _branch: string, op: () => unknown) => op(),
     herdrSessionSnapshot: async () => ({ agents: [] }),
-    liveAgent: async () => (liveLead ? [{ workspace_id: "resume-workspace" }] : []),
+    liveAgent: async () => {
+      if (contendBinding && ++liveObservations === 2)
+        authorityLock = acquireProcessLock(projectAssignmentAuthorityLockPath(), {
+          name: "project assignment authority",
+        });
+      return liveLead ? [{ workspace_id: "resume-workspace", agent_session: observedSession }] : [];
+    },
     readLeadCoordinationState: () => ({ role: "lead", piSessionId: id }),
     requireCompatibleBuild: () => {},
     supervisedSessionFile: () => undefined,
@@ -1971,6 +1947,7 @@ test("resume revalidates checkout placement after async preparation", async () =
   );
   assert.equal(reconciliations, 0);
   const nativePath = join(checkout, "native-only.jsonl");
+  realFs.writeFileSync(nativePath, "mocked native session\n");
   nativeSessions.set(id, {
     id,
     cwd: checkout,
@@ -2011,6 +1988,54 @@ test("resume revalidates checkout placement after async preparation", async () =
   } finally {
     nativeSessions.delete(id);
   }
+  await assert.rejects(
+    runtime.activateProjectLead(
+      { action: "resume", branch: assignment.branch, message: "continue" },
+      ctx,
+    ),
+    /Cannot locate the historical Lead session by exact ID/,
+  );
+  assert.equal(launches, 0);
+  assert.equal(writes, 0);
+  assert.equal(
+    readProjectAssignment(supervision as any, repoKey, assignment.branch)?.piSessionFile,
+    undefined,
+  );
+  nativeSessions.set(id, { id, cwd: checkout, path: nativePath, entries: [] });
+  t.after(() => {
+    nativeSessions.delete(id);
+  });
+  await t.test("live historical binding rejects Manager lease loss during contention", async () => {
+    liveLead = true;
+    contendBinding = true;
+    try {
+      const error = await runtime
+        .activateProjectLead(
+          { action: "resume", branch: assignment.branch, message: "do not bind" },
+          ctx,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      assert.equal(leaseLost, true);
+      assert.deepEqual(
+        readProjectAssignment(supervision as any, repoKey, assignment.branch),
+        assignment,
+      );
+      assert.equal(writes, 0);
+      assert.equal(launches, 0);
+      assert.match(
+        String(error),
+        /Manager authority changed before recording the saved Lead session/,
+      );
+    } finally {
+      authorityLock?.release();
+      contendBinding = false;
+      liveLead = false;
+      leaseLost = false;
+    }
+  });
   const result = (await runtime.activateProjectLead(
     {
       action: "resume",
@@ -2022,6 +2047,10 @@ test("resume revalidates checkout placement after async preparation", async () =
     new AbortController().signal,
   )) as any;
   assert.equal(result.details.enqueue_uncertain, true);
+  assert.equal(
+    readProjectAssignment(supervision as any, repoKey, assignment.branch)?.piSessionFile,
+    nativePath,
+  );
   assert.equal(result.details.status, "enqueue_unconfirmed");
   assert.deepEqual(preparedFiles, ["startup.log"]);
   assert.equal(writes, 1);
@@ -2133,6 +2162,12 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     { root: assignmentRoot, assignments: assignmentRoot } as any,
     assignment as any,
   );
+  realFs.mkdirSync(customSessionDirectory);
+  realFs.writeFileSync(
+    assignment.piSessionFile,
+    JSON.stringify(SessionManager.create(checkout, customSessionDirectory, { id }).getHeader()) +
+      "\n",
+  );
   const binding = {
     type: "custom",
     customType: COORDINATOR_DEFINITION_ENTRY,
@@ -2181,18 +2216,21 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   const topologyCalls: string[][] = [];
   const unrelatedRepo = join(tmpdir(), `unrelated-${randomUUID()}`);
   let launches = 0;
-  let launchOutcome: "refused" | "ready" | "uncertain" = "refused";
+  let launchOutcome: "refused" | "ready" | "uncertain" | "failed" = "refused";
   let dispatched = 0;
   let startedState: ReturnType<typeof verifiedStartupState> | undefined;
-  function verifiedStartupState() {
+  function verifiedStartupState(launchId?: string) {
     const instanceId = randomUUID();
     return {
+      version: 1 as const,
       role: "lead" as const,
+      build: HERDSMAN_BUILD,
       piSessionId: id,
       instanceId,
       updatedAt: Date.now(),
       startupAttestation: {
         kind: "model_restore" as const,
+        launchId,
         assignmentId: id,
         generation: instanceId,
         result: "verified" as const,
@@ -2208,6 +2246,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     | "foreground-start"
     | undefined;
   let launchPlacement: unknown;
+  const observedSession = { source: "herdr:pi", agent: "pi", kind: "id", value: id };
   let alreadyRunning = false;
   let startingUnverifiedPi = false;
   let snapshotCalls = 0;
@@ -2220,29 +2259,56 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   ctx.modelRegistry = {
     find: () => undefined,
   };
+  let nativePaneAbsent = false;
+  let branchWorkspace = "resume-workspace";
+  let branchPane = "lead-pane";
   let launchedArgs: string[] | undefined;
   const runtime = createLeadProjectRuntime({
     pi: {
-      exec: async (command: string) => ({
-        stdout:
-          command === "herdr"
-            ? JSON.stringify({
-                id: AGENT_ID,
-                result: {
-                  source: {
-                    repo_key: repoKey,
-                    repo_name: "project",
-                    source_checkout_path: repoKey,
+      exec: async (command: string, args: string[]) => {
+        if (
+          command === "herdr" &&
+          args.join(" ") === "pane process-info --pane lead-pane" &&
+          nativePaneAbsent
+        )
+          return {
+            code: 1,
+            stdout: "",
+            stderr: JSON.stringify({
+              error: { code: "pane_not_found", message: "Pane is absent" },
+            }),
+          };
+        if (command === "herdr" && args.join(" ") === "api snapshot" && nativePaneAbsent)
+          return {
+            code: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              id: 1,
+              result: { snapshot: { panes: [], agents: [], workspaces: [] } },
+            }),
+          };
+        return {
+          stdout:
+            command === "herdr"
+              ? JSON.stringify({
+                  id: AGENT_ID,
+                  result: {
+                    source: {
+                      repo_key: repoKey,
+                      repo_name: "project",
+                      source_checkout_path: repoKey,
+                    },
+                    worktrees: [],
+                    workspace: { workspace_id: WORKSPACE },
                   },
-                  worktrees: [],
-                  workspace: { workspace_id: WORKSPACE },
-                },
-              })
-            : repoKey,
-        stderr: "",
-        code: 0,
-      }),
+                })
+              : repoKey,
+          stderr: "",
+          code: 0,
+        };
+      },
     } as any,
+    delay: async () => {},
     leadRuntime: { managerLease: { descriptor: manager } },
     SessionManager: {
       open: () => {
@@ -2264,6 +2330,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       tabFailure === "manager" && tabCreates.length ? undefined : manager,
     managerLease: () => ({ descriptor: manager }),
     sameManagerDescriptor: () => true,
+    HERDSMAN_BUILD,
     supervisionRuntime: () => ({
       root: assignmentRoot,
       assignments: assignmentRoot,
@@ -2286,7 +2353,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
               path: checkout,
               branch: assignment.branch,
               is_linked_worktree: true,
-              open_workspace_id: "resume-workspace",
+              open_workspace_id: branchWorkspace,
             },
           ],
         };
@@ -2295,7 +2362,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
         return { workspace: { workspace_id: WORKSPACE } };
       if (args[0] === "worktree" && args[1] === "open")
         return {
-          workspace: { workspace_id: "resume-workspace" },
+          workspace: { workspace_id: branchWorkspace },
           root_pane: { pane_id: "pane" },
           tab: { tab_id: "tab" },
           worktree: { path: checkout, branch: assignment.branch },
@@ -2304,11 +2371,11 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
         tabCreates.push(args);
         if (tabFailure === "create") throw new Error("controlled tab failure");
         return {
-          tab: { workspace_id: "resume-workspace", tab_id: "lead-tab" },
+          tab: { workspace_id: branchWorkspace, tab_id: "lead-tab" },
           root_pane: {
-            workspace_id: "resume-workspace",
+            workspace_id: branchWorkspace,
             tab_id: "lead-tab",
-            pane_id: "lead-pane",
+            pane_id: branchPane,
             terminal_id: tabFailure === "topology" ? undefined : "lead-terminal",
           },
         };
@@ -2333,17 +2400,25 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     herdrSessionSnapshot: async () => {
       snapshotCalls++;
       return {
+        panes: [
+          {
+            workspace_id: branchWorkspace,
+            pane_id: branchPane,
+            tab_id: "lead-tab",
+            terminal_id: "lead-terminal",
+          },
+        ],
         agents:
           startedState ||
           startingUnverifiedPi ||
           (tabFailure === "competing-start" && tabCreates.length)
             ? [
                 {
-                  workspace_id: "resume-workspace",
-                  name: herdrAgentAlias("resume-workspace", `lead-${id.slice(0, 8)}`, id),
-                  pane_id: "lead-pane",
+                  workspace_id: branchWorkspace,
+                  name: herdrAgentAlias(branchWorkspace, `lead-${id.slice(0, 8)}`, id),
+                  pane_id: branchPane,
                   tab_id: "lead-tab",
-                  ...(snapshotCalls > 2 ? { agent_session: { value: id } } : {}),
+                  ...(snapshotCalls > 2 ? { agent_session: observedSession } : {}),
                 },
               ]
             : [],
@@ -2352,15 +2427,16 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     isPiAgent: (candidate: any) => Boolean(candidate.agent_session),
     sessionIdentity: (session: any) => session?.value,
     herdrSessionId: (candidate: any) => candidate?.agent_session?.value,
-    liveAgent: async () => (alreadyRunning ? [{ workspace_id: "resume-workspace" }] : []),
+    liveAgent: async () =>
+      alreadyRunning ? [{ workspace_id: branchWorkspace, agent_session: observedSession }] : [],
     liveLead: async () =>
       startedState || startingUnverifiedPi
         ? [
             {
-              workspace_id: "resume-workspace",
-              pane_id: "lead-pane",
+              workspace_id: branchWorkspace,
+              pane_id: branchPane,
               tab_id: "lead-tab",
-              agent_session: { value: id },
+              agent_session: observedSession,
             },
           ]
         : [],
@@ -2402,7 +2478,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       return {
         workspaceId: options.workspaceId,
         tabId: "lead-tab",
-        paneId: "lead-pane",
+        paneId: branchPane,
         terminalId: "lead-terminal",
         cwd: options.cwd,
         createdWorkspace: false,
@@ -2424,8 +2500,12 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       launchPlacement = [options.workspaceId, options.tabId, options.paneId, options.cwd];
       events.push("launch");
       assert.equal(options.session.id, id);
-      const intent = getCoordinatorStartIntent(intentRuntime, id);
+      const intent = getPendingCoordinatorStartAttempt(intentRuntime, id);
       assert.ok(intent, "launch must publish its exact intent first");
+      assert.equal(intent.definition, assignment.definition);
+      assert.ok(
+        tabCreates.at(-1)?.includes(`PI_HERDSMAN_COORDINATOR_LAUNCH_ID=${intent.launchId}`),
+      );
       if (launchOutcome === "refused")
         return startHerdrCoordinatorInPane(
           {
@@ -2456,6 +2536,14 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
           options,
         );
       dispatched++;
+      const claimed = claimCoordinatorStartAttempt(intentRuntime, intent);
+      if (launchOutcome === "failed") {
+        reportCoordinatorStartupFailure(intentRuntime, claimed, {
+          stage: "execution",
+          message: "Controlled startup failure",
+        });
+        return;
+      }
       if (launchOutcome === "uncertain")
         throw new HerdrStartFailure("controlled launch failed", "agent_start", {
           ...options,
@@ -2464,8 +2552,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
           launchMayHaveStarted: true,
         });
       // Simulate the verified child consuming its own attempt and publishing readiness.
-      consumeCoordinatorStartIntent(intentRuntime, intent);
-      startedState = verifiedStartupState();
+      startedState = verifiedStartupState(intent.launchId);
     },
     appendDurableError: () => {},
   } as any);
@@ -2546,6 +2633,8 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       "--env",
       `PI_CODING_AGENT_DIR=${resolve(getAgentDir())}`,
       "--env",
+      tabCreates[0]!.find((arg) => arg.startsWith("PI_HERDSMAN_COORDINATOR_LAUNCH_ID=")),
+      "--env",
       `${EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV}=${JSON.stringify({
         sessionId: id,
         name: assignment.definition,
@@ -2563,14 +2652,14 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   const thinkingIndex = launchedArgs!.indexOf("--thinking");
   assert.notEqual(thinkingIndex, -1);
   assert.equal(launchedArgs![thinkingIndex + 1], "high");
-  assert.deepEqual(launchedArgs!.slice(-2), ["--session-id", id]);
+  assert.deepEqual(launchedArgs!.slice(-2), ["--session", assignment.piSessionFile]);
   assert.deepEqual(launchedArgs!.slice(-4, -2), ["--session-dir", customSessionDirectory]);
   assert.equal(result.details.status, "recovery_unverified");
   assert.equal(result.details.message_queued, true);
   assert.equal(result.details.recovery_verified, false);
   assert.match(result.content[0].text, /workspace checkout changed before launch/);
   assert.equal(dispatched, 0);
-  assert.equal(getCoordinatorStartIntent(intentRuntime, id), undefined);
+  assert.equal(getPendingCoordinatorStartAttempt(intentRuntime, id), undefined);
   assert.equal(
     readProjectAssignment(
       { root: assignmentRoot, assignments: assignmentRoot } as any,
@@ -2682,24 +2771,61 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       },
       ctx,
     );
+  process.env.PI_CODING_AGENT_SESSION_DIR = "changed-sessions";
   const exact = await resume();
+  assert.deepEqual(launchedArgs!.slice(-4), [
+    "--session-dir",
+    customSessionDirectory,
+    "--session",
+    assignment.piSessionFile,
+  ]);
   assert.equal(exact.details.ok, true, JSON.stringify(exact));
   assert.equal(exact.details.session, id);
   assert.equal(dispatched, 1);
-  assert.equal(getCoordinatorStartIntent(intentRuntime, id), undefined);
+  assert.equal(getPendingCoordinatorStartAttempt(intentRuntime, id), undefined);
 
   startedState = undefined;
   launchOutcome = "uncertain";
   const uncertain = await resume();
   assert.ok("status" in uncertain.details);
   assert.equal(uncertain.details.status, "recovery_unverified");
-  const unsettled = getCoordinatorStartIntent(intentRuntime, id);
+  const unsettled = readCoordinatorStartAttempt(intentRuntime, id);
   assert.ok(unsettled);
-  assert.deepEqual(listCoordinatorStartIntents(intentRuntime).intents, [unsettled]);
-  const blocked = await resume();
-  assert.match(blocked.content[0].text, /startup intent already exists/);
+  assert.deepEqual(listCoordinatorStartAttempts(intentRuntime).attempts, [unsettled]);
+  await assert.rejects(resume(), /startup remains unsettled/);
   assert.equal(dispatched, 2, "the unsettled attempt blocks another dispatch");
-  assert.deepEqual(getCoordinatorStartIntent(intentRuntime, id), unsettled);
+  assert.deepEqual(readCoordinatorStartAttempt(intentRuntime, id), unsettled);
+
+  // The original caller did not see readiness, but the exact child later finishes.
+  startedState = verifiedStartupState(unsettled.launchId);
+  const late = await resume();
+  assert.equal(late.details.ok, true, JSON.stringify(late));
+  assert.equal(dispatched, 2, "late readiness reuses the exact child");
+  assert.equal(readCoordinatorStartAttempt(intentRuntime, id), undefined);
+
+  startedState = undefined;
+  launchOutcome = "failed";
+  const failed = await resume();
+  assert.match(failed.content[0].text, /startup failed \(execution\).*Controlled startup failure/);
+  assert.ok("message_queued" in failed.details);
+  assert.equal(failed.details.message_queued, true);
+  assert.equal(readCoordinatorStartAttempt(intentRuntime, id)?.phase, "failed");
+  await assert.rejects(resume(), /startup failed \(execution\)/);
+  assert.equal(dispatched, 3, "an unproven failed occupant is not replaced");
+
+  branchWorkspace = "reopened-workspace";
+  branchPane = "reopened-pane";
+  await assert.rejects(resume(), /startup failed \(execution\)/);
+  assert.equal(dispatched, 3, "a different workspace does not prove the old pane absent");
+
+  nativePaneAbsent = true;
+  launchOutcome = "ready";
+  const restarted = await resume();
+  assert.equal(restarted.details.ok, true, JSON.stringify(restarted));
+  assert.equal(restarted.details.session, id);
+  assert.equal(dispatched, 4, "native pane absence permits exact-session recovery");
+  assert.deepEqual(launchPlacement, [branchWorkspace, "lead-tab", branchPane, checkout]);
+  assert.equal(readCoordinatorStartAttempt(intentRuntime, id), undefined);
 });
 
 test("Git worktree porcelain inventory rejects incomplete or ambiguous records", () => {

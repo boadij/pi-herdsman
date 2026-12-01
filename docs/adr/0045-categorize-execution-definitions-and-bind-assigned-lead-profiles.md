@@ -44,3 +44,12 @@ the closed Coordinator name set in ADRs 0034 and 0039, and the flat Coordinator
 layout in ADR 0039. Other decisions stand, including standalone ordinary Lead
 profiles, repository trust and overlay precedence, and exact-session identity
 and authority boundaries in ADRs 0017 and 0029.
+
+## Subsequent clarification: assigned Lead reservation
+
+Exact session reservation moved before native process dispatch. For a new
+assigned Lead, the Manager saves the selected definition binding in the
+reserved Pi session before publishing its exact session reference in the
+assignment. The child still verifies the binding and current assignment
+independently; reservation and binding confer neither role authority nor
+readiness.

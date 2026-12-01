@@ -3699,3 +3699,51 @@ export async function rollbackHerdrStart(
     release();
   }
 }
+
+/** A missing registry entry alone cannot rule out an in-flight launch. */
+export async function coordinatorLaunchPaneAbsent(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  target: { workspaceId: string; paneId: string; sessionId: string; sessionFile: string },
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const release = await lockLifecycleForWorkspace(target.workspaceId, signal);
+  try {
+    try {
+      await paneProcess(pi, ctx, target.paneId, signal);
+      return false;
+    } catch (error) {
+      if (
+        !(error instanceof OperationError) ||
+        error.detail.operation !== "herdr pane process-info" ||
+        error.detail.details?.herdrCode !== "pane_not_found"
+      )
+        throw error;
+    }
+    const snapshot = await herdrSessionSnapshot(pi, ctx, signal);
+    const conflicts = (entry: HerdrRecord) => {
+      if (entry?.pane_id === target.paneId) return true;
+      if (entry?.agent_session == null) return false;
+      const session = sessionIdentity(entry.agent_session);
+      if (!session) return true;
+      if (session.kind === "id") return session.value === target.sessionId;
+      // A different path can still name the same Pi session. Unreadable or
+      // unresolved path evidence cannot rule out that identity.
+      try {
+        if (
+          !isAbsolute(session.value) ||
+          sameObservedSessionPath(session.value, target.sessionFile) ||
+          !statSync(session.value).isFile()
+        )
+          return true;
+        const id = readPiSessionHeaderId(session.value);
+        return id === undefined || id === target.sessionId;
+      } catch {
+        return true;
+      }
+    };
+    return !snapshot.panes.some(conflicts) && !snapshot.agents.some(conflicts);
+  } finally {
+    release();
+  }
+}

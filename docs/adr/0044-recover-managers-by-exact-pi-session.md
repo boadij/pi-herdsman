@@ -90,3 +90,13 @@ to this authority scheme. Detected live legacy authority blocks conflicting
 activation, but Herdsman cannot enumerate undiscovered legacy profiles. A
 Manager left running in such a profile may not participate in the shared
 lease, so mixed-version coexistence is not safe.
+
+## Subsequent clarification: retained startup evidence
+
+The shared supervised Coordinator startup lifecycle replaced destructive intent
+consumption with a one-shot claim. Attempt evidence is retained through
+initialization and reconciled against final readiness or verified native
+absence. The repository-scoped Manager launch reservation remains separate:
+the attempt correlates startup in the initiating profile, while the
+reservation excludes competing launches across profiles and sockets.
+Incompatible unsettled records remain blockers rather than being discarded.

@@ -66,6 +66,13 @@ known stages and extension conflicts but do not prove process exit, ownership
 or safe removal. Ownership-safe rollback preserves resources when their identity
 cannot be proved.
 
+For supervised Coordinators, a verified initialization failure may include the
+startup stage, bounded cause, and exact session and pane. An unverified startup
+means Herdsman could not establish final readiness; neither outcome proves
+process exit or authorizes stopping an occupant. Use the existing lifecycle
+operation to reconcile late readiness or verified absence before retrying.
+See [Coordinator startup recovery](../guides/recovery.md#coordinator-startup-recovery).
+
 ## Rollback
 
 When an agent launch fails, exact resources created by that attempt are cleaned

@@ -126,15 +126,27 @@ Pi profile; use `resume_manager` with the primary workspace ID to recover it.
 Missing, invalid, or mismatched recovery evidence blocks resume rather than
 creating a replacement conversation.
 
-A `partial_failure` identifies the affected path, stage, and reason. Inspect
-what remains before retrying: a partial clone can leave its destination,
-and a failed launch can leave Herdr resources. At `unsettled_launch`, inspect the
-exact Pi session and pane in the initiating Herdr runtime as reported. Later
-calls can recognize the exact live, ready Manager, but do not launch a
-duplicate or automatically expire the reservation, even if the earlier call was
-cancelled after launch may have begun. If readiness cannot be
-verified, an operator must reconcile the retained record with Herdr state
-before retrying.
+### Supervised Coordinator startup
+
+Herdsman reserves an exact Pi session before launching a new supervised
+Coordinator. For an assigned Lead, the Manager saves the immutable definition
+binding and exact session reference before dispatch. An attempt authorizes
+initialization only once, but its evidence remains until reconciliation.
+Readiness is published for that exact attempt after role authority, execution
+profile, model settings, and required delivery are verified. Pi process
+presence or model selection alone does not establish readiness.
+
+A `partial_failure` identifies the affected path, stage, and reason. A partial
+clone can leave its destination, and a failed launch can leave Herdr resources.
+On retry, Herdsman can reuse the exact Coordinator if it verifies late readiness. Otherwise, an unresolved attempt
+blocks replacement until Herdr confirms that the launch pane is gone and
+fresh pane and Agent inventories show no matching session or pane. A surviving
+pane is not automatically stopped. Manager startup also retains its
+repository-scoped launch reservation across profiles and sockets; reconciliation
+stays with the initiating profile and Herdr runtime.
+
+See [Coordinator startup recovery](../guides/recovery.md#coordinator-startup-recovery)
+for what to do when startup remains unsettled.
 
 ## Hierarchical shutdown
 

@@ -414,7 +414,7 @@ mock.module("@earendil-works/pi-coding-agent", {
             session.id === id &&
             session.cwd === cwd &&
             (session.sessionDir === undefined || session.sessionDir === sessionDir),
-        )?.path,
+        )?.path ?? nativeSessionManager.findById(cwd, id, sessionDir),
       listAll: async () =>
         [...nativeSessions.values()].map((session) => ({
           id: session.id,
@@ -428,6 +428,7 @@ mock.module("@earendil-works/pi-coding-agent", {
             item.path === path ||
             (realFs.existsSync(item.path) && realFs.realpathSync(item.path) === path),
         );
+        if (!session && realFs.existsSync(path)) return nativeSessionManager.open(path);
         return {
           getSessionId: () => session?.id ?? DEFAULT_PI_SESSION_ID,
           getSessionFile: () => session?.path,

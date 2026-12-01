@@ -11,13 +11,9 @@ import { ProcessLockOccupiedError } from "./lock.ts";
 import {
   claimManagerLease,
   claimManagerStartupLock,
-  consumeManagerStartIntent,
-  getManagerStartIntent,
   readManagerRecoveryReference,
   removeManagerRecoveryReference,
-  removeManagerStartIntent,
   writeManagerRecoveryReference,
-  writeManagerStartIntent,
   type ManagerDescriptor,
   supervisionRuntime,
 } from "./supervision.ts";
@@ -77,41 +73,6 @@ test("recovery removal compares the repository and both parts of exact Pi identi
     () => writeManagerRecoveryReference(runtime, reference),
     /invalid Manager recovery reference/i,
   );
-});
-
-test("startup intents are exact, one-shot, and reject invalid or expired state", (t) => {
-  const runtime = setup(t);
-  const intent = {
-    version: 1 as const,
-    sessionId: randomUUID(),
-    canonicalRepoKey: join(runtime.root, ".git"),
-    checkoutPath: runtime.root,
-    workspaceId: "workspace",
-    paneId: "pane",
-    createdAt: Date.now(),
-  };
-  writeManagerStartIntent(runtime, intent);
-  assert.throws(() => writeManagerStartIntent(runtime, intent), /already exists/);
-  assert.equal(getManagerStartIntent(runtime, randomUUID()), undefined);
-  assert.throws(
-    () => consumeManagerStartIntent(runtime, { ...intent, paneId: "other" }),
-    /changed/,
-  );
-  assert.deepEqual(getManagerStartIntent(runtime, intent.sessionId), intent);
-  consumeManagerStartIntent(runtime, intent);
-  assert.equal(getManagerStartIntent(runtime, intent.sessionId), undefined);
-  assert.throws(() => consumeManagerStartIntent(runtime, intent), /changed/);
-  assert.equal(removeManagerStartIntent(runtime, intent.sessionId), false);
-
-  writeManagerStartIntent(runtime, intent);
-  const key = createHash("sha256").update(intent.sessionId).digest("hex");
-  const record = join(runtime.root, "manager-start-intents", key + ".json");
-  writeFileSync(record, JSON.stringify({ ...intent, createdAt: 0 }));
-  assert.throws(() => consumeManagerStartIntent(runtime, intent), /expired/);
-  assert.equal(removeManagerStartIntent(runtime, intent.sessionId), true);
-  writeManagerStartIntent(runtime, intent);
-  writeFileSync(record, "{broken");
-  assert.throws(() => getManagerStartIntent(runtime, intent.sessionId), SyntaxError);
 });
 
 test("the Chief startup mutex does not hold the Manager supervision lease", (t) => {

@@ -48,8 +48,8 @@ import {
   readProjectAssignment,
   readManagerDescriptor,
   readManagerRecoveryReference,
-  getManagerStartIntent,
-  writeManagerStartIntent,
+  readCoordinatorStartAttempt,
+  writeCoordinatorStartAttempt,
   writeManagerRecoveryReference,
   peerLeadLockPath,
   peerRuntime,
@@ -1042,8 +1042,8 @@ test("unverifiable exact assignment initialization never persists ordinary ident
   await pi.events.get("session_start")![0](undefined, context);
   assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
   assert.equal(
-    readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation?.kind,
-    "model_restore",
+    readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation,
+    undefined,
   );
   assert.equal(
     pi.pi.getActiveTools().includes("delegate_agent"),
@@ -5047,10 +5047,12 @@ for (const scenario of [
   "Manager recovery intent restores under held admission",
   "Manager recovery intent rejects wrong placement under held admission",
   "Manager recovery intent rejects a replaced admission claim",
-  "fresh Manager startup consumes the exact intent and publishes recovery",
+  "fresh Manager startup claims the exact attempt and publishes recovery",
   "foreign Manager startup intent blocks optional activation",
   "Manager startup rejects Herdr reporting a different session path",
   "Manager startup with failed recovery persistence releases authority",
+  "Manager recovery intent rejects a mismatched model",
+  "Manager recovery intent rejects a mismatched configuration",
 ] as const)
   test(scenario, async (t) => {
     const recovery = scenario.startsWith("Manager recovery intent");
@@ -5059,6 +5061,11 @@ for (const scenario of [
     const restored = manualRestore || recovery;
     const foreign = scenario.startsWith("foreign");
     const failed = scenario.includes("failed recovery");
+    const badModel = scenario.includes("mismatched model");
+    const badConfiguration = scenario.includes("mismatched configuration");
+    const launchEnv = "PI_HERDSMAN_COORDINATOR_LAUNCH_ID";
+    const launchId = randomUUID();
+    const wrongPlacement = scenario.includes("wrong placement");
     const wrongSession = scenario.includes("different session path");
     let reportedSessionPath: string | undefined;
     setLeadEnvironment();
@@ -5111,6 +5118,7 @@ for (const scenario of [
           return respond({
             source: {
               source_workspace_id: WORKSPACE,
+              source_checkout_path: checkout,
               repo_key: repo,
               repo_name: "project",
             },
@@ -5128,6 +5136,8 @@ for (const scenario of [
           return respond({ agents: reportedSessionPath ? [agent] : [] });
         if (command === "herdr" && args[0] === "agent" && args[1] === "get")
           return respond({ agent: reportedSessionPath ? agent : undefined });
+        if (command === "herdr" && args[0] === "pane" && args[1] === "get")
+          return respond({ pane: { ...agent, cwd: checkout, terminal_id: "manager-terminal" } });
         if (command === "herdr" && isApiSnapshot(args))
           return respond({
             snapshot: { agents: [], panes: [], workspaces: [] },
@@ -5155,23 +5165,33 @@ for (const scenario of [
       const runtime = supervisionRuntime();
       const admission = manualRestore ? undefined : acquireCoordinatorAdmission();
       t.after(() => admission?.release());
-      const intent = {
-        version: 1 as const,
+      const attempt = admission && {
+        version: 2 as const,
+        phase: "pending" as const,
+        role: "manager" as const,
         sessionId,
+        sessionFile,
+        launchId,
         canonicalRepoKey: repo,
         checkoutPath: context.cwd,
         workspaceId: WORKSPACE,
-        paneId: foreign || scenario.includes("wrong placement") ? "other-pane" : "manager-pane",
+        paneId: wrongPlacement ? "other-pane" : "manager-pane",
+        tabId: "manager-tab",
+        terminalId: "manager-terminal",
         createdAt: Date.now(),
-        admission: admission?.claim,
-        ...(recovery
-          ? {
-              role: "manager" as const,
-              tabId: "manager-tab",
-              recoverySessionFile: sessionFile,
-            }
-          : {}),
+        admission: admission.claim,
+        ...(recovery ? { recoverySessionFile: sessionFile } : {}),
       };
+      if (attempt) {
+        process.env[launchEnv] = foreign ? randomUUID() : launchId;
+        process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = badConfiguration
+          ? "0".repeat(64)
+          : coordinatorLaunchConfiguration(resolveDefinition("manager", "manager"), checkout);
+        if (badModel) {
+          pi.entries.push({ type: "model_change", provider: "test-provider", modelId: "saved" });
+          context.model = { provider: "test-provider", id: "fallback" };
+        }
+      }
       if (scenario.includes("replaced admission")) {
         admission!.release();
         const replacement = acquireCoordinatorAdmission();
@@ -5190,7 +5210,7 @@ for (const scenario of [
         mkdirSync(directory, { recursive: true });
         writeFileSync(join(directory, key + ".json"), "{}");
       }
-      if (!manualRestore) writeManagerStartIntent(runtime, intent);
+      if (attempt) writeCoordinatorStartAttempt(runtime, attempt);
       await pi.events.get("session_start")![0]({ reason: "startup" }, context);
       assert.equal(readManagerDescriptor(runtime, repo), undefined);
       assert.equal(pi.pi.getActiveTools().includes("delegate_work"), false);
@@ -5198,19 +5218,31 @@ for (const scenario of [
         readLeadRoleState(pi.entries, sessionId)?.role,
         restored ? "manager" : undefined,
       );
-      assert.deepEqual(
-        getManagerStartIntent(runtime, sessionId),
-        manualRestore ? undefined : intent,
-      );
+      assert.deepEqual(readCoordinatorStartAttempt(runtime, sessionId), attempt);
       // With explicit CLI extension ordering, Herdr reports the Pi path in a later session_start handler.
       reportedSessionPath = wrongSession ? join(checkout, "other.jsonl") : sessionFile;
       if (wrongSession)
         writeManagerRoleFixture(reportedSessionPath, context.cwd, sessionId, pi.entries);
       await invokeEventHandlers(pi, "resources_discover")({}, context);
-      assert.deepEqual(
-        getManagerStartIntent(runtime, sessionId),
-        rejectedRecovery || foreign || wrongSession ? intent : undefined,
+      const outcome = readCoordinatorStartAttempt(runtime, sessionId);
+      assert.equal(
+        outcome?.phase,
+        manualRestore
+          ? undefined
+          : foreign || wrongSession || wrongPlacement
+            ? "pending"
+            : rejectedRecovery || failed
+              ? "failed"
+              : "claimed",
+        JSON.stringify(pi.entries),
       );
+      const attestation = readLeadCoordinationState(runtime, sessionId)?.startupAttestation;
+      assert.equal(attestation?.launchId, outcome?.phase === "claimed" ? launchId : undefined);
+      if (outcome?.phase === "failed")
+        assert.equal(
+          outcome.failure.stage,
+          badModel ? "model_restore" : badConfiguration ? "execution" : "role",
+        );
       if (rejectedRecovery) {
         assert.equal(pi.pi.getActiveTools().includes("delegate_work"), false);
         assert.equal(readManagerDescriptor(runtime, repo), undefined);
@@ -5284,6 +5316,8 @@ for (const scenario of [
       assert.equal(readManagerRecoveryReference(runtime, repo)?.piSessionFile, sessionFile);
     } finally {
       await pi.events.get("session_shutdown")?.[0]();
+      delete process.env[launchEnv];
+      delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
       updateConfig("autoActivateManager", undefined);
       delete process.env.HERDR_SOCKET_PATH;
       delete process.env.HERDR_TAB_ID;
@@ -6358,7 +6392,6 @@ test("a named ordinary Lead can enter, restore and leave default Manager mode", 
   const harness = managerBootstrapHarness(cwd);
   updateConfig("autoActivateManager", false);
   t.after(async () => {
-    delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
     updateConfig("autoActivateManager", undefined);
     await harness.cleanup();
   });
@@ -6408,7 +6441,6 @@ test("a named ordinary Lead can enter, restore and leave default Manager mode", 
   await assertLeadProfile();
   await harness.pi.commandOptions.get("manager")!.handler("", harness.context);
 
-  const expected = coordinatorLaunchConfiguration(resolveDefinition("manager", "manager"), cwd);
   const sessionFile = join(cwd, "manager.jsonl");
   writeFileSync(
     sessionFile,
@@ -6435,40 +6467,10 @@ test("a named ordinary Lead can enter, restore and leave default Manager mode", 
       .join("\n") + "\n",
   );
   harness.context.sessionManager.getSessionFile = () => sessionFile;
-  harness.pi.entries.push({
-    type: "model_change",
-    provider: "test-provider",
-    modelId: "saved",
-  });
-  process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = expected;
-  harness.context.model = { provider: "test-provider", id: "fallback" };
-  await assert.rejects(start(), /saved model test-provider\/saved was not restored/);
-  assert.equal(
-    readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation,
-    undefined,
-  );
-
-  process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = expected;
-  harness.context.model = { provider: "test-provider", id: "saved" };
   await start();
-  assert.equal(
-    readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation
-      ?.launchConfiguration,
-    expected,
-  );
-
-  const managers = join(cwd, ".pi", "coordinators", "managers");
-  mkdirSync(managers, { recursive: true });
-  writeFileSync(
-    join(managers, "manager.md"),
-    "---\nname: manager\nmodel: different/model\n---\nProject Manager",
-  );
-  process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = expected;
-  await assert.rejects(start(), /differs from the effective definition/);
-  assert.equal(
-    readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation,
-    undefined,
-  );
+  const state = readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID);
+  assert.equal(state?.role, "manager");
+  assert.equal(state?.startupAttestation, undefined);
 });
 
 test("Manager activation rejects identity changes during repository discovery", async (t) => {
@@ -12567,6 +12569,94 @@ test("peer delivery revalidates queued sender assignment context", async (t) => 
   }
 });
 
+test("ordinary startup failures keep queued peer mail gated", async (t) => {
+  for (const failure of ["preparation", "tool reconciliation"]) {
+    await t.test(failure, async (t) => {
+      setLeadEnvironment();
+      process.env.HERDR_SOCKET_PATH = join(tmpdir(), `peer-startup-${randomUUID()}.sock`);
+      process.env.HERDR_PANE_ID = "startup-pane";
+      process.env.HERDR_TAB_ID = "startup-tab";
+      process.env.HERDR_WORKSPACE_ID = WORKSPACE;
+      const runtime = peerRuntime();
+      const recipientId = randomUUID();
+      const receiver = fakeChiefPi({ exec: peerTopologyExec, persistMessages: true });
+      const context = fakeContext(receiver.entries);
+      // Exercise recipient fan-in directly without waiting for the poll.
+      context.isIdle = () => false;
+      context.sessionManager.getSessionId = () => recipientId;
+      const record = {
+        version: 2 as const,
+        build: HERDSMAN_BUILD,
+        id: randomUUID(),
+        leaseId: randomUUID(),
+        kind: "peer_message" as const,
+        fromSessionId: randomUUID(),
+        toSessionId: recipientId,
+        leadSessionId: recipientId,
+        peerSource: { role: "lead" as const, remoteOrdinary: true as const },
+        text: "mail queued before startup",
+        createdAt: Date.now(),
+      };
+      const path = coordinationMessagePath(runtime, recipientId, record.id);
+      afterTestCleanup(
+        t,
+        () => receiver.events.get("session_shutdown")?.[0](undefined, context),
+        () => {
+          if (existsSync(path)) removeChiefMessage(runtime, recipientId, record.id, record);
+        },
+        () => {
+          delete process.env.HERDR_SOCKET_PATH;
+          delete process.env.HERDR_PANE_ID;
+          delete process.env.HERDR_TAB_ID;
+          delete process.env.HERDR_WORKSPACE_ID;
+          setLeadEnvironment();
+        },
+      );
+      const error = new Error(failure);
+      let prepared = false;
+      let failed = false;
+      const appendEntry = receiver.pi.appendEntry.bind(receiver.pi);
+      receiver.pi.appendEntry = (type, data) => {
+        if (type === "pi-herdsman-lead-execution") {
+          if (failure === "preparation") throw error;
+          prepared = true;
+        }
+        appendEntry(type, data);
+      };
+      const setActiveTools = receiver.pi.setActiveTools.bind(receiver.pi);
+      receiver.pi.setActiveTools = (tools) => {
+        if (prepared && !failed) {
+          failed = true;
+          throw error;
+        }
+        setActiveTools(tools);
+      };
+      registerExtension!(receiver.pi as never);
+      writeCoordinationMessageRaw(record, runtime);
+      const startup = Promise.resolve(receiver.events.get("session_start")![0](undefined, context));
+      if (failure === "preparation") await assert.rejects(startup, error);
+      else {
+        await startup;
+        assert.ok(failed, "startup reached final tool reconciliation");
+      }
+      assert.equal(readPeerLeadRecord(runtime, recipientId)?.piSessionId, recipientId);
+      assert.equal(existsSync(path), true);
+      await invokeEventHandlers(receiver, "before_agent_start")(
+        { systemPrompt: "base", systemPromptOptions: { sections: {}, contextFiles: [] } },
+        context,
+      );
+      assert.equal(existsSync(path), true, "fan-in leaves the message queued");
+      assert.equal(
+        hasPeerDeliveryReceipt(runtime, recipientId, record.id, coordinationMessageDigest(record)),
+        false,
+      );
+      assert.ok(
+        !receiver.sentMessageCalls.some(({ message }: any) => message?.details?.id === record.id),
+      );
+    });
+  }
+});
+
 test("remote ordinary-Lead inbox delivery is role-authorized and still requires an ordinary recipient", async (t) => {
   setLeadEnvironment();
   const socket = join(tmpdir(), `remote-lead-inbox-${randomUUID()}.sock`);
@@ -14641,7 +14731,7 @@ test("Chief targeted shutdown excludes an unrelated orphan assignment but blocks
     identity: async () => ({ role: "chief", session: "chief", generation: "chief-instance" }),
     assertChief: async () => {},
     admission: () => ({ release() {} }),
-    startupIntents: () => ({ complete: true, intents: [] }),
+    startupAttempts: () => ({ complete: true, attempts: [] }),
     managerLaunches: () => ({ complete: true, sessions: [] }),
     resolveTarget: () => ({ role: "manager", sessionId: manager.piSessionId }),
     project: () => ({
@@ -21960,7 +22050,6 @@ test("session-start roster uses current delegation policy and ignores superseded
       }),
       reconcileRoleTools() {},
       activeManager: () => managerActive,
-      coordinatorStartIntent: () => undefined,
       canRestoreChiefState: () => false,
       resolveControllerRole: async () => undefined,
       finalizeOptionalManagerStartup() {},
@@ -22059,131 +22148,6 @@ test("session-start roster uses current delegation policy and ignores superseded
     "unverified-root",
     "restored-manager-session",
   ]);
-});
-
-test("managed model-restore attestation survives Lead identity restoration and later writes", async () => {
-  const { createLeadSessionStartRuntime } = await import("./lead-runtime.ts");
-  const sessionId = "managed-session";
-  let instanceId = "initial-instance";
-  let startupAttestation:
-    | { kind: "model_restore"; assignmentId: string; generation: string }
-    | undefined;
-  let finalState: Record<string, unknown> = {};
-  const persistCoordinatorState = (attestation = startupAttestation) => {
-    finalState = {
-      instanceId,
-      ...(attestation?.assignmentId === sessionId && attestation.generation === instanceId
-        ? { startupAttestation: attestation }
-        : {}),
-    };
-  };
-  const host = {
-    diagnostic() {},
-    controller: {
-      abortSession() {},
-      clearPendingStarts() {},
-      beginSession: () => new AbortController().signal,
-      sessionStart() {},
-      recoverRuntimes: async () => undefined,
-      startHealthScanner() {},
-    },
-    leadInboxRuntime: { beginSession() {}, start() {} },
-    leadStatusRuntime: {
-      prepareSession() {},
-      prime() {},
-      setSnapshot() {},
-      start() {},
-      requestRefresh() {},
-    },
-    isRoot: () => true,
-    isManagedAgent: () => false,
-    clearLeadExecution() {},
-    setLeadExecutionPending() {},
-    hasLeadExecutionState: () => false,
-    clearDefinitionRoster() {},
-    clearChiefStartPreflight() {},
-    initializeSessionKind: async () => undefined,
-    verifyManagedLeadModelRestoration: async () => {
-      startupAttestation = {
-        kind: "model_restore",
-        assignmentId: sessionId,
-        generation: instanceId,
-      };
-      persistCoordinatorState(startupAttestation);
-    },
-    roleTransitions: {
-      beginSessionRole: () => ({
-        previousChiefMode: "inactive",
-        previousControllerRole: "lead",
-      }),
-      reconcileRoleTools() {},
-      canRestoreChiefState: () => true,
-      restoreChiefState() {
-        instanceId = "restored-instance";
-        persistCoordinatorState();
-        return true;
-      },
-      resolveControllerRole: async () => undefined,
-      finalizeOptionalManagerStartup() {
-        persistCoordinatorState();
-      },
-      activeManager: () => false,
-      coordinatorStartIntent: () => undefined,
-      shouldRestoreChief: () => false,
-      chiefModeActive: () => false,
-      chiefModeInactive: () => true,
-      canStartChiefInbox: () => false,
-      mayPublishLeadPresence: () => false,
-      currentRoleGeneration: () => 0,
-    },
-    sessionLeadRoleState: () => undefined,
-    normalizeBaseTools: (tools: string[]) => tools,
-    normalizeLeadTools: (tools: string[]) => tools,
-    setLeadTools() {},
-    activeTools: () => [],
-    failClosedRole: async (_ctx: unknown, error: unknown) => {
-      throw error;
-    },
-    publishLeadRole() {
-      persistCoordinatorState();
-    },
-    activateChief: async () => "",
-    restoreLeadExecution: async () => undefined,
-    enterSuspended() {},
-    enterLead() {},
-    scheduleCoordinatorPresence: async () => undefined,
-    herdRun: { restoreSession() {}, finishIfIdle() {} },
-    discoverSessionDefinitions: async () => ({
-      definitions: [],
-      roleDefinitions: [],
-      projectTrusted: true,
-    }),
-    prepareLeadExecution: async () => undefined,
-    queueLeadPresentation() {},
-    setOwnTools() {},
-    initialStatusBreadcrumb: () => [],
-    ownToolsSnapshot: () => ({}),
-    startSupervisionUI() {},
-    visibleAgentCapabilities: async () => [],
-    setDefinitionRoster() {},
-    appendRoleError() {},
-    appendDefinitionError() {},
-    autoActivateManager: () => true,
-  } as any;
-  const ctx = fakeContext() as any;
-  ctx.sessionManager = {
-    ...ctx.sessionManager,
-    getSessionId: () => sessionId,
-  };
-
-  await createLeadSessionStartRuntime(host).sessionStart(ctx);
-
-  assert.equal(finalState.instanceId, "restored-instance");
-  assert.deepEqual(finalState.startupAttestation, {
-    kind: "model_restore",
-    assignmentId: sessionId,
-    generation: "restored-instance",
-  });
 });
 
 test("TUI status refresh consumes the coherent Herdr session snapshot", async (t) => {

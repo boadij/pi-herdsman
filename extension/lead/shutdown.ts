@@ -4,7 +4,8 @@ import type { registerLeadRuntime } from "../lead-runtime.ts";
 import type { acquireCoordinatorAdmission } from "../lock.ts";
 import type {
   IncompatibleStaff,
-  listCoordinatorStartIntents,
+  listCoordinatorStartAttempts,
+  CoordinatorStartAttempt,
   ManagerDescriptor,
   ManagerLease,
   ProjectAssignment,
@@ -53,7 +54,20 @@ type Host = {
   identity(ctx: ExtensionContext): Promise<Identity>;
   assertChief(ctx: ExtensionContext): Promise<void>;
   admission(): Admission;
-  startupIntents(): ReturnType<typeof listCoordinatorStartIntents>;
+  startupAttempts(): ReturnType<typeof listCoordinatorStartAttempts>;
+  reconcileReadyAttempt?(
+    ctx: ExtensionContext,
+    attempt: CoordinatorStartAttempt,
+    target: CoordinatorStopTarget,
+    settle: boolean,
+    revalidate?: () => Promise<unknown>,
+  ): Promise<boolean>;
+  reconcileReadyManagerLaunch?(
+    ctx: ExtensionContext,
+    target: CoordinatorStopTarget,
+    settle: boolean,
+    revalidate?: () => Promise<unknown>,
+  ): Promise<boolean>;
   managerLaunches(): { complete: boolean; sessions: Iterable<string> };
   projectGroup(ctx: ExtensionContext, workspace: string): Promise<WorktreeGroupScope>;
   resolveTarget(ctx: ExtensionContext, target: string): { role: string; sessionId: string };
@@ -146,11 +160,16 @@ export function createHierarchyShutdown(host: Host) {
     return identity;
   };
 
-  const inventory = async (ctx: ExtensionContext, identity: Identity) => {
+  const inventory = async (
+    ctx: ExtensionContext,
+    identity: Identity,
+    revalidate?: () => Promise<unknown>,
+  ) => {
+    const settle = revalidate !== undefined;
     const unresolved: ShutdownIssue[] = [];
     if (identity.role === "lead") return { reports: [] as Staff[], unresolved };
-    const intents = host.startupIntents();
-    if (!intents.complete) throw new Error("Coordinator startup-intent observation is incomplete");
+    const intents = host.startupAttempts();
+    if (!intents.complete) throw new Error("Coordinator startup-attempt observation is incomplete");
     const group = identity.manager
       ? await host.projectGroup(ctx, identity.manager.workspaceId)
       : undefined;
@@ -160,7 +179,53 @@ export function createHierarchyShutdown(host: Host) {
         group.primaryWorkspaceId !== identity.manager.workspaceId)
     )
       throw new Error("Manager workspace is not the assigned project");
-    for (const intent of intents.intents) {
+    const incompatible: IncompatibleStaff[] = [];
+    const reports = await host.reports(ctx, undefined, undefined, incompatible, {
+      group,
+      shutdown: unresolved,
+    });
+    const candidates: Array<{ role: "lead" | "manager"; session: string; report: Candidate }> = [];
+    for (const report of reports) {
+      if (report.role === "lead") candidates.push({ role: "lead", session: report.lead, report });
+      else {
+        candidates.push({ role: "manager", session: report.session, report });
+        for (const lead of report.leads ?? [])
+          candidates.push({ role: "lead", session: lead.session, report: lead });
+      }
+    }
+    const readyManagerLaunches = new Set<string>();
+    if (identity.role === "chief") {
+      const launches = host.managerLaunches();
+      if (!launches.complete)
+        unresolved.push({
+          role: "manager",
+          session: "unknown",
+          reason: "Unsettled Manager launches could not be fully verified",
+        });
+      for (const session of launches.sessions) {
+        const matching = candidates.filter(
+          (item) => item.role === "manager" && item.session === session,
+        );
+        if (
+          matching.length === 1 &&
+          (await host.reconcileReadyManagerLaunch?.(
+            ctx,
+            exactTarget("manager", session, matching[0]!.report),
+            settle,
+            revalidate,
+          ))
+        ) {
+          readyManagerLaunches.add(session);
+        } else {
+          unresolved.push({
+            role: "manager",
+            session,
+            reason: "An exact Manager start or recovery remains unsettled",
+          });
+        }
+      }
+    }
+    for (const intent of intents.attempts) {
       if (group) {
         const repo = intent.assignmentRepoKey ?? intent.canonicalRepoKey;
         if (
@@ -171,34 +236,42 @@ export function createHierarchyShutdown(host: Host) {
         )
           continue;
         // Manager starts cannot themselves be subordinate Leads.
-        if ((intent.role ?? "manager") === "manager") continue;
+        if (intent.role === "manager") continue;
       }
+      if (
+        intent.role === "manager" &&
+        (readyManagerLaunches.has(intent.sessionId) ||
+          unresolved.some(
+            (issue) => issue.role === "manager" && issue.session === intent.sessionId,
+          ))
+      )
+        continue;
+      const matching = candidates.filter(
+        ({ role, session, report }) =>
+          session === intent.sessionId &&
+          role === (intent.role === "manager" ? "manager" : "lead") &&
+          report.workspaceId === intent.workspaceId &&
+          report.paneId === intent.paneId &&
+          report.tabId === intent.tabId,
+      );
+      if (
+        matching.length === 1 &&
+        intent.phase === "claimed" &&
+        (await host.reconcileReadyAttempt?.(
+          ctx,
+          intent,
+          exactTarget(matching[0]!.role, intent.sessionId, matching[0]!.report),
+          settle,
+          revalidate,
+        ))
+      )
+        continue;
       unresolved.push({
-        role: intent.role ?? "manager",
+        role: intent.role,
         session: intent.sessionId,
         reason: `Coordinator startup remains unsettled for ${intent.workspaceId}/${intent.paneId}`,
       });
     }
-    if (identity.role === "chief") {
-      const launches = host.managerLaunches();
-      if (!launches.complete)
-        unresolved.push({
-          role: "manager",
-          session: "unknown",
-          reason: "Unsettled Manager launches could not be fully verified",
-        });
-      for (const session of launches.sessions)
-        unresolved.push({
-          role: "manager",
-          session,
-          reason: "An exact Manager start or recovery remains unsettled",
-        });
-    }
-    const incompatible: IncompatibleStaff[] = [];
-    const reports = await host.reports(ctx, undefined, undefined, incompatible, {
-      group,
-      shutdown: unresolved,
-    });
     for (const item of incompatible)
       unresolved.push({
         role: item.role,
@@ -374,7 +447,7 @@ export function createHierarchyShutdown(host: Host) {
       }
       if (identity.role !== "lead") admission = host.admission();
       await verify();
-      const initial = await inventory(ctx, identity);
+      const initial = await inventory(ctx, identity, verify);
       if (initial.unresolved.length) {
         remaining.push(...initial.unresolved);
         return incomplete("Supervision discovery is incomplete; no descendant was stopped");

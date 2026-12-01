@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
 import { test, type TestContext } from "node:test";
@@ -200,6 +200,8 @@ const {
   COORDINATION_MESSAGE_MAX_BYTES,
   writeLeadCoordinationState: writeLeadCoordinationStateRaw,
   readLeadCoordinationState,
+  readCoordinatorStartAttempt,
+  claimCoordinatorStartAttempt,
   drainCoordinationInbox,
 } = await import("./supervision.ts");
 const claimChiefLease = (identity: any) =>
@@ -3286,8 +3288,11 @@ for (const scenario of [
         const diagnosticEvents = diagnosticOutput
           .filter((line) => line.startsWith("[pi-herdsman-manager-diagnostic] "))
           .map((line) => JSON.parse(line.slice("[pi-herdsman-manager-diagnostic] ".length)));
+        // The first completion can describe the blocked startup drain, not the later delivery.
         assert.deepEqual(
-          diagnosticEvents.map(({ event }) => event),
+          diagnosticEvents
+            .map(({ event }) => event)
+            .filter((event) => event !== "inbox_drain_complete"),
           [
             "session_start_reached",
             "initial_inbox_drain_start",
@@ -3303,9 +3308,9 @@ for (const scenario of [
             "project_assignment_authorization",
             "project_assignment_send",
             "inbox_peer_presence",
-            "inbox_drain_complete",
           ],
         );
+        assert.ok(diagnosticEvents.some(({ event }) => event === "inbox_drain_complete"));
         const authorization = diagnosticEvents.find(
           ({ event }) => event === "project_assignment_authorization",
         );
@@ -3597,14 +3602,12 @@ async function runManagerStartupScenario(
     | "delayed-herdr-session"
     | "conflict"
     | "managed-agent"
-    | "unmaterialized-path"
-    | "identity-manager-lost-timeout"
-    | "identity-manager-lost-success"
-    | "identity-timeout"
-    | "identity-zero-byte-timeout"
-    | "identity-unproven"
-    | "identity-mismatch"
-    | "identity-cleanup-mismatch"
+    | "reported-session-path"
+    | "identity-manager-lost"
+    | "identity-unclaimed"
+    | "identity-stale-attestation"
+    | "identity-replaced-terminal"
+    | "identity-mismatched-path"
     | "identity-ambiguity"
     | "mismatched-session"
     | "recovery"
@@ -3675,7 +3678,7 @@ async function runManagerStartupScenario(
     updateConfig("inlineAttachmentLimitBytes", limits.inlineAttachmentLimitBytes);
   if (limits?.mailboxPayloadLimitBytes !== undefined)
     updateConfig("mailboxPayloadLimitBytes", limits.mailboxPayloadLimitBytes);
-  const prospective = mode === "unmaterialized-path" || mode.startsWith("identity-");
+  const pathIdentity = mode === "reported-session-path" || mode === "identity-mismatched-path";
   process.env.HERDR_PANE_ID = "root-pane";
   process.env.HERDR_TAB_ID = "root-tab";
   process.env.HERDR_SOCKET_PATH = join(tmpdir(), `delegate-fresh-${randomUUID()}.sock`);
@@ -3687,7 +3690,7 @@ async function runManagerStartupScenario(
   const repoKey = realFs.mkdtempSync(join(tmpdir(), "herdsman-repo-key-"));
   const reconciliationId = randomUUID();
   const reconciliationFile = join(repoKey, "reconciliation.jsonl");
-  const childSessionPath = join(tmpdir(), `lead-${randomUUID()}.jsonl`);
+  let childSessionPath = join(tmpdir(), `lead-${randomUUID()}.jsonl`);
   const contextCwdObservationStart = projectContextCwds.length;
   const existingGitWorktree = join(tmpdir(), `git-worktree-${randomUUID()}`);
   const survivingGitWorktree = join(tmpdir(), `git-worktree-survivor-${randomUUID()}`);
@@ -3721,23 +3724,22 @@ async function runManagerStartupScenario(
       "close-tree-failure",
     ].includes(mode);
   let startupObservations = 0;
-  let identityObservations = 0;
-  let cleanupOwnershipObservations = 0;
   let ownedTree: ManagedAgentState[] = [];
   const closedTreePanes = new Set<string>();
   const closeOrder: string[] = [];
   let leadStopAttempts = 0;
-  let emptySessionStat: ReturnType<typeof realFs.statSync> | undefined;
-  let identityPolled: () => void = () => {};
-  const identityPoll = new Promise<void>((resolve) => {
-    identityPolled = resolve;
-  });
   const originalNow = Date.now;
+  const reportsChildPath = pathIdentity || mode === "active-live";
   const childIdentity = () => ({
     source: "herdr:pi",
     agent: "pi",
-    kind: prospective ? "path" : "id",
-    value: prospective ? childSessionPath : childSession,
+    kind: reportsChildPath ? "path" : "id",
+    value:
+      mode === "identity-mismatched-path"
+        ? untouchedOccupantPath
+        : reportsChildPath
+          ? childSessionPath
+          : childSession,
   });
   let createCalls = 0;
   let openCalls = 0;
@@ -3775,7 +3777,7 @@ async function runManagerStartupScenario(
       workspaceId: observedLeadWorkspace(),
       paneId: "child-pane",
       tabId: "child-tab",
-      ...(prospective ? { expectedSessionPath: childSessionPath } : {}),
+      ...(pathIdentity ? { expectedSessionPath: childSessionPath } : {}),
       claim: lease.claim,
       updatedAt: Date.now(),
     });
@@ -4140,10 +4142,7 @@ async function runManagerStartupScenario(
         });
       return respond({
         pane: {
-          pane_id:
-            mode === "identity-unproven" && identityObservations
-              ? "replacement-pane"
-              : "child-pane",
+          pane_id: "child-pane",
           workspace_id: childWorkspace,
           tab_id: "child-tab",
           terminal_id: "child-terminal",
@@ -4156,7 +4155,7 @@ async function runManagerStartupScenario(
             "close-tree-failure",
             "unassigned-close",
           ].includes(mode) ||
-            prospective) &&
+            pathIdentity) &&
           started
             ? {
                 agent_session: childIdentity(),
@@ -4216,7 +4215,7 @@ async function runManagerStartupScenario(
               "close-tree-failure",
               "unassigned-close",
             ].includes(mode) ||
-              prospective)
+              pathIdentity)
               ? 44
               : 33,
           foreground_processes: [
@@ -4277,7 +4276,7 @@ async function runManagerStartupScenario(
       )
         assert.deepEqual(args, ["agent", "send-keys", "child-pane", "ctrl+c", "ctrl+d"]);
       if (mode === "close-failure") throw new Error("stop refused");
-      publishChildPresence(staleId);
+      publishChildPresence(mode === "reported-session-path" ? childSession : staleId);
       if (mode === "close-tree") {
         assert.equal(
           closedTreePanes.size,
@@ -4340,30 +4339,30 @@ async function runManagerStartupScenario(
         assert.match(starting.text, /\nTask:\ndeliver the fresh assignment/);
       }
       childSession = starting.id;
-      if (mode === "success") {
-        writeFileSync(
-          childSessionPath,
-          JSON.stringify({ type: "session", id: childSession, cwd: childPath }),
-        );
-        nativeSessions.set(childSession, {
-          id: childSession,
-          path: childSessionPath,
-          cwd: childPath,
-          entries: [],
-        });
+      assert.equal(args.includes("--session-id"), false);
+      assert.ok(args.includes("--session"));
+      childSessionPath = args[args.indexOf("--session") + 1]!;
+      assert.equal(childSessionPath, starting.piSessionFile);
+      assert.equal(SessionManager.open(childSessionPath).getSessionId(), starting.id);
+      const attempt = readCoordinatorStartAttempt(supervisionRuntime(), starting.id);
+      assert.ok(attempt?.phase === "pending");
+      assert.equal(attempt.sessionFile, childSessionPath);
+      if (!historical)
+        assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
+      if (mode !== "identity-unclaimed")
+        claimCoordinatorStartAttempt(supervisionRuntime(), attempt);
+      if (mode === "identity-mismatched-path") {
+        const header = SessionManager.open(childSessionPath).getHeader();
+        assert.ok(header);
+        realFs.writeFileSync(untouchedOccupantPath, JSON.stringify(header) + "\n");
       }
-      assert.equal(args[args.indexOf("--session-id") + 1], starting.id);
-      assert.deepEqual(args.slice(args.indexOf("--session-id"), args.indexOf("--session-id") + 2), [
-        "--session-id",
-        starting.id,
-      ]);
       assert.deepEqual(Object.keys(starting).sort(), [
         "branch",
         ...(starting.checkoutPath ? ["checkoutPath"] : []),
         ...(starting.currentEvidenceIds ? ["currentEvidenceIds"] : []),
         ...(!historical ? ["definition"] : []),
         "id",
-        ...(["active-missing", "active-missing-legacy"].includes(mode) ? ["piSessionFile"] : []),
+        "piSessionFile",
         "repoKey",
         ...(starting.requiredEvidence ? ["requiredEvidence"] : []),
         "text",
@@ -4386,6 +4385,17 @@ async function runManagerStartupScenario(
       const currentAssignment = listProjectAssignments(supervisionRuntime(), repoKey)[0];
       if (!childSession && currentAssignment) childSession = currentAssignment.id;
       if (started) startupObservations++;
+      if (mode.startsWith("identity-") && startupObservations === 2) {
+        assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
+        if (mode === "identity-manager-lost") {
+          const descriptorPath = managerDescriptorPath(
+            supervisionRuntime(),
+            realpathSync.native(repoKey),
+          );
+          realFs.unlinkSync(descriptorPath);
+          realFs.rmSync(descriptorPath + ".lock", { recursive: true });
+        }
+      }
       if (
         started &&
         startupObservations === 3 &&
@@ -4404,6 +4414,10 @@ async function runManagerStartupScenario(
             assignmentId: childSession,
             generation: instanceId,
             result: "verified",
+            launchId:
+              mode === "identity-stale-attestation"
+                ? randomUUID()
+                : readCoordinatorStartAttempt(supervisionRuntime(), childSession)?.launchId,
           },
         });
         publishChildPresence(childSession);
@@ -4428,6 +4442,13 @@ async function runManagerStartupScenario(
         const now = Date.now.bind(Date);
         Date.now = () => now() + 60_000;
       }
+      if (
+        startupObservations === 3 &&
+        ["identity-unclaimed", "identity-stale-attestation", "identity-replaced-terminal"].includes(
+          mode,
+        )
+      )
+        Date.now = () => originalNow() + 60_000;
       return respond({
         snapshot: {
           workspaces:
@@ -4448,6 +4469,10 @@ async function runManagerStartupScenario(
               ? [
                   {
                     pane_id: "child-pane",
+                    terminal_id:
+                      mode === "identity-replaced-terminal" && started
+                        ? "replacement-terminal"
+                        : "child-terminal",
                     workspace_id: childWorkspace,
                     tab_id: "child-tab",
                     cwd: childPath,
@@ -4500,30 +4525,18 @@ async function runManagerStartupScenario(
                     : []),
                 ]
               : started && startupObservations >= 2 && mode !== "missing-herdr-session"
-                ? [
-                    {
-                      agent_session:
-                        mode === "delayed-herdr-session" && startupObservations === 2
-                          ? undefined
-                          : prospective
-                            ? {
-                                source: "herdr:pi",
-                                agent: "pi",
-                                kind: "path",
-                                value: childSessionPath,
-                              }
-                            : {
-                                source: "herdr:pi",
-                                agent: "pi",
-                                kind: "id",
-                                value: mode === "mismatched-session" ? randomUUID() : childSession,
-                              },
-                      workspace_id: observedLeadWorkspace(),
-                      pane_id: "child-pane",
-                      tab_id: "child-tab",
-                      cwd: observedLeadCwd(),
-                    },
-                  ]
+                ? Array.from({ length: mode === "identity-ambiguity" ? 2 : 1 }, () => ({
+                    agent_session:
+                      mode === "delayed-herdr-session" && startupObservations === 2
+                        ? undefined
+                        : mode === "mismatched-session"
+                          ? { ...childIdentity(), value: unrelatedSession }
+                          : childIdentity(),
+                    workspace_id: observedLeadWorkspace(),
+                    pane_id: "child-pane",
+                    tab_id: "child-tab",
+                    cwd: observedLeadCwd(),
+                  }))
                 : []),
             ...ownedTree
               .filter((state) => !closedTreePanes.has(state.paneId))
@@ -4533,59 +4546,6 @@ async function runManagerStartupScenario(
       });
     }
     if (command === "herdr" && isAgentList(args)) {
-      const delivered =
-        childSession &&
-        listChiefMessagePaths(supervisionRuntime(), childSession).some(
-          (path) => readChiefMessage(path).kind === "project_assignment",
-        );
-      if (prospective && delivered && started) {
-        identityObservations++;
-        if (mode.startsWith("identity-manager-lost-") && identityObservations === 1) {
-          assert.equal(realFs.existsSync(childSessionPath), false);
-          const descriptorPath = managerDescriptorPath(
-            supervisionRuntime(),
-            realpathSync.native(repoKey),
-          );
-          realFs.unlinkSync(descriptorPath);
-          realFs.rmSync(`${descriptorPath}.lock`, { recursive: true });
-        }
-        if (mode === "unmaterialized-path" && identityObservations === 2) identityPolled();
-        if (mode === "identity-zero-byte-timeout" && identityObservations === 1) {
-          assert.equal(realFs.existsSync(childSessionPath), false);
-          realFs.writeFileSync(childSessionPath, "");
-          emptySessionStat = realFs.statSync(childSessionPath);
-        }
-        if (
-          [
-            "identity-timeout",
-            "identity-zero-byte-timeout",
-            "identity-unproven",
-            "identity-mismatch",
-            "identity-cleanup-mismatch",
-            "identity-manager-lost-timeout",
-          ].includes(mode)
-        )
-          Date.now = () => originalNow() + 60_000;
-        if (
-          mode === "identity-mismatch" ||
-          mode === "identity-ambiguity" ||
-          (mode === "identity-manager-lost-success" && identityObservations === 2)
-        ) {
-          realFs.writeFileSync(
-            childSessionPath,
-            JSON.stringify({
-              type: "session",
-              id: mode === "identity-mismatch" ? unrelatedSession : childSession,
-            }),
-          );
-          nativeSessions.set(childSession, {
-            id: mode === "identity-mismatch" ? unrelatedSession : childSession,
-            path: childSessionPath,
-            cwd: childPath,
-            entries: [],
-          });
-        }
-      }
       return respond({
         agents: [
           managerAgent,
@@ -4634,13 +4594,15 @@ async function runManagerStartupScenario(
             "unassigned-close",
           ].includes(mode) &&
             started)
-            ? Array.from({ length: mode === "identity-ambiguity" && delivered ? 2 : 1 }, () => ({
-                agent_session: childIdentity(),
-                workspace_id: observedLeadWorkspace(),
-                pane_id: "child-pane",
-                tab_id: "child-tab",
-                cwd: observedLeadCwd(),
-              }))
+            ? [
+                {
+                  agent_session: childIdentity(),
+                  workspace_id: observedLeadWorkspace(),
+                  pane_id: "child-pane",
+                  tab_id: "child-tab",
+                  cwd: observedLeadCwd(),
+                },
+              ]
             : []),
           ...ownedTree
             .filter((state) => !closedTreePanes.has(state.paneId))
@@ -4657,26 +4619,6 @@ async function runManagerStartupScenario(
             cwd: treeAgent.cwd,
           },
         });
-      if (
-        mode === "identity-cleanup-mismatch" &&
-        identityObservations &&
-        ++cleanupOwnershipObservations === 1
-      ) {
-        assert.equal(realFs.existsSync(childSessionPath), false);
-        realFs.writeFileSync(
-          childSessionPath,
-          JSON.stringify({
-            type: "session",
-            id: unrelatedSession,
-          }),
-        );
-        nativeSessions.set(childSession, {
-          id: unrelatedSession,
-          path: childSessionPath,
-          cwd: childPath,
-          entries: [],
-        });
-      }
       return respond({
         agent:
           args[2] === "lead" || args[2] === "child-pane"
@@ -5059,6 +5001,9 @@ async function runManagerStartupScenario(
           : {}),
         text: "  recover\n exact Lead  ",
         ...(mode === "active-missing" ? { piSessionFile: `/tmp/${staleId}.jsonl` } : {}),
+        ...(["active-loss", "active-closed"].includes(mode)
+          ? { piSessionFile: childSessionPath }
+          : {}),
       });
       if (mode === "active-missing")
         nativeSessions.set(staleId, {
@@ -5088,12 +5033,14 @@ async function runManagerStartupScenario(
       }
       if (
         mode === "active-live" ||
+        mode === "active-loss" ||
+        mode === "active-closed" ||
         mode.startsWith("active-live-inspect-") ||
         mode === "active-live-verification-failure"
       ) {
         writeFileSync(
           childSessionPath,
-          JSON.stringify({ type: "session", id: staleId, cwd: childPath }),
+          JSON.stringify({ type: "session", id: staleId, cwd: childPath }) + "\n",
         );
         nativeSessions.set(staleId, {
           id: staleId,
@@ -5534,6 +5481,25 @@ async function runManagerStartupScenario(
       if (mode === "active-live") {
         uiSessionId = ctx.sessionManager.getSessionId();
         ctx.sessionManager.getSessionId = () => uiSessionId;
+        const historical = nativeSessions.get(staleId)!;
+        const duplicatePath = childSessionPath + ".duplicate";
+        realFs.copyFileSync(childSessionPath, duplicatePath);
+        nativeSessions.set(staleId, {
+          ...historical,
+          cwd: realFs.realpathSync.native(childPath),
+          path: duplicatePath,
+        });
+        const queuedBeforeConflict = listChiefMessagePaths(supervisionRuntime(), staleId);
+        await assert.rejects(execute(), /conflicts with native Pi session discovery/);
+        assert.equal(
+          listProjectAssignments(supervisionRuntime(), repoKey)[0]?.piSessionFile,
+          undefined,
+        );
+        assert.deepEqual(
+          listChiefMessagePaths(supervisionRuntime(), staleId),
+          queuedBeforeConflict,
+        );
+        nativeSessions.set(staleId, { ...historical, sessionDir: dirname(childSessionPath) });
         const running = await execute();
         assert.equal(running.details.action, "resume");
         assert.equal(running.details.already_running, true);
@@ -5652,7 +5618,10 @@ async function runManagerStartupScenario(
         assert.equal(await drain(), 0);
         assert.deepEqual(delivered, []);
         const conflictingPath = join(tmpdir(), `conflicting-${staleId}.jsonl`);
-        writeFileSync(conflictingPath, "");
+        writeFileSync(
+          conflictingPath,
+          JSON.stringify({ type: "session", id: randomUUID(), cwd: childPath }) + "\n",
+        );
         writeProjectAssignment(supervisionRuntime(), {
           ...assignment,
           piSessionFile: conflictingPath,
@@ -6039,7 +6008,7 @@ async function runManagerStartupScenario(
         assert.equal(recovered.details.action, "resume");
         assert.equal(recovered.details.session, staleId);
         assert.equal(recovered.details.branch, "smoke/recover");
-        assert.equal(recovered.details.recovered, true);
+        assert.equal(recovered.details.recovered, true, JSON.stringify(recovered.content));
         assert.equal(recovered.details.message_queued, true);
         assert.ok(recovered.details.message_id);
         const queuedResume = listChiefMessagePaths(supervisionRuntime(), staleId)
@@ -6311,6 +6280,7 @@ async function runManagerStartupScenario(
         ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
         "definition",
         "id",
+        "piSessionFile",
         "repoKey",
         ...(assignment.requiredEvidence ? ["requiredEvidence"] : []),
         "text",
@@ -6357,58 +6327,33 @@ async function runManagerStartupScenario(
     if (mode.startsWith("identity-")) {
       await assert.rejects(
         execute(),
-        mode.startsWith("identity-manager-lost-")
+        mode === "identity-manager-lost"
           ? /Manager changed during project activation/
           : mode === "identity-ambiguity"
-            ? /identity became ambiguous/
-            : /identity did not materialize; assignment preserved/,
+            ? /Ambiguous Lead session in new worktree/
+            : mode === "identity-mismatched-path"
+              ? /Herdr session path conflicts with the exact saved Lead session/
+              : /Lead final readiness attestation was absent or stale/,
       );
-      const assignment = listProjectAssignments(supervisionRuntime(), repoKey)[0]!;
-      assert.deepEqual(Object.keys(assignment).sort(), [
-        "branch",
-        "checkoutPath",
-        ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
-        "definition",
-        "id",
-        "repoKey",
-        ...(assignment.requiredEvidence ? ["requiredEvidence"] : []),
-        "text",
-        "version",
-      ]);
-      if (mode.startsWith("identity-manager-lost-")) {
-        assert.equal(assignment.id, childSession);
-        assert.equal(created, true);
-        assert.equal(realFs.existsSync(childSessionPath), mode === "identity-manager-lost-success");
-        if (mode === "identity-manager-lost-success")
-          assert.equal(nativeSessions.get(childSession)?.id, childSession);
-      }
-      assert.equal(listChiefMessagePaths(supervisionRuntime(), childSession).length, 1);
-      if (mode === "identity-cleanup-mismatch") {
-        assert.equal(cleanupOwnershipObservations, 1);
-        assert.equal(realFs.existsSync(childSessionPath), true);
-        assert.equal(nativeSessions.get(childSession)?.id, unrelatedSession);
-        assert.equal(assignment.id, childSession);
-        assert.equal(created, true);
-        assert.equal(createCalls, 1);
-        assert.equal(startCalls, 1);
-      }
-      if (mode === "identity-zero-byte-timeout") {
-        assert.deepEqual(realFs.readFileSync(childSessionPath), Buffer.alloc(0));
-        const stat = realFs.statSync(childSessionPath);
-        assert.equal(stat.size, 0);
-        assert.equal(stat.mtimeMs, emptySessionStat!.mtimeMs);
-        assert.equal(stat.ino, emptySessionStat!.ino);
-        assert.equal(assignment.id, childSession);
-      }
-      const stopped = mode === "identity-timeout" || mode === "identity-zero-byte-timeout";
-      assert.equal(started, !stopped);
+      const [assignment] = listProjectAssignments(supervisionRuntime(), repoKey);
+      assert.ok(assignment);
+      assert.equal(assignment.id, childSession);
+      assert.equal(assignment.piSessionFile, childSessionPath);
+      assert.equal(SessionManager.open(childSessionPath).getSessionId(), childSession);
+      const attempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
+      assert.equal(attempt?.sessionFile, childSessionPath);
+      assert.equal(attempt.phase, mode === "identity-unclaimed" ? "pending" : "claimed");
+      assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
+      assert.equal(createCalls, 1);
+      assert.equal(startCalls, 1);
+      assert.equal(started, true);
       assert.equal(
         pi.calls.some((args) => args[0] === "worktree" && ["delete", "remove"].includes(args[1])),
         false,
       );
       assert.equal(
         pi.calls.some((args) => args[0] === "agent" && args[1] === "send-keys"),
-        stopped,
+        false,
       );
       return;
     }
@@ -6420,41 +6365,7 @@ async function runManagerStartupScenario(
           : /conflicting role or identity/,
       );
     else {
-      const delegation = execute();
-      if (mode === "unmaterialized-path") {
-        let settled = false;
-        void delegation.then(
-          () => {
-            settled = true;
-          },
-          () => {
-            settled = true;
-          },
-        );
-        await Promise.race([
-          identityPoll,
-          delegation.then(() => {
-            throw new Error("Delegation returned before identity materialized");
-          }),
-        ]);
-        assert.equal(settled, false);
-        assert.equal(realFs.existsSync(childSessionPath), false);
-        realFs.writeFileSync(
-          childSessionPath,
-          JSON.stringify({
-            type: "session",
-            id: childSession,
-            cwd: childPath,
-          }),
-        );
-        nativeSessions.set(childSession, {
-          id: childSession,
-          path: childSessionPath,
-          cwd: childPath,
-          entries: [],
-        });
-      }
-      const result = await delegation;
+      const result = await execute();
       assert.equal(result.details.ok, true);
       assert.equal(result.details.action, "delegate");
       assert.equal(result.details.session, childSession);
@@ -6468,14 +6379,14 @@ async function runManagerStartupScenario(
       ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
       "definition",
       "id",
-      ...(["success", "unmaterialized-path"].includes(mode) ? ["piSessionFile"] : []),
+      "piSessionFile",
       "repoKey",
       ...(assignment.requiredEvidence ? ["requiredEvidence"] : []),
       "text",
       "version",
     ]);
     assert.equal(assignment.checkoutPath, realFs.realpathSync.native(childPath));
-    if (["success", "unmaterialized-path"].includes(mode))
+    if (["success", "reported-session-path"].includes(mode))
       assert.equal(assignment.piSessionFile, realFs.realpathSync(childSessionPath));
     assert.equal(assignment.requiredEvidence?.length ?? 0, largeEvidence ? 2 : 1);
     if (largeEvidence) {
@@ -7049,7 +6960,7 @@ async function runManagerStartupScenario(
         ),
       );
     }
-    if (mode === "unmaterialized-path") {
+    if (mode === "reported-session-path") {
       assert.equal(realFs.existsSync(childSessionPath), true);
       assert.equal(assignment.id, childSession);
       const closed = await pi.tools
@@ -7091,6 +7002,7 @@ async function runManagerStartupScenario(
     nativeSessions.delete(childSession);
     nativeSessions.delete(`${childSession}-duplicate`);
     realFs.rmSync(childSessionPath, { force: true });
+    if (mode === "identity-mismatched-path") realFs.rmSync(untouchedOccupantPath, { force: true });
     realFs.rmSync(`${childSessionPath}.duplicate`, { force: true });
     realFs.rmSync(existingGitWorktree, { recursive: true, force: true });
     realFs.rmSync(repoKey, { recursive: true, force: true });
@@ -7143,20 +7055,17 @@ test("Manager startup rejects conflicting role promptly", () =>
   runManagerStartupScenario("conflict"));
 test("Manager startup rejects managed Agent identity without Lead state", () =>
   runManagerStartupScenario("managed-agent"));
-test("Manager waits for prospective Lead identity to materialize before success and immediate close", () =>
-  runManagerStartupScenario("unmaterialized-path"));
-for (const mode of ["identity-manager-lost-timeout", "identity-manager-lost-success"] as const)
-  test(`Manager rechecks authority after assignment publication on ${mode}`, () =>
-    runManagerStartupScenario(mode));
-for (const mode of [
-  "identity-timeout",
-  "identity-zero-byte-timeout",
-  "identity-unproven",
-  "identity-mismatch",
-  "identity-cleanup-mismatch",
-  "identity-ambiguity",
+test("Manager verifies the reserved Lead's reported path and can immediately close it", () =>
+  runManagerStartupScenario("reported-session-path"));
+for (const [mode, expectation] of [
+  ["identity-manager-lost", "Manager authority changes"],
+  ["identity-unclaimed", "the startup attempt is unclaimed"],
+  ["identity-stale-attestation", "the readiness attestation refers to another launch"],
+  ["identity-replaced-terminal", "the terminal identity changes"],
+  ["identity-mismatched-path", "Herdr reports another path for the same Pi session ID"],
+  ["identity-ambiguity", "Herdr reports duplicate Lead candidates"],
 ] as const)
-  test(`Manager preserves assignment and fails closed on ${mode}`, () =>
+  test(`Manager preserves the exact assignment and withholds handoff when ${expectation}`, () =>
     runManagerStartupScenario(mode));
 test("Manager rejects a resolvable Herdr session ID that differs from its assignment", () =>
   runManagerStartupScenario("mismatched-session"));

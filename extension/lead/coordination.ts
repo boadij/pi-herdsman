@@ -374,11 +374,22 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     attestation?: import("../supervision.ts").LeadStartupAttestation,
   ): boolean => {
     try {
-      if (attestation) startupAttestation = attestation;
+      if (
+        attestation &&
+        (!attestation.launchId ||
+          controllerScope?.kind !== "root" ||
+          leadRuntime.chiefMode !== "inactive" ||
+          leadRuntime.roleSuspended ||
+          attestation.assignmentId !== leadRuntime.leadContext?.sessionManager.getSessionId() ||
+          attestation.generation !== host.leadInstanceId())
+      )
+        return false;
       pi.appendEntry("pi-herdsman-lead-state", {
         instanceId: host.leadInstanceId(),
       });
-      return persistLeadCoordination(startupAttestation);
+      const persisted = persistLeadCoordination(attestation ?? startupAttestation);
+      if (persisted && attestation) startupAttestation = attestation;
+      return persisted;
     } catch (error) {
       markLeadCoordinationUnhealthy();
       if (leadRuntime.leadContext)
@@ -445,6 +456,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     ctx: ExtensionContext | undefined = leadRuntime.leadContext,
   ): void => {
     leadCoordinationHealthy = false;
+    startupAttestation = undefined;
 
     // Invalidate queued publication/enrichment before health can recover.
     ++peerPresenceGeneration;
@@ -2977,8 +2989,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
   return {
     persistCoordinatorState,
     persistLeadCoordination,
-    invalidateStartupCoordinationState: (sessionId: string) =>
-      host.invalidateLeadCoordinationState(supervisionRuntime(), sessionId),
+    clearStartupAttestation: () => {
+      startupAttestation = undefined;
+    },
     removeCoordinatorPresence,
     markLeadCoordinationUnhealthy,
     scheduleCoordinatorPresence,

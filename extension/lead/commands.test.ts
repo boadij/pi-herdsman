@@ -1,4 +1,5 @@
 import { createHierarchyShutdown } from "./shutdown.ts";
+import type { CoordinatorStartAttempt, listCoordinatorStartAttempts } from "../supervision.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2150,7 +2151,16 @@ function shutdownFixture(role = "lead") {
       _options?: { shutdown: Array<{ role: string; session: string; reason: string }> },
     ): Promise<any[]> => [],
     admission: () => lease,
-    startupIntents: () => ({ complete: true, intents: [] }),
+    startupAttempts: (): ReturnType<typeof listCoordinatorStartAttempts> => ({
+      complete: true,
+      attempts: [],
+    }),
+    reconcileReadyAttempt: async (
+      _ctx: unknown,
+      _attempt: CoordinatorStartAttempt,
+      _target: unknown,
+      _settle: boolean,
+    ) => false,
     managerLaunches: () => ({ complete: true, sessions: [] }),
     resolveTarget: () => ({ role: "lead" as const, sessionId: "ordinary" }),
     controller: () => controller,
@@ -2356,6 +2366,74 @@ test("Chief targeted shutdown stops only an exact, confirmed direct Lead subtree
         ]);
       }
     });
+  }
+});
+
+test("Chief shutdown settles only a verified ready attempt before stopping its exact Lead", async () => {
+  for (const verified of [false, true]) {
+    const env = shutdownFixture("chief");
+    const observation = {
+      role: "lead",
+      lead: "ordinary",
+      instanceId: "instance",
+      presenceClaimId: "claim",
+      workspaceId: WORKSPACE,
+      paneId: "pane",
+      tabId: "tab",
+    };
+    const attempt: CoordinatorStartAttempt = {
+      version: 2,
+      role: "lead",
+      phase: "claimed",
+      launchId: "launch",
+      sessionId: observation.lead,
+      sessionFile: "/workspace/session.jsonl",
+      checkoutPath: "/workspace",
+      workspaceId: observation.workspaceId,
+      paneId: observation.paneId,
+      tabId: observation.tabId,
+      terminalId: "terminal",
+      createdAt: 1,
+      admission: { pid: 1, id: "admission" },
+    };
+    let settled = false;
+    let admitted = false;
+    const checks: boolean[] = [];
+    env.ctx.hasUI = true;
+    env.ctx.ui.confirm = async () => {
+      assert.equal(admitted, false);
+      assert.equal(settled, false);
+      return true;
+    };
+    env.host.admission = () => {
+      admitted = true;
+      return { release() {} };
+    };
+    env.host.startupAttempts = () => ({ complete: true, attempts: settled ? [] : [attempt] });
+    env.host.reports = async () => (env.stopped.length ? [] : [observation]);
+    env.host.reconcileReadyAttempt = async (_ctx, current, target, settle) => {
+      assert.equal(current, attempt);
+      assert.deepEqual(target, {
+        role: "lead",
+        sessionId: observation.lead,
+        instanceId: observation.instanceId,
+        workspaceId: observation.workspaceId,
+        tabId: observation.tabId,
+        paneId: observation.paneId,
+      });
+      assert.equal(admitted, settle);
+      checks.push(settle);
+      settled = verified && settle;
+      return verified;
+    };
+    const outcome = await env.hierarchyShutdown.execute(
+      env.ctx,
+      { kind: "chief_target", target: "lead:0000000000" },
+      env.signal,
+    );
+    assert.equal(outcome.status, verified ? "complete" : "blocked");
+    assert.deepEqual(checks, verified ? [false, true] : [false]);
+    assert.deepEqual(env.stopped, verified ? ["ordinary"] : []);
   }
 });
 
