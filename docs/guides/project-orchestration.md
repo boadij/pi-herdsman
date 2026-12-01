@@ -137,7 +137,7 @@ integration, not a hosted pull-request merge or push.
 > Lead handoff and validation evidence for the accepted revision. A visible
 > commit SHA or idle Lead is not enough.
 
-Configure **Merge accepted branches** in **Settings > Manager & repositories**.
+Configure **Merge accepted branches** in **Settings > Manager**.
 Fast-forward-only and explicitly authorized clean divergent merges have
 different behavior. See [Manager local merge](../reference/configuration.md#manager-local-merge)
 and [integrate_branch](../reference/staff.md#integrate_branch).

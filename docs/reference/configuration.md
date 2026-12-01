@@ -65,6 +65,7 @@ schema is:
   "peerCommunicationEnabled": true,
   "peerFederationEnabled": true,
   "managerGitBootstrapWithoutConfirmation": false,
+  "chiefGitBootstrapWithoutConfirmation": false,
   "inlineAttachmentLimitBytes": 131072,
   "mailboxPayloadLimitBytes": 131072,
   "worktreeRemovalPreapprovedRepos": ["/verified/repository"],
@@ -90,6 +91,7 @@ An absent file means these defaults:
 | `peerCommunicationEnabled`               |               true | boolean; global-only                                                          |
 | `peerFederationEnabled`                  |               true | boolean; global-only                                                          |
 | `managerGitBootstrapWithoutConfirmation` |              false | boolean; global-only, skips Git confirmation for `/manager` only              |
+| `chiefGitBootstrapWithoutConfirmation`   |              false | boolean; global-only, skips Git confirmation for local Chief initialization   |
 | `inlineAttachmentLimitBytes`             | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `mailboxPayloadLimitBytes`               | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `worktreeRemovalPreapprovedRepos`        |               `[]` | exact verified repository identities explicitly opted in by an active Manager |
@@ -187,10 +189,17 @@ call instead, without changing the global setting.
 
 `managerGitBootstrapWithoutConfirmation` is a global-only preference, off by
 default. When enabled, it skips Git initialization confirmation only for the
-human `/manager` command. Chief repository initialization always requires
-explicit confirmation. Automatic startup and session restoration do not use
+human `/manager` command. Automatic startup and session restoration do not use
 this preference to initialize Git. Existing files remain uncommitted and
 absent from new worktrees until separately committed.
+
+`chiefGitBootstrapWithoutConfirmation` is an independent global-only preference,
+off by default. In `Settings` → `Chief` → `Confirm Git initialization`,
+skipping confirmation requires explicit approval. It applies to subsequent
+local initializations at any valid destination, including creating missing
+directories outside the projects directory. Existing files are not committed;
+path, authority, and Git safety checks still apply. The Manager preference
+does not grant Chief permission, or vice versa.
 
 The Settings menu places global and trusted-project choices within `Start Manager
 automatically` and `Finish Agents near context limit`. Choose `Use global setting`, On, or Off for
@@ -200,7 +209,7 @@ be read or edited through this menu, but global controls remain available.
 Changes follow the existing preference evaluation lifecycle and do not
 retroactively change an already-running role or operation.
 
-`Settings` → `Manager & repositories` provides `Confirm worktree removal`
+`Settings` → `Manager` provides `Confirm worktree removal`
 and `Merge accepted branches` independently of Manager activation and project
 trust, when repository identity is verified. These permissions are stored in
 user-level Herdsman configuration, not `.pi/settings.json`. Skipping removal

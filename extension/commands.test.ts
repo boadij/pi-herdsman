@@ -6707,6 +6707,8 @@ test("explicit /manager bootstraps without UI only when confirmation is opted ou
   );
   assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "manager");
 
+  updateConfig("chiefGitBootstrapWithoutConfirmation", true);
+  t.after(() => updateConfig("chiefGitBootstrapWithoutConfirmation", undefined));
   const disabledCwd = realFs.mkdtempSync(
     join(tmpdir(), "manager-command-bootstrap-no-ui-disabled-"),
   );
@@ -17624,7 +17626,8 @@ test("Herdsman menu opens the progressive discovery menu", async () => {
   assert.equal(prompts[1]?.label, "Settings");
   assert.deepEqual(prompts[1]?.options, [
     "Sessions & agents",
-    "Manager & repositories",
+    "Manager",
+    "Chief",
     "Interface",
     "Delegation options",
     "Communication",
@@ -18256,7 +18259,8 @@ test("settings navigation exposes message limits and one rough token formatter",
     assert.equal(prompts[1]?.label, "Settings");
     assert.deepEqual(prompts[1]?.options, [
       "Sessions & agents",
-      "Manager & repositories",
+      "Manager",
+      "Chief",
       "Interface",
       "Delegation options",
       "Communication",
@@ -18340,13 +18344,7 @@ test("Manager auto-start menu toggle does not change the running role", async ()
   context.mode = "rpc";
   const activeTools = pi.pi.getActiveTools();
   const notices: string[] = [];
-  const selections = [
-    "Settings",
-    "Manager & repositories",
-    "Start Manager automatically",
-    "Global default",
-    "On",
-  ];
+  const selections = ["Settings", "Manager", "Start Manager automatically", "Global default", "On"];
   context.ui.select = async (_title: string, options: string[]) => {
     const selection = selections.shift();
     return options.find((option) => option === selection || option.startsWith(`${selection}  `));
@@ -18376,7 +18374,7 @@ test("Manager Git confirmation Settings toggle updates global config without cha
   const notices: string[] = [];
   const selections = [
     "Settings",
-    "Manager & repositories",
+    "Manager",
     "Confirm Git initialization",
     "Skip confirmation on explicit Manager start",
   ];
@@ -18410,7 +18408,7 @@ test("registered RPC command edits project Manager auto-start Off then Inherit",
   context.mode = "rpc";
   let selections = [
     "Settings",
-    "Manager & repositories",
+    "Manager",
     "Start Manager automatically",
     "Current project",
     "Off",
@@ -18433,7 +18431,7 @@ test("registered RPC command edits project Manager auto-start Off then Inherit",
 
     selections = [
       "Settings",
-      "Manager & repositories",
+      "Manager",
       "Start Manager automatically",
       "Current project",
       "Use global setting (On)",
