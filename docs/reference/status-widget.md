@@ -550,7 +550,13 @@ Pi-observed activity.
 This is distinct from header `stale`, which means the widget failed to refresh
 its latest snapshot.
 
-Neither changes agent control state.
+Neither kind of staleness changes agent control state. For an unresolved
+interrupt, the Agent row can show the pending phase and whether it is overdue
+instead of the ordinary inactivity advisory. Status can update while the owner
+is busy; model-facing attention waits until the direct owner is idle and the
+condition is rechecked. Descendant visibility does not grant direct control.
+
+See [Interrupt recovery](agent-states.md#interrupt-recovery) for phase timing.
 
 ## See also
 

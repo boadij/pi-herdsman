@@ -49,6 +49,7 @@ import support, {
   realFs,
   recoveryIdentity,
   registerExtension,
+  registerExtensionForTest,
   removeAsk,
   removeRequest,
   removeResult,
@@ -4431,6 +4432,379 @@ test("manual close retains ownership when live session identity is missing or wr
   }
 });
 
+test("owner retains the exact interrupt through acknowledgement timeout or an overwritten ACK", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const late of [false, true]) {
+    setLeadEnvironment();
+    const label = late ? "interrupt-late-ack" : "interrupt-overwritten-ack";
+    const state = managedState(label, REQUEST_ID, defaultFixtureIdentity);
+    const mailbox = agentMailboxPath(WORKSPACE, label);
+    writeAgentState(mailbox, state);
+    const pi = fakePi({ exec: leadExec(label, "working", DEFAULT_PI_SESSION_ID, () => {}) });
+    const published: RequestRecord[] = [];
+    const accept = (request: RequestRecord) => {
+      writeAgentState(mailbox, {
+        ...state,
+        pendingInterrupt: {
+          requestId: request.requestId,
+          assignmentRequestId: REQUEST_ID,
+          acceptedAt: Date.now(),
+        },
+        lastAck: {
+          requestId: randomUUID(),
+          accepted: false,
+          code: "busy",
+          acknowledgedAt: Date.now(),
+        },
+      });
+    };
+    registerExtensionForTest(pi.pi as never, {
+      afterRequestPublished: (_path, request) => {
+        published.push(request);
+        if (!late) accept(request);
+      },
+    });
+    const ctx = fakeContext();
+    const invoke = (tool: string) =>
+      agentTool(pi, tool).execute(
+        "id",
+        { agent: label, message: "change course" },
+        undefined,
+        undefined,
+        ctx,
+      );
+    try {
+      await pi.events.get("session_start")![0](undefined, ctx);
+      const pending = invoke("interrupt");
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(published.length, 1);
+      const request = published[0]!;
+      if (late) {
+        t.mock.timers.tick(5_000);
+        const timeout = await pending;
+        assert.match(JSON.stringify(timeout), /Interruption outcome is indeterminate/);
+        assert.deepEqual(readRequest(mailbox, request.requestId), request);
+        const list = await agentTool(pi, "list").execute("id", {}, undefined, undefined, ctx);
+        assert.equal(
+          list.details.agents.find((row: any) => row.agent === label).interrupt_recovery.phase,
+          "awaiting_ack",
+        );
+        assert.match(JSON.stringify(await invoke("interrupt")), /agent_busy/);
+        accept(request);
+      } else {
+        const result = await pending;
+        assert.equal(result.details.recovery_pending, true, JSON.stringify(result));
+        assert.equal(result.details.request_id, request.requestId);
+      }
+      assert.match(JSON.stringify(await invoke("steer")), /agent_busy/);
+      assert.match(JSON.stringify(await invoke("interrupt")), /agent_busy/);
+      assert.equal(published.length, 1);
+      assert.deepEqual(readRequest(mailbox, request.requestId), request);
+      const list = await agentTool(pi, "list").execute("id", {}, undefined, undefined, ctx);
+      const row = list.details.agents.find((candidate: any) => candidate.agent === label);
+      assert.equal(row.interrupt_recovery.phase, "awaiting_settlement");
+      assert.equal(row.interrupt_recovery.request_id, request.requestId);
+      assert.equal(row.interrupt_recovery.diagnostic, undefined);
+      assert.ok(row.available_tools.includes("inspect_agent"));
+      assert.ok(row.available_tools.includes("stop_agent"));
+      assert.ok(
+        !row.available_tools.some((tool: string) =>
+          ["steer_agent", "interrupt_agent"].includes(tool),
+        ),
+      );
+      removeRequest(mailbox, request.requestId);
+      const missing = await agentTool(pi, "list").execute("id", {}, undefined, undefined, ctx);
+      const recovery = missing.details.agents.find(
+        (candidate: any) => candidate.agent === label,
+      ).interrupt_recovery;
+      assert.match(recovery.diagnostic, /could not be verified; do not replay/);
+      assert.equal(readAgentState(mailbox)?.pendingInterrupt?.requestId, request.requestId);
+    } finally {
+      pi.events.get("session_shutdown")?.[0]();
+      resetAgentMailbox(mailbox);
+    }
+  }
+});
+
+test("completion retires a published interrupt without receiver acknowledgement", async (t) => {
+  setLeadEnvironment();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const label = "unacknowledged-interrupt-result";
+  const state = managedState(label, REQUEST_ID, defaultFixtureIdentity);
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  writeAgentState(mailbox, state);
+  const lifecycle = cascadeExecutor([state]);
+  const entries: unknown[] = [];
+  const pi = fakePi({
+    entries,
+    exec: (command, args) => {
+      const result = lifecycle.exec(command, args);
+      if (command !== "herdr" || !isApiSnapshot(args)) return result;
+      const payload = JSON.parse(result.stdout);
+      for (const agent of payload.result.snapshot.agents) agent.agent_status = "working";
+      for (const pane of payload.result.snapshot.panes) pane.agent_status = "working";
+      return { ...result, stdout: JSON.stringify(payload) };
+    },
+    sendMessage: (message) => {
+      if ((message as any).customType === "pi-herdsman-agent-result") entries.push(message);
+    },
+  });
+  let published: RequestRecord | undefined;
+  registerExtensionForTest(pi.pi as never, {
+    afterRequestPublished: (_path, request) => {
+      published = request;
+      writeResult(mailbox, {
+        version: 5,
+        runId: state.runId,
+        requestId: REQUEST_ID,
+        ownerSessionId: state.ownerSessionId,
+        workspaceId: state.workspaceId,
+        agentLabel: state.agentLabel,
+        paneId: state.paneId,
+        rootSessionId: state.rootSessionId,
+        status: "completed",
+        text: "completed before interrupt acceptance",
+        completedAt: Date.now(),
+      });
+      writeAgentState(mailbox, {
+        ...state,
+        activeRequestId: undefined,
+        completedRequestId: REQUEST_ID,
+      });
+    },
+  });
+  const ctx = fakeContext(entries);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  try {
+    await pi.events.get("session_start")![0](undefined, ctx);
+    const pending = agentTool(pi, "interrupt").execute(
+      "id",
+      { agent: label, message: "change course" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await flush();
+    assert.equal(published?.kind, "interrupt");
+    for (const handler of pi.events.get("turn_end") ?? [])
+      await handler({ outcome: "completed" }, ctx);
+    t.mock.timers.tick(5_000);
+    assert.match(JSON.stringify(await pending), /Interruption outcome is indeterminate/);
+    for (let i = 0; i < 10; i++) await flush();
+    assert.equal(
+      pi.sent.filter((message: any) => message.customType === "pi-herdsman-agent-result").length,
+      1,
+    );
+    assert.deepEqual(lifecycle.closeOrder, [label]);
+    assert.equal(readAgentState(mailbox), undefined);
+    assert.equal(readResult(mailbox, REQUEST_ID), undefined);
+    assert.equal(readRequest(mailbox, published!.requestId), undefined);
+  } finally {
+    pi.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(mailbox);
+  }
+});
+
+test("an already delivered durable result retires a restored interrupt without replay", async (t) => {
+  setLeadEnvironment();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const label = "restored-interrupt-result";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  const interruptId = randomUUID();
+  const state = {
+    ...managedState(label, REQUEST_ID, recoveryIdentity(label)),
+    pendingInterrupt: {
+      requestId: interruptId,
+      assignmentRequestId: REQUEST_ID,
+      acceptedAt: Date.now() - 61_000,
+    },
+  };
+  writeAgentState(mailbox, state);
+  const retainedPath = join(mailbox, "request-" + interruptId + ".json");
+  realFs.mkdirSync(retainedPath);
+  writeResult(mailbox, {
+    version: 5,
+    runId: state.runId,
+    requestId: REQUEST_ID,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: state.agentLabel,
+    paneId: state.paneId,
+    rootSessionId: state.rootSessionId,
+    status: "completed",
+    text: "authoritative result",
+    completedAt: Date.now(),
+  });
+  const entries = [
+    { customType: "pi-herdsman-agent-result", details: resultEntryDetails(state, REQUEST_ID) },
+  ];
+  const lifecycle = cascadeExecutor([state]);
+  const pi = fakePi({ entries, exec: lifecycle.exec });
+  registerExtension!(pi.pi as never);
+  try {
+    await pi.events.get("session_start")![0](undefined, fakeContext(entries));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(readAgentState(mailbox)?.pendingInterrupt, state.pendingInterrupt);
+    assert.ok(readResult(mailbox, REQUEST_ID));
+    assert.deepEqual(lifecycle.closeOrder, []);
+    realFs.rmdirSync(retainedPath);
+    t.mock.timers.tick(250);
+    for (let flush = 0; flush < 8; flush++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(lifecycle.closeOrder, [label]);
+    assert.equal(readAgentState(mailbox), undefined);
+    assert.equal(readResult(mailbox, REQUEST_ID), undefined);
+    assert.equal(
+      pi.sent.length,
+      0,
+      "do not duplicate the delivered result or emit recovery attention",
+    );
+  } finally {
+    pi.events.get("session_shutdown")?.[0]();
+    if (realFs.existsSync(retainedPath)) realFs.rmdirSync(retainedPath);
+    resetAgentMailbox(mailbox);
+  }
+});
+
+test("busy owner observes direct and nested interruption recovery but only delivers current direct attention when idle", async (t) => {
+  setLeadEnvironment();
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const parent = managedState(
+    "interrupt-working-parent",
+    REQUEST_ID,
+    recoveryIdentity("interrupt-working-parent"),
+  );
+  const child = {
+    ...managedState("interrupt-nested-child", randomUUID(), {
+      ...recoveryIdentity("interrupt-nested-child"),
+      piSessionId: CHILD_SESSION_ID,
+    }),
+    ownerSessionId: parent.piSessionId,
+  };
+  const mailboxes = [parent, child].map((state) => agentMailboxPath(WORKSPACE, state.agentLabel));
+  const markers = [parent, child].map((state, index) => {
+    const requestId = randomUUID();
+    const timestamp = now - 61_000;
+    const marker = {
+      requestId,
+      assignmentRequestId: state.activeRequestId!,
+      acceptedAt: timestamp,
+      ...(index ? { settledAt: timestamp } : {}),
+    };
+    writeAgentState(mailboxes[index]!, {
+      ...state,
+      pendingInterrupt: marker,
+      lastActivityAt: now - 11 * 60_000,
+    });
+    writeRequest(mailboxes[index]!, {
+      version: 5,
+      build: HERDSMAN_BUILD,
+      requestId,
+      runId: state.runId,
+      ownerSessionId: state.ownerSessionId,
+      workspaceId: state.workspaceId,
+      agentLabel: state.agentLabel,
+      paneId: state.paneId,
+      kind: "interrupt",
+      text: "replacement",
+      createdAt: timestamp,
+    });
+    return marker;
+  });
+  const controller = agentControllerExecutor(parent, [child]);
+  let inventories = 0;
+  const pi = fakePi({
+    exec: (command, args, options) => {
+      const result = controller(command, args, options);
+      if (command !== "herdr" || !isApiSnapshot(args)) return result;
+      inventories++;
+      const payload = JSON.parse(result.stdout);
+      for (const agent of payload.result.snapshot.agents) agent.agent_status = "working";
+      for (const pane of payload.result.snapshot.panes) pane.agent_status = "working";
+      return { ...result, stdout: JSON.stringify(payload) };
+    },
+  });
+  const ctx = fakeContext(pi.entries);
+  let busy = true;
+  let widget: { render(width: number): readonly string[] } | undefined;
+  ctx.hasUI = true;
+  ctx.isIdle = () => !busy;
+  ctx.ui.setWidget = (key, content) => {
+    if (key === "pi-herdsman" && typeof content === "function")
+      widget = content({ requestRender: () => {} } as never, ctx.ui.theme);
+  };
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const attention = () =>
+    pi.sent.filter((message: any) => message.details?.reason === "interrupt_overdue") as any[];
+  registerExtension!(pi.pi as never);
+  try {
+    await pi.events.get("session_start")![0](undefined, ctx);
+    await flush();
+    assert.match(
+      widget!.render(150).join("\n"),
+      /interrupt-nested-child.*interrupt overdue: continuation/,
+    );
+    assert.equal(attention().length, 0);
+    const listed = await agentTool(pi, "list").execute("id", {}, undefined, undefined, ctx);
+    const nested = listed.details.agents.find((row: any) => row.agent === child.agentLabel);
+    assert.deepEqual(nested.available_tools, []);
+    assert.equal(nested.interrupt_recovery.phase, "awaiting_continuation");
+    const beforeBusyScan = inventories;
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(
+      inventories,
+      beforeBusyScan,
+      "the busy attention scan does not duplicate the status inventory",
+    );
+    busy = false;
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(attention().length, 1);
+    assert.match(attention()[0].content, /awaiting_settlement/);
+    assert.equal(attention()[0].details.requestId, markers[0]!.requestId);
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(attention().length, 1, "same phase deduplicates");
+    busy = true;
+    writeAgentState(mailboxes[0]!, {
+      ...parent,
+      lastActivityAt: now,
+      pendingInterrupt: { ...markers[0]!, settledAt: now - 60_000 },
+    });
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(attention().length, 1, "phase changes do not queue attention into busy owners");
+    busy = false;
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(attention().length, 2, "an overdue new phase is independently eligible");
+    assert.match(attention()[1].content, /awaiting_continuation/);
+    busy = true;
+    const nextRequestId = randomUUID();
+    const previous = readRequest(mailboxes[0]!, markers[0]!.requestId)!;
+    removeRequest(mailboxes[0]!, markers[0]!.requestId);
+    writeRequest(mailboxes[0]!, { ...previous, requestId: nextRequestId });
+    writeAgentState(mailboxes[0]!, {
+      ...parent,
+      pendingInterrupt: { ...markers[0]!, requestId: nextRequestId },
+    });
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(attention().length, 2);
+    removeRequest(mailboxes[0]!, nextRequestId);
+    writeAgentState(mailboxes[0]!, { ...parent, lastActivityAt: now });
+    busy = false;
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(attention().length, 2, "resolution before idle leaves no pending attention");
+  } finally {
+    pi.events.get("session_shutdown")?.[0]();
+    for (const mailbox of mailboxes) resetAgentMailbox(mailbox);
+  }
+});
+
 test("stale scanner starts immediately, reschedules, deduplicates, and retries failed publication", async (t) => {
   setLeadEnvironment();
   const label = "scanner-agent";
@@ -4817,7 +5191,10 @@ test("delegation parent notifies only its direct stale child", async (t) => {
     /Available tools: inspect_agent, steer_agent, interrupt_agent, stop_agent/,
   );
   assert.match(advisory.content, /steer_agent queues a cooperative correction/);
-  assert.match(advisory.content, /interrupt.*current operation.*continues the same assignment/);
+  assert.match(
+    advisory.content,
+    /interrupt.*current operation.*replacement direction for the same assignment/,
+  );
   assert.match(advisory.content, /Next reminder if unresolved/);
   assert.equal(advisory.details.agentLabel, child.agentLabel);
   assert.equal(advisory.details.ownerSessionId, parent.piSessionId);

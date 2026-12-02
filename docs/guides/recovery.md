@@ -200,6 +200,29 @@ A working Agent may be marked stale after ten minutes without a qualifying
 progress event. Long tool operations can legitimately take longer.
 See [Health attention](#health-attention) for the recovery options.
 
+## Interrupt is still pending
+
+An accepted interrupt does not mean the original operation has stopped or the
+replacement has started. Check whether it is waiting for acknowledgment,
+settlement, or continuation. The status widget can show the advisory while the
+owner is busy; model-facing attention waits until the direct owner is idle.
+After 60 seconds in a phase, the interrupt is overdue. This does not trigger
+another interrupt, stop, or restart. An acknowledgment timeout does not prove
+the request was undelivered.
+
+Use available inspection evidence instead of sending another interrupt or
+steer. If you intend to abandon the assignment, ask the exact direct owner to
+stop it. Stop requires the usual checks and closes any applicable descendant
+cascade child first. After verified teardown, an eligible resume starts a new
+bounded assignment; it does not replay the pending replacement.
+
+If the direct owner's session is frozen or absent, its own scanner cannot
+report or act. For a managed Agent owner, that Agent's direct owner can observe
+and act on it under the normal ownership rules. For an unavailable Coordinator
+owner, use existing supervision or human focus and recovery paths. A Manager
+supervising a Lead does not acquire access to that Lead's Agent details or
+controls. There is no independent watchdog if all relevant sessions are frozen.
+
 ## Startup failure
 
 Check the error message and any reported launch stage or terminal evidence.
