@@ -817,6 +817,7 @@ type LiveInterrupt = {
   text: string;
   phase: "aborting" | "abort_failed" | "settled" | "sent" | "continued";
   originalRun: number;
+  continuationRun?: number;
   settledAt?: number;
 };
 
@@ -2619,13 +2620,14 @@ export function registerManagedAgentSettlementHandlers(
     if (
       live?.phase !== "sent" ||
       execution.runPhase !== "started" ||
-      live.originalRun + 1 !== execution.runSequence ||
+      execution.runSequence <= live.originalRun ||
       ctx.sessionManager.getSessionId() !== live.assignment.piSessionId ||
       event.message.role !== "user" ||
       contentText(event.message.content, "") !== live.text
     )
       return;
     live.phase = "continued";
+    live.continuationRun = execution.runSequence;
     advanceInterrupt(live, ctx);
   });
   pi.on("agent_settled", async (event: { aborted: boolean }, ctx: ExtensionContext) => {
@@ -2654,7 +2656,7 @@ export function registerManagedAgentSettlementHandlers(
     if (
       !execution.assignment?.pendingInterrupt ||
       (originalSettled && !event.aborted) ||
-      (exactAssignment && live.phase === "continued" && settledRun === live.originalRun + 1)
+      (exactAssignment && live.phase === "continued" && settledRun === live.continuationRun)
     )
       settleCurrentAgent(ctx, event.aborted);
     await options.settleControllerResults(ctx).catch(() => {});

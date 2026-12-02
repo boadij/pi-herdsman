@@ -1826,10 +1826,18 @@ test("managed interrupt continues the same assignment after abort settlement", a
     messageStart(replacement);
     assert.ok(readAgentState(mailbox)?.pendingInterrupt);
     context.isIdle = () => false;
+    // An already-submitted deferred direct-child notification can consume a
+    // full session run before Pi processes the replacement user message.
     agent.events.get("before_agent_start")![0]({ systemPromptOptions: { sections: {} } }, context);
-    messageStart(replacement);
+    agent.events.get("agent_start")![0]({}, context);
+    messageStart([{ type: "text", text: "Deferred direct-child notification" }]);
+    await agent.events.get("agent_settled")![0]({ aborted: false }, context);
     assert.ok(readAgentState(mailbox)?.pendingInterrupt);
-    agent.events.get("agent_start")![0]({}, context); // Pi emits this before message_start.
+    assert.equal(readResult(mailbox, assignmentRequestId), undefined);
+    // The exact replacement starts at a later run; Pi emits agent_start before
+    // the correlated user message.
+    agent.events.get("before_agent_start")![0]({ systemPromptOptions: { sections: {} } }, context);
+    agent.events.get("agent_start")![0]({}, context);
     messageStart([{ type: "text", text: "Unrelated user input" }]);
     assert.ok(readAgentState(mailbox)?.pendingInterrupt);
     const blockedCleanup = claimProcessLock(assignmentLockPathForTest(mailbox));
@@ -1869,17 +1877,9 @@ test("managed interrupt continues the same assignment after abort settlement", a
       assert.equal(support.failNextMailboxWrite, false);
     }
     assert.equal(support.failNextMailboxWrite, false);
-    assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
     assert.ok(readAgentState(mailbox)?.pendingInterrupt);
-    t.mock.timers.tick(250);
-    assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
-    assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
-    assert.equal(agent.sentUserCalls.length, 1);
-
     agent.events.get("message_end")![0](
-      {
-        message: { role: "assistant", content: "completed after interrupt" },
-      },
+      { message: { role: "assistant", content: "completed after interrupt" } },
       context,
     );
     emitAgentTurn(agent, context, {
@@ -1889,7 +1889,12 @@ test("managed interrupt continues the same assignment after abort settlement", a
     await agent.events.get("agent_settled")![0]({ aborted: false }, context);
     assert.equal(readResult(mailbox, assignmentRequestId)?.status, "completed");
     assert.equal(readResult(mailbox, assignmentRequestId)?.text, "completed after interrupt");
+    assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
     assert.equal(readAgentState(mailbox)?.completedRequestId, assignmentRequestId);
+    t.mock.timers.tick(250);
+    assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
+    assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
+    assert.equal(agent.sentUserCalls.length, 1);
 
     assert.equal(aborted, 1);
 
