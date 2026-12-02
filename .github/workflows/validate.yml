@@ -267,7 +267,7 @@ jobs:
     name: Container CLI smoke (ARM64)
     needs: scope
     if: ${{ needs.scope.outputs.container == 'smoke' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
         with:
