@@ -1,3 +1,4 @@
+import { readGitWorktreeInventory } from "../git-worktree.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { StopOwnedAgentsResult } from "../agent-controller.ts";
 export type CoordinatorStopTarget = {
@@ -787,7 +788,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           "Persisted project session provenance does not match the checkout; worktree preserved",
         );
     }
-    const [gitRoot, gitCommonDir, gitInventory] = await Promise.all([
+    const [gitRoot, gitCommonDir, gitWorktrees] = await Promise.all([
       host.pi.exec("git", ["rev-parse", "--show-toplevel"], {
         cwd: checkoutPath,
         signal,
@@ -798,15 +799,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         signal,
         timeout: 10_000,
       }),
-      host.pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+      readGitWorktreeInventory(host.pi, {
         cwd: topology.source.source_checkout_path,
         signal,
         timeout: 10_000,
       }),
     ]);
-    let gitWorktrees: ReturnType<typeof parseGitWorktreeInventory>;
     try {
-      gitWorktrees = parseGitWorktreeInventory(String(gitInventory.stdout ?? ""));
       if (
         gitRoot.code !== 0 ||
         gitRoot.killed ||
@@ -814,9 +813,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         gitCommonDir.code !== 0 ||
         gitCommonDir.killed ||
         gitCommonDir.stderr?.trim() ||
-        gitInventory.code !== 0 ||
-        gitInventory.killed ||
-        gitInventory.stderr?.trim() ||
         !sameDirectory(String(gitRoot.stdout ?? "").trim(), checkoutPath) ||
         !sameDirectory(String(gitCommonDir.stdout ?? "").trim(), manager.repoKey) ||
         !gitWorktrees ||
@@ -1623,8 +1619,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       if (saved.status === "conflict") throw new Error("Assignment session identity conflicts");
       if (saved.status === "unavailable")
         throw new Error("Assignment session provenance is unavailable or conflicting");
-      const [git, common, root] = await Promise.all([
-        host.pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+      const [inventory, common, root] = await Promise.all([
+        readGitWorktreeInventory(host.pi, {
           cwd: topology.source.source_checkout_path,
           signal: operationSignal,
           timeout: 10_000,
@@ -1640,11 +1636,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           timeout: 10_000,
         }),
       ]);
-      const inventory = parseGitWorktreeInventory(String(git.stdout ?? ""));
       if (
-        git.code !== 0 ||
-        git.killed ||
-        git.stderr?.trim() ||
         !inventory ||
         common.code !== 0 ||
         common.killed ||
@@ -2422,17 +2414,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         )
       )
         throw sourceError;
-      const inventory = await host.pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+      const inventory = await readGitWorktreeInventory(host.pi, {
         cwd: targetPath,
         signal: operationSignal,
         timeout: 10_000,
+        allowStderr: true,
       });
-      const parsedInventory = parseGitWorktreeInventory(String(inventory.stdout ?? ""));
       if (
-        inventory.code !== 0 ||
-        inventory.killed ||
-        !parsedInventory ||
-        parsedInventory.some(
+        !inventory ||
+        inventory.some(
           (worktree) => worktree.branch === branch || resolve(worktree.path) === sourcePath,
         )
       )
@@ -5999,98 +5989,6 @@ export function gitPathStatus(path: string): "present" | "absent" | "unknown" {
   }
 }
 
-export function parseGitWorktreeInventory(output: string):
-  | {
-      path: string;
-      head?: string;
-      branch?: string;
-      detached?: boolean;
-      locked?: boolean;
-      prunable?: boolean;
-    }[]
-  | undefined {
-  if (!output.endsWith("\0\0")) return undefined;
-  const fields = output.split("\0");
-  if (fields.pop() !== "") return undefined;
-  const records: string[][] = [];
-  let record: string[] = [];
-  for (const field of fields) {
-    if (field) record.push(field);
-    else if (record.length) {
-      records.push(record);
-      record = [];
-    }
-  }
-  if (record.length) records.push(record);
-  if (!records.length) return undefined;
-  const worktrees: {
-    path: string;
-    head?: string;
-    branch?: string;
-    detached?: boolean;
-    locked?: boolean;
-    prunable?: boolean;
-  }[] = [];
-  for (const values of records) {
-    if (!values[0]?.startsWith("worktree ")) return undefined;
-    let path: string | undefined;
-    let head: string | undefined;
-    let branch: string | undefined;
-    let bare = false;
-    let detached = false;
-    let locked = false;
-    let prunable = false;
-    const seen = new Set<string>();
-    for (const value of values) {
-      const key = value.startsWith("worktree ")
-        ? "worktree"
-        : value.startsWith("HEAD ")
-          ? "HEAD"
-          : value.startsWith("branch refs/heads/")
-            ? "branch"
-            : value === "detached" || value === "bare"
-              ? value
-              : /^locked(?: |$)/.test(value)
-                ? "locked"
-                : /^prunable(?: |$)/.test(value)
-                  ? "prunable"
-                  : undefined;
-      if (key && seen.has(key)) return undefined;
-      if (key) seen.add(key);
-      if (value.startsWith("worktree ") && !path) path = value.slice(9);
-      else if (value.startsWith("HEAD ") && !head) head = value.slice(5);
-      else if (value.startsWith("branch refs/heads/") && !branch)
-        branch = value.slice("branch refs/heads/".length);
-      else if (value === "detached" || value === "bare") {
-        if (value === "bare") bare = true;
-        else detached = true;
-      } else if (/^locked(?: .*)?$/.test(value)) locked = true;
-      else if (/^prunable(?: .*)?$/.test(value)) prunable = true;
-      else if (!/^[^\s]+(?: .*)?$/.test(value)) return undefined;
-    }
-    if (
-      !path ||
-      !isAbsolute(path) ||
-      (bare
-        ? !!branch || detached
-        : !head || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head) || (!branch && !detached)) ||
-      (branch !== undefined && !branch)
-    )
-      return undefined;
-    worktrees.push({
-      path,
-      ...(!bare && head ? { head } : {}),
-      ...(branch ? { branch } : {}),
-      ...(detached ? { detached: true } : {}),
-      ...(locked ? { locked: true } : {}),
-      ...(prunable ? { prunable: true } : {}),
-    });
-  }
-  if (new Set(worktrees.map((worktree) => worktree.path)).size !== worktrees.length)
-    return undefined;
-  return worktrees;
-}
-
 export async function captureSenderEnvironment(
   pi: Pick<ExtensionAPI, "exec">,
   ctx: ExtensionContext,
@@ -6113,17 +6011,13 @@ export async function captureSenderEnvironment(
       Buffer.byteLength(root) > 1024
     )
       return { cwd };
-    const inventoryResult = await pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+    const inventory = await readGitWorktreeInventory(pi, {
       cwd,
       signal: ctx.signal,
       timeout: 3_000,
     });
-    if (inventoryResult.code !== 0 || inventoryResult.killed || inventoryResult.stderr?.trim())
-      return { cwd };
-    const matches =
-      parseGitWorktreeInventory(String(inventoryResult.stdout ?? ""))?.filter(
-        (entry) => !entry.prunable && sameDirectory(entry.path, root),
-      ) ?? [];
+    if (!inventory) return { cwd };
+    const matches = inventory.filter((entry) => !entry.prunable && sameDirectory(entry.path, root));
     const entry = matches.length === 1 ? matches[0] : undefined;
     if (!entry?.head || (!entry.detached && !entry.branch)) return { cwd };
     return {

@@ -7461,6 +7461,7 @@ async function managerRemovalFixture(
     primaryCheckoutAsWorktree?: boolean;
     wrongGitRepository?: boolean;
     missingGitRepository?: boolean;
+    worktreeInventoryFailure?: "malformed" | "truncated" | "unavailable";
     submoduleStatusSequence?: string[];
     submoduleStatusError?: boolean;
     submoduleMetadataError?: boolean;
@@ -7699,8 +7700,16 @@ async function managerRemovalFixture(
                 : repoKey;
           return { code: 0, stdout: `${path}\n`, stderr: "" };
         }
-        if (args[0] === "worktree" && args[1] === "list" && args[2] === "--porcelain")
-          return { code: 0, stdout: inventoryOutput(), stderr: "" };
+        if (args[0] === "worktree" && args[1] === "list" && args[2] === "--porcelain") {
+          const failure = options.worktreeInventoryFailure;
+          const stdout = inventoryOutput();
+          return {
+            code: failure === "unavailable" ? 1 : 0,
+            stdout: failure === "malformed" ? stdout.slice(0, -1) : stdout,
+            stderr: "",
+            truncated: failure === "truncated",
+          };
+        }
         if (args[0] === "worktree" && args[1] === "list")
           return { code: 0, stdout: inventoryOutput(), stderr: "" };
         if (args[0] === "show-ref" && args[1] === "--verify") {
@@ -9638,7 +9647,10 @@ test("Manager removal rejects unverified checkout and repository identity", asyn
     { primaryCheckoutAsWorktree: true },
     { wrongGitRepository: true },
     { missingGitRepository: true },
-  ]) {
+    { worktreeInventoryFailure: "malformed" },
+    { worktreeInventoryFailure: "truncated" },
+    { worktreeInventoryFailure: "unavailable" },
+  ] as const) {
     const fixture = await managerRemovalFixture(t, options);
     await assert.rejects(
       fixture.runtime.removeWorktree("feat/remove-test", fixture.ctx),
