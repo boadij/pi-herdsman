@@ -67,10 +67,13 @@ for (const [name, stored, previous, current, reason] of [
   ["first observation", undefined, undefined, a, "startup"],
   ["invalid JSON", "{", undefined, a, "reload"],
   ["invalid identity", "{}", undefined, a, "new"],
-  ["unchanged", JSON.stringify(a), a, a, "startup"],
-  ["upgrade", JSON.stringify(a), a, b, "resume"],
-  ["same-version rebuild", JSON.stringify(a), a, rebuild, "reload"],
-  ["downgrade", JSON.stringify(b), b, a, "fork"],
+  ["malformed transition", JSON.stringify({ previous: 3, current: a }), undefined, a, "new"],
+  ["unchanged", JSON.stringify({ previous: null, current: a }), a, a, "startup"],
+  ["upgrade", JSON.stringify({ previous: null, current: a }), a, b, "resume"],
+  ["legacy upgrade", JSON.stringify(a), a, b, "resume"],
+  ["legacy unchanged", JSON.stringify(a), a, a, "startup"],
+  ["same-version rebuild", JSON.stringify({ previous: null, current: a }), a, rebuild, "reload"],
+  ["downgrade", JSON.stringify({ previous: null, current: b }), b, a, "fork"],
 ] as const) {
   test(name, async (t) => {
     const { path, notices, start } = fixture(t);
@@ -87,11 +90,24 @@ for (const [name, stored, previous, current, reason] of [
     assert.ok(message.includes(previous ? formatRuntimeBuild(previous) : "previous build unknown"));
     assert.match(message, /\/skill:herdsman-upgrade/);
     assert.equal(severity, "warning");
-    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), current);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {
+      previous: previous ?? null,
+      current,
+    });
+    if (name === "upgrade") {
+      const observedBytes = readFileSync(path, "utf8");
+      await start(current);
+      assert.equal(notices.length, 1, "same-build restart does not notify");
+      assert.equal(
+        readFileSync(path, "utf8"),
+        observedBytes,
+        "same-build restart preserves marker bytes",
+      );
+    }
     if (name === "downgrade") {
       await start(b);
       assert.equal(notices.length, 2);
-      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), b);
+      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: a, current: b });
     }
   });
 }
@@ -126,7 +142,7 @@ test("unreadable marker and failed replacement allow another notice", async (t) 
   rmSync(path, { recursive: true });
   await start();
   assert.equal(notices.length, 2);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), a);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: null, current: a });
 });
 
 const childObservation = `
@@ -156,7 +172,7 @@ test(
     observation.child.stdin!.end();
     assert.match((await observation).stdout, /previous build unknown/);
     assert.ok(lstatSync(path).isFile());
-    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), a);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: null, current: a });
   },
 );
 
@@ -182,7 +198,7 @@ test("two independent starts deduplicate across a fresh shared profile", async (
   });
   assert.equal(notices.length, 1);
   assert.match(notices[0]!, /previous build unknown/);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), a);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: null, current: a });
 });
 
 test("observation persists after transient contention", async (t) => {
@@ -192,7 +208,7 @@ test("observation persists after transient contention", async (t) => {
   release();
   await pending;
   assert.equal(notices.length, 1);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), a);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: null, current: a });
 });
 
 test("unexpected lock failure falls back without writing", async (t) => {
@@ -208,12 +224,12 @@ test("persistent contention falls back without writing", async (t) => {
   const { path, notices, start } = fixture(t);
   const release = claimProcessLock(`${path}.lock`);
   try {
-    writeFileSync(path, JSON.stringify(a));
+    writeFileSync(path, JSON.stringify({ previous: null, current: a }));
     await start(a);
     await start(b);
     assert.equal(notices.length, 1);
     assert.ok(notices[0]![0].includes(formatRuntimeBuild(b)));
-    assert.equal(readFileSync(path, "utf8"), JSON.stringify(a));
+    assert.equal(readFileSync(path, "utf8"), JSON.stringify({ previous: null, current: a }));
   } finally {
     release();
   }
@@ -235,5 +251,5 @@ test("observation recovers a lock left by an exited process", async (t) => {
   );
   await start();
   assert.equal(notices.length, 1);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), a);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: null, current: a });
 });
