@@ -766,7 +766,7 @@ test("Supervision context formatting preserves state, safety, and bounded record
   }
 });
 
-test("Manager supervision context uses the assigned branch and ordinary session", () => {
+test("Manager supervision context identifies relationships and selectors", () => {
   const lead = {
     displayName: "Lead",
     workspaceId: "ws",
@@ -799,6 +799,7 @@ test("Manager supervision context uses the assigned branch and ordinary session"
           lead: "ordinary-session",
           relationship: "supervised" as const,
         },
+        { ...lead, lead: "unknown-session", displayName: "Unknown", branch: "feat/unverified" },
       ],
     },
     {
@@ -807,13 +808,16 @@ test("Manager supervision context uses the assigned branch and ordinary session"
       targets: new Map([["ordinary-session", "lead:0123456789"]]),
     },
   );
-  assert.match(text, /branch: feat\/exact/);
+  assert.match(text, /relationship: assigned\n +branch: feat\/exact/);
   assert.match(
     text,
     /project_work:[\s\S]*feat\/unverified · unknown · Assigned Lead verification unavailable/,
   );
   assert.doesNotMatch(text, /session: assigned-session/);
-  assert.match(text, /target: lead:0123456789/);
+  assert.match(text, /relationship: supervised\n +target: lead:0123456789/);
+  assert.match(text, /display_name: Unknown\n +workspace:/);
+  assert.equal(text.match(/relationship:/g)?.length, 2);
+  assert.doesNotMatch(text, /branch: feat\/unverified/);
 });
 
 test("Supervision ambient projections share status and empty-state semantics", (_t) => {

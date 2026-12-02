@@ -740,7 +740,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       .listProjectAssignments(host.supervisionRuntime(), manager.repoKey)
       .filter((assignment) => assignment.branch === branch);
     if (assignments.length !== 1)
-      throw new Error("Branch is not one exact current project assignment");
+      throw new Error(
+        "Branch is not one exact current project assignment. This operation requires an exact assignment, not merely a Git branch or worktree.",
+      );
     const assignment = host.readProjectAssignment(
       host.supervisionRuntime(),
       manager.repoKey,
@@ -4938,7 +4940,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const manager = await currentManager(ctx);
       const assignment =
         manager && host.readProjectAssignment(host.supervisionRuntime(), manager.repoKey, branch);
-      if (!assignment) throw new Error("Project assignment was not found");
+      if (!assignment)
+        throw new Error(
+          params.action === "stop"
+            ? "Project assignment was not found. stop_lead requires a current project assignment."
+            : "Project assignment was not found. To address an ordinary supervised Lead, use its target from the current supervision context or list_staff.",
+        );
       const snapshot = await loadSupervisionSnapshot(ctx);
       if ("managers" in snapshot)
         throw new Error("Assigned work is unavailable in a Chief snapshot");
