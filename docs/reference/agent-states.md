@@ -135,19 +135,23 @@ direct control from that visibility.
 
 ## Inactivity fields
 
-A qualifying `working` agent may also report `stale`, `inactive_ms`, and
-`last_activity_at`. Qualifying progress includes model streaming and tool
-execution boundaries (`tool_execution_start` and `tool_execution_end`), along
-with the surrounding turn and message boundaries. Streaming tool updates alone
-do not advance `last_activity_at`. This advisory does not change the state or
-prove a hang. The first stale attention is eligible after ten minutes without qualifying
-progress; unchanged stale episodes may repeat approximately every five minutes,
-subject to the 30-second health scan. See [Health attention](agent.md#health-attention)
-for other reminder intervals.
+A qualifying `working` Agent may also report `stale`, `inactive_ms`, and
+`last_activity_at`. If Pi last observed an assistant response, the stale
+projection includes `activity_phase: "assistant"` and uses a two-minute
+threshold. Nonempty response deltas and typed content boundaries count as
+progress. Before Pi observes assistant response activity, the ordinary
+threshold is ten minutes, including when a provider has not emitted an
+assistant start. Assistant end, tool execution, and turn boundaries return to
+ordinary activity; streaming tool output does not count as progress.
+
+This advisory neither changes state nor proves a hang. Unchanged stale
+episodes can repeat approximately every five minutes, subject to the 30-second
+health scan. See [Health attention](agent.md#health-attention) for other intervals.
 Healthy or legitimately long-running work does not require intervention.
 `read_agent_transcript` provides persisted evidence; `inspect_agent` provides
 live evidence. Stale alone does not justify interruption or stopping.
-The stale episode is defined by its active request and last qualifying activity;
+The stale episode is defined by its run, active request, and last observed
+activity time and phase;
 first-attention diagnosis is bounded, and repeated reminders do not automatically
 repeat the live capture.
 

@@ -369,7 +369,7 @@ For assigned project work, use message_staff when the assignment is active, incl
 ${SUPERVISION_EVENT_GUIDANCE}`;
 const SUPERVISION_CONTEXT_TYPE = "pi-herdsman-supervision-context";
 const SUPERVISOR_STATE_TYPE = "pi-herdsman-supervisor-state";
-const STALE_AFTER_MS = 10 * 60_000;
+const BUILTIN_SHELL_TIMEOUT_SECONDS = 600;
 const ACTIVITY_WRITE_MIN_MS = 5_000;
 const RESULT_WRITE_MAX_ATTEMPTS = 8;
 const TOKEN_ESTIMATE_BYTES = 4;
@@ -864,7 +864,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           readChiefDescriptor,
           chiefLeaseIsHeld,
         }),
-      staleAfterMs: STALE_AFTER_MS,
     },
     managedProjectEvidence: async (ctx, workspaceId, projectAssignmentId) => {
       const resolve = async () => {
@@ -2875,7 +2874,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   });
   const isVerifiedSession = registerManagedAgentRuntime(pi, {
     build: HERDSMAN_BUILD,
-    shellTimeoutSeconds: STALE_AFTER_MS / 1000,
+    shellTimeoutSeconds: BUILTIN_SHELL_TIMEOUT_SECONDS,
     statusRuntime: leadStatusRuntime!,
     controllerOptions: { ...controllerServices, onWorkChanged: () => {} },
     activityWriteMinMs: ACTIVITY_WRITE_MIN_MS,

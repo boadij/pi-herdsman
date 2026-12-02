@@ -1518,7 +1518,6 @@ test("manager and chief root generations set launch owner without changing owner
         snapshotDependencies: {
           runtimeForLabel: () => undefined,
           readRootOwners: () => [],
-          staleAfterMs: 60_000,
         },
         persistedTranscriptReady: () => false,
         agentDefinitions: async () => [discoverAgent("agent")],

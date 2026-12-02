@@ -7125,7 +7125,6 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
     snapshotDependencies: {
       runtimeForLabel: () => undefined,
       readRootOwners: () => [],
-      staleAfterMs: 60_000,
     },
     persistedTranscriptReady: () => true,
     agentDefinitions: async () => [],
@@ -7178,7 +7177,6 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
     snapshotDependencies: {
       runtimeForLabel: () => undefined,
       readRootOwners: () => [],
-      staleAfterMs: 60_000,
     },
     persistedTranscriptReady: () => true,
     agentDefinitions: async () => [],
@@ -13718,7 +13716,6 @@ test("listing and transcript action retain distinct transcript-readiness callbac
     snapshotDependencies: {
       runtimeForLabel: () => undefined,
       readRootOwners: () => [],
-      staleAfterMs: 60_000,
     },
     persistedTranscriptReady: () => false,
     agentDefinitions: async () => [],
@@ -13766,7 +13763,6 @@ test("root assignments fail closed when delegation authority callbacks are missi
     snapshotDependencies: {
       runtimeForLabel: () => undefined,
       readRootOwners: () => [],
-      staleAfterMs: 60_000,
     },
     persistedTranscriptReady: () => false,
     agentDefinitions: async () => [],
@@ -13827,7 +13823,6 @@ test("root discovery fails closed without policy and preserves explicit unrestri
     snapshotDependencies: {
       runtimeForLabel: () => undefined,
       readRootOwners: () => [],
-      staleAfterMs: 60_000,
     },
     persistedTranscriptReady: () => false,
     agentDefinitions: async () => [definition],
@@ -13885,7 +13880,6 @@ test("read_evidence revalidates project authority at execution and denies stale 
       snapshotDependencies: {
         runtimeForLabel: () => undefined,
         readRootOwners: () => [],
-        staleAfterMs: 60_000,
       },
       persistedTranscriptReady: () => false,
       workspaceId: () => WORKSPACE,
@@ -13951,7 +13945,6 @@ test("root read_evidence reads same-root published results without project assig
       snapshotDependencies: {
         runtimeForLabel: () => undefined,
         readRootOwners: () => [],
-        staleAfterMs: 60_000,
       },
       persistedTranscriptReady: () => false,
       workspaceId: () => WORKSPACE,
@@ -14055,7 +14048,6 @@ test("root assignments reject stale ownership and unauthorized cross-directory r
       snapshotDependencies: {
         runtimeForLabel: () => undefined,
         readRootOwners: () => [],
-        staleAfterMs: 60_000,
       },
       persistedTranscriptReady: () => false,
       agentDefinitions: async () => [],

@@ -822,6 +822,21 @@ test("rejects malformed state records", () => {
     writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, lastActivityAt: value }));
     assert.throws(() => readAgentState(path), /lastActivityAt/);
   }
+  for (const observation of [
+    { activityPhase: "tool", activeRequestId: state.runId, lastActivityAt: 1 },
+    { activityPhase: "assistant", activeRequestId: state.runId },
+    { activityPhase: "assistant", lastActivityAt: 1 },
+  ]) {
+    writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, ...observation }));
+    assert.throws(() => readAgentState(path), /activityPhase/);
+  }
+  writeAgentState(path, {
+    ...state,
+    activeRequestId: state.runId,
+    activityPhase: "assistant",
+    lastActivityAt: 1,
+  });
+  assert.equal(readAgentState(path)?.activityPhase, "assistant");
   for (const value of ["", "   ", 1, null]) {
     writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, agentDefinition: value }));
     assert.throws(() => readAgentState(path), /agentDefinition/);
