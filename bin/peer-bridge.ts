@@ -443,6 +443,15 @@ if (action === "probe") {
     record,
     attachments: envelope.attachments,
   });
+  const emitAccepted = () => {
+    console.log(
+      JSON.stringify(
+        recoveringStatus
+          ? { dataRoot: herdsmanDataRoot(), id: record.id, digest, status: "accepted" }
+          : { accepted: true, id: record.id },
+      ),
+    );
+  };
   const markerDir = join(runtime.root, "peer-acceptances");
   const key = createHash("sha256").update(`${record.fromSessionId}\0${record.id}`).digest("hex");
   const marker = join(markerDir, `${key}.json`);
@@ -457,7 +466,7 @@ if (action === "probe") {
     if (prior.digest !== digest || prior.recipientSession !== record.toSessionId)
       throw new Error("conflicting peer message identity");
     if (prior.status === "accepted") {
-      console.log(JSON.stringify({ accepted: true, id: record.id }));
+      emitAccepted();
       process.exit(0);
     }
     if (prior.status !== "pending" || !prior.transfer)
@@ -564,7 +573,7 @@ if (action === "probe") {
   const attachments = envelope.attachments;
   acceptTransfer: {
     if (acceptedRace) {
-      console.log(JSON.stringify({ accepted: true, id: record.id }));
+      emitAccepted();
       break acceptTransfer;
     }
     if (
@@ -756,17 +765,6 @@ if (action === "probe") {
       rmSync(markerTemp, { force: true });
     }
     syncDirectory(markerDir);
-    console.log(
-      JSON.stringify(
-        recoveringStatus
-          ? {
-              dataRoot: herdsmanDataRoot(),
-              id: record.id,
-              digest,
-              status: "accepted",
-            }
-          : { accepted: true, id: record.id },
-      ),
-    );
+    emitAccepted();
   }
 }
