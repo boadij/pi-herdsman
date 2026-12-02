@@ -354,6 +354,8 @@ mutation. Active work may list `steer_agent`; a valid correlated pending
 `await_owner` may list `reply_agent`. A currently working agent may list
 `interrupt_agent`; a delegating agent blocked while waiting on children may
 still list `steer_agent` but not `interrupt_agent`.
+Neither control is available while an interrupt is unresolved. Inspection
+and stop remain subject to their usual eligibility checks.
 `available_tools` never lists `delegate_agent` or `resume_agent`: these are
 controller tools, not controls on an already-live agent. An agent cannot
 receive a second assignment. Directly owned live agents may expose the
@@ -392,10 +394,12 @@ diagnostics remain non-actionable.
 
 ## Health attention
 
-Health reconciliation is event-driven with a 30-second fallback scan. It
-reconciles fresh mailbox and Herdr state and sends attention only to the exact
-direct owner while that owner is idle. The `available_tools` included in an
-attention event is an advisory snapshot of current authority; every later
+Health reconciliation is event-driven with a 30-second fallback scan. Status
+can show current advisories while the owner is busy. Model-facing attention
+goes only to the exact direct owner while idle, after the condition is checked
+again. Resolved advisories are not queued for later delivery. The
+`available_tools` included in an attention event is an advisory snapshot of
+current authority; every later
 `steer_agent`, `interrupt_agent`, `reply_agent`, or `stop_agent` call revalidates identity, ownership,
 mailbox state, and lifecycle.
 
@@ -445,7 +449,9 @@ waiting for direct children; that progress-capable parent state is distinct
 from a live Herdr runtime reporting `blocked`.
 
 Initial attention eligibility is: stale after ten minutes without qualifying
-progress; lost, `result_error`, live runtime `blocked`, and physical `unknown`
+progress; interrupt recovery after 60 seconds in the current pending phase
+(see [Interrupt recovery](agent-states.md#interrupt-recovery)); lost,
+`result_error`, live runtime `blocked`, and physical `unknown`
 immediately; an old retained handoff after ten minutes; and a delivered
 `await_owner` reminder approximately five minutes after health reconciliation
 first observes that the original ask was successfully delivered. The reminder
@@ -641,15 +647,23 @@ wedged tool.
 while the agent has a currently working Pi operation.
 
 Interrupt is preemptive: it requests Pi cancellation of the current operation,
-supersedes earlier steering Pi has not yet delivered, and continues the same
-managed generation and assignment using the replacement message. It does not
-create another assignment or terminal result and does not
-close or recreate the agent. Previous Pi-queued steering/follow-up input is
+superseding earlier steering Pi has not yet delivered. An accepted
+acknowledgment confirms that the Agent recorded the request, not that the
+original operation settled or the replacement started. After settlement, the
+Agent submits the replacement at most once to continue the same assignment
+in the same generation. It confirms continuation only when a new Pi run
+starts with that replacement. A durable final result takes precedence over
+the pending interrupt. Previous Pi-queued steering/follow-up input is
 removed from execution by Pi's native abort behavior and is not retained in the
 child editor.
 
 Cancellation uses Pi's native abort mechanism. Non-cooperative third-party
-tools may not stop immediately; `stop_agent` remains the destructive fallback.
+tools may not stop immediately. An acknowledgment timeout leaves delivery
+indeterminate; do not resend the request. If the exact direct owner chooses
+to abandon the assignment, `stop_agent` still requires the usual result and
+descendant preflight. After verified teardown, an eligible [resume](#resume_agent)
+starts a new bounded assignment; restoration or resume does not replay the
+pending replacement.
 
 ## `notify_owner`
 

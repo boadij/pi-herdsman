@@ -47,6 +47,12 @@ export interface ManagedAgentState {
   lastActivityAt?: number;
   completedRequestId?: string;
   resultError?: ResultPersistenceError;
+  pendingInterrupt?: {
+    requestId: string;
+    assignmentRequestId: string;
+    acceptedAt: number;
+    settledAt?: number;
+  };
   lastAck?: {
     requestId: string;
     accepted: boolean;
@@ -517,6 +523,7 @@ function validate(
           "completedRequestId",
           "resultError",
           "lastAck",
+          "pendingInterrupt",
           "updatedAt",
         ]
       : kind === "request"
@@ -733,6 +740,29 @@ function validate(
       (typeof v.agentDefinition !== "string" || !v.agentDefinition.trim())
     )
       throw new Error("Invalid agentDefinition");
+    if (v.pendingInterrupt !== undefined) {
+      const marker = v.pendingInterrupt as NonNullable<ManagedAgentState["pendingInterrupt"]>;
+      if (
+        !marker ||
+        typeof marker !== "object" ||
+        Object.keys(marker).some(
+          (key) => !["requestId", "assignmentRequestId", "acceptedAt", "settledAt"].includes(key),
+        ) ||
+        typeof marker.requestId !== "string" ||
+        marker.requestId.length !== 36 ||
+        !UUID.test(marker.requestId) ||
+        typeof marker.assignmentRequestId !== "string" ||
+        marker.assignmentRequestId.length !== 36 ||
+        !v.activeRequestId ||
+        marker.assignmentRequestId !== v.activeRequestId ||
+        marker.requestId === marker.assignmentRequestId ||
+        !Number.isInteger(marker.acceptedAt) ||
+        marker.acceptedAt < 0 ||
+        (marker.settledAt !== undefined &&
+          (!Number.isInteger(marker.settledAt) || marker.settledAt < marker.acceptedAt))
+      )
+        throw new Error("Invalid pending interrupt");
+    }
     if (v.lastAck !== undefined) {
       const ack = v.lastAck as Record<string, unknown>;
       const ackKeys = ["requestId", "accepted", "code", "message", "acknowledgedAt"];
@@ -1085,7 +1115,13 @@ export function readUnacknowledgedRequest(
   path: string,
   state?: Pick<
     ManagedAgentState,
-    "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId" | "lastAck"
+    | "runId"
+    | "ownerSessionId"
+    | "workspaceId"
+    | "agentLabel"
+    | "paneId"
+    | "lastAck"
+    | "pendingInterrupt"
   >,
 ): RequestRecord | undefined {
   let names: string[];
@@ -1109,6 +1145,10 @@ export function readUnacknowledgedRequest(
         request.paneId !== state.paneId)
     )
       throw new Error("Request identity did not match agent state");
+    if (state?.pendingInterrupt?.requestId === request.requestId) {
+      if (request.kind !== "interrupt") throw new Error("Retained request is not an interrupt");
+      continue;
+    }
     if (state?.lastAck?.requestId === request.requestId) continue;
     if (pending) throw new Error("Multiple unacknowledged requests found");
     pending = request;
@@ -1119,10 +1159,15 @@ export function unacknowledgedRequestExists(
   path: string,
   state?: Pick<
     ManagedAgentState,
-    "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId" | "lastAck"
+    | "runId"
+    | "ownerSessionId"
+    | "workspaceId"
+    | "agentLabel"
+    | "paneId"
+    | "lastAck"
+    | "pendingInterrupt"
   >,
 ): boolean {
-  // This is mailbox-owned durable settlement truth; it does not change the mailbox schema or protocol.
   try {
     return readUnacknowledgedRequest(path, state) !== undefined;
   } catch {

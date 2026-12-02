@@ -77,6 +77,7 @@ import {
   renderCoordinationCall,
   renderCoordinationResult,
   truncateModelText,
+  type InterruptRecovery,
   type StatusAgent,
   type StatusSnapshot,
   type BreadcrumbSegment,
@@ -100,7 +101,7 @@ import {
   semanticEvidenceRef,
   type RequiredEvidence,
 } from "./storage.ts";
-import { requireCompatibleBuild, type RuntimeBuild } from "./compatibility.ts";
+import { requireCompatibleBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import { DEFAULT_STATUS_WIDGET_MAX_ROWS, readConfig } from "./config.ts";
 import {
   claimAssignmentLock as claimManagedAssignmentLock,
@@ -337,6 +338,7 @@ export function buildAgentStatusSnapshot(
       model: presentation.model ?? runtime?.model ?? undefined,
       thinking: presentation.thinking ?? runtime?.thinking ?? undefined,
       contextPercent: presentation.contextPercent,
+      ...(observed.interruptRecovery ? { interruptRecovery: observed.interruptRecovery } : {}),
       ...(agent.stale
         ? {
             stale: true,
@@ -847,6 +849,7 @@ validation performed, material findings or decisions, unresolved risks or
 blockers, remaining work, and reusable paths or artifacts.`;
 const INTEGRATION_SESSION_RETRY_MS = 250;
 const INTEGRATION_SESSION_RETRIES = 8;
+const INTERRUPT_RECOVERY_GRACE_MS = 60_000;
 const HEALTH_STALE_AFTER_MS = 10 * 60_000;
 const HEALTH_STALE_SCAN_MS = 30_000;
 const HEALTH_STALE_DIAGNOSTIC_TIMEOUT_MS = 2_000;
@@ -1097,7 +1100,7 @@ const AGENT_UNRESOLVED_NAVIGATION_GUIDANCE =
   "wait solely for those Agent results.";
 export const AGENT_UNRESOLVED_GUIDANCE =
   "Use list_agents when fresh Agent state or ownership is materially needed for a control or recovery decision, or to refresh the definition roster; do not use it for progress polling. " +
-  "Follow current available_tools and revalidation: steer_agent queues a cooperative correction for Pi to deliver after the current assistant turn and its tool calls reach a steering boundary; it does not preempt the current operation. interrupt_agent cancels the current operation and replaces its direction. " +
+  "Follow current available_tools and revalidation: steer_agent queues a cooperative correction for Pi to deliver after the current assistant turn and its tool calls reach a steering boundary; it does not preempt the current operation. interrupt_agent requests cancellation and replacement; acknowledgement is not proof of settlement or continuation. " +
   "Use reply_agent only to answer that Agent's exact pending await_owner question. stop_agent abandons an eligible Agent generation and its unfinished assignment. inspect_agent provides bounded live terminal/process evidence; read_agent_transcript provides bounded persisted conversation/tool evidence. " +
   `${AGENT_UNRESOLVED_NAVIGATION_GUIDANCE} ` +
   "Stale health attention is diagnosis, not progress polling: use attached evidence first and, when absent or insufficient, perform at most one bounded diagnostic read before passive waiting. A repeated reminder for the same stale episode is additional recovery evidence: unchanged qualifying activity means the Agent has not crossed an execution boundary since the previous reminder. A steer queued during that unchanged episode cannot have taken effect yet. Do not repeat diagnostic reads solely because a reminder fired. Continue waiting only while existing evidence still positively supports a legitimate long-running operation; otherwise use interrupt_agent to stop the current operation and continue the same assignment. " +
@@ -1741,6 +1744,7 @@ export type ManagedAgentPresence =
 
 export type ManagedAgentSnapshot = {
   listed: any;
+  interruptRecovery?: InterruptRecovery;
   state: ManagedAgentState;
   agentDefinition: string;
   lifecycleState: ReturnType<typeof normalizeHerdrLifecycleState>;
@@ -4048,6 +4052,58 @@ export async function managedAgentSnapshots(
   });
 }
 
+function projectInterruptRecovery(
+  path: string,
+  state: ManagedAgentState,
+  request: RequestRecord | undefined,
+  now: number,
+): InterruptRecovery | undefined {
+  const marker = state.pendingInterrupt;
+  if (
+    !marker &&
+    (request?.kind !== "interrupt" ||
+      !request.build ||
+      !state.build ||
+      !sameRuntimeBuild(request.build, state.build))
+  )
+    return undefined;
+  const phase = !marker
+    ? "awaiting_ack"
+    : marker.settledAt === undefined
+      ? "awaiting_settlement"
+      : "awaiting_continuation";
+  const since = marker ? (marker.settledAt ?? marker.acceptedAt) : request!.createdAt;
+  const age = Number.isFinite(since) && since >= 0 ? Math.max(0, now - since) : 0;
+  let retainedRequestUnverified = false;
+  if (marker) {
+    try {
+      const retained = readRequest(path, marker.requestId);
+      retainedRequestUnverified =
+        !retained ||
+        retained.kind !== "interrupt" ||
+        !retained.build ||
+        !state.build ||
+        !sameRuntimeBuild(retained.build, state.build) ||
+        retained.runId !== state.runId ||
+        retained.ownerSessionId !== state.ownerSessionId ||
+        retained.workspaceId !== state.workspaceId ||
+        retained.agentLabel !== state.agentLabel ||
+        retained.paneId !== state.paneId;
+    } catch {
+      retainedRequestUnverified = true;
+    }
+  }
+  return {
+    request_id: marker?.requestId ?? request!.requestId,
+    phase,
+    pending_ms: age,
+    overdue: age >= INTERRUPT_RECOVERY_GRACE_MS,
+    ...(retainedRequestUnverified
+      ? { diagnostic: "The retained interrupt request could not be verified; do not replay it." }
+      : {}),
+  };
+}
+
 export async function projectManagedAgentSnapshots(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -4129,8 +4185,27 @@ export async function projectManagedAgentSnapshots(
         lifecycleState === "done"
           ? lifecycleState
           : "unknown";
-      const completionPending = completedResultsPending[index]!;
-      const handoffPending = unacknowledgedRequestExists(path, state);
+      let request: RequestRecord | undefined;
+      let handoffPending: boolean;
+      try {
+        request = readUnacknowledgedRequest(path, state);
+        handoffPending = request !== undefined;
+      } catch {
+        handoffPending = true;
+      }
+      const completionPending =
+        completedResultsPending[index]! ||
+        ((!!state.pendingInterrupt || request?.kind === "interrupt") &&
+          pendingResultExists(path, state.activeRequestId));
+      const now = Date.now();
+      const interruptRecovery =
+        agent &&
+        !completionPending &&
+        !state.resultError &&
+        state.activeRequestId &&
+        (state.pendingInterrupt || request?.kind === "interrupt")
+          ? projectInterruptRecovery(path, state, request, now)
+          : undefined;
       const liveState = agent
         ? agentControlState(
             controlLifecycleState,
@@ -4161,8 +4236,8 @@ export async function projectManagedAgentSnapshots(
       const steerable =
         presence.kind === "live" &&
         !state.pendingAskId &&
+        !interruptRecovery &&
         (projectedState === "working" || waitingForChildren);
-      const now = Date.now();
       const listed = {
         label: state.agentLabel,
         kind: "pi",
@@ -4188,6 +4263,7 @@ export async function projectManagedAgentSnapshots(
               last_activity_at: state.lastActivityAt,
               ...(presence.kind === "live" &&
               existingLiveProjection === "working" &&
+              !interruptRecovery &&
               state.activeRequestId &&
               state.lastActivityAt <= now &&
               now - state.lastActivityAt >= dependencies.staleAfterMs
@@ -4197,7 +4273,7 @@ export async function projectManagedAgentSnapshots(
           : {}),
         ...(agent?.tokens ? { tokens: agent.tokens } : {}),
       };
-      return { state, agentDefinition, lifecycleState, listed, presence };
+      return { state, agentDefinition, lifecycleState, listed, presence, interruptRecovery };
     }),
   );
   let rootOwners: VerifiedRootOwner[] = [];
@@ -4292,7 +4368,8 @@ export function listedAgentRecord(
     actions.push("inspect");
     if (transcriptAvailable) actions.push("transcript");
     if (listed.steerable === true) actions.push("steer");
-    if (listed.state === "working" && !state.pendingAskId) actions.push("interrupt");
+    if (listed.state === "working" && !state.pendingAskId && !snapshot.interruptRecovery)
+      actions.push("interrupt");
     if (state.pendingAskId) {
       try {
         const ask = readPendingAsk(mailbox, state);
@@ -4328,6 +4405,7 @@ export function listedAgentRecord(
       : undefined;
   return {
     ...publicAgent,
+    ...(snapshot.interruptRecovery ? { interrupt_recovery: snapshot.interruptRecovery } : {}),
     agent: listed.label,
     available_tools: actions.map(agentToolName),
     ...(model ? { model } : {}),
@@ -5096,6 +5174,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   ): Promise<{
     runtime: Runtime;
     agent: any;
+    assignmentRequestId: string | undefined;
     controlState: ManagedAgentControlState;
   }> => {
     const snapshot = await snapshots(context, signal);
@@ -5111,6 +5190,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     if (!state) fail("target_not_found", "No valid managed state matched the agent", operation);
     if (state.ownerSessionId !== context.sessionManager.getSessionId())
       fail("target_not_found", "Agent belongs to another owner session", operation);
+    if (
+      (operation === "steer" || operation === "interrupt") &&
+      state.activeRequestId !== agent.active_request_id
+    )
+      fail("agent_busy", "Agent assignment changed during control resolution", operation);
     let cached = runtimes.get(agent.label);
     if (cached && !runtimeIdentityMatches(cached, state, agent)) {
       invalidateRuntime(agent.label);
@@ -5125,7 +5209,12 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     if (!runtimeIdentityMatches(runtime, state, agent))
       fail("target_not_found", "Agent identity does not match managed state", "identity");
     await validateRuntimeIntegration(runtime, context, signal);
-    return { runtime, agent, controlState: agent.state };
+    return {
+      runtime,
+      agent,
+      assignmentRequestId: state.activeRequestId,
+      controlState: agent.state,
+    };
   };
   const submit = async (
     runtime: Runtime,
@@ -5140,6 +5229,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     resultBindings: readonly ResultBinding[] = [],
     submitOptions: {
       waitForLock?: boolean;
+      controlAssignmentRequestId?: string;
       launchIdentity?: { terminalId: string; launchShellPid: number };
       beforeWrite?: (publish: () => void) => Promise<void> | void;
       evidence?: {
@@ -5223,11 +5313,28 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           updatedAt: Date.now(),
         });
       }
-      if (kind === "steer" && readUnacknowledgedRequest(runtime.mailboxPath, current))
-        fail("agent_busy", "Agent has an unacknowledged control request", operation, {
-          nextAction: "Resolve the pending control request before steering again.",
-        });
-      if (current.lastAck) {
+      if (kind === "steer" || kind === "interrupt") {
+        if (
+          !current.activeRequestId ||
+          current.activeRequestId !== submitOptions.controlAssignmentRequestId ||
+          current.resultError ||
+          pendingResultExists(runtime.mailboxPath, current.activeRequestId) ||
+          pendingResultExists(runtime.mailboxPath, current.completedRequestId)
+        )
+          fail("agent_busy", "Agent assignment changed or is settling", operation);
+        if (current.pendingAskId)
+          fail("agent_busy", "Agent is waiting for an owner reply", operation);
+        if (current.pendingInterrupt)
+          fail("agent_busy", "Agent interruption recovery is still pending", operation, {
+            nextAction:
+              "Use list_agents to review recovery and available tools; do not submit another control request.",
+          });
+        if (readUnacknowledgedRequest(runtime.mailboxPath, current))
+          fail("agent_busy", "Agent has an unacknowledged control request", operation, {
+            nextAction: "Resolve the exact pending control request before sending another.",
+          });
+      }
+      if (current.lastAck && current.lastAck.requestId !== current.pendingInterrupt?.requestId) {
         try {
           removeRequest(runtime.mailboxPath, current.lastAck.requestId);
           if (runtime.cleanupError?.startsWith("Acknowledged request could not be removed:"))
@@ -5256,6 +5363,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     } finally {
       release();
     }
+    const acceptedInterrupt = (state: ManagedAgentState): boolean =>
+      kind === "interrupt" &&
+      state.pendingInterrupt?.requestId === requestId &&
+      state.pendingInterrupt.assignmentRequestId === submitOptions.controlAssignmentRequestId;
     let acknowledgementObserved = false;
     options.onChanged();
     try {
@@ -5263,71 +5374,96 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       try {
         state = await waitForState(
           runtime.mailboxPath,
-          (candidate) => candidate.lastAck?.requestId === requestId,
+          (candidate) => candidate.lastAck?.requestId === requestId || acceptedInterrupt(candidate),
           { timeoutMs: 5000, signal },
         );
       } catch (error) {
-        if (kind !== "steer" || !["TimeoutError", "AbortError"].includes((error as Error)?.name))
-          throw error;
-        const reconcileRelease = tryClaimAssignmentLock(runtime.mailboxPath);
-        if (!reconcileRelease)
-          fail(
-            "internal_failure",
-            "Steering outcome is indeterminate; the assignment lock is occupied",
-            operation,
-          );
-        try {
-          const current = readAgentState(runtime.mailboxPath);
-          if (
-            !current ||
-            !sameIdentity(current, {
-              version: current.version,
-              build: options.build,
-              runId: runtime.runId,
-              ownerSessionId: runtime.ownerSessionId,
-              workspaceId: runtime.workspaceId,
-              agentLabel: runtime.label,
-              paneId: runtime.paneId,
-              rootSessionId: runtime.rootSessionId,
-              piSessionId: runtime.piSessionId ?? "",
-              piSessionFile: runtime.piSessionFile,
-              cwd: runtime.cwd,
-              updatedAt: current.updatedAt,
-            })
-          )
+        if (kind === "interrupt") {
+          let current: ManagedAgentState | undefined;
+          try {
+            current = readAgentState(runtime.mailboxPath);
+          } catch {
+            // Unreadable state cannot prove either acceptance or non-delivery.
+          }
+          if (current && (current.lastAck?.requestId === requestId || acceptedInterrupt(current)))
+            state = current;
+          else
             fail(
               "internal_failure",
-              "Steering outcome is indeterminate; agent identity changed",
-              operation,
-            );
-          if (current.lastAck?.requestId === requestId) state = current;
-          else {
-            const pending = readRequest(runtime.mailboxPath, requestId);
-            if (!pending || !isDeepStrictEqual(pending, request))
-              fail(
-                "internal_failure",
-                "Steering outcome is indeterminate; the exact request is no longer present",
-                operation,
-              );
-            removeRequest(runtime.mailboxPath, requestId);
-            fail(
-              "agent_busy",
-              "Steering request was cancelled before receiver acknowledgement",
+              "Interruption outcome is indeterminate for request " +
+                requestId +
+                "; do not submit another interrupt",
               operation,
               {
                 nextAction:
-                  "The instruction was not confirmed; refresh list_agents before deciding whether to steer again.",
+                  "Refresh list_agents to reconcile the exact request. An acknowledgement timeout does not prove non-delivery.",
               },
             );
+        } else if (
+          kind === "steer" &&
+          ["TimeoutError", "AbortError"].includes((error as Error)?.name)
+        ) {
+          const reconcileRelease = tryClaimAssignmentLock(runtime.mailboxPath);
+          if (!reconcileRelease)
+            fail(
+              "internal_failure",
+              "Steering outcome is indeterminate; the assignment lock is occupied",
+              operation,
+            );
+          try {
+            const current = readAgentState(runtime.mailboxPath);
+            if (
+              !current ||
+              !sameIdentity(current, {
+                version: current.version,
+                build: options.build,
+                runId: runtime.runId,
+                ownerSessionId: runtime.ownerSessionId,
+                workspaceId: runtime.workspaceId,
+                agentLabel: runtime.label,
+                paneId: runtime.paneId,
+                rootSessionId: runtime.rootSessionId,
+                piSessionId: runtime.piSessionId ?? "",
+                piSessionFile: runtime.piSessionFile,
+                cwd: runtime.cwd,
+                updatedAt: current.updatedAt,
+              })
+            )
+              fail(
+                "internal_failure",
+                "Steering outcome is indeterminate; agent identity changed",
+                operation,
+              );
+            if (current.lastAck?.requestId === requestId) state = current;
+            else {
+              const pending = readRequest(runtime.mailboxPath, requestId);
+              if (!pending || !isDeepStrictEqual(pending, request))
+                fail(
+                  "internal_failure",
+                  "Steering outcome is indeterminate; the exact request is no longer present",
+                  operation,
+                );
+              removeRequest(runtime.mailboxPath, requestId);
+              fail(
+                "agent_busy",
+                "Steering request was cancelled before receiver acknowledgement",
+                operation,
+                {
+                  nextAction:
+                    "The instruction was not confirmed; refresh list_agents before deciding whether to steer again.",
+                },
+              );
+            }
+          } finally {
+            reconcileRelease();
           }
-        } finally {
-          reconcileRelease();
-        }
+        } else throw error;
       }
-      if (!state || state.lastAck?.requestId !== requestId)
+      if (state.lastAck?.requestId !== requestId && !acceptedInterrupt(state))
         fail("internal_failure", "Agent acknowledgement identity did not match", operation);
-      const ack = state.lastAck;
-      if (!ack) fail("internal_failure", "Agent acknowledgement was missing", operation);
+      if (kind === "interrupt")
+        requireCompatibleBuild(options.build, state.build, operation, `Agent ${state.agentLabel}`);
+      const ack = state.lastAck?.requestId === requestId ? state.lastAck : undefined;
       if (
         !sameIdentity(state, {
           version: state.version,
@@ -5350,7 +5486,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         fail("target_not_found", error.message, operation);
       }
       acknowledgementObserved = true;
-      if (!ack.accepted) {
+      if (ack && !ack.accepted && !acceptedInterrupt(state)) {
         const category =
           ack.code === "busy" || ack.code === "idle"
             ? "agent_busy"
@@ -5398,7 +5534,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                   cwd: runtime.cwd,
                   updatedAt: current.updatedAt,
                 }) &&
-                current.lastAck?.requestId === requestId
+                current.lastAck?.requestId === requestId &&
+                current.pendingInterrupt?.requestId !== requestId
               ) {
                 removeRequest(runtime.mailboxPath, requestId);
                 if (runtime.cleanupError?.startsWith("Acknowledged request could not be removed:"))
@@ -5426,7 +5563,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
     const resolved = await resolveRuntime(context, params.agent, params.action, signal);
-    const { runtime, agent, controlState } = resolved;
+    const { runtime, agent, assignmentRequestId, controlState } = resolved;
     if (params.action === "inspect") {
       const snapshot = await inspectHerdrAgent(
         pi,
@@ -5485,7 +5622,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         : undefined;
       const nextAction = current?.pendingAskId
         ? "Answer the pending await_owner question with reply_agent."
-        : controlState === "settling" || pendingRequest
+        : controlState === "settling" || current?.pendingInterrupt || pendingRequest
           ? "Allow the current control or completion transition to finish."
           : controlState === "unknown"
             ? "Diagnose or recover the exact managed session before steering."
@@ -5595,7 +5732,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       requestId,
       operation,
       input.resultBindings,
-      manager ? { beforeWrite: (publish) => manager.revalidate(publish) } : undefined,
+      {
+        controlAssignmentRequestId: assignmentRequestId,
+        ...(manager ? { beforeWrite: (publish: () => void) => manager.revalidate(publish) } : {}),
+      },
     );
     return {
       ok: true,
@@ -5606,6 +5746,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             note: "Agent was waiting for child work. Message delivered via steering; nothing was interrupted.",
           }
         : {}),
+      ...(kind === "interrupt" ? { recovery_pending: true } : {}),
       agent: runtime.label,
       presentation_agent_definition: runtime.agentDefinition,
       request_id: sentRequestId,
@@ -6965,9 +7106,85 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     }
     return true;
   };
-  const resultCleanupReady = (runtime: Runtime, requestId: string, entries: readonly unknown[]) => {
-    if (!hasDeliveredResult(entries, resultIdentity(runtime, requestId))) return false;
-    const state = readAgentState(runtime.mailboxPath);
+  const reconcileDeliveredInterruptResult = (runtime: Runtime, requestId: string): void => {
+    const mailbox = runtime.mailboxPath;
+    const release = tryClaimAssignmentLock(mailbox);
+    if (!release) return;
+    try {
+      const current = readAgentState(mailbox);
+      if (!current || !sameIdentity(current, recordDependencies.runtimeIdentityState(runtime)))
+        return;
+      const marker = current.pendingInterrupt;
+      const accepted =
+        current.activeRequestId === requestId && marker?.assignmentRequestId === requestId;
+      const published =
+        !current.activeRequestId && current.completedRequestId === requestId && !marker
+          ? readUnacknowledgedRequest(mailbox, current)
+          : undefined;
+      if (!accepted && published?.kind !== "interrupt") return;
+      requireCompatibleBuild(
+        options.build,
+        current.build,
+        "cleanup",
+        `Agent ${current.agentLabel}`,
+      );
+      const result = readResult(mailbox, requestId);
+      if (
+        !result ||
+        result.runId !== current.runId ||
+        result.ownerSessionId !== current.ownerSessionId ||
+        result.workspaceId !== current.workspaceId ||
+        result.agentLabel !== current.agentLabel ||
+        result.paneId !== current.paneId ||
+        result.rootSessionId !== current.rootSessionId
+      )
+        return;
+      if (published) {
+        // Only the active assignment can admit an interrupt. With this generation
+        // completed and no newer active or queued assignment, the lone interrupt
+        // has no operation left to interrupt. It is not a new assignment.
+        if (
+          !published.build ||
+          !sameRuntimeBuild(options.build, published.build) ||
+          published.requestId === requestId ||
+          pendingResultExists(mailbox, published.requestId)
+        )
+          return;
+        removeRequest(mailbox, published.requestId);
+        return;
+      }
+      // The exact delivered result is authoritative, even after a receiver reload.
+      // Remove the retained request before retiring its marker so it cannot redeliver.
+      removeRequest(mailbox, marker!.requestId);
+      writeAgentState(mailbox, {
+        ...current,
+        activeRequestId: undefined,
+        completedRequestId: requestId,
+        pendingInterrupt: undefined,
+        resultError: undefined,
+        lastActivityAt: undefined,
+        updatedAt: Date.now(),
+      });
+    } finally {
+      release();
+    }
+  };
+  const resultCleanupReady = (runtime: Runtime, requestId: string, context: ExtensionContext) => {
+    if (
+      runtime.ownerSessionId !== context.sessionManager.getSessionId() ||
+      !hasDeliveredResult(context.sessionManager.getEntries(), resultIdentity(runtime, requestId))
+    )
+      return false;
+    let state = readAgentState(runtime.mailboxPath);
+    if (
+      state?.pendingInterrupt?.assignmentRequestId === requestId ||
+      (state?.completedRequestId === requestId &&
+        !state.activeRequestId &&
+        readUnacknowledgedRequest(runtime.mailboxPath, state)?.kind === "interrupt")
+    ) {
+      reconcileDeliveredInterruptResult(runtime, requestId);
+      state = readAgentState(runtime.mailboxPath);
+    }
     let notifications: OwnerMessageRecord[];
     try {
       notifications = readOwnerMessages(runtime.mailboxPath);
@@ -7077,8 +7294,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     context: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<boolean> => {
-    if (!resultCleanupReady(runtime, result.requestId, context.sessionManager.getEntries()))
-      return false;
+    if (!resultCleanupReady(runtime, result.requestId, context)) return false;
     if (!(await cleanupAfterDeliveredResult(runtime, result, context, signal))) return false;
     const key = resultKey(runtime, result.requestId);
     resultDeliveryEvidence.delete(key);
@@ -9850,7 +10066,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       name: "interrupt_agent",
       label: "interrupt agent",
       description:
-        "Cancel a live Agent's current Pi operation and continue the same assignment with replacement direction. If the Agent is blocked waiting for verified direct-child work, the message is delivered via steering instead; no operation is interrupted.",
+        "Request cancellation of a live Agent's current Pi operation and continuation of the same assignment with replacement direction. Acceptance does not prove settlement or continuation. If the Agent is blocked waiting for verified direct-child work, the message is delivered via steering instead; no operation is interrupted.",
       parameters: agentMessageParameters,
       promptSnippet: undefined,
       promptGuidelines: [FILE_HANDOFF_GUIDANCE],
@@ -10182,7 +10398,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal: AbortSignal,
     generation: number,
   ): Promise<void> => {
-    if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
+    if (signal.aborted || generation !== healthGeneration) return;
     const ownerSessionId = ctx.sessionManager.getSessionId();
     const { states: mailboxes, issues: stateIssues } = scanAgentStates();
     const workspaceId = agentWorkspaceId(ctx);
@@ -10196,8 +10412,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       attentionReminders.clear();
       return;
     }
+    // Interactive status already projects the same health during busy runs.
+    // Do not request a second inventory just to suppress model delivery.
+    if (!ctx.isIdle() && ctx.mode === "tui" && ctx.hasUI) return;
     const inventory = await herdrSessionSnapshot(pi, ctx, signal);
-    if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
+    if (signal.aborted || generation !== healthGeneration) return;
     const snapshot = await project(ctx, { inventory, mailboxes, stateIssues }, signal, {
       allowTranscriptDefinitionFallback: false,
     });
@@ -10216,7 +10435,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (!ownedRuns.has(runId)) attentionReminders.delete(runId);
     type PendingAttention = {
       state: ManagedAgentState;
-      condition: "result_error" | "lost" | "unknown" | "ask" | "blocked" | "handoff" | "stale";
+      condition:
+        | "result_error"
+        | "lost"
+        | "unknown"
+        | "ask"
+        | "blocked"
+        | "handoff"
+        | "stale"
+        | "interrupt";
+      recovery?: InterruptRecovery;
       message: Parameters<ExtensionAPI["sendMessage"]>[0] & { content: string };
       stillEligible: () => boolean;
       onSubmitted: () => void;
@@ -10377,6 +10605,67 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         });
         continue;
       }
+      if (agent.interruptRecovery) {
+        const recovery = agent.interruptRecovery;
+        const episode = [
+          "interrupt",
+          state.activeRequestId,
+          recovery.request_id,
+          recovery.phase,
+        ].join(":");
+        if (!recovery.overdue || !attentionDue(state.runId, episode, now)) continue;
+        const intervalMs = nextAttentionInterval(state.runId, episode);
+        const summary =
+          "Interrupt overdue: " +
+          recovery.phase +
+          " for " +
+          formatHealthAttentionDuration(recovery.pending_ms) +
+          ".";
+        const nextAction = [
+          "Acknowledgement is not proof of settlement or continuation. Do not send another interrupt or steer.",
+          ...(availableActions.includes("stop")
+            ? [
+                "stop_agent abandons this generation, including its applicable descendant cascade. A subsequent resume is a new bounded assignment, not automatic replay.",
+              ]
+            : []),
+        ].join(" ");
+        stageAttention({
+          state,
+          condition: "interrupt",
+          recovery,
+          message: {
+            customType: "pi-herdsman-agent-attention",
+            content: [
+              "Agent " + state.agentLabel + " needs interruption recovery attention.",
+              summary,
+              "Request: " + recovery.request_id,
+              "Available tools: " + (availableActions.map(agentToolName).join(", ") || "none"),
+              ...(recovery.diagnostic ? [recovery.diagnostic] : []),
+              nextAction,
+            ].join("\n"),
+            display: true,
+            details: {
+              reason: "interrupt_overdue",
+              summary,
+              diagnostic: recovery.diagnostic,
+              requestId: recovery.request_id,
+              runId: state.runId,
+              agentLabel: state.agentLabel,
+              piSessionId: state.piSessionId,
+              paneId: state.paneId,
+              availableActions,
+              nextReminderMs: intervalMs,
+              nextAction,
+            },
+          },
+          stillEligible: () =>
+            currentOwnedState(state, ownerSessionId)?.activeRequestId === state.activeRequestId,
+          onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+        });
+        continue;
+      }
+      if (attentionReminders.get(state.runId)?.episode.startsWith("interrupt:"))
+        attentionReminders.delete(state.runId);
       if (state.pendingAskId) {
         let ask: AskRecord | undefined;
         try {
@@ -10528,11 +10817,17 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         continue;
       }
       if (request && request.createdAt <= now && now - request.createdAt >= HEALTH_STALE_AFTER_MS) {
+        const interruptHasResult = (latest: ManagedAgentState) => {
+          if (request.kind !== "interrupt") return false;
+          const mailbox = agentMailboxPath(latest.workspaceId, latest.agentLabel);
+          return pendingResultExists(mailbox, latest.activeRequestId ?? latest.completedRequestId);
+        };
+        if (interruptHasResult(state)) continue;
         const episode = `handoff:${request.requestId}`;
         if (!attentionDue(state.runId, episode, now)) continue;
         const intervalMs = nextAttentionInterval(state.runId, episode);
         const current = currentOwnedState(state, ownerSessionId);
-        if (!current || !ctx.isIdle()) continue;
+        if (!current || interruptHasResult(current) || !ctx.isIdle()) continue;
         let currentRequest: RequestRecord | undefined;
         try {
           currentRequest = readUnacknowledgedRequest(
@@ -10576,7 +10871,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           },
           stillEligible: () => {
             const latest = currentOwnedState(state, ownerSessionId);
-            if (!latest) return false;
+            if (!latest || interruptHasResult(latest)) return false;
             try {
               return (
                 readUnacknowledgedRequest(
@@ -10731,7 +11026,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             "This is advisory inactivity, not proof of a hang.",
             "Streaming tool output does not count as qualifying progress.",
             "steer_agent queues a cooperative correction; it does not preempt the current operation.",
-            "Use interrupt_agent only when the current operation itself must be abandoned; interrupt_agent cancels that operation, supersedes earlier steering Pi has not yet delivered, and continues the same assignment.",
+            "Use interrupt_agent only when the current operation itself must be abandoned. It requests cancellation and replacement direction for the same assignment, superseding earlier undelivered steering. Acknowledgement does not prove settlement or continuation.",
             "Use stop_agent only to abandon the assignment or as destructive fallback.",
           ].join("\n"),
           display: true,
@@ -10789,7 +11084,19 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         case "lost":
           return latest.presence.kind === "lost" && !latest.state.completedRequestId;
         case "stale":
-          return latest.presence.kind === "live" && latest.listed.state === "working";
+          return (
+            latest.presence.kind === "live" &&
+            latest.listed.state === "working" &&
+            !latest.interruptRecovery
+          );
+        case "interrupt":
+          return (
+            latest.state.activeRequestId === item.state.activeRequestId &&
+            latest.interruptRecovery?.overdue === true &&
+            latest.interruptRecovery.request_id === item.recovery?.request_id &&
+            latest.interruptRecovery.phase === item.recovery.phase &&
+            latest.interruptRecovery.diagnostic === item.recovery.diagnostic
+          );
         case "ask":
           return latest.presence.kind !== "lost" && latest.presence.kind !== "unknown";
         case "unknown":
@@ -10826,6 +11133,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     }
     if (triggerSubmitted) for (const item of submitted) item.onSubmitted();
   };
+  let healthScanOnSettlement: ((ctx: ExtensionContext) => void) | undefined;
   const runAgentHealthScanner = (ctx: ExtensionContext, signal: AbortSignal): void => {
     const generation = ++healthGeneration;
     let healthInFlight = false;
@@ -10846,6 +11154,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           if (healthRescanRequested && !signal.aborted) requestHealthScan();
         });
     };
+    healthScanOnSettlement = undefined;
+    try {
+      const ownerSessionId = ctx.sessionManager.getSessionId();
+      healthScanOnSettlement = (current) => {
+        if (current.isIdle() && current.sessionManager.getSessionId() === ownerSessionId)
+          requestHealthScan();
+      };
+    } catch {
+      // Session identity may be temporarily unavailable; retain the periodic scan.
+    }
     if (healthTimer) clearTimeout(healthTimer);
     const schedule = (): void => {
       if (signal.aborted || generation !== healthGeneration) return;
@@ -10899,6 +11217,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       // Only retry messages previously submitted by this exact owner runtime.
       deliverOwnerMessages(runtime, context, undefined, true, undefined, false, retryMessageIds);
     }
+    healthScanOnSettlement?.(context);
   });
   return {
     listAgentStates,

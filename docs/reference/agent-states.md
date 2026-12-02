@@ -151,6 +151,20 @@ The stale episode is defined by its active request and last qualifying activity;
 first-attention diagnosis is bounded, and repeated reminders do not automatically
 repeat the live capture.
 
+## Interrupt recovery
+
+An unresolved interrupt is reported separately from the lifecycle state. It
+can be waiting for acknowledgment (since publication), for the original Pi
+operation to settle (since acceptance), or for the replacement run to start
+(since settlement). Acceptance does not prove settlement, and submission of
+the replacement does not prove it started.
+
+A phase becomes overdue after 60 seconds. This is a reporting threshold,
+not permission to abort again, stop, or restart. An overdue interrupt takes
+precedence over ordinary inactivity for the same assignment. Durable results,
+verified loss, and unresolved identity take precedence over interrupt recovery.
+See [Health attention](agent.md#health-attention).
+
 ## See also
 
 - [Lifecycle](../concepts/lifecycle.md)

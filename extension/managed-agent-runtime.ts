@@ -811,6 +811,17 @@ function executionFailureMessage(message: {
   return bound(`Agent model execution failed${identity ? ` (${identity})` : ""}: ${cause}`, 1024);
 }
 
+type LiveInterrupt = {
+  marker: NonNullable<ManagedAgentState["pendingInterrupt"]>;
+  assignment: ManagedAgentState;
+  request: RequestRecord;
+  text: string;
+  phase: "aborting" | "abort_failed" | "settled" | "sent" | "continued";
+  originalRun: number;
+  continuationRun?: number;
+  settledAt?: number;
+};
+
 export function createManagedAgentExecutionState() {
   return {
     assignment: undefined as ManagedAgentState | undefined,
@@ -828,7 +839,9 @@ export function createManagedAgentExecutionState() {
       | undefined,
     pendingResult: undefined as ResultRecord | undefined,
     pendingStateTransition: false,
-    pendingInterruptReplacement: undefined as string | undefined,
+    interrupt: undefined as LiveInterrupt | undefined,
+    runSequence: 0,
+    runPhase: undefined as "starting" | "started" | undefined,
     resultWriteAttempts: 0,
     retryTimer: undefined as ReturnType<typeof setInterval> | undefined,
     stateRetryTimer: undefined as ReturnType<typeof setInterval> | undefined,
@@ -1813,8 +1826,7 @@ export function registerManagedAgentInputHandlers(
     initialized(): boolean;
     pendingResult(): boolean;
     pendingStateTransition(): boolean;
-    pendingInterruptReplacement(): string | undefined;
-    setPendingInterruptReplacement(value: string | undefined): void;
+    interrupt(request: RequestRecord, state: ManagedAgentState, ctx: ExtensionContext): void;
     build: RuntimeBuild;
     sameIdentity(left: ManagedAgentState, right: ManagedAgentState): boolean;
     mutateState(
@@ -1856,7 +1868,8 @@ export function registerManagedAgentInputHandlers(
     if (!request) return { action: "handled" };
     let state = options.state();
     if (!options.initialized() || !state) return { action: "handled" };
-    if (state.lastAck?.requestId === id) return { action: "handled" };
+    if (state.lastAck?.requestId === id || state.pendingInterrupt?.requestId === id)
+      return { action: "handled" };
     if (
       request.runId !== state.runId ||
       request.ownerSessionId !== state.ownerSessionId ||
@@ -2011,13 +2024,13 @@ export function registerManagedAgentInputHandlers(
       );
       return { action: "handled" };
     }
-    if (controlRequest && options.pendingInterruptReplacement()) {
+    if (controlRequest && state.pendingInterrupt) {
       options.requestState.acknowledgeAndDiscard(
         id,
         false,
         ctx,
         "busy",
-        "Agent interrupt is still settling",
+        "Agent interrupt is still unresolved",
       );
       return { action: "handled" };
     }
@@ -2167,18 +2180,13 @@ export function registerManagedAgentInputHandlers(
         ...(thinking ? { thinking } : {}),
       });
     }
-    if (request.kind === "steer" || request.kind === "interrupt") {
+    if (request.kind === "interrupt") {
+      options.interrupt(request, state, ctx);
+      return { action: "handled" };
+    }
+    if (request.kind === "steer") {
       if (!options.requestState.acknowledge(id, true)) return { action: "handled" };
       options.setLatest("");
-      if (request.kind === "interrupt") {
-        const editorText = ctx.mode === "tui" ? ctx.ui.getEditorText() : undefined;
-        options.setPendingInterruptReplacement(
-          `Owner interrupt:\n\n${request.text}\n\nThe previous in-flight operation was intentionally aborted. Continue the original assignment using this replacement instruction.`,
-        );
-        ctx.abort();
-        if (editorText !== undefined) ctx.ui.setEditorText(editorText);
-        return { action: "handled" };
-      }
       return { action: "transform", text: request.text };
     }
     options.setLatest("");
@@ -2224,6 +2232,7 @@ export function registerManagedAgentActivityHandlers(
   },
 ): void {
   pi.on("agent_start", () => {
+    if (execution.runPhase) execution.runPhase = "started";
     const requestId = execution.assignment?.activeRequestId;
     execution.observation = requestId ? { requestId } : undefined;
   });
@@ -2289,6 +2298,9 @@ export function registerManagedAgentSettlementHandlers(
   pi: ExtensionAPI,
   execution: ReturnType<typeof createManagedAgentExecutionState>,
   options: {
+    mutateState(
+      update: (state: ManagedAgentState) => ManagedAgentState | undefined,
+    ): ManagedAgentState | undefined;
     delegationEnabled: boolean;
     tryClaimAssignmentLock(mailbox: string): (() => void) | undefined;
     sameIdentity(left: ManagedAgentState, right: ManagedAgentState): boolean;
@@ -2328,10 +2340,12 @@ export function registerManagedAgentSettlementHandlers(
         execution.stateRetryTimer = undefined;
         return;
       }
+      if (current.pendingInterrupt) removeRequest(mailbox, current.pendingInterrupt.requestId);
       const nextState: ManagedAgentState = {
         ...current,
         completedRequestId: current.activeRequestId,
         activeRequestId: undefined,
+        pendingInterrupt: undefined,
         lastActivityAt: undefined,
         updatedAt: Date.now(),
       };
@@ -2460,8 +2474,18 @@ export function registerManagedAgentSettlementHandlers(
           execution.retryTimer = undefined;
           return;
         }
+        const existing = currentState.pendingInterrupt && readResult(mailbox, current.requestId);
+        if (
+          existing &&
+          (existing.runId !== current.runId ||
+            existing.ownerSessionId !== current.ownerSessionId ||
+            existing.workspaceId !== current.workspaceId ||
+            existing.agentLabel !== current.agentLabel ||
+            existing.paneId !== current.paneId)
+        )
+          throw new Error("Active Agent result identity did not match state");
         execution.resultWriteAttempts++;
-        writeResult(mailbox, current);
+        if (!existing) writeResult(mailbox, current);
         execution.pendingResult = undefined;
         if (execution.retryTimer) clearInterval(execution.retryTimer);
         execution.retryTimer = undefined;
@@ -2503,9 +2527,12 @@ export function registerManagedAgentSettlementHandlers(
           try {
             const currentAssignment = execution.assignment;
             if (!currentAssignment) return;
+            if (currentAssignment.pendingInterrupt)
+              removeRequest(mailbox, currentAssignment.pendingInterrupt.requestId);
             const nextState: ManagedAgentState = {
               ...currentAssignment,
               activeRequestId: undefined,
+              pendingInterrupt: undefined,
               completedRequestId: undefined,
               lastActivityAt: undefined,
               resultError: recovery,
@@ -2547,19 +2574,132 @@ export function registerManagedAgentSettlementHandlers(
     if (execution.pendingResult && !execution.retryTimer)
       execution.retryTimer = setInterval(flush, 250);
   };
-  pi.on("agent_settled", async (event: { aborted: boolean }, ctx: ExtensionContext) => {
-    if (execution.pendingInterruptReplacement) {
-      const replacement = execution.pendingInterruptReplacement;
-      execution.pendingInterruptReplacement = undefined;
-      execution.latest = "";
-      pi.sendUserMessage(replacement);
+  let interruptRetryTimer: ReturnType<typeof setInterval> | undefined;
+  const stopInterruptRetry = () => {
+    if (interruptRetryTimer) clearInterval(interruptRetryTimer);
+    interruptRetryTimer = undefined;
+  };
+  const advanceInterrupt = (live: LiveInterrupt, ctx: ExtensionContext): void => {
+    if (!execution.initialized || execution.interrupt !== live) {
+      stopInterruptRetry();
       return;
     }
-    settleCurrentAgent(ctx, event.aborted);
+    if (live.phase !== "settled" && live.phase !== "continued") return;
+    const { marker } = live;
+    const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
+    let noLongerActionable = false;
+    const next = options.mutateState((current) => {
+      const pending = current.pendingInterrupt;
+      if (
+        !options.sameIdentity(current, live.assignment) ||
+        !isDeepStrictEqual(current.build, live.assignment.build) ||
+        ctx.sessionManager.getSessionId() !== current.piSessionId ||
+        pending?.requestId !== marker.requestId ||
+        pending.assignmentRequestId !== marker.assignmentRequestId ||
+        pending.acceptedAt !== marker.acceptedAt
+      ) {
+        noLongerActionable = true;
+        return undefined;
+      }
+      if (readResult(mailbox, marker.assignmentRequestId)) {
+        noLongerActionable = true;
+        return undefined;
+      }
+      const request = readRequest(mailbox, marker.requestId);
+      if ((request || live.phase === "settled") && !isDeepStrictEqual(request, live.request))
+        throw new Error("Retained interrupt request is missing or changed; cannot reconcile it");
+      if (live.phase === "continued") {
+        removeRequest(mailbox, marker.requestId);
+        return { ...current, pendingInterrupt: undefined, updatedAt: Date.now() };
+      }
+      if (current.pendingAskId || pending.settledAt !== undefined || live.settledAt === undefined) {
+        noLongerActionable = true;
+        return undefined;
+      }
+      return {
+        ...current,
+        pendingInterrupt: { ...pending, settledAt: live.settledAt },
+        updatedAt: Date.now(),
+      };
+    });
+    if (noLongerActionable) {
+      stopInterruptRetry();
+      execution.interrupt = undefined;
+      return;
+    }
+    if (!next) {
+      if (!interruptRetryTimer)
+        interruptRetryTimer = setInterval(() => advanceInterrupt(live, ctx), 250);
+      return;
+    }
+    stopInterruptRetry();
+    if (
+      live.phase === "continued" ||
+      live.originalRun !== execution.runSequence ||
+      execution.runPhase ||
+      !ctx.isIdle()
+    ) {
+      execution.interrupt = undefined;
+      return;
+    }
+    // Install the expectation before dispatch; sending is never retried.
+    live.phase = "sent";
+    execution.latest = "";
+    try {
+      pi.sendUserMessage(live.text);
+    } catch (error) {
+      options.appendStateError(ctx, error);
+    }
+  };
+  pi.on("message_start", (event, ctx) => {
+    const live = execution.interrupt;
+    if (
+      live?.phase !== "sent" ||
+      execution.runPhase !== "started" ||
+      execution.runSequence <= live.originalRun ||
+      ctx.sessionManager.getSessionId() !== live.assignment.piSessionId ||
+      event.message.role !== "user" ||
+      contentText(event.message.content, "") !== live.text
+    )
+      return;
+    live.phase = "continued";
+    live.continuationRun = execution.runSequence;
+    advanceInterrupt(live, ctx);
+  });
+  pi.on("agent_settled", async (event: { aborted: boolean }, ctx: ExtensionContext) => {
+    if (
+      execution.assignment &&
+      ctx.sessionManager.getSessionId() !== execution.assignment.piSessionId
+    )
+      return;
+    const settledRun = execution.runPhase ? execution.runSequence : undefined;
+    execution.runPhase = undefined;
+    const live = execution.interrupt;
+    const exactAssignment =
+      live &&
+      execution.assignment?.pendingInterrupt?.requestId === live.marker.requestId &&
+      execution.assignment.activeRequestId === live.marker.assignmentRequestId &&
+      options.sameIdentity(execution.assignment, live.assignment) &&
+      ctx.sessionManager.getSessionId() === live.assignment.piSessionId;
+    const originalSettled = exactAssignment && settledRun === live.originalRun;
+    if (originalSettled && live.phase === "aborting" && event.aborted) {
+      live.phase = "settled";
+      live.settledAt = Math.max(Date.now(), live.marker.acceptedAt);
+      advanceInterrupt(live, ctx);
+      return;
+    }
+    // A restored marker is not authority to replace or terminalize the interrupted run.
+    if (
+      !execution.assignment?.pendingInterrupt ||
+      (originalSettled && !event.aborted) ||
+      (exactAssignment && live.phase === "continued" && settledRun === live.continuationRun)
+    )
+      settleCurrentAgent(ctx, event.aborted);
     await options.settleControllerResults(ctx).catch(() => {});
   });
   return {
     cleanup() {
+      stopInterruptRetry();
       if (execution.retryTimer) clearInterval(execution.retryTimer);
       execution.retryTimer = undefined;
       if (execution.stateRetryTimer) clearInterval(execution.stateRetryTimer);
@@ -2588,7 +2728,8 @@ export function registerManagedAgentShutdownHandler(
       pendingStartupModels.delete(agentContext.sessionManager);
     options.shutdownController();
     options.statusRuntime.shutdown();
-    execution.pendingInterruptReplacement = undefined;
+    execution.interrupt = undefined;
+    execution.runPhase = undefined;
     options.resetLeafStatus();
     options.abortMetadata();
     execution.initialized = false;
@@ -2787,6 +2928,11 @@ export function registerManagedAgentRuntime(
     const definition = process.env.PI_HERDSMAN_AGENT_DEFINITION!;
     const label = process.env.PI_HERDSMAN_LABEL!;
     const owner = execution.initialized ? execution.assignment : undefined;
+    if (owner?.piSessionId === ctx.sessionManager.getSessionId()) {
+      // Pi emits this once per session run, not for its low-level retries or continuations.
+      execution.runSequence++;
+      execution.runPhase = "starting";
+    }
     event.systemPromptOptions.sections.pi_herdsman_agent = [
       `Pi Herdsman runtime: ${formatRuntimeBuild(options.build)}`,
       `identity: ${displayIdentity(definition, label)}`,
@@ -2892,7 +3038,7 @@ export function registerManagedAgentRuntime(
     },
   });
   const mutateAgentState = (
-    update: (current: ManagedAgentState) => ManagedAgentState,
+    update: (current: ManagedAgentState) => ManagedAgentState | undefined,
   ): ManagedAgentState | undefined => {
     const state = execution.assignment;
     if (!state) return undefined;
@@ -2903,6 +3049,7 @@ export function registerManagedAgentRuntime(
       const current = readAgentState(mailbox);
       if (!current || !sameManagedAgentIdentity(current, state)) return undefined;
       const next = update(current);
+      if (!next) return undefined;
       writeAgentState(mailbox, next);
       execution.assignment = next;
       execution.mutationErrorReported = false;
@@ -3252,9 +3399,69 @@ export function registerManagedAgentRuntime(
     initialized: () => execution.initialized,
     pendingResult: () => !!execution.pendingResult,
     pendingStateTransition: () => execution.pendingStateTransition,
-    pendingInterruptReplacement: () => execution.pendingInterruptReplacement,
-    setPendingInterruptReplacement: (value) => {
-      execution.pendingInterruptReplacement = value;
+    interrupt: (request, state, ctx) => {
+      const assignmentRequestId = state.activeRequestId;
+      if (!assignmentRequestId) return;
+      if (!execution.runPhase) {
+        requestState.acknowledgeAndDiscard(
+          request.requestId,
+          false,
+          ctx,
+          "idle",
+          "Agent has no observed Pi run to interrupt",
+        );
+        return;
+      }
+      const originalRun = execution.runSequence;
+      const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
+      const next = mutateAgentState((current) => {
+        if (
+          !execution.initialized ||
+          execution.pendingResult ||
+          execution.pendingStateTransition ||
+          !sameManagedAgentIdentity(current, state) ||
+          !current.build ||
+          !sameRuntimeBuild(current.build, options.build) ||
+          ctx.sessionManager.getSessionId() !== current.piSessionId ||
+          current.activeRequestId !== assignmentRequestId ||
+          current.pendingAskId ||
+          current.completedRequestId ||
+          current.resultError ||
+          current.pendingInterrupt ||
+          current.lastAck?.requestId === request.requestId ||
+          ctx.isIdle() ||
+          ctx.signal?.aborted ||
+          !isDeepStrictEqual(readRequest(mailbox, request.requestId), request) ||
+          readResult(mailbox, assignmentRequestId)
+        )
+          return undefined;
+        const acceptedAt = Date.now();
+        return {
+          ...current,
+          lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: acceptedAt },
+          pendingInterrupt: { requestId: request.requestId, assignmentRequestId, acceptedAt },
+          updatedAt: acceptedAt,
+        };
+      });
+      if (!next?.pendingInterrupt) return;
+      execution.interrupt = {
+        marker: next.pendingInterrupt,
+        assignment: next,
+        request,
+        originalRun,
+        text: `Owner interrupt (request ${request.requestId}):\n\n${request.text}\n\nThe previous in-flight operation was intentionally aborted. Continue the original assignment using this replacement instruction.`,
+        phase: "aborting",
+      };
+      execution.latest = "";
+      const editorText = ctx.mode === "tui" ? ctx.ui.getEditorText() : undefined;
+      try {
+        ctx.abort();
+      } catch (error) {
+        if (execution.interrupt?.phase === "aborting") execution.interrupt.phase = "abort_failed";
+        options.appendError(ctx, "pi_herdsman_state_error", error);
+      } finally {
+        if (editorText !== undefined) ctx.ui.setEditorText(editorText);
+      }
     },
     build: options.build,
     sameIdentity: sameManagedAgentIdentity,
@@ -3290,6 +3497,7 @@ export function registerManagedAgentRuntime(
     reportMetadata: (state, ctx, patch) => metadataPublisher.report(state, ctx, patch),
   });
   const resultLifecycle = registerManagedAgentSettlementHandlers(pi, execution, {
+    mutateState: mutateAgentState,
     delegationEnabled,
     tryClaimAssignmentLock: options.tryClaimAssignmentLock,
     sameIdentity: sameManagedAgentIdentity,
@@ -3362,7 +3570,7 @@ export function createManagedAgentRequestState(
     const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
     let requestPresent = false;
     const next = options.mutateState((current) => {
-      if (!readRequest(mailbox, requestId)) return current;
+      if (current.pendingInterrupt || !readRequest(mailbox, requestId)) return current;
       requestPresent = true;
       return {
         ...current,
@@ -3397,6 +3605,7 @@ export function createManagedAgentRequestState(
     try {
       const current = readAgentState(mailbox);
       if (!current || !options.sameIdentity(current, state)) return;
+      if (current.pendingInterrupt?.requestId === requestId) return;
       if (!existsSync(join(mailbox, `request-${requestId}.json`))) return;
       const next = {
         ...current,
@@ -3440,7 +3649,10 @@ export function createManagedAgentRequestState(
     }
   };
   const eligibleToAsk = (state = options.state()): boolean =>
-    !!state && eligibleToNotify(state) && options.allDirectChildrenAskBlocked(state);
+    !!state &&
+    !state.pendingInterrupt &&
+    eligibleToNotify(state) &&
+    options.allDirectChildrenAskBlocked(state);
   const eligibleToNotify = (state = options.state()): boolean => {
     return (
       !!state?.activeRequestId &&
@@ -3464,7 +3676,10 @@ export function createManagedAgentRequestState(
     if (state.pendingAskId) return "already waiting for an owner reply";
     if (state.completedRequestId || options.pendingResult()) return "assignment is settling";
     if (options.pendingStateTransition()) return "assignment state is settling";
-    if (unacknowledgedRequestExists(process.env.PI_HERDSMAN_MAILBOX!, state))
+    if (
+      state.pendingInterrupt ||
+      unacknowledgedRequestExists(process.env.PI_HERDSMAN_MAILBOX!, state)
+    )
       return "a control request is still pending";
     if (!options.allDirectChildrenAskBlocked(state)) return "direct agent work is still active";
     return "agent state is not eligible";
@@ -3805,13 +4020,16 @@ export function registerManagedAgentSessionStartHandler(
               result.paneId === execution.assignment.paneId &&
               result.requestId === execution.assignment.activeRequestId
             ) {
-              execution.assignment = {
-                ...execution.assignment,
-                activeRequestId: undefined,
-                completedRequestId: result.requestId,
-                lastActivityAt: undefined,
-                updatedAt: Date.now(),
-              };
+              // Keep unresolved intent intact for authoritative owner result reconciliation.
+              if (!execution.assignment.pendingInterrupt) {
+                execution.assignment = {
+                  ...execution.assignment,
+                  activeRequestId: undefined,
+                  completedRequestId: result.requestId,
+                  lastActivityAt: undefined,
+                  updatedAt: Date.now(),
+                };
+              }
               forceActivityTouch = false;
             } else if (result) {
               options.appendError(

@@ -1023,6 +1023,72 @@ test("acknowledgement identity determines whether a handoff remains pending", ()
   );
   assert.equal(unacknowledgedRequestExists(path, state), true);
 });
+test("pending interrupt is assignment-correlated, strict durable intent", (t) => {
+  const path = mkdtempSync(join(tmpdir(), "herdsman-interrupt-state-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const assignmentRequestId = randomUUID();
+  const pendingInterrupt = { requestId: randomUUID(), assignmentRequestId, acceptedAt: 10 };
+  const active = { ...state, activeRequestId: assignmentRequestId };
+  for (const marker of [pendingInterrupt, { ...pendingInterrupt, settledAt: 10 }]) {
+    writeAgentState(path, { ...active, pendingInterrupt: marker });
+    assert.deepEqual(readAgentState(path)?.pendingInterrupt, marker);
+  }
+  for (const marker of [
+    { ...pendingInterrupt, requestId: "../interrupt" },
+    { ...pendingInterrupt, assignmentRequestId: randomUUID() },
+    { ...pendingInterrupt, requestId: assignmentRequestId },
+    { ...pendingInterrupt, acceptedAt: -1 },
+    { ...pendingInterrupt, acceptedAt: 1.5 },
+    { ...pendingInterrupt, settledAt: Infinity },
+    { ...pendingInterrupt, settledAt: 9 },
+    { ...pendingInterrupt, text: "not stored in state" },
+  ])
+    assert.throws(
+      () => writeAgentState(path, { ...active, pendingInterrupt: marker }),
+      /pending interrupt/,
+    );
+  assert.throws(() => writeAgentState(path, { ...state, pendingInterrupt }), /pending interrupt/);
+});
+
+test("retained interrupts are skipped after ACK changes but still count as physical mail", (t) => {
+  const path = mkdtempSync(join(tmpdir(), "herdsman-interrupt-request-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const activeRequestId = randomUUID();
+  const request: RequestRecord = {
+    version: 5,
+    build: state.build,
+    runId: state.runId,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: state.agentLabel,
+    paneId: state.paneId,
+    requestId: randomUUID(),
+    kind: "interrupt",
+    text: "replace the current operation",
+    createdAt: 1,
+  };
+  const active: ManagedAgentState = {
+    ...state,
+    activeRequestId,
+    lastAck: { requestId: randomUUID(), accepted: false, acknowledgedAt: 3 },
+    pendingInterrupt: {
+      requestId: request.requestId,
+      assignmentRequestId: activeRequestId,
+      acceptedAt: 2,
+    },
+  };
+  writeRequest(path, request);
+  assert.equal(unacknowledgedRequestExists(path, active), false);
+  assert.deepEqual(readUnacknowledgedRequest(path), request);
+  const newer = { ...request, kind: "steer" as const, requestId: randomUUID() };
+  writeRequest(path, newer);
+  assert.deepEqual(readUnacknowledgedRequest(path, active), newer);
+  writeRequest(path, { ...request, kind: "steer" });
+  assert.throws(() => readUnacknowledgedRequest(path, active), /not an interrupt/);
+  writeRequest(path, { ...request, paneId: "different-pane" });
+  assert.throws(() => readUnacknowledgedRequest(path, active), /identity/);
+});
+
 test("malformed request handoff fails closed", () => {
   const path = mkdtempSync(join(tmpdir(), "pi-herdsman-mailbox-test-"));
   resetAgentMailbox(path);

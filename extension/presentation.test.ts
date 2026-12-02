@@ -6386,6 +6386,39 @@ test("steer result reports queued non-preemptive delivery", () => {
   }
 });
 
+test("interrupt acceptance and blocked-child steering report distinct outcomes", () => {
+  for (const fallback of [false, true]) {
+    const details = {
+      ok: true,
+      action: "interrupt",
+      agent: "review",
+      request_id: "interrupt-1",
+      ...(fallback ? { delivered_as: "steer" } : { recovery_pending: true }),
+    };
+    assert.match(
+      formatToolModelResult("interrupt", details),
+      fallback
+        ? /nothing was interrupted/
+        : /Acknowledgement is not proof of settlement or continuation/,
+    );
+    assert.match(
+      renderedText(
+        renderCoordinationResult(
+          "agent",
+          "interrupt",
+          { details },
+          { expanded: true },
+          presentationTheme,
+          {
+            args: { action: "interrupt", agent: "review" },
+          },
+        ),
+      ),
+      fallback ? /steering queued · nothing interrupted/ : /interrupt accepted · recovery pending/,
+    );
+  }
+});
+
 test("model-facing Agent results show current choices and label requests as unobserved", () => {
   const entries = [{ model: "provider/model/id", thinking: ["off", "low"] }];
   const catalog = formatToolModelResult("list", {
@@ -6452,7 +6485,7 @@ test("successful control results contain factual assignment evidence", (_t) => {
       });
       if (action === "interrupt") {
         assert.match(rendered, /Interrupt accepted for agent agent\./);
-        assert.match(rendered, /asked to stop/);
+        assert.match(rendered, /recovery is pending/);
       } else assert.match(rendered, /agent agent\./);
       assert.match(rendered, /Session: session/);
       assert.match(rendered, /Request: request/);
