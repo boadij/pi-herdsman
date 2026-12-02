@@ -42,6 +42,7 @@ import {
   storePeerCorrespondence,
   type PeerCorrespondence,
 } from "../extension/peer-correspondence.ts";
+import { resolveRemotePeerOutboundRetry } from "../extension/peer-transport.ts";
 
 const id = () => randomUUID();
 const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
@@ -94,12 +95,14 @@ test("bridge recovers after process death at both durable acceptance cut points"
       { cut: "inbox-publication-durable", consumed: false },
       { cut: "inbox-publication-durable", consumed: true },
       { cut: "pending-marker-durable", consumed: false, retargetCrash: true },
+      { cut: "pending-marker-durable", consumed: false, concurrentAccept: true },
       { cut: "pending-marker-durable", consumed: false, replacement: true },
     ] as const;
     for (const scenario of scenarios) {
       const { cut, consumed } = scenario;
       const replacement = "replacement" in scenario && scenario.replacement;
       const retargetCrash = "retargetCrash" in scenario && scenario.retargetCrash;
+      const concurrentAccept = "concurrentAccept" in scenario && scenario.concurrentAccept;
       const messageId = id();
       const withAttachments = cut === "inbox-publication-durable";
       const binding = { ref: "result:scout#1", canonicalRef: `result:${id()}` };
@@ -165,7 +168,7 @@ test("bridge recovers after process death at both durable acceptance cut points"
         markerDir,
         `${createHash("sha256").update(`${originSession}\0${messageId}`).digest("hex")}.json`,
       );
-      if (cut === "pending-marker-durable" && !replacement && !retargetCrash) {
+      if (cut === "pending-marker-durable" && !replacement && !retargetCrash && !concurrentAccept) {
         const peerPath = writePeerLeadRecord(runtime, {
           ...manager,
           build: { ...HERDSMAN_BUILD, sha256: "a".repeat(64) },
@@ -229,8 +232,9 @@ test("bridge recovers after process death at both durable acceptance cut points"
         },
       );
       assert.equal(acceptCrash.error, undefined, acceptCrash.stderr);
+      assert.equal(existsSync(marker), true, acceptCrash.stderr);
       assert.equal(JSON.parse(readFileSync(marker, "utf8")).status, "pending");
-      if (cut === "pending-marker-durable" && !replacement && !retargetCrash) {
+      if (cut === "pending-marker-durable" && !replacement && !retargetCrash && !concurrentAccept) {
         const pending = JSON.parse(readFileSync(marker, "utf8"));
         delete pending.transfer.attachments;
         writeFileSync(marker, JSON.stringify(pending));
@@ -265,6 +269,84 @@ test("bridge recovers after process death at both durable acceptance cut points"
       } else {
         assert.equal(acceptCrash.status, null, acceptCrash.stderr);
         assert.equal(acceptCrash.signal, "SIGKILL", cut);
+      }
+
+      if (concurrentAccept) {
+        const digest = peerPayloadDigest({ record, attachments });
+        const dataRoot = herdsmanDataRoot();
+        // Return the stale pending bytes only after a real accept has finished.
+        const preload = `
+          import { strict as assert } from "node:assert";
+          import { spawnSync } from "node:child_process";
+          import fs from "node:fs";
+          import { syncBuiltinESMExports } from "node:module";
+          const read = fs.readFileSync;
+          let intercepted = false;
+          fs.readFileSync = (path, ...args) => {
+            const contents = read(path, ...args);
+            if (path === ${JSON.stringify(marker)} && !intercepted) {
+              intercepted = true;
+              const pending = JSON.parse(contents);
+              assert.equal(pending.status, "pending");
+              const accept = spawnSync(process.execPath, ["bin/peer-bridge.ts", "accept"], {
+                input: JSON.stringify(pending.transfer),
+                encoding: "utf8",
+              });
+              assert.equal(accept.status, 0, accept.stderr);
+              assert.deepEqual(JSON.parse(accept.stdout), { accepted: true, id: pending.transfer.record.id });
+            }
+            return contents;
+          };
+          syncBuiltinESMExports();
+        `;
+        const output = spawnSync(
+          process.execPath,
+          [
+            "--experimental-strip-types",
+            `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+            "--import=./bin/peer-bridge-accepted-write-failure.test-support.mjs",
+            "bin/peer-bridge.ts",
+            "status",
+          ],
+          {
+            input: JSON.stringify({
+              id: messageId,
+              originSession,
+              recipientSession: sessionId,
+              digest,
+              expectedDataRoot: dataRoot,
+            }),
+            encoding: "utf8",
+          },
+        );
+        assert.equal(output.status, 0, output.stderr);
+        const savedMarker = JSON.parse(readFileSync(marker, "utf8"));
+        assert.equal(savedMarker.status, "accepted");
+        assert.equal(savedMarker.digest, digest);
+        assert.deepEqual(
+          readCoordinationMessage(chiefMessagePath(runtime, sessionId, messageId)),
+          record,
+        );
+        const status = JSON.parse(output.stdout);
+        assert.deepEqual(status, { dataRoot, id: messageId, digest, status: "accepted" });
+        assert.deepEqual(
+          resolveRemotePeerOutboundRetry(
+            {
+              id: messageId,
+              machine: { id: "test", label: "test", target: "test", reachable: true },
+              dataRoot,
+              session: originSession,
+              claimId: leaseId,
+              recipientSession: sessionId,
+              digest,
+              envelope: JSON.stringify(transfer),
+            },
+            status,
+            { dataRoot, peers: [{ piSessionId: sessionId, claim: manager.claim }] },
+          ),
+          { kind: "accepted" },
+        );
+        continue;
       }
 
       if (cut === "inbox-publication-durable" && consumed) {
