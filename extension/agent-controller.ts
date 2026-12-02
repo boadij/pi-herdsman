@@ -8642,14 +8642,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 }
               : undefined,
           });
-          if (overrides && Object.hasOwn(overrides, "thinking"))
-            validateAgentThinkingOverride(
-              ctx,
-              overrides.thinking,
-              configured,
-              assignmentModel,
-              inheritedModel,
-            );
+          const thinkingOverrideModel =
+            overrides && Object.hasOwn(overrides, "thinking")
+              ? validateAgentThinkingOverride(
+                  ctx,
+                  overrides.thinking,
+                  configured,
+                  assignmentModel,
+                  inheritedModel,
+                )
+              : undefined;
           const assignmentThinking =
             overrides?.thinking ?? (overrides?.model === undefined ? undefined : null);
           const thinking = resolveLaunchThinking(
@@ -8660,10 +8662,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           const thinkingMode =
             thinking !== undefined && overrides?.thinking === undefined ? "clamp" : undefined;
           let expectedStartupModel: StartupModelExpectation | undefined;
-          if (assignmentModel) {
+          const exactOverrideModel = thinkingOverrideModel ?? assignmentModel;
+          if (exactOverrideModel) {
             expectedStartupModel = {
-              provider: assignmentModel.provider,
-              id: assignmentModel.id,
+              provider: exactOverrideModel.provider,
+              id: exactOverrideModel.id,
               requireCatalog: true,
               thinking,
               thinkingMode,

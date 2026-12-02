@@ -1,4 +1,5 @@
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -84,6 +85,7 @@ const {
   ownedAssignmentChildren,
   resolveAssignmentSession: resolveOwnedAssignmentSession,
 } = await import("./agent-controller.ts");
+const { assertStartupModel } = await import("./agent-model-overrides.ts");
 
 test("accepted assignment history normalizes legacy and custom receipts and rejects conflicts", () => {
   const owner = LEAD_SESSION_ID;
@@ -7785,8 +7787,22 @@ test("task model overrides enforce live policy through physical launch", async (
     join(project, ".pi", "agents", "model-override.md"),
     "---\nname: model-override\nmodel: pinned\nthinking: high\nnoExtensions: true\n---\nproject",
   );
+  const modelFixture = (provider: string, id: string, reasoning: boolean): Model<Api> => ({
+    provider,
+    id,
+    name: id,
+    api: "openai-completions",
+    baseUrl: "https://example.test",
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    reasoning,
+    contextWindow: 8_000,
+    maxTokens: 1_000,
+  });
   const selected = { provider: "extension/provider", id: "test/model" };
   const pinned = { provider: "second", id: "pinned", reasoning: true };
+  const selectedModel = modelFixture(selected.provider, selected.id, false);
+  const pinnedModel = modelFixture(pinned.provider, pinned.id, true);
   let available = [selected, pinned];
   const selectedToken = "extension/provider/test/model";
   const startArgs: string[][] = [];
@@ -7931,12 +7947,37 @@ test("task model overrides enforce live policy through physical launch", async (
     disableDuringStartup = true;
     const thinkingRevoked = await delegate({ thinking: "high" });
     assert.match(thinkingRevoked.details.error.message, /disabled/);
+    const thinkingExpectation = {
+      provider: pinned.provider,
+      id: pinned.id,
+      requireCatalog: true,
+      thinking: "high" as const,
+    };
     assert.ok(
       tabCreateArgs
         .at(-1)
-        ?.includes(
-          `PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify({ selector: "SECOND/PINNED", thinking: "high" })}`,
+        ?.includes(`PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify(thinkingExpectation)}`),
+      JSON.stringify(tabCreateArgs.at(-1)),
+    );
+    assert.throws(
+      () =>
+        assertStartupModel(
+          { model: pinnedModel, thinkingLevel: "high", modelRegistry: { find: () => undefined } },
+          thinkingExpectation,
         ),
+      /from the child catalog/,
+    );
+    assert.throws(
+      () =>
+        assertStartupModel(
+          {
+            model: selectedModel,
+            thinkingLevel: "high",
+            modelRegistry: { find: () => pinnedModel },
+          },
+          thinkingExpectation,
+        ),
+      /was not selected from the child catalog/,
     );
     assert.equal(startArgs.length, 0);
     disableDuringStartup = false;
