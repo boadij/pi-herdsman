@@ -6497,7 +6497,12 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
       prompt,
       /For a new objective requiring independent project-assignment ownership, use delegate_work when authorized/,
     );
-    assert.match(prompt, /message_staff changes or coordinates work within an existing assignment/);
+    assert.match(
+      prompt,
+      /For assigned work, message_staff changes or coordinates the existing assignment/,
+    );
+    assert.match(prompt, /original assignment branch for assigned Managed Leads/);
+    assert.match(prompt, /discovered target for ordinary supervised Leads/);
     assert.match(prompt, /resume_work recovers a paused assignment/);
     assert.match(
       prompt,
@@ -6558,6 +6563,26 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     assert.ok(mergeTool);
     assertPortableToolSchema(mergeTool);
     assert.deepEqual([...mergeTool.parameters.required].sort(), ["branch", "expected_head"]);
+    for (const name of [
+      "inspect_staff",
+      "read_staff_transcript",
+      "message_staff",
+      "resume_work",
+      "stop_lead",
+      "remove_worktree",
+      "integrate_branch",
+    ]) {
+      assert.match(
+        pi.tools.find((tool) => tool.name === name)?.parameters.properties.branch.description ?? "",
+        /Original assignment branch returned by list_staff, regardless of the currently checked-out Git branch/,
+        name,
+      );
+    }
+    assert.match(
+      pi.tools.find((tool) => tool.name === "delegate_work")?.parameters.properties.branch
+        .description ?? "",
+      /Git branch for new work/,
+    );
     for (const [name, terms] of [
       ["resume_work", ["already running", "without relaunching it"]],
       ["remove_worktree", ["owned Agents", "Pending human approval performs no cleanup"]],

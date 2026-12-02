@@ -54,15 +54,19 @@ ownership:          Lead -> Agent -> Agent
 ```
 
 An ordinary Lead in a verified project worktree group has the active project
-Manager as its supervisor; otherwise Chief supervises it when eligible. A Lead
-is managed for project execution only when exactly one current
-`ProjectAssignment` for the repository names its exact Pi session. Manager
-supervision of an ordinary Lead permits bounded discovery and communication,
-including live inspection, persisted transcript access when available, and
-cooperative steering through authorized messages. It does not grant project
-execution control, Agent ownership, or automatic project-result delivery. The
-Lead may reply explicitly with `message_manager` or `message_chief`, according
-to its verified direct supervisor. Supervision does not
+Manager as its supervisor; otherwise Chief supervises it when eligible.
+A Managed Lead is established for Manager-assigned project execution and
+retains that session identity even when its assignment becomes unavailable or
+retired. Authority to execute assigned project work requires exactly one
+verified current `ProjectAssignment` for the repository naming its exact Pi
+session.
+
+Manager supervision of an ordinary Lead permits bounded discovery and
+communication, including live inspection, persisted transcript access when
+available, and cooperative steering through authorized messages. It does not
+grant project execution control, Agent ownership, or automatic project-result
+delivery. The Lead may reply explicitly with `message_manager` or
+`message_chief`, according to its verified direct supervisor. Supervision does not
 grant Agent ownership: Manager and Chief can own only Agents they directly start
 from their own exact Pi session, when their effective `agents` profile permits
 it.
@@ -246,18 +250,21 @@ intermediate coordinators.
 Peer reachability is distinct from supervision authority. Manager-to-Manager
 peers remain global. Ordinary Leads can peer globally, but when either Lead has
 an exact current `ProjectAssignment`, both must belong to the same verified
-Herdr worktree group on the same socket. Assignment state determines whether a
-Lead is managed; Herdr topology determines the group. A branch, checkout name,
-cwd, or presentation label alone establishes neither. Exact session targeting
-does not bypass eligibility, and queued delivery rechecks the recipient's
-current boundary while retaining the sender's submission-time scope.
+Herdr worktree group on the same socket. Immutable session kind establishes
+Managed Lead identity; current assignment evidence and Herdr topology determine
+assigned Lead peer eligibility. A branch, checkout name, cwd, or presentation
+label alone establishes neither. Exact session targeting does not bypass
+eligibility, and queued delivery rechecks the recipient's current boundary while
+retaining the sender's submission-time scope.
 Assignment mutations and peer authorization share a short-lived user-global
 process lock. Herdsman scans and validates the existing branch-keyed assignment
-records across all socket namespaces while holding it; only a complete
-no-match proves a Lead ordinary. Thus an ordinary Lead with no Git worktree
-group remains globally reachable. Corrupt, ambiguous, or incomplete evidence
-fails closed. Assignment records remain the sole durable authority; no session
-index is maintained.
+records across all socket namespaces while holding it. Ordinary peer
+eligibility requires both ordinary session kind and a complete inventory with
+no matching assignment. A Managed Lead without a verified current assignment
+is not eligible as an ordinary peer. An eligible ordinary Lead with no Git
+worktree group remains globally reachable. Corrupt, ambiguous, or incomplete
+evidence fails closed. Assignment records remain the sole durable assignment
+authority; no session index is maintained.
 For peers on another Herdr socket, Herdsman uses their live generation-bound
 published group and socket-scoped assignment evidence; it does not add a
 cross-socket topology RPC. Delivery always rechecks the recipient locally.

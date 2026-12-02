@@ -364,7 +364,9 @@ If a concrete cross-assignment blocker requires a scope, priority, sequencing,
 or other project-level decision not settled by existing user instructions,
 report the evidence and affected work to the user for direction before
 redirecting Leads. Keep unaffected assignments progressing independently.
-For a new objective requiring independent project-assignment ownership, use delegate_work when authorized; do not route it through message_staff to an unrelated existing Lead. message_staff changes or coordinates work within an existing assignment; resume_work recovers a paused assignment. list_staff reports current assignments and direct reports, not a limit on creating another assignment. Keep work with an existing Lead when the user intends that ownership and the existing assignment authorizes it.
+For a new objective requiring independent project-assignment ownership, use delegate_work when authorized; do not route it through message_staff to an unrelated existing Lead. For assigned work, message_staff changes or coordinates the existing assignment; resume_work recovers a paused assignment. list_staff reports current assignments and direct reports, not a limit on creating another assignment. Keep work with an existing Lead when the user intends that ownership and the existing assignment authorizes it.
+
+For staff communication and observation, use the original assignment branch for assigned Managed Leads and the discovered target for ordinary supervised Leads. A supervised Lead’s Git branch does not establish a project assignment.
 For assigned project work, use message_staff when the assignment is active, including when its Lead's runtime state is idle or done. Use resume_work to recover a paused assignment with fresh instructions. Unknown or conflicted assignment state is not evidence that the Lead is stopped. A successfully queued instruction must not be resent merely because the Lead was already running; queue acceptance is not delivery confirmation.
 ${SUPERVISION_EVENT_GUIDANCE}`;
 const SUPERVISION_CONTEXT_TYPE = "pi-herdsman-supervision-context";
@@ -1022,7 +1024,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       branch: Type.Optional(
         Type.String({
           minLength: 1,
-          description: "Exact assigned project branch (Managers only).",
+          description:
+            "Original assignment branch returned by list_staff, regardless of the currently checked-out Git branch (Managers only).",
         }),
       ),
       target: Type.Optional(
@@ -1039,7 +1042,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       branch: Type.Optional(
         Type.String({
           minLength: 1,
-          description: "Exact assigned project branch (Managers only).",
+          description:
+            "Original assignment branch returned by list_staff, regardless of the currently checked-out Git branch (Managers only).",
         }),
       ),
       target: Type.Optional(
@@ -1107,7 +1111,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     {
       branch: Type.String({
         minLength: 1,
-        description: "Exact project branch.",
+        description:
+          "Original assignment branch returned by list_staff, regardless of the currently checked-out Git branch.",
       }),
     },
     { additionalProperties: false },
@@ -2460,11 +2465,12 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           name: "integrate_branch",
           label: "integrate branch",
           description:
-            "Integrate an assigned local branch into the verified primary branch using fast-forward Git, or a clean divergent merge when explicitly authorized. Supply the exact full source SHA accepted after validation. New integration requires a matching completed Lead handoff for that revision and no unresolved assigned execution; a visible SHA, idle status, or interim supervisor message is insufficient. If the handoff is missing or stale, wait for the normal completion handoff or request a fresh completion report; do not poll staff or integration tools. A completed handoff is not proof that tests passed or that the work is acceptable. A divergent merge may create a merge commit; actual conflicts are distinguished from divergent ancestry. Merge preflight failure/conflict occurs before stopping the Lead. If a later step fails after execution stops, it is not automatically restarted. Git integration does not prove tests or semantic acceptance. Verified integration triggers separately guarded cleanup; integration and cleanup can complete separately, so do not treat integration alone as full finalization. An already-integrated accepted SHA follows the existing guarded cleanup-recovery path.",
+            "Integrate the branch currently checked out in the verified assigned worktree into the verified primary branch using fast-forward Git, or a clean divergent merge when explicitly authorized. Supply the exact full source SHA accepted after validation. New integration requires a matching completed Lead handoff for that revision and no unresolved assigned execution; a visible SHA, idle status, or interim supervisor message is insufficient. If the handoff is missing or stale, wait for the normal completion handoff or request a fresh completion report; do not poll staff or integration tools. A completed handoff is not proof that tests passed or that the work is acceptable. A divergent merge may create a merge commit; actual conflicts are distinguished from divergent ancestry. Merge preflight failure/conflict occurs before stopping the Lead. If a later step fails after execution stops, it is not automatically restarted. Git integration does not prove tests or semantic acceptance. Verified integration triggers separately guarded cleanup; integration and cleanup can complete separately, so do not treat integration alone as full finalization. An already-integrated accepted SHA follows the existing guarded cleanup-recovery path.",
           parameters: Type.Object(
             {
               branch: Type.String({
-                description: "Exact assigned local branch",
+                description:
+                  "Original assignment branch returned by list_staff, regardless of the currently checked-out Git branch.",
               }),
               expected_head: Type.String({
                 description: "Exact full SHA of the accepted source commit",
@@ -2501,7 +2507,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           name: "stop_lead",
           label: "stop lead",
           description:
-            "Stop the assigned Lead for an exact project branch and its owned execution tree while preserving project work, Pi session, branch, and worktree.",
+            "Stop the Lead for the specified project assignment and its owned execution tree while preserving project work, Pi session, branch, and worktree.",
           parameters: staffBranchParameters,
           promptSnippet: undefined,
           execute: (
