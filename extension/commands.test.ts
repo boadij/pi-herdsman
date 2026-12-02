@@ -7461,6 +7461,7 @@ async function managerRemovalFixture(
     primaryCheckoutAsWorktree?: boolean;
     wrongGitRepository?: boolean;
     missingGitRepository?: boolean;
+    worktreeInventoryFailure?: "malformed" | "truncated" | "unavailable";
     submoduleStatusSequence?: string[];
     submoduleStatusError?: boolean;
     submoduleMetadataError?: boolean;
@@ -7699,8 +7700,16 @@ async function managerRemovalFixture(
                 : repoKey;
           return { code: 0, stdout: `${path}\n`, stderr: "" };
         }
-        if (args[0] === "worktree" && args[1] === "list" && args[2] === "--porcelain")
-          return { code: 0, stdout: inventoryOutput(), stderr: "" };
+        if (args[0] === "worktree" && args[1] === "list" && args[2] === "--porcelain") {
+          const failure = options.worktreeInventoryFailure;
+          const stdout = inventoryOutput();
+          return {
+            code: failure === "unavailable" ? 1 : 0,
+            stdout: failure === "malformed" ? stdout.slice(0, -1) : stdout,
+            stderr: "",
+            truncated: failure === "truncated",
+          };
+        }
         if (args[0] === "worktree" && args[1] === "list")
           return { code: 0, stdout: inventoryOutput(), stderr: "" };
         if (args[0] === "show-ref" && args[1] === "--verify") {
@@ -8386,7 +8395,10 @@ test("Manager merge runtime rejects disabled permission and stale accepted HEAD 
   assert.deepEqual(disabled.gitMutations, []);
   assert.deepEqual(disabled.removals, []);
 
-  const stale = await managerRemovalFixture(t, { sourceHead: "3".repeat(40) });
+  const stale = await managerRemovalFixture(t, {
+    sourceHead: "3".repeat(40),
+    sourceBranch: "feat/switched-source",
+  });
   await assert.rejects(
     stale.runtime.executeStaff(
       "merge",
@@ -8978,6 +8990,35 @@ test("Manager merge preserves the source if the primary branch changes after int
     if (status === "blocked") assert.equal(result.details.integrated, false);
     else assert.equal(result.details.integrated, true);
   }
+});
+
+test("Manager project operations reject a checkout branch without an exact assignment", async (t) => {
+  const sourceBranch = "feat/switched-source";
+  const fixture = await managerRemovalFixture(t, { sourceBranch, runningLead: true });
+  const assignment = fixture.assignment();
+  assert.equal(assignment?.branch, "feat/remove-test");
+  for (const action of ["stop", "merge", "remove"]) {
+    await assert.rejects(
+      fixture.runtime.executeStaff(
+        action,
+        { action, branch: sourceBranch, expected_head: "2".repeat(40) },
+        undefined,
+        undefined,
+        fixture.ctx,
+      ),
+      {
+        message:
+          action === "stop"
+            ? "Project assignment was not found. stop_lead requires a current project assignment."
+            : "Branch is not one exact current project assignment. This operation requires an exact assignment, not merely a Git branch or worktree.",
+      },
+    );
+  }
+  assert.equal(fixture.stoppedLeadCount(), 0);
+  assert.deepEqual(fixture.gitMutations, []);
+  assert.deepEqual(fixture.removals, []);
+  assert.equal(fixture.assignment(), assignment);
+  assert.ok(existsSync(fixture.checkoutPath));
 });
 
 test("Manager merge runtime fast-forwards and verifies cleanup against the exact accepted SHA", async (t) => {
@@ -9606,7 +9647,10 @@ test("Manager removal rejects unverified checkout and repository identity", asyn
     { primaryCheckoutAsWorktree: true },
     { wrongGitRepository: true },
     { missingGitRepository: true },
-  ]) {
+    { worktreeInventoryFailure: "malformed" },
+    { worktreeInventoryFailure: "truncated" },
+    { worktreeInventoryFailure: "unavailable" },
+  ] as const) {
     const fixture = await managerRemovalFixture(t, options);
     await assert.rejects(
       fixture.runtime.removeWorktree("feat/remove-test", fixture.ctx),
@@ -10993,6 +11037,27 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       )?.relationship,
       "supervised",
     );
+    const unassignedBranch = "feat/unassigned";
+    assert.equal(readProjectAssignment(supervisionRuntime(), "/tmp", unassignedBranch), undefined);
+    for (const name of ["inspect_staff", "read_staff_transcript", "message_staff"]) {
+      await assert.rejects(
+        manager.tools
+          .find((tool) => tool.name === name)!
+          .execute(
+            "incorrect-selector",
+            name === "message_staff"
+              ? { branch: unassignedBranch, message: "Must not queue" }
+              : { branch: unassignedBranch },
+            undefined,
+            undefined,
+            managerCtx,
+          ),
+        /Project assignment was not found.*ordinary supervised Lead.*target/,
+      );
+    }
+    for (const session of [leadSession, unrelatedSession, LEAD_SESSION_ID]) {
+      assert.deepEqual(listCoordinationMessagePaths(supervisionRuntime(), session), []);
+    }
     const unrelatedState = readFileSync(unrelatedStatePath, "utf8");
     writeFileSync(unrelatedStatePath, "{malformed");
     unrelatedCalls.length = 0;

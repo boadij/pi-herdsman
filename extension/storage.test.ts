@@ -24,7 +24,6 @@ import {
   resolveResultRef,
   resultPath,
   resultRef,
-  reserveSemanticResultRef,
   publishScopedResult,
   resolveScopedResult,
   reserveSemanticEvidenceRef,
@@ -111,21 +110,6 @@ test("result references use canonical request UUIDs", () => {
   assert.equal(resolveResultRef("ordinary.txt"), undefined);
 });
 
-test("semantic result refs are uniquely reserved across independent allocations", () => {
-  const label = `globalref-${randomUUID().slice(0, 8)}`;
-  const directory = join(herdsmanDataRoot(), "result-ref-reservations", label);
-  try {
-    const first = reserveSemanticResultRef(label, 1);
-    const second = reserveSemanticResultRef(label, 1);
-    assert.deepEqual(first, { ref: `result:${label}#1`, index: 1 });
-    assert.deepEqual(second, { ref: `result:${label}#2`, index: 2 });
-    assert.equal(reserveSemanticResultRef(label, 17).index, 17);
-    assert.equal(reserveSemanticResultRef(label, 2).index, 18);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
 test("scoped result publication is idempotent, collision-safe, and fails closed", () => {
   const label = `scoped-${randomUUID().slice(0, 8)}`;
   const directory = join(herdsmanDataRoot(), "result-ref-reservations", label);
@@ -146,11 +130,14 @@ test("scoped result publication is idempotent, collision-safe, and fails closed"
     );
     writeFileSync(join(directory, "2"), "{corrupt\n");
     assert.equal(resolveScopedResult(`result:${label}#2`), "invalid");
+    writeFileSync(join(directory, "3"), "reserved\n", { mode: 0o600 });
+    assert.equal(resolveScopedResult(`result:${label}#3`), "reserved");
     const another = resultRef(randomUUID());
     persistPeerResultArtifact(another, "another result\n");
     const next = publishScopedResult(label, 2, another, "root-session-a");
-    assert.equal(next.index, 3);
+    assert.equal(next.index, 4);
     assert.equal(resolveScopedResult(`result:${label}#2`), "invalid");
+    assert.equal(resolveScopedResult(`result:${label}#3`), "reserved");
     rmSync(resultPath(another.slice("result:".length)), { force: true });
   } finally {
     rmSync(directory, { recursive: true, force: true });

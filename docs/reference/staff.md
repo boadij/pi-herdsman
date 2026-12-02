@@ -17,12 +17,12 @@ which grant no control over a Manager's assigned Leads or owned Agents.
 
 Managers select assigned Leads by the original assignment `branch`; ordinary
 supervised Leads and Chief's actionable direct reports use the stable `target`
-discovered in the current supervision context or `list_staff`. Project actions
-use the Git branch handle. Exact session and verified physical checkout are
-established independently; the checked-out branch may differ and is observed
-Git state, not an alternate selector or authority. A target resolves to an
-exact coordinator identity, but is not authorization: every action revalidates
-current identity and direct-report authority.
+discovered in the current supervision context or `list_staff`. Assignment-only
+project actions use the original assignment branch. Exact session and verified
+physical checkout are established independently; the checked-out branch may
+differ and is observed Git state, not an alternate selector or authority. A
+target resolves to an exact coordinator identity, but is not authorization:
+every action revalidates current identity and direct-report authority.
 
 Target bindings are scoped to the caller's current Pi-session history. If a
 target cannot be resolved in the current history, the operation rejects it;
@@ -215,11 +215,13 @@ actionable report.
 An actionable target-bearing direct-report record exposes a stable `target`,
 presentation-only `display_name`, runtime state, Agent counts,
 `available_tools`, and optional branch provenance. Assigned Lead reports use
-their `branch` instead of a target. Manager reports also include a derived
-`relationship` value of `assigned` or `supervised`. Use the assigned report's
-`branch` or the ordinary report's `target`, never `display_name`. The
-automatic supervision snapshot is bounded state, not terminal or transcript
-evidence. Use `list_staff` when a fresh complete roster is materially needed.
+their original assignment `branch` instead of a target. Both automatic Manager
+context and `list_staff` show the report's `relationship` (`assigned` or
+`supervised`) when available. Use the assigned report's `branch` or the ordinary
+report's `target`, never `display_name` or a workspace label. A matching checkout
+branch does not establish assignment authority. The automatic supervision
+snapshot is bounded state, not terminal or transcript evidence. Use `list_staff`
+when a fresh complete roster is materially needed.
 
 ## `list_staff`
 

@@ -1939,6 +1939,8 @@ export function formatSupervisionContext(
     const lead = leads.get(displayed.lead);
     if (!lead) continue;
     const lines = ["", `display_name: ${supervisionValue(displayed.displayName)}`];
+    if (role === "manager" && lead.relationship)
+      lines.push(`  relationship: ${supervisionValue(lead.relationship)}`);
     if (role === "manager" && lead.relationship === "assigned" && lead.branch)
       lines.push(`  branch: ${supervisionValue(lead.branch)}`);
     else if (options.targets?.has(lead.lead))

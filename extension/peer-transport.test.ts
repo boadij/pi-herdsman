@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import childProcess, { type ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
   chmodSync,
@@ -16,6 +20,7 @@ import { herdsmanConfigPath, herdsmanDataRoot } from "./storage.ts";
 import {
   listRemotePeerOutbounds,
   listSavedPeerMachines,
+  PEER_TRANSPORT_FRAME_LIMIT_BYTES,
   PeerFederationDisabledError,
   readRemotePeerOutbound,
   parsePeerSshTarget,
@@ -373,6 +378,67 @@ test("remote transport reads live policy and distinguishes bridge denial from SS
     else process.env.PATH = oldPath;
     rmSync(herdsmanConfigPath(), { force: true });
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("peer transport preserves split UTF-8 and enforces the combined raw-byte limit", async (t) => {
+  const machine = { id: "fixture", label: "fixture", target: "fixture", reachable: true };
+  const kills: NodeJS.Signals[] = [];
+  let child: ChildProcessWithoutNullStreams;
+  const start = () => {
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      stdin: new PassThrough(),
+      kill: (signal: NodeJS.Signals) => {
+        kills.push(signal);
+        return true;
+      },
+    });
+    child = fakeChild as unknown as ChildProcessWithoutNullStreams;
+    return { child: fakeChild, output: runPeerEndpoint(machine, "probe") };
+  };
+
+  t.mock.method(childProcess, "spawn", () => child);
+  syncBuiltinESMExports();
+  try {
+    updateConfig("peerFederationEnabled", true);
+    const bytes = Buffer.from("€", "utf8");
+    const first = bytes.subarray(0, 1);
+    const rest = bytes.subarray(1);
+    const padding = Buffer.alloc(PEER_TRANSPORT_FRAME_LIMIT_BYTES - bytes.length, "a");
+    bytes.copy(padding); // Keep the byte total fixed while reducing the character count.
+
+    const success = start();
+    success.child.stdout.emit("data", first);
+    success.child.stderr.emit("data", padding);
+    success.child.stdout.emit("data", rest);
+    success.child.emit("close", 0);
+    assert.equal(await success.output, "€");
+    assert.deepEqual(kills, []);
+
+    const failure = start();
+    const failed = assert.rejects(failure.output, { message: "€", exitCode: 7 });
+    failure.child.stderr.emit("data", first);
+    failure.child.stdout.emit("data", first);
+    failure.child.stderr.emit("data", rest);
+    failure.child.emit("close", 7);
+    await failed;
+
+    const overflow = start();
+    const rejected = assert.rejects(overflow.output, /Peer transport output exceeds byte limit/);
+    overflow.child.stdout.emit("data", bytes);
+    overflow.child.stderr.emit("data", padding);
+    overflow.child.stderr.emit("data", first);
+    assert.deepEqual(kills, ["SIGKILL"]);
+    overflow.child.stdout.emit("data", rest);
+    overflow.child.emit("close", 0);
+    await rejected;
+    assert.deepEqual(kills, ["SIGKILL"]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    updateConfig("peerFederationEnabled", undefined);
   }
 });
 

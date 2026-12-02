@@ -254,7 +254,7 @@ const assertNoSystemPromptMessage = (result: unknown) => {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const { updateConfig } = await import("./config.ts");
-const { parseGitWorktreeInventory } = await import("./lead/project.ts");
+const { parseGitWorktreeInventory } = await import("./git-worktree.ts");
 const agentTool = (pi: ReturnType<typeof fakePi>, name: string) =>
   pi.tools.find(
     (candidate) =>
@@ -3637,6 +3637,9 @@ async function runManagerStartupScenario(
     | "reconcile-wrong-session"
     | "reconcile-missing-session-recorded"
     | "reconcile-absent"
+    | "reconcile-malformed"
+    | "reconcile-truncated"
+    | "reconcile-unavailable"
     | "reconcile-present"
     | "reconcile-locked"
     | "reconcile-prunable-absent"
@@ -3879,6 +3882,9 @@ async function runManagerStartupScenario(
             "verified-absence-resume",
             "delegate-reconciles-absent-assignment",
             "reconcile-absent",
+            "reconcile-malformed",
+            "reconcile-truncated",
+            "reconcile-unavailable",
             "reconcile-prunable-absent",
             "reconcile-stale-unprunable",
             "reconcile-unknown",
@@ -3925,7 +3931,12 @@ async function runManagerStartupScenario(
         ];
         gitListOutput = worktrees.join("");
         if (args[1] === "list" && args.includes("--porcelain")) gitInventories.push(gitListOutput);
-        return { stdout: gitListOutput, stderr: "", code: 0 };
+        return {
+          stdout: mode === "reconcile-malformed" ? gitListOutput.slice(0, -1) : gitListOutput,
+          stderr: "",
+          code: mode === "reconcile-unavailable" ? 1 : 0,
+          truncated: mode === "reconcile-truncated",
+        };
       }
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "remove") {
@@ -4887,6 +4898,14 @@ async function runManagerStartupScenario(
         assert.equal(
           listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch).length,
           1,
+        );
+      }
+      if (["reconcile-malformed", "reconcile-truncated", "reconcile-unavailable"].includes(mode)) {
+        assert.ok(gitInventories.length > 0);
+        assert.ok(
+          !listPendingRetirements(supervisionRuntime(), repoKey).some(
+            (record) => record.id === reconciliationId,
+          ),
         );
       }
       if (mode === "reconcile-aliased-provenance") {
@@ -7328,6 +7347,9 @@ for (const mode of [
   "reconcile-wrong-session",
   "reconcile-missing-session-recorded",
   "reconcile-absent",
+  "reconcile-malformed",
+  "reconcile-truncated",
+  "reconcile-unavailable",
   "reconcile-present",
   "reconcile-changed-branch",
   "reconcile-locked",

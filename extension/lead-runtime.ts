@@ -1,8 +1,8 @@
+import { readGitWorktreeInventory } from "./git-worktree.ts";
 import type { ShutdownIssue } from "./lead/shutdown.ts";
 import {
   createLeadProjectRuntime,
   gitPathStatus,
-  parseGitWorktreeInventory,
   captureSenderEnvironment,
   type LeadProjectHost,
 } from "./lead/project.ts";
@@ -4203,15 +4203,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
                 sameDirectory(worktree.path, checkoutPath!),
             );
           if (checkoutAbsent && gitPathStatus(checkoutPath!) === "absent") {
-            const inventory = await pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+            const worktrees = await readGitWorktreeInventory(pi, {
               cwd: topology.source.source_checkout_path,
               signal: ctx.signal,
               timeout: 10_000,
             });
-            const worktrees =
-              inventory.code === 0 && !inventory.killed && !inventory.stderr?.trim()
-                ? parseGitWorktreeInventory(inventory.stdout)
-                : undefined;
             if (
               sessionKind !== identity ||
               ctx.sessionManager.getSessionId() !== identity.sessionId
@@ -7677,15 +7673,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                 !sessionRootResult.stderr?.trim()
                   ? String(sessionRootResult.stdout ?? "").trim()
                   : undefined;
-              const result = await host.pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+              const inventory = await readGitWorktreeInventory(host.pi, {
                 cwd: checkout,
                 signal: ctx.signal,
                 timeout: 3_000,
               });
-              const inventory =
-                result.code === 0 && !result.killed && !result.stderr?.trim()
-                  ? parseGitWorktreeInventory(String(result.stdout ?? ""))
-                  : undefined;
               const observation = (path: string) => {
                 const matches =
                   inventory?.filter(
@@ -10629,13 +10621,11 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (rootResult.code !== 0 || rootResult.killed || rootResult.stderr?.trim()) return undefined;
       const commonDir = String(rootResult.stdout ?? "").trim();
       if (!commonDir || !isAbsolute(commonDir)) return undefined;
-      const result = await host.pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+      const inventory = await readGitWorktreeInventory(host.pi, {
         cwd: sourceCheckoutPath,
         signal: ctx.signal,
         timeout: 10_000,
       });
-      if (result.code !== 0 || result.killed || result.stderr?.trim()) return undefined;
-      const inventory = parseGitWorktreeInventory(String(result.stdout ?? ""));
       if (
         !inventory ||
         !sameDirectory(commonDir, repoKey) ||
