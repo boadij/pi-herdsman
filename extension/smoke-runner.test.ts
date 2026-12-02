@@ -6729,24 +6729,65 @@ test("simulated core and continuation overlays preserve bundled Agent extension 
 test("continuation requires configured faux extension and provider evidence for both generations", () => {
   const sessionId = "saved-session";
   const pids = [101, 202];
-  const starts = pids.map((pid) => ({ sessionId, pid }));
-  const provenance = pids.map((pid) => ({
+  const settings = [
+    ["continuation-first", "low"],
+    ["continuation", "medium"],
+  ];
+  const metadata = settings.map(([model, reasoning]) => ["smoke-faux/" + model, reasoning]);
+  const starts = pids.map((pid, index) => ({
     sessionId,
     pid,
-    model: "continuation",
+    model: metadata[index][0],
+    thinking: metadata[index][1],
   }));
-  assert.doesNotThrow(() => assertContinuationFauxEvidence(starts, provenance, sessionId, pids));
+  const provenance = pids.map((pid, index) => ({
+    sessionId,
+    pid,
+    provider: "smoke-faux",
+    model: settings[index][0],
+    reasoning: settings[index][1],
+  }));
+  assert.doesNotThrow(() =>
+    assertContinuationFauxEvidence(starts, provenance, sessionId, pids, metadata),
+  );
   assert.throws(
-    () => assertContinuationFauxEvidence(starts.slice(0, 1), provenance, sessionId, pids),
+    () => assertContinuationFauxEvidence(starts.slice(0, 1), provenance, sessionId, pids, metadata),
     /missing faux session_start evidence/,
   );
   assert.throws(
-    () => assertContinuationFauxEvidence(starts, provenance.slice(0, 1), sessionId, pids),
+    () => assertContinuationFauxEvidence(starts, provenance.slice(0, 1), sessionId, pids, metadata),
     /missing faux continuation provider request/,
   );
   assert.throws(
-    () => assertContinuationFauxEvidence(starts, provenance, sessionId, [101, 101]),
+    () => assertContinuationFauxEvidence(starts, provenance, sessionId, [101, 101], metadata),
     /distinct PIDs/,
+  );
+  assert.throws(
+    () =>
+      assertContinuationFauxEvidence(starts, provenance, sessionId, pids, [...metadata].reverse()),
+    /Herdr metadata and live execution settings differ/,
+  );
+  assert.throws(
+    () =>
+      assertContinuationFauxEvidence(
+        starts,
+        [provenance[0], { ...provenance[1], reasoning: "low" }],
+        sessionId,
+        pids,
+        metadata,
+      ),
+    /provider and live execution settings differ/,
+  );
+  assert.throws(
+    () =>
+      assertContinuationFauxEvidence(
+        [starts[0], { ...starts[0], pid: 202 }],
+        [provenance[0], { ...provenance[0], pid: 202 }],
+        sessionId,
+        pids,
+        [metadata[0], metadata[0]],
+      ),
+    /continuation execution settings differ/,
   );
 });
 

@@ -358,8 +358,8 @@ Verify:
 - a new agent generation, run ID, request ID, and pane are created;
 - the saved logical label is reused exactly (there is no continuation label override);
 - the saved conversation context is available;
-- the current effective definition configuration is used, with omitted model and
-  thinking fields restoring the saved session settings;
+- the current effective definition configuration is used, with each omitted
+  model or thinking field inherited from the immediate controller;
 - exactly one result reaches the owner;
 - cleanup removes the second agent, pane, mailbox, and runtime.
 

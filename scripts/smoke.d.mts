@@ -644,6 +644,7 @@ export function prepareFauxAgentOverlays(
   paths: OpenRecord,
   extensionPath: string,
   names: string[],
+  execution?: string,
 ): Promise<void>;
 export function nestedPaneInput(
   ctx: OpenRecord,
@@ -695,7 +696,8 @@ export function assertContinuationFauxEvidence(
   provenance: readonly unknown[],
   sessionId: string,
   pids: readonly number[],
-): void;
+  metadata: readonly (readonly string[])[],
+): unknown[];
 export function continuationExecutionEvidence(options: {
   readJsonl(name: string): Promise<readonly OpenRecord[]>;
   inspectPane(): Promise<{ candidates?: readonly OpenRecord[]; observationError?: unknown }>;

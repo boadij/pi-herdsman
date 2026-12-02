@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import {
@@ -8477,10 +8478,10 @@ test("startup model verification rejects child catalog drift and permits virtual
     try {
       await agent.events.get("session_start")![0](undefined, context);
       const outcome = readAgentStartupOutcome(mailbox);
+      assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
       if (!failure) {
         assert.equal(outcome?.status, "ready");
         if (requireCatalog) assert.equal(context.model, entry);
-        assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
       } else {
         assert.equal(outcome?.status, "failed");
         assert.equal(outcome.stage, "model_restore");
@@ -8511,6 +8512,7 @@ test("deferred bootstrap model change is rejected before request pumping", async
   agent.pi.events.on("pi-herdsman:managed-agent-bootstrap", (value: any) => {
     if (value.phase !== "initialize") return;
     value.accept(async () => {
+      assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
       context.model = { ...selected, id: "changed" };
     });
   });
@@ -8551,44 +8553,178 @@ test("deferred bootstrap model change is rejected before request pumping", async
   }
 });
 
-test("saved-model restoration failure is published before request pumping", async () => {
-  const mailbox = setAgentEnvironment("restore-model-agent");
-  const agent = fakePi();
-  registerExtension!(agent.pi as never);
-  const context = fakeAgentContext(agent.entries) as any;
-  context.sessionManager.getBranch = () => [
-    {
-      type: "model_change",
-      provider: "saved-provider",
-      modelId: "saved-model",
-    },
-  ];
-  context.sessionManager.buildSessionContext = () => ({
-    messages: [],
-    model: { provider: "saved-provider", modelId: "saved-model" },
+test("late startup model drift rejects the first task across native reload", async () => {
+  const mailbox = setAgentEnvironment("late-model-change");
+  const selector = "startup-admission-current";
+  const faux = fauxProvider({
+    provider: "late-startup-test",
+    models: [{ id: selector }],
   });
-  context.modelRegistry = { find: () => undefined };
-  context.model = { provider: "fallback-provider", id: "fallback-model" };
-  const previous = process.env.PI_HERDSMAN_RESTORE_MODEL;
-  process.env.PI_HERDSMAN_RESTORE_MODEL = "saved-session";
+  const replacement = fauxProvider({
+    provider: "late-startup-replacement",
+    models: [{ id: selector + "-next" }],
+  });
+  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(faux.provider);
+  modelRuntime.registerNativeProvider(replacement.provider);
+  const selected = faux.getModel(selector)!;
+  const changed = replacement.getModel()!;
+  await modelRuntime.refresh({ allowNetwork: false });
+  const settingsManager = SettingsManager.inMemory();
+  let providerCalls = 0;
+  replacement.setResponses([
+    () => {
+      providerCalls++;
+      return fauxAssistantMessage("unexpected task admission");
+    },
+  ]);
+  const extensionPath = join(testTmpRoot, "reload-managed-agent.ts");
+  const mainExtension = fileURLToPath(new URL("./index.ts", import.meta.url));
+  realFs.writeFileSync(
+    extensionPath,
+    `
+    import register from ${JSON.stringify(mainExtension)};
+    let registrations = 0;
+    export default (api) => {
+      api.on("session_start", () => api.appendEntry("test-managed-reload", ++registrations));
+      register({
+        ...api,
+        exec: async () => ({ stdout: "", stderr: "", code: 0, killed: false, truncated: false }),
+      });
+    };
+  `,
+  );
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: WORKSPACE,
+    agentDir: testTmpRoot,
+    settingsManager,
+    noExtensions: true,
+    noContextFiles: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    additionalExtensionPaths: [extensionPath],
+    extensionFactories: [
+      (api) => {
+        api.on("resources_discover", async (event) => {
+          assert.equal(readAgentStartupOutcome(mailbox)?.status, "ready");
+          if (event.reason === "reload") return;
+          assert.equal(await api.setModel(changed), true);
+          api.unregisterProvider(selected.provider);
+          await modelRuntime.refresh({ allowNetwork: false });
+        });
+      },
+    ],
+  });
+  await resourceLoader.reload();
+  const sessionManager = SessionManager.inMemory(WORKSPACE);
+  sessionManager.appendModelChange("unavailable", "saved-model");
+  sessionManager.appendMessage({ role: "user", content: "previous assignment", timestamp: 1 });
+  const savedHistory = structuredClone(sessionManager.getEntries());
+  const { session } = await createAgentSession({
+    cwd: WORKSPACE,
+    model: selected,
+    modelRuntime,
+    settingsManager,
+    resourceLoader,
+    sessionManager,
+  });
+  const previous = process.env[EXPECTED_STARTUP_MODEL_ENV];
+  process.env[EXPECTED_STARTUP_MODEL_ENV] = JSON.stringify({ selector });
   try {
-    await agent.events.get("session_start")![0](undefined, context);
-    const outcome = readAgentStartupOutcome(mailbox);
-    assert.equal(outcome?.status, "failed");
-    if (outcome?.status === "failed") {
-      assert.equal(outcome.stage, "model_restore");
-      assert.match(outcome.error, /saved-provider\/saved-model/u);
-      assert.match(outcome.error, /fallback-provider\/fallback-model/u);
+    await session.bindExtensions({
+      onError: (error) => {
+        assert.fail(JSON.stringify(error));
+      },
+    });
+    assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
+    const ready = readAgentStartupOutcome(mailbox);
+    assert.equal(ready?.status, "ready", JSON.stringify(ready));
+    assert.equal(session.model?.id, changed.id);
+    assert.equal(resolveCliModel({ cliModel: selector, modelRuntime }).model?.id, changed.id);
+    const state = readAgentState(mailbox)!;
+    const projectAssignmentId = randomUUID();
+    const evidence = persistRequiredEvidenceSnapshot(projectAssignmentId, "plan.md", "plan");
+    const deliver = async () => {
+      const requestId = randomUUID();
+      writeRequest(mailbox, {
+        version: 5,
+        runId: state.runId,
+        requestId,
+        ownerSessionId: state.ownerSessionId,
+        workspaceId: state.workspaceId,
+        agentLabel: state.agentLabel,
+        paneId: state.paneId,
+        kind: "task",
+        text: "Use the approved plan",
+        projectAssignmentId,
+        evidenceAssignmentId: requestId,
+        requiredEvidence: [evidence],
+        createdAt: Date.now(),
+      });
+      await session.prompt(controlMarker(requestId));
+      assert.equal(readAgentState(mailbox)?.lastAck?.requestId, requestId);
+      return requestId;
+    };
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const oldRunner = session.extensionRunner;
+      await session.reload();
+      assert.notEqual(session.extensionRunner, oldRunner);
+      assert.equal(session.sessionManager, sessionManager);
+      assert.equal(readAgentState(mailbox)?.runId, state.runId);
+      assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
+      assert.deepEqual(readAgentStartupOutcome(mailbox), ready);
+      const beforeTask = structuredClone(sessionManager.getEntries());
+      assert.deepEqual(
+        beforeTask.flatMap((entry) =>
+          entry.type === "custom" && entry.customType === "test-managed-reload" ? [entry.data] : [],
+        ),
+        Array<number>(attempt + 1).fill(1),
+      );
+      const requestId = await deliver();
+      const rejected = readAgentState(mailbox)!;
+      assert.equal(rejected.lastAck?.accepted, false);
+      assert.equal(rejected.lastAck?.code, "delivery");
+      assert.ok(
+        rejected.lastAck?.message?.includes(`Pi selected ${changed.provider}/${changed.id}`),
+      );
+      assert.equal(rejected.activeRequestId, undefined);
+      assert.equal(readRequest(mailbox, requestId), undefined);
+      assert.equal(providerCalls, 0);
+      assert.deepEqual(sessionManager.getEntries(), beforeTask);
+      assert.deepEqual(sessionManager.getEntries().slice(0, savedHistory.length), savedHistory);
+      assert.deepEqual(readAgentStartupOutcome(mailbox), ready);
     }
-    assert.equal(
-      agent.calls.some((args) => args[0] === "send_user_message"),
-      false,
-    );
+
+    modelRuntime.registerNativeProvider(faux.provider);
+    await modelRuntime.refresh({ allowNetwork: false });
+    await session.setModel(selected);
+    faux.setResponses([
+      () => {
+        providerCalls++;
+        return fauxAssistantMessage("Done");
+      },
+    ]);
+    await deliver();
+    assert.equal(readAgentState(mailbox)?.lastAck?.accepted, true);
+    assert.equal(providerCalls, 1);
+    const pending = Reflect.get(globalThis, Symbol.for("pi-herdsman.pending-startup-model"));
+    assert.equal(pending.has(sessionManager), false);
+    await session.setModel(changed);
+    await session.reload();
+    assert.equal(session.model?.id, changed.id);
+    assert.deepEqual(readAgentStartupOutcome(mailbox), ready);
+    assert.equal(pending.has(sessionManager), false);
   } finally {
-    if (previous === undefined) delete process.env.PI_HERDSMAN_RESTORE_MODEL;
-    else process.env.PI_HERDSMAN_RESTORE_MODEL = previous;
-    agent.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(mailbox);
+    if (previous === undefined) delete process.env[EXPECTED_STARTUP_MODEL_ENV];
+    else process.env[EXPECTED_STARTUP_MODEL_ENV] = previous;
+    try {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      session.dispose();
+      resetAgentMailbox(mailbox);
+      realFs.rmSync(extensionPath, { force: true });
+    }
   }
 });
 

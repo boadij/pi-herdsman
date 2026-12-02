@@ -122,8 +122,8 @@ the same files and validation, not another management API.
 For exact UI behavior see [Commands](../reference/commands.md#herdsman-definitions).
 For one-off changes to a fresh assignment's model or thinking when enabled,
 see [task-scoped overrides](../reference/agent.md#task-scoped-model-and-thinking).
-A resumed Agent uses its saved model and thinking when the definition omits
-those fields; see [Execution settings](../reference/agent-definition-schema.md#execution-settings).
+On fresh and resumed launches, an omitted effective model or thinking field
+inherits from the immediate controller; see [Execution settings](../reference/agent-definition-schema.md#execution-settings).
 
 ## Enable or disable a definition
 

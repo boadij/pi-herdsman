@@ -305,9 +305,9 @@ changed.
 The Definitions UI shows configured or inherited launch settings, not the
 execution settings of already-running agents. Model, thinking, and enabled
 changes apply to future assignments, not already-running agents or the lead Pi
-session. Fresh `delegate_agent` assignments inherit the spawning controller's
-current settings when fields are unset; `resume_agent` restores the saved
-session's settings.
+session. Both fresh delegation and continuation inherit the immediate
+controller's current settings for fields omitted from the effective Agent
+definition.
 
 `Remove local override` removes only that source's field, allowing the next
 lower-precedence value to become effective. It does not necessarily inherit

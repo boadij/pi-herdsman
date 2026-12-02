@@ -62,6 +62,7 @@ import {
   mergeFrontmatter,
   projectAgentDefinition,
   resolveChildModel,
+  resolveLaunchThinking,
   toolPolicyAllowsName,
   updateAgentOverride,
   validateAgentDefinitionReferences,
@@ -2355,21 +2356,13 @@ test("model selection cannot change extension discovery policy", () => {
 });
 
 test("resolves model and thinking fallbacks independently at launch", () => {
-  const launch = (frontmatter: Frontmatter, options = {}) =>
-    agentLaunchArgs(
-      {
-        category: "agent" as const,
-        name: "agent",
-        path: "/agent.md",
-        frontmatter,
-        body: "",
-      },
-      {
-        inheritedModel: "inherited/model",
-        inheritedThinking: "high",
-        ...options,
-      },
-    );
+  const definition: AgentDefinition = {
+    category: "agent",
+    name: "agent",
+    path: "/agent.md",
+    frontmatter: {},
+    body: "",
+  };
   const suffix = ["--no-context-files", "--no-skills"];
   for (const [frontmatter, settings] of [
     [{}, ["--model", "inherited/model", "--thinking", "high"]],
@@ -2377,21 +2370,16 @@ test("resolves model and thinking fallbacks independently at launch", () => {
     [{ model: "explicit/model" }, ["--model", "explicit/model", "--thinking", "high"]],
     [{ thinking: "low" }, ["--model", "inherited/model", "--thinking", "low"]],
     [{ thinking: false }, ["--model", "inherited/model", "--thinking", "off"]],
-  ] as const)
-    assert.deepEqual(launch(frontmatter), [...settings, ...suffix]);
-  assert.deepEqual(
-    agentLaunchArgs(
-      {
-        category: "agent" as const,
-        name: "agent",
-        path: "/agent.md",
-        frontmatter: {},
-        body: "",
-      },
-      {},
-    ),
-    ["--no-context-files", "--no-skills"],
-  );
+  ] as const) {
+    const effective = { ...definition, frontmatter };
+    assert.equal(resolveLaunchThinking(effective, "high", undefined), settings[3]);
+    assert.deepEqual(
+      agentLaunchArgs(effective, { inheritedModel: "inherited/model", inheritedThinking: "high" }),
+      [...settings, ...suffix],
+    );
+  }
+  assert.equal(resolveLaunchThinking(definition, undefined, undefined), undefined);
+  assert.deepEqual(agentLaunchArgs(definition, {}), suffix);
 });
 
 test("bundled definitions leave execution settings to the controller", () => {
@@ -3672,6 +3660,7 @@ test("assignment thinking takes precedence or defers to Pi for a model-only over
     { model: true, thinking: "low", expected: "low" },
   ] as const;
   for (const { model, thinking, expected } of cases) {
+    assert.equal(resolveLaunchThinking(definition, "medium", thinking), expected);
     const args = agentLaunchArgs(definition, {
       inheritedThinking: "medium",
       assignmentThinking: thinking,
