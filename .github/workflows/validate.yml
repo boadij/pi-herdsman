@@ -263,6 +263,20 @@ jobs:
       - if: ${{ needs.scope.outputs.container == 'smoke' }}
         run: scripts/container-smoke.sh
 
+  container-arm64:
+    name: Container CLI smoke (ARM64)
+    needs: scope
+    if: ${{ needs.scope.outputs.container == 'smoke' }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build --platform linux/arm64 -t herdsman-cli-arm64 .
+      - run: >-
+          docker run --rm -i --network none --user herdsman
+          --entrypoint /bin/sh herdsman-cli-arm64 -s < docker/cli-smoke.sh
+
   smoke:
     name: Simulated smoke
     needs: scope
@@ -407,6 +421,7 @@ jobs:
         validate,
         package,
         container,
+        container-arm64,
         smoke,
         windows-bootstrap,
         peer-federation,
@@ -423,6 +438,8 @@ jobs:
       PACKAGE_REQUIRED: ${{ needs.scope.outputs.package }}
       CONTAINER_RESULT: ${{ needs.container.result }}
       CONTAINER_REQUIRED: ${{ needs.scope.outputs.container != 'none' }}
+      CONTAINER_ARM64_RESULT: ${{ needs.container-arm64.result }}
+      CONTAINER_ARM64_REQUIRED: ${{ needs.scope.outputs.container == 'smoke' }}
       SMOKE_REQUIRED: ${{ needs.scope.outputs.smoke }}
       SMOKE_RESULT: ${{ needs.smoke.result }}
       BOOTSTRAP_REQUIRED: ${{ needs.scope.outputs.bootstrap }}
@@ -450,6 +467,7 @@ jobs:
           required_result "$TESTS_REQUIRED" "$VALIDATE_RESULT" "Node tests"
           required_result "$PACKAGE_REQUIRED" "$PACKAGE_RESULT" "Package"
           required_result "$CONTAINER_REQUIRED" "$CONTAINER_RESULT" "Container"
+          required_result "$CONTAINER_ARM64_REQUIRED" "$CONTAINER_ARM64_RESULT" "Container CLI smoke (ARM64)"
           required_result "$SMOKE_REQUIRED" "$SMOKE_RESULT" "Simulated smoke"
           required_result "$BOOTSTRAP_REQUIRED" "$WINDOWS_BOOTSTRAP_RESULT" "Windows bootstrap"
           required_result "$PEER_REQUIRED" "$PEER_RESULT" "Peer federation"

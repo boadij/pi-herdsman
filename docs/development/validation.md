@@ -244,6 +244,15 @@ Record:
 
 Do not claim a passing full check from a partial focused run.
 
+## Container CLI updates
+
+When reviewing Renovate updates to the container CLI manifest or lockfile,
+check both locked Linux artifacts for changes to bundled libraries and their
+license, copyright, notice, or corresponding-source obligations. Keep upstream
+notices and Debian common license texts where applicable. Update the container
+supplements under `docker/` only when the distribution obligations change;
+`docker/mise.toml` and its lock remain the version and artifact authorities.
+
 ## CI runtime smoke
 
 GitHub Actions runs selected simulated Pi/Herdr smoke scenarios for changes
