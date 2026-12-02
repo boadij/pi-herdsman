@@ -27,7 +27,7 @@ process.stdout.write(JSON.stringify(runtime));' > /runtime.json \
 
 FROM ghcr.io/jdx/mise:${MISE_VERSION} AS mise
 
-FROM ${NODE_IMAGE}
+FROM ${NODE_IMAGE} AS runtime
 
 ARG TARGETARCH
 
@@ -41,14 +41,9 @@ RUN apt-get update \
       ca-certificates \
       curl \
       dnsutils \
-      fd-find \
       file \
-      fzf \
-      gh \
       git \
-      git-lfs \
       iproute2 \
-      jq \
       less \
       lsof \
       netcat-openbsd \
@@ -59,7 +54,6 @@ RUN apt-get update \
       psmisc \
       python3 \
       python3-venv \
-      ripgrep \
       rsync \
       sqlite3 \
       tree \
@@ -67,7 +61,6 @@ RUN apt-get update \
       util-linux \
       zip \
  && rm -rf /var/lib/apt/lists/* \
- && ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && rm -f /etc/ssh/ssh_host_*
 
 RUN groupmod -n herdsman node \
@@ -157,6 +150,38 @@ COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
 ARG MISE_VERSION
 RUN curl -fsSL "https://raw.githubusercontent.com/jdx/mise/v${MISE_VERSION}/LICENSE" \
     -o /usr/share/doc/pi-herdsman/third-party/mise-LICENSE
+
+COPY docker/mise.toml docker/mise.lock /opt/pi-herdsman-cli/
+RUN set -eu; \
+    cd /opt/pi-herdsman-cli; \
+    export MISE_LOCKED=1 MISE_LOCKED_VERIFY_PROVENANCE=1 MISE_CACHE_DIR=/tmp/pi-herdsman-mise-cache; \
+    mise lock --check --platform linux-x64,linux-arm64; \
+    mise install --system; \
+    for cmd in gh rg fd fzf jq git-lfs; do \
+      resolved="$(mise which "$cmd")"; \
+      target="$(realpath -e "$resolved")"; \
+      case "$target" in \
+        /usr/local/share/mise/installs/*) ;; \
+        *) echo "Unexpected image CLI location: $target" >&2; exit 1 ;; \
+      esac; \
+      test -x "$target"; \
+      ln -s "$target" "/usr/local/bin/$cmd"; \
+    done; \
+    git lfs install --system --skip-repo; \
+    notices=/usr/share/doc/pi-herdsman/third-party; \
+    rg_version_info="$(rg --version)"; \
+    pcre2_version="$(printf '%s\n' "$rg_version_info" | awk '/^PCRE2 [0-9]+\.[0-9]+ is available/ {print $2}')"; \
+    test -n "$pcre2_version"; \
+    curl -fsSL "https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-$pcre2_version/LICENCE.md" -o "$notices/rg-PCRE2-LICENCE.md"; \
+    curl -fsSL "https://raw.githubusercontent.com/junegunn/fzf/v$(mise current fzf)/LICENSE" -o "$notices/fzf-LICENSE"; \
+    jq_release="jq-$(mise current jq)"; \
+    curl -fsSL "https://github.com/jqlang/jq/releases/download/$jq_release/$jq_release.tar.gz" -o "$MISE_CACHE_DIR/jq-source.tar.gz"; \
+    tar -xOzf "$MISE_CACHE_DIR/jq-source.tar.gz" "$jq_release/COPYING" > "$notices/jq-COPYING"; \
+    tar -xOzf "$MISE_CACHE_DIR/jq-source.tar.gz" "$jq_release/vendor/oniguruma/COPYING" > "$notices/jq-Oniguruma-COPYING"; \
+    curl -fsSL "https://raw.githubusercontent.com/git-lfs/git-lfs/v$(mise current git-lfs)/LICENSE.md" -o "$notices/git-lfs-LICENSE"; \
+    rm -rf "$MISE_CACHE_DIR"
+
+COPY docker/cli-go-NOTICES.txt docker/cli-rust-NOTICES.txt docker/fd-jemalloc-COPYING.txt /usr/share/doc/pi-herdsman/third-party/
 
 WORKDIR /home/herdsman
 

@@ -29,6 +29,10 @@ The image includes:
 - rg, fd, fzf, jq, and rsync
 - common Unix, archive, network, and process utilities
 
+The standalone CLI defaults (gh, rg, fd, fzf, jq, and Git LFS) are
+versioned, image-owned executables refreshed through image releases. User
+installs keep their existing precedence and persist in the user home.
+
 Inspect exact tool versions when they matter instead of assuming them.
 
 ## Additional tools
