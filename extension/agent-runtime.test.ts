@@ -1841,11 +1841,34 @@ test("managed interrupt continues the same assignment after abort settlement", a
       blockedCleanup();
     }
     support.failNextRequestRemoval = true;
-    t.mock.timers.tick(250);
-    assert.ok(readRequest(mailbox, interrupt.requestId));
-    assert.ok(readAgentState(mailbox)?.pendingInterrupt);
     support.failNextMailboxWrite = true;
-    t.mock.timers.tick(250);
+    // Advance one millisecond at a time until the injected unlink failure is
+    // consumed. Assert synchronously before advancing to the next retry, whose
+    // successful cleanup may legitimately remove the request and marker.
+    for (let elapsed = 0; elapsed < 250 && support.failNextRequestRemoval; elapsed++)
+      t.mock.timers.tick(1);
+    assert.equal(support.failNextRequestRemoval, false);
+    assert.ok(
+      agent.entries.some(
+        (entry: any) =>
+          entry.customType === "pi_herdsman_state_error" &&
+          JSON.stringify(entry).includes("injected request removal failure"),
+      ),
+      "the retry must observe the injected unlink failure",
+    );
+    const requestAfterFailedRemoval = readRequest(mailbox, interrupt.requestId);
+    const pendingAfterFailedRemoval = readAgentState(mailbox)?.pendingInterrupt;
+    assert.ok(pendingAfterFailedRemoval);
+    if (requestAfterFailedRemoval) {
+      assert.equal(support.failNextMailboxWrite, true);
+      for (let elapsed = 0; elapsed < 250 && support.failNextMailboxWrite; elapsed++)
+        t.mock.timers.tick(1);
+    } else {
+      // The next one-shot retry may already have removed the payload; the
+      // injected state-write failure must still preserve the marker.
+      assert.equal(support.failNextMailboxWrite, false);
+    }
+    assert.equal(support.failNextMailboxWrite, false);
     assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
     assert.ok(readAgentState(mailbox)?.pendingInterrupt);
     t.mock.timers.tick(250);
@@ -1885,6 +1908,8 @@ test("managed interrupt continues the same assignment after abort settlement", a
     assert.equal(readAgentState(mailbox)?.lastAck?.code, "idle");
     assert.equal(aborted, 1);
   } finally {
+    support.failNextRequestRemoval = false;
+    support.failNextMailboxWrite = false;
     agent.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(mailbox);
   }
