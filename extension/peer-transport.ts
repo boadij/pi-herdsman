@@ -327,9 +327,10 @@ function run(
     const child = spawn(command, [...args], {
       stdio: ["pipe", "pipe", "pipe"],
     });
-    let stdout = "";
-    let stderr = "";
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
     let size = 0;
+    let overflow = false;
     let settled = false;
     let stdinError: Error | undefined;
     const timeout = setTimeout(() => child.kill("SIGKILL"), COMMAND_TIMEOUT_MS);
@@ -356,26 +357,30 @@ function run(
       stdinError ??= error;
     };
     child.stdin.on("error", onStdinError);
-    const collect = (target: "stdout" | "stderr", chunk: Buffer) => {
+    const collect = (target: Buffer[], chunk: Buffer) => {
+      if (overflow) return;
       size += chunk.length;
       if (size > OUTPUT_LIMIT) {
+        overflow = true;
         child.kill("SIGKILL");
         return;
       }
-      if (target === "stdout") stdout += chunk.toString("utf8");
-      else stderr += chunk.toString("utf8");
+      target.push(chunk);
     };
-    child.stdout.on("data", (chunk: Buffer) => collect("stdout", chunk));
-    child.stderr.on("data", (chunk: Buffer) => collect("stderr", chunk));
+    child.stdout.on("data", (chunk: Buffer) => collect(stdout, chunk));
+    child.stderr.on("data", (chunk: Buffer) => collect(stderr, chunk));
     child.once("error", (error) => {
       finish(error);
     });
     child.once("close", (code) => {
       if (stdinError) finish(stdinError);
       else if (signal?.aborted) finish(new Error("Peer transport was cancelled"));
-      else if (code === 0) finish(undefined, stdout);
+      else if (overflow) finish(new Error("Peer transport output exceeds byte limit"));
+      else if (code === 0) finish(undefined, Buffer.concat(stdout).toString("utf8"));
       else {
-        const error = new Error(stderr.trim() || `${command} exited ${code}`);
+        const error = new Error(
+          Buffer.concat(stderr).toString("utf8").trim() || `${command} exited ${code}`,
+        );
         Object.assign(error, { exitCode: code });
         finish(error);
       }
