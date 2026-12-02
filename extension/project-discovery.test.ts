@@ -57,7 +57,7 @@ function fixture(t: TestContext) {
   };
   const calls: string[] = [];
   const topology = new Map<string, string>();
-  const worktreeOutput = new Map<string, string>();
+  const worktreeResults = new Map<string, Awaited<ReturnType<ExtensionAPI["exec"]>>>();
   const pi = {
     exec: async (command, args, options) => {
       if (command === "herdr") {
@@ -102,8 +102,8 @@ function fixture(t: TestContext) {
       assert.ok(args[0] === "rev-parse" || args[0] === "worktree");
       if (options?.cwd) {
         calls.push(options.cwd);
-        const stdout = args[0] === "worktree" ? worktreeOutput.get(options.cwd) : undefined;
-        if (stdout) return { stdout, stderr: "", code: 0, killed: false, truncated: false };
+        const result = args[0] === "worktree" ? worktreeResults.get(options.cwd) : undefined;
+        if (result) return result;
       }
       const result = await run(command, args, {
         cwd: options?.cwd,
@@ -119,7 +119,7 @@ function fixture(t: TestContext) {
       verifyRunningManager: async () => assert.fail("Unexpected Manager readiness check"),
       ...options,
     });
-  return { root, projectsRoot, runtime, calls, observe, topology, worktreeOutput };
+  return { root, projectsRoot, runtime, calls, observe, topology, worktreeResults };
 }
 
 test("discovery combines exact workspace placement with bounded nested Git inventory", async (t) => {
@@ -290,7 +290,7 @@ test("discovery combines exact workspace placement with bounded nested Git inven
 });
 
 test("an inventory primary candidate is accepted only when Git verifies the same repository", async (t) => {
-  const { root, observe, worktreeOutput } = fixture(t);
+  const { root, observe, worktreeResults } = fixture(t);
   const primary = join(root, "primary");
   const metadata = join(root, "metadata");
   const linked = join(root, "linked");
@@ -321,16 +321,38 @@ test("an inventory primary candidate is accepted only when Git verifies the same
     panes: [],
     agents: [],
   };
+  const completeInventory = {
+    stdout: output,
+    stderr: "warning",
+    code: 0,
+    killed: false,
+    truncated: false,
+  };
   // Git can list the metadata directory instead of the checkout. Exercise both
   // a legitimate candidate and an unrelated path returned by the inventory.
   for (const [candidate, accepted] of [
     [primary, true],
     [other, false],
   ] as const) {
-    worktreeOutput.set(linked, output.replace(/^worktree [^\0]+/u, `worktree ${candidate}`));
+    worktreeResults.set(linked, {
+      ...completeInventory,
+      stdout: output.replace(/^worktree [^\0]+/u, `worktree ${candidate}`),
+    });
     const result = await observe({ inventory });
     assert.equal(result.projects[0]?.primaryCheckoutPath, accepted ? primary : undefined);
     assert.equal(result.complete, accepted);
+  }
+  const verifiedOutput = output.replace(/^worktree [^\0]+/u, `worktree ${primary}`);
+  for (const failure of [
+    { stdout: verifiedOutput.slice(0, -1) },
+    { truncated: true },
+    { code: 1 },
+  ]) {
+    worktreeResults.set(linked, { ...completeInventory, stdout: verifiedOutput, ...failure });
+    const result = await observe({ inventory });
+    assert.equal(result.projects[0]?.primaryCheckoutPath, undefined);
+    assert.equal(result.complete, false);
+    assert.ok(result.diagnostics.includes("Some Git worktree inventories were unavailable"));
   }
 });
 

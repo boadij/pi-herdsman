@@ -4,6 +4,7 @@ import { opendir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { readConfig } from "./config.ts";
 import { OperationError } from "./errors.ts";
+import { readGitWorktreeInventory } from "./git-worktree.ts";
 import {
   gitRepositoryScope,
   herdrSessionSnapshot,
@@ -12,7 +13,6 @@ import {
   sameDirectory,
   type HerdrSessionSnapshot,
 } from "./herdr.ts";
-import { parseGitWorktreeInventory } from "./lead/project.ts";
 import { readProcessLockStatus } from "./lock.ts";
 import { requireNoLiveLegacyManager } from "./manager-git.ts";
 import { readSavedManagerSession } from "./manager-recovery.ts";
@@ -431,18 +431,14 @@ export async function discoverEnvironment(
     const cwd = project.primaryCheckoutPath ?? project.linkedCheckoutPaths?.[0];
     if (!cwd) return;
     try {
-      const result = await pi.exec("git", ["worktree", "list", "--porcelain", "-z"], {
+      const inventory = await readGitWorktreeInventory(pi, {
         cwd,
         signal,
         timeout: 10_000,
         maxBuffer: 1024 * 1024,
+        allowStderr: true,
       });
       signal.throwIfAborted();
-      const inventory =
-        !result.code &&
-        !result.killed &&
-        !result.truncated &&
-        parseGitWorktreeInventory(result.stdout);
       if (!inventory) throw new Error("Git worktree inventory unavailable");
       for (const worktree of inventory) {
         signal.throwIfAborted();

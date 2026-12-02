@@ -23,8 +23,7 @@ import {
   readRequiredEvidenceSnapshot,
 } from "../storage.ts";
 
-const { createLeadProjectRuntime, parseGitWorktreeInventory, captureSenderEnvironment } =
-  await import("./project.ts");
+const { createLeadProjectRuntime, captureSenderEnvironment } = await import("./project.ts");
 const {
   COORDINATOR_DEFINITION_ENTRY,
   EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
@@ -2989,55 +2988,6 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   assert.equal(dispatched, 4, "native pane absence permits exact-session recovery");
   assert.deepEqual(launchPlacement, [branchWorkspace, "lead-tab", branchPane, checkout]);
   assert.equal(readCoordinatorStartAttempt(intentRuntime, id), undefined);
-});
-
-test("Git worktree porcelain inventory rejects incomplete or ambiguous records", () => {
-  const hash = "a".repeat(40);
-  const root = join(tmpdir(), "work-repo");
-  const linked = join(tmpdir(), "work-branch");
-  assert.deepEqual(
-    parseGitWorktreeInventory(
-      `worktree ${root}\0HEAD ${hash}\0branch refs/heads/main\0\0worktree ${linked}\0HEAD ${hash}\0branch refs/heads/topic\0\0`,
-    ),
-    [
-      { path: root, head: hash, branch: "main" },
-      { path: linked, head: hash, branch: "topic" },
-    ],
-  );
-  assert.equal(parseGitWorktreeInventory(`worktree ${root}\0HEAD ${hash}\0`), undefined);
-  assert.equal(
-    parseGitWorktreeInventory(
-      `worktree ${root}\0HEAD ${hash}\0branch refs/heads/topic\0\0junk\0\0`,
-    ),
-    undefined,
-  );
-  assert.deepEqual(
-    parseGitWorktreeInventory(
-      `worktree ${linked}\0HEAD ${hash}\0future-attribute value\0branch refs/heads/topic\0locked active\0\0`,
-    ),
-    [{ path: linked, head: hash, branch: "topic", locked: true }],
-  );
-  assert.equal(
-    parseGitWorktreeInventory(
-      `worktree ${linked}\0HEAD ${hash}\0HEAD ${hash}\0branch refs/heads/topic\0\0`,
-    ),
-    undefined,
-  );
-  assert.deepEqual(
-    parseGitWorktreeInventory(
-      `worktree ${linked}\0HEAD ${hash}\0branch refs/heads/topic\0prunable missing\0\0`,
-    ),
-    [{ path: linked, head: hash, branch: "topic", prunable: true }],
-  );
-  assert.deepEqual(parseGitWorktreeInventory(`worktree ${linked}\0HEAD ${hash}\0detached\0\0`), [
-    { path: linked, head: hash, detached: true },
-  ]);
-  assert.deepEqual(
-    parseGitWorktreeInventory(
-      `worktree ${linked}\0HEAD ${hash}\0detached\0prunable gitdir file points to non-existent location\0\0`,
-    ),
-    [{ path: linked, head: hash, detached: true, prunable: true }],
-  );
 });
 
 test("sender environment capture keeps cwd on Git failures and accepts only a unique worktree", async () => {
