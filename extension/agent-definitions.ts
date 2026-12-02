@@ -1253,6 +1253,16 @@ export function configuredThinking(
   return level;
 }
 
+export function resolveLaunchThinking(
+  definition: AgentDefinition,
+  inheritedThinking: string | undefined,
+  assignmentThinking: string | null | undefined,
+): string | undefined {
+  return assignmentThinking === null
+    ? undefined
+    : (assignmentThinking ?? configuredThinking(definition) ?? inheritedThinking);
+}
+
 export function writePrivatePromptSnapshots(contents: readonly string[]): string[] {
   const root = herdsmanTempRoot();
   const prompts = join(root, "prompts");
@@ -1526,10 +1536,7 @@ export function agentLaunchArgs(agent: AgentDefinition, options: AgentLaunchOpti
     if (decision.provider !== undefined) args.push("--provider", decision.provider);
     args.push("--model", decision.model);
   }
-  const thinking =
-    options.assignmentThinking === null
-      ? undefined
-      : (options.assignmentThinking ?? configuredThinking(agent) ?? inheritedThinking);
+  const thinking = resolveLaunchThinking(agent, inheritedThinking, options.assignmentThinking);
   if (thinking !== undefined) {
     args.push("--thinking", thinking);
   }

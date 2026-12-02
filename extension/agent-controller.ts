@@ -163,6 +163,7 @@ import {
   expandAgentBodyFiles,
   projectAgentDefinition,
   resolveChildModel,
+  resolveLaunchThinking,
   configuredModel,
   VALID_THINKING_LEVELS,
   validateAgentDefinitionReferences,
@@ -1165,8 +1166,6 @@ type ResolvedAssignmentSession = {
   definition: string;
   label: string;
   cwd: string;
-  savedModel?: { provider: string; modelId: string };
-  savedModelUnresolved?: boolean;
   evidence?: {
     requestId: string;
     projectAssignmentId?: string;
@@ -3164,16 +3163,6 @@ export function resolveAssignmentSession(
         definition: child.definition,
         label: child.label,
         cwd: manager.getCwd(),
-        ...(() => {
-          const selection = resolveSavedSessionModelSelection(manager, (provider, modelId) =>
-            ctx.modelRegistry.find(provider, modelId),
-          );
-          return selection.kind === "resolved"
-            ? { savedModel: selection.model }
-            : selection.kind === "unresolved"
-              ? { savedModelUnresolved: true }
-              : {};
-        })(),
         ...(evidence ? { evidence } : {}),
       };
     }
@@ -8634,9 +8623,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               : ["PI_OFFLINE=1"]),
           ];
           const configured = configuredModel(effectiveDefinition.frontmatter);
-          // Use the same snapshot for thinking validation and the ordinary
-          // inherited-model launch arguments after asynchronous preparation.
-          const inheritedModel = resumed ? undefined : ctx.model;
+          // Use the same controller snapshot for validation, argv, and verification.
+          const inheritedModel = ctx.model;
+          const inheritedThinking = pi.getThinkingLevel();
           const assignmentModel = overrides && validateAgentModelOverridePolicy(ctx, overrides);
           const childModel = resolveChildModel({
             assignment: assignmentModel
@@ -8653,37 +8642,45 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 }
               : undefined,
           });
-          let expectedStartupModel: StartupModelExpectation | undefined = assignmentModel
-            ? {
-                provider: assignmentModel.provider,
-                id: assignmentModel.id,
-                requireCatalog: true,
-              }
-            : undefined;
-          if (overrides && Object.hasOwn(overrides, "thinking")) {
-            const selected = validateAgentThinkingOverride(
+          if (overrides && Object.hasOwn(overrides, "thinking"))
+            validateAgentThinkingOverride(
               ctx,
               overrides.thinking,
               configured,
               assignmentModel,
               inheritedModel,
             );
+          const assignmentThinking =
+            overrides?.thinking ?? (overrides?.model === undefined ? undefined : null);
+          const thinking = resolveLaunchThinking(
+            effectiveDefinition,
+            inheritedThinking,
+            assignmentThinking,
+          ) as (typeof VALID_THINKING_LEVELS)[number] | undefined;
+          const thinkingMode =
+            thinking !== undefined && overrides?.thinking === undefined ? "clamp" : undefined;
+          let expectedStartupModel: StartupModelExpectation | undefined;
+          if (assignmentModel) {
             expectedStartupModel = {
-              provider: selected.provider,
-              id: selected.id,
+              provider: assignmentModel.provider,
+              id: assignmentModel.id,
               requireCatalog: true,
-              thinking: overrides.thinking,
+              thinking,
+              thinkingMode,
             };
+          } else if (childModel.kind === "use" && childModel.provider === undefined) {
+            expectedStartupModel = { selector: childModel.model, thinking, thinkingMode };
+          } else if (inheritedModel) {
+            expectedStartupModel = {
+              ...inheritedStartupModelExpectation(ctx.modelRegistry, inheritedModel),
+              thinking,
+              thinkingMode,
+            };
+          } else if (thinking !== undefined) {
+            expectedStartupModel = { thinking, thinkingMode };
           }
-          if (!expectedStartupModel && !configured && inheritedModel)
-            expectedStartupModel = inheritedStartupModelExpectation(
-              ctx.modelRegistry,
-              inheritedModel,
-            );
           if (expectedStartupModel)
             env.push(`${EXPECTED_STARTUP_MODEL_ENV}=${JSON.stringify(expectedStartupModel)}`);
-          if ((resumed?.savedModel || resumed?.savedModelUnresolved) && !configured)
-            env.push("PI_HERDSMAN_RESTORE_MODEL=saved-session");
           const launchArgs = agentLaunchArgs(effectiveDefinition, {
             ...(effectiveDefinition.body ? { bodyPromptPath: promptPaths[0] } : {}),
             sharedPromptPath: promptPaths[effectiveDefinition.body ? 1 : 0],
@@ -8694,10 +8691,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               : sameCwd(agentCwd, ctx.cwd)
                 ? agentContext.projectTrusted
                 : undefined,
-            ...(!resumed ? { inheritedThinking: pi.getThinkingLevel() } : {}),
+            inheritedThinking,
             modelDecision: childModel,
-            assignmentThinking:
-              overrides?.thinking ?? (overrides?.model === undefined ? undefined : null),
+            assignmentThinking,
           });
           // Role/profile preflight may have changed while this assignment was prepared.
           assertRootDelegationAllowed();

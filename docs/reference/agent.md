@@ -235,9 +235,9 @@ Continuation always creates a new agent generation for
 one assignment with a live label; it never assigns work to an existing agent.
 The cwd comes from the saved session. The saved definition is resolved again
 from current configuration and must currently be enabled and authorized; its
-current effective configuration
-is used for the new generation. Omitted model and thinking fields restore the
-saved session settings, while explicit definition fields override them.
+current effective configuration is used for the new generation. As with fresh
+delegation, each omitted effective model or thinking field inherits from the
+immediate controller, and each explicit field takes precedence.
 After normal mailbox cleanup, scoped historical continuation is allowed only
 when the saved assignment's persisted terminal provenance matches its accepted
 evidence, or a verified clean close/stop receipt matches the accepted request,

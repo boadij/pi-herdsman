@@ -46,7 +46,6 @@ import {
   AGENT_DEFINITION_ENTRY,
   DELEGATING_AGENT_SCOPE_DESCRIPTION,
   sessionAgentIdentity,
-  resolveSavedSessionModelSelection,
   validateManagedAgentControllerIdentity,
   validId,
   type Runtime,
@@ -120,6 +119,8 @@ import {
 } from "./agent-definitions.ts";
 import {
   assertStartupModel,
+  captureStartupModelExpectation,
+  type CapturedStartupModelExpectation,
   EXPECTED_STARTUP_MODEL_ENV,
   readStartupModelExpectation,
   sessionAgentModelCatalog,
@@ -838,6 +839,23 @@ export function createManagedAgentExecutionState() {
     agentStartedAt: undefined as number | undefined,
     mutationErrorReported: false,
   };
+}
+
+type PendingStartupModel = {
+  identity: ManagedAgentState;
+  expectation: CapturedStartupModelExpectation;
+};
+const pendingStartupModelKey = Symbol.for("pi-herdsman.pending-startup-model");
+// Pi reloads extension modules but retains the native session manager.
+const pendingStartupModels = ((
+  globalThis as typeof globalThis & {
+    [pendingStartupModelKey]?: WeakMap<ExtensionContext["sessionManager"], PendingStartupModel>;
+  }
+)[pendingStartupModelKey] ??= new WeakMap());
+
+function pendingStartupModel(ctx: ExtensionContext, state: ManagedAgentState) {
+  const pending = pendingStartupModels.get(ctx.sessionManager);
+  return pending && sameManagedAgentIdentity(pending.identity, state) ? pending : undefined;
 }
 
 export function createManagedAgentMetadataPublisher(pi: ExtensionAPI) {
@@ -2042,6 +2060,23 @@ export function registerManagedAgentInputHandlers(
       );
       return { action: "handled" };
     }
+    // Other Pi startup handlers can change the selection after we publish readiness.
+    let pendingModel: PendingStartupModel | undefined;
+    if (request.kind === "task") {
+      try {
+        pendingModel = pendingStartupModel(ctx, state);
+        if (pendingModel) assertStartupModel(ctx, pendingModel.expectation);
+      } catch (error) {
+        options.requestState.acknowledgeAndDiscard(
+          id,
+          false,
+          ctx,
+          "delivery",
+          String(error).slice(0, 256),
+        );
+        return { action: "handled" };
+      }
+    }
     let acceptedRequest = request;
     try {
       if (request.kind === "task") {
@@ -2120,6 +2155,7 @@ export function registerManagedAgentInputHandlers(
         updatedAt: Date.now(),
       }));
       if (!candidate) return { action: "handled" };
+      if (pendingModel) pendingStartupModels.delete(ctx.sessionManager);
       options.requestState.reset();
       const startedAt = options.startAgent();
       const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
@@ -2546,7 +2582,10 @@ export function registerManagedAgentShutdownHandler(
     shutdownController(): void;
   },
 ): void {
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event) => {
+    const { agentContext } = execution;
+    if (event?.reason !== "reload" && agentContext)
+      pendingStartupModels.delete(agentContext.sessionManager);
     options.shutdownController();
     options.statusRuntime.shutdown();
     execution.pendingInterruptReplacement = undefined;
@@ -3705,7 +3744,9 @@ export function registerManagedAgentSessionStartHandler(
 ): void {
   let pendingStartup: (() => Promise<void>) | undefined;
   pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
+    pendingStartup = undefined;
     let verified: ManagedAgentState | undefined;
+    let clearInitialStartupModel: (() => void) | undefined;
     let startupStage: ManagedAgentStartupStage = "definition";
     try {
       options.statusRuntime.prepareSession(ctx);
@@ -3718,48 +3759,27 @@ export function registerManagedAgentSessionStartHandler(
       execution.assignment = undefined;
       execution.agentStartedAt = undefined;
       const metadataSignal = options.beginMetadataSession();
-      if (options.delegationEnabled) await options.prepareDelegatingRoster(ctx);
-      if (options.delegationEnabled) options.statusRuntime.start(ctx);
       let forceActivityTouch = false;
       execution.agentContext = ctx;
       const candidate = options.environmentIdentity(ctx);
       if (!candidate) throw new Error("invalid agent environment");
       options.ensureAgentIdentity(ctx);
       verified = candidate;
-      if (process.env[EXPECTED_STARTUP_MODEL_ENV] !== undefined) startupStage = "model_restore";
-      const expectedStartupModel = readStartupModelExpectation();
-      const restoreModel = process.env.PI_HERDSMAN_RESTORE_MODEL;
-      if (restoreModel) {
+      // Capture the child catalog before roster preparation yields or bootstrap runs.
+      let expectedStartupModel: CapturedStartupModelExpectation | undefined;
+      if (process.env[EXPECTED_STARTUP_MODEL_ENV] !== undefined) {
         startupStage = "model_restore";
-        if (restoreModel !== "saved-session")
-          throw new Error("Cannot continue Agent: saved model expectation is invalid");
-        const selection = resolveSavedSessionModelSelection(
-          ctx.sessionManager,
-          (provider, modelId) => ctx.modelRegistry.find(provider, modelId),
-        );
-        const actual = ctx.model
-          ? { provider: ctx.model.provider, modelId: ctx.model.id }
-          : undefined;
-        if (selection.kind === "none")
-          throw new Error(
-            `Cannot continue Agent: saved model selection could not be recovered. Pi selected ${actual ? `${actual.provider}/${actual.modelId}` : "no model"}.`,
-          );
-        if (selection.kind === "unresolved")
-          throw new Error(
-            `Cannot continue Agent: saved model history is ambiguous (${selection.candidates.map((model) => `${model.provider}/${model.modelId}`).join(" vs ")}). Pi selected ${actual ? `${actual.provider}/${actual.modelId}` : "no model"}.`,
-          );
-        const expected = selection.model;
-        const available = ctx.modelRegistry.find(expected.provider, expected.modelId);
-        if (
-          !available ||
-          !actual ||
-          actual.provider !== expected.provider ||
-          actual.modelId !== expected.modelId
-        )
-          throw new Error(
-            `Cannot continue Agent: saved model ${expected.provider}/${expected.modelId} was not restored${available ? "" : " (unavailable in the loaded model registry)"}. Pi selected ${actual ? `${actual.provider}/${actual.modelId}` : "no model"}.`,
-          );
+        try {
+          const expected = readStartupModelExpectation();
+          if (expected)
+            expectedStartupModel = captureStartupModelExpectation(ctx.modelRegistry, expected);
+        } finally {
+          delete process.env[EXPECTED_STARTUP_MODEL_ENV];
+        }
+        startupStage = "definition";
       }
+      if (options.delegationEnabled) await options.prepareDelegatingRoster(ctx);
+      if (options.delegationEnabled) options.statusRuntime.start(ctx);
       const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
       const existing = readAgentState(mailbox);
       if (existing && !options.sameIdentity(existing, candidate))
@@ -3897,9 +3917,12 @@ export function registerManagedAgentSessionStartHandler(
         if (expectedStartupModel) {
           startupStage = "model_restore";
           assertStartupModel(ctx, expectedStartupModel);
-          // This checks the initial selection only; reloads and nested launches
-          // must not inherit the startup expectation.
-          delete process.env[EXPECTED_STARTUP_MODEL_ENV];
+          const manager = ctx.sessionManager;
+          const pending = { identity: candidate, expectation: expectedStartupModel };
+          pendingStartupModels.set(manager, pending);
+          clearInitialStartupModel = () => {
+            if (pendingStartupModels.get(manager) === pending) pendingStartupModels.delete(manager);
+          };
         }
         if (options.delegationEnabled) options.setControllerReady(true);
         if (execution.assignment.activeRequestId)
@@ -4015,6 +4038,7 @@ export function registerManagedAgentSessionStartHandler(
             options.statusRuntime.clear();
             options.setControllerReady(false);
             execution.assignment = undefined;
+            clearInitialStartupModel?.();
             if (options.delegationEnabled) options.clearControllerRuntimes();
             options.appendError(ctx, error);
             ctx.ui.notify(`pi_herdsman_state_error: ${String(error)}`, "error");
@@ -4090,6 +4114,7 @@ export function registerManagedAgentSessionStartHandler(
       options.statusRuntime.clear();
       options.setControllerReady(false);
       execution.assignment = undefined;
+      clearInitialStartupModel?.();
       if (options.delegationEnabled) options.clearControllerRuntimes();
       options.appendError(ctx, error);
       ctx.ui.notify(`pi_herdsman_state_error: ${String(error)}`, "error");

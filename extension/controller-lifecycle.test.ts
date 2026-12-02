@@ -13397,7 +13397,8 @@ async function exerciseManagedParentResume(depth: number) {
             });
             childPi = fakePi({ entries: childEntries });
             registerExtension!(childPi.pi as never);
-            childContext = fakeAgentContext(childEntries);
+            // Native Pi clamps thinking to off when no model is selected.
+            childContext = { ...fakeAgentContext(childEntries), thinkingLevel: "off" };
             childContext.sessionManager.getSessionId = () => childSessionId!;
             childContext.sessionManager.getSessionFile = () => childSessionPath;
             for (const handler of childPi.events.get("session_start") ?? [])

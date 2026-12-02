@@ -11,8 +11,8 @@ whose assignment lifecycle is coordinated through the extension mailbox.
 
 The **agent definition** may override the agent's model and reasoning policy,
 and selects its tools, skills, extensions, prompt body, context inheritance,
-and allowed direct agents. Fresh agents otherwise inherit model and thinking
-from their spawning controller session.
+and allowed direct agents. On fresh and resumed launches, each omitted effective
+model or thinking field inherits from the immediate controller.
 
 Example: `reviewer`.
 
@@ -124,11 +124,9 @@ cleanup path.
 The Pi session remains available after agent cleanup. To continue the same
 conversational context, use `resume_agent` with the semantic result ref shown
 with the result, or its exact session ID or session path. This creates a new
-agent generation, which restores
-the saved session's model and thinking unless the current definition
-explicitly overrides either field. Fresh delegation does not inherit the
-caller's conversation; pass assignment-specific evidence through task text and
-`files`.
+Agent generation with the saved conversation and current launch settings.
+Fresh delegation does not inherit the caller's conversation; pass assignment-
+specific evidence through task text and `files`.
 
 Prefer continuing a known, eligible historical session when its established
 context is substantially relevant to the next bounded task. Otherwise use

@@ -107,6 +107,7 @@ const MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED = "MANAGER_HANDOFF_SUPERVISOR_
 const modelIds = [
   "core",
   "continuation",
+  "continuation-first",
   "active-stop",
   "deep-chain",
   "chief-tree",
@@ -593,6 +594,10 @@ function activeStopDecision(messages) {
   if (prompt === "Reply exactly PI_HERDSMAN_ACTIVE_STOP_READY")
     return fauxAssistantMessage("PI_HERDSMAN_ACTIVE_STOP_READY");
   throw new Error("Unexpected active-stop transcript");
+}
+
+function isContinuationModel(id) {
+  return id === "continuation" || id === "continuation-first";
 }
 
 function continuationDecision(messages) {
@@ -1655,7 +1660,7 @@ export function decide(model, context) {
     throw new Error(`Unexpected supervisor-agent transcript (${latest?.role ?? "empty"})`);
   }
   if (model === "core") return coreDecision(context);
-  if (model === "continuation") return continuationDecision(messages);
+  if (isContinuationModel(model)) return continuationDecision(messages);
   if (model === "active-stop") return activeStopDecision(messages);
   if (model === "deep-chain") return deepChainDecision(context);
   if (model.startsWith("agent-crash-"))
@@ -1800,7 +1805,7 @@ export default function install(pi) {
   const faux = fauxProvider({
     provider: "smoke-faux",
     api: "smoke-faux-api",
-    models: modelIds.map((id) => ({ id, reasoning: false, input: ["text"] })),
+    models: modelIds.map((id) => ({ id, reasoning: isContinuationModel(id), input: ["text"] })),
   });
   const invocationSequences = new Map();
   function response(context, _options, _state, model) {
@@ -1850,6 +1855,9 @@ export default function install(pi) {
         packageName: piPackage.name,
         piVersion: piPackage.version,
         model: model.id,
+        ...(isContinuationModel(model.id)
+          ? { provider: model.provider, reasoning: _options?.reasoning ?? null }
+          : {}),
         hasAgentDefinitions: systemPrompt.includes("<agent_definitions>"),
         hasLeadIdentity: systemPrompt.includes("You are an ordinary Lead for this Pi session."),
         hasManagedLeadIdentity: systemPrompt.includes(
@@ -1994,7 +2002,7 @@ export default function install(pi) {
       throw error;
     }
     if (
-      model.id === "continuation" &&
+      isContinuationModel(model.id) &&
       answer.stopReason === "stop" &&
       text(answer).includes("CONTINUATION_FIRST_DONE")
     ) {
@@ -2005,7 +2013,7 @@ export default function install(pi) {
       ).then(() => answer);
     }
     if (
-      model.id === "continuation" &&
+      isContinuationModel(model.id) &&
       answer.stopReason === "stop" &&
       text(answer).includes("PI_HERDSMAN_CONTINUATION_SECOND") &&
       text(lastUser(context.messages)).includes("SMOKE_CONTINUATION_SECOND:")
@@ -2067,7 +2075,22 @@ export default function install(pi) {
     const evidenceDir = join(process.env.PI_CODING_AGENT_DIR, "pi-herdsman", "runtime");
     appendFileSync(
       join(evidenceDir, "smoke-faux-session-start.jsonl"),
-      `${JSON.stringify({ sessionId, pid: process.pid, chiefManagerModel })}\n`,
+      `${JSON.stringify({
+        sessionId,
+        pid: process.pid,
+        chiefManagerModel,
+        ...(isContinuationModel(ctx.model?.id)
+          ? {
+              model: ctx.model.provider + "/" + ctx.model.id,
+              thinking: ctx.thinkingLevel,
+              argv: process.argv.flatMap((arg, index) =>
+                ["--provider", "--model", "--thinking"].includes(arg)
+                  ? [arg, process.argv[index + 1]]
+                  : [],
+              ),
+            }
+          : {}),
+      })}\n`,
     );
   });
   pi.on("agent_settled", (event, ctx) => {

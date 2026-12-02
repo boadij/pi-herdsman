@@ -7705,7 +7705,7 @@ test("trusted same-cwd project assignment launches with native approval", async 
     assert.ok(
       pi.calls.some((args) =>
         args.includes(
-          `PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify({ ...model, requireCatalog: false })}`,
+          `PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify({ ...model, requireCatalog: false, thinking: "medium", thinkingMode: "clamp" })}`,
         ),
       ),
     );
@@ -7935,7 +7935,7 @@ test("task model overrides enforce live policy through physical launch", async (
       tabCreateArgs
         .at(-1)
         ?.includes(
-          `PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify({ provider: pinned.provider, id: pinned.id, requireCatalog: true, thinking: "high" })}`,
+          `PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify({ selector: "SECOND/PINNED", thinking: "high" })}`,
         ),
     );
     assert.equal(startArgs.length, 0);
@@ -10632,7 +10632,7 @@ test("cross-directory continuation does not inherit parent project trust", async
     realFs.writeFileSync(source.path, "{}", "utf8");
     nativeSessions.set(source.id, source);
     const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
-    const pi = fakePi({ exec: startup.exec });
+    const pi = fakePi({ exec: startup.exec, thinkingLevel: "high" });
     const context = fakeContext([
       ownershipResult(source.id, LEAD_SESSION_ID, { path: source.path, label }),
     ]) as any;
@@ -10640,7 +10640,6 @@ test("cross-directory continuation does not inherit parent project trust", async
     context.cwd = projectDir;
     context.isProjectTrusted = () => true;
     assert.notEqual(source.cwd, context.cwd);
-    context.thinkingLevel = "high";
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, fakeContext());
     try {
@@ -10661,8 +10660,9 @@ test("cross-directory continuation does not inherit parent project trust", async
       assert.ok(start);
       assert.equal(start.includes("--approve"), false);
       assert.equal(start.includes("--no-approve"), false);
-      assert.equal(start.includes("--model"), false);
-      assert.equal(start.includes("--thinking"), false);
+      assert.equal(start[start.indexOf("--provider") + 1], "continue-provider");
+      assert.equal(start[start.indexOf("--model") + 1], "continue-provider/continue-model");
+      assert.equal(start[start.indexOf("--thinking") + 1], "high");
       assert.equal(start[start.indexOf("--session") + 1], realFs.realpathSync(source.path));
       assert.equal(start.includes("--fork"), false);
       return result;
@@ -10681,18 +10681,48 @@ test("cross-directory continuation does not inherit parent project trust", async
   assert.equal(reused.details.agent, label);
 });
 
-for (const model of ["  explicit/provider:low  ", " \t "]) {
-  test(`session continuation handles configured selector ${JSON.stringify(model)}`, async () => {
+const controllerModel = { provider: "controller-provider", id: "controller-model" };
+for (const { name, model, thinking, inherited, expected } of [
+  {
+    name: "raw model selector and inherited thinking",
+    model: "  explicit/provider:low  ",
+    thinking: undefined,
+    inherited: controllerModel,
+    expected: { selector: "  explicit/provider:low  ", thinking: "high" },
+  },
+  {
+    name: "blank selector and explicit thinking",
+    model: " \t ",
+    thinking: "low",
+    inherited: controllerModel,
+    expected: { ...controllerModel, requireCatalog: true, thinking: "low" },
+  },
+  {
+    name: "native model fallback and explicit off",
+    model: undefined,
+    thinking: false,
+    inherited: undefined,
+    expected: { thinking: "off" },
+  },
+]) {
+  test(`session continuation uses ${name}`, async () => {
     setLeadEnvironment();
     nativeSessions.clear();
     const definition = `continue-override-${randomUUID().slice(0, 8)}`;
     const label = `${definition}-agent`;
     const definitionPath = join(PI_AGENTS_DIR, `${definition}.md`);
-    const sourceId = randomUUID();
-    const sourcePath = join(tmpdir(), `session-continue-override-${sourceId}.jsonl`);
+    const sourceId = DEFAULT_PI_SESSION_ID;
+    const sourcePath = join(tmpdir(), `session-continue-override-${randomUUID()}.jsonl`);
     realFs.writeFileSync(
       definitionPath,
-      `---\nname: ${definition}\nmodel: ${JSON.stringify(model)}\nthinking: low\n---\ncontinue\n`,
+      [
+        "---",
+        `name: ${definition}`,
+        ...(model === undefined ? [] : [`model: ${JSON.stringify(model)}`]),
+        ...(thinking === undefined ? [] : [`thinking: ${thinking}`]),
+        "---",
+        "continue\n",
+      ].join("\n"),
     );
     realFs.writeFileSync(sourcePath, "{}", "utf8");
     nativeSessions.set(sourceId, {
@@ -10712,8 +10742,8 @@ for (const model of ["  explicit/provider:low  ", " \t "]) {
         },
       ],
     });
-    const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
-    const pi = fakePi({ exec: startup.exec });
+    const startup = startupExecutor(label, () => sourceId);
+    const pi = fakePi({ exec: startup.exec, thinkingLevel: "high" });
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, fakeContext());
     const context = fakeContext([
@@ -10723,8 +10753,12 @@ for (const model of ["  explicit/provider:low  ", " \t "]) {
         definition,
       }),
     ]) as any;
-    context.model = { provider: "controller-provider", id: "controller-model" };
-    context.thinkingLevel = "high";
+    context.model = inherited;
+    context.modelRegistry = {
+      ...context.modelRegistry,
+      find: (provider: string, id: string) =>
+        inherited?.provider === provider && inherited.id === id ? inherited : undefined,
+    };
     try {
       const result = await agentTool(pi, "continue").execute(
         "id",
@@ -10734,14 +10768,34 @@ for (const model of ["  explicit/provider:low  ", " \t "]) {
         context,
       );
       assert.equal(result.details.ok, true, JSON.stringify(result.details));
+      assert.equal(result.details.session_id, sourceId);
       const start = pi.calls.find((args) => args[0] === "agent" && args[1] === "start")!;
-      if (model.trim()) assert.equal(start[start.indexOf("--model") + 1], model);
-      else assert.equal(start.includes("--model"), false);
+      assert.equal(start[start.indexOf("--session") + 1], realFs.realpathSync(sourcePath));
+      assert.equal(start.includes("--fork"), false);
+      const option = (name: string) =>
+        start.includes(name) ? start[start.indexOf(name) + 1] : undefined;
+      assert.equal(option("--provider"), "provider" in expected ? expected.provider : undefined);
       assert.equal(
-        pi.calls.some((args) => args.includes("PI_HERDSMAN_RESTORE_MODEL=saved-session")),
-        !model.trim(),
+        option("--model"),
+        "selector" in expected
+          ? expected.selector
+          : "provider" in expected
+            ? `${expected.provider}/${expected.id}`
+            : undefined,
       );
-      assert.equal(start[start.indexOf("--thinking") + 1], "low");
+      assert.equal(option("--thinking"), expected.thinking);
+      const launchEnv = pi.calls
+        .flat()
+        .find((arg) => arg.startsWith("PI_HERDSMAN_EXPECTED_STARTUP_MODEL="));
+      assert.ok(launchEnv);
+      assert.deepEqual(JSON.parse(launchEnv.slice(launchEnv.indexOf("=") + 1)), {
+        ...expected,
+        thinkingMode: "clamp",
+      });
+      assert.equal(
+        pi.calls.flat().some((arg) => arg.startsWith("PI_HERDSMAN_RESTORE_MODEL=")),
+        false,
+      );
     } finally {
       pi.events.get("session_shutdown")?.[0]();
       nativeSessions.clear();
@@ -11346,10 +11400,13 @@ test("historical continuation re-parenting preserves every valid ownership path"
           return result;
         }
       : startup.exec;
-    const pi = fakePi({ exec: startupExec });
+    const thinkingLevel = managedAgent ? "high" : "medium";
+    const pi = fakePi({ exec: startupExec, thinkingLevel });
     try {
       registerExtension!(pi.pi as never);
       const context = fakeContext(entries) as any;
+      const currentModel = managedAgent ? "parent-model" : "root-model";
+      context.model = { provider: "controller", id: currentModel };
       context.sessionManager.getSessionId = () => callerId;
       if (managedAgent) context.sessionManager.getSessionFile = () => parentPath;
       await pi.events.get("session_start")![0](undefined, context);
@@ -11360,7 +11417,12 @@ test("historical continuation re-parenting preserves every valid ownership path"
         undefined,
         context,
       );
-      if (result.details.ok) assert.equal(result.details.session_id, childId);
+      if (result.details.ok) {
+        assert.equal(result.details.session_id, childId);
+        const start = pi.calls.find((args) => args[0] === "agent" && args[1] === "start")!;
+        assert.equal(start[start.indexOf("--model") + 1], `controller/${currentModel}`);
+        assert.equal(start[start.indexOf("--thinking") + 1], thinkingLevel);
+      }
       return result;
     } finally {
       pi.events.get("session_shutdown")?.[0]();

@@ -474,6 +474,8 @@ export async function resolveSmokeModel(override, execute = run) {
 }
 
 export function selectSmokeModel(args, execute = run) {
+  if (args.simulated && args.scenario === "continuation")
+    return Promise.resolve("smoke-faux/continuation:medium");
   return args.simulated
     ? Promise.resolve(`smoke-faux/${args.scenario}`)
     : resolveSmokeModel(args.model, execute);
@@ -3322,13 +3324,13 @@ export async function preparePi(paths, model, execute = run) {
   }
 }
 
-export async function prepareFauxAgentOverlays(paths, extensionPath, names) {
+export async function prepareFauxAgentOverlays(paths, extensionPath, names, execution = "") {
   const agents = join(paths.piAgent, "agents");
   await mkdir(agents, { recursive: true });
   for (const name of names) {
     await writeFile(
       join(agents, `${name}.md`),
-      `---\nname: ${name}\nextensions: [${JSON.stringify(`+${extensionPath}`)}]\n---\n`,
+      `---\nname: ${name}\n${execution}extensions: [${JSON.stringify(`+${extensionPath}`)}]\n---\n`,
       { flag: "wx" },
     );
   }
@@ -3725,22 +3727,44 @@ export function matchPiProvenance(
   }
 }
 
-export function assertContinuationFauxEvidence(sessionStarts, provenance, sessionId, pids) {
+export function assertContinuationFauxEvidence(
+  sessionStarts,
+  provenance,
+  sessionId,
+  pids,
+  metadata,
+) {
   assert.equal(pids.length, 2, "expected two continuation generation PIDs");
   assert.notEqual(pids[0], pids[1], "continuation generations must use distinct PIDs");
-  for (const pid of pids) {
-    assert.ok(
-      sessionStarts.some((record) => record.sessionId === sessionId && record.pid === pid),
-      `missing faux session_start evidence for ${sessionId} PID ${pid}`,
+  const expected = [
+    ["smoke-faux/continuation-first", "low"],
+    ["smoke-faux/continuation", "medium"],
+  ];
+  const generations = pids.map((pid, index) => {
+    const start = sessionStarts.find(
+      (record) => record.sessionId === sessionId && record.pid === pid,
     );
-    assert.ok(
-      provenance.some(
-        (record) =>
-          record.sessionId === sessionId && record.pid === pid && record.model === "continuation",
-      ),
-      `missing faux continuation provider request for ${sessionId} PID ${pid}`,
+    assert.ok(start, "missing faux session_start evidence");
+    const request = provenance.find(
+      (record) => record.sessionId === sessionId && record.pid === pid,
     );
-  }
+    assert.ok(request, "missing faux continuation provider request");
+    const invocation = [request.provider + "/" + request.model, request.reasoning];
+    const live = [start.model, start.thinking];
+    assert.deepEqual(invocation, live, "continuation provider and live execution settings differ");
+    assert.deepEqual(
+      metadata[index],
+      live,
+      "continuation Herdr metadata and live execution settings differ",
+    );
+    return { pid, argv: start.argv, live, invocation, metadata: metadata[index] };
+  });
+  assert.deepEqual(
+    generations.map(({ live }) => live),
+    expected,
+    "continuation execution settings differ: " + JSON.stringify({ sessionId, generations }),
+  );
+  return generations;
 }
 
 export async function continuationExecutionEvidence({
@@ -3786,7 +3810,7 @@ export async function continuationExecutionEvidence({
       sessionId,
       paneId,
       candidates,
-      "continuation",
+      provider.model,
       true,
       expectedPiVersion,
     ),
@@ -7252,6 +7276,7 @@ async function runContinuationSmoke(ctx) {
   let firstSession;
   let firstGeneration;
   let secondGeneration;
+  const generationMetadata = [];
   const runtimeEvidence = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
   const readJsonl = async (name) => {
     let contents;
@@ -7335,6 +7360,8 @@ async function runContinuationSmoke(ctx) {
             return { done: false, observationError: observation.observationError };
           firstSession = { ...session, paneId: agent.pane_id };
           firstGeneration = observation.execution;
+          if (firstGeneration)
+            generationMetadata[0] = [agent.tokens?.model, agent.tokens?.thinking];
           break;
         }
       }
@@ -7431,6 +7458,35 @@ async function runContinuationSmoke(ctx) {
       "continuation-session-identity: first cleanup changed the persisted Pi session ID",
     );
 
+  if (ctx.simulated) {
+    markStage(ctx, "continuation-remove-overrides");
+    const { discoverAgentDefinitions } = await import("../extension/agent-definitions.ts");
+    const overlayPath = join(ctx.paths.piAgent, "agents", "implementer.md");
+    const original = await readFile(overlayPath, "utf8");
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = ctx.paths.piAgent;
+      const settings = () => {
+        const effective = discoverAgentDefinitions({ projectRoot: ctx.rootCwd }).find(
+          ({ name }) => name === "implementer",
+        );
+        assert.ok(effective, "continuation implementer definition not found");
+        return [effective.frontmatter.model, effective.frontmatter.thinking];
+      };
+      const before = settings();
+      assert.deepEqual(before, ["smoke-faux/continuation-first", "low"]);
+      await writeFile(overlayPath, original.replace(/^model: .*\nthinking: .*\n/mu, ""));
+      const after = settings();
+      assert.deepEqual(after, [undefined, undefined], "continuation effective overrides remained");
+      console.log(
+        "continuation effective definition [model, thinking]: " + JSON.stringify({ before, after }),
+      );
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    }
+  }
+
   const baselineStarts = ctx.simulated
     ? (await readJsonl("smoke-faux-session-start.jsonl")).length
     : 0;
@@ -7476,6 +7532,7 @@ async function runContinuationSmoke(ctx) {
           });
         if (observation.execution) {
           secondGeneration = observation.execution;
+          generationMetadata[1] = [matching.agent.tokens?.model, matching.agent.tokens?.thinking];
           ctx.continuationSecondPaneId = matching.agent.pane_id;
         }
       }
@@ -7502,14 +7559,6 @@ async function runContinuationSmoke(ctx) {
       pollMs: 200,
     },
   );
-
-  if (ctx.simulated)
-    assertContinuationFauxEvidence(
-      await readJsonl("smoke-faux-session-start.jsonl"),
-      await readJsonl("smoke-faux-provenance.jsonl"),
-      firstSession.id,
-      [firstGeneration.pid, secondGeneration.pid],
-    );
 
   await waitForEvidence(
     ctx,
@@ -7601,6 +7650,34 @@ async function runContinuationSmoke(ctx) {
     },
     { timeoutMs: Math.max(1, deadline - Date.now()), stallMs: MODEL_STALL_MS },
   );
+  if (ctx.simulated) {
+    markStage(ctx, "continuation-execution-settings");
+    const starts = await readJsonl("smoke-faux-session-start.jsonl");
+    const provenance = await readJsonl("smoke-faux-provenance.jsonl");
+    const root = await rootSessionSnapshot(ctx);
+    const rootId = sessionEntries(root?.contents ?? "").find(
+      (entry) => entry.type === "session",
+    )?.id;
+    assert.ok(rootId, "continuation controller session not found");
+    const rootStart = starts.find(({ sessionId }) => sessionId === rootId);
+    const rootRequest = provenance.find(({ sessionId }) => sessionId === rootId);
+    assert.deepEqual(
+      [rootStart?.model, rootStart?.thinking],
+      ["smoke-faux/continuation", "medium"],
+    );
+    assert.deepEqual(
+      [rootRequest?.provider, rootRequest?.model, rootRequest?.reasoning],
+      ["smoke-faux", "continuation", "medium"],
+    );
+    const generations = assertContinuationFauxEvidence(
+      starts,
+      provenance,
+      firstSession.id,
+      [firstGeneration.pid, secondGeneration.pid],
+      generationMetadata,
+    );
+    console.log("continuation execution: " + JSON.stringify(generations));
+  }
 }
 
 async function runManagerBootstrapSmoke(ctx) {
@@ -14018,6 +14095,9 @@ async function main() {
           paths,
           ctx.simulatedProviderExtension,
           scenario === "core" ? ["implementer", "scout"] : ["implementer"],
+          scenario === "continuation"
+            ? "model: smoke-faux/continuation-first\nthinking: low\n"
+            : "",
         );
       if (scenario === "active-stop")
         await writeFile(

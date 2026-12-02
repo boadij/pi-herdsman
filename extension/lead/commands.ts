@@ -568,7 +568,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                         description: `${localValueLabel("model")}${typeof effectiveHere("model") === "string" ? ` · Effective here: ${effectiveHere("model")}` : ""}`,
                         help: managedDefinition
                           ? "Model for future managed Lead launches. Changes do not affect a running Lead."
-                          : "Model for future Agent generations. When unset, fresh delegation inherits the spawning controller and continuation restores the saved session model.",
+                          : "Model for future Agent generations. Removing a local override reveals any lower-layer value. If the effective definition omits model, fresh and resumed Agents inherit it from their immediate controller.",
                       },
                     ]
                   : []),
@@ -580,7 +580,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                         description: `${snapshotError ? "unavailable" : thinkingValue(localValue("thinking"))}${effectiveHere("thinking") !== undefined ? ` · Effective here: ${thinkingValue(effectiveHere("thinking"))}` : ""}`,
                         help: managedDefinition
                           ? "Thinking level for future managed Lead launches. Changes do not affect a running Lead."
-                          : "Thinking level for future Agent generations. When unset, fresh delegation inherits the spawning controller and continuation restores the saved session level.",
+                          : "Thinking level for future Agent generations. Removing a local override reveals any lower-layer value. If the effective definition omits thinking, fresh and resumed Agents inherit it from their immediate controller.",
                       },
                     ]
                   : []),
