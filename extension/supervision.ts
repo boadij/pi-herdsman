@@ -3438,31 +3438,7 @@ function writeProjectAssignmentUnlocked(
   chmodSync(runtime.root, 0o700);
   chmodSync(runtime.assignments, 0o700);
   chmodSync(directory, 0o700);
-  const temporary = join(directory, `.${assignment.id}.${randomUUID()}.tmp`);
-  let fd: number | undefined;
-  let cleanupError: unknown;
-  let cleanupFailed = false;
-  try {
-    fd = openSync(temporary, "wx", 0o600);
-    writeFileSync(fd, content, "utf8");
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = undefined;
-    renameSync(temporary, path);
-    chmodSync(path, 0o600);
-    fsyncDirectory(directory);
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-    try {
-      unlinkSync(temporary);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        cleanupFailed = true;
-        cleanupError = error;
-      }
-    }
-  }
-  if (cleanupFailed) throw cleanupError;
+  publishRecord(path, content);
 }
 
 function upgradeProjectAssignmentEvidence(assignment: ProjectAssignment): ProjectAssignment {

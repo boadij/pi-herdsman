@@ -4266,10 +4266,13 @@ test("global assignment scan ignores regular publication temporaries but rejects
   mkdirSync(directory, { recursive: true });
   const temporaryId = id();
   const temporary = join(directory, `.${temporaryId}.${randomUUID()}.tmp`);
+  const helperTemporary = join(directory, `.${basename(path)}.${randomUUID()}.tmp`);
   writeFileSync(temporary, "partial", "utf8");
   try {
+    writeFileSync(helperTemporary, "partial", "utf8");
     assert.equal(globalProjectAssignmentSnapshot().get(temporaryId), undefined);
     unlinkSync(temporary);
+    unlinkSync(helperTemporary);
 
     const unexpected = join(directory, "incomplete-publication");
     writeFileSync(unexpected, "partial", "utf8");
@@ -4288,6 +4291,7 @@ test("global assignment scan ignores regular publication temporaries but rejects
     unlinkSync(target);
   } finally {
     if (realFs.existsSync(temporary)) unlinkSync(temporary);
+    if (realFs.existsSync(helperTemporary)) unlinkSync(helperTemporary);
   }
 });
 
