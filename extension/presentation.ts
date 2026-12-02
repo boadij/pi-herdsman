@@ -210,6 +210,46 @@ export type AgentLifecycleState =
   | "unknown"
   | "lost";
 export type LocalHeaderActivity = "working" | "blocked" | "idle" | "unknown";
+export type InterruptRecovery = {
+  request_id: string;
+  phase: "awaiting_ack" | "awaiting_settlement" | "awaiting_continuation";
+  pending_ms: number;
+  overdue: boolean;
+  diagnostic?: string;
+};
+
+function interruptRecoveryLabel(recovery: Pick<InterruptRecovery, "phase" | "overdue">): string {
+  const phase =
+    recovery.phase === "awaiting_ack"
+      ? "acknowledgement"
+      : recovery.phase === "awaiting_settlement"
+        ? "settlement"
+        : "continuation";
+  return `interrupt ${recovery.overdue ? "overdue" : "pending"}: ${phase}`;
+}
+
+function interruptRecoveryListLabel(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const recovery = input as Partial<InterruptRecovery>;
+  if (
+    typeof recovery.request_id !== "string" ||
+    (recovery.phase !== "awaiting_ack" &&
+      recovery.phase !== "awaiting_settlement" &&
+      recovery.phase !== "awaiting_continuation") ||
+    typeof recovery.overdue !== "boolean" ||
+    typeof recovery.pending_ms !== "number"
+  )
+    return undefined;
+  return [
+    interruptRecoveryLabel({ phase: recovery.phase, overdue: recovery.overdue }),
+    `request ${recovery.request_id}`,
+    formatDuration(recovery.pending_ms),
+    value(recovery.diagnostic),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export interface StatusAgent {
   label: string;
   state: AgentLifecycleState;
@@ -227,6 +267,7 @@ export interface StatusAgent {
   contextPercent?: number;
   stale?: boolean;
   inactiveMs?: number;
+  interruptRecovery?: InterruptRecovery;
   parentLabel?: string;
 }
 export type BreadcrumbSegment = {
@@ -591,7 +632,7 @@ export function buildStatusRows(
 ): StatusRow[] {
   return buildStatusTree(agents).map(({ agent, tree }) => {
     const inactivity =
-      agent.stale && agent.inactiveMs !== undefined
+      !agent.interruptRecovery && agent.stale && agent.inactiveMs !== undefined
         ? `inactive ${formatDuration(agent.inactiveMs)}`
         : "";
     return {
@@ -603,7 +644,9 @@ export function buildStatusRows(
       definition: agent.definition || "?",
       agentLabel: agent.label,
       state: lifecycleLabel(agent.state),
-      ambientState: attentionLabel(agent.state),
+      ambientState: agent.interruptRecovery
+        ? interruptRecoveryLabel(agent.interruptRecovery)
+        : attentionLabel(agent.state),
       elapsed: options.now === undefined ? "" : (formatElapsed(agent.startedAt, options.now) ?? ""),
       model: compactModelToken(agent.model),
       thinking: agent.thinking ?? "",
@@ -2890,7 +2933,7 @@ export function formatToolModelResult(action: string, v: Record<string, unknown>
       v.delivered_as === "steer"
         ? value(v.note) ||
           "The agent was waiting for child work. The message was delivered via steering; nothing was interrupted."
-        : "The current Pi operation was asked to stop and the replacement instruction continues the same assignment.",
+        : "Interruption recovery is pending until continuation is observed or the assignment is resolved. Acknowledgement is not proof of settlement or continuation.",
       ...(value(v.session_id) ? [`Session: ${v.session_id}`] : []),
       ...(value(v.request_id) ? [`Request: ${v.request_id}`] : []),
       ...(value(v.assignment_request_id) ? [`Assignment request: ${v.assignment_request_id}`] : []),
@@ -2918,6 +2961,7 @@ export function formatToolModelResult(action: string, v: Record<string, unknown>
       const status = value(agent.state) || "unknown";
       const model = collapseDisplayText(value(agent.model));
       const thinking = collapseDisplayText(value(agent.thinking));
+      const interruptRecovery = interruptRecoveryListLabel(agent.interrupt_recovery);
       const controls = [
         ...(definition ? [`definition ${definition}`] : []),
         status,
@@ -2927,11 +2971,13 @@ export function formatToolModelResult(action: string, v: Record<string, unknown>
         ...(!fallback && Array.isArray(agent.available_tools)
           ? [`available_tools: ${agent.available_tools.map(String).join(", ") || "nothing"}`]
           : []),
-        ...(agent.stale === true
-          ? [
-              `stale${typeof agent.inactive_ms === "number" ? ` ${Math.floor(agent.inactive_ms / 60000)}m inactive` : ""}`,
-            ]
-          : []),
+        ...(interruptRecovery
+          ? [interruptRecovery]
+          : agent.stale === true
+            ? [
+                `stale${typeof agent.inactive_ms === "number" ? ` ${Math.floor(agent.inactive_ms / 60000)}m inactive` : ""}`,
+              ]
+            : []),
       ];
       return [
         `${indent}${identity} · ${controls.join(" · ")}`,
@@ -3381,17 +3427,20 @@ function agentHierarchy(details: Record<string, unknown>): string[] {
     const session = value(agent.pi_session_id) || value(agent.pi_session_path);
     const model = collapseDisplayText(value(agent.model));
     const thinking = collapseDisplayText(value(agent.thinking));
+    const interruptRecovery = interruptRecoveryListLabel(agent.interrupt_recovery);
     const controls = [
       state,
       ...(definition ? [`definition: ${definition}`] : []),
       ...(model ? [`model: ${model}`] : []),
       ...(thinking ? [`thinking: ${thinking}`] : []),
       ...(actions ? [`can: ${actions}`] : []),
-      ...(agent.stale === true
-        ? [
-            `stale${typeof agent.inactive_ms === "number" ? ` · inactive ${formatDuration(agent.inactive_ms)}` : ""}`,
-          ]
-        : []),
+      ...(interruptRecovery
+        ? [interruptRecovery]
+        : agent.stale === true
+          ? [
+              `stale${typeof agent.inactive_ms === "number" ? ` · inactive ${formatDuration(agent.inactive_ms)}` : ""}`,
+            ]
+          : []),
     ];
     lines.push(`${indent}${label}  ${controls.join(" · ")}`);
     if (session) lines.push(`${indent}  session: ${session}`);
@@ -3473,7 +3522,9 @@ function expandedResultLines(
                   : action === "steer"
                     ? "steering queued"
                     : action === "interrupt"
-                      ? "interrupt accepted"
+                      ? details.delivered_as === "steer"
+                        ? "steering queued · nothing interrupted"
+                        : "interrupt accepted · recovery pending"
                       : tool === "agent" && action === "reply"
                         ? `reply sent to ${display}`
                         : tool === "agent" && action === "stop"

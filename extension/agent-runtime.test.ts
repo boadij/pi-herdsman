@@ -1125,6 +1125,7 @@ test("managed requests pump through Pi semantic input", async (t) => {
     t.mock.timers.tick(1_000);
     await new Promise<void>((resolve) => setImmediate(resolve));
     context.isIdle = () => false;
+    beginManagedPiRun(agent, context);
     (context as any).abort = () => {
       aborted++;
     };
@@ -1670,7 +1671,16 @@ test("a text-only result mention does not create a completion binding", async ()
   }
 });
 
-test("managed interrupt continues the same assignment after abort settlement", async () => {
+function beginManagedPiRun(
+  agent: ReturnType<typeof fakePi>,
+  context: ReturnType<typeof fakeAgentContext>,
+) {
+  agent.events.get("before_agent_start")![0]({ systemPromptOptions: { sections: {} } }, context);
+  agent.events.get("agent_start")![0]({}, context);
+}
+
+test("managed interrupt continues the same assignment after abort settlement", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const mailbox = setAgentEnvironment("interrupt-agent");
   const assignmentRequestId = REQUEST_ID;
   const initial = managedState("interrupt-agent", assignmentRequestId);
@@ -1697,6 +1707,7 @@ test("managed interrupt continues the same assignment after abort settlement", a
   const input = () => agent.events.get("input")![0];
   try {
     agent.events.get("session_start")![0](undefined, context);
+    beginManagedPiRun(agent, context);
     const interrupt: RequestRecord = {
       version: 5,
       runId: initial.runId,
@@ -1724,12 +1735,29 @@ test("managed interrupt continues the same assignment after abort settlement", a
     assert.equal(aborted, 0);
 
     writeRequest(mailbox, interrupt);
+    const blockedAcceptance = claimProcessLock(assignmentLockPathForTest(mailbox));
+    try {
+      input()({ text: controlMarker(interrupt.requestId) }, context);
+      assert.equal(aborted, 0);
+      assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
+    } finally {
+      blockedAcceptance();
+    }
+    support.failNextMailboxWrite = true;
+    input()({ text: controlMarker(interrupt.requestId) }, context);
+    assert.equal(aborted, 0);
+    assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
     const handled = input()({ text: controlMarker(interrupt.requestId) }, context);
     assert.equal(aborted, 1);
     assert.equal(editorText, "manual unsent draft");
     assert.equal(readAgentState(mailbox)?.lastAck?.requestId, interrupt.requestId);
     assert.equal(readAgentState(mailbox)?.activeRequestId, assignmentRequestId);
     assert.deepEqual(handled, { action: "handled" });
+    assert.deepEqual(readAgentState(mailbox)?.pendingInterrupt, {
+      requestId: interrupt.requestId,
+      assignmentRequestId,
+      acceptedAt: readAgentState(mailbox)?.lastAck?.acknowledgedAt,
+    });
 
     const replacementSteer: RequestRecord = {
       ...steer,
@@ -1756,14 +1784,34 @@ test("managed interrupt continues the same assignment after abort settlement", a
       },
       context,
     );
-    await agent.events.get("agent_settled")![0]({ aborted: true }, context);
+    input()({ text: controlMarker(interrupt.requestId) }, context);
+    assert.equal(aborted, 1);
+    assert.ok(readRequest(mailbox, interrupt.requestId));
+    // Pi can start another low-level loop within the same session run.
+    agent.events.get("agent_start")![0]({}, context);
+    context.isIdle = () => true;
+    const blockedSettlement = claimProcessLock(assignmentLockPathForTest(mailbox));
+    try {
+      await agent.events.get("agent_settled")![0]({ aborted: true }, context);
+      assert.equal(readAgentState(mailbox)?.pendingInterrupt?.settledAt, undefined);
+      assert.equal(agent.sentUserCalls.length, 0);
+    } finally {
+      blockedSettlement();
+    }
+    support.failNextMailboxWrite = true;
+    t.mock.timers.tick(250);
+    assert.equal(readAgentState(mailbox)?.pendingInterrupt?.settledAt, undefined);
+    assert.equal(agent.sentUserCalls.length, 0);
+    t.mock.timers.tick(250);
     assert.equal(readResult(mailbox, assignmentRequestId), undefined);
     assert.equal(readAgentState(mailbox)?.activeRequestId, assignmentRequestId);
     assert.equal(readAgentState(mailbox)?.completedRequestId, undefined);
     assert.deepEqual(agent.sentUserCalls, [
       {
         content:
-          "Owner interrupt:\n\n" +
+          "Owner interrupt (request " +
+          interrupt.requestId +
+          "):\n\n" +
           "Stop this operation and continue differently.\n\n" +
           "The previous in-flight operation was intentionally aborted. " +
           "Continue the original assignment using this replacement instruction.",
@@ -1771,10 +1819,67 @@ test("managed interrupt continues the same assignment after abort settlement", a
       },
     ]);
 
+    assert.ok(readAgentState(mailbox)?.pendingInterrupt?.settledAt);
+    const replacement = agent.sentUserCalls[0]!.content;
+    const messageStart = (content: unknown) =>
+      agent.events.get("message_start")![0]({ message: { role: "user", content } }, context);
+    messageStart(replacement);
+    assert.ok(readAgentState(mailbox)?.pendingInterrupt);
+    context.isIdle = () => false;
+    // An already-submitted deferred direct-child notification can consume a
+    // full session run before Pi processes the replacement user message.
+    agent.events.get("before_agent_start")![0]({ systemPromptOptions: { sections: {} } }, context);
+    agent.events.get("agent_start")![0]({}, context);
+    messageStart([{ type: "text", text: "Deferred direct-child notification" }]);
+    await agent.events.get("agent_settled")![0]({ aborted: false }, context);
+    assert.ok(readAgentState(mailbox)?.pendingInterrupt);
+    assert.equal(readResult(mailbox, assignmentRequestId), undefined);
+    // The exact replacement starts at a later run; Pi emits agent_start before
+    // the correlated user message.
+    agent.events.get("before_agent_start")![0]({ systemPromptOptions: { sections: {} } }, context);
+    agent.events.get("agent_start")![0]({}, context);
+    messageStart([{ type: "text", text: "Unrelated user input" }]);
+    assert.ok(readAgentState(mailbox)?.pendingInterrupt);
+    const blockedCleanup = claimProcessLock(assignmentLockPathForTest(mailbox));
+    try {
+      messageStart([{ type: "text", text: replacement }]);
+      assert.ok(readRequest(mailbox, interrupt.requestId));
+      assert.ok(readAgentState(mailbox)?.pendingInterrupt);
+    } finally {
+      blockedCleanup();
+    }
+    support.failNextRequestRemoval = true;
+    support.failNextMailboxWrite = true;
+    // Advance one millisecond at a time until the injected unlink failure is
+    // consumed. Assert synchronously before advancing to the next retry, whose
+    // successful cleanup may legitimately remove the request and marker.
+    for (let elapsed = 0; elapsed < 250 && support.failNextRequestRemoval; elapsed++)
+      t.mock.timers.tick(1);
+    assert.equal(support.failNextRequestRemoval, false);
+    assert.ok(
+      agent.entries.some(
+        (entry: any) =>
+          entry.customType === "pi_herdsman_state_error" &&
+          JSON.stringify(entry).includes("injected request removal failure"),
+      ),
+      "the retry must observe the injected unlink failure",
+    );
+    const requestAfterFailedRemoval = readRequest(mailbox, interrupt.requestId);
+    const pendingAfterFailedRemoval = readAgentState(mailbox)?.pendingInterrupt;
+    assert.ok(pendingAfterFailedRemoval);
+    if (requestAfterFailedRemoval) {
+      assert.equal(support.failNextMailboxWrite, true);
+      for (let elapsed = 0; elapsed < 250 && support.failNextMailboxWrite; elapsed++)
+        t.mock.timers.tick(1);
+    } else {
+      // The next one-shot retry may already have removed the payload; the
+      // injected state-write failure must still preserve the marker.
+      assert.equal(support.failNextMailboxWrite, false);
+    }
+    assert.equal(support.failNextMailboxWrite, false);
+    assert.ok(readAgentState(mailbox)?.pendingInterrupt);
     agent.events.get("message_end")![0](
-      {
-        message: { role: "assistant", content: "completed after interrupt" },
-      },
+      { message: { role: "assistant", content: "completed after interrupt" } },
       context,
     );
     emitAgentTurn(agent, context, {
@@ -1784,7 +1889,12 @@ test("managed interrupt continues the same assignment after abort settlement", a
     await agent.events.get("agent_settled")![0]({ aborted: false }, context);
     assert.equal(readResult(mailbox, assignmentRequestId)?.status, "completed");
     assert.equal(readResult(mailbox, assignmentRequestId)?.text, "completed after interrupt");
+    assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
     assert.equal(readAgentState(mailbox)?.completedRequestId, assignmentRequestId);
+    t.mock.timers.tick(250);
+    assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
+    assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
+    assert.equal(agent.sentUserCalls.length, 1);
 
     assert.equal(aborted, 1);
 
@@ -1803,8 +1913,192 @@ test("managed interrupt continues the same assignment after abort settlement", a
     assert.equal(readAgentState(mailbox)?.lastAck?.code, "idle");
     assert.equal(aborted, 1);
   } finally {
+    support.failNextRequestRemoval = false;
+    support.failNextMailboxWrite = false;
     agent.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(mailbox);
+  }
+});
+
+test("managed interrupt cannot replay across shutdown or over a durable result", async (t) => {
+  for (const scenario of ["shutdown", "result", "different run", "abort throws"] as const) {
+    await t.test(scenario, async () => {
+      const label = "interrupt-" + scenario.replace(" ", "-");
+      const mailbox = setAgentEnvironment(label);
+      const initial = managedState(label, REQUEST_ID);
+      writeAgentState(mailbox, initial);
+      const request: RequestRecord = {
+        version: 5,
+        runId: initial.runId,
+        requestId: randomUUID(),
+        ownerSessionId: initial.ownerSessionId,
+        workspaceId: initial.workspaceId,
+        agentLabel: initial.agentLabel,
+        paneId: initial.paneId,
+        kind: "interrupt",
+        text: "Must not replay",
+        createdAt: Date.now(),
+      };
+      const agent = fakePi();
+      registerExtension!(agent.pi as never);
+      const context = fakeAgentContext();
+      context.isIdle = () => false;
+      context.abort = () => {
+        if (scenario === "abort throws") throw new Error("native abort handler failed");
+      };
+      context.ui.getEditorText = () => "";
+      context.ui.setEditorText = () => {};
+      let restored: ReturnType<typeof fakePi> | undefined;
+      try {
+        await agent.events.get("session_start")![0](undefined, context);
+        beginManagedPiRun(agent, context);
+        if (scenario === "abort throws")
+          emitAgentTurn(agent, context, { role: "assistant", content: "Completed before abort" });
+        writeRequest(mailbox, request);
+        const receive = (receiver: ReturnType<typeof fakePi>, id: string) =>
+          receiver.events.get("input")![0]({ text: controlMarker(id) }, context);
+        receive(agent, request.requestId);
+        const marker = readAgentState(mailbox)?.pendingInterrupt;
+        assert.ok(marker);
+        if (scenario === "result") {
+          writeResult(mailbox, {
+            version: 5,
+            runId: request.runId,
+            ownerSessionId: request.ownerSessionId,
+            workspaceId: request.workspaceId,
+            agentLabel: request.agentLabel,
+            paneId: request.paneId,
+            requestId: REQUEST_ID,
+            status: "completed",
+            text: "Already completed",
+            completedAt: Date.now(),
+          });
+        } else if (scenario === "shutdown") {
+          agent.events.get("session_shutdown")![0]();
+          restored = fakePi();
+          registerExtension!(restored.pi as never);
+          await restored.events.get("session_start")![0](undefined, context);
+          const steer = { ...request, kind: "steer" as const, requestId: randomUUID() };
+          writeRequest(mailbox, steer);
+          assert.deepEqual(receive(restored, steer.requestId), { action: "handled" });
+          assert.equal(readAgentState(mailbox)?.lastAck?.code, "busy");
+          await restored.events.get("agent_settled")![0]({ aborted: true }, context);
+          assert.deepEqual(restored.sentUserCalls, []);
+        } else if (scenario === "different run") {
+          beginManagedPiRun(agent, context);
+        }
+        context.isIdle = () => true;
+        await agent.events.get("agent_settled")![0](
+          { aborted: scenario !== "abort throws" },
+          context,
+        );
+        assert.deepEqual(agent.sentUserCalls, []);
+        if (scenario === "abort throws") {
+          assert.equal(readResult(mailbox, REQUEST_ID)?.text, "Completed before abort");
+          assert.equal(readAgentState(mailbox)?.completedRequestId, REQUEST_ID);
+          assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
+          assert.equal(readRequest(mailbox, request.requestId), undefined);
+          return;
+        }
+        assert.deepEqual(readAgentState(mailbox)?.pendingInterrupt, marker);
+        assert.equal(
+          readResult(mailbox, REQUEST_ID)?.text,
+          scenario === "result" ? "Already completed" : undefined,
+        );
+      } finally {
+        (restored ?? agent).events.get("session_shutdown")![0]();
+        resetAgentMailbox(mailbox);
+      }
+    });
+  }
+});
+
+test("Pi starts a deferred interrupt replacement run before its user message", async () => {
+  const faux = fauxProvider({
+    provider: "interrupt-event-order",
+    models: [{ id: "test", reasoning: false, input: ["text"] }],
+  });
+  faux.setResponses([fauxAssistantMessage("first attempt"), fauxAssistantMessage("done")]);
+  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(faux.provider);
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false } });
+  const events: string[] = [];
+  let first = true;
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: WORKSPACE,
+    agentDir: testTmpRoot,
+    settingsManager,
+    noExtensions: true,
+    noContextFiles: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    extensionFactories: [
+      (api) => {
+        api.on("before_agent_start", () => {
+          events.push("before");
+        });
+        api.on("agent_start", (_event, ctx) => {
+          events.push("start");
+          if (first && events.filter((event) => event === "start").length === 2) ctx.abort();
+        });
+        api.on("message_start", (event) => {
+          if (event.message.role !== "user") return;
+          events.push(first ? "original" : "replacement");
+        });
+        api.on("agent_before_settle", () =>
+          first
+            ? {
+                entries: [
+                  {
+                    type: "custom_message",
+                    customType: "test",
+                    content: "Continue.",
+                    display: false,
+                  },
+                ],
+                continue: true,
+              }
+            : undefined,
+        );
+        api.on("agent_settled", (event) => {
+          events.push(event.aborted ? "aborted" : "settled");
+          if (first) {
+            first = false;
+            api.sendUserMessage("replacement");
+            events.push("send returned");
+          }
+        });
+      },
+    ],
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({
+    cwd: WORKSPACE,
+    agentDir: testTmpRoot,
+    modelRuntime,
+    model: faux.getModel()!,
+    settingsManager,
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(WORKSPACE),
+  });
+  try {
+    await session.prompt("original");
+    await session.waitForIdle();
+    assert.deepEqual(events, [
+      "before",
+      "start",
+      "original",
+      "start",
+      "aborted",
+      "send returned",
+      "before",
+      "start",
+      "replacement",
+      "settled",
+    ]);
+  } finally {
+    session.dispose();
   }
 });
 
