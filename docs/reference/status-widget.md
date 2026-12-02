@@ -544,8 +544,10 @@ or exhaustive tool inventory.
 
 ## Agent inactivity
 
-A `working` agent can expose an advisory inactivity marker based on durable
-Pi-observed activity.
+A `working` Agent can show `assistant inactive` after two minutes without
+qualifying assistant response progress, or `inactive` after ten minutes in
+ordinary execution. The marker describes the last observed phase, not proof
+that the Agent is still performing that operation.
 
 This is distinct from header `stale`, which means the widget failed to refresh
 its latest snapshot.

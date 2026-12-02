@@ -4020,14 +4020,15 @@ test("widget renders agent inactivity separately from refresh failure and fits n
           definition: "agent",
           state: "working",
           stale: true,
-          inactiveMs: 632_000,
+          inactiveMs: 132_000,
+          activityPhase: "assistant",
         },
       ],
       stale: false,
       unavailable: false,
     });
     const rendered = widget.render(160).join("\n");
-    assert.match(rendered, /inactive 10m/);
+    assert.match(rendered, /assistant inactive 2m/);
     for (let width = 1; width <= 40; width++)
       assert.ok(widget.render(width).every((line) => visibleWidth(line) <= width));
     widget.setSnapshot({

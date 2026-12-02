@@ -343,6 +343,7 @@ export function buildAgentStatusSnapshot(
         ? {
             stale: true,
             inactiveMs: typeof agent.inactive_ms === "number" ? agent.inactive_ms : undefined,
+            activityPhase: observed.state.activityPhase,
           }
         : {}),
       ...(typeof agent.parent_label === "string" ? { parentLabel: agent.parent_label } : {}),
@@ -850,12 +851,18 @@ blockers, remaining work, and reusable paths or artifacts.`;
 const INTEGRATION_SESSION_RETRY_MS = 250;
 const INTEGRATION_SESSION_RETRIES = 8;
 const INTERRUPT_RECOVERY_GRACE_MS = 60_000;
-const HEALTH_STALE_AFTER_MS = 10 * 60_000;
+const GENERAL_INACTIVITY_MS = 600_000;
+const ASSISTANT_INACTIVITY_MS = 120_000;
+const HANDOFF_ATTENTION_AFTER_MS = 600_000;
+const inactivityThreshold = (state: ManagedAgentState): number =>
+  state.activityPhase === "assistant" ? ASSISTANT_INACTIVITY_MS : GENERAL_INACTIVITY_MS;
+const staleEpisode = (state: ManagedAgentState): string =>
+  `stale:${state.activeRequestId}:${state.lastActivityAt}:${state.activityPhase ?? "ordinary"}`;
 const HEALTH_STALE_SCAN_MS = 30_000;
 const HEALTH_STALE_DIAGNOSTIC_TIMEOUT_MS = 2_000;
 const HEALTH_STALE_DIAGNOSTIC_LINES = 20;
 const HEALTH_ATTENTION_REPEAT_MIN_MS = 60_000;
-const HEALTH_ATTENTION_FIRST_REPEAT_MS = HEALTH_STALE_AFTER_MS / 2;
+const HEALTH_ATTENTION_FIRST_REPEAT_MS = 300_000;
 function formatHealthAttentionDuration(ms: number): string {
   const seconds = Math.floor(ms / 1000);
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
@@ -3959,7 +3966,6 @@ export type AgentSnapshotDependencies = {
     mailboxes: ReturnType<typeof listAgentStates>,
     workspaceId: string,
   ): VerifiedRootOwner[];
-  staleAfterMs: number;
 };
 
 export type ManagedAgentObservation = {
@@ -4264,10 +4270,17 @@ export async function projectManagedAgentSnapshots(
               ...(presence.kind === "live" &&
               existingLiveProjection === "working" &&
               !interruptRecovery &&
+              !state.pendingInterrupt &&
+              !state.pendingAskId &&
               state.activeRequestId &&
               state.lastActivityAt <= now &&
-              now - state.lastActivityAt >= dependencies.staleAfterMs
-                ? { stale: true, inactive_ms: now - state.lastActivityAt }
+              now - state.lastActivityAt >= inactivityThreshold(state) &&
+              !pendingResultExists(path, state.activeRequestId)
+                ? {
+                    stale: true,
+                    inactive_ms: now - state.lastActivityAt,
+                    ...(state.activityPhase ? { activity_phase: state.activityPhase } : {}),
+                  }
                 : {}),
             }
           : {}),
@@ -7163,6 +7176,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         pendingInterrupt: undefined,
         resultError: undefined,
         lastActivityAt: undefined,
+        activityPhase: undefined,
         updatedAt: Date.now(),
       });
     } finally {
@@ -10256,9 +10270,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       ? Math.max(HEALTH_ATTENTION_REPEAT_MIN_MS, reminder.intervalMs / 2)
       : HEALTH_ATTENTION_FIRST_REPEAT_MS;
   };
-  const recordAttention = (runId: string, episode: string, intervalMs: number): void => {
-    const sentAt = Date.now();
-    attentionReminders.set(runId, {
+  const recordAttention = (
+    { state, episode, intervalMs }: AttentionReceipt,
+    sentAt: number,
+  ): void => {
+    attentionReminders.set(state.runId, {
       episode,
       intervalMs,
       nextAt: sentAt + intervalMs,
@@ -10312,6 +10328,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           return [];
       }
     });
+  type HealthAttentionMessage = Parameters<ExtensionAPI["sendMessage"]>[0] & {
+    content: string;
+    details: Record<string, unknown>;
+  };
   const prepareAgentLoss = (
     ctx: ExtensionContext,
     state: ManagedAgentState,
@@ -10320,7 +10340,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     nextReminderMs: number,
     signal: AbortSignal,
     retainedPane = false,
-  ): (Parameters<ExtensionAPI["sendMessage"]>[0] & { content: string }) | undefined => {
+  ): HealthAttentionMessage | undefined => {
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const current = readAgentState(mailbox);
     if (
@@ -10393,13 +10413,60 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       },
     };
   };
+  type PendingAttention = {
+    state: ManagedAgentState;
+    condition:
+      | "result_error"
+      | "lost"
+      | "unknown"
+      | "ask"
+      | "blocked"
+      | "handoff"
+      | "stale"
+      | "interrupt";
+    recovery?: InterruptRecovery;
+    message: HealthAttentionMessage;
+    stillEligible: () => boolean;
+    episode: string;
+    intervalMs: number;
+  };
+  type AttentionReceipt = Omit<PendingAttention, "message"> & {
+    attemptId: string;
+    customType: string;
+  };
+  type AttentionBatch = {
+    ownerSessionId: string;
+    ownerSessionFile: string | undefined;
+    submittedAt: number;
+    trigger: AttentionReceipt;
+    items: AttentionReceipt[];
+  };
+  type HealthDelivery = { batch?: AttentionBatch; afterLabel?: string };
+  const staleInspections = new Map<string, string>();
   const scanAgentHealth = async (
     ctx: ExtensionContext,
     signal: AbortSignal,
     generation: number,
+    delivery: HealthDelivery,
+    observed: () => void,
   ): Promise<void> => {
     if (signal.aborted || generation !== healthGeneration) return;
     const ownerSessionId = ctx.sessionManager.getSessionId();
+    const ownerSessionFile = ctx.sessionManager.getSessionFile() ?? undefined;
+    if (
+      delivery.batch &&
+      (delivery.batch.ownerSessionId !== ownerSessionId ||
+        delivery.batch.ownerSessionFile !== ownerSessionFile)
+    ) {
+      delivery.batch = undefined;
+      delivery.afterLabel = undefined;
+    }
+    const canDeliver = () =>
+      !signal.aborted &&
+      generation === healthGeneration &&
+      ctx.isIdle() &&
+      ctx.sessionManager.getSessionId() === ownerSessionId &&
+      (ctx.sessionManager.getSessionFile() ?? undefined) === ownerSessionFile;
     const { states: mailboxes, issues: stateIssues } = scanAgentStates();
     const workspaceId = agentWorkspaceId(ctx);
     const unresolvedMailboxState = options.scope?.kind === "root" && stateIssues.length > 0;
@@ -10410,6 +10477,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       )
     ) {
       attentionReminders.clear();
+      staleInspections.clear();
+      delivery.batch = undefined;
+      delivery.afterLabel = undefined;
       return;
     }
     // Interactive status already projects the same health during busy runs.
@@ -10420,7 +10490,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     const snapshot = await project(ctx, { inventory, mailboxes, stateIssues }, signal, {
       allowTranscriptDefinitionFallback: false,
     });
-    if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
+    if (!canDeliver()) return;
     const view: ManagedAgentSnapshotView = {
       ...snapshot,
       visible: visibleAgentSnapshots(snapshot, options.scope, ownerSessionId),
@@ -10433,34 +10503,82 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     );
     for (const runId of attentionReminders.keys())
       if (!ownedRuns.has(runId)) attentionReminders.delete(runId);
-    type PendingAttention = {
-      state: ManagedAgentState;
-      condition:
-        | "result_error"
-        | "lost"
-        | "unknown"
-        | "ask"
-        | "blocked"
-        | "handoff"
-        | "stale"
-        | "interrupt";
-      recovery?: InterruptRecovery;
-      message: Parameters<ExtensionAPI["sendMessage"]>[0] & { content: string };
-      stillEligible: () => boolean;
-      onSubmitted: () => void;
-    };
+    for (const [runId, episode] of staleInspections) {
+      if (
+        !snapshot.agents.some(
+          ({ state, listed }) =>
+            state.runId === runId &&
+            state.ownerSessionId === ownerSessionId &&
+            listed.stale &&
+            staleEpisode(state) === episode,
+        )
+      )
+        staleInspections.delete(runId);
+    }
+    function reconcileAttention(evidence: ManagedAgentSnapshotCollection) {
+      const batch = delivery.batch;
+      if (!batch) return { received: [], woke: false };
+      const branch = ctx.sessionManager.getBranch();
+      const received = (item: AttentionReceipt) =>
+        branch.some((entry) => {
+          if (entry.type !== "custom_message" || entry.customType !== item.customType) return false;
+          const details = entry.details as Record<string, unknown> | undefined;
+          return (
+            details?.attentionAttemptId === item.attemptId &&
+            details.attentionEpisode === item.episode &&
+            details.attentionAssignmentId === (item.state.activeRequestId ?? null) &&
+            details.runId === item.state.runId &&
+            details.ownerSessionId === ownerSessionId
+          );
+        });
+      const current = batch.items.filter((item) => stillCurrent(item, evidence));
+      const woke = received(batch.trigger);
+      const delivered = current.filter(received);
+      if (woke) for (const item of delivered) recordAttention(item, batch.submittedAt);
+      if (current.length === (woke ? delivered.length : 0)) delivery.batch = undefined;
+      return { received: delivered, woke };
+    }
+    const initial = reconcileAttention(snapshot);
+    if (delivery.batch && now - delivery.batch.submittedAt < HEALTH_STALE_SCAN_MS) {
+      observed();
+      return;
+    }
+    const carried = initial.woke ? [] : initial.received;
     const pending: PendingAttention[] = [];
     const budget = recipientFanInBudget();
+    budget.count = carried.length;
     let initialStaleInspectionUsed = false;
+    const retryMatches = (state: ManagedAgentState, episode: string, item: AttentionReceipt) =>
+      item.episode === episode &&
+      sameIdentity(item.state, state) &&
+      item.state.activeRequestId === state.activeRequestId;
     const stageAttention = (item: PendingAttention): boolean => {
-      if (!includeFanInMessage(budget, item.message.content)) return false;
+      if (
+        !carried.some((receipt) => retryMatches(item.state, item.episode, receipt)) &&
+        !includeFanInMessage(budget, item.message.content)
+      )
+        return false;
       pending.push(item);
       return true;
     };
-    for (const agent of snapshot.agents) {
-      if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
+    // Rotate from the last submission, not the previous retry set: even three or
+    // more full batches make progress when none of the attempts is receipted.
+    const afterLabel = delivery.afterLabel;
+    const owned = snapshot.agents
+      .filter(({ state }) => state.ownerSessionId === ownerSessionId)
+      .sort((left, right) =>
+        left.state.agentLabel < right.state.agentLabel
+          ? -1
+          : left.state.agentLabel > right.state.agentLabel
+            ? 1
+            : 0,
+      );
+    const offset =
+      afterLabel === undefined ? 0 : owned.findIndex(({ state }) => state.agentLabel > afterLabel);
+    const candidates = offset > 0 ? [...owned.slice(offset), ...owned.slice(0, offset)] : owned;
+    for (const agent of candidates) {
+      if (!canDeliver()) return;
       const { state, listed } = agent;
-      if (state.ownerSessionId !== ownerSessionId) continue;
       let availableActions = currentAvailableActions(
         agent,
         view,
@@ -10528,12 +10646,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               return false;
             }
           },
-          onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+          episode,
+          intervalMs,
         });
         continue;
       }
       if (agent.presence.kind === "lost" && !state.completedRequestId) {
-        const episode = "lost";
+        const episode = "lost:" + (state.activeRequestId ?? "");
         const retainedPane = agent.presence.retainedPane === true;
         if (!attentionDue(state.runId, episode, now)) continue;
         const intervalMs = nextAttentionInterval(state.runId, episode);
@@ -10561,12 +10680,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 signal,
                 retainedPane,
               ),
-            onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+            episode,
+            intervalMs,
           });
         continue;
       }
       if (agent.presence.kind === "unknown") {
-        const episode = "unknown";
+        const episode = "unknown:" + (state.activeRequestId ?? "");
         if (!attentionDue(state.runId, episode, now)) continue;
         const current = currentOwnedState(state, ownerSessionId);
         if (!current || !ctx.isIdle()) continue;
@@ -10595,13 +10715,12 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               availableActions,
             },
           },
-          stillEligible: () => !!currentOwnedState(state, ownerSessionId),
-          onSubmitted: () =>
-            attentionReminders.set(state.runId, {
-              episode,
-              intervalMs: Number.POSITIVE_INFINITY,
-              nextAt: Number.POSITIVE_INFINITY,
-            }),
+          stillEligible: () => {
+            const latest = currentOwnedState(state, ownerSessionId);
+            return !!latest && latest.activeRequestId === state.activeRequestId;
+          },
+          episode,
+          intervalMs: Number.POSITIVE_INFINITY,
         });
         continue;
       }
@@ -10660,7 +10779,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           },
           stillEligible: () =>
             currentOwnedState(state, ownerSessionId)?.activeRequestId === state.activeRequestId,
-          onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+          episode,
+          intervalMs,
         });
         continue;
       }
@@ -10748,7 +10868,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 return false;
               }
             },
-            onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+            episode,
+            intervalMs,
           });
         } else {
           attentionReminders.delete(state.runId);
@@ -10803,7 +10924,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               !latest.pendingAskId
             );
           },
-          onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+          episode,
+          intervalMs,
         });
         continue;
       }
@@ -10816,18 +10938,24 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       } catch {
         continue;
       }
-      if (request && request.createdAt <= now && now - request.createdAt >= HEALTH_STALE_AFTER_MS) {
-        const interruptHasResult = (latest: ManagedAgentState) => {
-          if (request.kind !== "interrupt") return false;
+      if (
+        request &&
+        request.createdAt <= now &&
+        now - request.createdAt >= HANDOFF_ATTENTION_AFTER_MS
+      ) {
+        const requestId = request.requestId;
+        const handoffHasResult = (latest: ManagedAgentState) => {
           const mailbox = agentMailboxPath(latest.workspaceId, latest.agentLabel);
-          return pendingResultExists(mailbox, latest.activeRequestId ?? latest.completedRequestId);
+          return [requestId, latest.activeRequestId, latest.completedRequestId].some((id) =>
+            pendingResultExists(mailbox, id),
+          );
         };
-        if (interruptHasResult(state)) continue;
+        if (handoffHasResult(state)) continue;
         const episode = `handoff:${request.requestId}`;
         if (!attentionDue(state.runId, episode, now)) continue;
         const intervalMs = nextAttentionInterval(state.runId, episode);
         const current = currentOwnedState(state, ownerSessionId);
-        if (!current || interruptHasResult(current) || !ctx.isIdle()) continue;
+        if (!current || handoffHasResult(current) || !ctx.isIdle()) continue;
         let currentRequest: RequestRecord | undefined;
         try {
           currentRequest = readUnacknowledgedRequest(
@@ -10871,7 +10999,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           },
           stillEligible: () => {
             const latest = currentOwnedState(state, ownerSessionId);
-            if (!latest || interruptHasResult(latest)) return false;
+            if (!latest || latest.resultError || handoffHasResult(latest)) return false;
             try {
               return (
                 readUnacknowledgedRequest(
@@ -10883,39 +11011,31 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               return false;
             }
           },
-          onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+          episode,
+          intervalMs,
         });
         continue;
       }
-      if (
-        agent.presence.kind !== "live" ||
-        listed.state !== "working" ||
-        !state.activeRequestId ||
-        state.lastActivityAt === undefined ||
-        state.lastActivityAt > now ||
-        now - state.lastActivityAt < HEALTH_STALE_AFTER_MS
-      ) {
+      if (!listed.stale) {
         attentionReminders.delete(state.runId);
         continue;
       }
-      const episode = `stale:${state.activeRequestId}:${state.lastActivityAt}`;
+      const episode = staleEpisode(state);
       if (!attentionDue(state.runId, episode, now)) continue;
       const firstAttention = attentionReminders.get(state.runId)?.episode !== episode;
       const intervalMs = HEALTH_ATTENTION_FIRST_REPEAT_MS;
       const current = currentOwnedState(state, ownerSessionId);
-      if (
-        !current ||
-        current.activeRequestId !== state.activeRequestId ||
-        current.lastActivityAt !== state.lastActivityAt ||
-        !ctx.isIdle()
-      )
-        continue;
+      if (!current || staleEpisode(current) !== episode || !ctx.isIdle()) continue;
       if (signal.aborted || generation !== healthGeneration) return;
       let diagnostic: AgentHealthDiagnostic | undefined;
-      const attemptedDiagnostic = firstAttention && availableActions.includes("inspect");
+      const attemptedDiagnostic =
+        firstAttention &&
+        availableActions.includes("inspect") &&
+        staleInspections.get(state.runId) !== episode;
       if (attemptedDiagnostic && initialStaleInspectionUsed) continue;
       if (attemptedDiagnostic) {
         initialStaleInspectionUsed = true;
+        staleInspections.set(state.runId, episode);
         const diagnosticSignal = AbortSignal.any([
           signal,
           AbortSignal.timeout(HEALTH_STALE_DIAGNOSTIC_TIMEOUT_MS),
@@ -10933,17 +11053,17 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         }
       }
       if (attemptedDiagnostic && !diagnostic) {
-        let refreshed: ManagedAgentSnapshotCollection;
-        try {
-          refreshed = await snapshots(ctx, signal, false, false);
-        } catch {
-          continue;
-        }
+        const refreshed = await snapshots(ctx, signal, false, false);
         const refreshedAgent = refreshed.agents.find(
           (candidate) =>
             sameIdentity(candidate.state, current) && candidate.presence.kind === "live",
         );
-        if (!refreshedAgent || refreshedAgent.listed.state !== "working") continue;
+        if (
+          !refreshedAgent ||
+          !refreshedAgent.listed.stale ||
+          staleEpisode(refreshedAgent.state) !== episode
+        )
+          continue;
         const refreshedView: ManagedAgentSnapshotView = {
           ...refreshed,
           visible: visibleAgentSnapshots(refreshed, options.scope, ownerSessionId),
@@ -10958,8 +11078,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       const latest = currentOwnedState(current, ownerSessionId);
       if (
         !latest ||
-        latest.activeRequestId !== current.activeRequestId ||
-        latest.lastActivityAt !== current.lastActivityAt ||
+        staleEpisode(latest) !== episode ||
         latest.pendingAskId ||
         latest.resultError ||
         signal.aborted ||
@@ -11017,7 +11136,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         message: {
           customType: "pi-herdsman-agent-stale",
           content: [
-            `Agent ${current.agentLabel} has had no qualifying execution progress for ${formatHealthAttentionDuration(inactiveMs)}.`,
+            current.activityPhase === "assistant"
+              ? `Agent ${current.agentLabel} has had no qualifying progress for ${formatHealthAttentionDuration(inactiveMs)} since its last observed assistant response activity.`
+              : `Agent ${current.agentLabel} has had no qualifying execution progress for ${formatHealthAttentionDuration(inactiveMs)}.`,
             `Request: ${current.activeRequestId}`,
             `Available tools: ${availableActions.map(agentToolName).join(", ") || "none"}`,
             `Next reminder if unresolved: ~${formatHealthAttentionDuration(intervalMs)}`,
@@ -11040,7 +11161,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             piSessionId: latest.piSessionId,
             lastActivityAt: latest.lastActivityAt,
             inactiveMs,
-            thresholdMs: HEALTH_STALE_AFTER_MS,
+            thresholdMs: inactivityThreshold(latest),
+            activityPhase: latest.activityPhase,
             availableActions,
             nextReminderMs: intervalMs,
             ...(diagnostic
@@ -11057,41 +11179,57 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           const latest = currentOwnedState(state, ownerSessionId);
           return (
             !!latest &&
-            latest.activeRequestId === state.activeRequestId &&
-            latest.lastActivityAt === state.lastActivityAt &&
+            staleEpisode(latest) === episode &&
             !latest.pendingAskId &&
             !latest.resultError
           );
         },
-        onSubmitted: () => recordAttention(state.runId, episode, intervalMs),
+        episode,
+        intervalMs,
       });
     }
-    if (!pending.length) return;
-    let finalSnapshot: ManagedAgentSnapshotCollection;
-    try {
-      finalSnapshot = await snapshots(ctx, signal, false, false);
-    } catch {
+    if (!pending.length) {
+      observed();
       return;
     }
-    if (signal.aborted || generation !== healthGeneration || !ctx.isIdle()) return;
-    const ready = pending.filter((item) => {
+    const finalSnapshot = await snapshots(ctx, signal, false, false);
+    if (!canDeliver()) return;
+    function stillCurrent(
+      item: Omit<PendingAttention, "message">,
+      evidence: ManagedAgentSnapshotCollection,
+    ): boolean {
       if (!item.stillEligible()) return false;
-      const latest = finalSnapshot.agents.find(({ state: candidate }) =>
+      const latest = evidence.agents.find(({ state: candidate }) =>
         sameIdentity(candidate, item.state),
       );
-      if (!latest || latest.state.ownerSessionId !== ownerSessionId) return false;
+      if (
+        !latest ||
+        latest.state.ownerSessionId !== ownerSessionId ||
+        latest.state.activeRequestId !== item.state.activeRequestId
+      )
+        return false;
+
+      if (
+        item.condition !== "result_error" &&
+        item.condition !== "handoff" &&
+        latest.listed.state === "settling"
+      )
+        return false;
+      if (
+        item.condition !== "interrupt" &&
+        latest.interruptRecovery &&
+        latest.presence.kind === "live"
+      )
+        return false;
       switch (item.condition) {
         case "lost":
           return latest.presence.kind === "lost" && !latest.state.completedRequestId;
         case "stale":
           return (
-            latest.presence.kind === "live" &&
-            latest.listed.state === "working" &&
-            !latest.interruptRecovery
+            latest.listed.stale === true && staleEpisode(latest.state) === staleEpisode(item.state)
           );
         case "interrupt":
           return (
-            latest.state.activeRequestId === item.state.activeRequestId &&
             latest.interruptRecovery?.overdue === true &&
             latest.interruptRecovery.request_id === item.recovery?.request_id &&
             latest.interruptRecovery.phase === item.recovery.phase &&
@@ -11104,55 +11242,112 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         case "blocked":
           return latest.presence.kind === "live" && latest.lifecycleState === "blocked";
         case "handoff":
-          return latest.presence.kind !== "lost" && latest.presence.kind !== "unknown";
+          return latest.presence.kind === "live";
         case "result_error":
           return true;
       }
+    }
+    const ready = pending.filter((item) => stillCurrent(item, finalSnapshot));
+    // The branch can acquire the original receipt while inventory is in flight.
+    const final = reconcileAttention(finalSnapshot);
+    observed();
+    if (options.rootAgentAdmissionBlocked?.()) return;
+    const wasReceived = (item: PendingAttention) =>
+      final.received.some((receipt) => retryMatches(item.state, item.episode, receipt));
+    const carry = final.woke ? [] : final.received;
+    const finalBudget = recipientFanInBudget();
+    finalBudget.count = carry.length;
+    const selected = ready.filter(
+      (item) => !wasReceived(item) && includeFanInMessage(finalBudget, item.message.content),
+    );
+    // Wake once with a current sibling if there is no unreceived advisory to send.
+    if (!selected.length && carry.length) {
+      const fallback = ready.slice().reverse().find(wasReceived);
+      if (fallback) selected.push(fallback);
+    }
+    if (!selected.length) return;
+    const submissions = selected.map(({ message, ...item }) => {
+      const attemptId = randomUUID();
+      return {
+        receipt: { ...item, attemptId, customType: message.customType },
+        message: {
+          ...message,
+          details: {
+            ...message.details,
+            runId: item.state.runId,
+            ownerSessionId,
+            attentionAttemptId: attemptId,
+            attentionEpisode: item.episode,
+            attentionAssignmentId: item.state.activeRequestId ?? null,
+          },
+        },
+      };
     });
-    if (!ready.length || options.rootAgentAdmissionBlocked?.()) return;
-    const submitted: PendingAttention[] = [];
-    let triggerSubmitted = false;
-    for (const [index, item] of ready.entries()) {
+    const trigger = submissions.at(-1)!;
+    delivery.afterLabel = trigger.receipt.state.agentLabel;
+    delivery.batch = {
+      ownerSessionId,
+      ownerSessionFile,
+      submittedAt: Date.now(),
+      trigger: trigger.receipt,
+      items: [
+        ...carry.filter(
+          (item) =>
+            !selected.some((candidate) => retryMatches(candidate.state, candidate.episode, item)),
+        ),
+        ...submissions.map(({ receipt }) => receipt),
+      ],
+    };
+    for (const submission of submissions) {
+      const triggerTurn = submission === trigger;
       try {
-        pi.sendMessage(item.message, {
-          triggerTurn: index === ready.length - 1,
-        });
-        submitted.push(item);
-        if (index === ready.length - 1) triggerSubmitted = true;
+        pi.sendMessage(submission.message, { triggerTurn });
       } catch {
-        if (index === ready.length - 1) {
+        if (triggerTurn) {
           try {
-            pi.sendMessage(item.message, { triggerTurn: true });
-            submitted.push(item);
-            triggerSubmitted = true;
+            pi.sendMessage(submission.message, { triggerTurn: true });
           } catch {
-            // Best-effort submission; due reminders remain eligible next scan.
+            // Reconcile any late receipt before retrying on a later scan.
           }
         }
       }
     }
-    if (triggerSubmitted) for (const item of submitted) item.onSubmitted();
   };
   let healthScanOnSettlement: ((ctx: ExtensionContext) => void) | undefined;
   const runAgentHealthScanner = (ctx: ExtensionContext, signal: AbortSignal): void => {
     const generation = ++healthGeneration;
+    const delivery: HealthDelivery = {};
+    const observationErrors = new Set<string>();
     let healthInFlight = false;
     let healthRescanRequested = false;
     const requestHealthScan = (): void => {
       healthRescanRequested = true;
-      if (healthInFlight || signal.aborted) return;
+      if (healthInFlight || signal.aborted || generation !== healthGeneration) return;
       healthInFlight = true;
       void (async () => {
-        while (healthRescanRequested && !signal.aborted) {
+        while (healthRescanRequested && !signal.aborted && generation === healthGeneration) {
           healthRescanRequested = false;
-          await scanAgentHealth(ctx, signal, generation);
+          try {
+            await scanAgentHealth(ctx, signal, generation, delivery, () => {
+              observationErrors.clear();
+            });
+          } catch (error) {
+            if (signal.aborted || generation !== healthGeneration) return;
+            const message = String(error).replace(/\s+/g, " ").trim().slice(0, 512);
+            if (observationErrors.size < 8 && !observationErrors.has(message)) {
+              observationErrors.add(message);
+              try {
+                options.reportWatcherError(ctx, error);
+              } catch {
+                // Reporting failure must not stop the scanner.
+              }
+            }
+          }
         }
-      })()
-        .catch(() => {})
-        .finally(() => {
-          healthInFlight = false;
-          if (healthRescanRequested && !signal.aborted) requestHealthScan();
-        });
+      })().finally(() => {
+        healthInFlight = false;
+        if (healthRescanRequested && !signal.aborted) requestHealthScan();
+      });
     };
     healthScanOnSettlement = undefined;
     try {
@@ -11265,6 +11460,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       healthTimer = undefined;
       ++healthGeneration;
       attentionReminders.clear();
+      staleInspections.clear();
+      healthScanOnSettlement = undefined;
     },
     registerTools,
     refreshDelegateSchema: () => refreshDelegateSchema(),

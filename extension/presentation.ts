@@ -267,6 +267,7 @@ export interface StatusAgent {
   contextPercent?: number;
   stale?: boolean;
   inactiveMs?: number;
+  activityPhase?: "assistant";
   interruptRecovery?: InterruptRecovery;
   parentLabel?: string;
 }
@@ -633,7 +634,7 @@ export function buildStatusRows(
   return buildStatusTree(agents).map(({ agent, tree }) => {
     const inactivity =
       !agent.interruptRecovery && agent.stale && agent.inactiveMs !== undefined
-        ? `inactive ${formatDuration(agent.inactiveMs)}`
+        ? `${agent.activityPhase === "assistant" ? "assistant inactive" : "inactive"} ${formatDuration(agent.inactiveMs)}`
         : "";
     return {
       label: agent.label,
@@ -4578,6 +4579,8 @@ export function renderAgentStaleMessage(
       ? (message.details as Record<string, unknown>)
       : {};
   const label = value(details.agentLabel) || "agent";
+  const assistant = details.activityPhase === "assistant";
+  const progress = assistant ? "assistant response progress" : "execution progress";
   const duration =
     Number.isFinite(details.inactiveMs) && Number(details.inactiveMs) >= 0
       ? (formatElapsed(0, Number(details.inactiveMs)) ?? "unknown")
@@ -4595,10 +4598,10 @@ export function renderAgentStaleMessage(
       : undefined;
   const lines = options.expanded
     ? [
-        `${label} no qualifying execution progress`,
+        `${label} no qualifying ${progress}`,
         "",
         "state: working",
-        `inactive: ${duration}`,
+        `${assistant ? "assistant inactive" : "inactive"}: ${duration}`,
         ...(Number.isFinite(details.thresholdMs)
           ? [`threshold: ${formatElapsed(0, Number(details.thresholdMs)) ?? "unknown"}`]
           : []),
@@ -4623,8 +4626,13 @@ export function renderAgentStaleMessage(
         "Close only when abandoning the assignment is intended.",
       ]
     : [
-        statusLine(theme, "warning", "!", `${label} inactive · ${duration}`),
-        "  working · no qualifying execution progress is not proof of a hang",
+        statusLine(
+          theme,
+          "warning",
+          "!",
+          `${label} ${assistant ? "assistant inactive" : "inactive"} · ${duration}`,
+        ),
+        `  working · no qualifying ${progress} is not proof of a hang`,
       ];
   return renderMessageBox(new WidthSafeText(lines.join("\n"), 0, 0), theme, options.outputPad ?? 0);
 }

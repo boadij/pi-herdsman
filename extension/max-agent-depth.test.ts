@@ -626,7 +626,6 @@ async function cleanDeliveredChild(options: {
       snapshotDependencies: {
         runtimeForLabel: () => undefined,
         readRootOwners: () => [],
-        staleAfterMs: 60_000,
       },
       persistedTranscriptReady: () => false,
       agentDefinitions: async () => [],
