@@ -11,14 +11,29 @@ import {
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 import { herdsmanDataRoot, writeFileAtomically } from "./storage.ts";
 
-function readObservedBuild(path: string): RuntimeBuild | undefined {
+type ObservedTransition = {
+  previous: RuntimeBuild | null;
+  current: RuntimeBuild;
+};
+
+function readObservedTransition(path: string): ObservedTransition | undefined {
   try {
     // Open nonblocking, then validate and read the same descriptor.
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
       if (!fstatSync(fd).isFile()) return undefined;
       const value: unknown = JSON.parse(readFileSync(fd, "utf8"));
-      return isRuntimeBuild(value) ? value : undefined;
+      // The previously shipped marker is a single RuntimeBuild.
+      if (isRuntimeBuild(value)) return { previous: null, current: value };
+      if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+      const record = value as Record<string, unknown>;
+      if (
+        Object.keys(record).length !== 2 ||
+        !isRuntimeBuild(record.current) ||
+        !(record.previous === null || isRuntimeBuild(record.previous))
+      )
+        return undefined;
+      return { previous: record.previous, current: record.current };
     } finally {
       closeSync(fd);
     }
@@ -51,7 +66,7 @@ export function registerUpgradeNotice(pi: ExtensionAPI, build: RuntimeBuild): vo
     try {
       const path = join(herdsmanDataRoot(), "upgrade-notice.json");
       release = await claimNoticeLock(path);
-      const previous = readObservedBuild(path);
+      const previous = readObservedTransition(path)?.current;
       // ponytail: observe the existing runtime identity; resource-only
       // development changes without a new version may not trigger a notice.
       if (previous && sameRuntimeBuild(previous, build)) return;
@@ -63,7 +78,13 @@ export function registerUpgradeNotice(pi: ExtensionAPI, build: RuntimeBuild): vo
         `${summary}\nRun /skill:herdsman-upgrade to check for breaking changes and migration requirements.`,
         "warning",
       );
-      if (release) writeFileAtomically(path, `${JSON.stringify(build)}\n`);
+      if (release) {
+        const transition: ObservedTransition = {
+          previous: previous ?? null,
+          current: build,
+        };
+        writeFileAtomically(path, `${JSON.stringify(transition)}\n`);
+      }
     } catch {
       // Advisory only. Failed notification or persistence may be retried by another startup.
     } finally {

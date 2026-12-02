@@ -1464,7 +1464,10 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
       await start({ type: "session_start", reason: "resume" }, context);
     assert.match(notices.at(-1)!, /previous build unknown.*\nRun \/skill:herdsman-upgrade/);
     assert.equal(levels.at(-1), "warning");
-    assert.deepEqual(JSON.parse(realFs.readFileSync(marker, "utf8")), HERDSMAN_BUILD);
+    assert.deepEqual(JSON.parse(realFs.readFileSync(marker, "utf8")), {
+      previous: null,
+      current: HERDSMAN_BUILD,
+    });
   } finally {
     realFs.rmSync(marker, { force: true });
   }
@@ -4714,7 +4717,10 @@ test("invalid selected Flexible profile preserves native selection but no delega
     for (const start of pi.events.get("session_start") ?? [])
       await start({ type: "session_start", reason: "startup" }, context);
     assert.ok(notices.some((notice) => notice.includes("/skill:herdsman-upgrade")));
-    assert.deepEqual(JSON.parse(realFs.readFileSync(marker, "utf8")), HERDSMAN_BUILD);
+    assert.deepEqual(JSON.parse(realFs.readFileSync(marker, "utf8")), {
+      previous: null,
+      current: HERDSMAN_BUILD,
+    });
     for (const name of ["read", "bash"]) assert.ok(pi.pi.getActiveTools().includes(name), name);
     for (const name of ["write", "delegate_agent", "resume_agent", "list_agents"])
       assert.ok(!pi.pi.getActiveTools().includes(name), name);

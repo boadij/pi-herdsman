@@ -49,10 +49,14 @@ For configuration problems following a build change, see
 
 ## Migration after a build change
 
-Run `/skill:herdsman-upgrade` to inspect your configuration and plan any
-needed migration without changing it. The build-change notice is advisory and
-does not start migration. Backups and changes require a resolved plan and
-explicit execution authorization.
+After a build-change notice, run `/skill:herdsman-upgrade` without arguments
+for an automatic, read-only assessment of relevant changes and their impact on
+the actual installation's configuration and workflows. The observed transition
+is evidence, not proof that migration was completed; unknown history does not
+prevent useful inspection. If action is needed, the skill presents a resolved
+plan for approval; if none is needed within the verified scope, it makes no
+changes. The notice is advisory and does not start migration. Backups and
+changes require a resolved plan and explicit authorization.
 
 After updating, use [`/herdsman-version`](../reference/commands.md#herdsman-version)
 to verify the loaded build. That identity tells you what Pi is running, not
