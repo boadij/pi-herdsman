@@ -99,12 +99,10 @@ import support, {
 import { parseHerdrVersion } from "./herdr.ts";
 import { supervisorMessageDiagnostics } from "../scripts/smoke.mjs";
 
-const {
-  coordinatorLaunchConfiguration,
-  EXPECTED_COORDINATOR_LAUNCH_ENV,
-  FLEXIBLE_LEAD_DEFINITION_NAME,
-  resolveDefinition,
-} = await import("./agent-definitions.ts");
+const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
+
+const { coordinatorLaunchConfiguration, FLEXIBLE_LEAD_DEFINITION_NAME, resolveDefinition } =
+  await import("./agent-definitions.ts");
 
 const { AUTHORITY_GUIDANCE, WORK_CONTINUATION_GUIDANCE } = await import("./agent-controller.ts");
 
@@ -972,6 +970,7 @@ test("extension loading does not call runtime action methods", () => {
     setActiveTools: pi.pi.setActiveTools,
     getSessionName: pi.pi.getSessionName,
     getThinkingLevel: pi.pi.getThinkingLevel,
+    getFlag: pi.pi.getFlag,
   };
   const unavailable = () => {
     throw new Error("runtime action used during extension loading");
@@ -981,6 +980,7 @@ test("extension loading does not call runtime action methods", () => {
   pi.pi.setActiveTools = unavailable;
   pi.pi.getSessionName = unavailable;
   pi.pi.getThinkingLevel = unavailable;
+  pi.pi.getFlag = unavailable;
 
   try {
     assert.doesNotThrow(() => registerExtension!(pi.pi as never));
@@ -6800,7 +6800,9 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "stale launch ID",
     "wrong terminal",
     "cancelled",
+    "empty launch envelope",
     "missing launch configuration",
+    "wrong launch role",
     "launch configuration mismatch",
     "unexpected execution failure",
     "ready",
@@ -6813,7 +6815,6 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
   ]) {
     await t.test(scenario, async () => {
       setLeadEnvironment();
-      const launchEnv = "PI_HERDSMAN_COORDINATOR_LAUNCH_ID";
       const paneId = "coordinator-pane";
       const tabId = "coordinator-tab";
       const terminalId = "coordinator-terminal";
@@ -6830,8 +6831,6 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const ambiguous = scenario === "native same-pane ambiguity";
       const native = absent || ambiguous;
       const attemptPaneId = absent ? "old-coordinator-pane" : paneId;
-      if (!native)
-        process.env[launchEnv] = scenario === "stale launch ID" ? randomUUID() : launchId;
       process.env.HERDR_PANE_ID = paneId;
       process.env.HERDR_TAB_ID = tabId;
       writeFileSync(
@@ -6842,14 +6841,24 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const entries: unknown[] = [];
       const abort = new AbortController();
       const baseContext = fakeContext(entries);
+      const runtime = supervisionRuntime();
+      const notifications: Array<{ message: string; level?: string }> = [];
       const context = {
         ...baseContext,
         cwd: testTmpRoot,
         signal: abort.signal,
+        hasUI: true,
+        ui: {
+          ...baseContext.ui,
+          notify(message: string, level?: string) {
+            notifications.push({ message, level });
+            if (scenario === "unexpected execution failure") throw new Error("UI unavailable");
+          },
+        },
         get model() {
           if (
             scenario === "unexpected execution failure" &&
-            !process.env[EXPECTED_COORDINATOR_LAUNCH_ENV]
+            readCoordinatorStartAttempt(runtime, sessionId)?.phase === "claimed"
           )
             throw new Error("Private provider diagnostic must not be published");
           return baseContext.model;
@@ -6857,13 +6866,26 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       };
       context.sessionManager.getSessionId = () => sessionId;
       context.sessionManager.getSessionFile = () => sessionFile;
-      if (scenario === "ready" || scenario === "unexpected execution failure")
-        process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = coordinatorLaunchConfiguration(
-          resolveDefinition("lead", FLEXIBLE_LEAD_DEFINITION_NAME, { projectRoot: context.cwd }),
-          context.cwd,
-        );
-      if (scenario === "launch configuration mismatch")
-        process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = "different configuration";
+      const configuration =
+        scenario === "launch configuration mismatch"
+          ? "0".repeat(64)
+          : coordinatorLaunchConfiguration(
+              resolveDefinition("lead", FLEXIBLE_LEAD_DEFINITION_NAME, {
+                projectRoot: context.cwd,
+              }),
+              context.cwd,
+            );
+      const launchFlag =
+        scenario === "empty launch envelope"
+          ? ""
+          : JSON.stringify({
+              launchId: scenario === "stale launch ID" ? randomUUID() : launchId,
+              ...(scenario === "missing launch configuration"
+                ? {}
+                : scenario === "wrong launch role"
+                  ? { projectTrusted: false }
+                  : { configuration }),
+            });
       const agent = {
         name: "pi",
         pane_id: paneId,
@@ -6875,10 +6897,10 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const base = leadExec("coordinator", "idle", sessionId);
       const admission = acquireCoordinatorAdmission();
       let admissionReleased = false;
-      const runtime = supervisionRuntime();
       const inboxPath = chiefMessagePath(runtime, sessionId, randomUUID());
       const pi = fakePi({
         entries,
+        flagValues: native ? undefined : new Map([[COORDINATOR_LAUNCH_FLAG, launchFlag]]),
         exec: (command, args) => {
           if (native && command === "herdr" && args[0] === "pane" && args[1] === "process-info") {
             if (absent && args[3] === paneId) {
@@ -7047,14 +7069,15 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         }
         await pi.events.get("resources_discover")![0]({}, context);
         const attempt = readCoordinatorStartAttempt(runtime, sessionId);
-        const failureReason =
-          scenario === "missing launch configuration"
-            ? "Coordinator launch configuration was not supplied"
-            : scenario === "launch configuration mismatch"
-              ? "Coordinator launch configuration differs from the effective definition. Verify target project trust and definition overrides before retrying."
-              : scenario === "unexpected execution failure"
-                ? "Coordinator initialization failed. Inspect the exact Pi session for details."
-                : undefined;
+        const invalidConfiguration =
+          scenario === "missing launch configuration" || scenario === "wrong launch role";
+        const failureReason = invalidConfiguration
+          ? "Coordinator launch configuration is invalid"
+          : scenario === "launch configuration mismatch"
+            ? "Coordinator launch configuration differs from the effective definition. Verify target project trust and definition overrides before retrying."
+            : scenario === "unexpected execution failure"
+              ? "Coordinator initialization failed. Inspect the exact Pi session for details."
+              : undefined;
         assert.equal(
           attempt?.phase,
           failureReason
@@ -7069,7 +7092,11 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         if (attempt?.phase === "failed") {
           assert.equal(
             attempt.failure.stage,
-            scenario === "unexpected execution failure" ? "model_restore" : "execution",
+            invalidConfiguration
+              ? "identity"
+              : scenario === "unexpected execution failure"
+                ? "model_restore"
+                : "execution",
           );
           assert.equal(attempt.failure.message, failureReason);
         }
@@ -7081,6 +7108,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           assert.equal(state?.startupAttestation?.generation, state?.instanceId);
           assert.ok(attempt);
           writeFileSync(inboxPath, "{}");
+          assert.equal(pi.pi.getFlag(COORDINATOR_LAUNCH_FLAG), launchFlag);
           await pi.events.get("session_start")![0]({ reason: "reload" }, context);
           assert.deepEqual(readCoordinatorStartAttempt(runtime, sessionId), attempt);
           assert.equal(realFs.existsSync(inboxPath), true);
@@ -7106,13 +7134,23 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           );
           assert.doesNotMatch(JSON.stringify(entries), /does not match this launch/);
           assert.deepEqual(await pi.events.get("input")![0]({}, context), { action: "handled" });
-        } else assert.equal(state, undefined);
+        } else {
+          assert.equal(state, undefined);
+          if (!failureReason) assert.deepEqual(attempt, retained);
+        }
+        const errors = notifications.filter(({ level }) => level === "error");
+        if (scenario === "ready" || restoredFromAbsence || scenario === "cancelled") {
+          assert.deepEqual(errors, []);
+        } else {
+          assert.equal(errors.length, 1);
+          assert.doesNotMatch(JSON.stringify(errors), /Private provider diagnostic/);
+          if (scenario === "empty launch envelope")
+            assert.equal(errors[0]?.message, "Coordinator launch envelope is invalid");
+        }
         assert.equal(pi.sentMessageCalls.length, 0);
       } finally {
         await pi.events.get("session_shutdown")?.[0]({}, context);
         if (!admissionReleased) admission.release();
-        delete process.env[launchEnv];
-        delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
         delete process.env.HERDR_PANE_ID;
         delete process.env.HERDR_TAB_ID;
         realFs.rmSync(sessionFile, { force: true });

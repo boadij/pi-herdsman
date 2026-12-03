@@ -31,6 +31,7 @@ import {
   describeStartupInventoryProblems,
   isCoordinatorStartupDispatchObsolete,
   reconcileCoordinatorStartup,
+  coordinatorLaunchArgs,
 } from "./coordinator-startup.ts";
 import {
   HerdrManagerPreparationFailure,
@@ -97,7 +98,6 @@ import {
   AGENT_COORDINATION_TOOLS,
   agentLaunchArgs,
   coordinatorLaunchConfiguration,
-  EXPECTED_COORDINATOR_LAUNCH_ENV,
   notifyDefinitionWarning,
   resolveDefinition,
   type AgentDefinition,
@@ -1033,10 +1033,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           signal,
           assertCurrentAuthority,
           timeoutMs: STARTUP_TIMEOUT_MS,
-          env: [
-            `${EXPECTED_COORDINATOR_LAUNCH_ENV}=${launchConfiguration}`,
-            `PI_HERDSMAN_COORDINATOR_LAUNCH_ID=${launchId}`,
-          ],
         };
         const pane = await prepareHerdrCoordinatorPane(pi, ctx, {
           ...options,
@@ -1096,7 +1092,12 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             ...options,
             pane,
             session: launchSession,
-            agentArgs: [...launchArgs, "--session-dir", dirname(launchSession.path)],
+            agentArgs: [
+              ...launchArgs,
+              "--session-dir",
+              dirname(launchSession.path),
+              ...coordinatorLaunchArgs({ launchId, configuration: launchConfiguration }),
+            ],
             extensionPath: host.extensionPath,
             assertCurrentAuthority: async () => {
               await assertCurrentAuthority();
@@ -1392,10 +1393,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           agentDir,
           label: "Lead",
           signal,
-          env: [
-            `${EXPECTED_COORDINATOR_LAUNCH_ENV}=${launchConfiguration}`,
-            `PI_HERDSMAN_COORDINATOR_LAUNCH_ID=${launchId}`,
-          ],
           assertCurrentAuthority: () => host.assertChief(ctx),
         });
         pane = prepared;
@@ -1438,6 +1435,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
               dirname(session.path),
               "--session",
               session.path,
+              ...coordinatorLaunchArgs({ launchId, configuration: launchConfiguration }),
             ],
           });
         } catch (error) {
