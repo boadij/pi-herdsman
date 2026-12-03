@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   fsyncSync,
-  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -68,6 +67,8 @@ import {
 import {
   claimManagerStartupLock,
   coordinatorPresenceState,
+  inspectManagerAuthorityRecord,
+  managerAuthorityDirectory,
   managerDescriptorPath,
   peerRuntime,
   readLeadCoordinationState,
@@ -180,9 +181,15 @@ export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
   complete: boolean;
   sessions: string[];
 } {
+  let directory: string;
+  try {
+    directory = managerAuthorityDirectory();
+  } catch {
+    return { complete: false, sessions: [] };
+  }
   let names: string[];
   try {
-    names = readdirSync(runtime.managers);
+    names = readdirSync(directory);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { complete: true, sessions: [] };
     return { complete: false, sessions: [] };
@@ -191,7 +198,7 @@ export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
   let complete = true;
   for (const name of names.filter((entry) => /^[0-9a-f]{64}\.json\.unsettled$/u.test(entry))) {
     try {
-      const guard = readLaunchGuard(join(runtime.managers, name));
+      const guard = readLaunchGuard(join(directory, name));
       if (guard?.chiefRoot === runtime.root) sessions.push(guard.session.id);
     } catch {
       complete = false;
@@ -201,10 +208,7 @@ export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
 }
 
 function readLaunchGuard(path: string): LaunchGuard | undefined {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return undefined;
-  if (!stat.isFile() || stat.size > LAUNCH_GUARD_MAX_BYTES)
-    throw new Error("Invalid unsettled Manager launch record");
+  if (!inspectManagerAuthorityRecord(path, LAUNCH_GUARD_MAX_BYTES)) return undefined;
   const record = JSON.parse(readFileSync(path, "utf8")) as Partial<LaunchGuard> | null;
   const identity = (value: unknown): value is string =>
     typeof value === "string" && value.trim().length > 0 && !value.includes("\0");
@@ -630,9 +634,9 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     await host.assertChief(ctx);
     const runtime = host.runtime();
     const repository = await primaryWorkspaceRepository(pi, ctx, target.workspaceId, ctx.signal);
-    const lock = settle ? claimManagerStartupLock(runtime, repository.canonicalRepoKey) : undefined;
+    const lock = settle ? claimManagerStartupLock(repository.canonicalRepoKey) : undefined;
     try {
-      const guardPath = managerDescriptorPath(runtime, repository.canonicalRepoKey) + ".unsettled";
+      const guardPath = managerDescriptorPath(repository.canonicalRepoKey) + ".unsettled";
       const guard = readLaunchGuard(guardPath);
       if (
         guard?.chiefRoot !== runtime.root ||
@@ -781,12 +785,12 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     try {
       const { canonicalRepoKey } = repository;
       const runtime = host.runtime();
-      const lock = claimManagerStartupLock(runtime, canonicalRepoKey);
+      const lock = claimManagerStartupLock(canonicalRepoKey);
       let session: Session | undefined;
       let attempt: Extract<CoordinatorStartAttempt, { phase: "pending" }> | undefined;
       let launchMayHaveStarted = false;
-      const guardPath = `${managerDescriptorPath(runtime, canonicalRepoKey)}.unsettled`;
       try {
+        const guardPath = `${managerDescriptorPath(canonicalRepoKey)}.unsettled`;
         await host.assertChief(ctx);
         try {
           const guard = readLaunchGuard(guardPath);

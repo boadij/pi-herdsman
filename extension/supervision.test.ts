@@ -1,11 +1,13 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   existsSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -21,6 +23,7 @@ import {
   acquireCoordinatorAdmission,
   acquireProcessLock,
   ProcessLockOccupiedError,
+  readManagerLockStatus,
 } from "./lock.ts";
 import { test } from "node:test";
 import { readPeerPolicy, updateConfig } from "./config.ts";
@@ -48,7 +51,9 @@ const {
   writeManagerRecoveryReference,
   readManagerRecoveryReference,
   removeManagerRecoveryReference,
+  managerAuthorityDirectory,
   managerDescriptorPath,
+  listLiveLegacyManagers,
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
@@ -1437,7 +1442,7 @@ test("ordinary Lead coordination works when Manager account authority is unavail
   const repo = join(tmpdir(), "manager-repository");
   const unavailable = /Unable to verify the OS account home for Manager authority/;
   assert.throws(() => readManagerDescriptorStatus(runtime, repo), unavailable);
-  assert.throws(() => claimManagerStartupLock(runtime, repo), unavailable);
+  assert.throws(() => claimManagerStartupLock(repo), unavailable);
   assert.throws(() => listManagerDescriptors(runtime), unavailable);
 });
 
@@ -3363,17 +3368,19 @@ test("Manager authority and startup serialize across local sockets; discovery st
   };
   const authorityRoot = join(
     realFs.realpathSync.native(PI_AGENT_ROOT),
-    ".pi-herdsman",
+    ".pi",
+    "agent",
+    "pi-herdsman",
+    "account",
     "manager-authority-v1",
   );
   const key = createHash("sha256").update(canonicalRepoKey).digest("hex");
   const path = join(authorityRoot, "managers", key + ".json");
   assert.notEqual(local.root, foreign.root);
-  assert.equal(managerDescriptorPath(local, canonicalRepoKey), path);
-  assert.equal(managerDescriptorPath(foreign, canonicalRepoKey), path);
-  const startup = claimManagerStartupLock(local, canonicalRepoKey);
+  assert.equal(managerDescriptorPath(canonicalRepoKey), path);
+  const startup = claimManagerStartupLock(canonicalRepoKey);
   const lease = claimManagerLease(identity, local);
-  const otherStartup = claimManagerStartupLock(foreign, otherRepoKey);
+  const otherStartup = claimManagerStartupLock(otherRepoKey);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherRepoKey }, foreign);
   const recovery = {
     version: 1 as const,
@@ -3386,10 +3393,7 @@ test("Manager authority and startup serialize across local sockets; discovery st
     assert.ok(statSync(path + ".lock").isDirectory());
     assert.ok(statSync(path + ".startup.lock").isDirectory());
     assert.throws(() => claimManagerLease(identity, foreign), ProcessLockOccupiedError);
-    assert.throws(
-      () => claimManagerStartupLock(foreign, canonicalRepoKey),
-      ProcessLockOccupiedError,
-    );
+    assert.throws(() => claimManagerStartupLock(canonicalRepoKey), ProcessLockOccupiedError);
     assert.throws(
       () => readManagerDescriptorStatus(foreign, canonicalRepoKey),
       /active Manager on another Herdr socket/,
@@ -3474,15 +3478,12 @@ test("Manager authority spans profiles and repository aliases, but discovery and
     paneId: "pane",
     tabId: "tab",
   };
-  assert.equal(
-    managerDescriptorPath(first, canonicalRepoKey),
-    managerDescriptorPath(second, aliasKey),
-  );
-  const startup = claimManagerStartupLock(first, canonicalRepoKey);
+  assert.equal(managerDescriptorPath(canonicalRepoKey), managerDescriptorPath(aliasKey));
+  const startup = claimManagerStartupLock(canonicalRepoKey);
   t.after(startup.release);
   const lease = claimManagerLease(identity, first);
   t.after(lease.release);
-  assert.throws(() => claimManagerStartupLock(second, aliasKey), ProcessLockOccupiedError);
+  assert.throws(() => claimManagerStartupLock(aliasKey), ProcessLockOccupiedError);
   assert.throws(
     () => claimManagerLease({ ...identity, canonicalRepoKey: aliasKey }, second),
     ProcessLockOccupiedError,
@@ -3491,7 +3492,7 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   assert.deepEqual(listManagerDescriptors(second, true), []);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherKey }, second);
   t.after(other.release);
-  const otherStartup = claimManagerStartupLock(second, otherKey);
+  const otherStartup = claimManagerStartupLock(otherKey);
   t.after(otherStartup.release);
   assert.deepEqual(listManagerDescriptors(first, true), [lease.descriptor]);
   assert.deepEqual(listManagerDescriptors(second, true), [other.descriptor]);
@@ -3507,25 +3508,314 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   assert.deepEqual(readManagerRecoveryReference(first, canonicalRepoKey), reference);
 });
 
-test("Manager authority rejects a redirected account authority directory", (t) => {
-  const runtime = supervisionRuntime(socket());
-  const target = mkdtempSync(join(tmpdir(), "manager-authority-target-"));
-  const profile = mkdtempSync(join(tmpdir(), "manager-authority-link-"));
-  t.after(() => {
-    rmSync(profile, { recursive: true, force: true });
-    rmSync(target, { recursive: true, force: true });
-  });
-  const link = join(profile, ".pi-herdsman");
-  symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
-  const redirected = {
-    ...runtime,
-    managers: join(link, "manager-authority-v1", "managers"),
-  };
-  assert.throws(
-    () => claimManagerStartupLock(redirected, join(target, ".git")),
-    /Unsafe private Manager authority directory/,
-  );
-  assert.deepEqual(readdirSync(target), []);
+test("Manager account authority validates the entire path", async (t) => {
+  const segments = [".pi", "agent", "pi-herdsman", "account", "manager-authority-v1", "managers"];
+  const posix = process.platform !== "win32";
+  for (const scenario of [
+    "fresh",
+    "owned",
+    "empty old",
+    "old",
+    "both",
+    "redirect",
+    "old redirect",
+    "file",
+    ...(posix ? ["writable ancestor", "writable leaf", "foreign owner"] : []),
+    ...(posix && process.getuid?.() !== 0 ? ["inaccessible"] : []),
+  ]) {
+    await t.test(scenario, (t) => {
+      const home = realFs.realpathSync.native(mkdtempSync(join(tmpdir(), "manager-home-")));
+      const account = os.userInfo();
+      t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+      t.after(() => {
+        if (scenario === "inaccessible") chmodSync(join(home, ".pi"), 0o700);
+        rmSync(home, { recursive: true, force: true });
+      });
+      const runtime = supervisionRuntime(socket());
+      const directory = join(home, ...segments);
+      const repo = join(home, "repo", ".git");
+      const old = join(home, ".pi-herdsman", "manager-authority-v1");
+      const identity = {
+        build: BUILD,
+        piSessionId: id(),
+        paneId: "pane",
+        tabId: "tab",
+        workspaceId: "workspace",
+        repoKey: "repo",
+        canonicalRepoKey: repo,
+      };
+      if (scenario === "fresh" || scenario === "owned") {
+        if (scenario === "owned") {
+          mkdirSync(dirname(old), { mode: 0o755 });
+          if (posix) chmodSync(dirname(old), 0o755);
+          for (const [i, segment] of segments.entries()) {
+            const path = join(home, ...segments.slice(0, i), segment);
+            mkdirSync(path);
+            if (posix) chmodSync(path, i % 2 ? 0o750 : 0o755);
+          }
+        }
+        assert.throws(
+          () => managerDescriptorPath("relative", true),
+          /Invalid Manager repository key/,
+        );
+        assert.equal(managerAuthorityDirectory(), directory);
+        if (scenario === "fresh") assert.deepEqual(readdirSync(home), []);
+        assert.deepEqual(listManagerDescriptors(runtime), []);
+        const lease = claimManagerLease(identity, runtime);
+        try {
+          assert.deepEqual(listLiveLegacyManagers(runtime, repo), []);
+          if (posix) {
+            for (const [i] of segments.entries()) {
+              const mode: number =
+                scenario === "fresh" || i === segments.length - 1 ? 0o700 : i % 2 ? 0o750 : 0o755;
+              assert.equal(statSync(join(home, ...segments.slice(0, i + 1))).mode & 0o777, mode);
+            }
+            assert.equal(statSync(managerDescriptorPath(repo)).mode & 0o777, 0o600);
+            if (scenario === "owned") assert.equal(statSync(dirname(old)).mode & 0o777, 0o755);
+          }
+        } finally {
+          lease.release();
+        }
+        return;
+      }
+      let path = join(home, ".pi");
+      let reason: RegExp;
+      switch (scenario) {
+        case "empty old":
+        case "both":
+        case "old":
+          if (scenario === "both") {
+            mkdirSync(directory, { recursive: true, mode: 0o700 });
+            writeFileSync(join(directory, "sentinel"), "new evidence");
+          }
+          mkdirSync(old, { recursive: true, mode: 0o700 });
+          if (scenario !== "empty old") writeFileSync(join(old, "sentinel"), "old evidence");
+          path = old;
+          reason = /offline transition/;
+          break;
+        case "redirect":
+        case "old redirect": {
+          if (scenario === "old redirect") path = dirname(old);
+          else {
+            mkdirSync(path);
+            path = join(path, "agent");
+          }
+          const target = join(home, "target");
+          mkdirSync(target);
+          symlinkSync(target, path, posix ? "dir" : "junction");
+          reason = /refusing to follow/;
+          break;
+        }
+        case "file":
+          writeFileSync(path, "not a directory");
+          reason = /not a directory/;
+          break;
+        case "foreign owner":
+          mkdirSync(path);
+          support.statOwnerOverride = { path, uid: account.uid + 1 };
+          t.after(() => {
+            support.statOwnerOverride = undefined;
+          });
+          reason = /owned by UID .* expected UID/;
+          break;
+        case "inaccessible":
+          mkdirSync(path, { mode: 0o600 });
+          reason = /EACCES/;
+          break;
+        default:
+          if (scenario === "writable leaf") path = directory;
+          mkdirSync(path, { recursive: true, mode: 0o700 });
+          chmodSync(path, 0o775);
+          reason = /writable by other users \(mode 0775\)/;
+      }
+      const expected = (error: Error) => error.message.includes(path) && reason.test(error.message);
+      assert.throws(() => claimManagerStartupLock(repo), expected);
+      assert.throws(() => claimManagerLease(identity, runtime), expected);
+      assert.throws(() => listManagerDescriptors(runtime), expected);
+      if (scenario.includes("redirect")) assert.deepEqual(readdirSync(join(home, "target")), []);
+      if (scenario === "empty old") {
+        assert.deepEqual(readdirSync(old), []);
+        assert.equal(existsSync(join(home, ".pi")), false);
+      }
+      if (scenario === "old" || scenario === "both") {
+        assert.equal(readFileSync(join(old, "sentinel"), "utf8"), "old evidence");
+        if (scenario === "both") assert.deepEqual(readdirSync(directory), ["sentinel"]);
+        else assert.equal(existsSync(join(home, ".pi")), false);
+      }
+    });
+  }
+});
+
+test(
+  "Manager descriptor readers reject writable retained evidence without removing it",
+  {
+    skip: process.platform === "win32",
+  },
+  () => {
+    const runtime = supervisionRuntime(socket());
+    const repo = join(tmpdir(), id());
+    const lease = claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: id(),
+        paneId: "pane",
+        tabId: "tab",
+        workspaceId: "workspace",
+        repoKey: "repo",
+        canonicalRepoKey: repo,
+      },
+      runtime,
+    );
+    const path = managerDescriptorPath(repo);
+    const original = readFileSync(path, "utf8");
+    try {
+      chmodSync(dirname(path), 0o755);
+      chmodSync(path, 0o666);
+      assert.throws(
+        () => readManagerDescriptorStatus(runtime, repo),
+        (error: Error) =>
+          error.message === "Unable to verify Manager descriptor" &&
+          error.cause instanceof Error &&
+          /unsafe ownership or write permissions/.test(error.cause.message),
+      );
+      assert.throws(
+        () => listManagerDescriptors(runtime, true),
+        /unsafe ownership or write permissions/,
+      );
+      assert.deepEqual(listManagerDescriptors(runtime), []);
+      lease.release();
+      assert.equal(readFileSync(path, "utf8"), original);
+      assert.equal(statSync(path).mode & 0o777, 0o666);
+    } finally {
+      lease.release();
+      rmSync(path, { force: true });
+      chmodSync(dirname(path), 0o700);
+    }
+  },
+);
+
+test("Manager releases validate captured ancestors and permit cleanup after repair", async (t) => {
+  for (const startup of [false, true]) {
+    await t.test(startup ? "startup lock" : "Manager lease", (t) => {
+      const home = mkdtempSync(join(tmpdir(), "manager-release-home-"));
+      t.after(() => rmSync(home, { recursive: true, force: true }));
+      const account = os.userInfo();
+      t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+      const repo = join(home, "repo", ".git");
+      const runtime = supervisionRuntime(socket());
+      const claim = startup
+        ? claimManagerStartupLock(repo)
+        : claimManagerLease(
+            {
+              build: BUILD,
+              piSessionId: id(),
+              paneId: "pane",
+              tabId: "tab",
+              workspaceId: "workspace",
+              repoKey: "repo",
+              canonicalRepoKey: repo,
+            },
+            runtime,
+          );
+      const descriptor = managerDescriptorPath(repo);
+      const lock = descriptor + (startup ? ".startup.lock" : ".lock");
+      const [owner] = readdirSync(lock);
+      const ownerPath = join(lock, owner!);
+      const ownerBytes = readFileSync(ownerPath);
+      const descriptorBytes = startup ? undefined : readFileSync(descriptor);
+      const checkUnchanged = () => {
+        assert.deepEqual(readdirSync(lock), [owner]);
+        assert.deepEqual(readFileSync(ownerPath), ownerBytes);
+        if (descriptorBytes) assert.deepEqual(readFileSync(descriptor), descriptorBytes);
+      };
+      const ancestor = join(home, ".pi");
+      if (process.platform !== "win32") {
+        chmodSync(ancestor, 0o775);
+        assert.throws(claim.release, /writable by other users/);
+        checkUnchanged();
+        chmodSync(ancestor, 0o755);
+      }
+      const relocated = join(home, "relocated");
+      renameSync(ancestor, relocated);
+      symlinkSync(relocated, ancestor, process.platform === "win32" ? "junction" : "dir");
+      assert.throws(claim.release, /symlink or junction/);
+      rmSync(ancestor);
+      renameSync(relocated, ancestor);
+      checkUnchanged();
+
+      // An unrelated transition gate blocks new claims, not safe cleanup of the captured claim.
+      const old = join(home, ".pi-herdsman", "manager-authority-v1");
+      mkdirSync(old, { recursive: true });
+      assert.throws(() => managerDescriptorPath(repo), /offline transition/);
+      claim.release();
+      assert.equal(existsSync(lock), false);
+      assert.equal(existsSync(descriptor), false);
+      assert.equal(existsSync(old), true);
+    });
+  }
+});
+
+test("Manager locks refuse unsafe retained metadata without changing evidence", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX permissions");
+  for (const startup of [false, true]) {
+    for (const writableDirectory of [false, true]) {
+      await t.test(
+        `${startup ? "startup" : "lease"} ${writableDirectory ? "directory" : "owner"}`,
+        () => {
+          const runtime = supervisionRuntime(socket());
+          const repo = join(tmpdir(), id());
+          const identity = {
+            build: BUILD,
+            piSessionId: id(),
+            paneId: "pane",
+            tabId: "tab",
+            workspaceId: "workspace",
+            repoKey: "repo",
+            canonicalRepoKey: repo,
+          };
+          const acquire = () =>
+            startup ? claimManagerStartupLock(repo) : claimManagerLease(identity, runtime);
+          const lease = acquire();
+          const descriptor = managerDescriptorPath(repo);
+          const lock = descriptor + (startup ? ".startup.lock" : ".lock");
+          const [owner] = readdirSync(lock);
+          const ownerPath = join(lock, owner!);
+          const original = readFileSync(ownerPath);
+          const originalDescriptor = startup ? undefined : readFileSync(descriptor);
+          const exposed = writableDirectory ? lock : ownerPath;
+          const unsafeMode = writableDirectory ? 0o775 : 0o666;
+          const verifyError = (error: Error) => {
+            let cause: unknown = error;
+            while (cause instanceof Error) {
+              if (cause.message.includes("Unsafe process lock") && cause.message.includes(exposed))
+                return true;
+              cause = cause.cause;
+            }
+            return false;
+          };
+          try {
+            chmodSync(dirname(lock), 0o755);
+            chmodSync(lock, 0o755);
+            chmodSync(exposed, unsafeMode);
+            if (startup) assert.throws(() => readManagerLockStatus(lock), verifyError);
+            else assert.throws(() => readManagerDescriptorStatus(runtime, repo), verifyError);
+            assert.throws(acquire, verifyError);
+            assert.throws(lease.release, verifyError);
+            assert.deepEqual(readdirSync(lock), [owner]);
+            assert.deepEqual(readFileSync(ownerPath), original);
+            assert.equal(statSync(exposed).mode & 0o777, unsafeMode);
+            if (originalDescriptor) assert.deepEqual(readFileSync(descriptor), originalDescriptor);
+          } finally {
+            chmodSync(exposed, writableDirectory ? 0o700 : 0o600);
+            chmodSync(lock, 0o700);
+            lease.release();
+          }
+          assert.equal(existsSync(lock), false);
+          if (!startup) assert.equal(existsSync(descriptor), false);
+        },
+      );
+    }
+  }
 });
 
 test("Manager leases are exclusive per physical repository and fail closed on stale descriptor generations", () => {
@@ -3559,7 +3849,7 @@ test("Manager leases are exclusive per physical repository and fail closed on st
     );
     assert.deepEqual(readManagerDescriptor(runtime, identity.canonicalRepoKey), first.descriptor);
     assert.equal(first.descriptor.piSessionFile, identity.piSessionFile);
-    const path = managerDescriptorPath(runtime, identity.canonicalRepoKey);
+    const path = managerDescriptorPath(identity.canonicalRepoKey);
     writeFileSync(
       path,
       JSON.stringify({
@@ -3621,7 +3911,7 @@ test("Manager descriptor status distinguishes live, incomplete, and absent autho
       descriptor: lease.descriptor,
       live: true,
     });
-    unlinkSync(managerDescriptorPath(runtime, canonicalRepoKey));
+    unlinkSync(managerDescriptorPath(canonicalRepoKey));
     assert.throws(
       () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
       /Unable to verify Manager descriptor/,

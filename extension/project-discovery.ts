@@ -13,7 +13,7 @@ import {
   sameDirectory,
   type HerdrSessionSnapshot,
 } from "./herdr.ts";
-import { readProcessLockStatus } from "./lock.ts";
+import { readManagerLockStatus } from "./lock.ts";
 import { requireNoLiveLegacyManager } from "./manager-git.ts";
 import { readSavedManagerSession } from "./manager-recovery.ts";
 import { resolveLocalRepositoryPath } from "./repository.ts";
@@ -394,11 +394,10 @@ export async function discoverEnvironment(
       )
         throw new Error("Herdr workspace observation incomplete for this repository");
       const checkNoPendingLaunch = () => {
-        const path = managerDescriptorPath(runtime, key);
+        const path = managerDescriptorPath(key);
         if (
           lstatSync(`${path}.unsettled`, { throwIfNoEntry: false }) ||
-          (lstatSync(`${path}.startup.lock`, { throwIfNoEntry: false }) &&
-            readProcessLockStatus(`${path}.startup.lock`).live)
+          readManagerLockStatus(`${path}.startup.lock`, "Manager startup lock")?.live
         )
           throw new Error("Manager launch is unsettled or in progress");
       };

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR 0049](0049-store-manager-authority-under-default-pi-data.md)
+supersedes only the store placement and its associated upgrade guidance.
 
 ## Context
 

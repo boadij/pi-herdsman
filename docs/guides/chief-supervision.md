@@ -92,6 +92,10 @@ the same physical repository's exclusive Manager authority without being
 visible as a supervised report. Do not start a replacement when identity or
 launch evidence is uncertain.
 
+If the account authority store cannot be inspected, Chief cannot confirm
+that no competing launch exists. For a storage transition diagnostic, see
+[Offline Manager authority transition](recovery.md#offline-manager-authority-transition).
+
 If cloning partially fails, inspect the reported destination
 before retrying. For an unsettled launch or recovery mismatch, inspect the
 exact session and pane where available. See

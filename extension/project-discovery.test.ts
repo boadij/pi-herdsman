@@ -16,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
@@ -40,6 +40,8 @@ function init(path: string) {
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(realpathSync.native(tmpdir()), "projects-"));
+  const account = os.userInfo();
+  t.mock.method(os, "userInfo", () => ({ ...account, homedir: root }));
   const previousProfile = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, "pi");
   t.after(() => {
@@ -51,10 +53,7 @@ function fixture(t: TestContext) {
   const configFile = herdsmanConfigPath();
   mkdirSync(dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify({ projectsDirectory: projectsRoot }));
-  const runtime = {
-    ...supervisionRuntime(join(root, "socket")),
-    managers: join(root, "authority", "managers"),
-  };
+  const runtime = supervisionRuntime(join(root, "socket"));
   const calls: string[] = [];
   const topology = new Map<string, string>();
   const worktreeResults = new Map<string, Awaited<ReturnType<ExtensionAPI["exec"]>>>();
@@ -417,8 +416,7 @@ test("only exact persisted Manager sessions make closed projects recoverable", a
     },
   ]);
 
-  const managerPath = managerDescriptorPath(runtime, canonicalRepoKey);
-  mkdirSync(dirname(managerPath), { recursive: true, mode: 0o700 });
+  const managerPath = managerDescriptorPath(canonicalRepoKey, true);
   writeFileSync(`${managerPath}.unsettled`, "{}");
   const unsettled = await observe({ inventory });
   assert.equal(unsettled.complete, false);
