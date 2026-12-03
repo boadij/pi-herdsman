@@ -26,7 +26,9 @@ Actively reconcile the existing installation with the target architecture.
 For a general assessment, investigate both relevant changes and actual
 installation state, including state the current runtime no longer recognizes.
 Use the observed transition to narrow the investigation, not as evidence that
-earlier migrations were completed. A targeted task may narrow this scope.
+earlier migrations were completed. Investigate older changes whenever actual
+installation state suggests skipped or incomplete migrations, regardless of
+the latest observed transition. A targeted task may narrow this scope.
 
 ### Establish the target and relevant history
 
@@ -60,7 +62,9 @@ earlier migrations were completed. A targeted task may narrow this scope.
 ### Reconcile the installation
 
 For a general assessment, start with a bounded inventory of Herdsman-related
-locations and settings, then investigate relevant findings:
+locations and settings, then investigate relevant findings. Treat the following
+areas as starting points, not an exhaustive checklist; follow discovered
+changes wherever they affect the installation or its workflows:
 
 - Effective configuration and definition layout, schemas, overlays, referenced
   assets and symlinks. Use the target's [configuration reference](../../docs/reference/configuration.md),
