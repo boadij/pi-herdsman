@@ -46,6 +46,7 @@ import {
   startHerdrAgent,
   startHerdrAgentInPane,
   prepareHerdrManagerPane,
+  startHerdrCoordinatorInPane,
   startHerdrManagerInPane,
   matchesExpectedSession,
   readAssignmentSessionCheckout,
@@ -7234,6 +7235,23 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
     "changed terminal",
     "changed primary workspace",
     "foreground job",
+    "initial activity",
+    "post-marker activity",
+    "native busy",
+    "expired retry",
+    "persistent activity",
+    "incomplete evidence",
+    "incomplete post-marker evidence",
+    "replacement shell",
+    "replacement executable",
+    "missing executable",
+    "replacement during wait",
+    "registration during wait",
+    "session lost during wait",
+    "session changed during settled sample",
+    "Manager checkpoint budget",
+    "Coordinator checkpoint budget",
+    "cancelled during wait",
     "authority lost",
     "uncertain",
   ] as const) {
@@ -7250,7 +7268,28 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
       writeFileSync(path, JSON.stringify({ type: "session", id: sessionId, cwd }) + "\n");
       let hasWorkspace = scenario !== "create";
       let hasTab = false;
-      let markerSeen = false;
+      let markers = 0;
+      let samples = 0;
+      let busy = false;
+      let observedJob = false;
+      let starts = 0;
+      let diagnostics = 0;
+      const admission: string[] = [];
+      const controller = new AbortController();
+      const now = Date.now.bind(Date);
+      let elapsed = 0;
+      const checkBudget = scenario.endsWith("checkpoint budget");
+      const coordinator =
+        scenario === "Coordinator checkpoint budget" ||
+        scenario === "session changed during settled sample";
+      const checkpointCalls: Array<[string, number | undefined]> = [];
+      const inMarkerRecheck = () => checkBudget && samples === 1 && markers === 0;
+      if (scenario === "persistent activity" || scenario === "expired retry")
+        t.mock.method(Date, "now", () => now() + elapsed);
+      if (checkBudget) {
+        const fixed = now();
+        t.mock.method(Date, "now", () => fixed + elapsed);
+      }
       const worktree = {
         checkout_path: cwd,
         repo_key: scenario === "conflict" ? cwd : commonDir,
@@ -7272,7 +7311,7 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
         stderr: "",
       });
       const pi = {
-        exec: async (command: string, args: string[], opts: { cwd: string }) => {
+        exec: async (command: string, args: string[], opts: { cwd: string; timeout?: number }) => {
           if (command === "git") {
             assert.equal(opts.cwd, cwd);
             const value = args.at(-1) === "--show-toplevel" ? cwd : commonDir;
@@ -7281,6 +7320,10 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
           const key = args.slice(0, 2).join(" ");
           switch (key) {
             case "api snapshot":
+              if (inMarkerRecheck()) {
+                checkpointCalls.push([key, opts.timeout]);
+                elapsed += 400;
+              }
               return response({
                 snapshot: {
                   agents: [],
@@ -7317,8 +7360,13 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               return response({ workspace: { workspace_id: workspaceId } });
             case "workspace get":
               assert.deepEqual(args.slice(2), [workspaceId]);
+              if (inMarkerRecheck()) checkpointCalls.push([key, opts.timeout]);
               return response({ workspace: { workspace_id: workspaceId, worktree } });
             case "worktree list":
+              if (inMarkerRecheck()) {
+                checkpointCalls.push([key, opts.timeout]);
+                elapsed += 400;
+              }
               assert.deepEqual(args.slice(2), ["--workspace", workspaceId]);
               const changedPrimary = hasTab && scenario === "changed primary workspace";
               return response({
@@ -7343,31 +7391,99 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               return response({ panes: hasTab ? [pane] : [] });
             case "agent list":
               return response({
-                agents: authorityLost && scenario === "occupied" ? [{ pane_id: paneId }] : [],
+                agents:
+                  (authorityLost && scenario === "occupied") ||
+                  (samples > 0 && scenario === "registration during wait")
+                    ? [{ pane_id: paneId }]
+                    : [],
               });
-            case "pane process-info":
+            case "pane process-info": {
+              samples++;
+              const initiallyBusy = [
+                "initial activity",
+                "persistent activity",
+                "replacement shell",
+                "replacement executable",
+                "missing executable",
+                "replacement during wait",
+                "registration during wait",
+                "session lost during wait",
+                "cancelled during wait",
+              ].includes(scenario);
+              const otherGroup =
+                !observedJob &&
+                ((["post-marker activity", "authority lost"].includes(scenario) && markers === 1) ||
+                  (scenario === "native busy" && starts === 1));
+              observedJob ||= otherGroup;
+              busy =
+                otherGroup ||
+                (initiallyBusy && samples === 1) ||
+                scenario === "persistent activity" ||
+                scenario === "replacement shell";
+              const shellPid = scenario === "replacement shell" && samples > 1 ? 13 : 12;
+              const argv0 =
+                samples === 1
+                  ? "/bin/sh"
+                  : scenario === "replacement executable"
+                    ? "/bin/bash"
+                    : scenario === "missing executable"
+                      ? undefined
+                      : "/bin/sh";
+              if (samples === 1) {
+                if (scenario === "replacement during wait") pane.terminal_id = "replacement";
+                if (
+                  scenario === "session lost during wait" ||
+                  scenario === "session changed during settled sample"
+                )
+                  writeFileSync(
+                    path,
+                    JSON.stringify({ type: "session", id: randomUUID(), cwd }) + "\n",
+                  );
+                if (scenario === "cancelled during wait") controller.abort(new Error("cancelled"));
+              }
+              if (scenario === "persistent activity" && samples === 2) elapsed += 2_000;
+              if (scenario === "authority lost" && otherGroup) authorityLost = true;
+              const incomplete =
+                scenario === "incomplete evidence" ||
+                (scenario === "incomplete post-marker evidence" && markers > 0);
               return response({
                 process_info: {
                   pane_id: paneId,
-                  shell_pid: 12,
-                  foreground_process_group_id: 12,
-                  foreground_processes:
-                    scenario === "foreground job"
+                  shell_pid: shellPid,
+                  foreground_process_group_id: otherGroup ? 99 : shellPid,
+                  foreground_processes: incomplete
+                    ? [{ pid: shellPid }, {}]
+                    : scenario === "foreground job" || otherGroup
                       ? [{ pid: 99, argv0: "editor" }]
-                      : [{ pid: 12, argv0: "/bin/sh" }],
+                      : [{ pid: shellPid, argv0 }, ...(busy ? [{ pid: 99 }] : [])],
                 },
               });
+            }
             case "pane run":
-              markerSeen = true;
+              assert.equal(busy, false);
+              markers++;
+              admission.push("marker");
               return response({});
             case "pane wait-output":
               return response({});
             case "pane get":
-              if (scenario === "authority lost") authorityLost = true;
+              if (inMarkerRecheck()) checkpointCalls.push([key, opts.timeout]);
               return response({ pane });
+            case "pane read":
+              diagnostics++;
+              return response({});
             case "agent start":
+              assert.equal(busy, false);
+              admission.push("native");
+              starts++;
               startedArgs = args;
               if (scenario === "uncertain") throw new Error("lost launch acknowledgement");
+              if (["native busy", "expired retry"].includes(scenario) && starts === 1)
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr: JSON.stringify({ error: { code: "agent_pane_busy", message: "busy" } }),
+                };
               return response({ agent: { name: args[2] } });
             default:
               throw new Error(`unexpected Herdr call: ${args.join(" ")}`);
@@ -7412,18 +7528,36 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
       if (scenario === "occupied") authorityLost = true;
       if (scenario === "changed terminal") pane.terminal_id = "replacement";
       const session =
-        scenario === "resume" || scenario === "wrong session"
-          ? { id: scenario === "resume" ? sessionId : randomUUID(), path }
+        coordinator || ["resume", "wrong session", "session lost during wait"].includes(scenario)
+          ? { id: scenario === "wrong session" ? randomUUID() : sessionId, path }
           : { id: sessionId };
-      const launching = startHerdrManagerInPane(pi, ctx, {
+      const launchOptions = {
         ...options,
         pane: prepared,
         session,
-      });
+        signal: controller.signal,
+        assertCurrentAuthority: async () => {
+          await options.assertCurrentAuthority();
+          admission.push("authority");
+          if (scenario === "expired retry" && starts === 1) elapsed += 2_000;
+        },
+        beforeNativeLaunch: () => {
+          admission.push("commit");
+        },
+      };
+      const launching = coordinator
+        ? startHerdrCoordinatorInPane(pi, ctx, {
+            ...launchOptions,
+            ...prepared,
+            label: "lead",
+            runId: sessionId,
+            agentArgs: ["--session", path],
+          })
+        : startHerdrManagerInPane(pi, ctx, launchOptions);
       switch (scenario) {
         case "changed primary workspace":
           await assert.rejects(launching, /require an existing primary Git workspace/);
-          assert.equal(markerSeen, false);
+          assert.equal(markers, 0);
           assert.equal(startedArgs, undefined);
           break;
         case "wrong session":
@@ -7434,23 +7568,59 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               ? /does not match the exact Manager session/
               : /terminal identity changed/,
           );
-          assert.equal(markerSeen, false);
+          assert.equal(markers, 0);
           assert.equal(startedArgs, undefined);
           break;
         case "occupied":
         case "foreground job":
+        case "persistent activity":
+        case "incomplete evidence":
+        case "incomplete post-marker evidence":
+        case "replacement shell":
+        case "replacement executable":
+        case "missing executable":
+        case "replacement during wait":
+        case "registration during wait":
+        case "session lost during wait":
+        case "session changed during settled sample":
+        case "cancelled during wait":
+        case "expired retry":
         case "authority lost":
           await assert.rejects(launching, (error: unknown) => {
             assert.ok(error instanceof HerdrStartFailure);
             assert.equal(error.attempt.launchMayHaveStarted, false);
             assert.match(
               error.message,
-              /occupied|terminal identity changed|available shell|authority lost/,
+              /occupied|identity changed|evidence is unavailable|timed out|authority lost|exact Manager session|exact Pi session|cancelled/,
             );
+            assert.equal(error.retryAttempted, scenario === "expired retry");
+            if (scenario === "incomplete post-marker evidence")
+              assert.deepEqual(error.attempt.shellProcess?.foreground_processes, [
+                { pid: 12, argv0: "/bin/sh" },
+              ]);
             return true;
           });
-          assert.equal(markerSeen, scenario === "authority lost");
-          assert.equal(startedArgs, undefined);
+          assert.equal(
+            markers,
+            Number(
+              ["authority lost", "expired retry", "incomplete post-marker evidence"].includes(
+                scenario,
+              ),
+            ),
+          );
+          if (scenario === "incomplete post-marker evidence") assert.equal(diagnostics, 1);
+          assert.equal(starts, Number(scenario === "expired retry"));
+          break;
+        case "Manager checkpoint budget":
+        case "Coordinator checkpoint budget":
+          await launching;
+          assert.deepEqual(checkpointCalls, [
+            ["api snapshot", 2_000],
+            [coordinator ? "pane get" : "worktree list", 1_600],
+            ...(coordinator ? [] : [["workspace get", 1_200]]),
+          ]);
+          assert.equal(markers, 1);
+          assert.equal(starts, 1);
           break;
         case "uncertain":
           await assert.rejects(launching, (error: unknown) => {
@@ -7459,12 +7629,22 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
             assert.deepEqual(error.attempt.sessionReference, session);
             return true;
           });
+          assert.equal(starts, 1);
           break;
         default: {
           const started = await launching;
           assert.equal(started.launchMayHaveStarted, true);
           assert.equal(started.createdTab, true);
-          assert.equal(markerSeen, true);
+          assert.equal(markers, 1);
+          assert.equal(starts, scenario === "native busy" ? 2 : 1);
+          assert.deepEqual(admission, [
+            "authority",
+            "marker",
+            "authority",
+            "commit",
+            "native",
+            ...(scenario === "native busy" ? ["authority", "commit", "native"] : []),
+          ]);
           assert.deepEqual(started.sessionReference, session);
           assert.deepEqual(
             startedArgs?.slice(-2),

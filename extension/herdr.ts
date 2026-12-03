@@ -212,6 +212,7 @@ export class HerdrStartFailure extends Error {
 }
 
 const SETTLE_TIMEOUT = 30_000;
+const HERDR_CALL_TIMEOUT = 30_000;
 const START_DIAGNOSTIC_TIMEOUT = 2_000;
 const FRESH_PANE_BUSY_RETRY_TIMEOUT = 2_000;
 const HERDR_START_TIMEOUT_MIN = 3_001;
@@ -526,7 +527,7 @@ export async function runHerdr(
   const result = await pi.exec("herdr", args, {
     cwd: ctx.cwd,
     signal: options.signal,
-    timeout: options.timeout ?? 30_000,
+    timeout: options.timeout ?? HERDR_CALL_TIMEOUT,
   });
   const operation = `herdr ${args.slice(0, 2).join(" ") || "command"}`;
   if (result.code !== 0 || result.killed) throwHerdrFailure(operation, result);
@@ -664,14 +665,22 @@ export async function localRepositoryScope(
   workspaceId: string,
   signal?: AbortSignal,
   knownTopology?: HerdrRecord,
+  deadline?: number,
 ) {
   const listed =
     knownTopology ??
     (await runHerdr(pi, ctx, ["worktree", "list", "--cwd", ctx.cwd], {
       signal,
+      timeout:
+        deadline === undefined ? undefined : startupCallTimeout(deadline, HERDR_CALL_TIMEOUT),
     }));
-  const workspace = (await runHerdr(pi, ctx, ["workspace", "get", workspaceId], { signal }))
-    ?.workspace;
+  const workspace = (
+    await runHerdr(pi, ctx, ["workspace", "get", workspaceId], {
+      signal,
+      timeout:
+        deadline === undefined ? undefined : startupCallTimeout(deadline, HERDR_CALL_TIMEOUT),
+    })
+  )?.workspace;
   const source = listed?.source;
   if (
     workspace?.workspace_id !== workspaceId ||
@@ -1011,8 +1020,9 @@ export async function herdrSessionSnapshot(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   signal?: AbortSignal,
+  timeout?: number,
 ): Promise<HerdrSessionSnapshot> {
-  const result = await runHerdr(pi, ctx, ["api", "snapshot"], { signal });
+  const result = await runHerdr(pi, ctx, ["api", "snapshot"], { signal, timeout });
   const snapshot = result?.snapshot;
   if (
     !Array.isArray(snapshot?.panes) ||
@@ -1786,6 +1796,7 @@ export type StartHerdrManagerInPaneOptions = ManagerPaneOptions & {
   session: Readonly<{ id: string; path?: string }>;
   extensionPath?: string;
   agentArgs?: string[];
+  beforeNativeLaunch?: () => void | Promise<void>;
 };
 
 export class HerdrManagerPreparationFailure extends Error {
@@ -1829,14 +1840,19 @@ export async function primaryWorkspaceRepository(
   ctx: ExtensionContext,
   workspaceId: string,
   signal?: AbortSignal,
-  timeout?: number,
+  deadline?: number,
 ) {
-  const { workspaces } = await herdrSessionSnapshot(pi, ctx, signal);
+  const { workspaces } = await herdrSessionSnapshot(
+    pi,
+    ctx,
+    signal,
+    deadline === undefined ? undefined : startupCallTimeout(deadline, HERDR_CALL_TIMEOUT),
+  );
   if (workspaces.filter((item) => item?.workspace_id === workspaceId).length !== 1)
     throw new Error("Selected Herdr workspace is missing or ambiguous in the current profile");
   const topology = await runHerdr(pi, ctx, ["worktree", "list", "--workspace", workspaceId], {
     signal,
-    timeout,
+    timeout: deadline === undefined ? undefined : startupCallTimeout(deadline),
   });
   const scope = worktreeGroupScopeFromTopology(workspaceId, topology);
   const checkout = topology?.source?.source_checkout_path;
@@ -1855,6 +1871,7 @@ export async function primaryWorkspaceRepository(
     workspaceId,
     signal,
     topology,
+    deadline,
   );
   if (!repository.isPrimary || !sameDirectory(repository.checkoutPath, checkout))
     throw new Error("Selected Herdr workspace is not the verified primary Git workspace");
@@ -2207,13 +2224,7 @@ export async function startHerdrManagerInPane(
   )
     error("start", "prepared Manager pane does not match the selected repository");
   const verifyTarget = async (deadline: number) => {
-    const current = await primaryWorkspaceRepository(
-      pi,
-      ctx,
-      pane.workspaceId,
-      signal,
-      startupCallTimeout(deadline),
-    );
+    const current = await primaryWorkspaceRepository(pi, ctx, pane.workspaceId, signal, deadline);
     if (
       !sameDirectory(current.checkoutPath, repository.checkoutPath) ||
       !sameDirectory(current.canonicalRepoKey, repository.canonicalRepoKey)
@@ -2248,6 +2259,7 @@ export async function startHerdrManagerInPane(
       pane,
       session: file === undefined ? { id } : { id, path: file },
       assertCurrentAuthority,
+      beforeNativeLaunch: options.beforeNativeLaunch,
     },
   );
 }
@@ -2315,7 +2327,12 @@ export async function startHerdrCoordinatorInPane(
   };
   const file = options.session.path;
   const verifyTarget = async (deadline: number) => {
-    const snapshot = await herdrSessionSnapshot(pi, ctx, options.signal);
+    const snapshot = await herdrSessionSnapshot(
+      pi,
+      ctx,
+      options.signal,
+      startupCallTimeout(deadline, HERDR_CALL_TIMEOUT),
+    );
     const matches = snapshot.workspaces.filter(
       (workspace) => workspace?.workspace_id === options.workspaceId,
     );
@@ -2367,6 +2384,7 @@ async function launchPiInVerifiedPane(
     pane: HerdrManagerPaneSelection;
     session: ExpectedSession;
     assertCurrentAuthority: ManagerPaneOptions["assertCurrentAuthority"];
+    beforeNativeLaunch?: StartHerdrManagerInPaneOptions["beforeNativeLaunch"];
   },
 ): Promise<StartedHerdrAgent> {
   const { totalTimeout, childTimeout } = startupTimeoutBudget(options.timeoutMs);
@@ -2374,6 +2392,7 @@ async function launchPiInVerifiedPane(
   let release: (() => void) | undefined;
   let attempt: StartedHerdrAgent | undefined;
   let retryAttempted = false;
+  let markerAttempted = false;
   let stage = "topology";
   try {
     const herdrStateExtension = requireHerdrPiIntegration(options.agentDir);
@@ -2415,18 +2434,80 @@ async function launchPiInVerifiedPane(
       launchMayHaveStarted: false,
     };
 
-    stage = "pane_readiness";
-    const verifyAvailableManagerPane = async () => {
-      if (!manager) return;
-      await verifyManagerPane(pi, ctx, manager.pane, options.signal, deadline);
-      const shell = (await paneProcess(pi, ctx, options.paneId, options.signal, deadline, true))!;
-      if (!settledShell(attempt?.shellProcess ?? shell, shell))
-        error("start", "prepared Manager pane does not contain an available shell");
-      return shell;
+    const startupEnd = deadline - START_DIAGNOSTIC_TIMEOUT;
+    const readinessEnd = (end: number) => Math.min(Date.now() + FRESH_PANE_BUSY_RETRY_TIMEOUT, end);
+    const assertReadinessBudget = (until: number) => {
+      options.signal?.throwIfAborted();
+      if (Date.now() >= until) error("start", "prepared Coordinator shell readiness timed out");
     };
-    const originalShell = await verifyAvailableManagerPane();
-    try {
-      await waitForShellMarker(pi, ctx, options.paneId, deadline, "start", options.signal);
+    let expectedShell: PaneProcess | undefined;
+    // Native atomic readiness/admission would replace this bounded workaround
+    // on dedicated panes. Client observations cannot claim a PTY.
+    const waitForPreparedShell = async (
+      target: HerdrManagerPaneSelection,
+      until: number,
+      recheckTarget = false,
+    ) => {
+      const observationDeadline = until + START_DIAGNOSTIC_TIMEOUT;
+      for (;;) {
+        assertReadinessBudget(until);
+        await verifyManagerPane(pi, ctx, target, options.signal, observationDeadline);
+        assertReadinessBudget(until);
+        const observed = (await paneProcess(
+          pi,
+          ctx,
+          options.paneId,
+          options.signal,
+          observationDeadline,
+          true,
+        ))! as PaneProcessWithCompleteness;
+        const foreground = observed.foreground_processes;
+        const shell = capturedShellProcess(observed);
+        const group = observed.foreground_process_group_id;
+        if (
+          observed[foregroundProcessesComplete] !== true ||
+          !foreground?.length ||
+          new Set(foreground.map((process) => process.pid)).size !== foreground.length ||
+          (group === undefined
+            ? !shell || foreground.length !== 1
+            : (group === observed.shell_pid) !== !!shell)
+        )
+          error("start", "prepared Coordinator shell foreground evidence is unavailable");
+        const argv0 = expectedShell && capturedShellProcess(expectedShell)?.argv0;
+        if (
+          (expectedShell && expectedShell.shell_pid !== observed.shell_pid) ||
+          (shell && argv0 !== undefined && shell.argv0 !== argv0)
+        )
+          error("start", "prepared Coordinator shell identity changed");
+        if (!expectedShell || (argv0 === undefined && shell?.argv0 !== undefined))
+          expectedShell = observed;
+        assertReadinessBudget(until);
+        if (settledShell(expectedShell, observed)) {
+          if (!recheckTarget) return observed;
+          // Revalidate at the marker checkpoint or after waiting, then sample again.
+          await verifyTarget(observationDeadline);
+          recheckTarget = false;
+        } else {
+          recheckTarget = true;
+          const remaining = until - Date.now();
+          if (remaining <= 0) continue;
+          await sleep(Math.min(POLL_INTERVAL, remaining), undefined, {
+            signal: options.signal,
+          });
+        }
+      }
+    };
+
+    stage = "pane_readiness";
+    if (manager) {
+      const until = readinessEnd(startupEnd);
+      attempt.shellProcess = await waitForPreparedShell(manager.pane, until, true);
+      await manager.assertCurrentAuthority();
+      assertReadinessBudget(until);
+    }
+    markerAttempted = true;
+    await waitForShellMarker(pi, ctx, options.paneId, deadline, "start", options.signal);
+    if (!manager)
       attempt.shellProcess = (await paneProcess(
         pi,
         ctx,
@@ -2435,43 +2516,46 @@ async function launchPiInVerifiedPane(
         deadline,
         true,
       ))!;
-      if (originalShell && !settledShell(originalShell, attempt.shellProcess))
-        error("start", "prepared Manager shell changed during startup");
-    } catch (failure) {
-      if (failure instanceof OperationError)
-        throw withStartupDiagnostic(
-          failure,
-          await captureStartupDiagnostic(pi, ctx, options.paneId, deadline, options.signal),
-        );
-      throw failure;
-    }
 
     stage = "ownership_capture";
+    const nativeEnd = startupEnd - HERDR_START_TIMEOUT_MIN;
+    const firstAdmissionEnd = manager ? readinessEnd(nativeEnd) : undefined;
+    if (firstAdmissionEnd !== undefined) options.signal?.throwIfAborted();
     const current = (
       await runHerdr(pi, ctx, ["pane", "get", options.paneId], {
         signal: options.signal,
-        timeout: startupCallTimeout(deadline),
+        timeout: startupCallTimeout(
+          firstAdmissionEnd === undefined ? deadline : firstAdmissionEnd + START_DIAGNOSTIC_TIMEOUT,
+        ),
       })
     ).pane;
     if (!matchesAttemptPane(current, attempt))
       error("start", `pane ${options.paneId} identity changed before launch`);
 
-    stage = "agent_start";
-    const retryDeadline = Math.min(
-      Date.now() + FRESH_PANE_BUSY_RETRY_TIMEOUT,
-      deadline - START_DIAGNOSTIC_TIMEOUT,
-    );
+    let retryDeadline = manager ? undefined : readinessEnd(startupEnd);
     let started: any;
     for (;;) {
-      if (manager) {
-        await verifyTarget(deadline);
-        await verifyAvailableManagerPane();
+      let until: number | undefined;
+      if (manager && firstAdmissionEnd !== undefined) {
+        stage = "pane_readiness";
+        until =
+          retryDeadline === undefined ? firstAdmissionEnd : Math.min(retryDeadline, nativeEnd);
+        assertReadinessBudget(until);
+        await verifyTarget(until + START_DIAGNOSTIC_TIMEOUT);
+        attempt.shellProcess = await waitForPreparedShell(manager.pane, until);
         await manager.assertCurrentAuthority();
-        options.signal?.throwIfAborted();
+        assertReadinessBudget(until);
       }
-      const remaining = startupCallTimeout(deadline, childTimeout);
+      stage = "agent_start";
+      let remaining = startupCallTimeout(deadline, childTimeout);
       if (remaining < HERDR_START_TIMEOUT_MIN)
         error("start", "startup deadline exhausted before agent start");
+      if (until !== undefined && manager?.beforeNativeLaunch) {
+        await manager.beforeNativeLaunch();
+        assertReadinessBudget(until);
+        remaining = startupCallTimeout(deadline, childTimeout);
+      }
+      retryDeadline ??= readinessEnd(startupEnd);
       attempt.launchMayHaveStarted = true;
       try {
         started = await runHerdr(
@@ -2504,22 +2588,26 @@ async function launchPiInVerifiedPane(
           failure instanceof OperationError &&
           failure.detail.details?.herdrCode === "agent_pane_busy";
         if (busy) attempt.launchMayHaveStarted = false;
-        if (busy && Date.now() < retryDeadline) {
+        const retryUntil = manager ? Math.min(retryDeadline, nativeEnd) : retryDeadline;
+        if (busy && Date.now() < retryUntil) {
           retryAttempted = true;
+          if (manager) options.signal?.throwIfAborted();
           const observed = (
             await runHerdr(pi, ctx, ["pane", "get", options.paneId], {
               signal: options.signal,
-              timeout: startupCallTimeout(deadline),
+              timeout: startupCallTimeout(
+                manager ? retryUntil + START_DIAGNOSTIC_TIMEOUT : deadline,
+              ),
             })
           ).pane;
           if (!matchesAttemptPane(observed, attempt))
             error("start", `pane ${options.paneId} identity changed during startup retry`);
-          const remainingRetry = retryDeadline - Date.now();
+          const remainingRetry = retryUntil - Date.now();
           if (remainingRetry > 0)
             await sleep(Math.min(POLL_INTERVAL, remainingRetry), undefined, {
               signal: options.signal,
             });
-          if (Date.now() >= retryDeadline) throw failure;
+          if (Date.now() >= retryUntil) throw failure;
           continue;
         }
         if (shouldCaptureStartupDiagnostic(failure))
@@ -2553,7 +2641,16 @@ async function launchPiInVerifiedPane(
         sessionReference: manager.session,
         launchMayHaveStarted: false,
       };
-    if (attempt) throw new HerdrStartFailure(cause, stage, attempt, retryAttempted);
+    if (attempt) {
+      const failure =
+        markerAttempted && stage === "pane_readiness" && cause instanceof OperationError
+          ? withStartupDiagnostic(
+              cause,
+              await captureStartupDiagnostic(pi, ctx, options.paneId, deadline, options.signal),
+            )
+          : cause;
+      throw new HerdrStartFailure(failure, stage, attempt, retryAttempted);
+    }
     throw cause;
   } finally {
     release?.();

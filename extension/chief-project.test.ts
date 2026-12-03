@@ -348,6 +348,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       let denyChief = false;
       let observedPid = process.pid;
       let launches = 0;
+      let initialReadinessSamples = 0;
       let file: string | undefined;
       let id: string | undefined;
       let managerPublished = false;
@@ -652,6 +653,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                 renameSync(delayedDescriptor, descriptorPath);
                 managerPublished = true;
               }
+              if (!launches) assert.ok(!existsSync(guardPath), "Readiness must not commit launch");
               return response({
                 process_info: {
                   pane_id: pane.pane_id,
@@ -660,10 +662,16 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                   foreground_processes:
                     manager || ordinaryAgent
                       ? [{ pid: observedPid }]
-                      : [{ pid: 12, argv0: "/bin/sh" }],
+                      : [
+                          { pid: 12, argv0: "/bin/sh" },
+                          ...(scenario === "lifecycle" && initialReadinessSamples++ === 0
+                            ? [{ pid: 99 }]
+                            : []),
+                        ],
                 },
               });
             case "pane run":
+              assert.ok(!existsSync(guardPath), "Marker must precede launch commitment");
               return response({});
             case "pane wait-output":
               if (scenario === "denied") denyChief = true;
@@ -1084,6 +1092,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       if (scenario === "denied") {
         assert.equal(first.status, "partial_failure");
         assert.equal(launches, 0);
+        assert.ok(!existsSync(guardPath));
         assert.deepEqual(remainingIntents(), []);
         return;
       }
