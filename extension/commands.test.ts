@@ -3886,6 +3886,8 @@ test("active Manager supervision refreshes serialize and coalesce concurrent req
   assert.equal(snapshots - refreshSnapshotBase, 2);
 });
 
+const fixtureCheckout = realFs.realpathSync.native(testTmpRoot);
+
 function fakeRepositoryChiefPi(options: Parameters<typeof fakePi>[0] = {}, gitRepoKey = "/tmp") {
   return fakeChiefPi({
     ...options,
@@ -4718,35 +4720,41 @@ test("failed Manager activation preserves late inherited tools through rollback"
   let verifyManager = true;
   let activationIdentityChecks = 0;
   const baseline = ["read", "bash"];
-  const pi = fakeRepositoryChiefPi({
-    activeTools: baseline,
-    allTools: [{ name: "history" }, { name: "notes" }],
-    exec: (_command, args) =>
-      args[0] === "workspace" && args[1] === "get"
-        ? respond({ workspace: { worktree: { repo_key: "/tmp" } } })
-        : args[0] === "worktree" && args[1] === "list"
-          ? respond({
-              source: {
-                source_workspace_id: WORKSPACE,
-                repo_key: "/tmp",
-                repo_name: "project",
-              },
-              worktrees: [],
-            })
-          : isAgentList(args)
+  const pi = fakeRepositoryChiefPi(
+    {
+      activeTools: baseline,
+      allTools: [{ name: "history" }, { name: "notes" }],
+      exec: (_command, args) =>
+        args[0] === "workspace" && args[1] === "get"
+          ? respond({ workspace: { worktree: { repo_key: fixtureCheckout } } })
+          : args[0] === "worktree" && args[1] === "list"
             ? respond({
-                agents:
-                  verifyManager || ++activationIdentityChecks === 1 ? [managerAgentIdentity()] : [],
+                source: {
+                  source_workspace_id: WORKSPACE,
+                  repo_key: fixtureCheckout,
+                  repo_name: "project",
+                },
+                worktrees: [],
               })
-            : args[0] === "agent" && args[1] === "get"
-              ? respond({ agent: managerAgentIdentity() })
-              : isApiSnapshot(args)
-                ? respond({
-                    snapshot: { agents: [], panes: [], workspaces: [] },
-                  })
-                : respond({}),
-  });
+            : isAgentList(args)
+              ? respond({
+                  agents:
+                    verifyManager || ++activationIdentityChecks === 1
+                      ? [managerAgentIdentity()]
+                      : [],
+                })
+              : args[0] === "agent" && args[1] === "get"
+                ? respond({ agent: managerAgentIdentity() })
+                : isApiSnapshot(args)
+                  ? respond({
+                      snapshot: { agents: [], panes: [], workspaces: [] },
+                    })
+                  : respond({}),
+    },
+    fixtureCheckout,
+  );
   const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   const notices: string[] = [];
   context.ui.notify = (message: string) => notices.push(message);
   registerExtension!(pi.pi as never);
@@ -4811,41 +4819,42 @@ test("Manager leave retains its lease and role when persistence fails", async ()
     stderr: "",
     code: 0,
   });
-  const pi = fakeRepositoryChiefPi({
-    activeTools: ["read"],
-    exec: (_command, args) =>
-      args[0] === "workspace" && args[1] === "get"
-        ? respond({ workspace: { worktree: { repo_key: "/tmp" } } })
-        : args[0] === "worktree" && args[1] === "list"
-          ? respond({
-              source: {
-                source_workspace_id: WORKSPACE,
-                repo_key: "/tmp",
-                repo_name: "project",
-              },
-              worktrees: [],
-            })
-          : isAgentList(args)
-            ? respond({ agents: [managerAgentIdentity()] })
-            : args[0] === "agent" && args[1] === "get"
-              ? respond({ agent: managerAgentIdentity() })
-              : isApiSnapshot(args)
-                ? respond({
-                    snapshot: { agents: [], panes: [], workspaces: [] },
-                  })
-                : respond({}),
-  });
+  const pi = fakeRepositoryChiefPi(
+    {
+      activeTools: ["read"],
+      exec: (_command, args) =>
+        args[0] === "workspace" && args[1] === "get"
+          ? respond({ workspace: { worktree: { repo_key: fixtureCheckout } } })
+          : args[0] === "worktree" && args[1] === "list"
+            ? respond({
+                source: {
+                  source_workspace_id: WORKSPACE,
+                  repo_key: fixtureCheckout,
+                  repo_name: "project",
+                },
+                worktrees: [],
+              })
+            : isAgentList(args)
+              ? respond({ agents: [managerAgentIdentity()] })
+              : args[0] === "agent" && args[1] === "get"
+                ? respond({ agent: managerAgentIdentity() })
+                : isApiSnapshot(args)
+                  ? respond({
+                      snapshot: { agents: [], panes: [], workspaces: [] },
+                    })
+                  : respond({}),
+    },
+    fixtureCheckout,
+  );
   const ctx = fakeContext(pi.entries) as any;
+  ctx.cwd = fixtureCheckout;
   const notices: string[] = [];
   ctx.ui.notify = (message: string) => notices.push(message);
   registerExtension!(pi.pi as never);
   try {
     await pi.events.get("session_start")![0](undefined, ctx);
     await pi.commandOptions.get("manager").handler("", ctx);
-    const leaseId = readManagerDescriptor(
-      supervisionRuntime(),
-      realFs.realpathSync.native("/tmp"),
-    )?.leaseId;
+    const leaseId = readManagerDescriptor(supervisionRuntime(), fixtureCheckout)?.leaseId;
     assert.ok(leaseId);
     const pendingRequest = {
       version: 1,
@@ -4853,7 +4862,7 @@ test("Manager leave retains its lease and role when persistence fails", async ()
       id: randomUUID(),
       sessionId: LEAD_SESSION_ID,
       branch: "fix/pending-removal",
-      repoKey: "/tmp",
+      repoKey: fixtureCheckout,
       assignmentId: "assignment-id",
       checkoutPath: "/tmp/fix-pending-removal",
     };
@@ -4869,10 +4878,7 @@ test("Manager leave retains its lease and role when persistence fails", async ()
     assert.ok(
       notices.some((message) => message.includes("injected pending removal invalidation failure")),
     );
-    assert.equal(
-      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp"))?.leaseId,
-      leaseId,
-    );
+    assert.equal(readManagerDescriptor(supervisionRuntime(), fixtureCheckout)?.leaseId, leaseId);
     assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "manager");
     assert.deepEqual(pi.pi.getActiveTools(), managerTools);
     const originalAppend = pi.pi.appendEntry;
@@ -4895,10 +4901,7 @@ test("Manager leave retains its lease and role when persistence fails", async ()
             message.includes("Lead coordination state could not be persisted"),
         ),
       );
-      assert.equal(
-        readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp"))?.leaseId,
-        leaseId,
-      );
+      assert.equal(readManagerDescriptor(supervisionRuntime(), fixtureCheckout)?.leaseId, leaseId);
       assert.equal(
         readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role,
         "manager",
@@ -4906,16 +4909,10 @@ test("Manager leave retains its lease and role when persistence fails", async ()
       assert.deepEqual(pi.pi.getActiveTools(), managerTools);
     }
     await pi.commandOptions.get("manager-leave").handler("", ctx);
-    assert.equal(
-      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp")),
-      undefined,
-    );
+    assert.equal(readManagerDescriptor(supervisionRuntime(), fixtureCheckout), undefined);
     assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.role, "lead");
     await pi.commandOptions.get("manager").handler("", ctx);
-    const suspendedLease = readManagerDescriptor(
-      supervisionRuntime(),
-      realFs.realpathSync.native("/tmp"),
-    )?.leaseId;
+    const suspendedLease = readManagerDescriptor(supervisionRuntime(), fixtureCheckout)?.leaseId;
     assert.ok(suspendedLease);
     pi.pi.appendEntry = (type: string, data: unknown) => {
       if (type === "pi-herdsman-role") throw new Error("role storage unavailable");
@@ -4924,7 +4921,7 @@ test("Manager leave retains its lease and role when persistence fails", async ()
     await pi.commandOptions.get("manager-leave").handler("", ctx);
     pi.pi.appendEntry = originalAppend;
     assert.equal(
-      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp"))?.leaseId,
+      readManagerDescriptor(supervisionRuntime(), fixtureCheckout)?.leaseId,
       suspendedLease,
     );
     assert.equal(readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID), undefined);
@@ -5345,47 +5342,51 @@ test("Manager's lightweight redraw requests rendering without refreshing supervi
     intervals.push({ callback, delay });
     return { unref: () => undefined } as any;
   }) as typeof setInterval;
-  const pi = fakeRepositoryChiefPi({
-    activeTools: ["read"],
-    entries: [
-      {
-        type: "custom",
-        customType: "pi-herdsman-role",
-        data: {
-          sessionId: LEAD_SESSION_ID,
-          role: "manager",
-          leadTools: ["read"],
+  const pi = fakeRepositoryChiefPi(
+    {
+      activeTools: ["read"],
+      entries: [
+        {
+          type: "custom",
+          customType: "pi-herdsman-role",
+          data: {
+            sessionId: LEAD_SESSION_ID,
+            role: "manager",
+            leadTools: ["read"],
+          },
         },
+      ],
+      exec: (_command, args) => {
+        if (isApiSnapshot(args)) {
+          snapshotCalls++;
+          return respond({ snapshot: { agents: [], panes: [], workspaces: [] } });
+        }
+        if (args[0] === "workspace" && args[1] === "get")
+          return respond({
+            workspace: {
+              worktree: { repo_key: fixtureCheckout, is_linked_worktree: false },
+            },
+          });
+        if (args[0] === "worktree" && args[1] === "list")
+          return respond({
+            source: {
+              source_workspace_id: WORKSPACE,
+              repo_key: fixtureCheckout,
+              repo_name: "project",
+            },
+            worktrees: [],
+          });
+        if (isAgentList(args)) return respond({ agents: [managerAgentIdentity()] });
+        if (args[0] === "agent" && args[1] === "get")
+          return respond({ agent: managerAgentIdentity() });
+        return respond({});
       },
-    ],
-    exec: (_command, args) => {
-      if (isApiSnapshot(args)) {
-        snapshotCalls++;
-        return respond({ snapshot: { agents: [], panes: [], workspaces: [] } });
-      }
-      if (args[0] === "workspace" && args[1] === "get")
-        return respond({
-          workspace: {
-            worktree: { repo_key: "/tmp", is_linked_worktree: false },
-          },
-        });
-      if (args[0] === "worktree" && args[1] === "list")
-        return respond({
-          source: {
-            source_workspace_id: WORKSPACE,
-            repo_key: "/tmp",
-            repo_name: "project",
-          },
-          worktrees: [],
-        });
-      if (isAgentList(args)) return respond({ agents: [managerAgentIdentity()] });
-      if (args[0] === "agent" && args[1] === "get")
-        return respond({ agent: managerAgentIdentity() });
-      return respond({});
     },
-  });
+    fixtureCheckout,
+  );
   registerExtension!(pi.pi as never);
   const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   const directory = mkdtempSync(join(tmpdir(), "manager-redraw-session-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const sessionFile = join(directory, "manager.jsonl");
@@ -6993,6 +6994,7 @@ test("Manager bootstrap rejects and preserves a concurrent staged index", async 
 test("Manager auto-start rejects mismatched Herdr identity and releases its lease", async () => {
   setLeadEnvironment();
   const projectCwd = realFs.mkdtempSync(join(tmpdir(), "herdsman-manager-identity-project-"));
+  const repoKey = realFs.realpathSync.native(projectCwd);
   updateConfig("autoActivateManager", true);
   process.env.HERDR_PANE_ID = "auto-manager-pane";
   process.env.HERDR_TAB_ID = "auto-manager-tab";
@@ -7014,58 +7016,58 @@ test("Manager auto-start rejects mismatched Herdr identity and releases its leas
     },
   };
   let coordinationRestoredBeforeIdentityCheck = false;
-  const pi = fakeRepositoryChiefPi({
-    activeTools: ["read"],
-    entries: [
-      {
-        type: "custom",
-        customType: "pi-herdsman-lead-state",
-        data: { pendingAsk: {} },
+  const pi = fakeRepositoryChiefPi(
+    {
+      activeTools: ["read"],
+      entries: [
+        {
+          type: "custom",
+          customType: "pi-herdsman-lead-state",
+          data: { pendingAsk: {} },
+        },
+      ],
+      exec: (command, args) => {
+        if (command === "herdr" && args[0] === "workspace" && args[1] === "get")
+          return respond({
+            workspace: {
+              worktree: { repo_key: repoKey, is_linked_worktree: false },
+            },
+          });
+        if (command === "herdr" && args[0] === "worktree" && args[1] === "list")
+          return respond({
+            source: {
+              source_workspace_id: WORKSPACE,
+              repo_key: repoKey,
+              repo_name: "project",
+            },
+            worktrees: [],
+          });
+        if (command === "herdr" && isAgentList(args)) {
+          coordinationRestoredBeforeIdentityCheck = pi.entries.some(
+            (entry: any) =>
+              entry.customType === "pi-herdsman-lead-state" &&
+              typeof entry.data?.instanceId === "string",
+          );
+          return respond({ agents: [agent] });
+        }
+        if (command === "herdr" && args[0] === "agent" && args[1] === "get")
+          return respond({ agent });
+        if (command === "herdr" && isApiSnapshot(args))
+          return respond({ snapshot: { agents: [], panes: [], workspaces: [] } });
+        return respond({});
       },
-    ],
-    exec: (command, args) => {
-      if (command === "herdr" && args[0] === "workspace" && args[1] === "get")
-        return respond({
-          workspace: {
-            worktree: { repo_key: "/tmp", is_linked_worktree: false },
-          },
-        });
-      if (command === "herdr" && args[0] === "worktree" && args[1] === "list")
-        return respond({
-          source: {
-            source_workspace_id: WORKSPACE,
-            repo_key: "/tmp",
-            repo_name: "project",
-          },
-          worktrees: [],
-        });
-      if (command === "herdr" && isAgentList(args)) {
-        coordinationRestoredBeforeIdentityCheck = pi.entries.some(
-          (entry: any) =>
-            entry.customType === "pi-herdsman-lead-state" &&
-            typeof entry.data?.instanceId === "string",
-        );
-        return respond({ agents: [agent] });
-      }
-      if (command === "herdr" && args[0] === "agent" && args[1] === "get")
-        return respond({ agent });
-      if (command === "herdr" && isApiSnapshot(args))
-        return respond({ snapshot: { agents: [], panes: [], workspaces: [] } });
-      return respond({});
     },
-  });
+    repoKey,
+  );
   registerExtension!(pi.pi as never);
   try {
     const context = fakeContext(pi.entries) as any;
-    context.cwd = projectCwd;
+    context.cwd = repoKey;
     context.sessionManager.getSessionId = () => sessionId;
     await pi.events.get("session_start")![0]({ type: "session_start", reason: "startup" }, context);
     assert.equal(coordinationRestoredBeforeIdentityCheck, true);
     assert.deepEqual(pi.pi.getActiveTools(), ["read", ...leadToolsWithSkill]);
-    assert.equal(
-      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp")),
-      undefined,
-    );
+    assert.equal(readManagerDescriptor(supervisionRuntime(), repoKey), undefined);
     assert.equal(
       pi.entries.some(
         (entry: any) => entry.customType === "pi-herdsman-role" && entry.data?.role === "manager",
@@ -7260,18 +7262,14 @@ test("malformed Lead coordination blocks Manager auto-start", async () => {
       return { stdout: "", stderr: "", code: 1 };
     },
   });
+  const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   registerExtension!(pi.pi as never);
   try {
-    await pi.events.get("session_start")![0](
-      { type: "session_start", reason: "startup" },
-      fakeContext(pi.entries) as any,
-    );
+    await pi.events.get("session_start")![0]({ type: "session_start", reason: "startup" }, context);
     assert.deepEqual(pi.pi.getActiveTools(), ["read"]);
     assert.equal(topologyLookups, 0);
-    assert.equal(
-      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp")),
-      undefined,
-    );
+    assert.equal(readManagerDescriptor(supervisionRuntime(), fixtureCheckout), undefined);
     assert.ok(
       pi.entries.some(
         (entry: any) =>
@@ -7322,15 +7320,14 @@ test("malformed Lead coordination skips fallback topology restoration when auto-
       return { stdout: "", stderr: "", code: 1 };
     },
   });
+  const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   registerExtension!(pi.pi as never);
   try {
-    await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries) as any);
+    await pi.events.get("session_start")![0](undefined, context);
     assert.deepEqual(pi.pi.getActiveTools(), ["read"]);
     assert.equal(topologyLookups, 0);
-    assert.equal(
-      readManagerDescriptor(supervisionRuntime(), realFs.realpathSync.native("/tmp")),
-      undefined,
-    );
+    assert.equal(readManagerDescriptor(supervisionRuntime(), fixtureCheckout), undefined);
     assert.equal(readPeerLeadRecord(peerRuntime(), LEAD_SESSION_ID), undefined);
   } finally {
     await pi.events.get("session_shutdown")?.[0]();
@@ -9880,7 +9877,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     workspace_id: WORKSPACE,
     pane_id: "manager-pane",
     tab_id: "manager-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   const incompatibleManagerSession = randomUUID();
   const incompatibleWorkspace = `workspace-${randomUUID()}`;
@@ -9894,7 +9891,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     workspace_id: incompatibleWorkspace,
     pane_id: "incompatible-manager-pane",
     tab_id: "incompatible-manager-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   const incompatibleManagerLease = claimManagerLease({
     build: OTHER_HERDSMAN_BUILD,
@@ -9924,7 +9921,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     workspace_id: incompatibleWorkspace,
     pane_id: "nested-incompatible-manager-lead-pane",
     tab_id: "nested-incompatible-manager-lead-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   writeLeadCoordinationState(supervisionRuntime(), {
     version: 1,
@@ -9944,7 +9941,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     workspace_id: WORKSPACE,
     pane_id: "incompatible-compatible-manager-child-pane",
     tab_id: "incompatible-compatible-manager-child-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   writeLeadCoordinationState(supervisionRuntime(), {
     version: 1,
@@ -9982,7 +9979,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
         version: 3,
         id: ordinaryLeadSession,
         timestamp: new Date().toISOString(),
-        cwd: "/tmp",
+        cwd: fixtureCheckout,
       },
       {
         type: "message",
@@ -10002,7 +9999,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
   nativeSessions.set(ordinarySessionPath, {
     id: ordinaryLeadSession,
     path: ordinarySessionPath,
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
     entries: [],
   });
   const managerSessionPath = join(PI_AGENT_ROOT, "staff-manager.jsonl");
@@ -10030,7 +10027,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     workspace_id: ordinaryWorkspace,
     pane_id: "ordinary-pane",
     tab_id: "ordinary-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
     tokens: { pi_herdsman_role: "lead" },
   };
   const { herdrSessionId, readPiSessionHeaderId } = await import("./herdr.ts");
@@ -10057,7 +10054,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
   writeProjectAssignment(supervisionRuntime(), {
     version: 2,
     id: assignedLeadSession,
-    repoKey: "/tmp",
+    repoKey: fixtureCheckout,
     branch: "assigned-branch",
     text: "assigned work",
     checkoutPath: assignedCheckoutPath,
@@ -10109,7 +10106,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       workspace_id: WORKSPACE,
       pane_id: `many-compatible-${index}`,
       tab_id: `many-compatible-${index}`,
-      cwd: "/tmp",
+      cwd: fixtureCheckout,
     };
     publishLead(agent, "ordinary");
     return agent;
@@ -10125,7 +10122,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       return respond({
         workspace:
           args[2] === WORKSPACE
-            ? { worktree: { repo_key: "/tmp", is_linked_worktree: false } }
+            ? { worktree: { repo_key: fixtureCheckout, is_linked_worktree: false } }
             : args[2] === incompatibleWorkspace
               ? {
                   worktree: { repo_key: "/var", is_linked_worktree: false },
@@ -10146,7 +10143,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
             args.includes("--workspace") &&
             args[args.indexOf("--workspace") + 1] === incompatibleWorkspace
               ? "/var"
-              : "/tmp",
+              : fixtureCheckout,
           repo_name: "project",
         },
         worktrees: [
@@ -10187,8 +10184,9 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
   const ordinaryTranscript = realFs.readFileSync(ordinarySessionPath, "utf8");
   realFs.rmSync(ordinarySessionPath);
   updateConfig("peerCommunicationEnabled", false);
-  const manager = fakeRepositoryChiefPi({ activeTools: ["read"], exec });
+  const manager = fakeRepositoryChiefPi({ activeTools: ["read"], exec }, fixtureCheckout);
   const managerCtx = fakeContext(manager.entries) as any;
+  managerCtx.cwd = fixtureCheckout;
   managerCtx.hasUI = true;
   managerCtx.mode = "tui";
   managerCtx.ui.setWidget = (key: string, factory: any) => {
@@ -10361,18 +10359,21 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     liveAgents.push(assignedLead, ordinaryLead);
     const duplicatePath = projectAssignmentPath(
       supervisionRuntime(),
-      "/tmp",
+      fixtureCheckout,
       "duplicate-assignment",
     );
     writeProjectAssignment(supervisionRuntime(), {
       version: 2,
       id: assignedLeadSession,
-      repoKey: "/tmp",
+      repoKey: fixtureCheckout,
       branch: "duplicate-assignment",
       text: "ambiguous duplicate",
     });
     await assert.rejects(
-      managerStaff.execute("list", {}, undefined, undefined, fakeContext()),
+      managerStaff.execute("list", {}, undefined, undefined, {
+        ...fakeContext(),
+        cwd: fixtureCheckout,
+      }),
       /Multiple project assignments match a Lead session/,
     );
     rmSync(duplicatePath, { force: true });
@@ -10476,8 +10477,9 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     process.env.HERDR_WORKSPACE_ID = "chief-workspace";
     process.env.HERDR_PANE_ID = "chief-pane";
     process.env.HERDR_TAB_ID = "chief-tab";
-    const chief = fakeRepositoryChiefPi({ activeTools: ["read"], exec });
+    const chief = fakeRepositoryChiefPi({ activeTools: ["read"], exec }, fixtureCheckout);
     const chiefCtx = fakeContext(chief.entries) as any;
+    chiefCtx.cwd = fixtureCheckout;
     chiefCtx.sessionManager.getSessionId = () => `chief-${randomUUID()}`;
     const chiefSession = chiefCtx.sessionManager.getSessionId();
     chiefCtx.sessionManager.getSessionId = () => chiefSession;
@@ -10758,7 +10760,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     } finally {
       resetAgentMailbox(agentMailboxPath(WORKSPACE, mailboxLabel));
       await chief.events.get("session_shutdown")![0]();
-      rmSync(projectAssignmentPath(supervisionRuntime(), "/tmp", "assigned-branch"), {
+      rmSync(projectAssignmentPath(supervisionRuntime(), fixtureCheckout, "assigned-branch"), {
         force: true,
       });
     }
@@ -10820,7 +10822,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     workspace_id: leadWorkspace,
     pane_id: "ordinary-inbox-pane",
     tab_id: "ordinary-inbox-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   const unrelatedAgent = {
     agent_session: {
@@ -10859,7 +10861,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       return respond({
         workspace:
           args[2] === WORKSPACE
-            ? { worktree: { repo_key: "/tmp", is_linked_worktree: false } }
+            ? { worktree: { repo_key: fixtureCheckout, is_linked_worktree: false } }
             : args[2] === leadWorkspace
               ? { worktree: null }
               : {},
@@ -10870,7 +10872,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       const targetCwd = cwdIndex >= 0 ? args[cwdIndex + 1] : undefined;
       const localRepositoryA = targetCwd === repoA;
       if (localRepositoryA) repoALocalScopeQueries++;
-      if (targetCwd === "/tmp" && changeLeadCwdAfterLocalScope) {
+      if (targetCwd === fixtureCheckout && changeLeadCwdAfterLocalScope) {
         changeLeadCwdAfterLocalScope = false;
         leadCwdMutationQueries++;
         leadAgent.cwd = repoA;
@@ -10886,7 +10888,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
             ? repoA
             : inheritedLeadTopology
               ? "/inherited/repository-a/.git"
-              : "/tmp",
+              : fixtureCheckout,
           repo_name: localRepositoryA || inheritedLeadTopology ? "repository-a" : "project-b",
           source_checkout_path: "/tmp/project-root",
         },
@@ -10956,13 +10958,17 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       claim: unrelatedPresenceLease.claim,
       updatedAt: Date.now(),
     });
-    manager = fakeRepositoryChiefPi({
-      activeTools: ["read"],
-      exec: managerExec,
-      persistMessages: true,
-    });
+    manager = fakeRepositoryChiefPi(
+      {
+        activeTools: ["read"],
+        exec: managerExec,
+        persistMessages: true,
+      },
+      fixtureCheckout,
+    );
     registerExtension!(manager.pi as never);
     const managerCtx = fakeContext(manager.entries) as any;
+    managerCtx.cwd = fixtureCheckout;
     await manager.events.get("session_start")![0](undefined, managerCtx);
     await manager.commandOptions.get("manager").handler("", managerCtx);
     managerCtx.isIdle = () => false;
@@ -10976,20 +10982,24 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       args[0] === "rev-parse" &&
       (options?.cwd === repoA || options?.cwd === unrelatedCwd)
         ? {
-            stdout: options.cwd === repoA ? repoA : "/tmp",
+            stdout: options.cwd === repoA ? repoA : fixtureCheckout,
             stderr: "",
             code: 0,
           }
         : originalManagerExec(command, args, options);
 
     useLeadIdentity();
-    lead = fakeRepositoryChiefPi({
-      activeTools: ["read"],
-      exec: leadExec,
-      persistMessages: true,
-    });
+    lead = fakeRepositoryChiefPi(
+      {
+        activeTools: ["read"],
+        exec: leadExec,
+        persistMessages: true,
+      },
+      fixtureCheckout,
+    );
     registerExtension!(lead.pi as never);
     const leadCtx = fakeContext(lead.entries) as any;
+    leadCtx.cwd = fixtureCheckout;
     leadCtx.sessionManager.getSessionId = () => leadSession;
     let leadIsIdle = false;
     leadCtx.isIdle = () => leadIsIdle;
@@ -11037,7 +11047,10 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       "supervised",
     );
     const unassignedBranch = "feat/unassigned";
-    assert.equal(readProjectAssignment(supervisionRuntime(), "/tmp", unassignedBranch), undefined);
+    assert.equal(
+      readProjectAssignment(supervisionRuntime(), fixtureCheckout, unassignedBranch),
+      undefined,
+    );
     for (const name of ["inspect_staff", "read_staff_transcript", "message_staff"]) {
       await assert.rejects(
         manager.tools
@@ -11093,7 +11106,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       /repository does not match/,
     );
     assert.equal(listCoordinationMessagePaths(supervisionRuntime(), leadSession).length, 1);
-    leadAgent.cwd = "/tmp";
+    leadAgent.cwd = fixtureCheckout;
     writeFileSync(unrelatedStatePath, unrelatedState);
     useLeadIdentity();
     await invokeEventHandlers(lead!, "turn_end")({ outcome: "completed" }, leadCtx);
@@ -11267,10 +11280,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     managerCtx.isIdle = () => false;
     leadAgent.cwd = repoA;
     repoALocalScopeQueries = 0;
-    const managerDescriptor = readManagerDescriptor(
-      supervisionRuntime(),
-      realFs.realpathSync.native("/tmp"),
-    );
+    const managerDescriptor = readManagerDescriptor(supervisionRuntime(), fixtureCheckout);
     assert.ok(managerDescriptor);
     const crossRepositoryUplink = {
       version: 2 as const,
@@ -11316,7 +11326,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       false,
       "cross-repository uplink is rejected without delivery",
     );
-    leadAgent.cwd = "/tmp";
+    leadAgent.cwd = fixtureCheckout;
 
     managerCtx.isIdle = () => false;
     useLeadIdentity();
@@ -11354,7 +11364,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
         "recipient-side authorization rejects and removes the changed-identity message",
       ),
     );
-    leadAgent.cwd = "/tmp";
+    leadAgent.cwd = fixtureCheckout;
 
     const competingSession = randomUUID();
     competingLease = claimManagerLease({
@@ -11363,7 +11373,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       paneId: "competing-manager-pane",
       tabId: "competing-manager-tab",
       workspaceId: `competing-${randomUUID()}`,
-      repoKey: "/tmp",
+      repoKey: fixtureCheckout,
       canonicalRepoKey: join(tmpdir(), "competing-manager-repo"),
     });
     writeLeadCoordinationState(supervisionRuntime(), {
@@ -11422,7 +11432,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     writeProjectAssignment(supervisionRuntime(), {
       version: 2,
       id: leadSession,
-      repoKey: "/tmp",
+      repoKey: fixtureCheckout,
       branch: assignedBranch,
       text: "assigned project work",
     });
@@ -11470,7 +11480,7 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
     } finally {
       unrelatedPresenceLease?.release();
       writePeerLeadRecord(peerRuntime(), originalPresence);
-      removeProjectAssignment(supervisionRuntime(), "/tmp", assignedBranch);
+      removeProjectAssignment(supervisionRuntime(), fixtureCheckout, assignedBranch);
     }
   } finally {
     competingLease?.release();
@@ -11527,7 +11537,7 @@ test("ordinary Lead receives Chief messages using its verified local repository 
     workspace_id: workspaceId,
     pane_id: process.env.HERDR_PANE_ID,
     tab_id: process.env.HERDR_TAB_ID,
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   const chiefLease = claimChiefLease({
     piSessionId: chiefId,
@@ -11552,43 +11562,47 @@ test("ordinary Lead receives Chief messages using its verified local repository 
     stderr: "",
     code: 0,
   });
-  const pi = fakeRepositoryChiefPi({
-    activeTools: ["read"],
-    persistMessages: true,
-    exec: (_command, args) => {
-      if (args[0] === "workspace" && args[1] === "get")
-        return respond({
-          workspace: { workspace_id: args[2], worktree: null },
-        });
-      if (args[0] === "worktree" && args[1] === "list") {
-        const workspaceIndex = args.indexOf("--workspace");
-        const staleWorkspace = workspaceIndex >= 0 && args[workspaceIndex + 1] === workspaceId;
-        return respond({
-          source: {
-            source_workspace_id: staleWorkspace ? "repository-a" : workspaceId,
-            repo_key: staleWorkspace ? "/inherited/repository-a/.git" : "/tmp",
-            repo_name: staleWorkspace ? "repository-a" : "project-b",
-          },
-          worktrees: staleWorkspace ? [] : [{ open_workspace_id: workspaceId }],
-        });
-      }
-      if (isAgentList(args)) return respond({ agents: [chiefAgent, leadAgent] });
-      if (args[0] === "agent" && args[1] === "get")
-        return respond({
-          agent: args[2] === chiefAgent.pane_id ? chiefAgent : leadAgent,
-        });
-      if (isApiSnapshot(args))
-        return respond({
-          snapshot: {
-            agents: [chiefAgent, leadAgent],
-            panes: [],
-            workspaces: [],
-          },
-        });
-      return respond({});
+  const pi = fakeRepositoryChiefPi(
+    {
+      activeTools: ["read"],
+      persistMessages: true,
+      exec: (_command, args) => {
+        if (args[0] === "workspace" && args[1] === "get")
+          return respond({
+            workspace: { workspace_id: args[2], worktree: null },
+          });
+        if (args[0] === "worktree" && args[1] === "list") {
+          const workspaceIndex = args.indexOf("--workspace");
+          const staleWorkspace = workspaceIndex >= 0 && args[workspaceIndex + 1] === workspaceId;
+          return respond({
+            source: {
+              source_workspace_id: staleWorkspace ? "repository-a" : workspaceId,
+              repo_key: staleWorkspace ? "/inherited/repository-a/.git" : fixtureCheckout,
+              repo_name: staleWorkspace ? "repository-a" : "project-b",
+            },
+            worktrees: staleWorkspace ? [] : [{ open_workspace_id: workspaceId }],
+          });
+        }
+        if (isAgentList(args)) return respond({ agents: [chiefAgent, leadAgent] });
+        if (args[0] === "agent" && args[1] === "get")
+          return respond({
+            agent: args[2] === chiefAgent.pane_id ? chiefAgent : leadAgent,
+          });
+        if (isApiSnapshot(args))
+          return respond({
+            snapshot: {
+              agents: [chiefAgent, leadAgent],
+              panes: [],
+              workspaces: [],
+            },
+          });
+        return respond({});
+      },
     },
-  });
+    fixtureCheckout,
+  );
   const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   context.sessionManager.getSessionId = () => leadSession;
   context.isIdle = () => true;
   registerExtension!(pi.pi as never);
@@ -11643,8 +11657,8 @@ test("Manager-to-ordinary-Lead inbox rechecks authority before importing result 
     paneId: managerPane,
     tabId: managerTab,
     workspaceId: WORKSPACE,
-    repoKey: "/tmp",
-    canonicalRepoKey: realFs.realpathSync.native("/tmp"),
+    repoKey: fixtureCheckout,
+    canonicalRepoKey: fixtureCheckout,
   });
   writeLeadCoordinationState(supervisionRuntime(), {
     version: 1,
@@ -11676,7 +11690,7 @@ test("Manager-to-ordinary-Lead inbox rechecks authority before importing result 
     workspace_id: WORKSPACE,
     pane_id: managerPane,
     tab_id: managerTab,
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   const leadAgent = {
     agent_session: {
@@ -11688,46 +11702,50 @@ test("Manager-to-ordinary-Lead inbox rechecks authority before importing result 
     workspace_id: WORKSPACE,
     pane_id: "ordinary-lead-pane",
     tab_id: "ordinary-lead-tab",
-    cwd: "/tmp",
+    cwd: fixtureCheckout,
   };
   const respond = (result: unknown) => ({
     stdout: JSON.stringify({ id: AGENT_ID, result }),
     stderr: "",
     code: 0,
   });
-  const pi = fakeRepositoryChiefPi({
-    activeTools: ["read"],
-    exec: (_command, args) => {
-      if (args[0] === "workspace" && args[1] === "get")
-        return respond({
-          workspace: {
-            worktree: { repo_key: "/tmp", is_linked_worktree: false },
-          },
-        });
-      if (args[0] === "worktree" && args[1] === "list")
-        return respond({
-          source: {
-            source_workspace_id: WORKSPACE,
-            repo_key: "/tmp",
-            repo_name: "project",
-            source_checkout_path: "/tmp/project-root",
-          },
-          worktrees: [{ open_workspace_id: WORKSPACE }],
-        });
-      if (isAgentList(args)) return respond({ agents: [managerAgent, leadAgent] });
-      if (args[0] === "agent" && args[1] === "get") return respond({ agent: managerAgent });
-      if (isApiSnapshot(args))
-        return respond({
-          snapshot: {
-            agents: [managerAgent, leadAgent],
-            panes: [],
-            workspaces: [],
-          },
-        });
-      return respond({});
+  const pi = fakeRepositoryChiefPi(
+    {
+      activeTools: ["read"],
+      exec: (_command, args) => {
+        if (args[0] === "workspace" && args[1] === "get")
+          return respond({
+            workspace: {
+              worktree: { repo_key: fixtureCheckout, is_linked_worktree: false },
+            },
+          });
+        if (args[0] === "worktree" && args[1] === "list")
+          return respond({
+            source: {
+              source_workspace_id: WORKSPACE,
+              repo_key: fixtureCheckout,
+              repo_name: "project",
+              source_checkout_path: "/tmp/project-root",
+            },
+            worktrees: [{ open_workspace_id: WORKSPACE }],
+          });
+        if (isAgentList(args)) return respond({ agents: [managerAgent, leadAgent] });
+        if (args[0] === "agent" && args[1] === "get") return respond({ agent: managerAgent });
+        if (isApiSnapshot(args))
+          return respond({
+            snapshot: {
+              agents: [managerAgent, leadAgent],
+              panes: [],
+              workspaces: [],
+            },
+          });
+        return respond({});
+      },
     },
-  });
+    fixtureCheckout,
+  );
   const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   context.sessionManager.getSessionId = () => leadSession;
   registerExtension!(pi.pi as never);
   try {
@@ -13256,7 +13274,7 @@ test("Chief accepts a recorded Manager sender independently of source workspace"
         return respond({
           source: {
             source_workspace_id: "other-workspace",
-            repo_key: "/tmp",
+            repo_key: fixtureCheckout,
             repo_name: "project",
           },
           worktrees: [{ open_workspace_id: sender.workspace_id }],
@@ -13265,6 +13283,7 @@ test("Chief accepts a recorded Manager sender independently of source workspace"
     },
   });
   const context = fakeContext(pi.entries) as any;
+  context.cwd = fixtureCheckout;
   context.mode = "rpc";
   registerExtension!(pi.pi as never);
   const lease = claimManagerLease({
@@ -13273,10 +13292,10 @@ test("Chief accepts a recorded Manager sender independently of source workspace"
     paneId: sender.pane_id,
     tabId: sender.tab_id,
     workspaceId: sender.workspace_id,
-    repoKey: "/tmp",
-    canonicalRepoKey: realFs.realpathSync.native("/tmp"),
+    repoKey: fixtureCheckout,
+    canonicalRepoKey: fixtureCheckout,
   });
-  const selectedDescriptorPath = managerDescriptorPath(realFs.realpathSync.native("/tmp"));
+  const selectedDescriptorPath = managerDescriptorPath(fixtureCheckout);
   const unrelatedMalformedPath = managerDescriptorPath(
     join(tmpdir(), "unrelated-malformed-manager"),
   );
@@ -17558,6 +17577,7 @@ test("persisted chief collision is suspended and has no lead authority", async (
     });
     registerExtension!(pi.pi as never);
     const context = fakeContext(entries) as any;
+    context.cwd = fixtureCheckout;
     writeAgentState(ownedMailbox, {
       ...managedState("suspended-chief-owned-agent"),
       ownerSessionId: context.sessionManager.getSessionId(),
@@ -17614,7 +17634,11 @@ test("persisted chief collision is suspended and has no lead authority", async (
       "internal_failure",
       "the allowed assignment reaches Herdr; the fixture stops at tab creation",
     );
-    assert.equal(restoredAssignment.details.error.operation, "herdr tab create");
+    assert.equal(
+      restoredAssignment.details.error.operation,
+      "herdr tab create",
+      restoredAssignment.details.error.message,
+    );
     assert.ok(
       pi.calls.some((args) => args[0] === "tab" && args[1] === "create"),
       "agents: [scout] allows the fresh assignment past authorization",
@@ -18783,6 +18807,7 @@ test("Definitions Details snapshots effective append and replace instructions", 
     const initialEntryCount = pi.entries.length;
     const command = pi.commandOptions.get("herdsman-definitions");
     const context = fakeContext() as any;
+    context.cwd = fixtureCheckout;
     context.hasUI = true;
     context.mode = "tui";
     const notices: string[] = [];
@@ -18855,7 +18880,7 @@ test("Definitions Details snapshots effective append and replace instructions", 
       );
     });
     assert.equal(appendedResult.error, undefined);
-    assert.ok(appendedResult.entry);
+    assert.ok(appendedResult.entry, appendedResult.notices.join("; "));
     assert.equal(appendedResult.customCalls, 3);
     assert.equal(appendedResult.entry.data.definitions[0].name, "scout");
     assert.match(
@@ -20850,94 +20875,98 @@ for (const role of ["chief", "manager"] as const)
       identityStarted = resolve;
     });
     const executor = agentControllerExecutor(child);
-    const pi = (role === "manager" ? fakeRepositoryChiefPi : fakeChiefPi)({
-      activeTools: ["agent", "chief", "read"],
-      exec: async (command, args, options) => {
-        if (
-          role === "manager" &&
-          command === "herdr" &&
-          args[0] === "workspace" &&
-          args[1] === "get"
-        )
-          return {
-            stdout: JSON.stringify({
-              id: AGENT_ID,
-              result: { workspace: { worktree: null } },
-            }),
-            stderr: "",
-            code: 0,
-          };
-        if (
-          role === "manager" &&
-          command === "herdr" &&
-          args[0] === "worktree" &&
-          args[1] === "list"
-        )
-          return {
-            stdout: JSON.stringify({
-              id: AGENT_ID,
-              result: {
-                source: {
-                  source_workspace_id: WORKSPACE,
-                  repo_key: "/tmp",
-                  repo_name: "project",
+    const pi = (role === "manager" ? fakeRepositoryChiefPi : fakeChiefPi)(
+      {
+        activeTools: ["agent", "chief", "read"],
+        exec: async (command, args, options) => {
+          if (
+            role === "manager" &&
+            command === "herdr" &&
+            args[0] === "workspace" &&
+            args[1] === "get"
+          )
+            return {
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: { workspace: { worktree: null } },
+              }),
+              stderr: "",
+              code: 0,
+            };
+          if (
+            role === "manager" &&
+            command === "herdr" &&
+            args[0] === "worktree" &&
+            args[1] === "list"
+          )
+            return {
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: {
+                  source: {
+                    source_workspace_id: WORKSPACE,
+                    repo_key: fixtureCheckout,
+                    repo_name: "project",
+                  },
+                  worktrees: [],
                 },
-                worktrees: [],
-              },
-            }),
-            stderr: "",
-            code: 0,
-          };
-        if (role === "manager" && command === "herdr" && isAgentList(args))
-          return {
-            stdout: JSON.stringify({
-              id: AGENT_ID,
-              result: {
-                agents: [managerAgentIdentity(), agentFromState(child)],
-              },
-            }),
-            stderr: "",
-            code: 0,
-          };
-        if (
-          role === "manager" &&
-          command === "herdr" &&
-          args[0] === "agent" &&
-          args[1] === "get" &&
-          args[2] === process.env.HERDR_PANE_ID
-        )
-          return {
-            stdout: JSON.stringify({
-              id: AGENT_ID,
-              result: { agent: managerAgentIdentity() },
-            }),
-            stderr: "",
-            code: 0,
-          };
-        if (command === "herdr" && args[0] === "agent" && args[1] === "focus") {
-          focused.push(args[2]!);
-          return { stdout: "{}", stderr: "", code: 0 };
-        }
-        if (command === "herdr" && args[0] === "agent" && args[1] === "get") {
-          if (deferIdentity) {
-            deferIdentity = false;
-            identityStarted();
-            await new Promise<void>((resolve) => {
-              releaseIdentity = resolve;
-            });
+              }),
+              stderr: "",
+              code: 0,
+            };
+          if (role === "manager" && command === "herdr" && isAgentList(args))
+            return {
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: {
+                  agents: [managerAgentIdentity(), agentFromState(child)],
+                },
+              }),
+              stderr: "",
+              code: 0,
+            };
+          if (
+            role === "manager" &&
+            command === "herdr" &&
+            args[0] === "agent" &&
+            args[1] === "get" &&
+            args[2] === process.env.HERDR_PANE_ID
+          )
+            return {
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: { agent: managerAgentIdentity() },
+              }),
+              stderr: "",
+              code: 0,
+            };
+          if (command === "herdr" && args[0] === "agent" && args[1] === "focus") {
+            focused.push(args[2]!);
+            return { stdout: "{}", stderr: "", code: 0 };
           }
-          const agent = agentFromState(child) as any;
-          if (replaceIdentity) agent.agent_session.value = "replacement-session";
-          return {
-            stdout: JSON.stringify({ id: AGENT_ID, result: { agent } }),
-            stderr: "",
-            code: 0,
-          };
-        }
-        return executor(command, args, options);
+          if (command === "herdr" && args[0] === "agent" && args[1] === "get") {
+            if (deferIdentity) {
+              deferIdentity = false;
+              identityStarted();
+              await new Promise<void>((resolve) => {
+                releaseIdentity = resolve;
+              });
+            }
+            const agent = agentFromState(child) as any;
+            if (replaceIdentity) agent.agent_session.value = "replacement-session";
+            return {
+              stdout: JSON.stringify({ id: AGENT_ID, result: { agent } }),
+              stderr: "",
+              code: 0,
+            };
+          }
+          return executor(command, args, options);
+        },
       },
-    });
+      fixtureCheckout,
+    );
     const ctx = fakeContext(pi.entries) as any;
+    if (role === "manager") ctx.cwd = fixtureCheckout;
     ctx.mode = "tui";
     ctx.hasUI = true;
     let widget: any;
