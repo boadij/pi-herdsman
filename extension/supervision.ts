@@ -3375,7 +3375,6 @@ export function claimManagerLease(
     runtime,
     release: () => {
       if (released || !managerReleasePathIsSafe(home, uid)) return;
-      released = true;
       try {
         const current = readManagerDescriptorAtPath(path, runtime, identity.canonicalRepoKey);
         if (current?.live && sameManagerDescriptor(current.descriptor, descriptor)) {
@@ -3386,6 +3385,7 @@ export function claimManagerLease(
         /* A replaced or malformed descriptor is not ours to remove. */
       } finally {
         lease.release();
+        released = true;
       }
     },
   };

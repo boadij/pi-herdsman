@@ -3781,6 +3781,7 @@ test("Manager locks refuse unsafe retained metadata without changing evidence", 
           const [owner] = readdirSync(lock);
           const ownerPath = join(lock, owner!);
           const original = readFileSync(ownerPath);
+          const originalDescriptor = startup ? undefined : readFileSync(descriptor);
           const exposed = writableDirectory ? lock : ownerPath;
           const unsafeMode = writableDirectory ? 0o775 : 0o666;
           const verifyError = (error: Error) => {
@@ -3803,16 +3804,14 @@ test("Manager locks refuse unsafe retained metadata without changing evidence", 
             assert.deepEqual(readdirSync(lock), [owner]);
             assert.deepEqual(readFileSync(ownerPath), original);
             assert.equal(statSync(exposed).mode & 0o777, unsafeMode);
+            if (originalDescriptor) assert.deepEqual(readFileSync(descriptor), originalDescriptor);
           } finally {
             chmodSync(exposed, writableDirectory ? 0o700 : 0o600);
             chmodSync(lock, 0o700);
-            if (startup) lease.release();
-            else {
-              // Manager release is one-shot even when native release refuses unsafe evidence.
-              rmSync(lock, { recursive: true });
-              rmSync(descriptor, { force: true });
-            }
+            lease.release();
           }
+          assert.equal(existsSync(lock), false);
+          if (!startup) assert.equal(existsSync(descriptor), false);
         },
       );
     }
