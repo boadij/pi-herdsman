@@ -5374,36 +5374,50 @@ test("health scanner alerts true runtime blocking", async () => {
   resetAgentMailbox(mailbox);
 });
 
-test("settling alone does not trigger generic health attention", async () => {
+test("settling with ambiguous physical identity does not trigger generic health attention", async () => {
   setLeadEnvironment();
   const label = "settling-health-agent";
   const identity = recoveryIdentity(label);
   const mailbox = agentMailboxPath(WORKSPACE, label);
-  writeAgentState(mailbox, {
+  const state = {
     ...managedState(label, REQUEST_ID, identity),
-    lastActivityAt: Date.now() - 11 * 60_000,
+    activeRequestId: undefined,
+    completedRequestId: REQUEST_ID,
+  };
+  writeAgentState(mailbox, state);
+  writeResult(mailbox, {
+    version: 5,
+    runId: state.runId,
+    requestId: REQUEST_ID,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: state.agentLabel,
+    paneId: state.paneId,
+    status: "completed",
+    text: "durable result pending delivery",
+    completedAt: Date.now(),
   });
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      DEFAULT_PI_SESSION_ID,
-      undefined,
-      DEFAULT_PI_SESSION_ID,
-      identity,
-      true,
-      "settling",
-    ),
+    exec: leadExec(label, "working", DEFAULT_PI_SESSION_ID, undefined, DEFAULT_PI_SESSION_ID, {
+      ...identity,
+      paneId: "different-pane",
+    }),
   });
   registerExtension!(pi.pi as never);
-  await pi.events.get("session_start")![0](undefined, fakeContext());
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(
-    pi.sent.some((message: any) => message.customType === "pi-herdsman-agent-attention"),
-    false,
-  );
-  pi.events.get("session_shutdown")?.[0]();
-  resetAgentMailbox(mailbox);
+  try {
+    await pi.events.get("session_start")![0](undefined, fakeContext());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(readResult(mailbox, REQUEST_ID), "the durable result is still pending");
+    assert.deepEqual(
+      pi.sent
+        .filter((message: any) => message.customType === "pi-herdsman-agent-attention")
+        .map((message: any) => message.details.reason),
+      [],
+    );
+  } finally {
+    pi.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(mailbox);
+  }
 });
 
 test("health attention stays idle-only and does not queue resolved stale work", async (t) => {

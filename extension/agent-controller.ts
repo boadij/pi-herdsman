@@ -10947,7 +10947,20 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (
         !latest ||
         latest.state.ownerSessionId !== ownerSessionId ||
+        latest.state.activeRequestId !== item.state.activeRequestId ||
         !item.stillEligible(latest, finalView)
+      )
+        return false;
+      if (
+        item.condition !== "result_error" &&
+        item.condition !== "handoff" &&
+        latest.listed.state === "settling"
+      )
+        return false;
+      if (
+        item.condition !== "interrupt" &&
+        latest.interruptRecovery &&
+        latest.presence.kind === "live"
       )
         return false;
       switch (item.condition) {
@@ -10959,7 +10972,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           );
         case "interrupt":
           return (
-            latest.state.activeRequestId === item.state.activeRequestId &&
             latest.interruptRecovery?.overdue === true &&
             latest.interruptRecovery.request_id === item.recovery?.request_id &&
             latest.interruptRecovery.phase === item.recovery.phase &&
