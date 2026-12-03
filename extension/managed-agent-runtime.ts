@@ -1,3 +1,4 @@
+import { traceAttention } from "./attention-diagnostics.ts";
 import { isAbsolute, join, resolve } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import type {
@@ -2659,6 +2660,11 @@ export function registerManagedAgentSettlementHandlers(
         interruptRetryTimer = setInterval(() => advanceInterrupt(live, ctx), 250);
       return;
     }
+    traceAttention(live.assignment, {
+      event: "interrupt",
+      outcome: live.phase === "continued" ? "continuation_persisted" : "settlement_persisted",
+      attemptId: marker.requestId,
+    });
     stopInterruptRetry();
     if (
       live.phase === "continued" ||
@@ -2674,7 +2680,17 @@ export function registerManagedAgentSettlementHandlers(
     execution.latest = "";
     try {
       pi.sendUserMessage(live.text);
+      traceAttention(live.assignment, {
+        event: "interrupt",
+        outcome: "dispatch_return",
+        attemptId: marker.requestId,
+      });
     } catch (error) {
+      traceAttention(live.assignment, {
+        event: "interrupt",
+        outcome: "dispatch_throw",
+        attemptId: marker.requestId,
+      });
       options.appendStateError(ctx, error);
     }
   };
@@ -2691,6 +2707,11 @@ export function registerManagedAgentSettlementHandlers(
       return;
     live.phase = "continued";
     live.continuationRun = execution.runSequence;
+    traceAttention(live.assignment, {
+      event: "interrupt",
+      outcome: "continued",
+      attemptId: live.marker.requestId,
+    });
     advanceInterrupt(live, ctx);
   });
   pi.on("agent_settled", async (event: { aborted: boolean }, ctx: ExtensionContext) => {
@@ -2712,6 +2733,11 @@ export function registerManagedAgentSettlementHandlers(
     if (originalSettled && live.phase === "aborting" && event.aborted) {
       live.phase = "settled";
       live.settledAt = Math.max(Date.now(), live.marker.acceptedAt);
+      traceAttention(live.assignment, {
+        event: "interrupt",
+        outcome: "settled",
+        attemptId: live.marker.requestId,
+      });
       advanceInterrupt(live, ctx);
       return;
     }
@@ -3146,6 +3172,13 @@ export function registerManagedAgentRuntime(
         if (obsolete) return undefined;
         return { ...current, activityPhase: phase, lastActivityAt: now, updatedAt: Date.now() };
       });
+      if (!obsolete)
+        traceAttention(state, {
+          event: "activity",
+          outcome: published ? "published" : "failed",
+          activityAt: now,
+          assistant: phase === "assistant",
+        });
       if (published || obsolete || !remaining) return;
       activityRetry = setTimeout(() => {
         activityRetry = undefined;
@@ -3506,6 +3539,11 @@ export function registerManagedAgentRuntime(
         };
       });
       if (!next?.pendingInterrupt) return;
+      traceAttention(next, {
+        event: "interrupt",
+        outcome: "accepted",
+        attemptId: request.requestId,
+      });
       execution.interrupt = {
         marker: next.pendingInterrupt,
         assignment: next,
@@ -3519,6 +3557,11 @@ export function registerManagedAgentRuntime(
       try {
         ctx.abort();
       } catch (error) {
+        traceAttention(next, {
+          event: "interrupt",
+          outcome: "abort_threw",
+          attemptId: request.requestId,
+        });
         if (execution.interrupt?.phase === "aborting") execution.interrupt.phase = "abort_failed";
         options.appendError(ctx, "pi_herdsman_state_error", error);
       } finally {

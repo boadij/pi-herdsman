@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type {
@@ -10,7 +10,7 @@ import type {
   ResultRecord,
 } from "./mailbox.ts";
 import { claimProcessLock } from "./lock.ts";
-import { resultPath, resultRef } from "./storage.ts";
+import { herdsmanDataRoot, resultPath, resultRef } from "./storage.ts";
 import support, {
   CHILD_SESSION_ID,
   DEFAULT_PI_SESSION_ID,
@@ -4811,6 +4811,10 @@ test("busy owner observes direct and nested interruption recovery but only deliv
 
 test("stale scanner starts immediately, reschedules, deduplicates, and retries failed publication", async (t) => {
   setLeadEnvironment();
+  t.mock.property(process, "env", {
+    ...process.env,
+    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
+  });
   const label = "scanner-agent";
   const mailbox = agentMailboxPath(WORKSPACE, label);
   let now = Date.now();
@@ -4823,6 +4827,7 @@ test("stale scanner starts immediately, reschedules, deduplicates, and retries f
     activityPhase: "assistant",
   });
   let attempts = 0;
+  let firstReceipt: unknown;
   const baseExec = leadExec(label, "working", DEFAULT_PI_SESSION_ID);
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -4837,7 +4842,8 @@ test("stale scanner starts immediately, reschedules, deduplicates, and retries f
     sendMessage: (message) => {
       attempts++;
       if (attempts === 1) throw new Error("transient");
-      branch.push(healthReceipt(message));
+      if (attempts === 2) firstReceipt = healthReceipt(message);
+      else branch.push(healthReceipt(message));
     },
   });
   const latestReminderMs = () => {
@@ -4868,6 +4874,73 @@ test("stale scanner starts immediately, reschedules, deduplicates, and retries f
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(attempts, 2, "a successfully retried advisory waits for its reminder");
+  const directory = join(herdsmanDataRoot(), "attention-traces");
+  const [file] = readdirSync(directory);
+  assert.ok(file);
+  const trace = readFileSync(join(directory, file), "utf8");
+  const parseTrace = (text: string) =>
+    text
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const events = parseTrace(trace);
+  assert.deepEqual(
+    events
+      .filter(({ event }) => event === "attention_send")
+      .map(({ outcome, retry }) => [outcome, retry]),
+    [
+      ["start", false],
+      ["throw", false],
+      ["start", true],
+      ["return", true],
+    ],
+  );
+  assert.ok(
+    events.some(
+      ({ event, outcome, activityAt }) =>
+        event === "scan" && outcome === "eligible" && activityAt === staleAt,
+    ),
+  );
+  const receipt = events.find(({ event }) => event === "attention_receipt");
+  assert.equal(receipt?.outcome, "missing");
+  assert.equal(receipt?.triggerReceived, false);
+  t.mock.timers.tick(30_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(
+    parseTrace(readFileSync(join(directory, file), "utf8")).filter(
+      ({ event, outcome }) => event === "attention_receipt" && outcome === "missing",
+    ).length,
+    1,
+  );
+  branch.push(firstReceipt);
+  t.mock.timers.tick(30_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const received = parseTrace(readFileSync(join(directory, file), "utf8")).find(
+    ({ event, outcome }) => event === "attention_receipt" && outcome === "received",
+  );
+  assert.equal(received?.attemptId, receipt?.attemptId);
+  assert.equal(received?.triggerReceived, true);
+  for (const item of [
+    receipt,
+    received,
+    ...events.filter(({ event }) => event === "attention_send"),
+  ]) {
+    assert.equal(item?.condition, "stale");
+    assert.equal(item?.activityAt, staleAt);
+    assert.equal(item?.activityPhase, "assistant");
+    const nativeEpisode = (pi.sent.at(-1) as { details: { attentionEpisode: string } }).details
+      .attentionEpisode;
+    assert.equal(
+      nativeEpisode,
+      [item?.condition, item?.assignmentId, item?.activityAt, item?.activityPhase].join(":"),
+    );
+  }
+  assert.equal(
+    receipt?.attemptId,
+    events.find(({ event }) => event === "attention_send")?.attemptId,
+  );
+  assert.equal(receipt?.assignmentId, REQUEST_ID);
+  assert.doesNotMatch(trace, /transient|scanner-agent/);
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(attempts, 2, "a successful episode waits for its reminder");
@@ -5461,8 +5534,93 @@ test("stale working parents remain visible while waiting parents project blocked
   }
 });
 
-test("health scanner alerts true runtime blocking", async () => {
+test("mixed stale batch traces the non-stale trigger and its retry", async (t) => {
   setLeadEnvironment();
+  t.mock.property(process, "env", {
+    ...process.env,
+    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stale = {
+    ...managedState("a-stale-advisory", REQUEST_ID, recoveryIdentity("a-stale-advisory")),
+    lastActivityAt: Date.now() - 11 * 60_000,
+  };
+  const blocker = {
+    ...managedState("z-blocked-trigger", randomUUID(), recoveryIdentity("z-blocked-trigger")),
+    piSessionId: CHILD_SESSION_ID,
+    runId: randomUUID(),
+  };
+  const states = [stale, blocker];
+  for (const state of states) writeAgentState(agentMailboxPath(WORKSPACE, state.agentLabel), state);
+  const branch: unknown[] = [];
+  const calls: { customType: string; details: { attentionAttemptId: string } }[] = [];
+  const baseExec = agentControllerExecutor(stale, [blocker]);
+  const pi = fakePi({
+    exec: (command, args, options) => {
+      const answer = baseExec(command, args, options);
+      if (command !== "herdr" || !isApiSnapshot(args)) return answer;
+      const payload = JSON.parse(answer.stdout);
+      const { agents, panes } = payload.result.snapshot;
+      agents[1].agent_status = "blocked";
+      panes[1].agent_status = "blocked";
+      return { ...answer, stdout: JSON.stringify(payload) };
+    },
+    sendMessage: (value) => {
+      const message = value as (typeof calls)[number];
+      calls.push(message);
+      if (message.customType !== "pi-herdsman-agent-stale") throw new Error("trigger failed");
+      branch.push(healthReceipt(message));
+    },
+  });
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
+  });
+  registerExtension!(pi.pi as never);
+  await pi.events.get("session_start")![0](undefined, fakeContext(branch));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(
+    calls.map(({ customType }) => customType),
+    ["pi-herdsman-agent-stale", "pi-herdsman-agent-attention", "pi-herdsman-agent-attention"],
+  );
+  const staleAttemptId = calls[0]!.details.attentionAttemptId;
+  const triggerAttemptId = calls[1]!.details.attentionAttemptId;
+  assert.equal(calls[2]!.details.attentionAttemptId, triggerAttemptId);
+  t.mock.timers.tick(30_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const directory = join(herdsmanDataRoot(), "attention-traces");
+  const [file] = readdirSync(directory);
+  assert.ok(file);
+  const trace = readFileSync(join(directory, file), "utf8");
+  const records = trace
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const trigger = records.filter(({ attemptId }) => attemptId === triggerAttemptId);
+  assert.deepEqual(
+    trigger.map(({ event, condition, outcome, retry }) => [event, condition, outcome, retry]),
+    [
+      ["attention_send", "batch_trigger", "start", false],
+      ["attention_send", "batch_trigger", "throw", false],
+      ["attention_send", "batch_trigger", "start", true],
+      ["attention_send", "batch_trigger", "throw", true],
+    ],
+  );
+  const advisory = records.find(
+    ({ event, attemptId }) => event === "attention_receipt" && attemptId === staleAttemptId,
+  );
+  assert.equal(advisory?.outcome, "received");
+  assert.equal(advisory?.triggerReceived, false);
+  assert.equal(advisory?.triggerAttemptId, triggerAttemptId);
+  assert.doesNotMatch(trace, /trigger failed/);
+});
+
+test("health scanner alerts true runtime blocking", async (t) => {
+  setLeadEnvironment();
+  t.mock.property(process, "env", {
+    ...process.env,
+    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
+  });
   const label = "runtime-blocked";
   const state = {
     ...managedState(label, REQUEST_ID, recoveryIdentity(label)),
@@ -5493,6 +5651,15 @@ test("health scanner alerts true runtime blocking", async () => {
   assert.equal(sent[0].customType, "pi-herdsman-agent-attention");
   assert.equal(sent[0].details.reason, "blocked");
   assert.match(sent[0].content, /no Herdsman await_owner question exists/);
+  const directory = join(herdsmanDataRoot(), "attention-traces");
+  const [file] = readdirSync(directory);
+  assert.ok(file);
+  const records = readFileSync(join(directory, file), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.ok(records.some(({ outcome }) => outcome === "competing_attention"));
+  assert.ok(!records.some(({ attemptId }) => attemptId === sent[0].details.attentionAttemptId));
   pi.events.get("session_shutdown")?.[0]();
   resetAgentMailbox(mailbox);
 });
@@ -7202,6 +7369,10 @@ test("cascade revalidates a live descendant mailbox before closing it", async ()
 
 test("stale scanner keeps one inventory in flight and deduplicates observation failures", async (t) => {
   setLeadEnvironment();
+  t.mock.property(process, "env", {
+    ...process.env,
+    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
+  });
   const state = {
     ...managedState("pending-inventory", REQUEST_ID),
     lastActivityAt: Date.now(),
@@ -7286,6 +7457,45 @@ test("stale scanner keeps one inventory in flight and deduplicates observation f
   rejectInventory = true;
   await scan();
   assert.equal(failures().length, 2, "a successful observation resets deduplication");
+  rejectInventory = false;
+  writeFileSync(join(mailbox, "state.json"), "not readable as state");
+  await scan();
+  resetAgentMailbox(mailbox);
+  await scan();
+  const directory = join(herdsmanDataRoot(), "attention-traces");
+  const [file] = readdirSync(directory);
+  assert.ok(file);
+  const trace = readFileSync(join(directory, file), "utf8");
+  const events = trace
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const paired = (entry: { scanId: number }) =>
+    events.some(
+      ({ event, outcome, scanId }) =>
+        event === "scan_run" && outcome === "start" && scanId === entry.scanId,
+    );
+  const errors = events.filter(
+    ({ event, outcome }) => event === "scan_run" && outcome === "inventory_error",
+  );
+  assert.equal(errors.length, 3);
+  assert.ok(errors.every(paired));
+  for (const outcome of ["no_owned_active_target", "mailbox_issues"])
+    assert.ok(
+      events.some(
+        (entry) => entry.event === "scan_run" && entry.outcome === outcome && paired(entry),
+      ),
+    );
+  assert.ok(
+    events.some(
+      (entry) =>
+        entry.event === "scan" &&
+        entry.outcome === "not_stale" &&
+        entry.runId === state.runId &&
+        paired(entry),
+    ),
+  );
+  assert.doesNotMatch(trace, /inventory unavailable|pending-inventory|not readable as state/);
   pi.events.get("session_shutdown")?.[0]();
 });
 

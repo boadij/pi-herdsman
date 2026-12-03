@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -1737,6 +1737,10 @@ test("managed interrupt continues the same assignment after abort settlement", a
   const assignmentRequestId = REQUEST_ID;
   const initial = managedState("interrupt-agent", assignmentRequestId);
   writeAgentState(mailbox, initial);
+  t.mock.property(process, "env", {
+    ...process.env,
+    PI_HERDSMAN_ATTENTION_TRACE_OWNER: initial.ownerSessionId,
+  });
   let aborted = 0;
   let editorText = "manual unsent draft";
   const agent = fakePi();
@@ -1949,6 +1953,30 @@ test("managed interrupt continues the same assignment after abort settlement", a
     assert.equal(readRequest(mailbox, interrupt.requestId), undefined);
     assert.equal(readAgentState(mailbox)?.pendingInterrupt, undefined);
     assert.equal(agent.sentUserCalls.length, 1);
+    const directory = join(herdsmanDataRoot(), "attention-traces");
+    const [file] = readdirSync(directory);
+    assert.ok(file);
+    const trace = readFileSync(join(directory, file), "utf8");
+    const events = trace
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const boundaries = events.filter(({ event }) => event === "interrupt");
+    assert.deepEqual(
+      boundaries.map(({ outcome }) => outcome),
+      ["accepted", "settled", "settlement_persisted", "dispatch_return", "continued"],
+    );
+    for (const boundary of boundaries) {
+      assert.equal(boundary.ownerSessionId, initial.ownerSessionId);
+      assert.equal(boundary.runId, initial.runId);
+      assert.equal(boundary.assignmentId, assignmentRequestId);
+      assert.equal(boundary.attemptId, interrupt.requestId);
+    }
+    assert.ok(events.some(({ event, outcome }) => event === "activity" && outcome === "published"));
+    assert.doesNotMatch(
+      trace,
+      /manual unsent draft|continue differently|completed after interrupt/,
+    );
 
     assert.equal(aborted, 1);
 
