@@ -1122,6 +1122,8 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
               } else if (readManagerRecoveryReference(runtime, canonicalRepoKey)) {
                 throw new Error("Manager recovery reference appeared before launch");
               }
+            },
+            beforeNativeLaunch: () => {
               if (!launchMayHaveStarted) {
                 // Herdr calls this immediately before it can request Pi startup.
                 writeLaunchGuard(guardPath, guard);
