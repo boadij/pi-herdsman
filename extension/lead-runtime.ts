@@ -206,7 +206,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
-import { ensureManagerGitRepository, requireNoLiveLegacyManager } from "./manager-git.ts";
+import { ensureManagerGitRepository } from "./manager-git.ts";
 
 import {
   createLeadCoordinationRuntime,
@@ -9989,7 +9989,6 @@ export async function resolveLeadControllerRole(
       repoKey: string;
       canonicalRepoKey: string;
     }>;
-    verifyNoLegacyManager(canonicalRepoKey: string, workspaceId: string): Promise<void>;
     claimManagerLease: typeof import("./supervision.ts").claimManagerLease;
     coordinationHealthy(): boolean;
     verifyManagerIdentity(
@@ -10034,7 +10033,6 @@ export async function resolveLeadControllerRole(
     return;
   deps.activationGuard(sessionId, "Manager");
   try {
-    await deps.verifyNoLegacyManager(scope.canonicalRepoKey, workspaceId);
     if (!deps.isCurrent() || ctx.sessionManager.getSessionId() !== sessionId) return;
     const lease = deps.claimManagerLease({
       build: deps.build,
@@ -11175,14 +11173,6 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     )
       throw new Error("Manager identity changed during activation");
     checkCurrent();
-    await requireNoLiveLegacyManager(
-      host.pi,
-      host.supervisionRuntime(),
-      scope.canonicalRepoKey,
-      workspaceId,
-      ctx.signal,
-    );
-    checkCurrent();
     return scope;
   };
   const establishManagerUnderAdmission = async (
@@ -11960,14 +11950,6 @@ Current role: ${actual}.`,
               });
             }
           },
-          verifyNoLegacyManager: (canonicalRepoKey, workspaceId) =>
-            requireNoLiveLegacyManager(
-              host.pi,
-              host.supervisionRuntime(),
-              canonicalRepoKey,
-              workspaceId,
-              ctx.signal,
-            ),
           claimManagerLease: (descriptor) => {
             if (recoveryIntent) {
               assertRecoveryIntent();

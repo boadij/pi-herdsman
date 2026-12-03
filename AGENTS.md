@@ -150,7 +150,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinators/`: Bundled Coordinator profiles in `leads/`, `managers/`, and `chief.md`.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
-- `extension/manager-git.ts`: Shared Manager Git bootstrap and checks for conflicting legacy Manager authority.
+- `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.
 - `extension/mailbox.ts`: Durable mailbox protocol and record persistence.

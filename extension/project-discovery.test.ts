@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -380,6 +380,13 @@ test("only exact persisted Manager sessions make closed projects recoverable", a
     piSessionFile,
   });
   const initial = readFileSync(piSessionFile);
+  const historicalManagers = join(dirname(runtime.managerRecovery), "managers");
+  const historicalGuard = join(
+    historicalManagers,
+    createHash("sha256").update(canonicalRepoKey).digest("hex") + ".json.unsettled",
+  );
+  mkdirSync(historicalManagers, { recursive: true });
+  writeFileSync(historicalGuard, "retained reservation");
   const discovery = await observe();
   assert.equal(discovery.complete, true);
   assert.deepEqual(discovery.projects, [
@@ -391,6 +398,7 @@ test("only exact persisted Manager sessions make closed projects recoverable", a
     },
   ]);
   assert.deepEqual(readFileSync(piSessionFile), initial);
+  assert.equal(readFileSync(historicalGuard, "utf8"), "retained reservation");
   assert.ok(!JSON.stringify(discovery).includes(piSessionFile));
 
   const inventory = { workspaces: [{ workspace_id: "unrelated" }], panes: [], agents: [] };

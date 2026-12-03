@@ -1530,8 +1530,6 @@ function socketPath(): string {
   return value;
 }
 
-const DEFAULT_HERDSMAN_ROOT_SEGMENTS = [".pi", "agent", "pi-herdsman"] as const;
-
 function assertManagerAuthorityDirectory(path: string, stat: Stats, uid: number): void {
   const label = `Manager authority directory "${path}"`;
   if (stat.isSymbolicLink())
@@ -2214,11 +2212,6 @@ export type ManagerDescriptorStatus = Readonly<{
   live: boolean;
 }>;
 
-type LegacyManagerDescriptor = Omit<
-  ManagerDescriptor,
-  "canonicalRepoKey" | "socketKey" | "profileKey"
->;
-
 function validCanonicalRepoKey(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -2258,7 +2251,9 @@ export function inspectManagerAuthorityRecord(
 }
 
 const MANAGER_AUTHORITY_SEGMENTS = [
-  ...DEFAULT_HERDSMAN_ROOT_SEGMENTS,
+  ".pi",
+  "agent",
+  "pi-herdsman",
   "account",
   "manager-authority-v1",
   "managers",
@@ -2267,17 +2262,6 @@ const MANAGER_AUTHORITY_SEGMENTS = [
 function resolveManagerAuthority(create: boolean) {
   const { home, uid } = managerAccountHome();
   const directory = join(home, ...MANAGER_AUTHORITY_SEGMENTS);
-  const oldParent = join(home, ".pi-herdsman");
-  const oldParentStat = inspectManagerAuthorityPath(oldParent);
-  if (oldParentStat) {
-    assertManagerAuthorityDirectory(oldParent, oldParentStat, uid);
-    const oldAuthority = join(oldParent, "manager-authority-v1");
-    if (inspectManagerAuthorityPath(oldAuthority))
-      throw new Error(
-        `Old Manager authority at "${oldAuthority}" blocks access to "${dirname(directory)}". Follow the offline transition in docs/guides/recovery.md before retrying.`,
-      );
-  }
-
   walkManagerAuthority(home, uid, create);
   return { home, uid, directory };
 }
@@ -2322,8 +2306,7 @@ export function managerDescriptorPath(canonicalRepoKey: string, create = false):
 }
 
 function managerReleasePathIsSafe(home: string, uid: number): boolean {
-  // Use the canonical home captured at acquisition, without re-resolving a
-  // redirect or applying the old-store gate to cleanup of an existing claim.
+  // Validate the canonical home captured at acquisition without following a redirect.
   const stat = inspectManagerAuthorityPath(home);
   if (!stat) return false;
   assertManagerAuthorityDirectory(home, stat, uid);
@@ -3022,29 +3005,6 @@ export function settleCoordinatorStartAttempt(
 }
 
 function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
-  if (!value || typeof value !== "object" || !Object.hasOwn(value, "socketKey")) return false;
-  const { socketKey, profileKey, ...descriptor } = value as ManagerDescriptor;
-  return (
-    validNativeIdentity(socketKey) &&
-    typeof profileKey === "string" &&
-    /^[0-9a-f]{64}$/.test(profileKey) &&
-    validRepositoryManagerDescriptor(descriptor)
-  );
-}
-
-function validRepositoryManagerDescriptor(
-  value: unknown,
-): value is Omit<ManagerDescriptor, "socketKey" | "profileKey"> {
-  if (!value || typeof value !== "object" || !Object.hasOwn(value, "canonicalRepoKey"))
-    return false;
-  const { canonicalRepoKey, ...descriptor } = value as Omit<
-    ManagerDescriptor,
-    "socketKey" | "profileKey"
-  >;
-  return validCanonicalRepoKey(canonicalRepoKey) && validLegacyManagerDescriptor(descriptor);
-}
-
-function validLegacyManagerDescriptor(value: unknown): value is LegacyManagerDescriptor {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   const keys = [
@@ -3056,6 +3016,9 @@ function validLegacyManagerDescriptor(value: unknown): value is LegacyManagerDes
     "tabId",
     "workspaceId",
     "repoKey",
+    "canonicalRepoKey",
+    "socketKey",
+    "profileKey",
     "createdAt",
   ];
   return (
@@ -3074,6 +3037,10 @@ function validLegacyManagerDescriptor(value: unknown): value is LegacyManagerDes
     validNativeIdentity(r.tabId) &&
     validNativeIdentity(r.workspaceId) &&
     validNativeIdentity(r.repoKey) &&
+    validCanonicalRepoKey(r.canonicalRepoKey) &&
+    validNativeIdentity(r.socketKey) &&
+    typeof r.profileKey === "string" &&
+    /^[0-9a-f]{64}$/.test(r.profileKey) &&
     Number.isInteger(r.createdAt) &&
     (r.createdAt as number) >= 0
   );
@@ -3204,94 +3171,6 @@ function managerDescriptorEntries(directory: string): string[] {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-}
-
-export function listLiveLegacyManagers(
-  runtime: SupervisionRuntime,
-  canonicalRepoKey: string,
-  workspaceId?: string,
-): Array<LegacyManagerDescriptor & { canonicalRepoKey?: string; localSocket: boolean }> {
-  // Only the selected and native default profiles are known to this process.
-  const defaultRuntimeRoot = join(
-    managerAccountHome().home,
-    ...DEFAULT_HERDSMAN_ROOT_SEGMENTS,
-    "runtime",
-  );
-  const profileRoots = new Set([dirname(dirname(runtime.root)), defaultRuntimeRoot]);
-  const socketRoots = [...profileRoots].flatMap((root) => {
-    const path = managerIdentityPath(
-      join(root, "manager-authority-v1", "managers"),
-      canonicalRepoKey,
-    );
-    const conflict = () =>
-      new Error(
-        "Unable to rule out legacy Manager authority; stop or reconcile the existing Manager before retrying",
-      );
-    if (lstatSync(`${path}.unsettled`, { throwIfNoEntry: false })) throw conflict();
-    for (const lock of [`${path}.lock`, `${path}.startup.lock`]) {
-      if (!lstatSync(lock, { throwIfNoEntry: false })) continue;
-      try {
-        if (!readManagerLockStatus(lock)?.live) continue;
-      } catch (error) {
-        throw new Error(conflict().message, { cause: error });
-      }
-      throw conflict();
-    }
-    const parent = join(root, "supervision-v2");
-    try {
-      return readdirSync(parent, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && /^[0-9a-f]{64}$/.test(entry.name))
-        .map((entry) => join(parent, entry.name));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
-  });
-  return socketRoots.flatMap((root) => {
-    const localSocket = root === runtime.root;
-    const directory = join(root, "managers");
-    const correlatedPaths = new Set([managerIdentityPath(directory, canonicalRepoKey)]);
-    if (localSocket && workspaceId !== undefined)
-      correlatedPaths.add(managerIdentityPath(directory, workspaceId));
-    const paths = new Set([
-      ...managerDescriptorEntries(directory).map((entry) => join(directory, entry)),
-      ...correlatedPaths,
-    ]);
-    return [...paths].flatMap((path) => {
-      const lockPath = `${path}.lock`;
-      try {
-        if (!lstatSync(lockPath, { throwIfNoEntry: false })) return [];
-        let live = true;
-        try {
-          live = readManagerLockStatus(lockPath)?.live ?? false;
-        } catch {
-          // An unreadable lock is uncertain. Still check a correlatable descriptor.
-        }
-        if (!live) return [];
-        if (statSync(path).size > CHIEF_DESCRIPTOR_MAX_BYTES)
-          throw new Error("Manager descriptor too large");
-        const candidate: unknown = JSON.parse(readFileSync(path, "utf8"));
-        if (
-          validRepositoryManagerDescriptor(candidate) &&
-          managerIdentityPath(directory, candidate.canonicalRepoKey) === path
-        )
-          return [{ ...candidate, localSocket }];
-        if (
-          validLegacyManagerDescriptor(candidate) &&
-          managerIdentityPath(directory, candidate.workspaceId) === path
-        )
-          return [{ ...candidate, localSocket }];
-        throw new Error("Invalid Manager descriptor");
-      } catch (error) {
-        if (correlatedPaths.has(path))
-          throw new Error(
-            "Unable to rule out legacy Manager authority; stop or restart the existing Manager",
-            { cause: error },
-          );
-        return [];
-      }
-    });
-  });
 }
 
 export function listManagerDescriptors(

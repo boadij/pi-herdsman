@@ -85,59 +85,6 @@ sandbox. Use standalone maintenance only with appropriate access; it does not
 expand the authority of an existing restricted role. If Pi itself cannot
 start, use Pi's own installation and recovery procedures first.
 
-## Offline Manager authority transition
-
-Manager authority is shared by all local Pi profiles and Herdr sockets under
-one OS account. Herdsman refuses to use the account store if the old authority
-subtree exists (even if empty) or its absence cannot be verified. Herdsman
-does not move the store on startup. If the old subtree is verifiably absent,
-there is nothing to transfer; a safe empty old parent alone is not a blocker.
-
-1. Resolve the canonical home of the actual OS account, not an overridden
-   shell `HOME`. Inspect the types, ownership, permissions, and contents of the
-   source and destination and their ancestors without following redirects:
-   - Source: `<OS account home>/.pi-herdsman/manager-authority-v1`
-   - Destination: `<OS account home>/.pi/agent/pi-herdsman/account/manager-authority-v1`
-2. Stop all Chief and Manager processes and outstanding launch execution
-   under that account, across every local profile and socket. Prevent older
-   builds from relaunching and ensure every participating profile will load the
-   new build before operations resume. Explain any remaining uncertainty about
-   writers and agree with the user how to keep affected operations inactive.
-   Idle sessions that cannot write during the transfer need not be closed.
-   User confirmation can help establish a maintenance window, but does not
-   make known competing writers safe. A durable reservation may remain
-   unsettled even when no execution is running; preserve it rather than
-   deleting it based on age.
-3. Require an absent destination and safe target ancestors. On POSIX, the
-   directories must be account-owned and not group- or other-writable; a mode
-   such as `0755` is acceptable. The store path must use real directories, not
-   symlinks or junctions. Reconcile unexpected or unsafe contents before
-   proceeding. Prefer a verified backup outside both active namespaces,
-   preserving the source inventory, file bytes, metadata and literal symlink
-   targets. Prepare any missing destination parents privately. A requested
-   transfer authorizes these ordinary precautions; if a backup is impractical,
-   explain the risk and offer a way to keep the original recoverable.
-4. While quiescent, prefer renaming the whole `manager-authority-v1` subtree
-   on the same filesystem. Do not overwrite or nest it in an existing
-   destination. Across filesystems, copy to a non-active staging path, verify
-   it, then publish to the absent destination. Verify the published store
-   before retiring the source. If verification or retirement is uncertain,
-   stop and preserve both copies; the old subtree blocks startup. Preserve
-   keys, launch origins, profile identities, locks, and `.unsettled` records unchanged.
-5. Confirm the destination matches the verified source, paths and permissions
-   are valid, and the old subtree is absent. If desired, remove the old
-   `.pi-herdsman` parent only with an empty-directory removal such as `rmdir`;
-   leave unrelated files alone. Restart only the intended build, verify the
-   loaded build in each participating profile, and resume exact sessions using
-   the existing recovery and launch reconciliation checks.
-
-If both stores exist or a transition was interrupted, inspect and reconcile
-the evidence before continuing. Do not automatically merge or overwrite either
-store. Downgrading across this storage boundary requires a reverse offline
-transition with all writers stopped and evidence verified
-against the older build's contract. The guard cannot prevent an older binary
-from recreating the old store later; mixed-version operation is unsupported.
-
 ## Coordinator is missing
 
 An eligible Lead or Manager can appear in its supervisor's overview before

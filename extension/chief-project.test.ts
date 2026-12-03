@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import os, { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createChiefProjectRuntime, listUnsettledManagerLaunches } from "./chief-project.ts";
@@ -1158,22 +1158,6 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             assert.equal(statSync(guardPath).mode & 0o777, 0o666);
             chmodSync(guardPath, 0o600);
           }
-          // Simulate an offline transfer of a durable reservation produced by the real launch workflow.
-          const authority = dirname(dirname(guardPath));
-          const old = join(root, ".pi-herdsman", "manager-authority-v1");
-          mkdirSync(dirname(old), { mode: 0o700 });
-          renameSync(authority, old);
-          const oldGuard = join(old, "managers", basename(guardPath));
-          await assert.rejects(start(), /offline transition/);
-          assert.equal(launches, 1);
-          assert.equal(existsSync(authority), false);
-          assert.equal(readFileSync(oldGuard, "utf8"), guardBefore);
-          assert.deepEqual(listUnsettledManagerLaunches(runtime), {
-            complete: false,
-            sessions: [],
-          });
-          renameSync(old, authority);
-          assert.equal(readFileSync(guardPath, "utf8"), guardBefore);
         }
         process.env.PI_CODING_AGENT_DIR = join(root, "other-profile");
         currentRuntime = supervisionRuntime(join(root, "socket"));

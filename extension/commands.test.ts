@@ -2965,7 +2965,6 @@ test("Manager restoration does not claim a lease when identity changes during di
         canonicalRepoKey: join(tmpdir(), "repo"),
       };
     },
-    verifyNoLegacyManager: async () => {},
     claimManagerLease: (() => {
       claims++;
       throw new Error("unexpected claim");
@@ -3016,7 +3015,6 @@ test("superseded Manager restoration releases its lease without replacing curren
           repoKey: "repo",
           canonicalRepoKey: join(tmpdir(), "repo"),
         }),
-        verifyNoLegacyManager: async () => {},
         claimManagerLease: (() => ({
           descriptor: { piSessionId: sessionId },
           release: () => released.add(sessionId),

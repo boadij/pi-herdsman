@@ -2,47 +2,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { devNull } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { gitRepositoryScope, readPiSessionHeaderIdentity, sameDirectory } from "./herdr.ts";
+import { dirname, join, resolve } from "node:path";
+import { gitRepositoryScope, sameDirectory } from "./herdr.ts";
 import { acquireProcessLock } from "./lock.ts";
 import { herdsmanTempRoot } from "./storage.ts";
-import { listLiveLegacyManagers, type SupervisionRuntime } from "./supervision.ts";
-
-export async function requireNoLiveLegacyManager(
-  pi: Pick<ExtensionAPI, "exec">,
-  runtime: SupervisionRuntime,
-  canonicalRepoKey: string,
-  workspaceId?: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  for (const legacy of listLiveLegacyManagers(runtime, canonicalRepoKey, workspaceId)) {
-    const recordedRepoMatches =
-      isAbsolute(legacy.repoKey) && sameDirectory(legacy.repoKey, canonicalRepoKey);
-    let checkout: Awaited<ReturnType<typeof gitRepositoryScope>> | undefined;
-    if (legacy.piSessionFile) {
-      try {
-        const saved = readPiSessionHeaderIdentity(legacy.piSessionFile);
-        if (saved?.id === legacy.piSessionId && saved.cwd && isAbsolute(saved.cwd))
-          checkout = await gitRepositoryScope(pi, saved.cwd, signal);
-      } catch {
-        // Missing checkout evidence does not make a correlated live lock safe.
-      }
-    }
-    signal?.throwIfAborted();
-    if (
-      (legacy.canonicalRepoKey !== undefined &&
-        (legacy.canonicalRepoKey === canonicalRepoKey ||
-          sameDirectory(legacy.canonicalRepoKey, canonicalRepoKey))) ||
-      recordedRepoMatches ||
-      (checkout
-        ? sameDirectory(checkout.canonicalRepoKey, canonicalRepoKey)
-        : legacy.localSocket && legacy.workspaceId === workspaceId)
-    )
-      throw new Error(
-        "This repository has legacy Manager authority; stop or restart the existing Manager",
-      );
-  }
-}
 
 export async function ensureManagerGitRepository(
   pi: Pick<ExtensionAPI, "exec">,

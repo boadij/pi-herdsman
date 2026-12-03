@@ -53,7 +53,7 @@ import {
   startHerdrManagerInPane,
   type HerdrManagerPaneSelection,
 } from "./herdr.ts";
-import { ensureManagerGitRepository, requireNoLiveLegacyManager } from "./manager-git.ts";
+import { ensureManagerGitRepository } from "./manager-git.ts";
 import { readSavedManagerSession } from "./manager-recovery.ts";
 import {
   cloneRepository,
@@ -804,13 +804,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
                 ),
               );
             try {
-              await requireNoLiveLegacyManager(
-                pi,
-                runtime,
-                canonicalRepoKey,
-                guard.workspaceId,
-                signal,
-              );
               const active = readManagerDescriptorStatus(runtime, canonicalRepoKey);
               const prior = readCoordinatorStartupRecord(runtime, guard.session.id);
               const verifyGuard = () => {
@@ -888,7 +881,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             ),
           );
         }
-        await requireNoLiveLegacyManager(pi, runtime, canonicalRepoKey, workspaceId, signal);
         const inventory = listCoordinatorStartupRecords(runtime);
         if (inventory.problems.length)
           throw new Error(describeStartupInventoryProblems(inventory.problems));
@@ -1055,7 +1047,6 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           assertCurrentAuthority: verifyPrimaryWorkspace,
         });
         preparationChanged = true;
-        await requireNoLiveLegacyManager(pi, runtime, canonicalRepoKey, pane.workspaceId, signal);
 
         stage = "session";
         await host.assertChief(ctx);
