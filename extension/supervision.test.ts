@@ -7,6 +7,7 @@ import {
   existsSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -22,6 +23,7 @@ import {
   acquireCoordinatorAdmission,
   acquireProcessLock,
   ProcessLockOccupiedError,
+  readManagerLockStatus,
 } from "./lock.ts";
 import { test } from "node:test";
 import { readPeerPolicy, updateConfig } from "./config.ts";
@@ -3691,6 +3693,131 @@ test(
     }
   },
 );
+
+test("Manager releases validate captured ancestors and permit cleanup after repair", async (t) => {
+  for (const startup of [false, true]) {
+    await t.test(startup ? "startup lock" : "Manager lease", (t) => {
+      const home = mkdtempSync(join(tmpdir(), "manager-release-home-"));
+      t.after(() => rmSync(home, { recursive: true, force: true }));
+      const account = os.userInfo();
+      t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+      const repo = join(home, "repo", ".git");
+      const runtime = supervisionRuntime(socket());
+      const claim = startup
+        ? claimManagerStartupLock(repo)
+        : claimManagerLease(
+            {
+              build: BUILD,
+              piSessionId: id(),
+              paneId: "pane",
+              tabId: "tab",
+              workspaceId: "workspace",
+              repoKey: "repo",
+              canonicalRepoKey: repo,
+            },
+            runtime,
+          );
+      const descriptor = managerDescriptorPath(repo);
+      const lock = descriptor + (startup ? ".startup.lock" : ".lock");
+      const [owner] = readdirSync(lock);
+      const ownerPath = join(lock, owner!);
+      const ownerBytes = readFileSync(ownerPath);
+      const descriptorBytes = startup ? undefined : readFileSync(descriptor);
+      const checkUnchanged = () => {
+        assert.deepEqual(readdirSync(lock), [owner]);
+        assert.deepEqual(readFileSync(ownerPath), ownerBytes);
+        if (descriptorBytes) assert.deepEqual(readFileSync(descriptor), descriptorBytes);
+      };
+      const ancestor = join(home, ".pi");
+      if (process.platform !== "win32") {
+        chmodSync(ancestor, 0o775);
+        assert.throws(claim.release, /writable by other users/);
+        checkUnchanged();
+        chmodSync(ancestor, 0o755);
+      }
+      const relocated = join(home, "relocated");
+      renameSync(ancestor, relocated);
+      symlinkSync(relocated, ancestor, process.platform === "win32" ? "junction" : "dir");
+      assert.throws(claim.release, /symlink or junction/);
+      rmSync(ancestor);
+      renameSync(relocated, ancestor);
+      checkUnchanged();
+
+      // An unrelated transition gate blocks new claims, not safe cleanup of the captured claim.
+      const old = join(home, ".pi-herdsman", "manager-authority-v1");
+      mkdirSync(old, { recursive: true });
+      assert.throws(() => managerDescriptorPath(repo), /offline transition/);
+      claim.release();
+      assert.equal(existsSync(lock), false);
+      assert.equal(existsSync(descriptor), false);
+      assert.equal(existsSync(old), true);
+    });
+  }
+});
+
+test("Manager locks refuse unsafe retained metadata without changing evidence", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX permissions");
+  for (const startup of [false, true]) {
+    for (const writableDirectory of [false, true]) {
+      await t.test(
+        `${startup ? "startup" : "lease"} ${writableDirectory ? "directory" : "owner"}`,
+        () => {
+          const runtime = supervisionRuntime(socket());
+          const repo = join(tmpdir(), id());
+          const identity = {
+            build: BUILD,
+            piSessionId: id(),
+            paneId: "pane",
+            tabId: "tab",
+            workspaceId: "workspace",
+            repoKey: "repo",
+            canonicalRepoKey: repo,
+          };
+          const acquire = () =>
+            startup ? claimManagerStartupLock(repo) : claimManagerLease(identity, runtime);
+          const lease = acquire();
+          const descriptor = managerDescriptorPath(repo);
+          const lock = descriptor + (startup ? ".startup.lock" : ".lock");
+          const [owner] = readdirSync(lock);
+          const ownerPath = join(lock, owner!);
+          const original = readFileSync(ownerPath);
+          const exposed = writableDirectory ? lock : ownerPath;
+          const unsafeMode = writableDirectory ? 0o775 : 0o666;
+          const verifyError = (error: Error) => {
+            let cause: unknown = error;
+            while (cause instanceof Error) {
+              if (cause.message.includes("Unsafe process lock") && cause.message.includes(exposed))
+                return true;
+              cause = cause.cause;
+            }
+            return false;
+          };
+          try {
+            chmodSync(dirname(lock), 0o755);
+            chmodSync(lock, 0o755);
+            chmodSync(exposed, unsafeMode);
+            if (startup) assert.throws(() => readManagerLockStatus(lock), verifyError);
+            else assert.throws(() => readManagerDescriptorStatus(runtime, repo), verifyError);
+            assert.throws(acquire, verifyError);
+            assert.throws(lease.release, verifyError);
+            assert.deepEqual(readdirSync(lock), [owner]);
+            assert.deepEqual(readFileSync(ownerPath), original);
+            assert.equal(statSync(exposed).mode & 0o777, unsafeMode);
+          } finally {
+            chmodSync(exposed, writableDirectory ? 0o700 : 0o600);
+            chmodSync(lock, 0o700);
+            if (startup) lease.release();
+            else {
+              // Manager release is one-shot even when native release refuses unsafe evidence.
+              rmSync(lock, { recursive: true });
+              rmSync(descriptor, { force: true });
+            }
+          }
+        },
+      );
+    }
+  }
+});
 
 test("Manager leases are exclusive per physical repository and fail closed on stale descriptor generations", () => {
   const runtime = supervisionRuntime(socket());

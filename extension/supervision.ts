@@ -27,7 +27,7 @@ import {
   ProcessLockOccupiedError,
   isProcessLockClaim,
   readLiveProcessLock,
-  readProcessLockStatus,
+  readManagerLockStatus,
   type ProcessLockClaim,
 } from "./lock.ts";
 import {
@@ -2257,15 +2257,16 @@ export function inspectManagerAuthorityRecord(
   return stat;
 }
 
-export function managerAuthorityDirectory(create = false): string {
+const MANAGER_AUTHORITY_SEGMENTS = [
+  ...DEFAULT_HERDSMAN_ROOT_SEGMENTS,
+  "account",
+  "manager-authority-v1",
+  "managers",
+];
+
+function resolveManagerAuthority(create: boolean) {
   const { home, uid } = managerAccountHome();
-  const segments = [
-    ...DEFAULT_HERDSMAN_ROOT_SEGMENTS,
-    "account",
-    "manager-authority-v1",
-    "managers",
-  ];
-  const directory = join(home, ...segments);
+  const directory = join(home, ...MANAGER_AUTHORITY_SEGMENTS);
   const oldParent = join(home, ".pi-herdsman");
   const oldParentStat = inspectManagerAuthorityPath(oldParent);
   if (oldParentStat) {
@@ -2277,11 +2278,16 @@ export function managerAuthorityDirectory(create = false): string {
       );
   }
 
+  walkManagerAuthority(home, uid, create);
+  return { home, uid, directory };
+}
+
+function walkManagerAuthority(home: string, uid: number, create: boolean): boolean {
   let path = home;
-  for (const segment of segments) {
+  for (const segment of MANAGER_AUTHORITY_SEGMENTS) {
     path = join(path, segment);
     let stat = inspectManagerAuthorityPath(path);
-    if (!stat && !create) return directory;
+    if (!stat && !create) return false;
     if (!stat) {
       try {
         mkdirSync(path, { mode: 0o700 });
@@ -2298,12 +2304,30 @@ export function managerAuthorityDirectory(create = false): string {
     }
     assertManagerAuthorityDirectory(path, stat, uid);
   }
-  return directory;
+  return true;
+}
+
+export function managerAuthorityDirectory(create = false): string {
+  return resolveManagerAuthority(create).directory;
+}
+
+function resolveManagerDescriptor(canonicalRepoKey: string, create: boolean) {
+  if (!validCanonicalRepoKey(canonicalRepoKey)) throw new Error("Invalid Manager repository key");
+  const { home, uid, directory } = resolveManagerAuthority(create);
+  return { home, uid, path: managerIdentityPath(directory, canonicalRepoKey) };
 }
 
 export function managerDescriptorPath(canonicalRepoKey: string, create = false): string {
-  if (!validCanonicalRepoKey(canonicalRepoKey)) throw new Error("Invalid Manager repository key");
-  return managerIdentityPath(managerAuthorityDirectory(create), canonicalRepoKey);
+  return resolveManagerDescriptor(canonicalRepoKey, create).path;
+}
+
+function managerReleasePathIsSafe(home: string, uid: number): boolean {
+  // Use the canonical home captured at acquisition, without re-resolving a
+  // redirect or applying the old-store gate to cleanup of an existing claim.
+  const stat = inspectManagerAuthorityPath(home);
+  if (!stat) return false;
+  assertManagerAuthorityDirectory(home, stat, uid);
+  return walkManagerAuthority(home, uid, false);
 }
 
 export type ManagerRecoveryReference = Readonly<{
@@ -2386,10 +2410,17 @@ const MANAGER_LIFECYCLE_MAX_BYTES = 8192;
 export function claimManagerStartupLock(
   canonicalRepoKey: string,
 ): ReturnType<typeof acquireProcessLock> {
-  const path = managerDescriptorPath(canonicalRepoKey, true);
-  return acquireProcessLock(`${path}.startup.lock`, {
+  const { path, home, uid } = resolveManagerDescriptor(canonicalRepoKey, true);
+  const lease = acquireProcessLock(`${path}.startup.lock`, {
     name: "Manager startup lock",
+    verifyIntegrity: true,
   });
+  return {
+    claim: lease.claim,
+    release: () => {
+      if (managerReleasePathIsSafe(home, uid)) lease.release();
+    },
+  };
 }
 
 function managerLifecyclePath(
@@ -3100,13 +3131,11 @@ function readManagerDescriptorAtPath(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       try {
-        if (!statSync(lockPath, { throwIfNoEntry: false })) return undefined;
-        if (onPendingPublication) {
-          const { claim, live } = readProcessLockStatus(lockPath, "Manager supervision lease");
-          if (live) {
-            onPendingPublication(claim);
-            return undefined;
-          }
+        const status = readManagerLockStatus(lockPath);
+        if (!status) return undefined;
+        if (onPendingPublication && status.live) {
+          onPendingPublication(status.claim);
+          return undefined;
         }
       } catch (lockError) {
         throw new Error("Unable to verify Manager descriptor", {
@@ -3124,9 +3153,11 @@ function readManagerDescriptorAtPath(
   }
   if (!validManagerDescriptor(descriptor) || descriptor.canonicalRepoKey !== canonicalRepoKey)
     throw new Error("Unable to verify Manager descriptor");
-  let status: ReturnType<typeof readProcessLockStatus>;
+  let status: NonNullable<ReturnType<typeof readManagerLockStatus>>;
   try {
-    status = readProcessLockStatus(lockPath, "Manager supervision lease");
+    const observed = readManagerLockStatus(lockPath);
+    if (!observed) throw new Error("Manager supervision lease is missing");
+    status = observed;
   } catch (error) {
     throw new Error("Unable to verify Manager descriptor", { cause: error });
   }
@@ -3200,7 +3231,7 @@ export function listLiveLegacyManagers(
     for (const lock of [`${path}.lock`, `${path}.startup.lock`]) {
       if (!lstatSync(lock, { throwIfNoEntry: false })) continue;
       try {
-        if (!readProcessLockStatus(lock).live) continue;
+        if (!readManagerLockStatus(lock)?.live) continue;
       } catch (error) {
         throw new Error(conflict().message, { cause: error });
       }
@@ -3229,10 +3260,10 @@ export function listLiveLegacyManagers(
     return [...paths].flatMap((path) => {
       const lockPath = `${path}.lock`;
       try {
-        if (!statSync(lockPath, { throwIfNoEntry: false })) return [];
+        if (!lstatSync(lockPath, { throwIfNoEntry: false })) return [];
         let live = true;
         try {
-          live = readProcessLockStatus(lockPath, "Manager supervision lease").live;
+          live = readManagerLockStatus(lockPath)?.live ?? false;
         } catch {
           // An unreadable lock is uncertain. Still check a correlatable descriptor.
         }
@@ -3311,9 +3342,10 @@ export function claimManagerLease(
       (!Number.isInteger(identity.createdAt) || identity.createdAt < 0))
   )
     throw new Error("Invalid Manager identity");
-  const path = managerDescriptorPath(identity.canonicalRepoKey, true);
+  const { path, home, uid } = resolveManagerDescriptor(identity.canonicalRepoKey, true);
   const lease = acquireProcessLock(`${path}.lock`, {
     name: "Manager supervision lease",
+    verifyIntegrity: true,
   });
   const descriptor: ManagerDescriptor = {
     version: 1,
@@ -3334,7 +3366,7 @@ export function claimManagerLease(
   try {
     writeDescriptor(path, descriptor);
   } catch (error) {
-    lease.release();
+    if (managerReleasePathIsSafe(home, uid)) lease.release();
     throw error;
   }
   let released = false;
@@ -3342,10 +3374,9 @@ export function claimManagerLease(
     descriptor,
     runtime,
     release: () => {
-      if (released) return;
+      if (released || !managerReleasePathIsSafe(home, uid)) return;
       released = true;
       try {
-        if (managerAuthorityDirectory() !== dirname(path)) return;
         const current = readManagerDescriptorAtPath(path, runtime, identity.canonicalRepoKey);
         if (current?.live && sameManagerDescriptor(current.descriptor, descriptor)) {
           unlinkSync(path);

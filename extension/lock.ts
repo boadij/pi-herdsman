@@ -125,6 +125,7 @@ type ProcessLockOptions = {
   afterStaleOwnerRemoved?: () => void;
   name?: string;
   occupiedMessage?: string;
+  verifyIntegrity?: boolean;
 };
 
 export function isProcessLockClaim(value: unknown): value is ProcessLockClaim {
@@ -143,8 +144,26 @@ export function isProcessLockClaim(value: unknown): value is ProcessLockClaim {
   return true;
 }
 
-function readProcessLockOwner(path: string, owner: string): LockOwner {
-  const value: unknown = JSON.parse(fs.readFileSync(join(path, owner), "utf8"));
+class UnsafeProcessLockError extends Error {}
+
+function assertProcessLockIntegrity(path: string, directory: boolean): void {
+  const stat = fs.lstatSync(path);
+  if (
+    !(directory ? stat.isDirectory() : stat.isFile()) ||
+    (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0))
+  )
+    throw new UnsafeProcessLockError(
+      `Unsafe process lock ${directory ? "directory" : "owner file"} "${path}"`,
+    );
+}
+
+function readProcessLockOwner(path: string, owner: string, verifyIntegrity: boolean): LockOwner {
+  const ownerPath = join(path, owner);
+  if (verifyIntegrity) {
+    assertProcessLockIntegrity(path, true);
+    assertProcessLockIntegrity(ownerPath, false);
+  }
+  const value: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"));
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("invalid process lock claim");
   const record = value as Record<string, unknown>;
@@ -227,7 +246,11 @@ function ownerMissing(path: string): boolean {
   }
 }
 
-function lockOwnerEntry(path: string): { owner: string; metadata: string[] } {
+function lockOwnerEntry(
+  path: string,
+  verifyIntegrity: boolean,
+): { owner: string; metadata: string[] } {
+  if (verifyIntegrity) assertProcessLockIntegrity(path, true);
   const entries = fs.readdirSync(path, { withFileTypes: true });
   const owners = entries.filter((entry) => !isIncidentalMetadata(entry));
   if (owners.length !== 1 || !owners[0]!.isFile()) throw new Error("Invalid process lock owner");
@@ -286,20 +309,27 @@ export function readLiveProcessLock(path: string, name = "process lock"): Proces
 export function readProcessLockStatus(
   path: string,
   name = "process lock",
+  verifyIntegrity = false,
 ): { claim: ProcessLockClaim; live: boolean } {
   const verifyMessage = `Unable to verify ${name}`;
   let owner: string;
   try {
-    ({ owner } = lockOwnerEntry(path));
+    ({ owner } = lockOwnerEntry(path, verifyIntegrity));
   } catch (error) {
     throw new Error(verifyMessage, { cause: error });
   }
   try {
-    const record = readProcessLockOwner(path, owner);
+    const record = readProcessLockOwner(path, owner, verifyIntegrity);
     return { claim: publicClaim(record), live: processOwnerExists(record) };
   } catch (error) {
     throw new Error(verifyMessage, { cause: error });
   }
+}
+
+/** Observe an optional lock beneath an already validated Manager authority path. */
+export function readManagerLockStatus(path: string, name = "Manager supervision lease") {
+  if (!fs.lstatSync(path, { throwIfNoEntry: false })) return undefined;
+  return readProcessLockStatus(path, name, true);
 }
 
 export function acquireProcessLock(
@@ -307,6 +337,7 @@ export function acquireProcessLock(
   options: ProcessLockOptions = {},
 ): ProcessLockLease {
   const name = options.name ?? "process lock";
+  const verifyIntegrity = options.verifyIntegrity ?? false;
   const verifyMessage = `Unable to verify ${name}`;
   const occupiedMessage =
     options.occupiedMessage ?? `${name[0].toUpperCase()}${name.slice(1)} is in progress`;
@@ -324,7 +355,7 @@ export function acquireProcessLock(
 
   // An empty canonical directory is ambiguous and must not be replaced.
   try {
-    lockOwnerEntry(claimDir);
+    lockOwnerEntry(claimDir, verifyIntegrity);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
       throw new Error(verifyMessage, { cause: error });
@@ -339,7 +370,7 @@ export function acquireProcessLock(
     if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM") throw error;
     let observedOwner: string;
     try {
-      ({ owner: observedOwner } = lockOwnerEntry(claimDir));
+      ({ owner: observedOwner } = lockOwnerEntry(claimDir, verifyIntegrity));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         throw new ProcessLockOccupiedError(occupiedMessage);
@@ -347,12 +378,12 @@ export function acquireProcessLock(
     }
     let staleOwner: LockOwner;
     try {
-      staleOwner = readProcessLockOwner(claimDir, observedOwner);
+      staleOwner = readProcessLockOwner(claimDir, observedOwner, verifyIntegrity);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         let currentOwner: string;
         try {
-          ({ owner: currentOwner } = lockOwnerEntry(claimDir));
+          ({ owner: currentOwner } = lockOwnerEntry(claimDir, verifyIntegrity));
         } catch (checkError) {
           if ((checkError as NodeJS.ErrnoException).code === "ENOENT")
             throw new ProcessLockOccupiedError(occupiedMessage);
@@ -361,7 +392,7 @@ export function acquireProcessLock(
 
         if (currentOwner !== observedOwner) {
           try {
-            readProcessLockOwner(claimDir, currentOwner);
+            readProcessLockOwner(claimDir, currentOwner, verifyIntegrity);
           } catch (checkError) {
             throw new Error(verifyMessage, { cause: checkError });
           }
@@ -382,9 +413,9 @@ export function acquireProcessLock(
     // directory behind.
     const quarantine = join(parent, `.${basename(claimDir)}.${randomUUID()}.stale`);
     try {
-      const { owner: currentOwner } = lockOwnerEntry(claimDir);
+      const { owner: currentOwner } = lockOwnerEntry(claimDir, verifyIntegrity);
       if (currentOwner !== observedOwner) throw new ProcessLockOccupiedError(occupiedMessage);
-      const currentClaim = readProcessLockOwner(claimDir, observedOwner);
+      const currentClaim = readProcessLockOwner(claimDir, observedOwner, verifyIntegrity);
       if (JSON.stringify(currentClaim) !== JSON.stringify(staleOwner))
         throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
@@ -406,13 +437,13 @@ export function acquireProcessLock(
     let quarantinedOwner: string;
     let metadata: string[];
     try {
-      ({ owner: quarantinedOwner, metadata } = lockOwnerEntry(quarantine));
+      ({ owner: quarantinedOwner, metadata } = lockOwnerEntry(quarantine, verifyIntegrity));
     } catch (error) {
       throw new Error(recoverMessage, { cause: error });
     }
     if (quarantinedOwner !== observedOwner) throw new ProcessLockOccupiedError(occupiedMessage);
     try {
-      const quarantinedClaim = readProcessLockOwner(quarantine, observedOwner);
+      const quarantinedClaim = readProcessLockOwner(quarantine, observedOwner, verifyIntegrity);
       if (JSON.stringify(quarantinedClaim) !== JSON.stringify(staleOwner))
         throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
@@ -438,7 +469,7 @@ export function acquireProcessLock(
   }
   return {
     claim,
-    release: () => releaseProcessLock(claimDir, ownerPath, claim, name),
+    release: () => releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity),
   };
 }
 
@@ -451,12 +482,15 @@ function releaseProcessLock(
   ownerPath: string,
   claim: ProcessLockClaim,
   name: string,
+  verifyIntegrity: boolean,
 ): void {
   let owner: string;
   try {
-    ({ owner } = lockOwnerEntry(claimDir));
+    ({ owner } = lockOwnerEntry(claimDir, verifyIntegrity));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (error instanceof UnsafeProcessLockError)
+      throw new Error(`Unable to verify ${name} ownership`, { cause: error });
     // A lease whose owner has already disappeared or been replaced must not
     // affect the current lock generation.
     try {
@@ -476,7 +510,7 @@ function releaseProcessLock(
   }
   let current: LockOwner;
   try {
-    current = readProcessLockOwner(claimDir, basename(ownerPath));
+    current = readProcessLockOwner(claimDir, basename(ownerPath), verifyIntegrity);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && ownerMissing(ownerPath)) return;
     throw new Error(`Unable to verify ${name} ownership`, { cause: error });
@@ -489,9 +523,9 @@ function releaseProcessLock(
   let retiredOwner: string;
   let metadata: string[];
   try {
-    ({ owner: retiredOwner, metadata } = lockOwnerEntry(retired));
+    ({ owner: retiredOwner, metadata } = lockOwnerEntry(retired, verifyIntegrity));
     if (retiredOwner !== basename(ownerPath)) throw new Error("Process lock owner changed");
-    const relocated = readProcessLockOwner(retired, retiredOwner);
+    const relocated = readProcessLockOwner(retired, retiredOwner, verifyIntegrity);
     if (relocated.pid !== claim.pid || relocated.id !== claim.id)
       throw new Error("Process lock generation changed");
   } catch (error) {

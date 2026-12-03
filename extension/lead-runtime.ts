@@ -130,6 +130,7 @@ import {
   coordinatorAdmissionClaimIsCurrent,
   ProcessLockOccupiedError,
   readProcessLockStatus,
+  readManagerLockStatus,
   type ProcessLockClaim,
 } from "./lock.ts";
 import { DEFAULT_STATUS_WIDGET_MAX_ROWS, readConfig, readPeerPolicy } from "./config.ts";
@@ -11426,7 +11427,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const preflightManager = (scope: PreparedManager["scope"]): void => {
     const runtime = host.supervisionRuntime();
     const key = scope.canonicalRepoKey;
-    if (!readLeaseLock(`${managerDescriptorPath(key)}.lock`)?.live) return;
+    if (!readManagerLockStatus(`${managerDescriptorPath(key)}.lock`)?.live) return;
     // Preserve live cross-profile and cross-socket conflict diagnostics.
     host.readManagerDescriptorStatus(runtime, key);
     throw new Error("This project already has an active Manager");
@@ -11531,10 +11532,12 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     const verifyReleased = () => {
       const claim = chiefLease?.descriptor.claim ?? managerLease?.descriptor.claim;
       if (!claim) return;
-      const path = chiefLease
-        ? chiefLease.runtime.lock
-        : managerLease && `${managerDescriptorPath(managerLease.descriptor.canonicalRepoKey)}.lock`;
-      const status = path ? readLeaseLock(path) : undefined;
+      const status = chiefLease
+        ? readLeaseLock(chiefLease.runtime.lock)
+        : managerLease &&
+          readManagerLockStatus(
+            `${managerDescriptorPath(managerLease.descriptor.canonicalRepoKey)}.lock`,
+          );
       if (status?.live && status.claim.pid === claim.pid && status.claim.id === claim.id)
         throw new Error("Original supervisory lease was not released");
     };
