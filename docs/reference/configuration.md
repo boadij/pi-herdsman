@@ -301,6 +301,15 @@ current tab.
 
 ## Reset
 
+To reset preferences without removing runtime state, stop the affected Pi
+processes and remove only the profile's `config.json`.
+
+A full reset of the default Herdsman data directory also removes Manager
+authority for **all** local Pi profiles under the OS account, including custom
+profiles. Do not remove it while Managers or unresolved launches exist. Before
+a full reset of that directory, verify quiescence across profiles and Herdr
+sockets, including Chief processes and outstanding launch execution.
+
 Stop active Pi and Herdsman processes first; running processes may recreate
 runtime state. Then delete the complete Herdsman directory at this canonical
 location:

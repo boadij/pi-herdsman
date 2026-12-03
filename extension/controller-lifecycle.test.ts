@@ -10050,7 +10050,7 @@ test("replacement Manager wakes once for exact-assignment failure backlog only",
     const canonicalRepoKey = realpathSync.native(repoKey);
     const manager = readManagerDescriptor(runtime, canonicalRepoKey)!;
     assert.ok(manager.createdAt > failure.createdAt);
-    assert.ok(realFs.existsSync(managerDescriptorPath(runtime, canonicalRepoKey)));
+    assert.ok(realFs.existsSync(managerDescriptorPath(canonicalRepoKey)));
 
     const deliveries = (id: string) =>
       pi.sentMessageCalls.filter(({ message }: any) => message?.details?.id === id);

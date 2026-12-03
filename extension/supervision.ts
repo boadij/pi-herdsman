@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import {
   chmodSync,
   closeSync,
@@ -211,7 +211,6 @@ export type SupervisionRuntime = {
   descriptor: string;
   inbox: string;
   coordinators: string;
-  managers: string;
   managerRecovery: string;
   managerProfileKey: string;
   assignments: string;
@@ -1531,18 +1530,37 @@ function socketPath(): string {
   return value;
 }
 
-function managerAccountHome(): string {
-  const { homedir, uid } = os.userInfo();
-  if (!isAbsolute(homedir))
-    throw new Error("Unable to verify the OS account home for Manager authority");
-  const home = realpathSync.native(homedir);
-  const stat = lstatSync(home);
-  if (
-    !stat.isDirectory() ||
-    (process.platform !== "win32" && (stat.uid !== uid || (stat.mode & 0o022) !== 0))
-  )
-    throw new Error("Unable to verify the OS account home for Manager authority");
-  return home;
+const DEFAULT_HERDSMAN_ROOT_SEGMENTS = [".pi", "agent", "pi-herdsman"] as const;
+
+function assertManagerAuthorityDirectory(path: string, stat: Stats, uid: number): void {
+  const label = `Manager authority directory "${path}"`;
+  if (stat.isSymbolicLink())
+    throw new Error(`${label} is a symlink or junction; refusing to follow it`);
+  if (!stat.isDirectory()) throw new Error(`${label} is not a directory`);
+  if (process.platform === "win32") return;
+  if (stat.uid !== uid)
+    throw new Error(`${label} is owned by UID ${stat.uid}; expected UID ${uid}`);
+  if ((stat.mode & 0o022) !== 0)
+    throw new Error(
+      `${label} is writable by other users (mode 0${(stat.mode & 0o777).toString(8)}); inspect ownership and remove group/other write access after reconciling existing authority`,
+    );
+}
+
+function managerAccountHome(): { home: string; uid: number } {
+  let homedir: string | undefined;
+  try {
+    const account = os.userInfo();
+    homedir = account.homedir;
+    if (!isAbsolute(homedir)) throw new Error("OS account home is not absolute");
+    const home = realpathSync.native(homedir);
+    assertManagerAuthorityDirectory(home, lstatSync(home), account.uid);
+    return { home, uid: account.uid };
+  } catch (error) {
+    throw new Error(
+      `Unable to verify the OS account home for Manager authority${homedir === undefined ? "" : ` at "${homedir}"`}: ${String(error)}`,
+      { cause: error },
+    );
+  }
 }
 
 function canonicalProfileDirectory(path = resolve(nodeOnlyAgentDir())): string {
@@ -1568,10 +1586,6 @@ export function supervisionRuntime(socket = socketPath()): SupervisionRuntime {
     inbox: join(root, "inbox"),
     coordinators: join(root, "coordinators"),
     leads: join(root, "coordinators"),
-    // Ordinary coordination does not depend on the account-level authority tree.
-    get managers() {
-      return join(managerAccountHome(), ".pi-herdsman", "manager-authority-v1", "managers");
-    },
     managerRecovery: join(
       profile,
       "pi-herdsman",
@@ -1705,7 +1719,6 @@ export function peerRuntime(_socket?: string): PeerRuntime {
     inbox: join(root, "inbox"),
     coordinators: join(root, "coordinators"),
     leads: join(root, "coordinators"),
-    managers: join(root, "managers"),
     managerRecovery: join(root, "manager-recovery"),
     managerProfileKey: "",
     assignments: join(root, "assignments"),
@@ -2219,34 +2232,78 @@ function managerIdentityPath(directory: string, key: string): string {
   return join(directory, `${createHash("sha256").update(key).digest("hex")}.json`);
 }
 
-function checkManagerAuthorityDirectory(runtime: SupervisionRuntime, create = false): void {
-  const authority = dirname(runtime.managers);
-  for (const path of [dirname(authority), authority, runtime.managers]) {
-    let stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat && create) {
-      try {
-        mkdirSync(path, { mode: 0o700 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      stat = lstatSync(path);
-    }
-    if (!stat) return;
-    if (
-      !stat.isDirectory() ||
-      (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))
-    )
-      throw new Error("Unsafe private Manager authority directory");
+function inspectManagerAuthorityPath(path: string): Stats | undefined {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    throw new Error(`Unable to inspect Manager authority path "${path}": ${String(error)}`, {
+      cause: error,
+    });
   }
 }
 
-export function managerDescriptorPath(
-  runtime: SupervisionRuntime,
-  canonicalRepoKey: string,
-): string {
+// The protected parent prevents other accounts from swapping its entries.
+export function inspectManagerAuthorityRecord(
+  path: string,
+  maxBytes: number,
+  optional = true,
+): Stats | undefined {
+  const stat = lstatSync(path, { throwIfNoEntry: !optional });
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.size > maxBytes)
+    throw new Error(`Manager authority record "${path}" is not a bounded regular file`);
+  if (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0))
+    throw new Error(`Manager authority record "${path}" has unsafe ownership or write permissions`);
+  return stat;
+}
+
+export function managerAuthorityDirectory(create = false): string {
+  const { home, uid } = managerAccountHome();
+  const segments = [
+    ...DEFAULT_HERDSMAN_ROOT_SEGMENTS,
+    "account",
+    "manager-authority-v1",
+    "managers",
+  ];
+  const directory = join(home, ...segments);
+  const oldParent = join(home, ".pi-herdsman");
+  const oldParentStat = inspectManagerAuthorityPath(oldParent);
+  if (oldParentStat) {
+    assertManagerAuthorityDirectory(oldParent, oldParentStat, uid);
+    const oldAuthority = join(oldParent, "manager-authority-v1");
+    if (inspectManagerAuthorityPath(oldAuthority))
+      throw new Error(
+        `Old Manager authority at "${oldAuthority}" blocks access to "${dirname(directory)}". Follow the offline transition in docs/guides/recovery.md before retrying.`,
+      );
+  }
+
+  let path = home;
+  for (const segment of segments) {
+    path = join(path, segment);
+    let stat = inspectManagerAuthorityPath(path);
+    if (!stat && !create) return directory;
+    if (!stat) {
+      try {
+        mkdirSync(path, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST")
+          throw new Error(
+            `Unable to create Manager authority directory "${path}": ${String(error)}`,
+            { cause: error },
+          );
+      }
+      stat = inspectManagerAuthorityPath(path);
+      if (!stat)
+        throw new Error(`Manager authority directory "${path}" disappeared during creation`);
+    }
+    assertManagerAuthorityDirectory(path, stat, uid);
+  }
+  return directory;
+}
+
+export function managerDescriptorPath(canonicalRepoKey: string, create = false): string {
   if (!validCanonicalRepoKey(canonicalRepoKey)) throw new Error("Invalid Manager repository key");
-  checkManagerAuthorityDirectory(runtime);
-  return managerIdentityPath(runtime.managers, canonicalRepoKey);
+  return managerIdentityPath(managerAuthorityDirectory(create), canonicalRepoKey);
 }
 
 export type ManagerRecoveryReference = Readonly<{
@@ -2327,11 +2384,9 @@ const MANAGER_LIFECYCLE_MAX_BYTES = 8192;
 
 /** Serializes Chief startup decisions, independently of the Manager's lease. */
 export function claimManagerStartupLock(
-  runtime: SupervisionRuntime,
   canonicalRepoKey: string,
 ): ReturnType<typeof acquireProcessLock> {
-  const path = managerDescriptorPath(runtime, canonicalRepoKey);
-  checkManagerAuthorityDirectory(runtime, true);
+  const path = managerDescriptorPath(canonicalRepoKey, true);
   return acquireProcessLock(`${path}.startup.lock`, {
     name: "Manager startup lock",
   });
@@ -3023,11 +3078,24 @@ export function readManagerDescriptorStatus(
   canonicalRepoKey: string,
   onPendingPublication?: (claim: ProcessLockClaim) => void,
 ): ManagerDescriptorStatus | undefined {
-  const path = managerDescriptorPath(runtime, canonicalRepoKey);
+  return readManagerDescriptorAtPath(
+    managerDescriptorPath(canonicalRepoKey),
+    runtime,
+    canonicalRepoKey,
+    onPendingPublication,
+  );
+}
+
+function readManagerDescriptorAtPath(
+  path: string,
+  runtime: SupervisionRuntime,
+  canonicalRepoKey: string,
+  onPendingPublication?: (claim: ProcessLockClaim) => void,
+): ManagerDescriptorStatus | undefined {
   const lockPath = `${path}.lock`;
   let content: string;
   try {
-    if (statSync(path).size > CHIEF_DESCRIPTOR_MAX_BYTES) throw new Error("descriptor too large");
+    inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
     content = readFileSync(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -3113,7 +3181,11 @@ export function listLiveLegacyManagers(
   workspaceId?: string,
 ): Array<LegacyManagerDescriptor & { canonicalRepoKey?: string; localSocket: boolean }> {
   // Only the selected and native default profiles are known to this process.
-  const defaultRuntimeRoot = join(managerAccountHome(), ".pi", "agent", "pi-herdsman", "runtime");
+  const defaultRuntimeRoot = join(
+    managerAccountHome().home,
+    ...DEFAULT_HERDSMAN_ROOT_SEGMENTS,
+    "runtime",
+  );
   const profileRoots = new Set([dirname(dirname(runtime.root)), defaultRuntimeRoot]);
   const socketRoots = [...profileRoots].flatMap((root) => {
     const path = managerIdentityPath(
@@ -3195,16 +3267,15 @@ export function listManagerDescriptors(
   runtime = supervisionRuntime(),
   strict = false,
 ): ManagerDescriptor[] {
-  checkManagerAuthorityDirectory(runtime);
-  return managerDescriptorEntries(runtime.managers).flatMap((entry) => {
+  const directory = managerAuthorityDirectory();
+  return managerDescriptorEntries(directory).flatMap((entry) => {
     try {
-      const path = join(runtime.managers, entry);
-      if (statSync(path).size > CHIEF_DESCRIPTOR_MAX_BYTES)
-        throw new Error("Manager descriptor too large");
+      const path = join(directory, entry);
+      inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
       const candidate: unknown = JSON.parse(readFileSync(path, "utf8"));
       if (
         !validManagerDescriptor(candidate) ||
-        basename(managerDescriptorPath(runtime, candidate.canonicalRepoKey)) !== entry
+        managerIdentityPath(directory, candidate.canonicalRepoKey) !== path
       )
         throw new Error("Invalid Manager descriptor");
       if (
@@ -3212,7 +3283,7 @@ export function listManagerDescriptors(
         candidate.socketKey !== basename(runtime.root)
       )
         return [];
-      const status = readManagerDescriptorStatus(runtime, candidate.canonicalRepoKey);
+      const status = readManagerDescriptorAtPath(path, runtime, candidate.canonicalRepoKey);
       return status?.live ? [status.descriptor] : [];
     } catch (error) {
       if (strict) throw error;
@@ -3240,8 +3311,7 @@ export function claimManagerLease(
       (!Number.isInteger(identity.createdAt) || identity.createdAt < 0))
   )
     throw new Error("Invalid Manager identity");
-  checkManagerAuthorityDirectory(runtime, true);
-  const path = managerDescriptorPath(runtime, identity.canonicalRepoKey);
+  const path = managerDescriptorPath(identity.canonicalRepoKey, true);
   const lease = acquireProcessLock(`${path}.lock`, {
     name: "Manager supervision lease",
   });
@@ -3275,10 +3345,11 @@ export function claimManagerLease(
       if (released) return;
       released = true;
       try {
-        const current = readManagerDescriptor(runtime, identity.canonicalRepoKey);
-        if (current && sameManagerDescriptor(current, descriptor)) {
+        if (managerAuthorityDirectory() !== dirname(path)) return;
+        const current = readManagerDescriptorAtPath(path, runtime, identity.canonicalRepoKey);
+        if (current?.live && sameManagerDescriptor(current.descriptor, descriptor)) {
           unlinkSync(path);
-          fsyncDirectory(runtime.managers);
+          fsyncDirectory(dirname(path));
         }
       } catch {
         /* A replaced or malformed descriptor is not ours to remove. */

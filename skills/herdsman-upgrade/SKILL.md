@@ -64,6 +64,12 @@ if the current session is unsuitable. Make no migration writes in this phase.
   and [definition schema](../../docs/reference/agent-definition-schema.md).
   These links are relative to this skill directory; if inspecting another
   target, use that target's corresponding documentation.
+- When assessing Manager authority, inspect the account store separately from
+  the current Pi profile. Use the canonical OS account home, not shell `HOME`
+  or `PI_CODING_AGENT_DIR`. For a transfer, follow the
+  [offline Manager authority procedure](../../docs/guides/recovery.md#offline-manager-authority-transition)
+  and include every local Pi profile and Herdr socket in the assessment.
+  Report unverifiable paths or writers as unresolved, not as absent.
 - Use the [agent-definitions skill](../agent-definitions/SKILL.md), packaged
   configuration and definition references, and applicable scope/precedence
   rules. Inspect affected settings, definitions, assets, symlinks, instructions,
@@ -109,14 +115,14 @@ to read-only inspection and planning.
   order. After an interruption, reinspect actual state before continuing.
 - Preserve runtime persistence, session identities, and assignment
   ownership records. Work within existing role, tool, and trust policies.
-- Keep any source slated for retirement in place while preparing its
-  destination. Independently verify the result rather than relying on write
+- For configuration changes, keep any source slated for retirement in place
+  while preparing its destination. Independently verify the result rather than relying on write
   tool success: inspect the actual filesystem paths on disk and use the
   target build's resolver to confirm the intended effective configuration,
   including preferences from both sides of a merge. Resolve relative assets
   from the directory of the definition that declares them, and verify any
   relocated symlink resolves to its original target.
-- Retire a source only after validation passes and only if retirement is
+- Retire a configuration source only after validation passes and only if retirement is
   explicitly authorized. After retirement, recheck the exact paths and rerun
   the target resolver. If a check fails or cannot be performed, stop and
   report the limitation; do not claim success or retire an unvalidated source.

@@ -4656,8 +4656,11 @@ async function smokeManagerDescriptorPath(ctx) {
   );
   const key = createHash("sha256").update(canonicalRepoKey).digest("hex");
   return join(
-    userInfo().homedir,
-    ".pi-herdsman",
+    await realpath(userInfo().homedir),
+    ".pi",
+    "agent",
+    "pi-herdsman",
+    "account",
     "manager-authority-v1",
     "managers",
     `${key}.json`,

@@ -78,9 +78,9 @@ test("recovery removal compares the repository and both parts of exact Pi identi
 test("the Chief startup mutex does not hold the Manager supervision lease", (t) => {
   const runtime = setup(t);
   const canonicalRepoKey = join(runtime.root, ".git");
-  const startup = claimManagerStartupLock(runtime, canonicalRepoKey);
+  const startup = claimManagerStartupLock(canonicalRepoKey);
   t.after(() => startup.release());
-  assert.throws(() => claimManagerStartupLock(runtime, canonicalRepoKey), ProcessLockOccupiedError);
+  assert.throws(() => claimManagerStartupLock(canonicalRepoKey), ProcessLockOccupiedError);
   const manager = claimManagerLease(
     {
       build: { version: "test", sha256: "a".repeat(64) },

@@ -360,7 +360,7 @@ test(
       workspaceId: WORKSPACE,
       repoKey: realpathSync(tmpdir()),
     });
-    const descriptorPath = managerDescriptorPath(runtime, realpathSync(tmpdir()));
+    const descriptorPath = managerDescriptorPath(realpathSync(tmpdir()));
     const descriptor = readFileSync(descriptorPath, "utf8");
     let managerReleased = false;
     let managerIdentityUnavailable = false;
@@ -612,10 +612,7 @@ test(
           fromSessionId: secondId,
           leaseId: second.descriptor.leaseId,
         };
-        const secondDescriptorPath = managerDescriptorPath(
-          runtime,
-          second.descriptor.canonicalRepoKey,
-        );
+        const secondDescriptorPath = managerDescriptorPath(second.descriptor.canonicalRepoKey);
         const secondDescriptor = readFileSync(secondDescriptorPath, "utf8");
         writeFileSync(secondDescriptorPath, "{");
         const secondPath = writeChiefMessage(secondMessage, runtime);
@@ -2481,7 +2478,7 @@ for (const reachable of [true, false]) {
         assert.ok(notices.includes("Manager mode active."));
         assert.equal(realFs.existsSync(managerSessionFile), false);
         assert.equal(state.role, "manager");
-        assert.ok(realFs.existsSync(managerDescriptorPath(runtime, realpathSync.native(tmpdir()))));
+        assert.ok(realFs.existsSync(managerDescriptorPath(realpathSync.native(tmpdir()))));
         const leadId = randomUUID();
         const branch = "smoke/manager-replay";
         const managerA = readManagerDescriptor(runtime, realpathSync.native(tmpdir()))!;
@@ -2858,7 +2855,7 @@ for (const reachable of [true, false]) {
         );
         assert.equal(state.role, "lead");
         assert.equal(
-          realFs.existsSync(managerDescriptorPath(runtime, realpathSync.native(tmpdir()))),
+          realFs.existsSync(managerDescriptorPath(realpathSync.native(tmpdir()))),
           false,
         );
         assert.equal(pi.pi.getActiveTools().includes("delegate_work"), false);
@@ -4401,10 +4398,7 @@ async function runManagerStartupScenario(
       if (mode.startsWith("identity-") && startupObservations === 2) {
         assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
         if (mode === "identity-manager-lost") {
-          const descriptorPath = managerDescriptorPath(
-            supervisionRuntime(),
-            realpathSync.native(repoKey),
-          );
+          const descriptorPath = managerDescriptorPath(realpathSync.native(repoKey));
           realFs.unlinkSync(descriptorPath);
           realFs.rmSync(descriptorPath + ".lock", { recursive: true });
         }
@@ -5480,10 +5474,7 @@ async function runManagerStartupScenario(
             id: randomUUID(),
           });
         } else {
-          const descriptorPath = managerDescriptorPath(
-            supervisionRuntime(),
-            realpathSync.native(repoKey),
-          );
+          const descriptorPath = managerDescriptorPath(realpathSync.native(repoKey));
           const descriptor = readManagerDescriptor(
             supervisionRuntime(),
             realpathSync.native(repoKey),
@@ -6816,10 +6807,7 @@ async function runManagerStartupScenario(
           1,
           "message must not publish while another process owns assignment authority",
         );
-        const descriptorPath = managerDescriptorPath(
-          supervisionRuntime(),
-          realpathSync.native(repoKey),
-        );
+        const descriptorPath = managerDescriptorPath(realpathSync.native(repoKey));
         const descriptor = readManagerDescriptor(
           supervisionRuntime(),
           realpathSync.native(repoKey),

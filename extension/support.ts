@@ -109,6 +109,7 @@ export let resultRemovalAttempts = 0;
 export let agentDefinitionReadCount = 0;
 export let configReadHook: (() => void) | undefined;
 export let agentStateReadHook: ((path: string) => void) | undefined;
+let statOwnerOverride: { path: string; uid: number } | undefined;
 export let fileReadHook: ((path: unknown) => void) | undefined;
 
 export function emitMailboxChange(directory: string, filename?: string): void {
@@ -217,7 +218,14 @@ mock.module("node:fs", {
       return realFs.fsyncSync(fd);
     },
     mkdirSync: realFs.mkdirSync,
-    lstatSync: realFs.lstatSync,
+    lstatSync: new Proxy(realFs.lstatSync, {
+      apply(target, _thisArg, args) {
+        const stat = Reflect.apply(target, realFs, args);
+        if (stat && statOwnerOverride && args[0] === statOwnerOverride.path)
+          stat.uid = statOwnerOverride.uid;
+        return stat;
+      },
+    }),
     openSync: realFs.openSync,
     opendirSync: realFs.opendirSync,
     readFileSync: new Proxy(realFs.readFileSync, {
@@ -3309,6 +3317,9 @@ export default {
   },
   set agentStateReadHook(value: typeof agentStateReadHook) {
     agentStateReadHook = value;
+  },
+  set statOwnerOverride(value: typeof statOwnerOverride) {
+    statOwnerOverride = value;
   },
   get fileReadHook() {
     return fileReadHook;

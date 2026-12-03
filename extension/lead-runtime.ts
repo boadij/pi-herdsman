@@ -11426,7 +11426,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const preflightManager = (scope: PreparedManager["scope"]): void => {
     const runtime = host.supervisionRuntime();
     const key = scope.canonicalRepoKey;
-    if (!readLeaseLock(`${managerDescriptorPath(runtime, key)}.lock`)?.live) return;
+    if (!readLeaseLock(`${managerDescriptorPath(key)}.lock`)?.live) return;
     // Preserve live cross-profile and cross-socket conflict diagnostics.
     host.readManagerDescriptorStatus(runtime, key);
     throw new Error("This project already has an active Manager");
@@ -11533,8 +11533,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (!claim) return;
       const path = chiefLease
         ? chiefLease.runtime.lock
-        : managerLease &&
-          `${managerDescriptorPath(managerLease.runtime, managerLease.descriptor.canonicalRepoKey)}.lock`;
+        : managerLease && `${managerDescriptorPath(managerLease.descriptor.canonicalRepoKey)}.lock`;
       const status = path ? readLeaseLock(path) : undefined;
       if (status?.live && status.claim.pid === claim.pid && status.claim.id === claim.id)
         throw new Error("Original supervisory lease was not released");

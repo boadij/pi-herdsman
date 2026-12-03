@@ -394,7 +394,7 @@ export async function discoverEnvironment(
       )
         throw new Error("Herdr workspace observation incomplete for this repository");
       const checkNoPendingLaunch = () => {
-        const path = managerDescriptorPath(runtime, key);
+        const path = managerDescriptorPath(key);
         if (
           lstatSync(`${path}.unsettled`, { throwIfNoEntry: false }) ||
           (lstatSync(`${path}.startup.lock`, { throwIfNoEntry: false }) &&

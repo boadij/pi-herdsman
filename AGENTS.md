@@ -165,7 +165,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/lock.ts`: Process-lock ownership, exact-session activation, and profile/socket-scoped Coordinator admission.
 - `extension/presentation.ts`: Model, TUI, and status presentation.
 - `extension/config.ts`: Flat Pi Herdsman configuration.
-- `extension/supervision.ts`: Chief, Manager, and Lead authority, leases, live Coordinator presence, supervision state, and staff tool contracts; exact-session Coordinator definition bindings and repository-scoped Manager lifecycle records.
+- `extension/supervision.ts`: Chief, Manager, and Lead authority, leases, live Coordinator presence, supervision state, and staff tool contracts; exact-session Coordinator definition bindings, validated account-wide Manager authority storage, and profile-local Manager recovery references.
 - `extension/support.ts`: Shared extension integration-test mocks and fixtures.
 - `extension/*.test.ts`, `extension/lead/*.test.ts`: Extension runtime, command, and integration tests.
 - `bin/*.test.ts`, `scripts/*.test.mjs`: Peer bridge and development tooling tests.

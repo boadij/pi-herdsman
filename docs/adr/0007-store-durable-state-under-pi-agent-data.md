@@ -1,5 +1,9 @@
 # Store durable Herdsman state under Pi agent data
 
+The profile-scoped decision below is preserved as made. For the later
+account-scoped Manager authority placement, see
+[ADR 0049](0049-store-manager-authority-under-default-pi-data.md).
+
 ## Decision
 
 Pi Herdsman will store recoverable persistent state under the resolved Pi agent data directory, inside a single `pi-herdsman/` namespace.

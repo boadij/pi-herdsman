@@ -4989,11 +4989,11 @@ test("Manager leave suspends authority when lease release fails", async (t) => {
   });
   registerExtension!(pi.pi as never);
   const runtime = supervisionRuntime();
-  const descriptorPath = managerDescriptorPath(runtime, realFs.realpathSync.native(projectCwd));
+  const descriptorPath = managerDescriptorPath(realFs.realpathSync.native(projectCwd));
   try {
     await pi.events.get("session_start")![0](undefined, ctx);
     await pi.commandOptions.get("manager").handler("", ctx);
-    const lock = `${managerDescriptorPath(runtime, realFs.realpathSync.native(projectCwd))}.lock`;
+    const lock = `${managerDescriptorPath(realFs.realpathSync.native(projectCwd))}.lock`;
     const owner = realFs.readdirSync(lock)[0];
     assert.ok(owner);
     const originalAppend = pi.pi.appendEntry;
@@ -6149,7 +6149,7 @@ test("role switches recover dead Chief and Manager locks without descriptors", a
   await command("chief");
   assert.equal(chiefLeaseIsHeld(runtime), true, notices.join("; "));
 
-  const descriptor = managerDescriptorPath(runtime, repo);
+  const descriptor = managerDescriptorPath(repo, true);
   deadOwner(`${descriptor}.lock`);
   assert.equal(realFs.existsSync(descriptor), false);
   await command("manager");
@@ -7129,7 +7129,7 @@ test("Manager auto-start suspends and invalidates Lead when identity cleanup rel
             worktrees: [],
           });
         if (command === "herdr" && isAgentList(args)) {
-          const lock = `${managerDescriptorPath(supervisionRuntime(), realFs.realpathSync.native(projectCwd))}.lock`;
+          const lock = `${managerDescriptorPath(realFs.realpathSync.native(projectCwd))}.lock`;
           if (!realFs.existsSync(lock))
             return respond({ agents: [{ ...agent, pane_id: "manager-pane" }] });
           const owner = realFs.readdirSync(lock)[0];
@@ -7151,7 +7151,7 @@ test("Manager auto-start suspends and invalidates Lead when identity cleanup rel
   );
   registerExtension!(pi.pi as never);
   const runtime = supervisionRuntime();
-  const descriptorPath = managerDescriptorPath(runtime, realFs.realpathSync.native(projectCwd));
+  const descriptorPath = managerDescriptorPath(realFs.realpathSync.native(projectCwd));
   try {
     const context = fakeContext(pi.entries) as any;
     context.cwd = projectCwd;
@@ -10672,7 +10672,6 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
         );
       }
       const descriptorPath = managerDescriptorPath(
-        supervisionRuntime(),
         join(tmpdir(), "incompatible-manager-repository"),
       );
       const converged = readManagerDescriptor(
@@ -11822,10 +11821,7 @@ test("a Lead without a Manager routes upward to Chief and keeps peer presence", 
     repoKey: "repo-key",
     canonicalRepoKey: join(tmpdir(), "mock-manager-repo"),
   });
-  const managerDescriptor = managerDescriptorPath(
-    supervisionRuntime(),
-    join(tmpdir(), "mock-manager-repo"),
-  );
+  const managerDescriptor = managerDescriptorPath(join(tmpdir(), "mock-manager-repo"));
   const managerLock = `${managerDescriptor}.lock`;
   const deadPid = 2147483647;
   const deadClaim = { ...managerLease.descriptor.claim, pid: deadPid };
@@ -13280,13 +13276,8 @@ test("Chief accepts a recorded Manager sender independently of source workspace"
     repoKey: "/tmp",
     canonicalRepoKey: realFs.realpathSync.native("/tmp"),
   });
-  const managerRuntime = supervisionRuntime();
-  const selectedDescriptorPath = managerDescriptorPath(
-    managerRuntime,
-    realFs.realpathSync.native("/tmp"),
-  );
+  const selectedDescriptorPath = managerDescriptorPath(realFs.realpathSync.native("/tmp"));
   const unrelatedMalformedPath = managerDescriptorPath(
-    managerRuntime,
     join(tmpdir(), "unrelated-malformed-manager"),
   );
   try {

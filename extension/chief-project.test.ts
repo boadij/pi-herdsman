@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,11 +15,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import os, { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createChiefProjectRuntime } from "./chief-project.ts";
+import { createChiefProjectRuntime, listUnsettledManagerLaunches } from "./chief-project.ts";
 import { reserveCoordinatorSession } from "./coordinator-session.ts";
 import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
 import { acquireProcessLock } from "./lock.ts";
@@ -45,6 +46,19 @@ import {
 
 test.before(() => {
   process.env.HERDR_SOCKET_PATH = join(PI_AGENT_ROOT, "test-herdr.sock");
+});
+
+test("unsettled Manager inventory distinguishes absent storage from invalid storage", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "manager-inventory-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const account = os.userInfo();
+  t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+  const runtime = supervisionRuntime();
+  const result = () => listUnsettledManagerLaunches(runtime);
+  assert.deepEqual(result(), { complete: true, sessions: [] });
+  assert.deepEqual(readdirSync(home), []);
+  writeFileSync(join(home, ".pi"), "not a directory");
+  assert.deepEqual(result(), { complete: false, sessions: [] });
 });
 
 test("native Coordinator reservation persists exact Lead identity before conversation", (t) => {
@@ -322,6 +336,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       if (nativeOnly) mkdirSync(subdirectory);
       const priorSocket = process.env.HERDR_SOCKET_PATH;
       process.env.HERDR_SOCKET_PATH = join(root, "socket");
+      const account = os.userInfo();
+      t.mock.method(os, "userInfo", () => ({ ...account, homedir: root }));
       const runtime = supervisionRuntime();
       let currentRuntime = runtime;
       const build = { version: "test", sha256: "a".repeat(64) };
@@ -352,7 +368,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       let id: string | undefined;
       let managerPublished = false;
       let expectedHistoryAtLaunch: string | undefined;
-      const descriptorPath = managerDescriptorPath(runtime, canonicalRepoKey);
+      const descriptorPath = managerDescriptorPath(canonicalRepoKey);
       const delayedDescriptor = descriptorPath + ".delayed";
       const guardPath = descriptorPath + ".unsettled";
       const intents = join(runtime.root, "manager-start-intents");
@@ -1117,13 +1133,47 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         if (scenario === "uncertain")
           assert.equal(readCoordinatorStartAttempt(runtime, id)?.paneId, pane.pane_id);
         const guardBefore = readFileSync(guardPath, "utf8");
+        assert.deepEqual(listUnsettledManagerLaunches(runtime), { complete: true, sessions: [id] });
+        if (scenario === "uncertain") {
+          if (process.platform !== "win32") {
+            chmodSync(dirname(guardPath), 0o755);
+            chmodSync(guardPath, 0o666);
+            assert.deepEqual(listUnsettledManagerLaunches(runtime), {
+              complete: false,
+              sessions: [],
+            });
+            const blocked = await start();
+            assert.ok("stage" in blocked && blocked.stage === "unsettled_launch");
+            assert.equal(launches, 1);
+            assert.equal(readFileSync(guardPath, "utf8"), guardBefore);
+            assert.equal(statSync(guardPath).mode & 0o777, 0o666);
+            chmodSync(guardPath, 0o600);
+          }
+          // Simulate an offline transfer of a durable reservation produced by the real launch workflow.
+          const authority = dirname(dirname(guardPath));
+          const old = join(root, ".pi-herdsman", "manager-authority-v1");
+          mkdirSync(dirname(old), { mode: 0o700 });
+          renameSync(authority, old);
+          const oldGuard = join(old, "managers", basename(guardPath));
+          await assert.rejects(start(), /offline transition/);
+          assert.equal(launches, 1);
+          assert.equal(existsSync(authority), false);
+          assert.equal(readFileSync(oldGuard, "utf8"), guardBefore);
+          assert.deepEqual(listUnsettledManagerLaunches(runtime), {
+            complete: false,
+            sessions: [],
+          });
+          renameSync(old, authority);
+          assert.equal(readFileSync(guardPath, "utf8"), guardBefore);
+        }
         process.env.PI_CODING_AGENT_DIR = join(root, "other-profile");
         currentRuntime = supervisionRuntime(join(root, "socket"));
         try {
-          assert.equal(
-            managerDescriptorPath(currentRuntime, canonicalRepoKey) + ".unsettled",
-            guardPath,
-          );
+          assert.equal(managerDescriptorPath(canonicalRepoKey) + ".unsettled", guardPath);
+          assert.deepEqual(listUnsettledManagerLaunches(currentRuntime), {
+            complete: true,
+            sessions: [],
+          });
           for (const retry of [start, resume]) {
             const blocked = await retry();
             assert.ok("stage" in blocked && blocked.stage === "unsettled_launch");
