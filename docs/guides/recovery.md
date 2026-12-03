@@ -202,11 +202,11 @@ See [Lost and unknown states](../reference/agent-states.md#unknown) and
 
 ## Inactivity advisory
 
-A working Agent may be marked stale after two minutes without qualifying
-progress in its last observed assistant response, or ten minutes without
-qualifying progress in ordinary execution. Long tool operations can
-legitimately take longer.
-See [Health attention](#health-attention) for the recovery options.
+A working Agent may be marked stale after ten minutes without a qualifying
+progress event. Long tool operations can legitimately take longer. The advisory
+contains activity metadata, not terminal output. Inspect explicitly if you need
+to diagnose the work; do not interrupt solely because it is stale.
+See [Health attention](#health-attention) for recovery options.
 
 ## Interrupt is still pending
 

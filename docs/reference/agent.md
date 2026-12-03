@@ -323,19 +323,19 @@ eligible callable coordination tools for the active record.
 
 Each actionable live agent record includes:
 
-| Field                                                                             | Meaning                                                                                                                                                                                                         |
-| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent`                                                                           | Exact live logical agent identity to pass to the applicable `inspect_agent`, `read_agent_transcript`, `steer_agent`, `interrupt_agent`, `reply_agent`, or `stop_agent` tool. It is not a continuation identity. |
-| `state`                                                                           | Safe lifecycle state for observability.                                                                                                                                                                         |
-| `available_tools`                                                                 | Snapshot of currently eligible callable tools, using their exact names.                                                                                                                                         |
-| `workspace_id`, `pane_id`, `tab_id`, `tab_label`                                  | Herdr identity evidence.                                                                                                                                                                                        |
-| `cwd`, `pi_session_id`, `pi_session_path`                                         | Agent location and Pi session evidence.                                                                                                                                                                         |
-| `owner_session_id`                                                                | Exact direct owner Pi session.                                                                                                                                                                                  |
-| `model`, `thinking`                                                               | Last reported Pi runtime model ID and thinking level, each optional.                                                                                                                                            |
-| `agent_definition`                                                                | Effective definition name.                                                                                                                                                                                      |
-| `active_request_id`, `last_activity_at`, `stale`, `inactive_ms`, `activity_phase` | Assignment and advisory activity evidence.                                                                                                                                                                      |
-| `parent_label`                                                                    | Durable parent assignment when the parent is visible.                                                                                                                                                           |
-| `cleanup_error`, `result_error`, `diagnostic`, `tokens`                           | Bounded recovery and presentation evidence when present.                                                                                                                                                        |
+| Field                                                           | Meaning                                                                                                                                                                                                         |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent`                                                         | Exact live logical agent identity to pass to the applicable `inspect_agent`, `read_agent_transcript`, `steer_agent`, `interrupt_agent`, `reply_agent`, or `stop_agent` tool. It is not a continuation identity. |
+| `state`                                                         | Safe lifecycle state for observability.                                                                                                                                                                         |
+| `available_tools`                                               | Snapshot of currently eligible callable tools, using their exact names.                                                                                                                                         |
+| `workspace_id`, `pane_id`, `tab_id`, `tab_label`                | Herdr identity evidence.                                                                                                                                                                                        |
+| `cwd`, `pi_session_id`, `pi_session_path`                       | Agent location and Pi session evidence.                                                                                                                                                                         |
+| `owner_session_id`                                              | Exact direct owner Pi session.                                                                                                                                                                                  |
+| `model`, `thinking`                                             | Last reported Pi runtime model ID and thinking level, each optional.                                                                                                                                            |
+| `agent_definition`                                              | Effective definition name.                                                                                                                                                                                      |
+| `active_request_id`, `last_activity_at`, `stale`, `inactive_ms` | Assignment and advisory activity evidence.                                                                                                                                                                      |
+| `parent_label`                                                  | Durable parent assignment when the parent is visible.                                                                                                                                                           |
+| `cleanup_error`, `result_error`, `diagnostic`, `tokens`         | Bounded recovery and presentation evidence when present.                                                                                                                                                        |
 
 `model` and `thinking` describe the last settings Pi reported for a verified
 live Agent, not its configured defaults or requested overrides. Each field
@@ -408,31 +408,18 @@ original, independently identifiable messages together, with one triggering
 message to wake the idle owner. Collection is limited by the existing
 recipient fan-in message and byte budgets; overflow remains eligible for a
 later scan. This scan-local budget is separate from the subsequent startup
-fan-in budget. A scan attempts at most one first-time stale live diagnostic,
-so additional initial stale inspections wait for another scan. A reminder
-starts its normal cooldown only after both its own message and the triggering
-message are found on the exact owner's current Pi conversation branch. At the
-next eligible idle scan after a 30-second grace, still-current unreceived
-attention can retry. If the trigger resolved, a current sibling can be sent
-again to wake the owner. A receipt proves conversation delivery, not model
-inference, intervention, or assignment recovery. An observation failure does
-not authorize attention from a cached snapshot; recurring scan errors are
-reported without repeating the same diagnostic until observation succeeds.
+fan-in budget. Submission is best-effort and does not prove that the owner
+received or acted on a message.
 
 Persistent actionable attention may repeat while the same condition remains
 unresolved. Reminder timing is process-local and advisory, not a mailbox API;
 restarting may cause an unresolved condition to be reminded again. The normal
 cadence for other repeatable conditions is approximately `5m → 2m30s → 1m15s → 1m`.
-The first stale advisory is eligible after two minutes without qualifying
-assistant progress when the last observed phase is an assistant response, or
-ten minutes without qualifying progress otherwise. Unchanged stale episodes
-repeat approximately every five minutes, subject to 30-second scan granularity.
+The first stale advisory remains eligible after ten minutes without qualifying
+execution progress; unchanged stale episodes repeat approximately every five
+minutes, subject to 30-second scan granularity.
 
-The first stale attention for an episode attempts one bounded live inspect
-capture when inspect is currently authorized. The automatic capture has a short
-health-path deadline and does not change agent state. The stale message may
-carry the same live evidence fields exposed by inspect. Repeated reminders for
-the same episode do not automatically capture again.
+Stale messages include assignment and activity metadata, not terminal captures.
 
 Generic attention reasons are:
 
@@ -447,7 +434,7 @@ Generic attention reasons are:
 - `handoff`: an old durable request remains unacknowledged; do not duplicate or
   resubmit it because non-acknowledgement does not prove non-delivery;
 - `unknown`: physical identity is ambiguous and remains fail-closed, with no
-  mutation actions and at most one confirmed notification per episode.
+  mutation actions and at most one attention event per episode.
 
 Stale and lost assignments, and delivered `await_owner` questions, retain their
 dedicated message types. Stale attention is advisory and does not by itself
@@ -456,31 +443,23 @@ The public `blocked` projection can also mean that a delegating parent is
 waiting for direct children; that progress-capable parent state is distinct
 from a live Herdr runtime reporting `blocked`.
 
-Other initial attention eligibility: interrupt recovery after 60 seconds in
-the current pending phase
+Initial attention eligibility is: stale after ten minutes without qualifying
+progress; interrupt recovery after 60 seconds in the current pending phase
 (see [Interrupt recovery](agent-states.md#interrupt-recovery)); lost,
 `result_error`, live runtime `blocked`, and physical `unknown`
 immediately; an old retained handoff after ten minutes; and a delivered
 `await_owner` reminder approximately five minutes after health reconciliation
 first observes that the original ask was successfully delivered. The reminder
 path never duplicates first ask delivery. Unknown is the exception to repeated
-attention: it is one confirmed notification per unresolved physical-identity
-episode.
+attention: it is one notification per unresolved physical-identity episode.
 
-For stale recovery, use supplied evidence first. If it is absent or
-insufficient, perform at most one bounded diagnostic read: `read_agent_transcript` for
-persisted conversation/tool history or `inspect_agent` for live terminal/process
-evidence. Do not repeat a read solely because the same stale episode was
-reminded again. `steer_agent` acceptance means a cooperative correction was queued
-for Pi, not that the current operation observed it: Pi delivers it after the
-current assistant turn and its tool calls reach a steering boundary. An unchanged
-stale episode means no qualifying execution boundary occurred, so a steer queued
-during that episode cannot yet have taken effect. Continue waiting only while
-existing evidence positively supports legitimate long-running work; otherwise
-use `interrupt_agent` to preempt the active Pi operation and continue the same
-assignment. It supersedes earlier undelivered steering. Use `stop_agent` only
-when abandoning the assignment is intended. Do not poll or create another
-delivery path for health attention.
+If diagnosis would change your decision, use an available diagnostic tool:
+read_agent_transcript for persisted conversation and tool history, or
+inspect_agent for live terminal and process evidence. Do not repeat a read
+solely because the same advisory recurs. A queued steer does not preempt
+current work. Use interrupt_agent only when the current operation must be
+abandoned and the assignment should continue; use stop_agent only when
+abandoning the assignment is intended. Staleness alone warrants neither.
 
 ## `inspect_agent`
 

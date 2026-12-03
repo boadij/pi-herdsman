@@ -45,7 +45,6 @@ export interface ManagedAgentState {
   projectAssignmentId?: string;
   pendingAskId?: string;
   lastActivityAt?: number;
-  activityPhase?: "assistant";
   completedRequestId?: string;
   resultError?: ResultPersistenceError;
   pendingInterrupt?: {
@@ -521,7 +520,6 @@ function validate(
           "projectAssignmentId",
           "pendingAskId",
           "lastActivityAt",
-          "activityPhase",
           "completedRequestId",
           "resultError",
           "lastAck",
@@ -676,13 +674,6 @@ function validate(
     for (const field of ["activeRequestId", "completedRequestId"])
       if (v[field] !== undefined && (!UUID.test(v[field]) || typeof v[field] !== "string"))
         throw new Error(`Invalid ${field}`);
-    if (
-      v.activityPhase !== undefined &&
-      (v.activityPhase !== "assistant" || v.lastActivityAt === undefined || !v.activeRequestId)
-    )
-      throw new Error(
-        "Invalid mailbox activityPhase: requires assistant, lastActivityAt and activeRequestId",
-      );
     if (v.pendingAskId !== undefined && !UUID.test(v.pendingAskId as string))
       throw new Error("Invalid pendingAskId");
     if (v.pendingAskId !== undefined && !v.activeRequestId)

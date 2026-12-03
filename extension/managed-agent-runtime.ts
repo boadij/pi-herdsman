@@ -2164,7 +2164,6 @@ export function registerManagedAgentInputHandlers(
         activeRequestId: id,
         completedRequestId: undefined,
         lastActivityAt: Date.now(),
-        activityPhase: undefined,
         lastAck: { requestId: id, accepted: true, acknowledgedAt: Date.now() },
         updatedAt: Date.now(),
       }));
@@ -2223,7 +2222,7 @@ export function registerManagedAgentActivityHandlers(
   pi: ExtensionAPI,
   execution: ReturnType<typeof createManagedAgentExecutionState>,
   options: {
-    touchActivity(now?: number, force?: boolean, phase?: ManagedAgentState["activityPhase"]): void;
+    touchActivity(): void;
     resetAssignmentGuidance(): void;
     reportMetadata(
       state: ManagedAgentState,
@@ -2273,31 +2272,7 @@ export function registerManagedAgentActivityHandlers(
     options.resetAssignmentGuidance();
     options.touchActivity();
   });
-  pi.on("message_start", (event) => {
-    if (event.message.role === "assistant") options.touchActivity(Date.now(), true, "assistant");
-  });
-  pi.on("message_update", (event) => {
-    if (event.message.role !== "assistant") return;
-    const update = event.assistantMessageEvent;
-    switch (update.type) {
-      case "text_delta":
-      case "thinking_delta":
-      case "toolcall_delta":
-        if (update.delta.length) options.touchActivity(Date.now(), false, "assistant");
-        break;
-      case "text_start":
-      case "text_end":
-      case "thinking_start":
-      case "thinking_end":
-      case "toolcall_start":
-      case "toolcall_end":
-        options.touchActivity(Date.now(), false, "assistant");
-        break;
-    }
-  });
-  pi.on("message_end", (event) => {
-    if (event.message.role === "assistant") options.touchActivity();
-  });
+  pi.on("message_update", () => options.touchActivity());
   pi.on("tool_execution_start", () => options.touchActivity());
   pi.on("tool_execution_end", () => options.touchActivity());
   pi.on("model_select", (event: ModelSelectEvent, ctx: ExtensionContext) => {
@@ -2372,7 +2347,6 @@ export function registerManagedAgentSettlementHandlers(
         activeRequestId: undefined,
         pendingInterrupt: undefined,
         lastActivityAt: undefined,
-        activityPhase: undefined,
         updatedAt: Date.now(),
       };
       writeAgentState(mailbox, nextState);
@@ -2561,7 +2535,6 @@ export function registerManagedAgentSettlementHandlers(
               pendingInterrupt: undefined,
               completedRequestId: undefined,
               lastActivityAt: undefined,
-              activityPhase: undefined,
               resultError: recovery,
               updatedAt: Date.now(),
             };
@@ -3106,58 +3079,23 @@ export function registerManagedAgentRuntime(
     activeContext: () => execution.agentContext,
     appendError: (ctx, error) => options.appendError(ctx, "pi_herdsman_state_error", error),
   });
-  let activityRetry: ReturnType<typeof setTimeout> | undefined;
-  const cancelActivityRetry = () => {
-    if (activityRetry) clearTimeout(activityRetry);
-    activityRetry = undefined;
-  };
-  const touchActivity = (
-    now = Date.now(),
-    force = false,
-    phase?: ManagedAgentState["activityPhase"],
-  ): void => {
-    cancelActivityRetry();
+  const touchActivity = (now = Date.now(), force = false): void => {
     const state = execution.assignment;
     if (!state?.activeRequestId || execution.pendingResult) return;
-    const phaseChanged = state.activityPhase !== phase;
     if (
       !force &&
-      !phaseChanged &&
       state.lastActivityAt !== undefined &&
       now >= state.lastActivityAt &&
       now - state.lastActivityAt < options.activityWriteMinMs
     )
       return;
-    const publish = (remaining: number, retry = false): void => {
-      const assignment = execution.assignment;
-      if (
-        !assignment ||
-        execution.pendingResult ||
-        assignment.activeRequestId !== state.activeRequestId ||
-        !sameManagedAgentIdentity(assignment, state)
-      )
-        return;
-      let obsolete = false;
-      const published = mutateAgentState((current) => {
-        obsolete =
-          current.activeRequestId !== state.activeRequestId ||
-          !!current.resultError ||
-          (retry && current.lastActivityAt !== undefined && current.lastActivityAt > now);
-        if (obsolete) return undefined;
-        return { ...current, activityPhase: phase, lastActivityAt: now, updatedAt: Date.now() };
-      });
-      if (published || obsolete || !remaining) return;
-      activityRetry = setTimeout(() => {
-        activityRetry = undefined;
-        publish(remaining - 1, true);
-      }, 250);
-      activityRetry.unref?.();
-    };
-    // Only failed transitions retry; subsequent native evidence supersedes this timestamp.
-    publish(phaseChanged ? 3 : 0);
+    mutateAgentState((current) => {
+      if (current.activeRequestId !== state.activeRequestId || current.resultError)
+        return undefined;
+      return { ...current, lastActivityAt: now, updatedAt: Date.now() };
+    });
   };
   const resetRequestPump = (): void => {
-    cancelActivityRetry();
     execution.stopRequestObserver?.();
     execution.stopRequestObserver = undefined;
     requestState.reset();
@@ -4066,7 +4004,6 @@ export function registerManagedAgentSessionStartHandler(
         execution.assignment = {
           ...candidate,
           ...existing,
-          activityPhase: undefined,
           build: options.build,
           updatedAt: Date.now(),
         };
@@ -4090,7 +4027,6 @@ export function registerManagedAgentSessionStartHandler(
                   activeRequestId: undefined,
                   completedRequestId: result.requestId,
                   lastActivityAt: undefined,
-                  activityPhase: undefined,
                   updatedAt: Date.now(),
                 };
               }
