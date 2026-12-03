@@ -3689,7 +3689,11 @@ async function runManagerStartupScenario(
   const untouchedOccupantPath = join(tmpdir(), `untouched-${unrelatedSession}.jsonl`);
   const secondSession = randomUUID();
   let childSession = "";
-  const repoKey = realFs.mkdtempSync(join(tmpdir(), "herdsman-repo-key-"));
+  const repoKey = realFs.realpathSync.native(
+    realFs.mkdtempSync(join(tmpdir(), "herdsman-repo-key-")),
+  );
+  const gitCwd = join(repoKey, "checkout");
+  realFs.mkdirSync(gitCwd);
   const reconciliationId = randomUUID();
   const reconciliationFile = join(repoKey, "reconciliation.jsonl");
   let childSessionPath = join(tmpdir(), `lead-${randomUUID()}.jsonl`);
@@ -3752,7 +3756,6 @@ async function runManagerStartupScenario(
   let aliasedCheckoutDeleted = false;
   let gitListOutput = "";
   let gitBranchOutput = "smoke/recover";
-  let gitCwd = "/tmp";
   const observedLeadWorkspace = () =>
     mode === "active-live-wrong-worktree" ? WORKSPACE : childWorkspace;
   const observedLeadCwd = () => (mode === "active-live-wrong-worktree" ? gitCwd : childPath);
@@ -4676,7 +4679,7 @@ async function runManagerStartupScenario(
   try {
     const activeBranch: any[] = pi.entries;
     const ctx = fakeContext(pi.entries, activeBranch) as any;
-    gitCwd = ctx.cwd;
+    ctx.cwd = gitCwd;
     if (["reconcile-present", "reconcile-detached", "reconcile-aliased-provenance"].includes(mode))
       realFs.mkdirSync(existingGitWorktree, { recursive: true });
     if (["preexisting", "preexisting-closed", "occupied", "multiple"].includes(mode))
@@ -5759,7 +5762,8 @@ async function runManagerStartupScenario(
             "/tmp/manager-root",
           );
           ownedTree = [researcher, scout, implementer, unrelatedResearcher];
-          const researcherSessionPath = `/tmp/${researcher.piSessionId}.jsonl`;
+          const researcherSessionPath = join(repoKey, `${researcher.piSessionId}.jsonl`);
+          researcher.piSessionFile = researcherSessionPath;
           const leadAcceptedHistory = [
             {
               type: "message",
