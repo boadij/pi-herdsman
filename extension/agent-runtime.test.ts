@@ -1737,9 +1737,11 @@ test("managed interrupt continues the same assignment after abort settlement", a
   const assignmentRequestId = REQUEST_ID;
   const initial = managedState("interrupt-agent", assignmentRequestId);
   writeAgentState(mailbox, initial);
-  t.mock.property(process, "env", {
-    ...process.env,
-    PI_HERDSMAN_ATTENTION_TRACE_OWNER: initial.ownerSessionId,
+  const previousTraceOwner = process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER;
+  process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER = initial.ownerSessionId;
+  t.after(() => {
+    if (previousTraceOwner === undefined) delete process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER;
+    else process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER = previousTraceOwner;
   });
   let aborted = 0;
   let editorText = "manual unsent draft";

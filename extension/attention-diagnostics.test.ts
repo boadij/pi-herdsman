@@ -20,7 +20,16 @@ const state = {
 test("attention trace is exact opt-in, private, coalesced, and reserves space for boundaries", (t) => {
   const root = mkdtempSync(join(tmpdir(), "herdsman-attention-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  t.mock.property(process, "env", { ...process.env, PI_CODING_AGENT_DIR: root, [selector]: "1" });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousSelector = process.env[selector];
+  process.env.PI_CODING_AGENT_DIR = root;
+  process.env[selector] = "1";
+  t.after(() => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousSelector === undefined) delete process.env[selector];
+    else process.env[selector] = previousSelector;
+  });
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const activity = () =>

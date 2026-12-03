@@ -10496,7 +10496,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     ) => {
       if (outcome === "owner_busy" || outcome === "delivery_guard")
         diagnosticTrace.outcome = outcome;
-      if (!scan) return;
+      if (!traceEnabled) return;
       for (const { state } of mailboxes)
         if (
           state.workspaceId === workspaceId &&
@@ -10543,7 +10543,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       allowTranscriptDefinitionFallback: false,
     });
     diagnosticTrace.failure = "scan_error";
-    if (scan) {
+    if (traceEnabled) {
       for (const { state } of mailboxes)
         if (
           state.workspaceId === workspaceId &&

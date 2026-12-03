@@ -4809,12 +4809,18 @@ test("busy owner observes direct and nested interruption recovery but only deliv
   }
 });
 
+function enableOwnerAttentionTrace(t: TestContext): void {
+  const previous = process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER;
+  process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER = LEAD_SESSION_ID;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER;
+    else process.env.PI_HERDSMAN_ATTENTION_TRACE_OWNER = previous;
+  });
+}
+
 test("stale scanner starts immediately, reschedules, deduplicates, and retries failed publication", async (t) => {
   setLeadEnvironment();
-  t.mock.property(process, "env", {
-    ...process.env,
-    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
-  });
+  enableOwnerAttentionTrace(t);
   const label = "scanner-agent";
   const mailbox = agentMailboxPath(WORKSPACE, label);
   let now = Date.now();
@@ -5536,10 +5542,7 @@ test("stale working parents remain visible while waiting parents project blocked
 
 test("mixed stale batch traces the non-stale trigger and its retry", async (t) => {
   setLeadEnvironment();
-  t.mock.property(process, "env", {
-    ...process.env,
-    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
-  });
+  enableOwnerAttentionTrace(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const stale = {
     ...managedState("a-stale-advisory", REQUEST_ID, recoveryIdentity("a-stale-advisory")),
@@ -5617,10 +5620,7 @@ test("mixed stale batch traces the non-stale trigger and its retry", async (t) =
 
 test("health scanner alerts true runtime blocking", async (t) => {
   setLeadEnvironment();
-  t.mock.property(process, "env", {
-    ...process.env,
-    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
-  });
+  enableOwnerAttentionTrace(t);
   const label = "runtime-blocked";
   const state = {
     ...managedState(label, REQUEST_ID, recoveryIdentity(label)),
@@ -7369,10 +7369,7 @@ test("cascade revalidates a live descendant mailbox before closing it", async ()
 
 test("stale scanner keeps one inventory in flight and deduplicates observation failures", async (t) => {
   setLeadEnvironment();
-  t.mock.property(process, "env", {
-    ...process.env,
-    PI_HERDSMAN_ATTENTION_TRACE_OWNER: LEAD_SESSION_ID,
-  });
+  enableOwnerAttentionTrace(t);
   const state = {
     ...managedState("pending-inventory", REQUEST_ID),
     lastActivityAt: Date.now(),
@@ -7497,6 +7494,52 @@ test("stale scanner keeps one inventory in flight and deduplicates observation f
   );
   assert.doesNotMatch(trace, /inventory unavailable|pending-inventory|not readable as state/);
   pi.events.get("session_shutdown")?.[0]();
+});
+
+test("stale scanner records per-Agent rejections after exhausting scan-run quota", async (t) => {
+  setLeadEnvironment();
+  enableOwnerAttentionTrace(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const assignmentId = randomUUID();
+  const state = managedState("scan-quota-agent", assignmentId);
+  const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
+  const context = fakeContext();
+  const pi = fakePi();
+  registerExtension!(pi.pi as never);
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(mailbox);
+  });
+  await pi.events.get("session_start")![0](undefined, context);
+  for (let i = 0; i < 128; i++) {
+    t.mock.timers.tick(30_000);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const directory = join(herdsmanDataRoot(), "attention-traces");
+  const [file] = readdirSync(directory);
+  assert.ok(file);
+  const records = () =>
+    readFileSync(join(directory, file), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const scanRuns = () => records().filter(({ event }) => event === "scan_run");
+  assert.equal(scanRuns().length, 256, "scan-run budget is exhausted");
+
+  writeAgentState(mailbox, state);
+  context.hasUI = true;
+  context.isIdle = () => false;
+  t.mock.timers.tick(30_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const rejection = records().find(
+    ({ event, outcome, assignmentId: id }) =>
+      event === "scan" && outcome === "owner_busy" && id === assignmentId,
+  );
+  assert.ok(rejection, "an independently budgeted Agent rejection is still recorded");
+  assert.equal(rejection.runId, state.runId);
+  assert.equal(rejection.scanId, undefined);
+  assert.equal(scanRuns().length, 256, "the scan-run budget stays bounded");
+  assert.equal(pi.sent.length, 0, "busy scans still cannot deliver attention");
 });
 
 test("stale scanner shutdown invalidates old inventory generation", async (t) => {
