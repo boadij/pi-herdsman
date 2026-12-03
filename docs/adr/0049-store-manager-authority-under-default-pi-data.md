@@ -5,7 +5,8 @@
 Accepted. Supersedes the account store placement in
 [ADR 0044](0044-recover-managers-by-exact-pi-session.md), and complements
 the profile-scoped storage decision in
-[ADR 0007](0007-store-durable-state-under-pi-agent-data.md).
+[ADR 0007](0007-store-durable-state-under-pi-agent-data.md). The old-store
+refusal and transition gate are superseded by the clarification below.
 
 ## Context
 
@@ -42,5 +43,16 @@ store exists or its absence cannot be verified; do not copy, merge, or delete
 state automatically. The supported transition requires account-wide
 quiescence and an explicitly authorized offline transfer, preserving retained
 launch evidence. The guard cannot prevent a later old process from writing
-to the old location, so mixed-version operation is unsupported. See
-[the recovery procedure](../guides/recovery.md#offline-manager-authority-transition).
+to the old location, so mixed-version operation is unsupported.
+
+## Subsequent clarification (2026-12-03): forward-only authority
+
+[#1255](https://github.com/boadij/pi-herdsman/issues/1255) removes the old-store
+refusal and historical authority detection, following
+[Forward-only runtime, agent-assisted migration](../development/product-philosophy.md#forward-only-runtime-agent-assisted-migration).
+Only `<canonical OS account home>/.pi/agent/pi-herdsman/account/manager-authority-v1/managers/`
+is live Manager authority. Normal runtime neither checks nor modifies historical
+stores. Current path integrity, record validation, locking and unresolved launch
+protections are unchanged. Mixed-version operation remains unsupported. Use the
+[upgrade skill](../../skills/herdsman-upgrade/SKILL.md) and release history for
+user-requested migration.

@@ -53,7 +53,6 @@ const {
   removeManagerRecoveryReference,
   managerAuthorityDirectory,
   managerDescriptorPath,
-  listLiveLegacyManagers,
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
@@ -3514,11 +3513,7 @@ test("Manager account authority validates the entire path", async (t) => {
   for (const scenario of [
     "fresh",
     "owned",
-    "empty old",
-    "old",
-    "both",
     "redirect",
-    "old redirect",
     "file",
     ...(posix ? ["writable ancestor", "writable leaf", "foreign owner"] : []),
     ...(posix && process.getuid?.() !== 0 ? ["inaccessible"] : []),
@@ -3534,7 +3529,6 @@ test("Manager account authority validates the entire path", async (t) => {
       const runtime = supervisionRuntime(socket());
       const directory = join(home, ...segments);
       const repo = join(home, "repo", ".git");
-      const old = join(home, ".pi-herdsman", "manager-authority-v1");
       const identity = {
         build: BUILD,
         piSessionId: id(),
@@ -3546,8 +3540,6 @@ test("Manager account authority validates the entire path", async (t) => {
       };
       if (scenario === "fresh" || scenario === "owned") {
         if (scenario === "owned") {
-          mkdirSync(dirname(old), { mode: 0o755 });
-          if (posix) chmodSync(dirname(old), 0o755);
           for (const [i, segment] of segments.entries()) {
             const path = join(home, ...segments.slice(0, i), segment);
             mkdirSync(path);
@@ -3563,7 +3555,6 @@ test("Manager account authority validates the entire path", async (t) => {
         assert.deepEqual(listManagerDescriptors(runtime), []);
         const lease = claimManagerLease(identity, runtime);
         try {
-          assert.deepEqual(listLiveLegacyManagers(runtime, repo), []);
           if (posix) {
             for (const [i] of segments.entries()) {
               const mode: number =
@@ -3571,7 +3562,6 @@ test("Manager account authority validates the entire path", async (t) => {
               assert.equal(statSync(join(home, ...segments.slice(0, i + 1))).mode & 0o777, mode);
             }
             assert.equal(statSync(managerDescriptorPath(repo)).mode & 0o777, 0o600);
-            if (scenario === "owned") assert.equal(statSync(dirname(old)).mode & 0o777, 0o755);
           }
         } finally {
           lease.release();
@@ -3581,25 +3571,9 @@ test("Manager account authority validates the entire path", async (t) => {
       let path = join(home, ".pi");
       let reason: RegExp;
       switch (scenario) {
-        case "empty old":
-        case "both":
-        case "old":
-          if (scenario === "both") {
-            mkdirSync(directory, { recursive: true, mode: 0o700 });
-            writeFileSync(join(directory, "sentinel"), "new evidence");
-          }
-          mkdirSync(old, { recursive: true, mode: 0o700 });
-          if (scenario !== "empty old") writeFileSync(join(old, "sentinel"), "old evidence");
-          path = old;
-          reason = /offline transition/;
-          break;
-        case "redirect":
-        case "old redirect": {
-          if (scenario === "old redirect") path = dirname(old);
-          else {
-            mkdirSync(path);
-            path = join(path, "agent");
-          }
+        case "redirect": {
+          mkdirSync(path);
+          path = join(path, "agent");
           const target = join(home, "target");
           mkdirSync(target);
           symlinkSync(target, path, posix ? "dir" : "junction");
@@ -3633,16 +3607,54 @@ test("Manager account authority validates the entire path", async (t) => {
       assert.throws(() => claimManagerLease(identity, runtime), expected);
       assert.throws(() => listManagerDescriptors(runtime), expected);
       if (scenario.includes("redirect")) assert.deepEqual(readdirSync(join(home, "target")), []);
-      if (scenario === "empty old") {
-        assert.deepEqual(readdirSync(old), []);
-        assert.equal(existsSync(join(home, ".pi")), false);
-      }
-      if (scenario === "old" || scenario === "both") {
-        assert.equal(readFileSync(join(old, "sentinel"), "utf8"), "old evidence");
-        if (scenario === "both") assert.deepEqual(readdirSync(directory), ["sentinel"]);
-        else assert.equal(existsSync(join(home, ".pi")), false);
-      }
     });
+  }
+});
+
+test("Manager account authority ignores retained historical stores", (t) => {
+  const home = realFs.realpathSync.native(mkdtempSync(join(tmpdir(), "manager-home-")));
+  const account = os.userInfo();
+  t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const runtime = supervisionRuntime(socket());
+  const canonicalRepoKey = join(home, "repo", ".git");
+  const path = managerDescriptorPath(canonicalRepoKey);
+  const historical = [
+    join(home, ".pi-herdsman", "manager-authority-v1", "managers"),
+    join(home, ".pi", "agent", "pi-herdsman", "runtime", "manager-authority-v1", "managers"),
+  ].map((directory) => join(directory, basename(path) + ".unsettled"));
+  for (const [i, file] of historical.entries()) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, "retained reservation " + i);
+  }
+  assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
+  assert.deepEqual(listManagerDescriptors(runtime, true), []);
+  assert.equal(existsSync(dirname(path)), false);
+
+  const acquire = () =>
+    claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: id(),
+        paneId: "pane",
+        tabId: "tab",
+        workspaceId: "workspace",
+        repoKey: "repo",
+        canonicalRepoKey,
+      },
+      runtime,
+    );
+  const lease = acquire();
+  try {
+    assert.deepEqual(listManagerDescriptors(runtime, true), [lease.descriptor]);
+    assert.throws(acquire, ProcessLockOccupiedError);
+  } finally {
+    lease.release();
+  }
+  assert.deepEqual(readdirSync(dirname(path)), []);
+  for (const [i, file] of historical.entries()) {
+    assert.deepEqual(readdirSync(dirname(file)), [basename(file)]);
+    assert.equal(readFileSync(file, "utf8"), "retained reservation " + i);
   }
 });
 
@@ -3743,14 +3755,9 @@ test("Manager releases validate captured ancestors and permit cleanup after repa
       renameSync(relocated, ancestor);
       checkUnchanged();
 
-      // An unrelated transition gate blocks new claims, not safe cleanup of the captured claim.
-      const old = join(home, ".pi-herdsman", "manager-authority-v1");
-      mkdirSync(old, { recursive: true });
-      assert.throws(() => managerDescriptorPath(repo), /offline transition/);
       claim.release();
       assert.equal(existsSync(lock), false);
       assert.equal(existsSync(descriptor), false);
-      assert.equal(existsSync(old), true);
     });
   }
 });
@@ -3911,7 +3918,20 @@ test("Manager descriptor status distinguishes live, incomplete, and absent autho
       descriptor: lease.descriptor,
       live: true,
     });
-    unlinkSync(managerDescriptorPath(canonicalRepoKey));
+    const path = managerDescriptorPath(canonicalRepoKey);
+    for (const change of [
+      { canonicalRepoKey: undefined },
+      { socketKey: undefined },
+      { profileKey: undefined },
+      { unexpected: true },
+    ]) {
+      writeFileSync(path, JSON.stringify({ ...lease.descriptor, ...change }));
+      assert.throws(
+        () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
+        /Unable to verify Manager descriptor/,
+      );
+    }
+    unlinkSync(path);
     assert.throws(
       () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
       /Unable to verify Manager descriptor/,

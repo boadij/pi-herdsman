@@ -14,7 +14,6 @@ import {
   type HerdrSessionSnapshot,
 } from "./herdr.ts";
 import { readManagerLockStatus } from "./lock.ts";
-import { requireNoLiveLegacyManager } from "./manager-git.ts";
 import { readSavedManagerSession } from "./manager-recovery.ts";
 import { resolveLocalRepositoryPath } from "./repository.ts";
 import {
@@ -402,8 +401,6 @@ export async function discoverEnvironment(
           throw new Error("Manager launch is unsettled or in progress");
       };
       checkNoPendingLaunch();
-      const workspaceId = project.workspaces.find((workspace) => workspace.isPrimary)?.workspaceId;
-      await requireNoLiveLegacyManager(pi, runtime, key, workspaceId, signal);
       signal.throwIfAborted();
       const reference = readManagerRecoveryReference(runtime, key);
       const known = recoveryResults.get(key);

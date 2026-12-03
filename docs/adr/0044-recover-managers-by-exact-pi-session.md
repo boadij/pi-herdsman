@@ -3,7 +3,9 @@
 ## Status
 
 Accepted. [ADR 0049](0049-store-manager-authority-under-default-pi-data.md)
-supersedes only the store placement and its associated upgrade guidance.
+supersedes the store placement and, as subsequently clarified, the historical
+authority detection and associated upgrade guidance. The exact-session recovery
+and repository-scoped authority decisions remain in force.
 
 ## Context
 
