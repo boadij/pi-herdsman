@@ -121,6 +121,30 @@ Prefer existing Pi and Herdr interaction mechanisms. Introduce approval
 persistence or additional UI infrastructure only when demonstrated lifecycle
 requirements make them necessary.
 
+## Forward-only runtime, agent-assisted migration
+
+Maintain the best current architecture, not historical architectures. Prefer
+intentional breaking changes when they improve correctness, simplicity,
+maintainability, performance, or usability.
+
+The runtime implements current contracts. Do not retain legacy paths, aliases,
+fallback readers, historical detection gates, compatibility layers, or
+automatic migration machinery by default.
+
+Make practical migration part of designing breaking changes. Preserve actionable
+migration knowledge in release history and enable the
+[agent-assisted upgrade skill](../../skills/herdsman-upgrade/SKILL.md) to
+discover, perform, and verify necessary adaptations using native capabilities,
+even when Herdsman cannot initialize.
+
+Preserve user data, customizations, identity, ownership, and recoverability
+without preserving obsolete implementation contracts. Forward-only runtime
+architecture does not preclude user-requested downgrades through migration.
+
+Backward compatibility and dedicated migration tooling require explicit
+justification by a concrete requirement. Deliberately supported current
+interoperability contracts and runtime integrity guarantees remain unaffected.
+
 ## Keep the core small and correct
 
 Prefer deletion, consolidation, native platform capabilities, and existing
