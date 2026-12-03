@@ -1,6 +1,6 @@
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, openSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { canonicalCwd, sameDirectory } from "./herdr.ts";
 import {
@@ -42,6 +42,8 @@ export function reserveCoordinatorSession(
 
   // Opening the materialized native header makes Pi persist later custom entries
   // immediately, without requiring a conversation to start.
+  // Pi creates session directories lazily; this write needs the parent first.
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(header) + "\n", { flag: "wx", mode: 0o600 });
   const saved = SessionManager.open(path);
   if (saved.getSessionId() !== id || !sameDirectory(saved.getCwd(), cwd))
