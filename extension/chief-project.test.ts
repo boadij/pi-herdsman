@@ -312,7 +312,10 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const sourceKey = join(sourceCheckout, ".git");
       const origin = "https://example.test/owner/project.git";
       const gitDirectory = join(root, "project", ".git");
-      if (!cloneFromCheckout) mkdirSync(gitDirectory, { recursive: true });
+      if (!cloneFromCheckout)
+        mkdirSync(scenario === "non-Git workspace" ? dirname(gitDirectory) : gitDirectory, {
+          recursive: true,
+        });
       const unrelated = scenario === "unrelated workspace pane at checkout root";
       if (scenario === "linked workspace" || unrelated) mkdirSync(sourceKey, { recursive: true });
       const repository = dirname(gitDirectory);
@@ -422,7 +425,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       if (unrelated) existingPanes.push(unrelatedPane);
       if (scenario === "non-Git workspace") existingPanes.push(pane);
       let launchId: string | undefined;
-      const ordinary = scenario === "ordinary Lead late readiness";
+      const ordinary =
+        scenario === "ordinary Lead late readiness" || scenario === "non-Git workspace";
       let ordinaryAgent: Record<string, unknown> | undefined;
       const publishPresence = (
         role: "manager" | "lead",
@@ -498,6 +502,22 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           if (command === "git") {
             const cwd = options?.cwd;
             let stdout = "";
+            if (scenario === "linked workspace" && args[0] === "worktree") {
+              assert.equal(cwd, repository);
+              assert.deepEqual(args, ["worktree", "list", "--porcelain", "-z"]);
+              return {
+                stdout: [
+                  "worktree " + repository,
+                  "HEAD " + "a".repeat(40),
+                  "branch refs/heads/project",
+                  "locked pi-herdsman: provisioning",
+                  "",
+                  "",
+                ].join(String.fromCharCode(0)),
+                stderr: "",
+                code: 0,
+              };
+            }
             if (args[0] === "rev-parse") {
               if (scenario === "non-Git workspace")
                 return { code: 128, stdout: "", stderr: "not a git repository" };
@@ -821,6 +841,33 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.deepEqual(placementCalls, []);
         assert.deepEqual(remainingIntents(), []);
       }
+      if (scenario === "non-Git workspace") {
+        const manager = { role: "manager" as const, workspace: workspace.workspace_id };
+        await assert.rejects(
+          chief.startCoordinator(manager, ctx),
+          /require a workspace inside a Git work tree/,
+        );
+        await assert.rejects(
+          chief.resumeManager({ workspace: workspace.workspace_id }, ctx),
+          /require a workspace inside a Git work tree/,
+        );
+        // Herdr observes only a pane directory; Git has no usable backlink.
+        const cowAlias = join(agentDir, "cow-root-alias");
+        symlinkSync(root, cowAlias, "junction");
+        updateConfig("cowWorktreeDirectory", cowAlias);
+        t.after(() => updateConfig("cowWorktreeDirectory", undefined));
+        const startOrdinary = () =>
+          chief.startCoordinator({ role: "lead", workspace: workspace.workspace_id }, ctx);
+        await assert.rejects(startOrdinary(), /CoW worktree readiness could not be verified/);
+        assert.deepEqual(placementCalls, []);
+        assert.equal(launches, 0);
+        assert.deepEqual(remainingIntents(), []);
+        updateConfig("cowWorktreeDirectory", join(root, "project-cow"));
+        // The same ordinary directory is valid outside the dedicated root.
+        assert.equal((await startOrdinary()).status, "partial_failure");
+        assert.equal(launches, 1);
+        return;
+      }
       if (ordinary) {
         const startLead = () =>
           chief.startCoordinator({ role: "lead", workspace: workspace.workspace_id }, ctx);
@@ -967,17 +1014,22 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         scenario === "missing workspace" ||
         scenario === "ambiguous workspace" ||
         scenario === "conflicting Git topology" ||
-        scenario === "linked workspace" ||
-        scenario === "non-Git workspace"
+        scenario === "linked workspace"
       ) {
+        if (scenario === "linked workspace") {
+          await assert.rejects(
+            chief.startCoordinator({ role: "lead", workspace: workspace.workspace_id }, ctx),
+            /provisioning is incomplete/,
+          );
+          assert.equal(launches, 0);
+          assert.deepEqual(remainingIntents(), []);
+        }
         const reason =
           scenario === "missing workspace" || scenario === "ambiguous workspace"
             ? /missing or ambiguous/
             : scenario === "conflicting Git topology"
               ? /Herdr repository does not match/
-              : scenario === "non-Git workspace"
-                ? /require a workspace inside a Git work tree/
-                : /existing primary Git workspace/;
+              : /existing primary Git workspace/;
         await assert.rejects(start(), reason);
         await assert.rejects(resume(), reason);
         assert.deepEqual(placementCalls, []);

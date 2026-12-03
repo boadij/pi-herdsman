@@ -43,6 +43,7 @@ import {
   setLeadEnvironment,
 } from "./support.ts";
 import { sameDirectory } from "./herdr.ts";
+import { WORKTREE_PROVISIONING_LOCK_REASON } from "./git-worktree.ts";
 
 initTheme("dark");
 
@@ -149,6 +150,7 @@ async function managerDelegateAssignmentTest(
   let createdBranch = "";
   let coordinatorTabCreated = false;
   let reportCheckoutAbsent = false;
+  let reportedLockReason: string | undefined;
   let gitStatusOutput = "";
   let started = false;
   let manager1Shutdown = false;
@@ -215,26 +217,25 @@ async function managerDelegateAssignmentTest(
       return respond({});
     }
     if (command === "git") {
-      if (
-        extendedPaths &&
-        created &&
-        !reportCheckoutAbsent &&
-        args[0] === "worktree" &&
-        args[1] === "list"
-      )
+      if (extendedPaths && !reportCheckoutAbsent && args[0] === "worktree" && args[1] === "list")
         return { stdout: git(args, options?.cwd), stderr: "", code: 0 };
       if (
         extendedPaths &&
         options?.cwd &&
         (options.cwd === childCwd || options.cwd === toNamespacedPath(childCwd)) &&
-        ((args[0] === "rev-parse" && args.includes("--git-common-dir")) ||
+        ((args[0] === "rev-parse" &&
+          (args.includes("--git-common-dir") || args.includes("--show-toplevel"))) ||
           args[0] === "symbolic-ref")
       ) {
         return { stdout: `${git(args, options.cwd)}\n`, stderr: "", code: 0 };
       }
       if (args[0] === "status") return { stdout: gitStatusOutput, stderr: "", code: 0 };
       if (args[0] === "rev-parse" && args[1] === "--show-toplevel")
-        return { stdout: `${childCwd}\n`, stderr: "", code: 0 };
+        return {
+          stdout: sameDirectory(options?.cwd ?? "", childCwd) ? childCwd : repoPath,
+          stderr: "",
+          code: 0,
+        };
       if (
         args[0] === "rev-parse" &&
         args[1] === "--path-format=absolute" &&
@@ -261,11 +262,12 @@ async function managerDelegateAssignmentTest(
             `HEAD ${"0".repeat(40)}`,
             "branch refs/heads/main",
             "",
-            ...(!reportCheckoutAbsent
+            ...(created && !reportCheckoutAbsent
               ? [
                   `worktree ${realFs.realpathSync(childCwd)}`,
                   `HEAD ${"1".repeat(40)}`,
                   `branch refs/heads/${createdBranch}`,
+                  ...(reportedLockReason ? ["locked " + reportedLockReason] : []),
                   "",
                 ]
               : []),
@@ -274,7 +276,15 @@ async function managerDelegateAssignmentTest(
           stderr: "",
           code: 0,
         };
-      if (args[0] === "symbolic-ref") return { stdout: `${createdBranch}\n`, stderr: "", code: 0 };
+      if (args[0] === "symbolic-ref")
+        return {
+          stdout:
+            args.at(-1) === "HEAD" && !args.includes("--short")
+              ? "refs/heads/" + createdBranch
+              : createdBranch,
+          stderr: "",
+          code: 0,
+        };
     }
     if (
       (failScopeLookup || unavailableScope) &&
@@ -1006,6 +1016,21 @@ async function managerDelegateAssignmentTest(
     );
     assert.equal(confirmationPrompts, 0);
     gitStatusOutput = "";
+    if (projectTrusted && !extendedPaths && !authorityContention) {
+      reportedLockReason = WORKTREE_PROVISIONING_LOCK_REASON;
+      await assert.rejects(
+        removeTool.execute(
+          "remove-incomplete",
+          { branch: assignment.branch },
+          undefined,
+          undefined,
+          ctx,
+        ),
+        /provisioning is incomplete/,
+      );
+      assert.equal(confirmationPrompts, 0);
+      reportedLockReason = undefined;
+    }
     const requestedTool = await removeTool.execute(
       "remove",
       { branch: assignment.branch },

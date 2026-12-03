@@ -1,4 +1,5 @@
-import { readGitWorktreeInventory } from "../git-worktree.ts";
+import { provisionCowWorktree } from "../worktree-materialization.ts";
+import { isIncompleteWorktreeProvisioning, readGitWorktreeInventory } from "../git-worktree.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { StopOwnedAgentsResult } from "../agent-controller.ts";
 export type CoordinatorStopTarget = {
@@ -84,6 +85,10 @@ import {
   type ProcessLockClaim,
 } from "../lock.ts";
 import {
+  getCowSeedPaths,
+  readConfig,
+  resolveCowWorktreeDirectory,
+  setCowSeedPaths,
   isWorktreeRemovalPreapproved,
   effectiveMergePolicy,
   setWorktreeRemovalPreapproved,
@@ -120,7 +125,60 @@ import type { MessageFileInput } from "../core.ts";
 import type { ManagedAgentState } from "../mailbox.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync, statSync, unlinkSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+
+type GitWorktreeInventory = NonNullable<Awaited<ReturnType<typeof readGitWorktreeInventory>>>;
+
+export function provisioningBlocked(
+  entry: GitWorktreeInventory[number],
+  directory: string,
+): boolean {
+  if (!entry.locked) return false;
+  return isIncompleteWorktreeProvisioning(
+    { ...entry, path: physicalPathIfPresent(entry.path) },
+    physicalPathIfPresent(directory),
+  );
+}
+
+export function physicalPathIfPresent(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    const parent = dirname(path);
+    return parent === path ? path : join(physicalPathIfPresent(parent), basename(path));
+  }
+}
+
+export function assertReadyGitWorktreeEntry(
+  inventory: GitWorktreeInventory | undefined,
+  checkout: string,
+  directory: string,
+  branch?: string,
+) {
+  const matches = inventory?.filter(
+    (entry) => resolve(entry.path) === resolve(checkout) || sameDirectory(entry.path, checkout),
+  );
+  const entry = matches?.[0];
+  if (entry && provisioningBlocked(entry, directory))
+    throw new Error(
+      "Git worktree provisioning is incomplete at " + checkout + "; worktree preserved",
+    );
+  if (
+    !isAbsolute(checkout) ||
+    matches?.length !== 1 ||
+    !entry?.head ||
+    /^0+$/u.test(entry.head) ||
+    entry.prunable ||
+    gitPathStatus(checkout) !== "present" ||
+    (branch !== undefined &&
+      (entry.branch !== branch ||
+        entry.detached ||
+        inventory?.filter((candidate) => candidate.branch === branch).length !== 1))
+  )
+    throw new Error("Git inventory does not verify the exact ready checkout and branch");
+}
 
 export type ManagerEvidence = (
   ctx: ExtensionContext,
@@ -824,6 +882,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         "Git could not verify the exact linked checkout and repository; worktree preserved",
       );
     }
+    const checkoutEntry = gitWorktrees!.find((entry) => sameDirectory(entry.path, checkoutPath))!;
+    if (provisioningBlocked(checkoutEntry, resolveCowWorktreeDirectory(readConfig())))
+      throw new Error(
+        "Git worktree provisioning is incomplete; worktree preserved at " + checkoutPath,
+      );
     const git = await host.pi.exec("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
       cwd: checkoutPath,
       signal,
@@ -1651,8 +1714,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         )
       )
         throw new Error("Git worktree inventory is unavailable or inconsistent");
+      const cowDirectory = resolveCowWorktreeDirectory(readConfig());
       if (
-        inventory.some((worktree) => worktree.branch === branch) ||
+        inventory.some(
+          (worktree) =>
+            worktree.branch === branch ||
+            (!worktree.branch && provisioningBlocked(worktree, cowDirectory)),
+        ) ||
         topology.worktrees.some((worktree: any) => worktree?.branch === branch)
       )
         throw new Error("A checkout still uses this branch; assignment preserved");
@@ -1831,6 +1899,22 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!ctx.hasUI) throw new Error("Interactive session is no longer available");
     if (!sameRepositorySettingsIdentity(current, expected))
       throw new Error("Repository or session changed; reopen the selector");
+  };
+  const getRepositoryCowSeedPaths = async (ctx: ExtensionContext) => {
+    const identity = await repositorySettingsIdentity(ctx);
+    return { identity, paths: getCowSeedPaths(readConfig(), identity.repoKey) };
+  };
+  const setRepositoryCowSeedPaths = async (
+    paths: readonly string[],
+    ctx: ExtensionContext,
+    expectedIdentity: RepositorySettingsIdentity,
+    expectedPaths: readonly string[],
+  ) => {
+    if (!ctx.hasUI)
+      throw new Error("An interactive user is required to change repository settings");
+    await revalidateRepositorySettings(ctx, expectedIdentity);
+    setCowSeedPaths(expectedIdentity.repoKey, paths, expectedPaths);
+    return [...paths];
   };
   const getRemovalPreauthorization = async (ctx: ExtensionContext) => {
     const identity = await repositorySettingsIdentity(ctx);
@@ -3210,6 +3294,104 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     );
     if (topology?.source?.repo_key !== manager.repoKey || !Array.isArray(topology?.worktrees))
       throw new Error("Herdr worktree topology is not authoritative during project activation");
+    if (!sameDirectory(topology.source.source_checkout_path, localScope.checkoutPath))
+      throw new Error("Herdr topology does not identify the primary checkout");
+    const config = readConfig();
+    const cowDirectory = resolveCowWorktreeDirectory(config);
+    const seedPaths = getCowSeedPaths(config, manager.repoKey);
+    let provisionedCow = false;
+    const revalidateCowPolicy = async () => {
+      signal?.throwIfAborted();
+      verifyManagerAuthority("CoW provisioning or launch");
+      const scope = await localRepositoryScope(pi, ctx, manager.workspaceId, signal);
+      if (
+        !scope.isPrimary ||
+        scope.repoKey !== manager.repoKey ||
+        scope.checkoutPath !== localScope.checkoutPath ||
+        !ctx.isProjectTrusted()
+      )
+        throw new Error("Trusted primary repository identity changed during CoW provisioning");
+      const latest = readConfig();
+      if (
+        !latest.copyOnWriteWorktrees ||
+        resolveCowWorktreeDirectory(latest) !== cowDirectory ||
+        !isDeepStrictEqual(getCowSeedPaths(latest, manager.repoKey), seedPaths)
+      )
+        throw new Error("CoW worktree policy changed during provisioning or launch");
+      verifyManagerAuthority("CoW provisioning or launch");
+    };
+    const readInventory = () =>
+      readGitWorktreeInventory(pi, {
+        cwd: localScope.checkoutPath,
+        signal,
+        timeout: 10_000,
+      });
+    const herdrBranchEntries = topology.worktrees.filter(
+      (entry: HerdrRecord) => entry?.branch === branch,
+    );
+    const observeBranchCheckout = async () => {
+      const inventory = await readInventory();
+      if (!inventory?.some((entry) => sameDirectory(entry.path, localScope.checkoutPath)))
+        throw new Error("Git worktree inventory is unavailable or inconsistent");
+      const branchEntries = inventory.filter((entry) => entry.branch === branch);
+      if (branchEntries.length > 1 || herdrBranchEntries.length > 1)
+        throw new Error("Multiple worktrees match branch " + branch);
+      const existingPath = branchEntries[0]?.path;
+      for (const entry of inventory) {
+        if (
+          (entry.branch === branch ||
+            (!entry.branch && !existingPath) ||
+            herdrBranchEntries.some((worktree: HerdrRecord) =>
+              sameDirectory(entry.path, worktree.path),
+            )) &&
+          provisioningBlocked(entry, cowDirectory)
+        )
+          throw new Error(
+            "Git worktree provisioning is incomplete at " + entry.path + "; worktree preserved",
+          );
+      }
+      if (
+        herdrBranchEntries.length &&
+        !sameDirectory(herdrBranchEntries[0].path, existingPath ?? "")
+      )
+        throw new Error("Herdr and Git disagree on the exact branch checkout");
+      return existingPath;
+    };
+    const existingPath = await observeBranchCheckout();
+    const assertAssignedGitCheckout = async (checkout: string) => {
+      if (provisionedCow) await revalidateCowPolicy();
+      if (sameDirectory(checkout, localScope.checkoutPath))
+        throw new Error("The primary repository is not an assigned linked checkout");
+      const [inventory, root, common, branchResult] = await Promise.all([
+        readInventory(),
+        pi.exec("git", ["rev-parse", "--show-toplevel"], {
+          cwd: checkout,
+          signal,
+          timeout: 10_000,
+        }),
+        pi.exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+          cwd: checkout,
+          signal,
+          timeout: 10_000,
+        }),
+        pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], {
+          cwd: checkout,
+          signal,
+          timeout: 10_000,
+        }),
+      ]);
+      assertReadyGitWorktreeEntry(inventory, checkout, cowDirectory, branch);
+      if (
+        [root, common, branchResult].some(
+          (result) =>
+            result.code !== 0 || result.killed || result.truncated || result.stderr?.trim(),
+        ) ||
+        !sameDirectory(String(root.stdout ?? "").trim(), checkout) ||
+        !sameDirectory(String(common.stdout ?? "").trim(), manager.repoKey) ||
+        String(branchResult.stdout ?? "").trim() !== "refs/heads/" + branch
+      )
+        throw new Error("Herdr checkout does not match the assigned repository and branch");
+    };
     const existing = readProjectAssignment(runtime, manager.repoKey, branch);
     const assertRequestedDefinition = (assignment: ProjectAssignment | undefined) => {
       if (operation.action !== "resume" || !assignment) return;
@@ -3455,6 +3637,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         signal,
       );
     };
+    if (placement?.status === "matched") await assertAssignedGitCheckout(placement.path);
     if (!runningLead) await persistResumeSession();
     if (currentAssignment && operation.action === "resume") {
       const migrated = await migrateProjectAssignmentEvidenceAfter(
@@ -3513,6 +3696,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         !sameDirectory(currentPlacement.path, placement.path)
       )
         throw new Error("Assigned checkout placement changed during resume handoff");
+      await assertAssignedGitCheckout(currentPlacement.path);
       assertResumeSession(latest, currentPlacement.path);
     };
     if (branchWorktrees.length > 1)
@@ -3681,8 +3865,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     };
     if (operation.action !== "resume" && branchWorktrees[0]?.open_workspace_id)
       await assertUnoccupied(branchWorktrees[0].open_workspace_id);
-    if (operation.action === "delegate" && branchWorktrees.length === 0)
-      requireHerdrPiIntegration(agentDir);
+    if (operation.action === "delegate" && !existingPath) requireHerdrPiIntegration(agentDir);
     let assignment: ProjectAssignment;
     const evidenceScope =
       operation.action === "resume"
@@ -3777,50 +3960,32 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       let comparisonWarning: string | undefined;
       let effectiveProjectTrusted: boolean | undefined;
       let selectedDefinition: ReturnType<typeof resolveDefinition> | undefined;
-      const assignedPlacement =
-        operation.action === "resume"
-          ? resolveAssignmentCheckout(assignment, topology.worktrees, savedSessionCwd)
-          : undefined;
-      const matchingWorktrees =
-        operation.action === "resume"
-          ? assignedPlacement?.status === "matched"
-            ? [assignedPlacement.worktree]
-            : []
-          : topology.worktrees.filter((worktree: any) => worktree?.branch === assignment.branch);
-      if (matchingWorktrees.length > 1)
-        throw new Error(`Multiple Herdr worktrees match assignment branch ${assignment.branch}`);
-      if (matchingWorktrees.length === 1) {
-        const worktree = matchingWorktrees[0];
-        cwd = worktree?.path;
-        if (typeof cwd !== "string" || !cwd)
-          throw new Error(`Herdr worktree for branch ${assignment.branch} has no exact path`);
-        {
-          const opened = await runHerdr(
-            pi,
-            ctx,
-            [
-              "worktree",
-              "open",
-              "--cwd",
-              localScope.checkoutPath,
-              ...(assignedPlacement?.status === "matched"
-                ? ["--path", assignedPlacement.path]
-                : ["--branch", assignment.branch]),
-              "--no-focus",
-            ],
-            { signal },
+      const openExactWorktree = async (path: string) => {
+        await assertAssignedGitCheckout(path);
+        const opened = await runHerdr(
+          pi,
+          ctx,
+          ["worktree", "open", "--cwd", localScope.checkoutPath, "--path", path, "--no-focus"],
+          { signal },
+        );
+        workspaceId = opened?.workspace?.workspace_id;
+        initialPaneId = opened?.root_pane?.pane_id;
+        initialTabId = opened?.tab?.tab_id ?? opened?.root_pane?.tab_id;
+        cwd = opened?.worktree?.path;
+        if (
+          !cwd ||
+          !sameDirectory(cwd, path) ||
+          opened?.worktree?.branch !== branch ||
+          (opened.worktree.repo_key !== undefined && opened.worktree.repo_key !== manager.repoKey)
+        )
+          throw new Error(
+            "Herdr opened a different checkout than the persisted assignment or requested branch",
           );
-          workspaceId = opened?.workspace?.workspace_id;
-          initialPaneId = opened?.root_pane?.pane_id;
-          initialTabId = opened?.tab?.tab_id ?? opened?.root_pane?.tab_id;
-          cwd = opened?.worktree?.path;
-          if (
-            assignedPlacement?.status === "matched" &&
-            (!opened?.worktree?.path ||
-              !sameDirectory(opened.worktree.path, assignedPlacement.path))
-          )
-            throw new Error("Herdr opened a different checkout than the persisted assignment");
-        }
+      };
+      if (placement?.status === "matched") {
+        await openExactWorktree(placement.path);
+      } else if (operation.action === "delegate" && existingPath) {
+        await openExactWorktree(existingPath);
       } else {
         if (operation.action === "resume")
           throw new Error("The existing project checkout is unavailable");
@@ -3912,32 +4077,54 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             comparisonWarning = "Could not initialize the branch comparison target.";
           }
         }
-        const args = [
-          "worktree",
-          "create",
-          "--cwd",
-          localScope.checkoutPath,
-          "--branch",
-          assignment.branch,
-          "--no-focus",
-        ];
-        args.push("--base", operation.base ?? "HEAD");
-        const created = await runHerdr(pi, ctx, args, {
-          signal,
-          timeout: 180_000,
-        });
-        workspaceId = created?.workspace?.workspace_id;
-        initialPaneId = created?.root_pane?.pane_id;
-        initialTabId = created?.tab?.tab_id;
-        cwd = created?.worktree?.path;
-        if (created?.worktree?.branch && created.worktree.branch !== assignment.branch)
-          throw new Error(
-            "Herdr created a worktree on a different branch than the persisted assignment",
-          );
+        const cowPath =
+          config.copyOnWriteWorktrees && ctx.isProjectTrusted()
+            ? await provisionCowWorktree(pi, {
+                repository: localScope.checkoutPath,
+                canonicalRepoKey: localScope.canonicalRepoKey,
+                branch,
+                base: operation.base ?? "HEAD",
+                directory: cowDirectory,
+                seedPaths,
+                signal,
+                revalidate: revalidateCowPolicy,
+              })
+            : undefined;
+        if (cowPath) {
+          provisionedCow = true;
+          await openExactWorktree(cowPath);
+        } else {
+          // A pre-registration fallback is not permission to repurpose a concurrently added checkout.
+          if (await observeBranchCheckout())
+            throw new Error("Branch checkout appeared before creation; retry with fresh placement");
+          const args = [
+            "worktree",
+            "create",
+            "--cwd",
+            localScope.checkoutPath,
+            "--branch",
+            assignment.branch,
+            "--no-focus",
+          ];
+          args.push("--base", operation.base ?? "HEAD");
+          const created = await runHerdr(pi, ctx, args, {
+            signal,
+            timeout: 180_000,
+          });
+          workspaceId = created?.workspace?.workspace_id;
+          initialPaneId = created?.root_pane?.pane_id;
+          initialTabId = created?.tab?.tab_id;
+          cwd = created?.worktree?.path;
+          if (created?.worktree?.branch && created.worktree.branch !== assignment.branch)
+            throw new Error(
+              "Herdr created a worktree on a different branch than the persisted assignment",
+            );
+        }
       }
       if (
         typeof workspaceId !== "string" ||
         !workspaceId ||
+        workspaceId === primaryWorkspaceId ||
         typeof initialPaneId !== "string" ||
         !initialPaneId ||
         typeof initialTabId !== "string" ||
@@ -3946,42 +4133,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         !cwd
       )
         throw new Error("Herdr did not return exact worktree identities");
-      const assertAssignedGitCheckout = async (checkout: string) => {
-        const [common, branchResult] = await Promise.all([
-          pi.exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-            cwd: checkout,
-            signal,
-            timeout: 10_000,
-          }),
-          pi.exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
-            cwd: checkout,
-            signal,
-            timeout: 10_000,
-          }),
-        ]);
-        if (
-          common.code !== 0 ||
-          common.killed ||
-          common.stderr?.trim() ||
-          branchResult.code !== 0 ||
-          branchResult.killed ||
-          branchResult.stderr?.trim() ||
-          !isAbsolute(String(common.stdout ?? "").trim()) ||
-          !sameDirectory(String(common.stdout).trim(), manager.repoKey) ||
-          String(branchResult.stdout ?? "").trim() !== assignment.branch
-        )
-          throw new Error("Herdr checkout does not match the assigned repository and branch");
-      };
+      await assertAssignedGitCheckout(cwd);
       if (operation.action === "delegate") {
-        await assertAssignedGitCheckout(cwd);
-        if (
-          !isAbsolute(cwd!) ||
-          workspaceId === primaryWorkspaceId ||
-          !sameDirectory(topology.source.source_checkout_path, localScope.checkoutPath) ||
-          sameDirectory(cwd!, topology.source.source_checkout_path) ||
-          (matchingWorktrees.length === 1 && !sameDirectory(cwd!, matchingWorktrees[0]!.path))
-        )
-          throw new Error("Herdr checkout is not the verified linked project worktree");
         effectiveProjectTrusted = ctx.isProjectTrusted();
         selectedDefinition = resolveDefinition("lead", name, {
           usage: "assigned-lead",
@@ -4212,8 +4365,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           lead = candidate;
       }
       const revalidateStartupAuthority = async () => {
-        await assertResumePlacement();
         if (operation.action === "delegate") await assertAssignedGitCheckout(cwd!);
+        else await assertResumePlacement();
         const latest = readProjectAssignment(runtime, manager.repoKey, branch);
         if (
           latest?.id !== assignment.id ||
@@ -4374,7 +4527,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         const processInfo = await runHerdr(
           pi,
           ctx,
-          ["pane", "process-info", "--pane", initialPaneId],
+          ["pane", "process-info", "--pane", initialPaneId!],
           { signal },
         );
         const foreground = processInfo?.process_info?.foreground_processes;
@@ -4550,7 +4703,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 current.piSessionFile !== sessionPath
               )
                 throw new Error("Project assignment changed before Lead launch");
-              if (operation.action === "delegate") await assertAssignedGitCheckout(cwd);
+              if (operation.action === "delegate") await assertAssignedGitCheckout(cwd!);
               else await assertResumePlacement();
             },
             agentArgs,
@@ -5972,6 +6125,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     setRemovalPreauthorization,
     getRemovalPreauthorization,
     setRepositoryMergeOverride,
+    getRepositoryCowSeedPaths,
+    setRepositoryCowSeedPaths,
     forgetLegacyProjectAssignment,
     executeStaff,
     updateAssignmentEvidence,

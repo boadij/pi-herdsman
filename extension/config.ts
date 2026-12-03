@@ -3,8 +3,8 @@ import { dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lockSync } from "proper-lockfile";
 import { claimProcessLock } from "./lock.ts";
-import { resolveClonePath } from "./repository-path.ts";
-import { herdsmanConfigPath, writeFileAtomically } from "./storage.ts";
+import { hasControls, resolveClonePath, safeCloneSegment } from "./repository-path.ts";
+import { herdsmanConfigPath, herdsmanDataRoot, writeFileAtomically } from "./storage.ts";
 import {
   isLeadExecutionMode,
   isSpawnPlacement,
@@ -32,6 +32,9 @@ export type HerdsmanConfig = {
   peerFederationEnabled: boolean;
   autoActivateManager: boolean;
   projectsDirectory: string;
+  copyOnWriteWorktrees: boolean;
+  cowWorktreeDirectory: string | null;
+  cowSeedPaths: Record<string, string[]>;
   allowAgentCwdOverride: boolean;
   allowAgentModelOverrides: boolean;
   allowedAgentModels: string[];
@@ -60,6 +63,9 @@ export const DEFAULT_CONFIG: HerdsmanConfig = {
   peerFederationEnabled: true,
   autoActivateManager: false,
   projectsDirectory: "~/Projects",
+  copyOnWriteWorktrees: false,
+  cowWorktreeDirectory: null,
+  cowSeedPaths: {},
   allowAgentCwdOverride: false,
   allowAgentModelOverrides: false,
   allowedAgentModels: [],
@@ -106,6 +112,9 @@ const CONFIG_KEYS = new Set<ConfigKey>([
   "peerFederationEnabled",
   "autoActivateManager",
   "projectsDirectory",
+  "copyOnWriteWorktrees",
+  "cowWorktreeDirectory",
+  "cowSeedPaths",
   "allowAgentCwdOverride",
   "allowAgentModelOverrides",
   "allowedAgentModels",
@@ -149,16 +158,118 @@ function validRepoIdentity(value: unknown): value is string {
     value !== "__proto__" &&
     value !== "constructor" &&
     value !== "prototype" &&
-    !containsControlCharacter(value)
+    !hasControls(value)
   );
 }
 
-function containsControlCharacter(value: string): boolean {
-  for (let index = 0; index < value.length; index++) {
-    const code = value.charCodeAt(index);
-    if (code <= 0x1f || code === 0x7f) return true;
+export function validCowSeedPaths(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  const roots = new Set<string>();
+  for (const path of value) {
+    if (typeof path !== "string" || hasControls(path) || path.includes("\\")) return false;
+    if (
+      path
+        .split("/")
+        .some(
+          (part) =>
+            !part ||
+            part === "." ||
+            part === ".." ||
+            /^[a-z]:/i.test(part) ||
+            part.toLowerCase() === ".git" ||
+            (process.platform === "win32" && !safeCloneSegment(part)),
+        )
+    )
+      return false;
+    const root = process.platform === "win32" ? path.toLowerCase() : path;
+    if (roots.has(root)) return false;
+    roots.add(root);
   }
-  return false;
+  for (const root of roots) {
+    for (let slash = root.indexOf("/"); slash !== -1; slash = root.indexOf("/", slash + 1)) {
+      if (roots.has(root.slice(0, slash))) return false;
+    }
+  }
+  return true;
+}
+
+function parseCowSeedPathMap(value: unknown): Record<string, string[]> {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value))
+  )
+    throw new Error("Invalid Pi Herdsman config field cowSeedPaths");
+  const entries: [string, string[]][] = [];
+  for (const [repoKey, paths] of Object.entries(value)) {
+    if (!validRepoIdentity(repoKey) || !validCowSeedPaths(paths))
+      throw new Error("Invalid Pi Herdsman config field cowSeedPaths");
+    if (paths.length) entries.push([repoKey, [...paths]]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function validateCowWorktreeDirectory(value: unknown): asserts value is string | null {
+  if (value === null) return;
+  try {
+    if (typeof value === "string") {
+      resolveClonePath(value);
+      return;
+    }
+  } catch {
+    // Do not echo the configured path in diagnostics.
+  }
+  throw new Error(
+    "Invalid Pi Herdsman config field cowWorktreeDirectory: expected null, a safe absolute path or ~/ path",
+  );
+}
+
+export function resolveCowWorktreeDirectory(
+  config: Pick<HerdsmanConfig, "cowWorktreeDirectory">,
+): string {
+  return config.cowWorktreeDirectory === null
+    ? join(herdsmanDataRoot(), "worktrees")
+    : resolveClonePath(config.cowWorktreeDirectory);
+}
+
+export function getCowSeedPaths(
+  config: Pick<HerdsmanConfig, "cowSeedPaths">,
+  repoKey: string,
+): string[] {
+  if (!validRepoIdentity(repoKey)) throw new Error("A verified repository identity is required");
+  return Object.hasOwn(config.cowSeedPaths, repoKey) ? [...config.cowSeedPaths[repoKey]] : [];
+}
+
+// The caller must confirm with the user and revalidate repository/session identity before saving.
+export function setCowSeedPaths(
+  repoKey: string,
+  paths: readonly string[],
+  expected: readonly string[],
+): void {
+  if (!validRepoIdentity(repoKey)) throw new Error("A verified repository identity is required");
+  if (!validCowSeedPaths(paths) || !validCowSeedPaths(expected))
+    throw new Error("Invalid Pi Herdsman config field cowSeedPaths");
+  const path = herdsmanConfigPath();
+  const release = claimProcessLock(`${path}.lock`, {
+    name: "Pi Herdsman config update",
+  });
+  try {
+    const current = readRawConfig();
+    const cowSeedPaths = current.cowSeedPaths ?? {};
+    const previous = getCowSeedPaths({ cowSeedPaths }, repoKey);
+    if (
+      previous.length !== expected.length ||
+      previous.some((item, index) => item !== expected[index])
+    )
+      throw new Error("CoW seed paths changed before saving the setting; reopen the selector");
+    if (paths.length) cowSeedPaths[repoKey] = [...paths];
+    else delete cowSeedPaths[repoKey];
+    if (Object.keys(cowSeedPaths).length) current.cowSeedPaths = cowSeedPaths;
+    else delete current.cowSeedPaths;
+    writeRawConfig(path, current);
+  } finally {
+    release();
+  }
 }
 
 function validManagerMergeOverrides(value: unknown): value is Record<string, ManagerMergeSetting> {
@@ -227,6 +338,16 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
     validateProjectsDirectory(record.projectsDirectory);
     result.projectsDirectory = record.projectsDirectory;
   }
+  if ("copyOnWriteWorktrees" in record) {
+    if (typeof record.copyOnWriteWorktrees !== "boolean")
+      throw new Error("Invalid Pi Herdsman config field copyOnWriteWorktrees");
+    result.copyOnWriteWorktrees = record.copyOnWriteWorktrees;
+  }
+  if ("cowWorktreeDirectory" in record) {
+    validateCowWorktreeDirectory(record.cowWorktreeDirectory);
+    result.cowWorktreeDirectory = record.cowWorktreeDirectory;
+  }
+  if ("cowSeedPaths" in record) result.cowSeedPaths = parseCowSeedPathMap(record.cowSeedPaths);
   if ("allowAgentCwdOverride" in record) {
     if (typeof record.allowAgentCwdOverride !== "boolean")
       throw new Error("Invalid Pi Herdsman config field allowAgentCwdOverride");
@@ -341,15 +462,7 @@ export function setManagerMergeOverride(
     else overrides[repoKey] = enabled;
     if (Object.keys(overrides).length) current.managerMergeOverrides = overrides;
     else delete current.managerMergeOverrides;
-    if (Object.keys(current).length)
-      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
-    else {
-      try {
-        unlinkSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
+    writeRawConfig(path, current);
   } finally {
     release();
   }
@@ -375,15 +488,7 @@ export function setWorktreeRemovalPreapproved(
     else repos.delete(repoKey);
     if (repos.size) current.worktreeRemovalPreapprovedRepos = [...repos];
     else delete current.worktreeRemovalPreapprovedRepos;
-    if (Object.keys(current).length)
-      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
-    else {
-      try {
-        unlinkSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
+    writeRawConfig(path, current);
   } finally {
     release();
   }
@@ -399,8 +504,20 @@ function readRawConfig(): Partial<HerdsmanConfig> {
   }
 }
 
+function writeRawConfig(path: string, current: Partial<HerdsmanConfig>): void {
+  if (Object.keys(current).length)
+    writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
+  else {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+}
+
 export function readConfig(): HerdsmanConfig {
-  const config = { ...DEFAULT_CONFIG, ...readRawConfig() };
+  const config = { ...DEFAULT_CONFIG, cowSeedPaths: {}, ...readRawConfig() };
   config.managerMergeOverrides = { ...config.managerMergeOverrides };
   return config;
 }
@@ -578,6 +695,9 @@ export function updateConfig<K extends ConfigKey>(
       if (key === "autoActivateManager" && typeof value !== "boolean")
         throw new Error("Invalid Pi Herdsman config field autoActivateManager");
       if (key === "projectsDirectory") validateProjectsDirectory(value);
+      if (key === "copyOnWriteWorktrees" && typeof value !== "boolean")
+        throw new Error("Invalid Pi Herdsman config field copyOnWriteWorktrees");
+      if (key === "cowWorktreeDirectory") validateCowWorktreeDirectory(value);
       if (key === "allowAgentCwdOverride" && typeof value !== "boolean")
         throw new Error("Invalid Pi Herdsman config field allowAgentCwdOverride");
       if (key === "allowAgentModelOverrides" && typeof value !== "boolean")
@@ -606,17 +726,13 @@ export function updateConfig<K extends ConfigKey>(
         !validByteLimit(value)
       )
         throw new Error(`Invalid Pi Herdsman config field ${key}`);
-      current[key] = value;
+      if (key === "cowSeedPaths") {
+        const map = parseCowSeedPathMap(value);
+        if (Object.keys(map).length) current.cowSeedPaths = map;
+        else delete current.cowSeedPaths;
+      } else current[key] = value;
     } else delete current[key];
-    if (Object.keys(current).length)
-      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
-    else {
-      try {
-        unlinkSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
+    writeRawConfig(path, current);
   } finally {
     release();
   }

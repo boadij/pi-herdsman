@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import fs from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
@@ -17,6 +19,7 @@ import {
 import { rememberCoordinatorTarget } from "../coordinator-target.ts";
 import { acquireProcessLock, coordinatorAdmissionClaimIsCurrent } from "../lock.ts";
 import { OperationError } from "../errors.ts";
+import { WORKTREE_PROVISIONING_LOCK_REASON } from "../git-worktree.ts";
 import {
   herdsmanDataRoot,
   persistRequiredEvidenceSnapshot,
@@ -252,6 +255,28 @@ test("repository settings work without Manager and revalidate identity and polic
     assert.equal(confirmations, count);
     assert.equal(await runtime.setRemovalPreauthorization(false, ctx, policy.identity), true);
     assert.equal(isWorktreeRemovalPreapproved(repoKey), false);
+
+    const seeds = await runtime.getRepositoryCowSeedPaths(ctx);
+    assert.deepEqual(seeds.paths, []);
+    checkoutPath = "/changed";
+    await assert.rejects(
+      runtime.setRepositoryCowSeedPaths(["ignored"], ctx, seeds.identity, seeds.paths),
+      /Repository or session changed/,
+    );
+    checkoutPath = "/checkout";
+    try {
+      assert.deepEqual(
+        await runtime.setRepositoryCowSeedPaths(["ignored"], ctx, seeds.identity, seeds.paths),
+        ["ignored"],
+      );
+      await assert.rejects(
+        runtime.setRepositoryCowSeedPaths(["other"], ctx, seeds.identity, seeds.paths),
+        /seed paths changed/i,
+      );
+      assert.deepEqual((await runtime.getRepositoryCowSeedPaths(ctx)).paths, ["ignored"]);
+    } finally {
+      await runtime.setRepositoryCowSeedPaths([], ctx, seeds.identity, ["ignored"]);
+    }
   } finally {
     if (isWorktreeRemovalPreapproved(repoKey)) setWorktreeRemovalPreapproved(repoKey, false);
     if (previousWorkspace === undefined) delete process.env.HERDR_WORKSPACE_ID;
@@ -758,6 +783,53 @@ test("staff handoff reports failure after required evidence retention commits", 
   );
 });
 
+function gitWorktreeRecord(path: string, branch: string, lockReason?: string) {
+  return [
+    "worktree " + path,
+    "HEAD " + "a".repeat(40),
+    "branch refs/heads/" + branch,
+    ...(lockReason === undefined ? [] : ["locked " + lockReason]),
+    "",
+    "",
+  ].join(String.fromCharCode(0));
+}
+
+function realProjectRepository(t: TestContext) {
+  const root = realFs.mkdtempSync(join(realFs.realpathSync(tmpdir()), "project-cow-"));
+  t.after(() => realFs.rmSync(root, { recursive: true, force: true }));
+  const checkout = join(root, "primary");
+  const env = {
+    ...process.env,
+    HOME: root,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(root, "global"),
+  };
+  const exec = (args: string[], cwd = checkout) => {
+    const result = spawnSync("git", args, { cwd, env, encoding: "utf8", timeout: 5_000 });
+    if (result.error) throw result.error;
+    return { stdout: result.stdout, stderr: result.stderr, code: result.status! };
+  };
+  const git = (...args: string[]) => {
+    const result = exec(args);
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout;
+  };
+  const init = exec(["init", "-q", "--template=", "-b", "main", checkout], root);
+  assert.equal(init.code, 0, init.stderr);
+  realFs.writeFileSync(join(checkout, "tracked.txt"), "contents");
+  git("add", ".");
+  git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "-qm",
+    "Initial",
+  );
+  return { root, checkout, exec, git };
+}
+
 function projectLifecycle(options: {
   retained?: ReturnType<typeof persistRequiredEvidenceSnapshot>;
   rejectEvidence?: boolean;
@@ -776,17 +848,22 @@ function projectLifecycle(options: {
   definition?: string;
   managerTrusted?: boolean;
   trustTarget?: boolean;
+  repository?: ReturnType<typeof realProjectRepository>;
+  failFirstOpen?: boolean;
+  lockAfterTabCreate?: boolean;
 }) {
-  const repoKey = realFs.realpathSync(process.cwd());
-  const managerCheckout = repoKey;
-  const worktreePath = join(tmpdir(), `project worktree-${randomUUID()}`);
-  mkdirSync(worktreePath);
+  const repository = options.repository;
+  const managerCheckout = repository?.checkout ?? realFs.realpathSync(process.cwd());
+  const repoKey = repository ? join(managerCheckout, ".git") : managerCheckout;
+  let worktreePath = join(repository?.root ?? tmpdir(), `project worktree-${randomUUID()}`);
+  if (!repository) mkdirSync(worktreePath);
   if (options.trustTarget) new ProjectTrustStore(getAgentDir()).set(worktreePath, true);
   const workspaceId = `workspace-${randomUUID()}`;
   const assignments = join(tmpdir(), `assignments-${randomUUID()}`);
   const branch = "feature/baseline";
   let checkoutBranch = branch;
   let worktreeCreates = 0;
+  const worktreeOpens: string[][] = [];
   let createdBase: string | undefined;
   const gitCommands: string[][] = [];
   let comparisonValues = options.existingComparison;
@@ -824,7 +901,7 @@ function projectLifecycle(options: {
     activeRole: () => "manager",
     pi: {
       getThinkingLevel: () => "low",
-      exec: async (command: string, args: string[]) => {
+      exec: async (command: string, args: string[], execOptions?: { cwd?: string }) => {
         if (command === "herdr") {
           const result =
             args[0] === "worktree" && args[1] === "list"
@@ -839,6 +916,15 @@ function projectLifecycle(options: {
           };
         }
         gitCommands.push(args);
+        if (repository) return repository.exec(args, execOptions?.cwd);
+        if (args[0] === "worktree" && args[1] === "list")
+          return {
+            stdout:
+              gitWorktreeRecord(managerCheckout, "main") +
+              (worktreeCreates ? gitWorktreeRecord(worktreePath, branch) : ""),
+            stderr: "",
+            code: 0,
+          };
         if (args[0] === "for-each-ref" && args.some((arg) => arg.startsWith("--points-at="))) {
           assert.equal(worktreeCreates, 0);
           const refs = options.pinnedBaseRefs ?? [];
@@ -890,10 +976,11 @@ function projectLifecycle(options: {
           return { stdout: "", stderr: "", code: 0 };
         }
         let stdout = "";
-        if (args[0] === "rev-parse" && args.includes("--show-toplevel")) stdout = managerCheckout;
+        if (args[0] === "rev-parse" && args.includes("--show-toplevel"))
+          stdout = execOptions?.cwd === worktreePath ? worktreePath : managerCheckout;
         else if (args[0] === "rev-parse" && args.includes("--git-dir")) stdout = repoKey;
         else if (args[0] === "rev-parse" && args.includes("--git-common-dir")) stdout = repoKey;
-        else if (args[0] === "symbolic-ref") stdout = `${checkoutBranch}\n`;
+        else if (args[0] === "symbolic-ref") stdout = "refs/heads/" + checkoutBranch;
         return { stdout, stderr: "", code: 0 };
       },
     } as any,
@@ -919,6 +1006,7 @@ function projectLifecycle(options: {
       if (args[0] === "worktree" && args[1] === "create") {
         worktreeCreates++;
         createdBase = args[args.indexOf("--base") + 1];
+        repository?.git("worktree", "add", "-b", branch, worktreePath, createdBase!);
         return {
           workspace: { workspace_id: workspaceId },
           root_pane: { pane_id: "pane" },
@@ -926,13 +1014,18 @@ function projectLifecycle(options: {
           worktree: { path: worktreePath, branch },
         };
       }
-      if (args[0] === "worktree" && args[1] === "open")
+      if (args[0] === "worktree" && args[1] === "open") {
+        worktreeOpens.push(args);
+        if (repository) worktreePath = args[args.indexOf("--path") + 1]!;
+        if (options.failFirstOpen && worktreeOpens.length === 1)
+          throw new Error("controlled adoption failure");
         return {
           workspace: { workspace_id: workspaceId },
           root_pane: { pane_id: "pane" },
           tab: { tab_id: "tab" },
           worktree: { path: worktreePath, branch },
         };
+      }
       if (simulateLaunch && args[0] === "pane" && args[1] === "process-info")
         return { process_info: { foreground_processes: [] } };
       if (simulateLaunch && args[0] === "tab" && args[1] === "create") {
@@ -989,6 +1082,14 @@ function projectLifecycle(options: {
       leadState?.piSessionId === id ? leadState : undefined,
     prepareHerdrCoordinatorPane: async (_pi: unknown, _ctx: unknown, preparation: any) => {
       if (options.switchBranchOnTabCreate) checkoutBranch = "feature/other";
+      if (options.lockAfterTabCreate)
+        repository!.git(
+          "worktree",
+          "lock",
+          "--reason",
+          WORKTREE_PROVISIONING_LOCK_REASON,
+          worktreePath,
+        );
       return {
         workspaceId: preparation.workspaceId,
         tabId: "lead-tab",
@@ -1105,7 +1206,9 @@ function projectLifecycle(options: {
     manager,
     supervision,
     managerCheckout,
-    worktreePath,
+    get worktreePath() {
+      return worktreePath;
+    },
     workspaceId,
     get worktreeCreates() {
       return worktreeCreates;
@@ -1114,6 +1217,8 @@ function projectLifecycle(options: {
       return createdBase;
     },
     gitCommands,
+    worktreeOpens,
+    release: managerLease.release,
     get comparisonValues() {
       return comparisonValues;
     },
@@ -1145,6 +1250,137 @@ function projectLifecycle(options: {
       }
     },
   };
+}
+
+const projectGitVersion = /^git version ([0-9]+)[.]([0-9]+)[.]/u.exec(
+  spawnSync("git", ["--version"], { encoding: "utf8" }).stdout ?? "",
+);
+const projectCowEligible =
+  process.platform === "linux" &&
+  !!projectGitVersion &&
+  (Number(projectGitVersion[1]) > 2 ||
+    (Number(projectGitVersion[1]) === 2 && Number(projectGitVersion[2]) >= 47));
+
+for (const scenario of [
+  "unsupported",
+  "optimized",
+  "adoption retry",
+  "hidden incomplete",
+  "interrupted registration",
+  "locked before launch",
+] as const) {
+  const enabled =
+    scenario === "unsupported" || scenario === "optimized" || scenario === "adoption retry";
+  test("project activation: " + scenario, { skip: enabled && !projectCowEligible }, async (t) => {
+    const repository = realProjectRepository(t);
+    const directory = join(repository.root, "cow");
+    const { updateConfig } = await import("../config.ts");
+    updateConfig("copyOnWriteWorktrees", enabled);
+    updateConfig("cowWorktreeDirectory", directory);
+    t.after(() => {
+      updateConfig("copyOnWriteWorktrees", undefined);
+      updateConfig("cowWorktreeDirectory", undefined);
+    });
+    let clones = 0;
+    if (enabled) {
+      const copyFile = fs.copyFile;
+      t.mock.method(fs, "copyFile", async (src: string, dest: string) => {
+        clones++;
+        if (scenario === "unsupported")
+          throw Object.assign(new Error("no reflink"), { code: "EXDEV" });
+        await copyFile(src, dest); // Test stand-in; Git identity and adoption placement are real.
+      });
+    }
+    const lifecycle = projectLifecycle({
+      repository,
+      managerTrusted: true,
+      failFirstOpen: scenario === "adoption retry",
+      lockAfterTabCreate: scenario === "locked before launch",
+      launch: (launch) => {
+        assert.equal(launch.cwd, lifecycle.worktreePath);
+        throw new Error("launch verified");
+      },
+    });
+    t.after(lifecycle.release);
+    if (scenario === "hidden incomplete" || scenario === "interrupted registration") {
+      const initializing = scenario === "interrupted registration";
+      repository.git(
+        "worktree",
+        "add",
+        "--no-checkout",
+        "--lock",
+        "--reason",
+        initializing ? "initializing" : WORKTREE_PROVISIONING_LOCK_REASON,
+        "-b",
+        lifecycle.branch,
+        lifecycle.worktreePath,
+      );
+      if (initializing) {
+        const admin = repository
+          .git("-C", lifecycle.worktreePath, "rev-parse", "--absolute-git-dir")
+          .trim();
+        realFs.unlinkSync(join(admin, "HEAD"));
+        assert.match(repository.git("worktree", "list", "--porcelain"), /locked initializing/u);
+      }
+      await assert.rejects(lifecycle.activate(), /provisioning is incomplete/);
+      assert.equal(lifecycle.published, undefined);
+      assert.equal(lifecycle.worktreeCreates, 0);
+      assert.deepEqual(lifecycle.worktreeOpens, []);
+    } else if (scenario === "locked before launch") {
+      await assert.rejects(lifecycle.activate(), /provisioning is incomplete/);
+      assert.equal(lifecycle.worktreeCreates, 1);
+      assert.ok(lifecycle.published);
+    } else if (scenario === "unsupported") {
+      await assert.rejects(lifecycle.activate(), /launch verified/);
+      assert.equal(clones, 1);
+      assert.equal(lifecycle.worktreeCreates, 1);
+      assert.deepEqual(lifecycle.worktreeOpens, []);
+    } else if (scenario === "optimized") {
+      await assert.rejects(lifecycle.activate(), /launch verified/);
+      assert.ok(clones > 1);
+      assert.equal(lifecycle.worktreeCreates, 0);
+      assert.deepEqual(lifecycle.worktreeOpens, [
+        [
+          "worktree",
+          "open",
+          "--cwd",
+          repository.checkout,
+          "--path",
+          lifecycle.worktreePath,
+          "--no-focus",
+        ],
+      ]);
+      assert.equal(lifecycle.published?.checkoutPath, lifecycle.worktreePath);
+    } else {
+      await assert.rejects(
+        lifecycle.runtime.activateProjectLead(
+          { action: "delegate", branch: lifecycle.branch, task: "work" },
+          lifecycle.ctx,
+        ),
+        /controlled adoption failure/,
+      );
+      const readyPath = lifecycle.worktreePath;
+      assert.equal(Boolean(lifecycle.published), false);
+      assert.equal(realFs.readFileSync(join(readyPath, "tracked.txt"), "utf8"), "contents");
+      assert.doesNotMatch(repository.git("worktree", "list", "--porcelain"), /locked/u);
+      const clonesAfterFirstAttempt = clones;
+      assert.ok(clonesAfterFirstAttempt > 1);
+      await assert.rejects(lifecycle.activate(), /launch verified/);
+      const open = [
+        "worktree",
+        "open",
+        "--cwd",
+        repository.checkout,
+        "--path",
+        readyPath,
+        "--no-focus",
+      ];
+      assert.deepEqual(lifecycle.worktreeOpens, [open, open]);
+      assert.equal(clones, clonesAfterFirstAttempt);
+      assert.equal(lifecycle.worktreeCreates, 0);
+      assert.equal(lifecycle.published?.checkoutPath, readyPath);
+    }
+  });
 }
 
 test("fresh delegation launches the named profile in a Manager-trusted undecided worktree", async (t) => {
@@ -1701,7 +1937,9 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
       exec: async (command: string, args: string[]) => ({
         stdout:
           command === "git"
-            ? repoKey
+            ? args[0] === "worktree"
+              ? gitWorktreeRecord(repoKey, "main")
+              : repoKey
             : JSON.stringify({
                 id: AGENT_ID,
                 result:
@@ -1729,7 +1967,11 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
       calls.push({ args, options });
       if (args[1] === "list")
         return {
-          source: { source_workspace_id: WORKSPACE, repo_key: repoKey },
+          source: {
+            source_workspace_id: WORKSPACE,
+            repo_key: repoKey,
+            source_checkout_path: repoKey,
+          },
           worktrees: [],
         } as any;
       throw new Error("stop after observing create options");
@@ -1843,7 +2085,7 @@ test("resume revalidates checkout placement after async preparation", async (t) 
   ctx.sessionManager.getSessionId = () => manager.piSessionId;
   const runtime = createLeadProjectRuntime({
     pi: {
-      exec: async (command: string) => ({
+      exec: async (command: string, args: string[], options?: { cwd?: string }) => ({
         stdout:
           command === "herdr"
             ? JSON.stringify({
@@ -1858,7 +2100,13 @@ test("resume revalidates checkout placement after async preparation", async (t) 
                   workspace: { workspace_id: WORKSPACE },
                 },
               })
-            : repoKey,
+            : args[0] === "worktree"
+              ? gitWorktreeRecord(repoKey, "main") + gitWorktreeRecord(checkout, assignment.branch)
+              : args[0] === "symbolic-ref"
+                ? "refs/heads/" + assignment.branch
+                : args.includes("--show-toplevel") && options?.cwd === checkout
+                  ? checkout
+                  : repoKey,
         stderr: "",
         code: 0,
       }),
@@ -2280,6 +2528,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     };
   }
   const tabCreates: string[][] = [];
+  let checkoutLockReason: string | undefined;
   let tabFailure:
     | "create"
     | "topology"
@@ -2322,7 +2571,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   let launchedArgs: string[] | undefined;
   const runtime = createLeadProjectRuntime({
     pi: {
-      exec: async (command: string, args: string[]) => {
+      exec: async (command: string, args: string[], options?: { cwd?: string }) => {
         if (
           command === "herdr" &&
           ((args.join(" ") === "pane process-info --pane lead-pane" && nativePaneAbsent) ||
@@ -2363,7 +2612,14 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
                     workspace: { workspace_id: WORKSPACE },
                   },
                 })
-              : repoKey,
+              : args[0] === "worktree"
+                ? gitWorktreeRecord(repoKey, "main") +
+                  gitWorktreeRecord(checkout, assignment.branch, checkoutLockReason)
+                : args[0] === "symbolic-ref"
+                  ? "refs/heads/" + assignment.branch
+                  : args.includes("--show-toplevel") && options?.cwd === checkout
+                    ? checkout
+                    : repoKey,
           stderr: "",
           code: 0,
         };
@@ -2688,6 +2944,17 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     assert.deepEqual(events, []);
   }
   savedEntries = [binding, conversation];
+  checkoutLockReason = WORKTREE_PROVISIONING_LOCK_REASON;
+  await assert.rejects(
+    runtime.activateProjectLead(
+      { action: "resume", branch: assignment.branch, message: "continue" },
+      ctx,
+    ),
+    /provisioning is incomplete/,
+  );
+  assert.equal(launches, 0);
+  assert.equal(tabCreates.length, 0);
+  checkoutLockReason = undefined;
   const result = (await runtime.activateProjectLead(
     { action: "resume", branch: assignment.branch, message: "continue" },
     ctx,

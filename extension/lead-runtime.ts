@@ -3,6 +3,7 @@ import type { ShutdownIssue } from "./lead/shutdown.ts";
 import {
   createLeadProjectRuntime,
   gitPathStatus,
+  provisioningBlocked,
   captureSenderEnvironment,
   type LeadProjectHost,
 } from "./lead/project.ts";
@@ -132,7 +133,12 @@ import {
   readProcessLockStatus,
   type ProcessLockClaim,
 } from "./lock.ts";
-import { DEFAULT_STATUS_WIDGET_MAX_ROWS, readConfig, readPeerPolicy } from "./config.ts";
+import {
+  DEFAULT_STATUS_WIDGET_MAX_ROWS,
+  readConfig,
+  readPeerPolicy,
+  resolveCowWorktreeDirectory,
+} from "./config.ts";
 import { contentText } from "@earendil-works/pi-ai";
 import { isLeadExecutionMode, type LeadExecutionMode } from "./core.ts";
 import {
@@ -3916,6 +3922,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     setRepositoryMergeOverride: (
       ...args: Parameters<typeof projectRuntime.setRepositoryMergeOverride>
     ) => projectRuntime.setRepositoryMergeOverride(...args),
+    getRepositoryCowSeedPaths: (ctx: ExtensionContext) =>
+      projectRuntime.getRepositoryCowSeedPaths(ctx),
+    setRepositoryCowSeedPaths: (
+      ...args: Parameters<typeof projectRuntime.setRepositoryCowSeedPaths>
+    ) => projectRuntime.setRepositoryCowSeedPaths(...args),
     collectOwnedSessionUsage: (ctx) => {
       const managerActive = activeLeadRole(leadRuntime) === "manager" && !leadRuntime.roleSuspended;
       if (!managerActive) return options.commandHost.collectOwnedSessionUsage(ctx);
@@ -10691,10 +10702,12 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
           )
         );
       // Without checkout provenance, any linked checkout could be the assigned one.
+      const cowDirectory = resolveCowWorktreeDirectory(readConfig());
       return inventory.some(
         (worktree) =>
           resolve(worktree.path) !== resolve(sourceCheckoutPath) &&
-          gitPathStatus(worktree.path) !== "absent",
+          (gitPathStatus(worktree.path) !== "absent" ||
+            provisioningBlocked(worktree, cowDirectory)),
       );
     };
     for (const observed of assignments) {

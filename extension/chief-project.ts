@@ -17,7 +17,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   acquireCoordinatorAdmission,
   coordinatorAdmissionClaimIsCurrent,
@@ -27,7 +27,9 @@ import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { requireCompatibleBuild, type RuntimeBuild } from "./compatibility.ts";
 import { coordinatorSessionDirectory, reserveCoordinatorSession } from "./coordinator-session.ts";
-import { readConfig } from "./config.ts";
+import { readConfig, resolveCowWorktreeDirectory } from "./config.ts";
+import { readGitWorktreeInventory } from "./git-worktree.ts";
+import { assertReadyGitWorktreeEntry, physicalPathIfPresent } from "./lead/project.ts";
 import {
   describeStartupInventoryProblems,
   isCoordinatorStartupDispatchObsolete,
@@ -723,8 +725,20 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         signal,
         timeout: 2_000,
       });
-      if (probe.killed || probe.code === 0 || !/not a git repository/iu.test(probe.stderr ?? ""))
+      signal?.throwIfAborted();
+      if (
+        probe.killed ||
+        probe.truncated ||
+        probe.code === 0 ||
+        !/not a git repository/iu.test(probe.stderr ?? "")
+      )
         throw new Error("Selected workspace checkout is not unambiguously Git or non-Git");
+      // An interrupted Git registration can leave only the private directory,
+      // with neither a usable backlink nor Herdr worktree membership.
+      const cowRoot = physicalPathIfPresent(resolveCowWorktreeDirectory(readConfig()));
+      const child = relative(cowRoot, checkout);
+      if (child !== ".." && !child.startsWith(".." + sep) && !isAbsolute(child))
+        throw new Error("CoW worktree readiness could not be verified for the selected workspace");
     }
 
     return { checkout, repository };
@@ -1244,6 +1258,27 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       );
     const signal = ctx.signal;
     const { checkout, repository } = await resolveWorkspaceCheckout(workspaceId, ctx);
+    const assertReadyWorkspace = async () => {
+      await host.assertChief(ctx);
+      if (repository?.isPrimary) return;
+      const current = await resolveWorkspaceCheckout(workspaceId, ctx);
+      if (!repository && !current.repository && sameDirectory(current.checkout, checkout)) return;
+      if (
+        !repository ||
+        !current.repository ||
+        current.repository.isPrimary ||
+        !sameDirectory(current.checkout, checkout) ||
+        !sameDirectory(current.repository.canonicalRepoKey, repository.canonicalRepoKey)
+      )
+        throw new Error("Ordinary Lead worktree placement changed during startup");
+      const inventory = await readGitWorktreeInventory(pi, {
+        cwd: checkout,
+        signal,
+        timeout: 10_000,
+      });
+      assertReadyGitWorktreeEntry(inventory, checkout, resolveCowWorktreeDirectory(readConfig()));
+    };
+    await assertReadyWorkspace();
 
     let activeManager = false;
     if (repository) {
@@ -1357,7 +1392,8 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           signal,
           admission: admissionClaim,
           revalidate: async () => {
-            await host.assertChief(ctx);
+            await assertReadyWorkspace();
+            if (!repository?.isPrimary) return;
             const current = await resolveWorkspaceCheckout(workspaceId, ctx);
             if (!sameDirectory(current.checkout, checkout))
               throw new Error("The ordinary Lead workspace changed during startup reconciliation");
@@ -1433,7 +1469,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             runId: session.id,
             extensionPath: host.extensionPath,
             session,
-            assertCurrentAuthority: () => host.assertChief(ctx),
+            assertCurrentAuthority: assertReadyWorkspace,
             signal,
             agentArgs: [
               ...launchArgs,
@@ -1456,7 +1492,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           await host.assertChief(ctx);
           const current = requireLaunchAttempt(runtime, attempt);
           if (await verifyLeadReady(current, launchConfiguration, admissionClaim)) {
-            await host.assertChief(ctx);
+            await assertReadyWorkspace();
             settleCoordinatorStartAttempt(runtime, current);
             ready = true;
             break;

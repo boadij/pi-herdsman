@@ -1,16 +1,31 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 
-export function parseGitWorktreeInventory(output: string):
-  | {
-      path: string;
-      head?: string;
-      branch?: string;
-      detached?: boolean;
-      locked?: boolean;
-      prunable?: boolean;
-    }[]
-  | undefined {
+export const WORKTREE_PROVISIONING_LOCK_REASON = "pi-herdsman: provisioning";
+
+type GitWorktreeEntry = {
+  path: string;
+  head?: string;
+  branch?: string;
+  detached?: boolean;
+  locked?: boolean;
+  lockReason?: string;
+  prunable?: boolean;
+};
+
+// Match the exact inventory entry first. For containment, pass physical checkout and root paths.
+export function isIncompleteWorktreeProvisioning(
+  entry: GitWorktreeEntry,
+  physicalCowDirectory: string,
+): boolean {
+  if (!entry.locked) return false;
+  if (entry.lockReason === WORKTREE_PROVISIONING_LOCK_REASON || entry.lockReason === "initializing")
+    return true;
+  const child = relative(physicalCowDirectory, entry.path);
+  return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+}
+
+export function parseGitWorktreeInventory(output: string): GitWorktreeEntry[] | undefined {
   if (!output.endsWith("\0\0")) return undefined;
   const fields = output.split("\0");
   if (fields.pop() !== "") return undefined;
@@ -25,14 +40,7 @@ export function parseGitWorktreeInventory(output: string):
   }
   if (record.length) records.push(record);
   if (!records.length) return undefined;
-  const worktrees: {
-    path: string;
-    head?: string;
-    branch?: string;
-    detached?: boolean;
-    locked?: boolean;
-    prunable?: boolean;
-  }[] = [];
+  const worktrees: GitWorktreeEntry[] = [];
   for (const values of records) {
     if (!values[0]?.startsWith("worktree ")) return undefined;
     let path: string | undefined;
@@ -41,6 +49,7 @@ export function parseGitWorktreeInventory(output: string):
     let bare = false;
     let detached = false;
     let locked = false;
+    let lockReason: string | undefined;
     let prunable = false;
     const seen = new Set<string>();
     for (const value of values) {
@@ -52,7 +61,7 @@ export function parseGitWorktreeInventory(output: string):
             ? "branch"
             : value === "detached" || value === "bare"
               ? value
-              : /^locked(?: |$)/.test(value)
+              : value === "locked" || value.startsWith("locked ")
                 ? "locked"
                 : /^prunable(?: |$)/.test(value)
                   ? "prunable"
@@ -66,8 +75,10 @@ export function parseGitWorktreeInventory(output: string):
       else if (value === "detached" || value === "bare") {
         if (value === "bare") bare = true;
         else detached = true;
-      } else if (/^locked(?: .*)?$/.test(value)) locked = true;
-      else if (/^prunable(?: .*)?$/.test(value)) prunable = true;
+      } else if (key === "locked") {
+        locked = true;
+        if (value !== "locked") lockReason = value.slice("locked ".length);
+      } else if (/^prunable(?: .*)?$/.test(value)) prunable = true;
       else if (!/^[^\s]+(?: .*)?$/.test(value)) return undefined;
     }
     if (
@@ -85,6 +96,7 @@ export function parseGitWorktreeInventory(output: string):
       ...(branch ? { branch } : {}),
       ...(detached ? { detached: true } : {}),
       ...(locked ? { locked: true } : {}),
+      ...(lockReason !== undefined ? { lockReason } : {}),
       ...(prunable ? { prunable: true } : {}),
     });
   }

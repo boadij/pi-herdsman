@@ -62,6 +62,9 @@ schema is:
   "contextRetirement": true,
   "autoActivateManager": false,
   "projectsDirectory": "~/Projects",
+  "copyOnWriteWorktrees": false,
+  "cowWorktreeDirectory": null,
+  "cowSeedPaths": {},
   "peerCommunicationEnabled": true,
   "peerFederationEnabled": true,
   "managerGitBootstrapWithoutConfirmation": false,
@@ -88,6 +91,9 @@ An absent file means these defaults:
 | `contextRetirement`                      |               true | boolean                                                                       |
 | `autoActivateManager`                    |              false | boolean                                                                       |
 | `projectsDirectory`                      |       `~/Projects` | safe absolute or home-relative path; global-only                              |
+| `copyOnWriteWorktrees`                   |              false | boolean; global-only                                                          |
+| `cowWorktreeDirectory`                   |             `null` | safe absolute or home-relative path, or `null`; global-only                   |
+| `cowSeedPaths`                           |               `{}` | map of verified repository identities to relative path lists; global-only     |
 | `peerCommunicationEnabled`               |               true | boolean; global-only                                                          |
 | `peerFederationEnabled`                  |               true | boolean; global-only                                                          |
 | `managerGitBootstrapWithoutConfirmation` |              false | boolean; global-only, skips Git confirmation for `/manager` only              |
@@ -222,6 +228,29 @@ Updates to an existing project settings file coordinate with Pi's settings
 lock. When `.pi/settings.json` does not exist yet, concurrent independent
 writers can still race: Pi checks for the missing file before acquiring the
 lock for its creation.
+
+### Copy-on-write worktrees
+
+In `/herdsman` → **Settings** → **Manager**, **Copy-on-write worktrees**
+(`copyOnWriteWorktrees`) opts in to strict filesystem cloning for new
+Manager-delegated worktrees in trusted projects. It is off by default. These
+settings are user-wide; a project settings file cannot enable CoW or authorize
+ignored paths.
+
+**CoW worktree directory** (`cowWorktreeDirectory`) defaults to
+`<Pi agent directory>/pi-herdsman/worktrees` when set to `null`. To use an
+explicit root, enter an absolute or `~/` path to a user-controlled directory
+outside existing checkouts, on the same reflink-capable volume as the primary
+checkout. If the filesystem cannot strictly clone between the source and
+destination, Herdsman uses ordinary worktree creation instead.
+
+**Inherited ignored paths** (`cowSeedPaths`) authorizes selected ignored paths
+for the exact verified repository. Enter one literal, slash-separated path
+relative to the primary checkout per line; there is no glob or variable
+expansion. Paths cannot repeat or overlap. Saving or clearing the list requires
+confirmation; clearing it stops inheritance for future worktrees without
+changing existing ones. See the [project worktree guide](../guides/project-orchestration.md#copy-on-write-worktrees)
+for eligibility, security considerations and recovery.
 
 ### Agent model overrides
 

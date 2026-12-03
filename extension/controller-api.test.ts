@@ -3395,6 +3395,18 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
   const exec = async (command: string, args: string[]) => {
     if (command === "git" && args[0] === "rev-parse")
       return { stdout: `${repoKey}\n`, stderr: "", code: 0 };
+    if (command === "git" && args[0] === "worktree" && args[1] === "list")
+      return {
+        stdout: [
+          "worktree " + repoKey,
+          "HEAD " + "a".repeat(40),
+          "branch refs/heads/main",
+          "",
+          "",
+        ].join(String.fromCharCode(0)),
+        stderr: "",
+        code: 0,
+      };
     if (command === "herdr" && args[0] === "workspace" && args[1] === "get")
       return respond({
         workspace: {
@@ -3412,6 +3424,7 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
           source_workspace_id: WORKSPACE,
           repo_key: repoKey,
           repo_name: "project",
+          source_checkout_path: repoKey,
         },
         worktrees: topologyCreated
           ? listProjectAssignments(supervisionRuntime(), repoKey).map((assignment) => ({
@@ -3754,7 +3767,13 @@ async function runManagerStartupScenario(
   const gitInventories: string[] = [];
   let aliasedCheckoutDeleted = false;
   let gitListOutput = "";
-  let gitBranchOutput = "smoke/recover";
+  const preexistingCheckout = [
+    "preexisting",
+    "preexisting-closed",
+    "occupied",
+    "multiple",
+  ].includes(mode);
+  let gitBranchOutput = preexistingCheckout ? "smoke/existing" : "smoke/recover";
   let gitCwd = "/tmp";
   const observedLeadWorkspace = () =>
     mode === "active-live-wrong-worktree" ? WORKSPACE : childWorkspace;
@@ -3855,7 +3874,11 @@ async function runManagerStartupScenario(
         return { stdout: "", stderr: "", code: 0 };
       if (args[0] === "rev-parse") return { stdout: `${repoKey}\n`, stderr: "", code: 0 };
       if (args[0] === "symbolic-ref")
-        return { stdout: `${gitBranchOutput}\n`, stderr: "", code: 0 };
+        return {
+          stdout: args.includes("--short") ? gitBranchOutput : "refs/heads/" + gitBranchOutput,
+          stderr: "",
+          code: 0,
+        };
       if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
       if (args[0] === "worktree" && mode === "reconcile-unknown")
         return { stdout: "incomplete", stderr: "", code: 0 };
@@ -3878,26 +3901,11 @@ async function runManagerStartupScenario(
       }
       if (args[0] === "worktree") {
         const hasManagedCheckout =
-          ![
-            "verified-absence-resume",
-            "delegate-reconciles-absent-assignment",
-            "reconcile-absent",
-            "reconcile-malformed",
-            "reconcile-truncated",
-            "reconcile-unavailable",
-            "reconcile-prunable-absent",
-            "reconcile-stale-unprunable",
-            "reconcile-unknown",
-            "reconcile-replacement",
-            "reconcile-detached-unrelated",
-            "reconcile-session-unreadable",
-            "reconcile-wrong-session",
-            "reconcile-missing-session-recorded",
-            "reconcile-conflicting-provenance",
-            "reconcile-assignment-lock",
-          ].includes(mode) &&
-          !mode.startsWith("active-missing") &&
-          !aliasedCheckoutDeleted;
+          !aliasedCheckoutDeleted &&
+          (created ||
+            preexistingCheckout ||
+            mode === "reconcile-changed-branch" ||
+            mode === "reconcile-aliased-provenance");
         const worktrees = [
           `worktree ${gitCwd}\0HEAD ${"a".repeat(40)}\0branch refs/heads/main\0\0`,
           ...(hasManagedCheckout
@@ -4070,7 +4078,7 @@ async function runManagerStartupScenario(
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "open") {
       openCalls++;
-      gitBranchOutput = args[args.indexOf("--branch") + 1]!;
+      assert.deepEqual(args.slice(2), ["--cwd", gitCwd, "--path", childPath, "--no-focus"]);
       if (
         mode !== "active-closed" &&
         mode !== "preexisting" &&
@@ -4083,7 +4091,7 @@ async function runManagerStartupScenario(
         tab: { tab_id: "worktree-tab" },
         root_pane: { pane_id: "worktree-pane", tab_id: "worktree-tab" },
         worktree: {
-          branch: args[args.indexOf("--branch") + 1],
+          branch: gitBranchOutput,
           path: childPath,
         },
       });

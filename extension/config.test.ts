@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import * as realFs from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { mock, test } from "node:test";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -82,9 +82,13 @@ const {
   setManagerMergeOverride,
   readEffectiveConfig,
   readProjectOverrides,
+  getCowSeedPaths,
+  resolveCowWorktreeDirectory,
+  setCowSeedPaths,
   updateConfig,
   updateProjectOverride,
   validByteLimit,
+  validCowSeedPaths,
 } = await import("./config.ts");
 const { herdsmanConfigPath, herdsmanDataRoot } = await import("./storage.ts");
 const { claimProcessLock } = await import("./lock.ts");
@@ -502,6 +506,101 @@ test("projectsDirectory is a global preference with a home-relative default", ()
   }
 });
 
+test("CoW is opt-in and its directory defaults to the data root", () => {
+  assert.equal(readConfig().copyOnWriteWorktrees, false);
+  assert.equal(readConfig().cowWorktreeDirectory, null);
+  assert.deepEqual(readConfig().cowSeedPaths, {});
+  assert.equal(resolveCowWorktreeDirectory(readConfig()), join(herdsmanDataRoot(), "worktrees"));
+  updateConfig("copyOnWriteWorktrees", true);
+  assert.equal(readConfig().copyOnWriteWorktrees, true);
+  for (const [value, expected] of [
+    ["~/CoW Worktrees", join(homedir(), "CoW Worktrees")],
+    [join(tmpdir(), "CoW Worktrees"), join(tmpdir(), "CoW Worktrees")],
+    [null, join(herdsmanDataRoot(), "worktrees")],
+  ] as const) {
+    updateConfig("cowWorktreeDirectory", value);
+    assert.equal(readConfig().cowWorktreeDirectory, value);
+    assert.equal(resolveCowWorktreeDirectory(readConfig()), expected);
+  }
+});
+
+test("CoW settings reject invalid values in global config reads and writes", () => {
+  realFs.mkdirSync(herdsmanDataRoot(), { recursive: true });
+  const invalidSeedLists = [
+    [""],
+    ["/cache"],
+    ["./cache"],
+    ["a/../cache"],
+    ["cache/"],
+    ["a//b"],
+    ["C:cache"],
+    ["a/C:cache"],
+    ["a\\b"],
+    ["a/.GiT/b"],
+    ["bad\u0000path"],
+    ["bad\npath"],
+    ["bad\u007fpath"],
+    ["cache", "cache"],
+    ["cache/subdir", "cache"],
+    [42],
+  ];
+  assert.equal(validCowSeedPaths(["cache/a", "cache/b", "cache-extra", "with spaces"]), true);
+  const sparseSeedPaths: string[] = [];
+  sparseSeedPaths.length = 1;
+  assert.equal(validCowSeedPaths(sparseSeedPaths), false);
+  for (const list of invalidSeedLists) assert.equal(validCowSeedPaths(list), false);
+  for (const [key, values] of [
+    ["copyOnWriteWorktrees", ["true", null]],
+    ["cowWorktreeDirectory", [42, "relative", "~/../escape"]],
+    [
+      "cowSeedPaths",
+      [
+        null,
+        [],
+        { " bad": ["cache"] },
+        { constructor: ["cache"] },
+        { ["__proto__"]: ["cache"] },
+        { repo: "cache" },
+        ...invalidSeedLists.map((repo) => ({ repo })),
+      ],
+    ],
+  ] as const) {
+    for (const value of values) {
+      const error = new RegExp(`Invalid Pi Herdsman config field ${key}`);
+      realFs.writeFileSync(configPath!, "{}");
+      assert.throws(() => updateConfig(key, value as never), error);
+      assert.equal(realFs.readFileSync(configPath!, "utf8"), "{}");
+      realFs.writeFileSync(configPath!, JSON.stringify({ [key]: value }));
+      assert.throws(readConfig, error);
+    }
+  }
+});
+
+test("CoW seed writes compare the previous list and preserve other settings", () => {
+  assert.deepEqual(getCowSeedPaths(readConfig(), "toString"), []);
+  const defaults = readConfig();
+  defaults.cowSeedPaths.repo = ["cache"];
+  assert.deepEqual(readConfig().cowSeedPaths, {});
+  updateConfig("copyOnWriteWorktrees", true);
+  updateConfig("cowSeedPaths", { other: ["keep"], empty: [] });
+  assert.deepEqual(readConfig().cowSeedPaths, { other: ["keep"] });
+  setCowSeedPaths("repo", ["cache", "generated"], []);
+  const config = readConfig();
+  const snapshot = getCowSeedPaths(config, "repo");
+  getCowSeedPaths(config, "repo").pop();
+  assert.deepEqual(getCowSeedPaths(config, "repo"), ["cache", "generated"]);
+  setCowSeedPaths("repo", ["other-cache"], snapshot);
+  const before = realFs.readFileSync(configPath!, "utf8");
+  assert.throws(() => setCowSeedPaths("repo", [], snapshot), /changed before saving/);
+  assert.throws(() => setCowSeedPaths("__proto__", ["cache"], []), /verified repository identity/);
+  assert.equal(realFs.readFileSync(configPath!, "utf8"), before);
+  setCowSeedPaths("repo", [], ["other-cache"]);
+  setCowSeedPaths("other", [], ["keep"]);
+  assert.deepEqual(JSON.parse(realFs.readFileSync(configPath!, "utf8")), {
+    copyOnWriteWorktrees: true,
+  });
+});
+
 test("trusted project preferences override only the two supported global values", () => {
   const cwd = realFs.mkdtempSync(join(tmpdir(), "pi-herdsman-project-config-"));
   try {
@@ -530,6 +629,9 @@ test("trusted project preferences override only the two supported global values"
       '{"piHerdsman":{"defaultLeadExecution":"flexible"}}',
       '{"piHerdsman":{"allowAgentCwdOverride":true}}',
       '{"piHerdsman":{"projectsDirectory":"~/Other"}}',
+      '{"piHerdsman":{"copyOnWriteWorktrees":true}}',
+      '{"piHerdsman":{"cowWorktreeDirectory":"~/Other"}}',
+      '{"piHerdsman":{"cowSeedPaths":{"repo":["cache"]}}}',
       '{"piHerdsman":{"chiefGitBootstrapWithoutConfirmation":true}}',
       "{",
     ]) {

@@ -141,7 +141,8 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/lead-runtime.ts`: Lead lifecycle, role composition, supervision, project integration wiring, and Manager activation and persisted-role restoration.
 - `extension/lead/commands.ts`: Lead command menus, settings UI, and command dispatch.
 - `extension/lead/shutdown.ts`: Verified role-relative hierarchy shutdown, admission exclusion, child-first traversal, and settlement reporting.
-- `extension/git-worktree.ts`: Bounded native Git worktree inventory observation and NUL-framed parsing.
+- `extension/git-worktree.ts`: Bounded native Git worktree inventory, NUL-framed parsing, and incomplete-provisioning detection.
+- `extension/worktree-materialization.ts`: Strict CoW provisioning for new linked Git worktrees, authorized ignored-path seeding, and readiness verification before Herdr adoption.
 - `extension/lead/project.ts`: Managed project work operations, exact child-first Coordinator stop, and Git worktree inspection.
 - `extension/lead/coordination.ts`: Lead coordination, peer messaging, and session discovery.
 - `extension/agent-definitions.ts`: Category-aware definition discovery, layering, validation, edit targets, and launch arguments.

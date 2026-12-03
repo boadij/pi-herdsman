@@ -10,6 +10,8 @@ import {
   DEFAULT_MAX_AGENT_DEPTH,
   DEFAULT_STATUS_WIDGET_MAX_ROWS,
   effectiveMergePolicy,
+  resolveCowWorktreeDirectory,
+  validCowSeedPaths,
 } from "../config.ts";
 import {
   discoverGlobalAgentDefinition,
@@ -73,6 +75,12 @@ type LeadCommandHost = {
   setRepositoryMergeOverride: ReturnType<
     typeof import("./project.ts").createLeadProjectRuntime
   >["setRepositoryMergeOverride"];
+  getRepositoryCowSeedPaths: ReturnType<
+    typeof import("./project.ts").createLeadProjectRuntime
+  >["getRepositoryCowSeedPaths"];
+  setRepositoryCowSeedPaths: ReturnType<
+    typeof import("./project.ts").createLeadProjectRuntime
+  >["setRepositoryCowSeedPaths"];
   contextAgentDefinitions(
     ctx: ExtensionContext,
     onWarning?: (message: string) => void,
@@ -158,6 +166,8 @@ export type RoleTarget =
 export type LeadCommandBaseHost = Omit<
   LeadCommandHost,
   | "isLead"
+  | "getRepositoryCowSeedPaths"
+  | "setRepositoryCowSeedPaths"
   | "openSupervisionOverview"
   | "roleActive"
   | "switchRole"
@@ -179,7 +189,7 @@ const leadModeLabels = {
 
 const sizeLabel = (bytes: number) => (bytes % 1024 === 0 ? `${bytes / 1024} KiB` : `${bytes} B`);
 
-const countLabel = (count: number, unit: "line" | "level") =>
+const countLabel = (count: number, unit: "line" | "level" | "path") =>
   `${count} ${unit}${count === 1 ? "" : "s"}`;
 
 const mergeDescription = (policy: ReturnType<typeof effectiveMergePolicy>) =>
@@ -1232,11 +1242,17 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         const config = host.readConfig();
         const project = loadProjectState();
         let repository: Awaited<ReturnType<typeof host.getRemovalPreauthorization>> | undefined;
+        let cowSeeds: Awaited<ReturnType<typeof host.getRepositoryCowSeedPaths>> | undefined;
         if (category === "manager") {
           try {
             repository = await host.getRemovalPreauthorization(ctx);
           } catch {
             /* Repository settings remain unavailable. */
+          }
+          try {
+            cowSeeds = await host.getRepositoryCowSeedPaths(ctx);
+          } catch {
+            /* Ignored path permissions require a verified repository. */
           }
         }
         const merge = repository ? effectiveMergePolicy(config, repository.repoKey) : undefined;
@@ -1380,6 +1396,29 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 ? `${repository.enabled ? "Skipped" : "Required"} · Repository`
                 : "Repository unavailable",
               help: "Require separate approval for explicit worktree removal. Other safety checks always apply.",
+            },
+            {
+              value: "copy-on-write-worktrees",
+              category: "manager",
+              label: "Copy-on-write worktrees",
+              description: config.copyOnWriteWorktrees ? "On" : "Off",
+              help: "Optimize new Manager-delegated worktrees when strict file cloning is supported. Otherwise use ordinary creation.",
+            },
+            {
+              value: "cow-worktree-directory",
+              category: "manager",
+              label: "CoW worktree directory",
+              description: config.cowWorktreeDirectory ?? "Default",
+              help: "Choose a root on the same reflink-capable volume as the primary checkout. A different volume can cause ordinary worktree creation instead.",
+            },
+            {
+              value: "cow-seed-paths",
+              category: "manager",
+              label: "Inherited ignored paths",
+              description: cowSeeds
+                ? `${cowSeeds.paths.length ? countLabel(cowSeeds.paths.length, "path") : "None"} · Repository`
+                : "Repository unavailable",
+              help: "Choose which ignored paths in this repository may be inherited by new CoW worktrees.",
             },
             {
               value: "peer-communication",
@@ -1719,7 +1758,118 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           await this.openMergeSetting(ctx);
         } else if (selected === "removal-confirmation") {
           await this.openRemovalSetting(ctx);
+        } else if (selected === "copy-on-write-worktrees") {
+          const current = config.copyOnWriteWorktrees ? "on" : "off";
+          const choice = await host.selectMenu(
+            ctx,
+            "Copy-on-write worktrees",
+            markCurrent(
+              [
+                { value: "off", label: "Off" },
+                { value: "on", label: "On" },
+              ],
+              current,
+            ),
+            current,
+          );
+          if ((choice !== "on" && choice !== "off") || ctx.signal?.aborted) continue;
+          try {
+            const enabled = choice === "on";
+            if (enabled !== host.readConfig().copyOnWriteWorktrees)
+              host.updateConfig("copyOnWriteWorktrees", enabled);
+          } catch (error) {
+            ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
+          }
+        } else if (selected === "cow-worktree-directory") {
+          const defaultPath = resolveCowWorktreeDirectory(DEFAULT_CONFIG);
+          const current = config.cowWorktreeDirectory === null ? "default" : "custom";
+          const choice = await host.selectMenu(
+            ctx,
+            "CoW worktree directory",
+            markCurrent(
+              [
+                { value: "default", label: "Use default", description: defaultPath },
+                {
+                  value: "custom",
+                  label: "Set path…",
+                  description: config.cowWorktreeDirectory ?? undefined,
+                },
+              ],
+              current,
+            ),
+            current,
+          );
+          if (choice !== "default" && choice !== "custom") continue;
+          const value =
+            choice === "default"
+              ? null
+              : await host.input(ctx, "CoW worktree directory (absolute or ~/ path)");
+          if (value === undefined || ctx.signal?.aborted) continue;
+          try {
+            if (value !== host.readConfig().cowWorktreeDirectory)
+              host.updateConfig("cowWorktreeDirectory", value);
+          } catch (error) {
+            ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
+          }
+        } else if (selected === "cow-seed-paths") {
+          if (!cowSeeds) {
+            ctx.ui.notify(
+              "A verified repository is required to edit inherited ignored paths.",
+              "warning",
+            );
+            continue;
+          }
+          await this.openCowSeedPaths(ctx, cowSeeds);
         }
+      }
+    },
+    async openCowSeedPaths(
+      ctx: ExtensionCommandContext,
+      { identity, paths: previous }: Awaited<ReturnType<typeof host.getRepositoryCowSeedPaths>>,
+    ): Promise<void> {
+      try {
+        const choice = await host.selectMenu(
+          ctx,
+          `Repository · Inherited ignored paths · ${identity.repoKey}`,
+          [
+            { value: "edit", label: "Edit path list…" },
+            ...(previous.length ? [{ value: "clear", label: "Clear path list" }] : []),
+            { value: "cancel", label: "Cancel" },
+          ],
+        );
+        if ((choice !== "edit" && choice !== "clear") || ctx.signal?.aborted) return;
+        const input =
+          choice === "clear"
+            ? ""
+            : await ctx.ui.editor(
+                "Inherited ignored paths (one literal relative path per line)",
+                previous.join("\n"),
+              );
+        if (input === undefined || ctx.signal?.aborted) return;
+        const paths = input.split("\n").filter((line) => line !== "");
+        if (!validCowSeedPaths(paths)) {
+          ctx.ui.notify(
+            "Enter distinct relative paths with no Git metadata or overlapping roots.",
+            "error",
+          );
+          return;
+        }
+        if (paths.length === previous.length && paths.every((path, i) => path === previous[i]))
+          return;
+        const confirmed = await ctx.ui.confirm(
+          `Update inherited ignored paths for ${identity.repoKey}?`,
+          paths.length
+            ? `New CoW worktrees may inherit these entire ignored subtrees, including sensitive or executable data:\n\n${paths.join("\n")}`
+            : "Stop inheriting ignored paths in future CoW worktrees for this repository. Existing worktrees are unchanged.",
+          { signal: ctx.signal },
+        );
+        if (!confirmed || ctx.signal?.aborted) return;
+        const stored = await host.setRepositoryCowSeedPaths(paths, ctx, identity, previous);
+        ctx.ui.notify(
+          stored.length ? "Inherited ignored paths updated." : "Inherited ignored paths cleared.",
+        );
+      } catch (error) {
+        ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
       }
     },
     async openProjectSetting(

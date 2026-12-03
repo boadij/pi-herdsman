@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { parseGitWorktreeInventory, readGitWorktreeInventory } from "./git-worktree.ts";
+import {
+  isIncompleteWorktreeProvisioning,
+  parseGitWorktreeInventory,
+  readGitWorktreeInventory,
+  WORKTREE_PROVISIONING_LOCK_REASON,
+} from "./git-worktree.ts";
 
 test("Git worktree porcelain inventory rejects incomplete or ambiguous records", () => {
   const hash = "a".repeat(40);
@@ -29,7 +34,7 @@ test("Git worktree porcelain inventory rejects incomplete or ambiguous records",
     parseGitWorktreeInventory(
       `worktree ${linked}\0HEAD ${hash}\0future-attribute value\0branch refs/heads/topic\0locked active\0\0`,
     ),
-    [{ path: linked, head: hash, branch: "topic", locked: true }],
+    [{ path: linked, head: hash, branch: "topic", locked: true, lockReason: "active" }],
   );
   assert.equal(
     parseGitWorktreeInventory(
@@ -52,6 +57,57 @@ test("Git worktree porcelain inventory rejects incomplete or ambiguous records",
     ),
     [{ path: linked, head: hash, detached: true, prunable: true }],
   );
+});
+
+test("Git worktree inventory preserves locks and classifies incomplete provisioning", () => {
+  const root = join(tmpdir(), "cow-worktrees");
+  const inside = join(root, "topic");
+  const outside = join(tmpdir(), "cow-worktrees-other", "topic");
+  const head = "a".repeat(40);
+  const cases = [
+    { path: inside, incomplete: false },
+    { path: outside, lock: "locked", incomplete: false },
+    { path: outside, lock: "locked manual reason\nsecond line", incomplete: false },
+    { path: outside, lock: "locked initializing", incomplete: true },
+    { path: outside, lock: "locked pi-herdsman: provisioning", incomplete: true },
+    { path: outside, lock: "locked pi-herdsman: provisioning extra", incomplete: false },
+    { path: inside, lock: "locked", incomplete: true },
+    { path: inside, lock: "locked manual reason", incomplete: true },
+    { path: root, lock: "locked", incomplete: false },
+  ];
+  assert.equal(WORKTREE_PROVISIONING_LOCK_REASON, "pi-herdsman: provisioning");
+  for (const { path, lock, incomplete } of cases) {
+    const header = ["worktree " + path, "HEAD " + head, "branch refs/heads/topic"];
+    const fields = lock ? [...header, lock] : header;
+    const entry = parseGitWorktreeInventory([...fields, "", ""].join("\0"))?.[0];
+    assert.deepEqual(entry, {
+      path,
+      head,
+      branch: "topic",
+      ...(lock ? { locked: true } : {}),
+      ...(lock?.startsWith("locked ") ? { lockReason: lock.slice("locked ".length) } : {}),
+    });
+    assert.ok(entry);
+    assert.equal(isIncompleteWorktreeProvisioning(entry, root), incomplete, path + " " + lock);
+    if (lock)
+      assert.equal(
+        parseGitWorktreeInventory([...fields, "locked duplicate", "", ""].join("\0")),
+        undefined,
+      );
+  }
+  // Git can list an interrupted registration before its branch-bearing HEAD is written.
+  const interrupted = parseGitWorktreeInventory(
+    [
+      "worktree " + outside,
+      "HEAD " + "0".repeat(40),
+      "detached",
+      "locked initializing",
+      "",
+      "",
+    ].join("\0"),
+  )?.[0];
+  assert.ok(interrupted?.detached);
+  assert.equal(isIncompleteWorktreeProvisioning(interrupted, root), true);
 });
 
 test("native Git worktree inventory requires complete successful output", async (t) => {

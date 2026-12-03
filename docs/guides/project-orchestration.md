@@ -6,7 +6,7 @@ Use Manager when independent project work benefits from separate Leads and Git
 worktrees. For several Agents working within one checkout, start with
 [Working with Agents](working-with-agents.md).
 
-**On this page:** [Start](#enter-manager-mode) · [Assign work](#start-and-resume-project-work) · [Parallel work](#run-independent-work-in-parallel) · [Review](#coordinate-and-review) · [Integrate](#integrate-completed-branches) · [Resume](#pause-and-resume) · [Retire](#retire-project-work)
+**On this page:** [Start](#enter-manager-mode) · [Assign work](#start-and-resume-project-work) · [CoW worktrees](#copy-on-write-worktrees) · [Parallel work](#run-independent-work-in-parallel) · [Review](#coordinate-and-review) · [Integrate](#integrate-completed-branches) · [Resume](#pause-and-resume) · [Retire](#retire-project-work)
 
 ## Enter Manager mode
 
@@ -56,6 +56,57 @@ The [Staff reference](../reference/staff.md#delegate_work) owns the exact
 launch, trust, and profile-selection contract. Use
 [Coordinator customization](customizing-coordinators.md#managed-project-lead)
 to change the default assigned Lead policy or choose a named definition.
+
+### Copy-on-write worktrees
+
+Enable **Copy-on-write worktrees** in `/herdsman` → **Settings** → **Manager**,
+then delegate normally. On Linux, Herdsman can clone eligible files from a
+trusted primary checkout with clean, complete tracked state at the target
+commit. If the branch already exists locally, Git uses its tip; the requested
+base applies only to a new branch. Existing worktrees and resumed assignments
+are not rematerialized.
+
+Choose a **CoW worktree directory** on the same reflink-capable volume as the
+primary checkout. The default may be on a different volume. Strict cloning
+produces separate files that can be edited independently; it does not use
+hard links or silently substitute an ordinary filesystem copy. An unsupported
+filesystem or an ineligible source, such as a dirty checkout or a checkout at
+a different commit, can fall back to ordinary Herdr creation before Git
+registration. CoW does not change ownership: Git owns the branch and index
+and populates tracked files that are not cloned. Herdr opens the completed
+worktree at its exact path and handles normal workspace and worktree removal.
+
+**Inherited ignored paths** is optional and empty by default. Only explicitly
+approved paths that Git ignores in both checkouts can be inherited. Missing
+or unsafe subtrees may be skipped. Approving a directory can expose its entire
+contents, including sensitive data or executable files. Approve only data
+you are willing to expose to Leads and their Agents; path checks do not
+sanitize contents, and CoW is not a security sandbox. Ignored caches can be
+stale even when both checkouts are at the same commit. Inheritance does not
+establish that a cache or installed dependencies are ready to use. See
+[Configuration](../reference/configuration.md#copy-on-write-worktrees).
+
+#### Recover an interrupted CoW worktree
+
+Herdsman refuses to launch a Lead in a worktree marked as incompletely
+provisioned, even if CoW is turned off. After a provisioning error, inspect Git
+state before retrying; a failed operation may have left a branch and checkout
+in place. The lock is a readiness marker, not access control.
+
+1. Make sure provisioning is no longer running. From the primary checkout,
+   run `git worktree list --porcelain`. Match the exact path in the diagnostic
+   to the intended repository and branch; inspect its lock state (the Herdsman
+   marker is `pi-herdsman: provisioning`). Do not select a checkout by name alone.
+2. Inspect the exact checkout before changing anything, including its branch,
+   HEAD, index, working files and any local changes. If keeping it, finish the
+   checkout and verify it is ready for the intended assignment. Only then run
+   `git worktree unlock -- "<exact-worktree-path>"` if it is still locked, and
+   retry delegation. Unlocking asserts readiness; it does not repair the
+   checkout. If Herdr failed to open an already completed, unlocked checkout,
+   verify it and retry opening it through delegation without rematerializing it.
+3. If you choose to discard it instead, preserve any work you need and use
+   normal Git worktree removal safeguards on the exact checkout. Do not
+   force-remove, reset the checkout, or delete its branch as a recovery shortcut.
 
 ### Assigned and ordinary Leads
 

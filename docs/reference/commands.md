@@ -86,6 +86,9 @@ Neither menu depends on live Agent discovery or definition resolution to render.
 | `Manager`            | `Confirm Git initialization`                 |
 | `Manager`            | `Merge accepted branches`                    |
 | `Manager`            | `Confirm worktree removal`                   |
+| `Manager`            | `Copy-on-write worktrees`                    |
+| `Manager`            | `CoW worktree directory`                     |
+| `Manager`            | `Inherited ignored paths`                    |
 | `Chief`              | `Projects directory`                         |
 | `Chief`              | `Confirm Git initialization`                 |
 | `Interface`          | `Agent terminal layout`                      |

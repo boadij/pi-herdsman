@@ -976,6 +976,9 @@ test("Settings categories expose canonical rows, values and contextual help", as
         ["manager-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
         ["manager-merge", "Merge accepted branches", "Repository unavailable"],
         ["removal-confirmation", "Confirm worktree removal", "Repository unavailable"],
+        ["copy-on-write-worktrees", "Copy-on-write worktrees", "Off"],
+        ["cow-worktree-directory", "CoW worktree directory", "Default"],
+        ["cow-seed-paths", "Inherited ignored paths", "Repository unavailable"],
       ],
     ],
     [
@@ -1087,11 +1090,161 @@ test("Settings identifies trusted project and verified repository sources", asyn
       selectMenu: async (_ctx: unknown, _title: string, items: any[]) => {
         assert.deepEqual(
           items.map(({ description }) => description),
-          [project, "Required", merge, "Skipped · Repository"],
+          [
+            project,
+            "Required",
+            merge,
+            "Skipped · Repository",
+            "Off",
+            "Default",
+            "Repository unavailable",
+          ],
         );
       },
     } as any);
     await runtime.openSettingsCategory({ isProjectTrusted: () => true } as any, "manager");
+  }
+});
+
+test("Manager CoW global settings can be enabled, set and reset", async () => {
+  const directory = join(tmpdir(), "CoW Worktrees");
+  const selections = [
+    "copy-on-write-worktrees",
+    "on",
+    "cow-worktree-directory",
+    "custom",
+    "cow-worktree-directory",
+    "custom",
+    "cow-worktree-directory",
+    "default",
+    "copy-on-write-worktrees",
+    "off",
+  ];
+  const inputs = [undefined, directory];
+  const config = { ...DEFAULT_CONFIG };
+  const writes: [string, unknown][] = [];
+  const runtime = createLeadCommandRuntime({
+    readConfig: () => config,
+    updateConfig: (key: string, value: unknown) => {
+      writes.push([key, value]);
+      Object.assign(config, { [key]: value });
+    },
+    selectMenu: async (_ctx: unknown, _title: string, items: { value: string }[]) => {
+      const selected = selections.shift();
+      if (selected) assert.ok(items.some(({ value }) => value === selected));
+      return selected;
+    },
+    input: async () => inputs.shift(),
+  } as any);
+  await runtime.openSettingsCategory({ isProjectTrusted: () => false } as any, "manager");
+  assert.deepEqual(writes, [
+    ["copyOnWriteWorktrees", true],
+    ["cowWorktreeDirectory", directory],
+    ["cowWorktreeDirectory", null],
+    ["copyOnWriteWorktrees", false],
+  ]);
+});
+
+test("Manager ignored-path edits require verified identity and confirmation before CAS", async () => {
+  for (const [scenario, action, input, confirm, expected] of [
+    ["edit", "edit", "cache,a\nnode modules", true, ["cache,a", "node modules"]],
+    ["clear", "clear", undefined, true, []],
+    ["cancel menu", "cancel", undefined, true, undefined],
+    ["cancel editor", "edit", undefined, true, undefined],
+    ["reject", "edit", "cache", false, undefined],
+    ["abort", "edit", "cache", true, undefined],
+    ["invalid", "edit", "cache\ncache/nested", true, undefined],
+    ["unverified", undefined, undefined, true, undefined],
+    ["stale CAS", "edit", "cache", true, ["cache"]],
+  ] as const) {
+    const identity = { repoKey: "/verified/repo", sessionId: "confirmed-session" };
+    const previous = ["old-cache"];
+    const writes: string[][] = [];
+    const notices: [string, string][] = [];
+    let confirmed = false;
+    let visits = 0;
+    const controller = new AbortController();
+    const ctx = {
+      isProjectTrusted: () => false,
+      signal: controller.signal,
+      ui: {
+        editor: async (_title: string, prefill: string) => {
+          assert.equal(action, "edit", scenario);
+          assert.equal(prefill, previous.join("\n"), scenario);
+          return input;
+        },
+        confirm: async (title: string, message: string, options: { signal: AbortSignal }) => {
+          assert.ok(!confirmed, scenario);
+          assert.equal(options.signal, ctx.signal, scenario);
+          assert.ok(title.includes(identity.repoKey), scenario);
+          if (action !== "clear") {
+            assert.match(
+              message,
+              /entire ignored subtrees, including sensitive or executable data/,
+            );
+            assert.ok(input && message.includes(input), scenario);
+          }
+          if (scenario === "abort") controller.abort();
+          confirmed = true;
+          return confirm;
+        },
+        notify: (message: string, level: string) => notices.push([message, level]),
+      },
+    };
+    const runtime = createLeadCommandRuntime({
+      readConfig: () => DEFAULT_CONFIG,
+      getRepositoryCowSeedPaths: async () => {
+        if (scenario === "unverified") throw new Error("Unverified");
+        return { identity, paths: previous };
+      },
+      setRepositoryCowSeedPaths: async (
+        paths: string[],
+        context: unknown,
+        checkedIdentity: unknown,
+        checkedPaths: unknown,
+      ) => {
+        writes.push(paths);
+        assert.ok(confirmed && confirm, scenario);
+        assert.equal(context, ctx, scenario);
+        assert.equal(checkedIdentity, identity, scenario);
+        assert.deepEqual(checkedPaths, previous, scenario);
+        if (scenario === "stale CAS") throw new Error("Seed paths changed; reopen settings.");
+        return paths;
+      },
+      selectMenu: async (
+        _ctx: unknown,
+        title: string,
+        items: { value: string; description?: string }[],
+      ) => {
+        if (title === "Manager") {
+          const row = items.find(({ value }) => value === "cow-seed-paths");
+          assert.equal(
+            row?.description,
+            scenario === "unverified" ? "Repository unavailable" : "1 path · Repository",
+          );
+          return visits++ === 0 ? row?.value : undefined;
+        }
+        assert.ok(title.includes(identity.repoKey), scenario);
+        assert.deepEqual(
+          items.map(({ value }) => value),
+          ["edit", "clear", "cancel"],
+        );
+        return action;
+      },
+    } as any);
+    await runtime.openSettingsCategory(ctx as any, "manager");
+    assert.deepEqual(writes, expected ? [expected] : [], scenario);
+    assert.equal(confirmed, !!expected || scenario === "reject" || scenario === "abort", scenario);
+    if (scenario === "stale CAS")
+      assert.deepEqual(notices, [["Seed paths changed; reopen settings.", "error"]]);
+    else if (scenario === "invalid") assert.equal(notices[0]?.[1], "error");
+    else if (scenario === "unverified") assert.equal(notices[0]?.[1], "warning");
+    else
+      assert.equal(
+        notices.some(([, level]) => level === "error"),
+        false,
+        scenario,
+      );
   }
 });
 
