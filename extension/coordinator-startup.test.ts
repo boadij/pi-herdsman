@@ -13,10 +13,88 @@ const herdr = await import("./herdr.ts");
 mock.module("./herdr.ts", {
   namedExports: { ...herdr, coordinatorLaunchPaneAbsent: () => observeAbsent() },
 });
-const { reconcileCoordinatorStartup, describeStartupInventoryProblems } =
-  await import("./coordinator-startup.ts");
+const {
+  COORDINATOR_LAUNCH_FLAG,
+  CoordinatorStartupError,
+  coordinatorLaunchArgs,
+  decodeCoordinatorLaunchEnvelope,
+  describeStartupInventoryProblems,
+  reconcileCoordinatorStartup,
+  validateCoordinatorLaunch,
+} = await import("./coordinator-startup.ts");
 const { listCoordinatorStartupRecords, readCoordinatorStartupRecord, supervisionRuntime } =
   await import("./supervision.ts");
+
+test("Coordinator launch argv preserves exact role-specific expectations", () => {
+  const launchId = randomUUID();
+  const configured = { launchId, configuration: "a".repeat(64) };
+  const assigned = {
+    launchId,
+    projectTrusted: false,
+    expectedModel: {
+      provider: "test/provider",
+      id: 'a model with "quotes"',
+      requireCatalog: false,
+    },
+  };
+  for (const [role, launch] of [
+    ["manager", configured],
+    ["lead", configured],
+    ["assigned-lead", assigned],
+    ["assigned-lead", { launchId, projectTrusted: true }],
+  ] as const) {
+    const prefix = `--${COORDINATOR_LAUNCH_FLAG}=`;
+    const args = coordinatorLaunchArgs(launch);
+    assert.deepEqual(args, [prefix + JSON.stringify(launch)]);
+    assert.deepEqual(
+      validateCoordinatorLaunch(
+        decodeCoordinatorLaunchEnvelope(args[0]!.slice(prefix.length)),
+        role,
+      ),
+      launch,
+    );
+  }
+});
+
+test("Coordinator launch rejects malformed envelopes and invalid correlated expectations", () => {
+  for (const raw of [undefined, true, "", "private invalid JSON", "[]", "null", '{"launchId":""}'])
+    assert.throws(() => decodeCoordinatorLaunchEnvelope(raw), {
+      message: "Coordinator launch envelope is invalid",
+    });
+
+  const launchId = randomUUID();
+  const configuration = "a".repeat(64);
+  for (const [role, expectations] of [
+    ["manager", {}],
+    ["lead", { configuration: configuration.toUpperCase() }],
+    ["manager", { configuration, projectTrusted: false }],
+    ["lead", { projectTrusted: true }],
+    ["assigned-lead", { configuration, projectTrusted: true }],
+    ["assigned-lead", { projectTrusted: "false" }],
+    ["assigned-lead", { projectTrusted: false, extra: true }],
+    ["assigned-lead", { projectTrusted: false, expectedModel: null }],
+    ["assigned-lead", { projectTrusted: false, expectedModel: { selector: "private selector" } }],
+    ["assigned-lead", { projectTrusted: false, expectedModel: { thinking: "high" } }],
+    [
+      "assigned-lead",
+      {
+        projectTrusted: false,
+        expectedModel: { provider: "test", id: "model", requireCatalog: true, thinking: "high" },
+      },
+    ],
+  ] as const) {
+    const envelope = decodeCoordinatorLaunchEnvelope(JSON.stringify({ launchId, ...expectations }));
+    assert.equal(envelope.launchId, launchId, "invalid expectations remain correlatable");
+    assert.throws(
+      () => validateCoordinatorLaunch(envelope, role),
+      (error: unknown) =>
+        error instanceof CoordinatorStartupError &&
+        /^(Coordinator launch configuration|Assigned Lead launch (expectations|model expectation)) (is|are) invalid$/u.test(
+          error.message,
+        ),
+    );
+  }
+});
 
 const pi = {} as ExtensionAPI;
 const ctx = {} as ExtensionContext;

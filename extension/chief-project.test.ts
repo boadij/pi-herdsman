@@ -24,7 +24,12 @@ import { reserveCoordinatorSession } from "./coordinator-session.ts";
 import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
 import { acquireProcessLock } from "./lock.ts";
 import { updateConfig } from "./config.ts";
-import { AGENT_COORDINATION_TOOLS, EXPECTED_COORDINATOR_LAUNCH_ENV } from "./agent-definitions.ts";
+import { AGENT_COORDINATION_TOOLS } from "./agent-definitions.ts";
+import {
+  COORDINATOR_LAUNCH_FLAG,
+  decodeCoordinatorLaunchEnvelope,
+  validateCoordinatorLaunch,
+} from "./coordinator-startup.ts";
 import { fakeContext, PI_AGENT_ROOT } from "./support.ts";
 import {
   COORDINATOR_DEFINITION_ENTRY,
@@ -630,15 +635,10 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               });
             case "tab create":
               assert.equal(args[args.indexOf("--cwd") + 1], repository);
-              assert.equal(args[args.indexOf("--env") + 1], `PI_CODING_AGENT_DIR=${agentDir}`);
-              launchConfiguration = args
-                .find((arg) => arg.startsWith(`${EXPECTED_COORDINATOR_LAUNCH_ENV}=`))
-                ?.split("=")[1];
-              assert.match(launchConfiguration ?? "", /^[0-9a-f]{64}$/);
-              launchId = args
-                .find((arg) => arg.startsWith("PI_HERDSMAN_COORDINATOR_LAUNCH_ID="))
-                ?.split("=")[1];
-              assert.ok(launchId);
+              assert.deepEqual(
+                args.flatMap((arg, index) => (arg === "--env" ? [args[index + 1]] : [])),
+                [`PI_CODING_AGENT_DIR=${agentDir}`],
+              );
               tabCreated = true;
               return response({
                 tab: { tab_id: pane.tab_id },
@@ -697,8 +697,17 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
             case "agent start": {
               launches++;
               assert.ok(args.includes(join(agentDir, hook)));
+              const prefix = `--${COORDINATOR_LAUNCH_FLAG}=`;
+              const flags = args.filter((arg) => arg.startsWith(prefix));
+              assert.equal(flags.length, 1);
+              const launch = validateCoordinatorLaunch(
+                decodeCoordinatorLaunchEnvelope(flags[0]!.slice(prefix.length)),
+                ordinary ? "lead" : "manager",
+              );
+              assert.ok("configuration" in launch);
+              ({ launchId, configuration: launchConfiguration } = launch);
               if (ordinary) {
-                file = args.at(-1)!;
+                file = args[args.indexOf("--session") + 1]!;
                 const saved = SessionManager.open(file);
                 id = saved.getSessionId();
                 const attempt = readCoordinatorStartAttempt(runtime, id);

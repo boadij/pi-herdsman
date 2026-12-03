@@ -15,6 +15,11 @@ import {
   realFs,
 } from "../support.ts";
 import { rememberCoordinatorTarget } from "../coordinator-target.ts";
+import {
+  COORDINATOR_LAUNCH_FLAG,
+  decodeCoordinatorLaunchEnvelope,
+  validateCoordinatorLaunch,
+} from "../coordinator-startup.ts";
 import { acquireProcessLock, coordinatorAdmissionClaimIsCurrent } from "../lock.ts";
 import { OperationError } from "../errors.ts";
 import {
@@ -26,7 +31,6 @@ import {
 const { createLeadProjectRuntime, captureSenderEnvironment } = await import("./project.ts");
 const {
   COORDINATOR_DEFINITION_ENTRY,
-  EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
   claimCoordinatorStartAttempt,
   getPendingCoordinatorStartAttempt,
   listCoordinatorStartupRecords,
@@ -758,6 +762,16 @@ test("staff handoff reports failure after required evidence retention commits", 
   );
 });
 
+function assignedLaunchPayload(args: string[]) {
+  const prefix = `--${COORDINATOR_LAUNCH_FLAG}=`;
+  const flags = args.filter((arg) => arg.startsWith(prefix));
+  assert.equal(flags.length, 1);
+  return validateCoordinatorLaunch(
+    decodeCoordinatorLaunchEnvelope(flags[0]!.slice(prefix.length)),
+    "assigned-lead",
+  );
+}
+
 function projectLifecycle(options: {
   retained?: ReturnType<typeof persistRequiredEvidenceSnapshot>;
   rejectEvidence?: boolean;
@@ -950,18 +964,6 @@ function projectLifecycle(options: {
           `lead-${id.slice(0, 8)}`,
           "--env",
           `PI_CODING_AGENT_DIR=${resolve(getAgentDir())}`,
-          "--env",
-          `${EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV}=${JSON.stringify({
-            sessionId: id,
-            name: options.definition ?? "managed-lead",
-            projectTrusted: options.managerTrusted === true,
-          })}`,
-          ...(options.inheritedModel
-            ? [
-                "--env",
-                `PI_HERDSMAN_EXPECTED_STARTUP_MODEL=${JSON.stringify({ ...options.inheritedModel, requireCatalog: true })}`,
-              ]
-            : []),
           "--no-focus",
         ]);
         return {
@@ -988,6 +990,7 @@ function projectLifecycle(options: {
     readLeadCoordinationState: (_runtime: unknown, id: string) =>
       leadState?.piSessionId === id ? leadState : undefined,
     prepareHerdrCoordinatorPane: async (_pi: unknown, _ctx: unknown, preparation: any) => {
+      assert.equal("env" in preparation, false);
       if (options.switchBranchOnTabCreate) checkoutBranch = "feature/other";
       return {
         workspaceId: preparation.workspaceId,
@@ -1000,9 +1003,16 @@ function projectLifecycle(options: {
       };
     },
     startHerdrCoordinatorInPane: async (_pi: unknown, _ctx: unknown, launch: any) => {
-      options.launch?.(launch);
       const id = launch.session.id;
       const attempt = getPendingCoordinatorStartAttempt(supervision, id)!;
+      assert.deepEqual(assignedLaunchPayload(launch.agentArgs), {
+        launchId: attempt.launchId,
+        projectTrusted: options.managerTrusted === true,
+        ...(options.inheritedModel
+          ? { expectedModel: { ...options.inheritedModel, requireCatalog: true } }
+          : {}),
+      });
+      options.launch?.(launch);
       claimCoordinatorStartAttempt(supervision, attempt);
       const instanceId = randomUUID();
       lead = {
@@ -1231,7 +1241,7 @@ test("fresh delegation launches in the profile-aware worktree tab", async () => 
         options.agentArgs[options.agentArgs.indexOf("--model") + 1],
         `${model.provider}/${model.id}`,
       );
-      assert.deepEqual(options.agentArgs.slice(-2), [
+      assert.deepEqual(options.agentArgs.slice(-3, -1), [
         "--session",
         lifecycle.published?.piSessionFile,
       ]);
@@ -2542,7 +2552,6 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
         options.label,
         "--env",
         `PI_CODING_AGENT_DIR=${options.agentDir}`,
-        ...options.env.flatMap((env: string) => ["--env", env]),
         "--no-focus",
       ]);
       if (tabFailure === "create") throw new Error("controlled tab failure");
@@ -2577,9 +2586,10 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       const intent = getPendingCoordinatorStartAttempt(intentRuntime, id);
       assert.ok(intent, "launch must publish its exact intent first");
       assert.equal(intent.definition, assignment.definition);
-      assert.ok(
-        tabCreates.at(-1)?.includes(`PI_HERDSMAN_COORDINATOR_LAUNCH_ID=${intent.launchId}`),
-      );
+      assert.deepEqual(assignedLaunchPayload(options.agentArgs), {
+        launchId: intent.launchId,
+        projectTrusted: true,
+      });
       if (launchOutcome === "refused")
         return startHerdrCoordinatorInPane(
           {
@@ -2706,14 +2716,6 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       `lead-${id.slice(0, 8)}`,
       "--env",
       `PI_CODING_AGENT_DIR=${resolve(getAgentDir())}`,
-      "--env",
-      tabCreates[0]!.find((arg) => arg.startsWith("PI_HERDSMAN_COORDINATOR_LAUNCH_ID=")),
-      "--env",
-      `${EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV}=${JSON.stringify({
-        sessionId: id,
-        name: assignment.definition,
-        projectTrusted: true,
-      })}`,
       "--no-focus",
     ],
   ]);
@@ -2726,8 +2728,8 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   const thinkingIndex = launchedArgs!.indexOf("--thinking");
   assert.notEqual(thinkingIndex, -1);
   assert.equal(launchedArgs![thinkingIndex + 1], "high");
-  assert.deepEqual(launchedArgs!.slice(-2), ["--session", assignment.piSessionFile]);
-  assert.deepEqual(launchedArgs!.slice(-4, -2), ["--session-dir", customSessionDirectory]);
+  assert.deepEqual(launchedArgs!.slice(-3, -1), ["--session", assignment.piSessionFile]);
+  assert.deepEqual(launchedArgs!.slice(-5, -3), ["--session-dir", customSessionDirectory]);
   assert.equal(result.details.status, "recovery_unverified");
   assert.equal(result.details.message_queued, true);
   assert.equal(result.details.recovery_verified, false);
@@ -2894,7 +2896,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
   const exact = await resume();
   assert.equal(readCoordinatorStartupRecord(intentRuntime, competing.sessionId), undefined);
   assert.deepEqual(readCoordinatorStartupRecord(intentRuntime, historical.sessionId), historical);
-  assert.deepEqual(launchedArgs!.slice(-4), [
+  assert.deepEqual(launchedArgs!.slice(-5, -1), [
     "--session-dir",
     customSessionDirectory,
     "--session",

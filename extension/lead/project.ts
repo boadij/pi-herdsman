@@ -40,7 +40,6 @@ import {
   staffToolName,
   validSenderEnvironment,
   normalizeHerdrLifecycleState,
-  EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
   readCoordinatorDefinitionBinding,
   settleCoordinatorStartupRecord,
   readCoordinatorStartAttempt,
@@ -57,6 +56,7 @@ import {
   describeStartupInventoryProblems,
   isCoordinatorStartupDispatchObsolete,
   reconcileCoordinatorStartup,
+  coordinatorLaunchArgs,
 } from "../coordinator-startup.ts";
 import { OperationError } from "../errors.ts";
 import {
@@ -111,11 +111,7 @@ import {
   resolveChildModel,
   writePrivatePromptSnapshots,
 } from "../agent-definitions.ts";
-import {
-  EXPECTED_STARTUP_MODEL_ENV,
-  inheritedStartupModelExpectation,
-  modelToken,
-} from "../agent-model-overrides.ts";
+import { inheritedStartupModelExpectation, modelToken } from "../agent-model-overrides.ts";
 import type { MessageFileInput } from "../core.ts";
 import type { ManagedAgentState } from "../mailbox.ts";
 import { randomUUID } from "node:crypto";
@@ -4475,13 +4471,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
               label,
               signal,
               workspaceVerified: true,
-              env: [
-                `PI_HERDSMAN_COORDINATOR_LAUNCH_ID=${launchId}`,
-                `${EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV}=${JSON.stringify({ sessionId: assignment.id, name, projectTrusted })}`,
-                ...(expectedStartupModel
-                  ? [`${EXPECTED_STARTUP_MODEL_ENV}=${JSON.stringify(expectedStartupModel)}`]
-                  : []),
-              ],
               assertCurrentAuthority: assertManagerCurrent,
             },
           );
@@ -4508,6 +4497,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             dirname(sessionPath),
             "--session",
             sessionPath,
+            ...coordinatorLaunchArgs({
+              launchId,
+              projectTrusted,
+              ...(expectedStartupModel ? { expectedModel: expectedStartupModel } : {}),
+            }),
           ];
           const intent = {
             version: 2,

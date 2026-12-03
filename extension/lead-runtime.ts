@@ -13,7 +13,6 @@ import {
 } from "./lead/commands.ts";
 import {
   COORDINATOR_DEFINITION_ENTRY,
-  EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV,
   readCoordinatorDefinitionBinding,
   readSessionKind,
   sessionLeadRoleState,
@@ -96,13 +95,16 @@ import {
   managerDescriptorPath,
 } from "./supervision.ts";
 
-import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
-import { OperationError } from "./errors.ts";
 import {
-  assertStartupModel,
-  EXPECTED_STARTUP_MODEL_ENV,
-  readStartupModelExpectation,
-} from "./agent-model-overrides.ts";
+  COORDINATOR_LAUNCH_FLAG,
+  CoordinatorStartupError,
+  decodeCoordinatorLaunchEnvelope,
+  reconcileCoordinatorStartup,
+  validateCoordinatorLaunch,
+  type CoordinatorLaunch,
+} from "./coordinator-startup.ts";
+import { OperationError } from "./errors.ts";
+import { assertStartupModel, type StartupModelExpectation } from "./agent-model-overrides.ts";
 import {
   includeFanInMessage,
   registerRecipientFanIn,
@@ -172,7 +174,6 @@ import {
   configuredModel,
   configuredThinking,
   coordinatorLaunchConfiguration,
-  EXPECTED_COORDINATOR_LAUNCH_ENV,
   VALID_THINKING_LEVELS,
   configuredToolPolicy,
   notifyDefinitionWarning,
@@ -1203,17 +1204,31 @@ function isFreshLeadSession(ctx: ExtensionContext, reason?: SessionStartEvent["r
   );
 }
 
-const COORDINATOR_LAUNCH_ID_ENV = "PI_HERDSMAN_COORDINATOR_LAUNCH_ID";
-
-// Only runtime-authored, static reasons are safe to publish to the supervisor.
-class CoordinatorStartupError extends Error {}
+function notifyStartupBlocked(ctx: ExtensionContext, error?: unknown): void {
+  if (!ctx.hasUI) return;
+  try {
+    ctx.ui.notify(
+      error instanceof CoordinatorStartupError
+        ? error.message
+        : "Herdsman startup blocked. Inspect this session's role error.",
+      "error",
+    );
+  } catch {
+    // Presentation must not interfere with failure handling.
+  }
+}
 
 type PendingCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "pending" }>;
 type ClaimedCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "claimed" }>;
 type ExplicitCoordinatorStartup = {
-  verify(): Promise<PendingCoordinatorStartup>;
+  isCurrent(): boolean;
+  verify(): Promise<{
+    attempt: PendingCoordinatorStartup;
+    envelope: ReturnType<typeof decodeCoordinatorLaunchEnvelope>;
+  }>;
   claim(attempt: PendingCoordinatorStartup): ClaimedCoordinatorStartup;
   attempt?: PendingCoordinatorStartup | ClaimedCoordinatorStartup;
+  launch?: CoordinatorLaunch;
   stage: CoordinatorStartupFailure["stage"];
   signal?: AbortSignal;
 };
@@ -1247,6 +1262,7 @@ export function createLeadSessionStartRuntime(host: {
     ctx: ExtensionContext,
     signal: AbortSignal,
     freshSession: boolean,
+    explicit?: ExplicitCoordinatorStartup,
   ): Promise<void>;
   afterManagedSessionIdentityInitialized?(): void;
   verifyManagedLeadModelRestoration?(ctx: ExtensionContext, signal: AbortSignal): Promise<void>;
@@ -1344,9 +1360,10 @@ export function createLeadSessionStartRuntime(host: {
       if ((explicit || nativeReady) && lifecycleError) throw lifecycleError;
       if (lifecycleError) host.appendRoleError(ctx, lifecycleError);
       if (explicit) {
-        const attempt = await explicit.verify();
-        if (sessionSignal.aborted || ctx.signal?.aborted) return;
+        const { attempt, envelope } = await explicit.verify();
+        if (sessionSignal.aborted || !explicit.isCurrent()) return;
         explicit.attempt = attempt;
+        explicit.launch = validateCoordinatorLaunch(envelope, attempt.role);
       }
       host.resetNativeAgentRestoreQuarantine?.(ctx);
       if (isRoot() && host.rejectNativeAgentRestore?.(ctx)) {
@@ -1369,13 +1386,13 @@ export function createLeadSessionStartRuntime(host: {
       if (isRoot()) {
         const sessionId = ctx.sessionManager.getSessionId();
         try {
-          await host.initializeSessionKind?.(ctx, sessionSignal, freshSession);
+          await host.initializeSessionKind?.(ctx, sessionSignal, freshSession, explicit);
         } catch (error) {
           if (explicit) throw error;
           malformedRole = true;
           await host.failClosedRole(ctx, error);
         }
-        if (sessionSignal.aborted) return;
+        if (sessionSignal.aborted || (explicit && !explicit.isCurrent())) return;
         host.herdRun.restoreSession(ctx.sessionManager.getEntries(), sessionId);
         let persistedRole: SessionRole = "lead";
         let hasPersistedRole = false;
@@ -1441,6 +1458,7 @@ export function createLeadSessionStartRuntime(host: {
                 );
               if (startupIntent.role === "assigned-lead")
                 host.roleTransitions.verifyAssignedLeadIntent(ctx, startupIntent);
+              if (sessionSignal.aborted || !explicit.isCurrent()) return;
               const claimed = explicit.claim(startupIntent);
               explicit.attempt = claimed;
               if (claimed.role === "manager") {
@@ -1490,12 +1508,18 @@ export function createLeadSessionStartRuntime(host: {
         try {
           if (!explicit) await host.verifyManagedLeadModelRestoration?.(ctx, sessionSignal);
         } catch (error) {
+          if (sessionSignal.aborted || ctx.signal?.aborted) return;
           await host.failClosedRole(ctx, error);
+          if (sessionSignal.aborted || ctx.signal?.aborted) return;
           host.setLeadExecutionPending(false);
+          notifyStartupBlocked(ctx, error);
           return;
         }
         if (sessionSignal.aborted) return;
-        if (malformedRole) host.roleTransitions.suspendMalformedRole(ctx);
+        if (malformedRole) {
+          host.roleTransitions.suspendMalformedRole(ctx);
+          if (!ctx.signal?.aborted) notifyStartupBlocked(ctx);
+        }
         if (!explicit && host.roleTransitions.shouldRestoreChief(persistedRole)) {
           try {
             await host.activateChief(ctx, true);
@@ -1989,6 +2013,10 @@ export function createLeadAgentEventRuntime(host: {
 }
 
 export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOptions) {
+  pi.registerFlag(COORDINATOR_LAUNCH_FLAG, {
+    type: "string",
+    description: "Herdsman supervised Coordinator launch intent",
+  });
   const statusRuntime = createAgentStatusRuntime();
   let invalidateSupervisionWidget = () => {};
   let getLocalActivity: (
@@ -3975,8 +4003,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ctx: ExtensionContext,
     signal: AbortSignal,
     freshSession: boolean,
+    explicit?: ExplicitCoordinatorStartup,
   ): Promise<void> => {
     const sessionId = ctx.sessionManager.getSessionId();
+    const cancelled = () => signal.aborted || (explicit !== undefined && !explicit.isCurrent());
+    if (cancelled()) return;
     assignmentVerificationGeneration++;
     // Keep the runtime unavailable until assignment evidence agrees with identity.
     sessionKind = undefined;
@@ -3984,7 +4015,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const entries = ctx.sessionManager.getEntries();
     const identity = readSessionKind(entries, sessionId);
     const binding = readCoordinatorDefinitionBinding(entries, sessionId);
-    const expected = process.env[EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV];
+    const attempt = explicit?.attempt;
+    const launch = explicit?.launch;
+    const assigned = attempt?.role === "assigned-lead";
     if (identity?.kind === "managed" && binding?.category === "lead")
       assignedLeadDefinitionName = binding.name;
     const exactAssignments = globalProjectAssignmentSnapshot();
@@ -4001,9 +4034,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       let scope: WorktreeGroupScope | undefined;
       try {
         scope = await roleTransitions.currentWorktreeScope(ctx);
-        if (signal.aborted) return;
+        if (cancelled()) return;
       } catch (error) {
-        if (identity?.kind !== "managed" || expected) throw error;
+        if (cancelled()) return;
+        if (identity?.kind !== "managed" || assigned) throw error;
         // Keep a validated permanent identity visible, but without scope evidence
         // it grants no project, profile, role, or fresh-delegation authority.
         sessionKind = identity;
@@ -4016,7 +4050,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       if (matches.length && !assignment)
         throw new Error("Cannot verify exact project assignment scope");
     }
-    if (signal.aborted) return;
+    if (cancelled()) return;
     if (
       identity &&
       assignment &&
@@ -4036,18 +4070,21 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             branch: assignment.branch,
           }
         : { version: 1, sessionId, kind: "ordinary" });
-    if (expected) {
-      const launch = JSON.parse(expected);
-      if (
-        !assignment ||
-        launch?.sessionId !== sessionId ||
-        launch.name !== (assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME) ||
-        launch.projectTrusted !== ctx.isProjectTrusted()
-      )
-        throw new Error(
-          "Assigned Lead startup definition or project trust did not match the verified launch",
-        );
-    }
+    if (
+      assigned &&
+      (!assignment ||
+        !launch ||
+        !("projectTrusted" in launch) ||
+        assignment.id !== attempt.sessionId ||
+        assignment.repoKey !== attempt.assignmentRepoKey ||
+        assignment.branch !== attempt.branch ||
+        (assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME) !==
+          (attempt.definition ?? MANAGED_LEAD_DEFINITION_NAME) ||
+        launch.projectTrusted !== ctx.isProjectTrusted())
+    )
+      throw new CoordinatorStartupError(
+        "Assigned Lead startup assignment, definition or project trust did not match the verified launch",
+      );
     if (assignment) {
       const name = assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME;
       const path = ctx.sessionManager.getSessionFile();
@@ -4055,6 +4092,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         !freshSession || !!identity || (!!path && !!lstatSync(path, { throwIfNoEntry: false }));
       verifyAssignedLeadDefinition(binding, name, established);
       if (!binding && !established && assignment.definition !== undefined) {
+        if (cancelled()) return;
         pi.appendEntry(COORDINATOR_DEFINITION_ENTRY, {
           version: 1,
           sessionId,
@@ -4069,8 +4107,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }
       assignedLeadDefinitionName = name;
     }
+    if (cancelled()) return;
     if (!identity) pi.appendEntry("pi-herdsman-session-kind", resolved);
-    if (expected) delete process.env[EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV];
     sessionKind = resolved;
     if (
       !identity &&
@@ -4297,6 +4335,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ctx: ExtensionContext,
     definition: AgentDefinition,
     launchConfiguration?: string,
+    expected?: StartupModelExpectation,
   ): LeadStartupAttestation => {
     const saved = resolveSavedSessionModelSelection(ctx.sessionManager, (provider, modelId) =>
       ctx.modelRegistry.find(provider, modelId),
@@ -4313,7 +4352,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         : undefined;
       assertManagedLeadModelRestored(saved.model, actual, explicitModelOverride);
     }
-    const expected = readStartupModelExpectation();
     if (expected) assertStartupModel(ctx, expected);
     const startupAttestation = {
       kind: "model_restore" as const,
@@ -4326,7 +4364,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           ? ("no_saved_model" as const)
           : ("verified" as const),
     };
-    if (expected) delete process.env[EXPECTED_STARTUP_MODEL_ENV];
     return startupAttestation;
   };
   const verifyManagedLeadModelRestoration = async (
@@ -4342,8 +4379,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     attempt: ClaimedCoordinatorStartup,
     startup: ExplicitCoordinatorStartup,
   ): LeadStartupAttestation => {
-    const expected = process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
-    delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
+    const launch = startup.launch;
+    const expected = launch && "configuration" in launch ? launch.configuration : undefined;
     const profile = attempt.role === "manager" ? supervisoryProfile : leadExecution;
     if (!profile?.valid)
       throw new CoordinatorStartupError("Coordinator execution profile is unavailable");
@@ -4379,7 +4416,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           `Expected Coordinator startup thinking level ${expectedThinking}, but Pi selected ${ctx.thinkingLevel ?? "no level"}.`,
         );
     }
-    return { ...verifyStartupModel(ctx, profile.definition, actual), launchId: attempt.launchId };
+    const expectedModel = launch && "expectedModel" in launch ? launch.expectedModel : undefined;
+    return {
+      ...verifyStartupModel(ctx, profile.definition, actual, expectedModel),
+      launchId: attempt.launchId,
+    };
   };
   const prepareLeadExecution = async (
     ctx: ExtensionContext,
@@ -5150,9 +5191,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       generation === startupGeneration &&
       !ctx.signal?.aborted &&
       ctx.sessionManager.getSessionId() === sessionId;
-    const launchId = process.env[COORDINATOR_LAUNCH_ID_ENV];
-    if (launchId !== undefined) delete process.env[COORDINATOR_LAUNCH_ID_ENV];
-    const verifyExplicit = launchId !== undefined;
+    const rawLaunch = event?.reason === "startup" ? pi.getFlag(COORDINATOR_LAUNCH_FLAG) : undefined;
+    const verifyExplicit = rawLaunch !== undefined;
     let retained: CoordinatorStartupRecord | undefined;
     let unreadable = false;
     if (
@@ -5170,13 +5210,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     coordinatorStartupDeliveryBlocked = verifyExplicit || reconcileNative;
     const explicit: ExplicitCoordinatorStartup | undefined = verifyExplicit
       ? {
+          isCurrent,
           stage: "identity",
           verify: async () => {
+            const envelope = decodeCoordinatorLaunchEnvelope(rawLaunch);
             const attempt = readCoordinatorStartAttempt(roleHost.supervisionRuntime(), sessionId);
-            if (!launchId || attempt?.phase !== "pending" || attempt.launchId !== launchId)
-              throw new Error("Coordinator startup authorization does not match this launch");
+            if (attempt?.phase !== "pending" || attempt.launchId !== envelope.launchId)
+              throw new CoordinatorStartupError(
+                "Coordinator startup authorization does not match this launch",
+              );
             await verifyCoordinatorPlacement(ctx, attempt);
-            return attempt;
+            return { attempt, envelope };
           },
           claim: (attempt) => claimCoordinatorStartAttempt(roleHost.supervisionRuntime(), attempt),
         }
@@ -5226,8 +5270,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         inboxRuntime.advanceGeneration();
         inboxRuntime.clearTimer();
         roleTransitions.suspendMalformedRole(ctx);
+        notifyStartupBlocked(ctx, error);
         return;
       }
+      if (explicit && (!isCurrent() || explicit.signal?.aborted)) return;
       try {
         syncRootSessionName(ctx);
         projectRuntime.updateRemovalStatus(ctx);

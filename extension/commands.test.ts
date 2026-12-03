@@ -71,13 +71,14 @@ import { coordinatorTarget, rememberCoordinatorTarget } from "./coordinator-targ
 import {
   AGENT_COORDINATION_TOOLS,
   coordinatorLaunchConfiguration,
-  EXPECTED_COORDINATOR_LAUNCH_ENV,
   resolveDefinition,
   type AgentDefinition,
 } from "./agent-definitions.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 import { createLeadProjectRuntime } from "./lead/project.ts";
 import type { InstructionSection } from "./presentation.ts";
+
+const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
 
 initTheme("dark");
 
@@ -1012,35 +1013,10 @@ test("unverifiable exact assignment initialization never persists ordinary ident
     pi.entries.some((entry: any) => String(entry.data?.error).includes("Herdr disconnected")),
   );
   herdrAvailable = true;
-  const { EXPECTED_STARTUP_MODEL_ENV } = await import("./agent-model-overrides.ts");
-  const expected = {
-    provider: "test-provider",
-    id: "custom",
-    requireCatalog: false,
-  };
-  const previousExpectation = process.env[EXPECTED_STARTUP_MODEL_ENV];
-  t.after(() => {
-    if (previousExpectation === undefined) delete process.env[EXPECTED_STARTUP_MODEL_ENV];
-    else process.env[EXPECTED_STARTUP_MODEL_ENV] = previousExpectation;
-  });
-  process.env[EXPECTED_STARTUP_MODEL_ENV] = JSON.stringify(expected);
-  context.model = { provider: expected.provider, id: "fallback" };
+  const savedModel = { provider: "test-provider", id: "custom" };
+  context.model = savedModel;
   await pi.events.get("session_start")![0](undefined, context);
   assert.equal(readSessionKind(pi.entries, LEAD_SESSION_ID)?.kind, "managed");
-  assert.ok(
-    pi.entries.some((entry: any) =>
-      String(entry.data?.error).includes("Expected startup model test-provider/custom"),
-    ),
-  );
-  assert.equal(
-    readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation,
-    undefined,
-  );
-  assert.equal(pi.pi.getActiveTools().includes("message_manager"), false);
-
-  context.model = { provider: expected.provider, id: expected.id };
-  await pi.events.get("session_start")![0](undefined, context);
-  assert.equal(process.env[EXPECTED_STARTUP_MODEL_ENV], undefined);
   assert.equal(
     readLeadCoordinationState(supervisionRuntime(), LEAD_SESSION_ID)?.startupAttestation,
     undefined,
@@ -1063,10 +1039,10 @@ test("unverifiable exact assignment initialization never persists ordinary ident
   t.after(() => realFs.rmSync(override, { force: true }));
   pi.entries.push({
     type: "model_change",
-    provider: expected.provider,
-    modelId: expected.id,
+    provider: savedModel.provider,
+    modelId: savedModel.id,
   });
-  context.model = { provider: expected.provider, id: "fallback" };
+  context.model = { provider: savedModel.provider, id: "fallback" };
   await pi.events.get("session_start")![0](undefined, context);
   assert.ok(
     pi.entries.some((entry: any) =>
@@ -5058,7 +5034,6 @@ for (const scenario of [
     const failed = scenario.includes("failed recovery");
     const badModel = scenario.includes("mismatched model");
     const badConfiguration = scenario.includes("mismatched configuration");
-    const launchEnv = "PI_HERDSMAN_COORDINATOR_LAUNCH_ID";
     const launchId = randomUUID();
     const wrongPlacement = scenario.includes("wrong placement");
     const wrongSession = scenario.includes("different session path");
@@ -5178,10 +5153,15 @@ for (const scenario of [
         ...(recovery ? { recoverySessionFile: sessionFile } : {}),
       };
       if (attempt) {
-        process.env[launchEnv] = foreign ? randomUUID() : launchId;
-        process.env[EXPECTED_COORDINATOR_LAUNCH_ENV] = badConfiguration
-          ? "0".repeat(64)
-          : coordinatorLaunchConfiguration(resolveDefinition("manager", "manager"), checkout);
+        pi.flagValues.set(
+          COORDINATOR_LAUNCH_FLAG,
+          JSON.stringify({
+            launchId: foreign ? randomUUID() : launchId,
+            configuration: badConfiguration
+              ? "0".repeat(64)
+              : coordinatorLaunchConfiguration(resolveDefinition("manager", "manager"), checkout),
+          }),
+        );
         if (badModel) {
           pi.entries.push({ type: "model_change", provider: "test-provider", modelId: "saved" });
           context.model = { provider: "test-provider", id: "fallback" };
@@ -5311,8 +5291,6 @@ for (const scenario of [
       assert.equal(readManagerRecoveryReference(runtime, repo)?.piSessionFile, sessionFile);
     } finally {
       await pi.events.get("session_shutdown")?.[0]();
-      delete process.env[launchEnv];
-      delete process.env[EXPECTED_COORDINATOR_LAUNCH_ENV];
       updateConfig("autoActivateManager", undefined);
       delete process.env.HERDR_SOCKET_PATH;
       delete process.env.HERDR_TAB_ID;

@@ -48,8 +48,12 @@ export function readStartupModelExpectation(): StartupModelExpectation | undefin
   try {
     parsed = JSON.parse(raw);
   } catch {
-    // Report the same bounded error as for an invalid shape.
+    throw new Error("Expected startup model identity is invalid");
   }
+  return parseStartupModelExpectation(parsed);
+}
+
+export function parseStartupModelExpectation(parsed: unknown): StartupModelExpectation {
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const { provider, id, requireCatalog, selector, thinking, thinkingMode } = parsed as Record<
       string,

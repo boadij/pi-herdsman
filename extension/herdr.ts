@@ -1778,7 +1778,6 @@ type PrimaryWorkspaceOptions = {
 
 type ManagerPaneOptions = PrimaryWorkspaceOptions & {
   agentDir: string;
-  env?: string[];
 };
 
 export type HerdrManagerPaneSelection = Readonly<{
@@ -2020,7 +2019,6 @@ type CoordinatorPanePreparation = {
   signal?: AbortSignal;
   timeoutMs?: number;
   workspaceVerified?: boolean;
-  env?: readonly string[];
 };
 
 /** Prepare one verified, unoccupied dedicated Coordinator tab in an exact workspace. */
@@ -2065,7 +2063,6 @@ export async function prepareHerdrCoordinatorPane(
     await options.assertCurrentAuthority();
     signal?.throwIfAborted();
     stage = "tab_create";
-    const env = validateEnvironment(options.env ?? []);
     const created = await runHerdr(
       pi,
       ctx,
@@ -2080,7 +2077,6 @@ export async function prepareHerdrCoordinatorPane(
         options.label,
         "--env",
         `PI_CODING_AGENT_DIR=${options.agentDir}`,
-        ...env.flatMap((assignment) => ["--env", assignment]),
         "--no-focus",
       ],
       { signal, timeout: startupCallTimeout(deadline) },
@@ -2189,7 +2185,6 @@ export async function prepareHerdrManagerPane(
     cwd,
     label: "Manager",
     agentDir: options.agentDir,
-    env: options.env,
     signal,
     timeoutMs: options.timeoutMs,
     assertCurrentAuthority: options.assertCurrentAuthority,

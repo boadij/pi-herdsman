@@ -5165,12 +5165,9 @@ async function runManagerHandoffSmoke(ctx) {
   )
     throw new Error("Assigned Lead workspace changed during Manager handoff");
 
-  const listExactLeads = async () =>
-    agentsForPiSession(
-      ctx,
-      (await nestedCommand(ctx, ["agent", "list"])).agents ?? [],
-      leadSessionId,
-    );
+  const listAgents = async () => (await nestedCommand(ctx, ["agent", "list"])).agents ?? [];
+  const listExactLeads = async (agents) =>
+    agentsForPiSession(ctx, agents ?? (await listAgents()), leadSessionId);
   const statePath = join(runtime, "coordinators", `${hash(leadSessionId)}.json`);
   const readLeadState = async () => JSON.parse(await readFile(statePath, "utf8"));
   const initialState = await readLeadState();
@@ -5249,6 +5246,337 @@ async function runManagerHandoffSmoke(ctx) {
   assert.equal(ready.startupAttestation?.kind, "model_restore");
   assert.equal(ready.startupAttestation.assignmentId, leadSessionId);
   assert.equal(ready.startupAttestation.generation, ready.instanceId);
+
+  markStage(ctx, "manager-handoff-native-setup");
+  assert.ok(ready.startupAttestation.launchId, "explicit resume omitted launch correlation");
+  const paneId = resumedLead.pane_id;
+  const oldPid = processes[0].pid;
+  const shellPid = resumedPane.process_info?.shell_pid;
+  assert.ok(Number.isSafeInteger(shellPid) && shellPid > 0 && shellPid !== oldPid);
+  const paneInWorkspace = async () => {
+    const panes = (await nestedCommand(ctx, ["pane", "list"])).panes.filter(
+      (pane) => pane.pane_id === paneId,
+    );
+    assert.equal(panes.length, 1);
+    const [pane] = panes;
+    assert.equal(pane.workspace_id, row.workspace_id);
+    assert.equal(resolve(pane.cwd), resolve(worktreePath));
+    return pane;
+  };
+  const { terminal_id: terminalId, tab_id: tabId } = await paneInWorkspace();
+  assert.ok(terminalId && tabId, "resumed Lead is missing its native terminal identity");
+  const foreground = async () => {
+    const pane = await paneInWorkspace();
+    assert.equal(pane.terminal_id, terminalId);
+    assert.equal(pane.tab_id, tabId);
+    const { process_info: info } = await nestedCommand(ctx, [
+      "pane",
+      "process-info",
+      "--pane",
+      paneId,
+    ]);
+    assert.equal(info?.pane_id, paneId);
+    assert.equal(info.shell_pid, shellPid);
+    assert.ok(Array.isArray(info.foreground_processes));
+    return info;
+  };
+  const observe = (stage, inspect) =>
+    waitForEvidence(ctx, "manager-handoff-native-" + stage, inspect, {
+      timeoutMs: 30_000,
+      stallMs: CONTROL_STALL_MS,
+    });
+  const settledAttempt = join(runtime, "manager-start-intents", hash(leadSessionId) + ".json");
+  const assertSettled = () => assert.rejects(lstat(settledAttempt), { code: "ENOENT" });
+  const expectedBuild = {
+    version: ctx.expectedPackage.split("@").at(-1),
+    sha256: hash(await readFile(ctx.candidateExtension)),
+  };
+  assert.deepEqual(ready.build, expectedBuild);
+  await assertSettled();
+  await observe("explicit-idle", async () => {
+    const exact = await listExactLeads();
+    const info = await foreground();
+    assert.equal(exact.length, 1);
+    assert.equal(exact[0].pane_id, paneId);
+    assert.equal(info.foreground_processes.filter(({ pid }) => pid === oldPid).length, 1);
+    return { done: ["idle", "done"].includes(exact[0].agent_status) };
+  });
+  const beforeQuit = await exactIsolatedSession(ctx, leadSessionId);
+  await assertSavedDefinition(beforeQuit);
+  assert.equal(beforeQuit.path, resumedSession.path);
+
+  // The explicit handoff launches keep their noExtensions policy and argv.
+  // Only the candidate needs adding for normal discovery: the installed Herdr
+  // integration and faux provider already live in this profile's extensions/.
+  const nativeSettings = join(ctx.paths.piAgent, "settings.json");
+  const priorSettings = await readFile(nativeSettings, "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return "{}";
+  });
+  const settings = JSON.parse(priorSettings);
+  assert.ok(
+    !settings.extensions?.length && !settings.packages?.length,
+    "manager-handoff profile must not discover additional configured extensions",
+  );
+  await writeFile(
+    nativeSettings,
+    JSON.stringify({
+      ...settings,
+      extensions: [ctx.candidateExtension],
+      defaultTools: ["codemode"],
+    }) + "\n",
+  );
+  await submitPaneCommand(ctx, paneId, "/quit");
+  const shellReady = async () => {
+    const info = await foreground();
+    const inShell =
+      (info.foreground_process_group_id ?? shellPid) === shellPid &&
+      info.foreground_processes.length === 1 &&
+      info.foreground_processes[0].pid === shellPid;
+    return inShell && (await listExactLeads()).length === 0;
+  };
+  await observe("quit", async () => {
+    try {
+      process.kill(oldPid, 0);
+      return { done: false };
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+    return { done: await shellReady() };
+  });
+
+  // Prove the same foreground shell can execute a command and that its normal
+  // Pi lookup and profile/session routing have not been replaced by shell init.
+  // Do not change any shell environment, including prior launch variables.
+  const shellProof = join(ctx.paths.root, "manager-handoff-shell-proof");
+  const shellChecks = {
+    PI_CODING_AGENT_DIR: ctx.paths.piAgent,
+    PI_CODING_AGENT_SESSION_DIR: ctx.paths.piSessions,
+    HERDR_CONFIG_PATH: ctx.paths.herdrConfig,
+    HERDR_SOCKET_PATH: nestedHerdrApiSocketPath(ctx.paths, ctx.sessionName),
+    XDG_CONFIG_HOME: ctx.paths.xdgConfig,
+    XDG_STATE_HOME: ctx.paths.xdgState,
+  };
+  const expectedPi = await realpath(join(repoRoot, "node_modules", ".bin", "pi"));
+  const canonicalize = shellCommand([
+    process.execPath,
+    "-p",
+    'require("node:fs").realpathSync(process.argv[1])',
+    "--",
+  ]);
+  const routingChecks = [
+    ...Object.entries(shellChecks).map(
+      ([key, value]) => 'test "$' + key + '" = ' + shellCommand([value]),
+    ),
+    'test "$(pwd -P)" = ' + shellCommand([await realpath(worktreePath)]),
+  ];
+  const probe = [
+    "if ! (" + routingChecks.join(" && ") + "); then echo routing-mismatch;",
+    'elif ! test -x "$(command -v pi)"; then echo pi-not-found;',
+    'elif ! test "$(' +
+      canonicalize +
+      ' "$(command -v pi)" 2>/dev/null)" = ' +
+      shellCommand([expectedPi]) +
+      "; then echo pi-executable-mismatch;",
+    'elif ! test "$(pi --version 2>/dev/null)" = ' +
+      shellCommand([ctx.expectedPiVersion]) +
+      "; then echo pi-version-mismatch;",
+    'else echo "$$"; fi',
+  ];
+  markStage(ctx, "manager-handoff-native-shell-discovery");
+  await submitPaneCommand(
+    ctx,
+    paneId,
+    "{ " + probe.join(" ") + "; } > " + shellCommand([shellProof]),
+  );
+  await observe("shell-discovery", async () => {
+    const proof = (
+      await readFile(shellProof, "utf8").catch((error) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      })
+    ).trim();
+    if (!proof) return { done: false };
+    if (proof !== String(shellPid)) {
+      const reason = [
+        "routing-mismatch",
+        "pi-not-found",
+        "pi-executable-mismatch",
+        "pi-version-mismatch",
+      ].includes(proof)
+        ? proof
+        : "shell-identity-mismatch";
+      throw new Error("Native continuation shell discovery failed: " + reason);
+    }
+    return { done: await shellReady() };
+  });
+  await assertSettled();
+
+  const managerBefore = await root();
+  assert.ok(managerBefore, "Manager session missing before native continuation");
+  const fauxStarts = join(dirname(provenancePath), "smoke-faux-session-start.jsonl");
+  const beforeStartCount = sessionEntries(await readFile(fauxStarts, "utf8")).length;
+  const beforeProvenanceCount = sessionEntries(await readFile(provenancePath, "utf8")).length;
+  const newLeadEntries = (session) => {
+    assert.ok(session.contents.startsWith(beforeQuit.contents), "Lead session history changed");
+    const entries = sessionEntries(session.contents.slice(beforeQuit.contents.length));
+    assert.ok(
+      !entries.some((entry) => entry.customType === "pi_herdsman_role_error"),
+      "native continuation recorded a new role error",
+    );
+    return entries;
+  };
+  await submitPaneCommand(ctx, paneId, "pi -c");
+  const nativePid = await observe("continued", async () => {
+    const agents = await listAgents();
+    const exact = await listExactLeads(agents);
+    assert.ok(exact.length <= 1, "native continuation produced duplicate exact Leads");
+    if (exact.length === 1) assert.equal(exact[0].pane_id, paneId);
+    const paneAgents = agents.filter((agent) => agent.pane_id === paneId);
+    assert.ok(paneAgents.length <= 1, "native continuation pane reported multiple Agents");
+    const [agent] = paneAgents;
+    if (!agent) return { done: false, progress: { nativeAgent: false } };
+    assert.equal(agent.workspace_id, row.workspace_id);
+    const identity = agent.agent_session;
+    if (typeof identity?.value === "string" && identity.value) {
+      if (identity.kind === "id")
+        assert.ok(
+          identity.value === leadSessionId,
+          "native continuation selected a different session ID",
+        );
+      if (identity.kind === "path")
+        assert.ok(
+          resolve(identity.value) === beforeQuit.path,
+          "native continuation selected a different session file",
+        );
+    }
+    const session = await isolatedSessionDetails(ctx, agent);
+    if (!session) return { done: false, progress: { nativeAgent: true, sessionDetails: false } };
+    assert.ok(session.id === leadSessionId, "native continuation opened a different session ID");
+    await assertSavedDefinition(session);
+    newLeadEntries(session);
+    const { foreground_processes: active } = await foreground();
+    const starts = sessionEntries(await readFile(fauxStarts, "utf8"))
+      .slice(beforeStartCount)
+      .filter(({ sessionId }) => sessionId === leadSessionId);
+    assert.ok(starts.length <= 1, "isolated faux provider reported duplicate native startups");
+    const pid = starts[0]?.pid;
+    const processMatches =
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      pid !== oldPid &&
+      pid !== shellPid &&
+      active.filter((process) => process.pid === pid).length === 1;
+    const state = await readLeadState().catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    const fresh =
+      typeof state?.instanceId === "string" &&
+      state.instanceId.length > 0 &&
+      state.instanceId !== ready.instanceId &&
+      state.instanceId !== initialState.instanceId;
+    if (fresh) {
+      assert.deepEqual(state.build, expectedBuild);
+      assert.equal(state.role, "lead");
+      assert.equal(state.piSessionId, leadSessionId);
+      assert.equal(
+        state.startupAttestation,
+        undefined,
+        "native continue replayed launch attestation",
+      );
+    }
+    // The managed execution badge is rendered in the Lead widget header,
+    // not in the native pane label or a prior scrollback entry.
+    const widget = (await nestedPaneText(ctx, paneId, "visible"))
+      .split("\n")
+      .some(
+        (line) =>
+          /^[○◉]\s+.+ · managed(?:\s|$)/u.test(line.trim()) &&
+          !/ · managed · (retired|unavailable)|\b(stale|unavailable)\s*$/u.test(line),
+      );
+    return {
+      done: processMatches && fresh && widget && ["idle", "done"].includes(agent.agent_status),
+      value: pid,
+      progress: { exactLead: true, processMatches, fresh, widget },
+    };
+  });
+
+  // Reuse the faux provider's pending-marker prompt contract with a fresh UUID.
+  const nativeMarker = "MANAGER_HANDOFF_PENDING_" + randomUUID();
+  const nativePrompt =
+    "Call message_manager exactly once with this exact text: " +
+    nativeMarker +
+    ". Then end the turn.";
+  await nestedCommand(ctx, ["agent", "prompt", paneId, nativePrompt]);
+  await observe("delivered", async () => {
+    const session = await exactIsolatedSession(ctx, leadSessionId);
+    await assertSavedDefinition(session);
+    assert.equal(session.path, beforeQuit.path);
+    const entries = newLeadEntries(session);
+    const diagnostics = supervisorMessageDiagnostics(session.path, leadSessionId, nativeMarker);
+    if (diagnostics.supervisorResultState === "error")
+      throw new Error("Native Lead message_manager failed");
+    const newContents = session.contents.slice(beforeQuit.contents.length);
+    if (
+      diagnostics.supervisorResultState !== "success" ||
+      !leadReadyCompleted(newContents, nativeMarker)
+    )
+      return { done: false, progress: { successfulToolCall: false } };
+    const calls = entries.flatMap(({ message }) =>
+      (Array.isArray(message?.content) ? message.content : []).filter(
+        (part) =>
+          part.type === "toolCall" &&
+          part.name === "message_manager" &&
+          part.arguments?.message === nativeMarker,
+      ),
+    );
+    assert.equal(calls.length, 1);
+    const result = entries.find(
+      ({ message }) => message?.role === "toolResult" && message.toolCallId === calls[0].id,
+    )?.message;
+    assert.equal(result?.details?.branch, branch);
+    const messageId = result.details.id;
+    assert.ok(typeof messageId === "string" && messageId.length > 0);
+    const manager = await root();
+    assert.equal(manager?.path, managerBefore.path);
+    assert.ok(
+      manager.contents.startsWith(managerBefore.contents),
+      "Manager session history changed",
+    );
+    const delivered = manager.contents
+      .slice(managerBefore.contents.length)
+      .split(/\r?\n/u)
+      .filter((line) =>
+        managerHandoffDeliveredEntry(line, repoKey, branch, leadSessionId, messageId, nativeMarker),
+      );
+    assert.ok(delivered.length <= 1, "native Lead message was delivered more than once");
+    return { done: delivered.length === 1, progress: { successfulToolCall: true } };
+  });
+  const provenance = sessionEntries(await readFile(provenancePath, "utf8")).slice(
+    beforeProvenanceCount,
+  );
+  const proof = matchPiProvenance(
+    provenance,
+    leadSessionId,
+    paneId,
+    (await foreground()).foreground_processes,
+    "manager-handoff-lead",
+    true,
+    ctx.expectedPiVersion,
+  );
+  assert.equal(proof.pid, nativePid);
+  assert.equal(await smokeRootManagerLease(ctx, managerPath), newLease);
+  await assertSettled();
+  console.log(
+    "manager-handoff: verified literal pi -c in the same shell and terminal; exact saved session, " +
+      "fresh candidate generation without replayed startup attestation, and one correlated Manager delivery " +
+      "(Pi " +
+      proof.piVersion +
+      ", candidate SHA-256 " +
+      expectedBuild.sha256 +
+      ")",
+  );
 }
 
 function managerMergeToolRows(contents) {
