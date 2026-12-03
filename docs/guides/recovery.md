@@ -49,14 +49,16 @@ For configuration problems following a build change, see
 
 ## Migration after a build change
 
-After a build-change notice, run `/skill:herdsman-upgrade` without arguments
-for an automatic, read-only assessment of relevant changes and their impact on
-the actual installation's configuration and workflows. The observed transition
-is evidence, not proof that migration was completed; unknown history does not
-prevent useful inspection. If action is needed, the skill presents a resolved
-plan for approval; if none is needed within the verified scope, it makes no
-changes. The notice is advisory and does not start migration. Backups and
-changes require a resolved plan and explicit authorization.
+After a build-change notice, run `/skill:herdsman-upgrade` for an automatic,
+read-only assessment of relevant changes and their impact on your installation.
+The notice is advisory; unknown build history does not prevent useful inspection.
+
+Ask the agent to carry out any recommended changes, or give it a specific task
+such as "migrate my configuration" or "fix this Manager startup error". Your
+request authorizes the ordinary work needed to complete it. The agent takes
+reasonable precautions, explains consequential risks, respects your decisions,
+and verifies the result. See the [upgrade skill](../../skills/herdsman-upgrade/SKILL.md)
+for its maintenance guidance.
 
 After updating, use [`/herdsman-version`](../reference/commands.md#herdsman-version)
 to verify the loaded build. That identity tells you what Pi is running, not
@@ -66,22 +68,22 @@ build is not the intended one after reload, finish or safely pause affected
 work, restart the Pi process, and verify the loaded build again.
 
 If the skill is unavailable, the current role lacks the tools for maintenance,
-or Herdsman cannot initialize, start inspection in a standalone Pi session
-with only the native read-only tools. Use `pi list` and the configured package
-source to locate and verify the actual installation directory for your Pi profile.
-Substitute that directory for `$PACKAGE_ROOT` below; it is a placeholder,
-not a Pi or Herdsman setting.
+or Herdsman cannot initialize, open a standalone Pi session. Use `pi list`
+and the configured package source to locate the actual installation directory
+for your Pi profile. Substitute that directory for `$PACKAGE_ROOT` below;
+it is a placeholder, not a Pi or Herdsman setting.
 
 ```sh
-pi --no-extensions --no-mcp --tools read,grep,find,ls \
-  --skill "$PACKAGE_ROOT/skills/herdsman-upgrade/SKILL.md"
+pi --no-extensions --no-mcp --skill "$PACKAGE_ROOT/skills/herdsman-upgrade/SKILL.md"
 ```
 
-Run `/skill:herdsman-upgrade` in that session. The tool selection is not a
-filesystem sandbox. Once the plan is resolved and execution is explicitly
-authorized, carry it into a maintenance session with the tools needed to
-execute and verify it, or hand it to an authorized executor. If Pi itself
-cannot start, use Pi's own installation and recovery procedures first.
+Run `/skill:herdsman-upgrade` to assess the installation or ask for the
+specific repair. This session uses native Pi tools and does not require
+Herdsman to start. For inspection only, optionally add
+`--tools read,grep,find,ls` at launch. Tool selection is not a filesystem
+sandbox. Use standalone maintenance only with appropriate access; it does not
+expand the authority of an existing restricted role. If Pi itself cannot
+start, use Pi's own installation and recovery procedures first.
 
 ## Offline Manager authority transition
 
@@ -99,17 +101,22 @@ there is nothing to transfer; a safe empty old parent alone is not a blocker.
 2. Stop all Chief and Manager processes and outstanding launch execution
    under that account, across every local profile and socket. Prevent older
    builds from relaunching and ensure every participating profile will load the
-   new build before operations resume. If process quiescence cannot be verified,
-   stop and escalate. A durable reservation may remain unsettled even when no
-   execution is running; preserve it rather than deleting it based on age.
+   new build before operations resume. Explain any remaining uncertainty about
+   writers and agree with the user how to keep affected operations inactive.
+   Idle sessions that cannot write during the transfer need not be closed.
+   User confirmation can help establish a maintenance window, but does not
+   make known competing writers safe. A durable reservation may remain
+   unsettled even when no execution is running; preserve it rather than
+   deleting it based on age.
 3. Require an absent destination and safe target ancestors. On POSIX, the
    directories must be account-owned and not group- or other-writable; a mode
    such as `0755` is acceptable. The store path must use real directories, not
    symlinks or junctions. Reconcile unexpected or unsafe contents before
-   proceeding. Obtain explicit human authorization and make a verified backup
-   outside both active namespaces before preparing any missing destination
-   parents privately. Verify the source inventory, file bytes, metadata, and
-   literal symlink targets against the backup.
+   proceeding. Prefer a verified backup outside both active namespaces,
+   preserving the source inventory, file bytes, metadata and literal symlink
+   targets. Prepare any missing destination parents privately. A requested
+   transfer authorizes these ordinary precautions; if a backup is impractical,
+   explain the risk and offer a way to keep the original recoverable.
 4. While quiescent, prefer renaming the whole `manager-authority-v1` subtree
    on the same filesystem. Do not overwrite or nest it in an existing
    destination. Across filesystems, copy to a non-active staging path, verify
@@ -126,8 +133,8 @@ there is nothing to transfer; a safe empty old parent alone is not a blocker.
 
 If both stores exist or a transition was interrupted, inspect and reconcile
 the evidence before continuing. Do not automatically merge or overwrite either
-store. Downgrading across this storage boundary requires a separately approved
-reverse offline transition with all writers stopped and evidence verified
+store. Downgrading across this storage boundary requires a reverse offline
+transition with all writers stopped and evidence verified
 against the older build's contract. The guard cannot prevent an older binary
 from recreating the old store later; mixed-version operation is unsupported.
 
