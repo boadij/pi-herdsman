@@ -8154,6 +8154,30 @@ test("explicit Agent startup validates the expected build before binding identit
         assert.deepEqual(outcome.build, HERDSMAN_BUILD);
         assert.match(outcome.error, expectedError);
         assert.equal(JSON.stringify(agent.entries).includes("malformed-private-value"), false);
+
+        agent.events.get("session_shutdown")?.[0]({ reason: "reload" });
+        const reloaded = fakePi({
+          entries: agent.entries,
+          flagValues: new Map([["herdsman-expected-build", raw]]),
+        });
+        registerExtension!(reloaded.pi as never);
+        try {
+          await reloaded.events.get("session_start")![0](
+            { reason: "reload" },
+            fakeAgentContext(reloaded.entries),
+          );
+          assert.equal(readAgentState(mailbox), undefined);
+          assert.deepEqual(readAgentStartupOutcome(mailbox), outcome);
+          assert.equal(
+            reloaded.entries.some(
+              (entry: any) => entry.customType === "pi-herdsman-agent-definition",
+            ),
+            false,
+          );
+          assert.equal(watchedMailboxDirectories.get(mailbox)?.size ?? 0, existingWatchers);
+        } finally {
+          reloaded.events.get("session_shutdown")?.[0]();
+        }
       } finally {
         agent.events.get("session_shutdown")?.[0]();
         resetAgentMailbox(mailbox);
@@ -8162,26 +8186,128 @@ test("explicit Agent startup validates the expected build before binding identit
   }
 });
 
-test("matching Agent launch build permits startup and retained flags are ignored on reload", async () => {
-  const mailbox = setAgentEnvironment();
+test("flagged Agent reload restores a same-run mailbox refresh during roster preparation", async () => {
+  const mailbox = setAgentEnvironment("registered-agent", ["child"]);
   const agent = fakePi({
     flagValues: new Map([["herdsman-expected-build", JSON.stringify(HERDSMAN_BUILD)]]),
   });
   registerExtension!(agent.pi as never);
+  const context = fakeAgentContext(agent.entries);
+  const start = agent.events.get("session_start")![0];
   try {
-    const context = fakeAgentContext(agent.entries);
-    const start = agent.events.get("session_start")![0];
     await start({ reason: "startup" }, context);
     const state = readAgentState(mailbox);
     assert.ok(state);
     assert.equal(readAgentStartupOutcome(mailbox)?.status, "ready");
-    agent.pi.getFlag = () => assert.fail("launch-only flag was read on reload");
-    await start({ reason: "reload" }, context);
-    assert.equal(readAgentState(mailbox)?.runId, state.runId);
+    const reloading = start({ reason: "reload" }, context);
+    // The early check is synchronous; the roster preparation yields before restore.
+    const release = tryClaimAssignmentLock(mailbox);
+    assert.ok(release);
+    try {
+      writeAgentState(mailbox, {
+        ...state,
+        terminalId: "refreshed-terminal",
+        launchShellPid: 123,
+      });
+    } finally {
+      release();
+    }
+    await reloading;
+    assert.equal(readAgentState(mailbox)?.terminalId, "refreshed-terminal");
     assert.equal(readAgentStartupOutcome(mailbox)?.status, "ready");
   } finally {
     agent.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(mailbox);
+  }
+});
+
+test("native Pi reload preserves verified Agent startup but cannot retry rejected launches", async (t) => {
+  const faux = fauxProvider({ provider: "agent-build-reload-test", models: [{ id: "test" }] });
+  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(faux.provider);
+  for (const [name, expectedBuild] of [
+    ["matching", HERDSMAN_BUILD],
+    ["mismatched", OTHER_HERDSMAN_BUILD],
+  ] as const) {
+    await t.test(name, async () => {
+      const mailbox = setAgentEnvironment();
+      const existingWatchers = watchedMailboxDirectories.get(mailbox)?.size ?? 0;
+      const settingsManager = SettingsManager.inMemory();
+      const flag = "herdsman-expected-build";
+      const observedReloadFlags: unknown[] = [];
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: WORKSPACE,
+        agentDir: testTmpRoot,
+        settingsManager,
+        noExtensions: true,
+        noContextFiles: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        extensionFactories: [
+          (api) => {
+            registerExtension!({
+              ...api,
+              exec: async () => ({
+                stdout: "",
+                stderr: "",
+                code: 0,
+                killed: false,
+                truncated: false,
+              }),
+            });
+            api.on("session_start", (event) => {
+              if (event.reason === "reload") observedReloadFlags.push(api.getFlag(flag));
+            });
+          },
+        ],
+      });
+      await resourceLoader.reload();
+      const raw = JSON.stringify(expectedBuild);
+      resourceLoader.getExtensions().runtime.flagValues.set(flag, raw);
+      const sessionManager = SessionManager.inMemory(WORKSPACE);
+      const { session } = await createAgentSession({
+        cwd: WORKSPACE,
+        model: faux.getModel()!,
+        modelRuntime,
+        settingsManager,
+        resourceLoader,
+        sessionManager,
+      });
+      try {
+        await session.bindExtensions({ onError: (error) => assert.fail(JSON.stringify(error)) });
+        const initial = readAgentStartupOutcome(mailbox);
+        assert.equal(initial?.status, name === "matching" ? "ready" : "failed");
+        const state = readAgentState(mailbox);
+        await session.reload();
+        assert.deepEqual(observedReloadFlags, [raw]);
+        assert.deepEqual(readAgentStartupOutcome(mailbox), initial);
+        if (name === "matching") {
+          assert.ok(state);
+          assert.equal(readAgentState(mailbox)?.runId, state.runId);
+          // Verified restoration is independent of the retained flag's build value.
+          const stale = JSON.stringify(OTHER_HERDSMAN_BUILD);
+          resourceLoader.getExtensions().runtime.flagValues.set(flag, stale);
+          await session.reload();
+          assert.deepEqual(observedReloadFlags, [raw, stale]);
+          assert.deepEqual(readAgentStartupOutcome(mailbox), initial);
+          assert.equal(readAgentState(mailbox)?.runId, state.runId);
+        } else {
+          assert.equal(state, undefined);
+          assert.equal(readAgentState(mailbox), undefined);
+          assert.equal(
+            sessionAgentIdentity(sessionManager.getEntries(), sessionManager.getSessionId()),
+            undefined,
+          );
+        }
+      } finally {
+        // The bare Pi session's dispose invalidates its runner without emitting shutdown.
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        session.dispose();
+        resetAgentMailbox(mailbox);
+        assert.equal(watchedMailboxDirectories.get(mailbox)?.size ?? 0, existingWatchers);
+      }
+    });
   }
 });
 

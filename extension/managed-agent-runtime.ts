@@ -22,6 +22,7 @@ import {
   readRequest,
   readOwnerMessages,
   readAgentState,
+  readAgentStartupOutcome,
   readUnacknowledgedRequest,
   removeRequest,
   removeAsk as removeMailboxAsk,
@@ -3998,7 +3999,35 @@ export function registerManagedAgentSessionStartHandler(
       // Verify transcript identity without persisting it so refusal can use the existing
       // locked, identity-checked failure publisher without binding a new Agent.
       const unboundSessionId = unboundManagedAgentSessionId(ctx, definition, label);
-      if (event?.reason === "startup") {
+      const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
+      const retainedLaunch =
+        event?.reason === "reload" && pi.getFlag(AGENT_EXPECTED_BUILD_FLAG) !== undefined;
+      const readVerifiedReloadState = () => {
+        const state = readAgentState(mailbox);
+        const outcome = readAgentStartupOutcome(mailbox);
+        if (
+          unboundManagedAgentSessionId(ctx, definition, label) !== undefined ||
+          !state ||
+          !options.sameIdentity(state, candidate) ||
+          outcome?.status !== "ready" ||
+          outcome.runId !== candidate.runId ||
+          outcome.ownerSessionId !== candidate.ownerSessionId ||
+          outcome.workspaceId !== candidate.workspaceId ||
+          outcome.agentLabel !== label ||
+          outcome.paneId !== candidate.paneId ||
+          state.build === undefined ||
+          !sameRuntimeBuild(outcome.build, state.build)
+        )
+          throw new Error(
+            "Cannot reload an unverified managed Agent launch; resume it from its owner.",
+          );
+        return state;
+      };
+      if (retainedLaunch) {
+        // Pi retains invocation flags across reload. A retained flag cannot start an
+        // Agent that never reached readiness, and is not replayed for an exact restore.
+        readVerifiedReloadState();
+      } else if (event?.reason === "startup") {
         startupBuildError = expectedAgentBuildError(
           pi.getFlag(AGENT_EXPECTED_BUILD_FLAG),
           options.build,
@@ -4011,7 +4040,7 @@ export function registerManagedAgentSessionStartHandler(
       options.startControllerSession();
       if (unboundSessionId !== undefined)
         pi.appendEntry(AGENT_DEFINITION_ENTRY, { sessionId: unboundSessionId, definition, label });
-      verified = candidate;
+      if (!retainedLaunch) verified = candidate;
       // Capture the child catalog before roster preparation yields or bootstrap runs.
       let expectedStartupModel: CapturedStartupModelExpectation | undefined;
       if (process.env[EXPECTED_STARTUP_MODEL_ENV] !== undefined) {
@@ -4026,9 +4055,11 @@ export function registerManagedAgentSessionStartHandler(
         startupStage = "definition";
       }
       if (options.delegationEnabled) await options.prepareDelegatingRoster(ctx);
+      // The owner can refresh the same run while roster preparation yields. Adopt the
+      // latest exact state and keep the locked check against any subsequent change.
+      const existing = retainedLaunch ? readVerifiedReloadState() : readAgentState(mailbox);
+      verified = candidate;
       if (options.delegationEnabled) options.statusRuntime.start(ctx);
-      const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
-      const existing = readAgentState(mailbox);
       if (existing && !options.sameIdentity(existing, candidate))
         throw new Error("agent session identity changed while state existed");
       execution.assignment = candidate;

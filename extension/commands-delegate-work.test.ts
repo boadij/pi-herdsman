@@ -377,7 +377,7 @@ async function managerDelegateAssignmentTest(
       });
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "open") {
-      assert.equal(args[args.indexOf("--path") + 1], childCwd);
+      assert.equal(sameDirectory(args[args.indexOf("--path") + 1]!, childCwd), true);
       return respond({
         workspace: { workspace_id: childWorkspace },
         tab: { tab_id: "worktree-tab" },
