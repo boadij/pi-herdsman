@@ -1,6 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const CHECK_TIMEOUT_MS = 360_000;
@@ -8,10 +7,6 @@ const TERM_GRACE_MS = 1_000;
 const TASKKILL_TIMEOUT_MS = 1_000;
 const TREE_GONE_TIMEOUT_MS = 5_000;
 const TREE_POLL_MS = 25;
-const WORKER_SNAPSHOT_TIMEOUT_MS = 5_000;
-export const WORKER_SNAPSHOT_AT_MS = CHECK_TIMEOUT_MS - 25_000;
-const SNAPSHOT_CANCEL_TIMEOUT_MS =
-  2 * TASKKILL_TIMEOUT_MS + TREE_GONE_TIMEOUT_MS + 2 * TERM_GRACE_MS;
 const isWindows = process.platform === "win32";
 const repoRoot = resolve(fileURLToPath(import.meta.url), "..", "..");
 const testRunnerArgs = [
@@ -71,253 +66,6 @@ function terminateWindowsProcessTree(pid) {
       (error) => (error ? reject(error) : resolvePromise()),
     );
   });
-}
-
-// Only accept complete command-line arguments that resolve to existing test files.
-export function windowsTestFile(command) {
-  const files = new Set();
-  for (const match of command.matchAll(/(?:^|\s)(?:"([^"\r\n]+)"|([^\s"]+))(?=\s|$)/g)) {
-    const argument = match[1] ?? match[2];
-    if (!/\.test\.(?:[cm]?[jt]s)$/i.test(argument)) continue;
-    try {
-      const root = realpathSync(repoRoot);
-      const file = realpathSync(resolve(root, argument));
-      const name = relative(root, file).split(sep).join("/");
-      if (/^(?!\.\.?\/)[a-z0-9_./-]+\.test\.(?:[cm]?[jt]s)$/i.test(name) && statSync(file).isFile())
-        files.add(name);
-    } catch {
-      // Unresolvable arguments are not evidence of a test worker.
-    }
-  }
-  return files.size === 1 ? [...files][0] : undefined;
-}
-
-export const windowsTestFileClassifierScript = String.raw`
-function Resolve-TestFile($process, $repoRoot) {
-  $command = $process.CommandLine
-  if ($null -eq $command) { return @{ file = $null; category = 'command-line-unavailable' } }
-  $files = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-  $testArguments = 0
-  $failureCategory = $null
-  foreach ($match in [regex]::Matches($command, '(?:^|\s)(?:"([^"\r\n]+)"|([^\s"]+))(?=\s|$)')) {
-    $argument = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
-    if ($argument -match '^file:.*\.test\.(?:[cm]?[jt]s)$') { $testArguments++; if ($null -eq $failureCategory) { $failureCategory = 'file-uri-argument' }; continue }
-    if ($argument -notmatch '\.test\.(?:[cm]?[jt]s)$') { continue }
-    $testArguments++
-    try {
-      $candidate = if ([System.IO.Path]::IsPathRooted($argument)) { $argument } else { Join-Path $repoRoot $argument }
-      $resolved = (Resolve-Path -LiteralPath $candidate -ErrorAction Stop).Path
-    } catch {
-      $lookupCategory = $_.CategoryInfo.Category
-      $reason = switch ($lookupCategory) {
-        'ObjectNotFound' { 'resolve-path-not-found' }
-        'InvalidArgument' { 'resolve-path-invalid-form' }
-        'InvalidData' { 'resolve-path-invalid-form' }
-        default { 'resolve-path-other-error' }
-      }
-      if ($null -eq $failureCategory) { $failureCategory = $reason }
-      continue
-    }
-    if (-not $resolved.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { if ($null -eq $failureCategory) { $failureCategory = 'resolved-outside-repo' }; continue }
-    $name = $resolved.Substring($repoRoot.Length).Replace('\', '/')
-    try { $isDirectory = (Get-Item -LiteralPath $resolved -ErrorAction Stop).PSIsContainer } catch { $isDirectory = $true }
-    if ($name -match '^(?!\.\.?/)[a-z0-9_./-]+\.test\.(?:[cm]?[jt]s)$' -and -not $isDirectory) {
-      [void]$files.Add($name)
-    } elseif ($null -eq $failureCategory) { $failureCategory = 'in-repo-path-validation-failure' }
-  }
-  if ($files.Count -eq 1 -and $null -eq $failureCategory) { return @{ file = @($files)[0]; category = $null } }
-  if ($files.Count -gt 1) { return @{ file = $null; category = 'ambiguous-test-path' } }
-  if ($testArguments -gt 0) {
-    if ($null -ne $failureCategory) { return @{ file = $null; category = $failureCategory } }
-    return @{ file = $null; category = 'in-repo-path-validation-failure' }
-  }
-  return @{ file = $null; category = 'unrecognized-arguments' }
-}
-`;
-
-export function snapshotWindowsTestWorkers(
-  pid,
-  signal,
-  execFileImpl = execFile,
-  terminateTree = terminateProcessTree,
-) {
-  const unavailable = "check: Windows timeout snapshot unavailable";
-  const script = `
-$ErrorActionPreference = 'Stop'
-$runnerPid = ${pid}
-$all = @(Get-CimInstance -Query 'SELECT ProcessId, ParentProcessId, Name, CommandLine, CreationDate FROM Win32_Process')
-$runner = @($all | Where-Object { $_.ProcessId -eq $runnerPid })
-if ($runner.Count -ne 1 -or $null -eq $runner[0].CreationDate) { throw 'runner unavailable' }
-$queue = [System.Collections.Generic.Queue[object]]::new()
-$queue.Enqueue($runner[0])
-$seen = [System.Collections.Generic.HashSet[int]]::new()
-[void]$seen.Add($runnerPid)
-$rows = [System.Collections.Generic.List[object]]::new()
-$truncated = $false
-$repoRoot = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd([char]92) + [char]92
-${windowsTestFileClassifierScript}
-while ($queue.Count -gt 0) {
-  $parent = $queue.Dequeue()
-  foreach ($process in $all) {
-    if ($process.ParentProcessId -ne $parent.ProcessId -or $seen.Contains([int]$process.ProcessId)) { continue }
-    if ($null -eq $process.CreationDate -or $process.CreationDate -lt $parent.CreationDate) { throw 'ancestry unavailable' }
-    if ($rows.Count -ge 24) { $truncated = $true; continue }
-    [void]$seen.Add([int]$process.ProcessId)
-    $queue.Enqueue($process)
-    $node = ($parent.ProcessId -eq $runnerPid -and $process.Name -ieq 'node.exe')
-    $attribution = if ($node) { Resolve-TestFile $process $repoRoot } else { @{ file = $null; category = $null } }
-    $rows.Add([pscustomobject]@{ node = $node; file = $attribution.file; category = $attribution.category })
-  }
-}
-
-if (-not (Get-Process -Id $runnerPid -ErrorAction SilentlyContinue)) { throw 'runner exited' }
-ConvertTo-Json -InputObject @{ rows = @($rows.ToArray()); truncated = $truncated } -Compress -Depth 3
-`;
-  const formatSnapshot = (error, stdout) => {
-    try {
-      if (error) return `${unavailable} (${error.killed ? "deadline" : "process error"})`;
-      const snapshot = JSON.parse(stdout);
-      if (
-        !Array.isArray(snapshot.rows) ||
-        snapshot.rows.length > 24 ||
-        typeof snapshot.truncated !== "boolean"
-      )
-        throw new Error();
-      const lines = ["check: Windows timeout snapshot"];
-      let unattributedNodeWorkers = 0;
-      let otherDescendants = 0;
-      const categories = new Set([
-        "command-line-unavailable",
-        "unrecognized-arguments",
-        "file-uri-argument",
-        "resolve-path-invalid-form",
-        "resolve-path-not-found",
-        "resolve-path-other-error",
-        "resolved-outside-repo",
-        "in-repo-path-validation-failure",
-        "ambiguous-test-path",
-      ]);
-      const categoryCounts = new Map();
-      for (const row of snapshot.rows) {
-        if (
-          typeof row.node !== "boolean" ||
-          (row.file !== null && typeof row.file !== "string") ||
-          (row.category !== null && !categories.has(row.category))
-        )
-          throw new Error();
-        const file = row.node && row.file ? windowsTestFile(row.file) : undefined;
-        if (file) lines.push(`check: candidate test worker file=${file}`);
-        else if (row.node) {
-          unattributedNodeWorkers++;
-          if (row.category)
-            categoryCounts.set(row.category, (categoryCounts.get(row.category) ?? 0) + 1);
-        } else otherDescendants++;
-      }
-      lines.push(`check: unattributed node workers=${unattributedNodeWorkers}`);
-      for (const category of [...categories].sort())
-        lines.push(`check: unattributed workers ${category}=${categoryCounts.get(category) ?? 0}`);
-      lines.push(`check: other descendants=${otherDescendants}`);
-      lines.push(`check: snapshot truncated=${snapshot.truncated}`);
-      return lines.join("\n");
-    } catch {
-      return `${unavailable} (invalid snapshot)`;
-    }
-  };
-  let child;
-  let closeResolve;
-  const closePromise = new Promise((resolvePromise) => {
-    closeResolve = resolvePromise;
-  });
-  const promise = new Promise((resolvePromise) => {
-    let callbackResult;
-    let callbackFinished = false;
-    let processClosed = false;
-    const settleCapture = () => {
-      if (callbackFinished && processClosed) resolvePromise(callbackResult);
-    };
-    try {
-      child = execFileImpl(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", script],
-        {
-          cwd: repoRoot,
-          windowsHide: true,
-          timeout: WORKER_SNAPSHOT_TIMEOUT_MS,
-          maxBuffer: 32 * 1024,
-          signal,
-        },
-        (error, stdout) => {
-          callbackResult = formatSnapshot(error, stdout);
-          callbackFinished = true;
-          settleCapture();
-        },
-      );
-      child.once("close", () => {
-        processClosed = true;
-        closeResolve();
-        settleCapture();
-      });
-      child.once("error", () => {
-        if (!child.pid) {
-          processClosed = true;
-          closeResolve();
-          settleCapture();
-        }
-      });
-    } catch {
-      closeResolve();
-      resolvePromise(`${unavailable} (process error)`);
-    }
-  });
-  const waitForCaptureClose = async (timeoutMs) => {
-    let timeoutId;
-    try {
-      return await Promise.race([
-        closePromise.then(() => true),
-        new Promise((resolvePromise) => {
-          timeoutId = setTimeout(() => resolvePromise(false), timeoutMs);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  };
-  return {
-    promise,
-    cancelAndWait: async () => {
-      if (!child?.pid) return waitForCaptureClose(TASKKILL_TIMEOUT_MS);
-      try {
-        child.kill();
-      } catch {
-        // The forced tree termination below is the fallback.
-      }
-      if (await waitForCaptureClose(TASKKILL_TIMEOUT_MS)) return true;
-      await terminateTree(child.pid);
-      return waitForCaptureClose(TASKKILL_TIMEOUT_MS);
-    },
-  };
-}
-
-async function settleWindowsWorkerSnapshot(snapshotPromise, closePromise, cancelSnapshot) {
-  let timeoutId;
-  const result = await Promise.race([
-    snapshotPromise.then(
-      (diagnostic) => ({ diagnostic }),
-      () => ({ diagnostic: "check: Windows timeout snapshot unavailable" }),
-    ),
-    closePromise.then(() => ({ unavailable: "runner exited" })),
-    new Promise((resolvePromise) => {
-      timeoutId = setTimeout(
-        () => resolvePromise({ unavailable: "capture deadline" }),
-        WORKER_SNAPSHOT_TIMEOUT_MS,
-      );
-    }),
-  ]).finally(() => clearTimeout(timeoutId));
-  if ("unavailable" in result) {
-    cancelSnapshot();
-    return `check: Windows timeout snapshot unavailable (${result.unavailable})`;
-  }
-  return result.diagnostic;
 }
 
 function isAlreadyGoneTaskkillError(error) {
@@ -394,14 +142,7 @@ async function awaitClose(closePromise) {
   return result;
 }
 
-export async function runTestRunner(
-  args,
-  deadline,
-  label = "tests",
-  snapshot = isWindows ? snapshotWindowsTestWorkers : undefined,
-  stdio = "inherit",
-  diagnosticOptions = {},
-) {
+export async function runTestRunner(args, deadline, label = "tests", stdio = "inherit") {
   const deferredDeadline = deadline !== null && typeof deadline === "object";
   if (!deferredDeadline && deadline - Date.now() <= 0)
     return {
@@ -465,8 +206,6 @@ export async function runTestRunner(
   };
 
   const finishClosed = async (close) => {
-    clearTimeout(snapshotTimer);
-    await closeCapture;
     // ponytail: post-parent Windows descendant accounting needs a Job Object;
     // timeout-tree cleanup is attempted, but a Job Object is not implemented.
     const treeRemains = isWindows
@@ -512,85 +251,12 @@ export async function runTestRunner(
   }
 
   const pid = child.pid;
-  let proactiveSnapshot;
-  let snapshotTimer;
-  const snapshotAt = diagnosticOptions.snapshotAt ?? WORKER_SNAPSHOT_AT_MS;
-  if (snapshot && Number.isFinite(snapshotAt)) {
-    snapshotTimer = setTimeout(
-      () => {
-        const startedAt = Date.now();
-        const controller = new AbortController();
-        let capture;
-        try {
-          capture = snapshot(pid, controller.signal);
-        } catch {
-          capture = undefined;
-        }
-        const value =
-          capture && typeof capture === "object" && "promise" in capture
-            ? capture.promise
-            : capture;
-        proactiveSnapshot = Promise.resolve(value).then(
-          (diagnostic) => {
-            const safeDiagnostic =
-              typeof diagnostic === "string"
-                ? diagnostic
-                : "check: Windows timeout snapshot unavailable";
-            if (runnerClosed) return "check: Windows timeout snapshot unavailable (runner exited)";
-            (diagnosticOptions.emit ?? console.log)(
-              `check: Windows worker snapshot phase=pre-deadline elapsed=${Date.now() - startedAt}ms\n${safeDiagnostic}`,
-            );
-            return safeDiagnostic;
-          },
-          () =>
-            runnerClosed
-              ? "check: Windows timeout snapshot unavailable (runner exited)"
-              : "check: Windows timeout snapshot unavailable",
-        );
-        proactiveSnapshot.controller = controller;
-        proactiveSnapshot.capture = capture;
-      },
-      Math.max(0, snapshotAt),
-    );
-    snapshotTimer.unref?.();
-  }
-  let runnerClosed = false;
-  let closeCapture;
-  const cancelSnapshot = () => {
-    if (!proactiveSnapshot) return;
-    proactiveSnapshot.controller.abort();
-    if (closeCapture || !proactiveSnapshot.capture?.cancelAndWait) return;
-
-    let timer;
-    closeCapture = Promise.race([
-      Promise.resolve()
-        .then(() => proactiveSnapshot.capture.cancelAndWait())
-        .then(Boolean, () => false),
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve(false), SNAPSHOT_CANCEL_TIMEOUT_MS);
-      }),
-    ]).finally(() => clearTimeout(timer));
-  };
-  closePromise.then(() => {
-    runnerClosed = true;
-    clearTimeout(snapshotTimer);
-    cancelSnapshot();
-  });
   const finishTimedOut = async () => {
-    clearTimeout(snapshotTimer);
     const cleanup = await terminateProcessTree(pid);
-    let workerDiagnostic = proactiveSnapshot
-      ? await settleWindowsWorkerSnapshot(proactiveSnapshot, closePromise, cancelSnapshot)
-      : undefined;
     const close = await awaitClose(closePromise);
-    // Closure may have cancelled the capture even if its diagnostic settled.
-    const captureStopUnconfirmed = (await closeCapture) === false;
-    if (captureStopUnconfirmed)
-      workerDiagnostic = "check: Windows timeout snapshot unavailable (capture stop unconfirmed)";
     const cleanupComplete =
       cleanup.cleanupError === undefined &&
       (isWindows ? cleanup.runnerGone : cleanup.treeGone) &&
-      !captureStopUnconfirmed &&
       close !== undefined;
     return {
       ok: false,
@@ -598,11 +264,9 @@ export async function runTestRunner(
       label,
       pid,
       timedOut: true,
-      ...(captureStopUnconfirmed ? { captureStopUnconfirmed: true } : {}),
       ...cleanup,
       close,
-      workerDiagnostic,
-      diagnostic: `${timeoutDiagnostic(label, pid, cleanup, close)}${captureStopUnconfirmed ? "; Windows snapshot capture stop unconfirmed; suite cleanup proceeded without confirmed capture closure" : ""}`,
+      diagnostic: timeoutDiagnostic(label, pid, cleanup, close),
     };
   };
   let testDeadline;
@@ -667,7 +331,6 @@ export async function runCheck(args = []) {
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const result = await runCheck(process.argv.slice(2));
   if (!result.ok) {
-    if (result.workerDiagnostic) console.error(result.workerDiagnostic);
     console.error(result.diagnostic);
     if (result.kind === "suite-timeout-cleanup-failed") {
       if (result.cleanupError)

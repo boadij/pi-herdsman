@@ -89,9 +89,6 @@ jobs:
           node-version: ${{ needs.scope.outputs.node_version }}
           package-manager-cache: false
       - run: npm ci
-      - name: Isolated Windows check-runner tests (temporary)
-        if: matrix.os == 'windows-latest' && matrix.shard == '1/2'
-        run: npm test -- --test-timeout=20000 --test-name-pattern="^(Windows PowerShell classifier distinguishes sanitized worker path reasons|Windows targeted CIM query identifies and cleans its exact test child)$" extension/check-runner.test.ts
       - if: matrix.shard == ''
         run: npm run check
       - if: matrix.shard != ''
