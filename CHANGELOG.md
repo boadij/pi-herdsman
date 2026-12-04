@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.58.1](https://github.com/boadij/pi-herdsman/compare/v0.58.0...v0.58.1) (2026-12-04)
+
+
+### Fixes
+
+* **chief:** make Coordinator definition schemas portable ([#1269](https://github.com/boadij/pi-herdsman/issues/1269)) ([c652919](https://github.com/boadij/pi-herdsman/commit/c652919fe7f91cf3bd105fe7b01d0e071b8c413f))
+
+
+### Documentation
+
+* refresh community contributor acknowledgments ([#1272](https://github.com/boadij/pi-herdsman/issues/1272)) ([916cc22](https://github.com/boadij/pi-herdsman/commit/916cc22a3382ec3c722e021fe90cfc400f5819f0))
+
+
+### Other Changes
+
+* **deps:** update tailscale/tailscale docker tag to v1.106.4 ([#1271](https://github.com/boadij/pi-herdsman/issues/1271)) ([8efcb30](https://github.com/boadij/pi-herdsman/commit/8efcb3080ecbf6347c031445ed05f8d673cafaad))
+
 ## [0.58.0](https://github.com/boadij/pi-herdsman/compare/v0.57.0...v0.58.0) (2026-12-04)
 
 
