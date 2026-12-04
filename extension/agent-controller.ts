@@ -101,7 +101,12 @@ import {
   semanticEvidenceRef,
   type RequiredEvidence,
 } from "./storage.ts";
-import { requireCompatibleBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
+import {
+  requireCompatibleBuild,
+  requireCurrentLaunchArtifact,
+  sameRuntimeBuild,
+  type RuntimeBuild,
+} from "./compatibility.ts";
 import { DEFAULT_STATUS_WIDGET_MAX_ROWS, readConfig } from "./config.ts";
 import {
   claimAssignmentLock as claimManagedAssignmentLock,
@@ -1090,6 +1095,7 @@ function agentToolName(action: string): string {
   }
 }
 
+export const AGENT_EXPECTED_BUILD_FLAG = "herdsman-expected-build";
 export const AGENT_DEFINITION_ENTRY = "pi-herdsman-agent-definition";
 export const AGENT_EXECUTION_OWNERSHIP_GUIDANCE =
   "Each unresolved unit of work has one executor. Using delegate_agent transfers that assignment's execution ownership to the Agent until it resolves. After delegation succeeds, stop executing, inspecting, or analyzing that delegated scope locally; do not assign overlapping work. Continue only concrete, necessary work clearly outside the delegated scope that you still own.";
@@ -8059,6 +8065,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             'Agent label must start with a lowercase letter, contain only lowercase letters, digits, "_" or "-", and be at most 32 characters',
             p.action,
           );
+        requireCurrentLaunchArtifact(options.build, options.extensionPath, p.action);
         const continuationEvidence = resumed?.evidence;
         let nestedEvidence =
           scope.kind === "managed-agent" ? currentManagedEvidence(ctx) : undefined;
@@ -9020,6 +9027,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             cwd: agentCwd,
             ...(verifiedCwd || overrides ? { assertLaunchAuthorized } : {}),
             extensionPath: options.extensionPath,
+            build: options.build,
             placement,
             ...(placementRevalidator ? { placementRevalidator } : {}),
             agentArgs: [
@@ -9028,6 +9036,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 ? ["--session-id", reservedChildSessionId]
                 : []),
               ...sessionArgs,
+              `--${AGENT_EXPECTED_BUILD_FLAG}`,
+              JSON.stringify(options.build),
             ],
             env,
             signal,

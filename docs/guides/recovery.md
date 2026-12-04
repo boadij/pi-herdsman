@@ -17,6 +17,7 @@ question, repair configuration or recover an existing assignment.
 | Agent cannot be identified or disappeared   | [Unknown](#agent-is-unknown) or [lost](#agent-is-lost)                                                                           |
 | Provider or model error                     | [Model execution failed](#model-execution-failed)                                                                                |
 | Agent fails to start                        | [Startup failure](#startup-failure)                                                                                              |
+| Managed launch reports a build mismatch     | [Incompatible managed launch](#incompatible-managed-launch)                                                                      |
 | Lead stopped or Manager disappeared         | [Resume assigned work](project-orchestration.md#pause-and-resume) or [recover a Manager](chief-supervision.md#recover-a-manager) |
 | Running Coordinator missing after an update | [Refresh Coordinator discovery](#coordinator-is-missing)                                                                         |
 | Clicking a staff entry fails                | [Refresh Coordinator discovery](#coordinator-is-missing)                                                                         |
@@ -239,6 +240,28 @@ extension configuration. If it mentions Herdr readiness, check shell startup.
 
 A timeout does not establish that Pi has exited. Herdsman only removes
 startup resources it can identify safely.
+
+## Incompatible managed launch
+
+If a new managed launch reports `incompatible_build` because the selected
+Herdsman extension file cannot be verified or no longer matches the loaded
+build, verify the installation. Finish or safely pause affected work, restart
+the Pi process that initiated the launch, and use
+[`/herdsman-version`](../reference/commands.md#herdsman-version) to verify it
+loaded the intended build before retrying through the owning session.
+
+The command reports the build Pi loaded, not what is now on disk. Replacing
+or rebuilding the extension can change its fingerprint without changing the
+package version. A mismatch does not by itself mean migration is needed;
+see [Migration after a build change](#migration-after-a-build-change) for
+how to assess configuration impact.
+
+The fingerprint identifies the contents of the Herdsman entry file, not
+every dependency or resource. The launch check does not lock the file or
+make checking and loading it atomic: an external update can still replace
+it between the check and the child's load. Avoid updating or rebuilding the
+installation while a managed launch is in progress. A running build that
+does not include the safeguard cannot enforce it.
 
 ## Coordinator startup recovery
 

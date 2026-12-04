@@ -8,6 +8,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   AGENT_ID,
   HERDSMAN_BUILD,
+  HERDSMAN_EXTENSION_PATH,
   PI_AGENT_ROOT,
   WORKSPACE,
   fakeContext,
@@ -922,6 +923,7 @@ function projectLifecycle(options: {
       worktrees: topology.worktrees,
     }),
     HERDSMAN_BUILD,
+    HERDSMAN_EXTENSION_PATH,
     supervisionRuntime: () => supervision as any,
     readProjectAssignment: () => readProjectAssignment(supervision as any, repoKey, branch),
     listProjectAssignments: () => [],
@@ -1007,6 +1009,7 @@ function projectLifecycle(options: {
       const attempt = getPendingCoordinatorStartAttempt(supervision, id)!;
       assert.deepEqual(assignedLaunchPayload(launch.agentArgs), {
         launchId: attempt.launchId,
+        build: HERDSMAN_BUILD,
         projectTrusted: options.managerTrusted === true,
         ...(options.inheritedModel
           ? { expectedModel: { ...options.inheritedModel, requireCatalog: true } }
@@ -1744,6 +1747,8 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
         } as any;
       throw new Error("stop after observing create options");
     },
+    HERDSMAN_BUILD,
+    HERDSMAN_EXTENSION_PATH,
     supervisionRuntime: () => ({}),
     readProjectAssignment: () => undefined,
     messageLimits: async () => ({
@@ -1890,6 +1895,8 @@ test("resume revalidates checkout placement after async preparation", async (t) 
       authorityLock?.release();
     },
     sameManagerDescriptor: () => true,
+    HERDSMAN_BUILD,
+    HERDSMAN_EXTENSION_PATH,
     supervisionRuntime: () => supervision,
     worktreeGroupScope: async () => ({
       repoKey,
@@ -2402,6 +2409,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
     managerLease: () => ({ descriptor: manager }),
     sameManagerDescriptor: () => true,
     HERDSMAN_BUILD,
+    HERDSMAN_EXTENSION_PATH,
     supervisionRuntime: () => intentRuntime,
     worktreeGroupScope: async () => ({
       repoKey,
@@ -2588,6 +2596,7 @@ test("exact assigned Lead resume settles definite refusal and retains uncertain 
       assert.equal(intent.definition, assignment.definition);
       assert.deepEqual(assignedLaunchPayload(options.agentArgs), {
         launchId: intent.launchId,
+        build: HERDSMAN_BUILD,
         projectTrusted: true,
       });
       if (launchOutcome === "refused")

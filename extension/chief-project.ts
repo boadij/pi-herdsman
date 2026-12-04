@@ -24,7 +24,12 @@ import {
 } from "./lock.ts";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { requireCompatibleBuild, type RuntimeBuild } from "./compatibility.ts";
+import {
+  requireCompatibleBuild,
+  requireCurrentLaunchArtifact,
+  type RuntimeBuild,
+} from "./compatibility.ts";
+import { OperationError, type StructuredError } from "./errors.ts";
 import { coordinatorSessionDirectory, reserveCoordinatorSession } from "./coordinator-session.ts";
 import { readConfig } from "./config.ts";
 import {
@@ -305,6 +310,7 @@ type ProjectResult =
       repository: string;
       stage: string;
       reason: string;
+      error?: StructuredError;
       placement?: HerdrManagerPreparationFailure["placement"];
       session?: { id: string; path: string };
     };
@@ -330,15 +336,37 @@ type Host = {
   ): Promise<unknown>;
 };
 
-function partial(repository: string, stage: string, error: unknown): ProjectResult {
+function partial(
+  repository: string,
+  stage: string,
+  error: unknown,
+  placement?: HerdrManagerPreparationFailure["placement"],
+): ProjectResult {
+  const launch = error instanceof AggregateError ? error.cause : error;
+  const primary = launch instanceof HerdrStartFailure ? launch.cause : launch;
+  if (error instanceof HerdrManagerPreparationFailure) placement ??= error.placement;
   return {
     status: "partial_failure",
     repository,
     stage,
     reason: error instanceof Error ? error.message : String(error),
-    ...(error instanceof HerdrManagerPreparationFailure && {
-      placement: error.placement,
-    }),
+    ...(primary instanceof OperationError && primary.detail.category === "incompatible_build"
+      ? {
+          error: {
+            ...primary.detail,
+            ...(error instanceof AggregateError
+              ? {
+                  cleanup: {
+                    category: "internal_failure",
+                    operation: "rollback",
+                    message: String(error.errors[1]),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(placement ? { placement } : {}),
   };
 }
 
@@ -781,7 +809,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         throw new Error("Selected Herdr primary Git workspace changed before tab creation");
     };
     let stage = "manager_check";
-    let preparationChanged = false;
+    let placement: HerdrManagerPreparationFailure["placement"] | undefined;
     try {
       const { canonicalRepoKey } = repository;
       const runtime = host.runtime();
@@ -1003,6 +1031,11 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         }
 
         stage = "preflight";
+        requireCurrentLaunchArtifact(
+          host.build,
+          host.extensionPath,
+          action === "start" ? "start_coordinator" : "resume_manager",
+        );
         const agentDir = resolve(getAgentDir());
         const savedBinding = session
           ? readSavedManagerSession(session, { checkout: repositoryPath }).definition
@@ -1042,7 +1075,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           workspaceVerified: true,
           assertCurrentAuthority: verifyPrimaryWorkspace,
         });
-        preparationChanged = true;
+        placement = { workspaceId: pane.workspaceId, tabId: pane.tabId, paneId: pane.paneId };
 
         stage = "session";
         await host.assertChief(ctx);
@@ -1096,9 +1129,14 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
               ...launchArgs,
               "--session-dir",
               dirname(launchSession.path),
-              ...coordinatorLaunchArgs({ launchId, configuration: launchConfiguration }),
+              ...coordinatorLaunchArgs({
+                launchId,
+                build: host.build,
+                configuration: launchConfiguration,
+              }),
             ],
             extensionPath: host.extensionPath,
+            build: host.build,
             assertCurrentAuthority: async () => {
               await assertCurrentAuthority();
               if (readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live)
@@ -1128,8 +1166,16 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           if (error instanceof HerdrStartFailure) {
             stage = error.stage;
             if (launchMayHaveStarted && !error.attempt.launchMayHaveStarted) {
-              clearLaunchGuard(guardPath);
-              launchMayHaveStarted = false;
+              try {
+                clearLaunchGuard(guardPath);
+                launchMayHaveStarted = false;
+              } catch (cleanupError) {
+                throw new AggregateError(
+                  [error, cleanupError],
+                  `${error.message}; unused Manager launch guard could not be cleared: ${String(cleanupError)}`,
+                  { cause: error },
+                );
+              }
             }
           }
           throw error;
@@ -1186,13 +1232,10 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           try {
             settleCoordinatorStartAttempt(runtime, attempt);
           } catch (cleanupError) {
-            return partial(
-              repositoryPath,
-              stage,
-              new AggregateError(
-                [error, cleanupError],
-                `${String(error)}; unused Manager startup intent could not be removed: ${String(cleanupError)}`,
-              ),
+            throw new AggregateError(
+              [error, cleanupError],
+              `${String(error)}; unused Manager startup intent could not be removed: ${String(cleanupError)}`,
+              { cause: error },
             );
           }
         }
@@ -1203,7 +1246,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     } catch (error) {
       if (error instanceof HerdrManagerPreparationFailure)
         return partial(repositoryPath, error.stage, error);
-      if (preparationChanged) return partial(repositoryPath, stage, error);
+      if (placement) return partial(repositoryPath, stage, error, placement);
       throw error;
     }
   }
@@ -1382,6 +1425,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         if (outcome.status === "absent") session = undefined;
       }
       if (!session) {
+        requireCurrentLaunchArtifact(host.build, host.extensionPath, "start_coordinator");
         const launchId = randomUUID();
         session = reserveCoordinatorSession(
           checkout,
@@ -1426,6 +1470,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             label: "lead",
             runId: session.id,
             extensionPath: host.extensionPath,
+            build: host.build,
             session,
             assertCurrentAuthority: () => host.assertChief(ctx),
             signal,
@@ -1435,12 +1480,25 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
               dirname(session.path),
               "--session",
               session.path,
-              ...coordinatorLaunchArgs({ launchId, configuration: launchConfiguration }),
+              ...coordinatorLaunchArgs({
+                launchId,
+                build: host.build,
+                configuration: launchConfiguration,
+              }),
             ],
           });
         } catch (error) {
-          if (error instanceof HerdrStartFailure && !error.attempt.launchMayHaveStarted)
-            settleCoordinatorStartAttempt(runtime, attempt);
+          if (error instanceof HerdrStartFailure && !error.attempt.launchMayHaveStarted) {
+            try {
+              settleCoordinatorStartAttempt(runtime, attempt);
+            } catch (cleanupError) {
+              throw new AggregateError(
+                [error, cleanupError],
+                `${error.message}; unused Lead startup intent could not be removed: ${String(cleanupError)}`,
+                { cause: error },
+              );
+            }
+          }
           throw error;
         }
 

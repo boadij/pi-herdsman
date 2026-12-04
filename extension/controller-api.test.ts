@@ -26,6 +26,7 @@ import { projectAssignmentAuthorityLockPath } from "./supervision.ts";
 import support, {
   CHILD_SESSION_ID,
   HERDSMAN_BUILD,
+  HERDSMAN_EXTENSION_PATH,
   OTHER_HERDSMAN_BUILD,
   DEFAULT_PI_SESSION_ID,
   PARENT_SESSION_ID,
@@ -7183,7 +7184,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const owner = context.sessionManager.getSessionId();
   const services = {
     build: HERDSMAN_BUILD,
-    extensionPath: "test",
+    extensionPath: HERDSMAN_EXTENSION_PATH,
     isContextRetired: () => false,
     snapshotDependencies: {
       runtimeForLabel: () => undefined,

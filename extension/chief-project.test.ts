@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -15,11 +15,14 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createChiefProjectRuntime, listUnsettledManagerLaunches } from "./chief-project.ts";
+import { runtimeBuild } from "./compatibility.ts";
+import { OperationError } from "./errors.ts";
 import { reserveCoordinatorSession } from "./coordinator-session.ts";
 import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
 import { acquireProcessLock } from "./lock.ts";
@@ -286,6 +289,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
     "clone origin mismatch",
     "uncertain",
     "uncertain resume",
+    "artifact replacement after Manager guard publication",
+    "artifact replacement with failed Manager guard cleanup",
     "ordinary Lead late readiness",
     "legacy guarded Manager",
     "unrelated legacy evidence",
@@ -345,7 +350,9 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       t.mock.method(os, "userInfo", () => ({ ...account, homedir: root }));
       const runtime = supervisionRuntime();
       let currentRuntime = runtime;
-      const build = { version: "test", sha256: "a".repeat(64) };
+      const extensionPath = join(root, "extension.ts");
+      writeFileSync(extensionPath, "export {};");
+      const build = runtimeBuild("test", extensionPath);
       let manager: ManagerLease | undefined;
       let sourceManager: ManagerLease | undefined;
       let presenceLease: ReturnType<typeof acquireProcessLock> | undefined;
@@ -705,6 +712,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                 ordinary ? "lead" : "manager",
               );
               assert.ok("configuration" in launch);
+              assert.deepEqual(launch.build, build);
               ({ launchId, configuration: launchConfiguration } = launch);
               if (ordinary) {
                 file = args[args.indexOf("--session") + 1]!;
@@ -839,7 +847,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         remoteIdentity: async () => ordinaryAgent ?? manager,
         runtime: () => currentRuntime,
         build,
-        extensionPath: "/extension.ts",
+        extensionPath,
         managerTools: ["delegate_work"],
       });
       const ctx = fakeContext();
@@ -857,6 +865,15 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       if (ordinary) {
         const startLead = () =>
           chief.startCoordinator({ role: "lead", workspace: workspace.workspace_id }, ctx);
+        writeFileSync(extensionPath, "// replaced artifact");
+        const refusal = await startLead();
+        assert.ok(refusal.status === "partial_failure");
+        assert.match(refusal.reason, /no longer matches the loaded build/);
+        assert.equal(refusal.error?.category, "incompatible_build");
+        assert.equal(refusal.error?.operation, "start_coordinator");
+        assert.deepEqual(placementCalls, []);
+        assert.deepEqual(remainingIntents(), []);
+        writeFileSync(extensionPath, "export {};");
         const foreignPath = retain(unrelatedRecord);
         const historical = {
           version: 1,
@@ -909,6 +926,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.equal(launches, 1);
         assert.equal(readCoordinatorStartAttempt(runtime, id)?.launchId, launchId);
         publishPresence("lead", id, file, instanceId);
+        writeFileSync(extensionPath, "// replaced artifact");
         const ready = await startLead();
         if (process.platform !== "linux") {
           assert.ok("reason" in ready && ready.reason.includes("remains unsettled"));
@@ -933,6 +951,75 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
           ctx,
         );
       const resume = () => chief.resumeManager({ workspace: workspace.workspace_id }, ctx);
+      if (scenario.startsWith("artifact replacement")) {
+        const failCleanup = scenario === "artifact replacement with failed Manager guard cleanup";
+        let published: { session: { id: string; path: string } } | undefined;
+        const read = t.mock.method(
+          fs,
+          "readFileSync",
+          new Proxy(fs.readFileSync, {
+            apply(target, thisArg, args) {
+              if (args[0] === extensionPath && existsSync(guardPath)) {
+                published = JSON.parse(String(Reflect.apply(target, thisArg, [guardPath])));
+                writeFileSync(extensionPath, "// replaced after guard publication");
+              }
+              return Reflect.apply(target, thisArg, args);
+            },
+          }),
+        );
+        const unlinkOriginal = fs.unlinkSync;
+        const unlink = t.mock.method(
+          fs,
+          "unlinkSync",
+          (path: Parameters<typeof fs.unlinkSync>[0]) => {
+            if (failCleanup && path === guardPath)
+              throw new Error("injected guard cleanup failure");
+            unlinkOriginal(path);
+          },
+        );
+        syncBuiltinESMExports();
+        try {
+          const result = await start();
+          assert.ok(published, "replacement must follow publication of the real guard");
+          assert.equal(result.status, "partial_failure");
+          assert.equal(result.stage, "agent_start");
+          assert.equal(result.error?.category, "incompatible_build");
+          assert.match(result.reason, /no longer matches the loaded build/);
+          assert.deepEqual(result.placement, {
+            workspaceId: pane.workspace_id,
+            tabId: pane.tab_id,
+            paneId: pane.pane_id,
+          });
+          assert.deepEqual(placementCalls, ["tab create"]);
+          assert.equal(launches, 0);
+          assert.equal(existsSync(published.session.path), true);
+          assert.equal(existsSync(guardPath), failCleanup);
+          assert.equal(!!readCoordinatorStartAttempt(runtime, published.session.id), failCleanup);
+          if (failCleanup) {
+            assert.match(result.error?.cleanup?.message ?? "", /injected guard cleanup failure/);
+            assert.match(result.reason, /unused Manager launch guard could not be cleared/);
+          }
+        } finally {
+          unlink.mock.restore();
+          read.mock.restore();
+          syncBuiltinESMExports();
+        }
+        return;
+      }
+      if (scenario === "lifecycle") {
+        writeFileSync(extensionPath, "// replaced artifact");
+        await assert.rejects(
+          start(),
+          (error: unknown) =>
+            error instanceof OperationError &&
+            error.detail.category === "incompatible_build" &&
+            error.detail.operation === "start_coordinator",
+        );
+        assert.equal(launches, 0);
+        assert.deepEqual(placementCalls, []);
+        assert.deepEqual(remainingIntents(), []);
+        writeFileSync(extensionPath, "export {};");
+      }
       if (cloneFromCheckout) {
         mkdirSync(sourceKey, { recursive: true });
         const sourceFile = join(sourceCheckout, "uncommitted.txt");
@@ -1022,6 +1109,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         return;
       }
       if (scenario === "optional") {
+        writeFileSync(extensionPath, "// replaced artifact");
         activate(randomUUID(), join(repository, "not-flushed.jsonl"));
         assert.deepEqual(await start(), {
           status: "already_running",
@@ -1306,6 +1394,21 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         ...(scenario === "named" ? { definition: "custom-manager" } : {}),
       });
       assert.equal(readFileSync(file, "utf8"), expectedHistoryAtLaunch);
+      if (scenario === "lifecycle") {
+        const placementsBefore = placementCalls.length;
+        writeFileSync(extensionPath, "// replaced artifact");
+        await assert.rejects(
+          resume(),
+          (error: unknown) =>
+            error instanceof OperationError &&
+            error.detail.category === "incompatible_build" &&
+            error.detail.operation === "resume_manager",
+        );
+        assert.equal(launches, 1);
+        assert.equal(placementCalls.length, placementsBefore);
+        assert.equal(readFileSync(file, "utf8"), expectedHistoryAtLaunch);
+        writeFileSync(extensionPath, "export {};");
+      }
       if (scenario === "named") writeNamedDefinition("tools: []\nagents: []");
       assert.deepEqual(await resume(), {
         status: "resumed",
