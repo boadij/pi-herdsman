@@ -93,225 +93,236 @@ function releaseStepShell(name: string): string {
   return step.split("        run: |\n")[1].replace(/^ {10}/gm, "");
 }
 
-test("npm reconciles exact artifacts without republishing or promoting historical releases", () => {
-  const script = releaseStepShell("Reconcile npm release");
-  const dir = mkdtempSync(resolve(tmpdir(), "release-npm-test-"));
-  const log = resolve(dir, "npm.log");
-  const sha = "a".repeat(40);
-  const sri = "sha512-" + "A".repeat(86) + "==";
-  const version = "0.58.1";
-  const name = "pi-herdsman";
-  const record = { name, version, gitHead: sha, dist: { integrity: sri } };
-  try {
-    for (const [command, body] of Object.entries({
-      gh: 'if grep -q "^publish " "$NPM_LOG"; then printf "%s\n" "${AFTER_PUBLISH_LATEST:-$GITHUB_LATEST}"; else printf "%s\n" "$GITHUB_LATEST"; fi',
-      curl: 'printf "%s\n" "$DIST_TAGS"',
-      npm: [
-        'echo "$*" >> "$NPM_LOG"',
-        'case "$1:$2:$3" in',
-        '  view:pi-herdsman:versions) printf "%s\n" "$VERSIONS"; exit "$VERSIONS_STATUS" ;;',
-        '  view:pi-herdsman@*:* ) printf "%s\n" "$METADATA"; exit "$METADATA_STATUS" ;;',
-        '  pack:*) touch "$RUNNER_TEMP/pi-herdsman-0.58.1.tgz"; printf "%s\n" "$PACK" ;;',
-        '  publish:*) echo "publish rejected" >&2; exit 23 ;;',
-        "esac",
-      ].join("\n"),
-    })) {
-      writeFileSync(resolve(dir, command), "#!/bin/bash\n" + body + "\n", { mode: 0o755 });
-    }
+// The Bash mocks use Linux filesystem and executable lookup semantics, like the Ubuntu release jobs.
+const ubuntuReleaseShell = { skip: process.platform !== "linux" };
 
-    const run = (overrides: Record<string, string>, status: number, expected: RegExp[]) => {
-      writeFileSync(log, "");
-      const result = spawnSync("bash", ["-c", script], {
-        env: {
-          ...process.env,
-          PATH: dir + ":" + process.env.PATH,
-          RUNNER_TEMP: dir,
-          NPM_LOG: log,
-          GITHUB_REPOSITORY: "example/pi-herdsman",
-          VERSION: version,
-          TAG: "v" + version,
-          SHA: sha,
-          GITHUB_LATEST: "v" + version,
-          DIST_TAGS: '{"latest":"0.58.0"}',
-          VERSIONS: JSON.stringify([version]),
-          VERSIONS_STATUS: "0",
-          METADATA: JSON.stringify(record),
-          METADATA_STATUS: "0",
-          PACK: JSON.stringify([
-            { name, version, filename: name + "-" + version + ".tgz", integrity: sri },
-          ]),
-          ...overrides,
-        },
-        encoding: "utf8",
-      });
-      assert.equal(result.status, status, result.stderr);
-      const calls = readFileSync(log, "utf8").trim().split("\n");
-      assert.equal(calls.length, expected.length, calls.join("\n"));
-      expected.forEach((pattern, i) => assert.match(calls[i], pattern));
-      if (status === 23) assert.match(result.stderr, /publish rejected/);
-    };
-    const versions = /^view pi-herdsman versions --json --prefer-online --registry /;
-    const metadata = /^view pi-herdsman@0\.58\.1 --json --prefer-online --registry /;
-    const retag = /^dist-tag add pi-herdsman@0\.58\.1 latest --registry /;
-    const pack = /^pack --ignore-scripts --json --pack-destination /;
-    const prepared = [versions, /^ci$/, /^run validate$/, pack];
-    const published = [
-      ...prepared,
-      /^publish .*\.tgz --ignore-scripts --tag latest --registry /,
-      metadata,
-    ];
+test(
+  "npm reconciles exact artifacts without republishing or promoting historical releases",
+  ubuntuReleaseShell,
+  () => {
+    const script = releaseStepShell("Reconcile npm release");
+    const dir = mkdtempSync(resolve(tmpdir(), "release-npm-test-"));
+    const log = resolve(dir, "npm.log");
+    const sha = "a".repeat(40);
+    const sri = "sha512-" + "A".repeat(86) + "==";
+    const version = "0.58.1";
+    const name = "pi-herdsman";
+    const record = { name, version, gitHead: sha, dist: { integrity: sri } };
+    try {
+      for (const [command, body] of Object.entries({
+        gh: 'if grep -q "^publish " "$NPM_LOG"; then printf "%s\n" "${AFTER_PUBLISH_LATEST:-$GITHUB_LATEST}"; else printf "%s\n" "$GITHUB_LATEST"; fi',
+        curl: 'printf "%s\n" "$DIST_TAGS"',
+        npm: [
+          'echo "$*" >> "$NPM_LOG"',
+          'case "$1:$2:$3" in',
+          '  view:pi-herdsman:versions) printf "%s\n" "$VERSIONS"; exit "$VERSIONS_STATUS" ;;',
+          '  view:pi-herdsman@*:* ) printf "%s\n" "$METADATA"; exit "$METADATA_STATUS" ;;',
+          '  pack:*) touch "$RUNNER_TEMP/pi-herdsman-0.58.1.tgz"; printf "%s\n" "$PACK" ;;',
+          '  publish:*) echo "publish rejected" >&2; exit 23 ;;',
+          "esac",
+        ].join("\n"),
+      })) {
+        writeFileSync(resolve(dir, command), "#!/bin/bash\n" + body + "\n", { mode: 0o755 });
+      }
 
-    run({}, 0, [versions, metadata, retag]);
-    run({ DIST_TAGS: '{"latest":"0.58.1"}' }, 0, [versions, metadata]);
-    run({ GITHUB_LATEST: "v0.59.0" }, 0, [versions, metadata]);
-    run({ VERSIONS: '"0.58.0"', GITHUB_LATEST: "v0.59.0" }, 0, [
-      ...prepared,
-      /^publish .* --tag backfill --registry /,
-      metadata,
-    ]);
-    run({ VERSIONS: "[]" }, 0, [...published, retag]);
-    run({ VERSIONS: "[]", AFTER_PUBLISH_LATEST: "v0.59.0" }, 0, published);
-    run({ GITHUB_LATEST: "v0x58x1" }, 1, [versions, metadata]);
-    run({ DIST_TAGS: '{"latest":null}' }, 5, [versions, metadata]);
-    run({ VERSIONS: "[]", METADATA_STATUS: "1" }, 23, published);
-    run({ VERSIONS: "[]", METADATA: "{}" }, 23, published);
-    run(
-      {
-        VERSIONS: "[]",
-        METADATA: JSON.stringify({ ...record, dist: { integrity: sri.replace("-A", "-B") } }),
-      },
-      23,
-      published,
-    );
-    for (const gitHead of [null, "", "b".repeat(40)]) {
-      const conflicting = JSON.stringify({ ...record, gitHead });
-      run({ METADATA: conflicting }, 5, [versions, metadata]);
-      run({ VERSIONS: "[]", METADATA: conflicting }, 23, published);
-    }
-    run({ VERSIONS: "[null]" }, 5, [versions]);
-    run({ VERSIONS_STATUS: "1" }, 1, [versions]);
-    run({ METADATA: JSON.stringify({ ...record, gitHead: undefined }) }, 0, [
-      versions,
-      metadata,
-      /^ci$/,
-      /^run build$/,
-      /^run package:audit$/,
-      pack,
-      retag,
-    ]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("manifest publishes only the historical version tag and rejects invalid assemblies", () => {
-  const script = releaseStepShell("Publish and verify container index");
-  const dir = mkdtempSync(resolve(tmpdir(), "release-manifest-test-"));
-  const log = resolve(dir, "create.log");
-  const image = "ghcr.io/example/pi-herdsman";
-  const sha = "a".repeat(40);
-  const digest = (id: string) => "sha256:" + id.repeat(64);
-  const index = digest("7");
-  const ref = (id: string) => image + "@" + digest(id);
-  const job = (name: string, body: string) =>
-    writeFileSync(resolve(dir, name), "#!/bin/bash\n" + body + "\n", { mode: 0o755 });
-  const json = (file: string, value: unknown) =>
-    writeFileSync(resolve(dir, file), JSON.stringify(value));
-  try {
-    job("gh", "echo v0.59.0");
-    job(
-      "docker",
-      [
-        'case "$3:$4" in',
-        '  create:*) echo "$*" >> "$CREATE_LOG"; if [ "$4" = --dry-run ]; then cat "$RUNNER_TEMP/dry"; fi ;;',
-        '  inspect:--raw) cat "$RUNNER_TEMP/${5##*@}" ;;',
-        '  inspect:--format) echo "$INDEX" ;;',
-        "  *) exit 99 ;;",
-        "esac",
-      ].join("\n"),
-    );
-    const provenance = {
-      layers: [
-        {
-          mediaType: "application/vnd.in-toto+json",
-          annotations: { "in-toto.io/predicate-type": "https://slsa.dev/provenance/v0.2" },
-        },
-      ],
-    };
-    const source = (
-      arch: string,
-      sourceId: string,
-      imageId: string,
-      attestationId: string,
-      mediaType: string,
-    ) => {
-      const artifact = "release-digest-" + arch;
-      mkdirSync(resolve(dir, artifact));
-      json(artifact + "/release-digest.json", {
-        sha,
-        platform: "linux/" + arch,
-        digest: digest(sourceId),
-      });
-      json(digest(attestationId), provenance);
-      return [
-        { digest: digest(imageId), mediaType, platform: { os: "linux", architecture: arch } },
-        {
-          digest: digest(attestationId),
-          platform: { os: "unknown", architecture: "unknown" },
-          annotations: {
-            "vnd.docker.reference.type": "attestation-manifest",
-            "vnd.docker.reference.digest": digest(imageId),
+      const run = (overrides: Record<string, string>, status: number, expected: RegExp[]) => {
+        writeFileSync(log, "");
+        const result = spawnSync("bash", ["-c", script], {
+          env: {
+            ...process.env,
+            PATH: dir + ":" + process.env.PATH,
+            RUNNER_TEMP: dir,
+            NPM_LOG: log,
+            GITHUB_REPOSITORY: "example/pi-herdsman",
+            VERSION: version,
+            TAG: "v" + version,
+            SHA: sha,
+            GITHUB_LATEST: "v" + version,
+            DIST_TAGS: '{"latest":"0.58.0"}',
+            VERSIONS: JSON.stringify([version]),
+            VERSIONS_STATUS: "0",
+            METADATA: JSON.stringify(record),
+            METADATA_STATUS: "0",
+            PACK: JSON.stringify([
+              { name, version, filename: name + "-" + version + ".tgz", integrity: sri },
+            ]),
+            ...overrides,
           },
-        },
+          encoding: "utf8",
+        });
+        assert.equal(result.status, status, result.stderr);
+        const calls = readFileSync(log, "utf8").trim().split("\n");
+        assert.equal(calls.length, expected.length, calls.join("\n"));
+        expected.forEach((pattern, i) => assert.match(calls[i], pattern));
+        if (status === 23) assert.match(result.stderr, /publish rejected/);
+      };
+      const versions = /^view pi-herdsman versions --json --prefer-online --registry /;
+      const metadata = /^view pi-herdsman@0\.58\.1 --json --prefer-online --registry /;
+      const retag = /^dist-tag add pi-herdsman@0\.58\.1 latest --registry /;
+      const pack = /^pack --ignore-scripts --json --pack-destination /;
+      const prepared = [versions, /^ci$/, /^run validate$/, pack];
+      const published = [
+        ...prepared,
+        /^publish .*\.tgz --ignore-scripts --tag latest --registry /,
+        metadata,
       ];
-    };
-    const amd64 = source("amd64", "1", "3", "5", "application/vnd.oci.image.manifest.v1+json");
-    const arm64 = source(
-      "arm64",
-      "2",
-      "4",
-      "6",
-      "application/vnd.docker.distribution.manifest.v2+json",
-    );
-    json(digest("2"), { manifests: arm64 });
-    json(index, { manifests: [...arm64, ...amd64] });
-    const inputs = ref("1") + " " + ref("2");
-    const dryRun = "buildx imagetools create --dry-run " + inputs + "\n";
-    const publish = "buildx imagetools create -t " + image + ":0.58.1 " + inputs + "\n";
 
-    for (const { nested, drop, calls } of [
-      { nested: false, drop: false, calls: dryRun + publish },
-      { nested: true, drop: false, calls: "" },
-      { nested: false, drop: true, calls: dryRun },
-    ]) {
-      const runnable = nested
-        ? { ...amd64[0], mediaType: "application/vnd.oci.image.index.v1+json" }
-        : amd64[0];
-      json(digest("1"), { manifests: [runnable, amd64[1]] });
-      json("dry", { manifests: [...arm64, runnable, ...(drop ? [] : [amd64[1]])] });
-      writeFileSync(log, "");
-      const result = spawnSync("bash", ["-c", script], {
-        env: {
-          ...process.env,
-          PATH: dir + ":" + process.env.PATH,
-          RUNNER_TEMP: dir,
-          CREATE_LOG: log,
-          INDEX: index,
-          GITHUB_REPOSITORY: "example/pi-herdsman",
-          VERSION: "0.58.1",
-          TAG: "v0.58.1",
-          SHA: sha,
+      run({}, 0, [versions, metadata, retag]);
+      run({ DIST_TAGS: '{"latest":"0.58.1"}' }, 0, [versions, metadata]);
+      run({ GITHUB_LATEST: "v0.59.0" }, 0, [versions, metadata]);
+      run({ VERSIONS: '"0.58.0"', GITHUB_LATEST: "v0.59.0" }, 0, [
+        ...prepared,
+        /^publish .* --tag backfill --registry /,
+        metadata,
+      ]);
+      run({ VERSIONS: "[]" }, 0, [...published, retag]);
+      run({ VERSIONS: "[]", AFTER_PUBLISH_LATEST: "v0.59.0" }, 0, published);
+      run({ GITHUB_LATEST: "v0x58x1" }, 1, [versions, metadata]);
+      run({ DIST_TAGS: '{"latest":null}' }, 5, [versions, metadata]);
+      run({ VERSIONS: "[]", METADATA_STATUS: "1" }, 23, published);
+      run({ VERSIONS: "[]", METADATA: "{}" }, 23, published);
+      run(
+        {
+          VERSIONS: "[]",
+          METADATA: JSON.stringify({ ...record, dist: { integrity: sri.replace("-A", "-B") } }),
         },
-        encoding: "utf8",
-      });
-      assert.equal(result.status, nested ? 5 : drop ? 1 : 0, result.stderr);
-      if (nested) assert.match(result.stderr, /expected one runnable image/);
-      assert.equal(readFileSync(log, "utf8"), calls);
+        23,
+        published,
+      );
+      for (const gitHead of [null, "", "b".repeat(40)]) {
+        const conflicting = JSON.stringify({ ...record, gitHead });
+        run({ METADATA: conflicting }, 5, [versions, metadata]);
+        run({ VERSIONS: "[]", METADATA: conflicting }, 23, published);
+      }
+      run({ VERSIONS: "[null]" }, 5, [versions]);
+      run({ VERSIONS_STATUS: "1" }, 1, [versions]);
+      run({ METADATA: JSON.stringify({ ...record, gitHead: undefined }) }, 0, [
+        versions,
+        metadata,
+        /^ci$/,
+        /^run build$/,
+        /^run package:audit$/,
+        pack,
+        retag,
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  },
+);
+
+test(
+  "manifest publishes only the historical version tag and rejects invalid assemblies",
+  ubuntuReleaseShell,
+  () => {
+    const script = releaseStepShell("Publish and verify container index");
+    const dir = mkdtempSync(resolve(tmpdir(), "release-manifest-test-"));
+    const log = resolve(dir, "create.log");
+    const image = "ghcr.io/example/pi-herdsman";
+    const sha = "a".repeat(40);
+    const digest = (id: string) => "sha256:" + id.repeat(64);
+    const index = digest("7");
+    const ref = (id: string) => image + "@" + digest(id);
+    const job = (name: string, body: string) =>
+      writeFileSync(resolve(dir, name), "#!/bin/bash\n" + body + "\n", { mode: 0o755 });
+    const json = (file: string, value: unknown) =>
+      writeFileSync(resolve(dir, file), JSON.stringify(value));
+    try {
+      job("gh", "echo v0.59.0");
+      job(
+        "docker",
+        [
+          'case "$3:$4" in',
+          '  create:*) echo "$*" >> "$CREATE_LOG"; if [ "$4" = --dry-run ]; then cat "$RUNNER_TEMP/dry"; fi ;;',
+          '  inspect:--raw) cat "$RUNNER_TEMP/${5##*@}" ;;',
+          '  inspect:--format) echo "$INDEX" ;;',
+          "  *) exit 99 ;;",
+          "esac",
+        ].join("\n"),
+      );
+      const provenance = {
+        layers: [
+          {
+            mediaType: "application/vnd.in-toto+json",
+            annotations: { "in-toto.io/predicate-type": "https://slsa.dev/provenance/v0.2" },
+          },
+        ],
+      };
+      const source = (
+        arch: string,
+        sourceId: string,
+        imageId: string,
+        attestationId: string,
+        mediaType: string,
+      ) => {
+        const artifact = "release-digest-" + arch;
+        mkdirSync(resolve(dir, artifact));
+        json(artifact + "/release-digest.json", {
+          sha,
+          platform: "linux/" + arch,
+          digest: digest(sourceId),
+        });
+        json(digest(attestationId), provenance);
+        return [
+          { digest: digest(imageId), mediaType, platform: { os: "linux", architecture: arch } },
+          {
+            digest: digest(attestationId),
+            platform: { os: "unknown", architecture: "unknown" },
+            annotations: {
+              "vnd.docker.reference.type": "attestation-manifest",
+              "vnd.docker.reference.digest": digest(imageId),
+            },
+          },
+        ];
+      };
+      const amd64 = source("amd64", "1", "3", "5", "application/vnd.oci.image.manifest.v1+json");
+      const arm64 = source(
+        "arm64",
+        "2",
+        "4",
+        "6",
+        "application/vnd.docker.distribution.manifest.v2+json",
+      );
+      json(digest("2"), { manifests: arm64 });
+      json(index, { manifests: [...arm64, ...amd64] });
+      const inputs = ref("1") + " " + ref("2");
+      const dryRun = "buildx imagetools create --dry-run " + inputs + "\n";
+      const publish = "buildx imagetools create -t " + image + ":0.58.1 " + inputs + "\n";
+
+      for (const { nested, drop, calls } of [
+        { nested: false, drop: false, calls: dryRun + publish },
+        { nested: true, drop: false, calls: "" },
+        { nested: false, drop: true, calls: dryRun },
+      ]) {
+        const runnable = nested
+          ? { ...amd64[0], mediaType: "application/vnd.oci.image.index.v1+json" }
+          : amd64[0];
+        json(digest("1"), { manifests: [runnable, amd64[1]] });
+        json("dry", { manifests: [...arm64, runnable, ...(drop ? [] : [amd64[1]])] });
+        writeFileSync(log, "");
+        const result = spawnSync("bash", ["-c", script], {
+          env: {
+            ...process.env,
+            PATH: dir + ":" + process.env.PATH,
+            RUNNER_TEMP: dir,
+            CREATE_LOG: log,
+            INDEX: index,
+            GITHUB_REPOSITORY: "example/pi-herdsman",
+            VERSION: "0.58.1",
+            TAG: "v0.58.1",
+            SHA: sha,
+          },
+          encoding: "utf8",
+        });
+        assert.equal(result.status, nested ? 5 : drop ? 1 : 0, result.stderr);
+        if (nested) assert.match(result.stderr, /expected one runnable image/);
+        assert.equal(readFileSync(log, "utf8"), calls);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("PR preview publication isolates publish credentials from PR code", () => {
   assert.match(previewWorkflow, /workflow_dispatch:[\s\S]*pr:[\s\S]*required:\s*true/);
