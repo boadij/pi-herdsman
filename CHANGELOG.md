@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.58.2](https://github.com/boadij/pi-herdsman/compare/v0.58.1...v0.58.2) (2026-12-04)
+
+
+### Fixes
+
+* **ci:** publish native container builds and reconcile release artifacts ([#1277](https://github.com/boadij/pi-herdsman/issues/1277)) ([aef2cf8](https://github.com/boadij/pi-herdsman/commit/aef2cf8875ab1479c81c4ad05ec3dac79ea6dbe0)), closes [#1275](https://github.com/boadij/pi-herdsman/issues/1275) [#548](https://github.com/boadij/pi-herdsman/issues/548)
+* **ci:** retire redundant Windows test-worker snapshots ([#1280](https://github.com/boadij/pi-herdsman/issues/1280)) ([06c0be0](https://github.com/boadij/pi-herdsman/commit/06c0be0299e370bfc82ca12ba49d0bc3507fb8db))
+* **runtime:** reject incompatible managed launches and clarify Coordinator admission ([#1276](https://github.com/boadij/pi-herdsman/issues/1276)) ([1ac453b](https://github.com/boadij/pi-herdsman/commit/1ac453b00e861e2e378486a27efa851c63f88350))
+
+
+### Other Changes
+
+* **deps:** update dependency typebox to v1.4.8 ([#1278](https://github.com/boadij/pi-herdsman/issues/1278)) ([ee7c2e8](https://github.com/boadij/pi-herdsman/commit/ee7c2e85b619189ffa61e87b8b056f16249b4df1))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.3 ([#1273](https://github.com/boadij/pi-herdsman/issues/1273)) ([83ac7a8](https://github.com/boadij/pi-herdsman/commit/83ac7a89379a3ef9e7b76a2fb090b9f39b0d2a40))
+
 ## [0.58.1](https://github.com/boadij/pi-herdsman/compare/v0.58.0...v0.58.1) (2026-12-04)
 
 
