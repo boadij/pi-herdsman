@@ -20,6 +20,7 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
+import { DEFINITION_NAME_PATTERN } from "./definition-identity.ts";
 import { acquireCoordinatorAdmission, acquireProcessLock } from "./lock.ts";
 import { resultPath, resultRef } from "./storage.ts";
 import {
@@ -501,6 +502,18 @@ function assertProtectedHandoff(charter: string): void {
   assert.doesNotMatch(text, /Pass user-supplied or already-available artifacts relevant to the/);
 }
 
+function assertStringSchemaPatterns(schema: unknown, toolName: string): void {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return;
+  const node = schema as Record<string, unknown>;
+  if ("pattern" in node) {
+    assert.equal(typeof node.pattern, "string", `${toolName}: schema pattern must be a string`);
+  }
+  for (const child of Object.values((node.properties ?? {}) as Record<string, unknown>)) {
+    assertStringSchemaPatterns(child, toolName);
+  }
+  assertStringSchemaPatterns(node.items, toolName);
+}
+
 function assertPortableToolSchema(tool: any, exposure: "direct" | "model-only" = "direct"): void {
   assert.equal(tool.exposure, exposure);
   assert.equal(tool.parameters?.type, "object");
@@ -509,6 +522,7 @@ function assertPortableToolSchema(tool: any, exposure: "direct" | "model-only" =
   assert.equal(tool.parameters?.anyOf, undefined);
   assert.equal(tool.parameters?.oneOf, undefined);
   assert.equal(tool.parameters?.allOf, undefined);
+  assertStringSchemaPatterns(JSON.parse(JSON.stringify(tool.parameters)), tool.name);
   assert.equal(tool.parameters.required?.includes("files") ?? false, false);
   if (tool.parameters.properties.files) {
     const guidance = tool.promptGuidelines?.join(" ") ?? "";
@@ -1051,6 +1065,32 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
   try {
     const context = fakeContext(entries) as any;
     const tools = new Map(chief.tools.map((tool) => [tool.name, tool]));
+    const start = tools.get("start_coordinator");
+    assert.ok(start);
+    const validateStart = (definition?: string) =>
+      validateToolArguments(start, {
+        type: "toolCall",
+        id: "schema-check",
+        name: "start_coordinator",
+        arguments: {
+          role: "lead",
+          workspace: "workspace-1",
+          ...(definition === undefined ? {} : { definition }),
+        },
+      });
+    assert.doesNotThrow(() => validateStart());
+    assert.doesNotThrow(() => validateStart("custom-lead"));
+    for (const invalid of ["..", ".", "a/b", "a\\b", "", " leading", "trailing ", "a\u0000b"]) {
+      assert.throws(() => validateStart(invalid), /Validation failed/, JSON.stringify(invalid));
+    }
+
+    for (const name of ["start_coordinator", "delegate_work", "resume_work"]) {
+      const tool = tools.get(name);
+      assert.ok(tool, `missing ${name}`);
+      const serialized = JSON.parse(JSON.stringify(tool.parameters));
+      assert.equal(serialized.properties.definition.pattern, DEFINITION_NAME_PATTERN, name);
+    }
+
     const validChiefArguments = {
       list_environment: {},
       prepare_repository: { source: "https://example.com/project" },
