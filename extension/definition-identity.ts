@@ -18,13 +18,12 @@ export function reservedDefinitionCategory(name: string) {
 }
 
 // Reject ASCII controls explicitly; this pattern is also used in JSON schemas.
-export const DEFINITION_NAME_PATTERN = new RegExp(
-  String.raw`^(?!\.{1,2}$)(?!\s)[^\\/\u0000-\u001f\u007f]+(?<!\s)$`,
-  "u",
-);
+export const DEFINITION_NAME_PATTERN = String.raw`^(?!\.{1,2}$)(?!\s)[^\\/\u0000-\u001f\u007f]+(?<!\s)$`;
+
+const DEFINITION_NAME_REGEX = new RegExp(DEFINITION_NAME_PATTERN, "u");
 
 export function isDefinitionName(name: unknown): name is string {
-  return typeof name === "string" && DEFINITION_NAME_PATTERN.test(name);
+  return typeof name === "string" && DEFINITION_NAME_REGEX.test(name);
 }
 
 export function isAssignedLeadDefinitionName(name: string): boolean {
