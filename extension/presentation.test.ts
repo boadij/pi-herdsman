@@ -4020,15 +4020,14 @@ test("widget renders agent inactivity separately from refresh failure and fits n
           definition: "agent",
           state: "working",
           stale: true,
-          inactiveMs: 132_000,
-          activityPhase: "assistant",
+          inactiveMs: 632_000,
         },
       ],
       stale: false,
       unavailable: false,
     });
     const rendered = widget.render(160).join("\n");
-    assert.match(rendered, /assistant inactive 2m/);
+    assert.match(rendered, /inactive 10m/);
     for (let width = 1; width <= 40; width++)
       assert.ok(widget.render(width).every((line) => visibleWidth(line) <= width));
     widget.setSnapshot({
@@ -5207,14 +5206,9 @@ test("ask, stale, and lost custom messages preserve attention semantics and iden
     renderAgentStaleMessage(stale, { expanded: true }, presentationTheme),
   );
   assert.match(expandedStale, /threshold: 10m/);
-  assert.match(expandedStale, /Streaming tool output does not reset progress/);
-  assert.match(expandedStale, /foreground:/);
-  assert.match(expandedStale, /npm test/);
-  assert.match(expandedStale, /recent activity:/);
-  assert.match(expandedStale, /42 passed/);
-  assert.match(expandedStale, /supplied diagnostic evidence first/i);
-  assert.match(expandedStale, /same-episode staleness is additional recovery evidence/);
-  assert.match(expandedStale, /Otherwise interrupt the current operation/);
+  assert.match(expandedStale, /not proof of a hang/);
+  assert.match(expandedStale, /Inspect or read the transcript if diagnosis is needed/);
+  assert.doesNotMatch(expandedStale, /npm test|42 passed|foreground:/);
   assert.match(expandedStale, /actions: inspect · transcript · steer · interrupt · close/);
   assert.match(expandedStale, /next reminder: ~5m/);
   assert.match(expandedStale, /session: session-id/);

@@ -321,24 +321,19 @@ test("Pi dispatches all session_start handlers before resources_discover", async
   }
 });
 
-test("batched health attention reaches one faux-provider request with startup fan-in", async (t) => {
+test("batched health attention reaches one faux-provider request with startup fan-in", async () => {
   setLeadEnvironment();
-  const sessionManager = SessionManager.inMemory(WORKSPACE);
-  const ownerSessionId = sessionManager.getSessionId();
   const { includeFanInMessage, registerRecipientFanIn } = await import("./recipient-fan-in.ts");
   const states = ["provider-health-one", "provider-health-two"].map((label) => {
-    const identity = { ...recoveryIdentity(label), piSessionId: randomUUID() };
-    const state = {
-      ...managedState(label, undefined, identity),
-      runId: randomUUID(),
-      ownerSessionId,
-    };
+    const identity = recoveryIdentity(label);
+    const state = managedState(label, undefined, identity);
+    state.ownerSessionId = LEAD_SESSION_ID;
     state.resultError = {
       code: "write_failure",
       message: `${label} result persistence failed`,
       requestId: randomUUID(),
       runId: state.runId,
-      ownerSessionId,
+      ownerSessionId: LEAD_SESSION_ID,
       workspaceId: WORKSPACE,
       agentLabel: label,
       paneId: identity.paneId,
@@ -353,7 +348,7 @@ test("batched health attention reaches one faux-provider request with startup fa
     return state;
   });
   const parent = managedState("provider-health-owner");
-  parent.ownerSessionId = ownerSessionId;
+  parent.ownerSessionId = LEAD_SESSION_ID;
   let health: ReturnType<typeof fakePi> | undefined;
 
   const requests: any[][] = [];
@@ -367,10 +362,8 @@ test("batched health attention reaches one faux-provider request with startup fa
   });
   modelRuntime.registerNativeProvider(faux.provider);
   const settingsManager = SettingsManager.inMemory();
-  let healthContext: ReturnType<typeof fakeContext> | undefined;
+  let healthScanStarted = false;
   let deliveries = 0;
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
   const resourceLoader = new DefaultResourceLoader({
     cwd: WORKSPACE,
     agentDir: testTmpRoot,
@@ -385,8 +378,6 @@ test("batched health attention reaches one faux-provider request with startup fa
         const sendToFakePi = health.pi.sendMessage.bind(health.pi);
         health.pi.sendMessage = (message, options) => {
           sendToFakePi(message, options);
-          // Pi can return from submission before a custom message enters the branch.
-          if (health!.sentMessageCalls.length <= states.length) return;
           api.sendMessage(
             message as Parameters<typeof api.sendMessage>[0],
             options as Parameters<typeof api.sendMessage>[1],
@@ -394,13 +385,13 @@ test("batched health attention reaches one faux-provider request with startup fa
           deliveries++;
         };
         registerExtension!(health.pi as never);
-        api.on("session_start", (_event, nativeContext) => {
-          healthContext = {
-            ...fakeContext(),
-            sessionManager: nativeContext.sessionManager,
-            signal: nativeContext.signal,
-            isIdle: () => nativeContext.isIdle(),
-          };
+        api.on("before_agent_start", async () => {
+          if (healthScanStarted) return;
+          healthScanStarted = true;
+          for (const handler of health!.events.get("session_start") ?? [])
+            await handler(undefined, fakeContext());
+          for (let attempt = 0; attempt < 100 && health!.sentMessageCalls.length < 2; attempt++)
+            await new Promise((resolve) => setImmediate(resolve));
         });
       },
       (api) => {
@@ -432,66 +423,21 @@ test("batched health attention reaches one faux-provider request with startup fa
     model: faux.getModel()!,
     settingsManager,
     resourceLoader,
-    sessionManager,
+    sessionManager: SessionManager.inMemory(WORKSPACE),
   });
   try {
-    await session.bindExtensions({ onError: (error) => assert.fail(JSON.stringify(error)) });
-    assert.ok(healthContext);
-    assert.equal(healthContext.sessionManager.getSessionId(), ownerSessionId);
-    for (const handler of health!.events.get("session_start") ?? [])
-      await handler(undefined, healthContext);
-    const waitForSubmissions = async (count: number) => {
-      for (let attempt = 0; attempt < 100 && health!.sentMessageCalls.length < count; attempt++)
-        await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(health!.sentMessageCalls.length, count);
-    };
-    await waitForSubmissions(2);
-    assert.equal(deliveries, 0);
-    const receipts = () =>
-      sessionManager
-        .getBranch()
-        .filter(
-          (entry) =>
-            entry.type === "custom_message" && entry.customType === "pi-herdsman-agent-attention",
-        );
-    assert.equal(receipts().length, 0);
-    now += 30_000;
-    for (const handler of health!.events.get("agent_settled") ?? [])
-      await handler({ type: "agent_settled", aborted: false }, healthContext);
-    await waitForSubmissions(4);
-    await session.waitForIdle();
+    await session.prompt("start");
+    assert.equal(health?.sentMessageCalls.length, 2);
     assert.equal(deliveries, 2);
     assert.deepEqual(
       health?.sentMessageCalls
         .filter(({ message }: any) => message.customType === "pi-herdsman-agent-attention")
         .map(({ options }: any) => options.triggerTurn),
-      [false, true, false, true],
+      [false, true],
     );
     for (let attempt = 0; attempt < 100 && requests.length === 0; attempt++)
       await new Promise((resolve) => setImmediate(resolve));
     assert.equal(requests.length, 1);
-    const nativeReceipts = receipts();
-    assert.equal(nativeReceipts.length, 2);
-    for (const { message } of health!.sentMessageCalls.slice(2) as {
-      message: { details: { attentionAttemptId: string } };
-    }[]) {
-      const persisted = nativeReceipts.find(
-        (entry) =>
-          entry.type === "custom_message" &&
-          (entry.details as { attentionAttemptId?: string } | undefined)?.attentionAttemptId ===
-            message.details.attentionAttemptId,
-      );
-      assert.deepEqual(
-        persisted && persisted.type === "custom_message" && persisted.details,
-        message.details,
-        "Pi preserved the exact attempted receipt details on the active branch",
-      );
-    }
-    now += 30_000;
-    for (const handler of health!.events.get("agent_settled") ?? [])
-      await handler({ type: "agent_settled", aborted: false }, healthContext);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(health?.sentMessageCalls.length, 4, "native branch receipts start cooldown");
     const providerInput = JSON.stringify(requests[0]);
     for (const state of states) {
       assert.match(providerInput, new RegExp(state.agentLabel));
@@ -1873,10 +1819,8 @@ test("managed interrupt continues the same assignment after abort settlement", a
 
     assert.ok(readAgentState(mailbox)?.pendingInterrupt?.settledAt);
     const replacement = agent.sentUserCalls[0]!.content;
-    const messageStart = (content: unknown) => {
-      for (const handler of agent.events.get("message_start") ?? [])
-        handler({ message: { role: "user", content } }, context);
-    };
+    const messageStart = (content: unknown) =>
+      agent.events.get("message_start")![0]({ message: { role: "user", content } }, context);
     messageStart(replacement);
     assert.ok(readAgentState(mailbox)?.pendingInterrupt);
     context.isIdle = () => false;
@@ -5298,80 +5242,41 @@ test("active state plus matching durable result repairs to completed", async () 
   agent.events.get("session_shutdown")?.[0]();
 });
 
-test("agent observes assistant progress and coalesces same-phase activity writes", async (t) => {
+test("agent registers native activity events and coalesces activity writes", async () => {
   const mailbox = setAgentEnvironment();
-  writeAgentState(mailbox, {
-    ...managedState("registered-agent", REQUEST_ID),
-    lastActivityAt: 1_000_000,
-    activityPhase: "assistant",
-  });
+  writeAgentState(mailbox, managedState("registered-agent", REQUEST_ID));
   const agent = fakePi();
   registerExtension!(agent.pi as never);
   const context = fakeAgentContext();
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let now = 2_000_000;
-  t.mock.method(Date, "now", () => now);
+  const realNow = Date.now;
+  Date.now = () => 2_000_000;
   await agent.events.get("session_start")![0](undefined, context);
-  assert.equal(readAgentState(mailbox)!.activityPhase, undefined, "restore is not stream evidence");
-  const message = { role: "assistant", content: [] };
-  const emit = async (event: string, value: unknown) => {
-    for (const handler of agent.events.get(event)!) await handler(value, context);
-  };
-  const delta = (value: string) =>
-    emit("message_update", {
-      message,
-      assistantMessageEvent: {
-        type: "toolcall_delta",
-        contentIndex: 0,
-        delta: value,
-        partial: message,
-      },
-    });
-  const release = claimProcessLock(assignmentLockPathForTest(mailbox));
-  try {
-    now += 1_000;
-    await emit("message_start", { message });
-    assert.equal(readAgentState(mailbox)!.activityPhase, undefined);
-  } finally {
-    release();
-  }
-  now += 1_000;
-  await delta('{"key":');
-  assert.equal(readAgentState(mailbox)!.activityPhase, "assistant");
-  assert.equal(readAgentState(mailbox)!.lastActivityAt, now, "a phase change bypasses coalescing");
-  now += 1_000;
-  await delta('"');
-  assert.equal(readAgentState(mailbox)!.lastActivityAt, now - 1_000);
-  now += 6_000;
-  await delta("");
-  assert.equal(readAgentState(mailbox)!.lastActivityAt, now - 7_000);
-  await delta("value");
-  assert.equal(readAgentState(mailbox)!.lastActivityAt, now);
+  for (const event of [
+    "turn_start",
+    "message_update",
+    "message_end",
+    "tool_execution_start",
+    "tool_execution_end",
+    "turn_end",
+  ])
+    assert.equal(agent.events.has(event), true, event);
   assert.equal(agent.events.has("tool_execution_update"), false);
-  const releasePhaseClear = claimProcessLock(assignmentLockPathForTest(mailbox));
-  try {
-    now += 1_000;
-    await emit("message_end", { message });
-    now += 1_000;
-    await emit("tool_execution_start", {});
-    assert.equal(readAgentState(mailbox)!.activityPhase, "assistant");
-    t.mock.timers.tick(250);
-    assert.equal(readAgentState(mailbox)!.activityPhase, "assistant");
-  } finally {
-    releasePhaseClear();
-  }
-  const toolStartedAt = now;
-  now += 500;
-  t.mock.timers.tick(250);
-  assert.equal(
-    readAgentState(mailbox)!.activityPhase,
-    undefined,
-    "a long-running tool need not emit another event to correct the durable phase",
-  );
-  assert.equal(readAgentState(mailbox)!.lastActivityAt, toolStartedAt);
-  now += 6_000;
-  await emit("tool_execution_end", {});
-  assert.equal(readAgentState(mailbox)!.lastActivityAt, now);
+  const before = readAgentState(mailbox)!.lastActivityAt!;
+  agent.events.get("message_update")![0]({}, context);
+  assert.equal(readAgentState(mailbox)!.lastActivityAt, before);
+  Date.now = () => 1_000_000;
+  agent.events.get("message_update")![0]({}, context);
+  assert.equal(readAgentState(mailbox)!.lastActivityAt, 1_000_000);
+  const afterMessage = readAgentState(mailbox)!.lastActivityAt;
+  agent.events.get("tool_execution_update")?.[0]({}, context);
+  assert.equal(readAgentState(mailbox)!.lastActivityAt, afterMessage);
+  Date.now = () => 1_006_000;
+  agent.events.get("tool_execution_start")![0]({}, context);
+  assert.equal(readAgentState(mailbox)!.lastActivityAt, 1_006_000);
+  Date.now = () => 1_012_000;
+  agent.events.get("tool_execution_end")![0]({}, context);
+  assert.equal(readAgentState(mailbox)!.lastActivityAt, 1_012_000);
+  Date.now = realNow;
   agent.events.get("session_shutdown")?.[0]();
 });
 

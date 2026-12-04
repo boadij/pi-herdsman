@@ -267,7 +267,6 @@ export interface StatusAgent {
   contextPercent?: number;
   stale?: boolean;
   inactiveMs?: number;
-  activityPhase?: "assistant";
   interruptRecovery?: InterruptRecovery;
   parentLabel?: string;
 }
@@ -634,7 +633,7 @@ export function buildStatusRows(
   return buildStatusTree(agents).map(({ agent, tree }) => {
     const inactivity =
       !agent.interruptRecovery && agent.stale && agent.inactiveMs !== undefined
-        ? `${agent.activityPhase === "assistant" ? "assistant inactive" : "inactive"} ${formatDuration(agent.inactiveMs)}`
+        ? `inactive ${formatDuration(agent.inactiveMs)}`
         : "";
     return {
       label: agent.label,
@@ -4579,8 +4578,6 @@ export function renderAgentStaleMessage(
       ? (message.details as Record<string, unknown>)
       : {};
   const label = value(details.agentLabel) || "agent";
-  const assistant = details.activityPhase === "assistant";
-  const progress = assistant ? "assistant response progress" : "execution progress";
   const duration =
     Number.isFinite(details.inactiveMs) && Number(details.inactiveMs) >= 0
       ? (formatElapsed(0, Number(details.inactiveMs)) ?? "unknown")
@@ -4598,10 +4595,10 @@ export function renderAgentStaleMessage(
       : undefined;
   const lines = options.expanded
     ? [
-        `${label} no qualifying ${progress}`,
+        `${label} no qualifying execution progress`,
         "",
         "state: working",
-        `${assistant ? "assistant inactive" : "inactive"}: ${duration}`,
+        `inactive: ${duration}`,
         ...(Number.isFinite(details.thresholdMs)
           ? [`threshold: ${formatElapsed(0, Number(details.thresholdMs)) ?? "unknown"}`]
           : []),
@@ -4610,29 +4607,16 @@ export function renderAgentStaleMessage(
         ...(value(details.requestId) ? [`request: ${value(details.requestId)}`] : []),
         ...(value(details.piSessionId) ? [`session: ${value(details.piSessionId)}`] : []),
         ...(value(details.paneId) ? [`pane: ${value(details.paneId)}`] : []),
-        ...inspectEvidence(details, true, theme),
         "",
-        "Streaming tool output does not reset progress.",
         "This advisory is not proof of a hang.",
-        "Use supplied diagnostic evidence first.",
-        "If evidence is absent or insufficient, perform at most one bounded transcript or inspect read before passive waiting.",
-        "Repeated same-episode staleness is additional recovery evidence: no qualifying execution boundary has occurred.",
-        "A steer queued during an unchanged stale episode cannot have taken effect yet.",
-        "Do not repeat a diagnostic read solely because the same stale episode was reminded again.",
-        "Continue waiting only while existing evidence positively supports a legitimate long-running operation.",
-        "Otherwise interrupt the current operation and continue the same assignment.",
+        "Inspect or read the transcript if diagnosis is needed; do not repeat reads solely because the advisory recurs.",
         "Steer queues a cooperative correction; it does not preempt the current operation.",
         "Interrupt only when the current operation must be abandoned; it supersedes earlier steering Pi has not yet delivered and continues the same assignment.",
         "Close only when abandoning the assignment is intended.",
       ]
     : [
-        statusLine(
-          theme,
-          "warning",
-          "!",
-          `${label} ${assistant ? "assistant inactive" : "inactive"} · ${duration}`,
-        ),
-        `  working · no qualifying ${progress} is not proof of a hang`,
+        statusLine(theme, "warning", "!", `${label} inactive · ${duration}`),
+        "  working · no qualifying execution progress is not proof of a hang",
       ];
   return renderMessageBox(new WidthSafeText(lines.join("\n"), 0, 0), theme, options.outputPad ?? 0);
 }

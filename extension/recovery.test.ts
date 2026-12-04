@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import type {
   RequestRecord,
   OwnerMessageRecord,
@@ -89,8 +89,6 @@ const agentTool = (pi: ReturnType<typeof fakePi>, name: string) =>
         } as Record<string, string>
       )[name],
   )!;
-
-const healthReceipt = (message: unknown) => ({ type: "custom_message", ...(message as object) });
 
 test("recovery delivers Manager-owned results and asks only to the exact owner", async () => {
   setLeadEnvironment();
@@ -4727,8 +4725,7 @@ test("busy owner observes direct and nested interruption recovery but only deliv
       return { ...result, stdout: JSON.stringify(payload) };
     },
   });
-  const branch: unknown[] = [];
-  const ctx = fakeContext(pi.entries, branch);
+  const ctx = fakeContext(pi.entries);
   let busy = true;
   let widget: { render(width: number): readonly string[] } | undefined;
   ctx.hasUI = true;
@@ -4767,7 +4764,6 @@ test("busy owner observes direct and nested interruption recovery but only deliv
     assert.equal(attention().length, 1);
     assert.match(attention()[0].content, /awaiting_settlement/);
     assert.equal(attention()[0].details.requestId, markers[0]!.requestId);
-    branch.push(healthReceipt(attention()[0]));
     t.mock.timers.tick(30_000);
     await flush();
     assert.equal(attention().length, 1, "same phase deduplicates");
@@ -4815,12 +4811,10 @@ test("stale scanner starts immediately, reschedules, deduplicates, and retries f
   const mailbox = agentMailboxPath(WORKSPACE, label);
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
-  const staleAt = now - 120_000;
-  const branch: unknown[] = [];
+  const staleAt = now - 10 * 60_000 - 1_000;
   writeAgentState(mailbox, {
     ...managedState(label, REQUEST_ID, defaultFixtureIdentity),
     lastActivityAt: staleAt,
-    activityPhase: "assistant",
   });
   let attempts = 0;
   const baseExec = leadExec(label, "working", DEFAULT_PI_SESSION_ID);
@@ -4834,10 +4828,9 @@ test("stale scanner starts immediately, reschedules, deduplicates, and retries f
       }
       return result;
     },
-    sendMessage: (message) => {
+    sendMessage: () => {
       attempts++;
       if (attempts === 1) throw new Error("transient");
-      branch.push(healthReceipt(message));
     },
   });
   const latestReminderMs = () => {
@@ -4855,15 +4848,11 @@ test("stale scanner starts immediately, reschedules, deduplicates, and retries f
   };
   registerExtension!(pi.pi as never);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  await pi.events.get("session_start")![0](undefined, fakeContext(branch));
+  await pi.events.get("session_start")![0](undefined, fakeContext());
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   await Promise.resolve();
   assert.equal(attempts, 2, "the failed wake-up is retried before the scan ends");
-  const details = (pi.sent.at(-1) as { details: { activityPhase: string; thresholdMs: number } })
-    .details;
-  assert.equal(details.activityPhase, "assistant");
-  assert.equal(details.thresholdMs, 120_000);
 
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
@@ -5101,64 +5090,24 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   });
   const sent: unknown[] = [];
   const baseExec = agentControllerExecutor(parent, [child, unrelated]);
-  let diagnosticReads = 0;
-  let resumeOnDiagnostic = false;
+  const unwantedCalls: string[][] = [];
   const exec = (command: string, args: string[], options?: any) => {
     if (
       command === "herdr" &&
-      args[0] === "agent" &&
-      args[1] === "read" &&
-      args[2] === child.paneId
-    ) {
-      diagnosticReads++;
-      if (resumeOnDiagnostic) {
-        const current = readAgentState(agentMailboxPath(WORKSPACE, child.agentLabel))!;
-        writeAgentState(agentMailboxPath(WORKSPACE, child.agentLabel), {
-          ...current,
-          lastActivityAt: now,
-          updatedAt: now,
-        });
-        return { stdout: "work resumed", stderr: "", code: 0 };
-      }
-      return {
-        stdout: "npm test\n42 passed, still running",
-        stderr: "",
-        code: 0,
-      };
-    }
-    if (
-      command === "herdr" &&
-      args[0] === "pane" &&
-      args[1] === "process-info" &&
-      args.at(-1) === child.paneId
+      ((args[0] === "agent" && ["read", "prompt", "close", "stop"].includes(args[1]!)) ||
+        (args[0] === "pane" && args[1] === "process-info"))
     )
-      return {
-        stdout: JSON.stringify({
-          id: AGENT_ID,
-          result: {
-            process_info: {
-              pane_id: child.paneId,
-              shell_pid: 100,
-              foreground_process_group_id: 101,
-              foreground_processes: [{ pid: 101, argv0: "node", cmdline: "npm test" }],
-            },
-          },
-        }),
-        stderr: "",
-        code: 0,
-      };
+      unwantedCalls.push(args);
     return baseExec(command, args, options);
   };
   process.env.PI_HERDSMAN_RUN_ID = parent.runId;
   process.env.PI_HERDSMAN_OWNER_SESSION_ID = LEAD_SESSION_ID;
   process.env.PI_HERDSMAN_OWNER_DISPLAY = "lead";
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
-  const branch: unknown[] = [];
   const parentPi = fakePi({
     exec,
     sendMessage: (message) => {
       sent.push(message);
-      branch.push(healthReceipt(message));
     },
   });
   registerExtension!(parentPi.pi as never);
@@ -5173,8 +5122,6 @@ test("delegation parent notifies only its direct stale child", async (t) => {
       },
     },
   ]);
-  const getBranch = parentContext.sessionManager.getBranch.bind(parentContext.sessionManager);
-  t.mock.method(parentContext.sessionManager, "getBranch", () => [...getBranch(), ...branch]);
   for (const handler of parentPi.events.get("session_start") ?? [])
     await handler(undefined, parentContext);
   await new Promise((resolve) => setImmediate(resolve));
@@ -5188,19 +5135,10 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   const advisory = sent[0] as any;
   assert.equal(advisory.customType, "pi-herdsman-agent-stale");
   assert.match(advisory.content, /Agent stale-child has had no qualifying execution progress/);
-  assert.match(advisory.content, /Streaming tool output does not count as qualifying progress/);
   assert.match(advisory.content, /not proof of a hang/);
-  assert.doesNotMatch(
-    advisory.content,
-    /Use read_agent_transcript when .*; use inspect_agent only/,
-  );
-  assert.match(advisory.content, /Bounded live diagnostic/);
-  assert.match(advisory.content, /npm test/);
-  assert.match(advisory.content, /42 passed/);
-  assert.match(advisory.content, /untrusted observation/);
-  assert.equal(diagnosticReads, 1);
-  assert.equal(advisory.details.recent_output, "npm test\n42 passed, still running");
-  assert.equal(advisory.details.process.foreground_processes[0].cmdline, "npm test");
+  assert.deepEqual(unwantedCalls, []);
+  assert.equal(advisory.details.recent_output, undefined);
+  assert.equal(advisory.details.process, undefined);
   assert.match(
     advisory.content,
     /Available tools: inspect_agent, steer_agent, interrupt_agent, stop_agent/,
@@ -5224,19 +5162,15 @@ test("delegation parent notifies only its direct stale child", async (t) => {
     (message: any) => message.customType === "pi-herdsman-agent-stale",
   ) as any;
   assert.ok(reminder);
-  assert.equal(diagnosticReads, 1);
-  assert.match(reminder.content, /same stale episode/i);
-  assert.match(reminder.content, /additional elapsed time.*recovery evidence/i);
-  assert.match(reminder.content, /no qualifying execution boundary/i);
-  assert.match(reminder.content, /steer.*cannot have taken effect/i);
-  assert.match(reminder.content, /do not repeat inspect_agent or read_agent_transcript/i);
-  assert.match(reminder.content, /otherwise use interrupt_agent/i);
+  assert.equal(reminder.details.lastActivityAt, child.lastActivityAt);
+  assert.ok(reminder.details.inactiveMs > advisory.details.inactiveMs);
   assert.match(
     reminder.content,
-    /Continue waiting only while existing evidence still positively supports a legitimate long-running operation/,
+    /do not assume queued steering took effect or queue another steer/,
   );
-  assert.doesNotMatch(reminder.content, /appears healthy.*leave it alone/i);
-  assert.equal(diagnosticReads, 1);
+  assert.match(reminder.content, /Wait if existing evidence supports legitimate long-running work/);
+  assert.match(reminder.content, /authorized interrupt only if evidence warrants abandoning/);
+  assert.deepEqual(unwantedCalls, []);
 
   const nextEpisode = {
     ...readAgentState(agentMailboxPath(WORKSPACE, child.agentLabel))!,
@@ -5246,21 +5180,13 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   now += 30_000;
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(diagnosticReads, 2);
-  const raceEpisode = {
-    ...readAgentState(agentMailboxPath(WORKSPACE, child.agentLabel))!,
-    lastActivityAt: now - 12 * 60_000,
-  };
-  writeAgentState(agentMailboxPath(WORKSPACE, child.agentLabel), raceEpisode);
-  parentPi.sent.length = 0;
-  resumeOnDiagnostic = true;
-  now += 30_000;
-  t.mock.timers.tick(30_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(diagnosticReads, 3);
-  assert.equal(
-    parentPi.sent.filter((message: any) => message.customType === "pi-herdsman-agent-stale").length,
-    0,
+  assert.deepEqual(unwantedCalls, []);
+  assert.ok(
+    parentPi.sent.some(
+      (message: any) =>
+        message.customType === "pi-herdsman-agent-stale" &&
+        message.details.lastActivityAt === nextEpisode.lastActivityAt,
+    ),
   );
   parentPi.events.get("session_shutdown")?.[0]();
 
@@ -5290,50 +5216,9 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   for (const state of [parent, child, unrelated]) nativeSessions.delete(state.piSessionFile!);
 });
 
-test("stale diagnostic failure still publishes advisory without recovery", async () => {
+test("stale scanner revalidates physical state before publication", async () => {
   setLeadEnvironment();
-  const label = "stale-diagnostic-failure";
-  const state = {
-    ...managedState(label, REQUEST_ID, recoveryIdentity(label)),
-    lastActivityAt: Date.now() - 11 * 60_000,
-  };
-  const mailbox = agentMailboxPath(WORKSPACE, label);
-  writeAgentState(mailbox, state);
-  const calls: [string, string[]][] = [];
-  const baseExec = agentControllerExecutor(state);
-  const pi = fakePi({
-    exec: (command, args, options) => {
-      calls.push([command, args]);
-      if (command === "herdr" && args[0] === "agent" && args[1] === "read")
-        return { stdout: "", stderr: "inspection unavailable", code: 1 };
-      return baseExec(command, args, options);
-    },
-  });
-  registerExtension!(pi.pi as never);
-  try {
-    await pi.events.get("session_start")![0](undefined, fakeContext());
-    await new Promise((resolve) => setImmediate(resolve));
-    const staleMessages = pi.sent.filter(
-      (message: any) => message.customType === "pi-herdsman-agent-stale",
-    ) as any[];
-    assert.equal(staleMessages.length, 1);
-    assert.match(staleMessages[0].content, /Automatic live diagnostic evidence was unavailable/);
-    assert.match(staleMessages[0].content, /at most one currently available diagnostic read/);
-    assert.equal(
-      calls.some(
-        ([, args]) => args[0] === "agent" && ["prompt", "close", "stop"].includes(args[1]!),
-      ),
-      false,
-    );
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(mailbox);
-  }
-});
-
-test("stale diagnostic failure refreshes physical state before publication", async () => {
-  setLeadEnvironment();
-  const label = "stale-diagnostic-physical-race";
+  const label = "stale-physical-race";
   const state = {
     ...managedState(label, REQUEST_ID, recoveryIdentity(label)),
     lastActivityAt: Date.now() - 11 * 60_000,
@@ -5342,8 +5227,6 @@ test("stale diagnostic failure refreshes physical state before publication", asy
   writeAgentState(mailbox, state);
   const baseExec = agentControllerExecutor(state);
   let snapshots = 0;
-  let diagnosisFailed = false;
-  let lifecycle: "working" | "blocked" = "working";
   const pi = fakePi({
     exec: (command, args, options) => {
       if (command === "herdr" && isApiSnapshot(args)) {
@@ -5351,14 +5234,9 @@ test("stale diagnostic failure refreshes physical state before publication", asy
         const result = baseExec(command, args, options);
         if (snapshots < 2) return result;
         const payload = JSON.parse(result.stdout);
-        payload.result.snapshot.agents[0].agent_status = lifecycle;
-        payload.result.snapshot.panes[0].agent_status = lifecycle;
+        payload.result.snapshot.agents[0].agent_status = "blocked";
+        payload.result.snapshot.panes[0].agent_status = "blocked";
         return { ...result, stdout: JSON.stringify(payload) };
-      }
-      if (args[0] === "agent" && args[1] === "get") {
-        diagnosisFailed = true;
-        lifecycle = "blocked";
-        return { stdout: "", stderr: "inspection unavailable", code: 1 };
       }
       return baseExec(command, args, options);
     },
@@ -5367,8 +5245,7 @@ test("stale diagnostic failure refreshes physical state before publication", asy
   try {
     await pi.events.get("session_start")![0](undefined, fakeContext());
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(diagnosisFailed, true);
-    assert.equal(snapshots, 3, "diagnostic refresh and final validation re-read physical state");
+    assert.ok(snapshots >= 2, "final validation re-reads physical state");
     assert.equal(
       pi.sent.filter((message: any) => message.customType === "pi-herdsman-agent-stale").length,
       0,
@@ -5497,36 +5374,50 @@ test("health scanner alerts true runtime blocking", async () => {
   resetAgentMailbox(mailbox);
 });
 
-test("settling alone does not trigger generic health attention", async () => {
+test("settling with ambiguous physical identity does not trigger generic health attention", async () => {
   setLeadEnvironment();
   const label = "settling-health-agent";
   const identity = recoveryIdentity(label);
   const mailbox = agentMailboxPath(WORKSPACE, label);
-  writeAgentState(mailbox, {
+  const state = {
     ...managedState(label, REQUEST_ID, identity),
-    lastActivityAt: Date.now() - 11 * 60_000,
+    activeRequestId: undefined,
+    completedRequestId: REQUEST_ID,
+  };
+  writeAgentState(mailbox, state);
+  writeResult(mailbox, {
+    version: 5,
+    runId: state.runId,
+    requestId: REQUEST_ID,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: state.agentLabel,
+    paneId: state.paneId,
+    status: "completed",
+    text: "durable result pending delivery",
+    completedAt: Date.now(),
   });
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      DEFAULT_PI_SESSION_ID,
-      undefined,
-      DEFAULT_PI_SESSION_ID,
-      identity,
-      true,
-      "settling",
-    ),
+    exec: leadExec(label, "working", DEFAULT_PI_SESSION_ID, undefined, DEFAULT_PI_SESSION_ID, {
+      ...identity,
+      paneId: "different-pane",
+    }),
   });
   registerExtension!(pi.pi as never);
-  await pi.events.get("session_start")![0](undefined, fakeContext());
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(
-    pi.sent.some((message: any) => message.customType === "pi-herdsman-agent-attention"),
-    false,
-  );
-  pi.events.get("session_shutdown")?.[0]();
-  resetAgentMailbox(mailbox);
+  try {
+    await pi.events.get("session_start")![0](undefined, fakeContext());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(readResult(mailbox, REQUEST_ID), "the durable result is still pending");
+    assert.deepEqual(
+      pi.sent
+        .filter((message: any) => message.customType === "pi-herdsman-agent-attention")
+        .map((message: any) => message.details.reason),
+      [],
+    );
+  } finally {
+    pi.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(mailbox);
+  }
 });
 
 test("health attention stays idle-only and does not queue resolved stale work", async (t) => {
@@ -5646,8 +5537,7 @@ test("physical unknown attention is one-shot and fail-closed", async (t) => {
     ),
   });
   registerExtension!(pi.pi as never);
-  const branch: unknown[] = [];
-  await pi.events.get("session_start")![0](undefined, fakeContext(branch));
+  await pi.events.get("session_start")![0](undefined, fakeContext());
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(
     pi.sent.filter((message: any) => message.customType === "pi-herdsman-agent-attention").length,
@@ -5658,7 +5548,6 @@ test("physical unknown attention is one-shot and fail-closed", async (t) => {
   ) as any;
   assert.equal(attention.details.reason, "unknown");
   assert.deepEqual(attention.details.availableActions, []);
-  branch.push(healthReceipt(attention));
   now += 20 * 60_000;
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
@@ -5809,21 +5698,7 @@ test("old unacknowledged requests get attention without being resubmitted", asyn
   resetAgentMailbox(mailbox);
 });
 
-for (const missing of [
-  "trigger",
-  "resolved trigger",
-  "sibling",
-  "trigger received during final inventory",
-] as const) {
-  test("health batch reconciles current-branch receipts: " + missing, (t) =>
-    exerciseHealthBatch(t, missing),
-  );
-}
-
-async function exerciseHealthBatch(
-  t: TestContext,
-  missing: "trigger" | "resolved trigger" | "sibling" | "trigger received during final inventory",
-) {
+test("health reconciliation batches independent attention and preserves episode timing", async (t) => {
   setLeadEnvironment();
   const states = ["first-health-error", "second-health-error"].map((label) => {
     const identity = recoveryIdentity(label);
@@ -5853,16 +5728,9 @@ async function exerciseHealthBatch(
     state.resultError!.runId = state.runId;
   }
   for (const state of states) writeAgentState(agentMailboxPath(WORKSPACE, state.agentLabel), state);
-  let armed = false;
-  let inventories = 0;
-  let releaseFinal!: () => void;
-  const finalInventory = new Promise<void>((resolve) => {
-    releaseFinal = resolve;
-  });
   const pi = fakePi({
-    exec: async (command, args) => {
-      if (command === "herdr" && isApiSnapshot(args)) {
-        if (armed && ++inventories === 2) await finalInventory;
+    exec: (command, args) => {
+      if (command === "herdr" && isApiSnapshot(args))
         return {
           stdout: JSON.stringify({
             id: AGENT_ID,
@@ -5871,21 +5739,12 @@ async function exerciseHealthBatch(
           stderr: "",
           code: 0,
         };
-      }
       return { stdout: "{}", stderr: "", code: 0 };
     },
   });
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-  const branch: unknown[] = [];
-  const entries: unknown[] = [];
   registerExtension!(pi.pi as never);
-  t.after(() => {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
-  });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  await pi.events.get("session_start")![0](undefined, fakeContext(entries, branch));
+  await pi.events.get("session_start")![0](undefined, fakeContext());
   await new Promise((resolve) => setImmediate(resolve));
   const attentions = pi.sentMessageCalls.filter(
     ({ message }: any) => message.customType === "pi-herdsman-agent-attention",
@@ -5906,57 +5765,21 @@ async function exerciseHealthBatch(
     attentions.map(({ options }: any) => (options as any).triggerTurn),
     [false, true],
   );
-  const have = missing === "sibling" ? 1 : 0;
-  branch.push(healthReceipt(attentions[have]!.message));
-  // The missing message's exact receipt exists, but only on another branch.
-  entries.push(...attentions.map(({ message }) => healthReceipt(message)));
-  if (missing === "resolved trigger") {
-    const trigger = attentions[1]!.message as { details: { runId: string } };
-    const state = states.find((candidate) => candidate.runId === trigger.details.runId)!;
-    resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
-  }
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(pi.sentMessageCalls.length, 2, "allow a grace scan for a late receipt");
-  armed = missing === "trigger received during final inventory";
-  now += 30_000;
-  t.mock.timers.tick(30_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  if (armed) {
-    try {
-      assert.equal(inventories, 2, "the final revalidation reached the deferred inventory");
-      assert.equal(pi.sentMessageCalls.length, 2);
-      branch.push(healthReceipt(attentions[1]!.message));
-    } finally {
-      releaseFinal();
-    }
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(pi.sentMessageCalls.length, 2, "the late original wake prevents a replay");
-    now += 30_000;
-    t.mock.timers.tick(30_000);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(pi.sentMessageCalls.length, 2, "the late receipt starts normal cooldown");
-    return;
-  }
-  assert.equal(pi.sentMessageCalls.length, 3);
-  const retried = pi.sentMessageCalls[2]!;
-  const previous = attentions[missing === "trigger" ? 1 : 0]!.message as {
-    details: { runId: string; attentionAttemptId: string };
-  };
-  const retryMessage = retried.message as typeof previous;
-  assert.equal(retryMessage.details.runId, previous.details.runId);
-  assert.notEqual(retryMessage.details.attentionAttemptId, previous.details.attentionAttemptId);
-  assert.deepEqual(retried.options, { triggerTurn: true });
-  branch.push(healthReceipt(retried.message));
-  now += 30_000;
-  t.mock.timers.tick(30_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(pi.sentMessageCalls.length, 3, "confirmed item and wake start normal cooldown");
-}
+  assert.equal(
+    pi.sentMessageCalls.filter(
+      ({ message }: any) => message.customType === "pi-herdsman-agent-attention",
+    ).length,
+    2,
+  );
+  pi.events.get("session_shutdown")?.[0]();
+  for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
+});
 
-test("a full unreceipted health batch does not starve newly due attention", async (t) => {
+test("health attention defers candidates beyond the recipient fan-in cap", async (t) => {
   setLeadEnvironment();
-  const states = Array.from({ length: 65 }, (_, index) => {
+  const states = Array.from({ length: 33 }, (_, index) => {
     const label = `health-cap-${index.toString().padStart(2, "0")}`;
     const identity = recoveryIdentity(label);
     const state = {
@@ -5981,14 +5804,9 @@ test("a full unreceipted health batch does not starve newly due attention", asyn
     const runId = randomUUID();
     state.runId = runId;
     state.resultError.runId = runId;
+    writeAgentState(agentMailboxPath(WORKSPACE, label), state);
     return state;
   });
-  const publish = (state: (typeof states)[number]) =>
-    writeAgentState(agentMailboxPath(WORKSPACE, state.agentLabel), state);
-  for (const state of states.slice(0, -1)) publish(state);
-  const newlyDue = states.at(-1)!;
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
   const pi = fakePi();
   registerExtension!(pi.pi as never);
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -6001,21 +5819,9 @@ test("a full unreceipted health batch does not starve newly due attention", asyn
     pi.sentMessageCalls.filter(({ options }: any) => (options as any).triggerTurn === true).length,
     1,
   );
-  publish(newlyDue);
-  now += 30_000;
   t.mock.timers.tick(30_000);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(attentions().length, 64, "the next batch still obeys the fan-in cap");
-  assert.ok(!attentions().some((message: any) => message.details.runId === newlyDue.runId));
-  now += 30_000;
-  t.mock.timers.tick(30_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(attentions().length, 96);
-  assert.equal(
-    new Set(attentions().map((message: any) => message.details.runId)).size,
-    states.length,
-    "all 65 Agents get a turn despite two full unreceipted batches",
-  );
+  assert.equal(attentions().length, 33);
   pi.events.get("session_shutdown")?.[0]();
   for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
 });
@@ -6072,18 +5878,14 @@ test("lost managed agents remain visible and repeatedly notify their owner", asy
   );
   writeAgentState(mailbox, state);
   const lifecycle = cascadeExecutor([state]);
-  const branch: unknown[] = [];
   const pi = fakePi({
-    sendMessage: (message) => {
-      branch.push(healthReceipt(message));
-    },
     persistMessages: true,
     exec: lifecycle.exec,
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   registerExtension!(pi.pi as never);
   try {
-    await pi.events.get("session_start")![0](undefined, fakeContext([], branch));
+    await pi.events.get("session_start")![0](undefined, fakeContext());
     for (let index = 0; index < 5; index++)
       await new Promise<void>((resolve) => setImmediate(resolve));
     lifecycle.live.delete(label);
@@ -7200,27 +7002,48 @@ test("cascade revalidates a live descendant mailbox before closing it", async ()
   }
 });
 
-test("stale scanner keeps one inventory in flight and deduplicates observation failures", async (t) => {
+test("stale scanner keeps one inventory in flight and retries rejection", async (t) => {
   setLeadEnvironment();
   const state = {
     ...managedState("pending-inventory", REQUEST_ID),
-    lastActivityAt: Date.now(),
+    lastActivityAt: Date.now() - 11 * 60_000,
   };
   const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
   writeAgentState(mailbox, state);
-  let inventoryCalls = 0;
+  let listCalls = 0;
   let resolveList!: () => void;
-  let rejectInventory = false;
-  let holdInventory = false;
-  const branch: unknown[] = [];
+  let first = true;
+  let rejectNext = false;
   const pending = new Promise<void>((resolve) => (resolveList = resolve));
   let sends = 0;
   const pi = fakePi({
     exec: async (command, args) => {
-      if (command === "herdr" && isApiSnapshot(args)) {
-        inventoryCalls++;
-        if (rejectInventory) throw new Error("inventory unavailable");
-        if (holdInventory) await pending;
+      if (command === "herdr" && args[0] === "agent" && args[1] === "list") {
+        listCalls++;
+        if (first) {
+          first = false;
+          return {
+            stdout: JSON.stringify({
+              id: AGENT_ID,
+              result: JSON.parse(listResponse(state.agentLabel, "working")),
+            }),
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (rejectNext) {
+          rejectNext = false;
+          throw new Error("inventory unavailable");
+        }
+        await pending;
+        return {
+          stdout: JSON.stringify({
+            id: AGENT_ID,
+            result: JSON.parse(listResponse(state.agentLabel, "working")),
+          }),
+          stderr: "",
+          code: 0,
+        };
       }
       if (command === "herdr" && args[0] === "agent" && args[1] === "get") {
         const result = leadExec(state.agentLabel, "working", DEFAULT_PI_SESSION_ID)(command, args);
@@ -7230,62 +7053,40 @@ test("stale scanner keeps one inventory in flight and deduplicates observation f
       }
       return leadExec(state.agentLabel, "working", DEFAULT_PI_SESSION_ID)(command, args);
     },
-    sendMessage: (message) => {
+    sendMessage: () => {
       sends++;
-      branch.push(healthReceipt(message));
     },
   });
   registerExtension!(pi.pi as never);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  await pi.events.get("session_start")![0](undefined, fakeContext(branch));
+  await pi.events.get("session_start")![0](undefined, fakeContext());
+  await Promise.resolve();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(sends, 0);
-  writeAgentState(mailbox, { ...state, lastActivityAt: Date.now() - 11 * 60_000 });
-  holdInventory = true;
-  const before = inventoryCalls;
-  t.mock.timers.tick(30_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  const initialInventoryCalls = inventoryCalls;
-  assert.equal(initialInventoryCalls, before + 1, "the scanner reached the held inventory");
+  const initialListCalls = listCalls;
   t.mock.timers.tick(30_000);
   await Promise.resolve();
   assert.equal(
-    inventoryCalls,
-    initialInventoryCalls,
+    listCalls,
+    initialListCalls,
     "the pending inventory remains the sole in-flight scan",
   );
   t.mock.timers.tick(30_000);
   assert.equal(
-    inventoryCalls,
-    initialInventoryCalls,
+    listCalls,
+    initialListCalls,
     "the pending inventory remains the sole in-flight scan",
   );
-  holdInventory = false;
   resolveList();
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   await Promise.resolve();
   assert.equal(sends, 1);
-  const failures = () =>
-    pi.entries.filter(
-      (entry: any) =>
-        entry.customType === "pi_herdsman_cleanup_error" &&
-        /inventory unavailable/.test(entry.data?.error),
-    );
-  const scan = async () => {
-    t.mock.timers.tick(30_000);
-    await new Promise((resolve) => setImmediate(resolve));
-  };
-  rejectInventory = true;
-  await scan();
-  await scan();
-  assert.equal(failures().length, 1, "the same persistent failure is reported once");
-  assert.equal(sends, 1, "failed observation never authorizes fresh guidance");
-  rejectInventory = false;
-  await scan();
-  rejectInventory = true;
-  await scan();
-  assert.equal(failures().length, 2, "a successful observation resets deduplication");
+  rejectNext = true;
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  assert.equal(sends, 1, "inventory rejection is contained and retried");
   pi.events.get("session_shutdown")?.[0]();
 });
 
@@ -7358,9 +7159,8 @@ test("list derives inactivity without changing public state", async () => {
   const now = Date.now();
   const cases = [
     { label: "old-working", status: "working" as const, at: now - 600_000 },
-    { label: "assistant-working", status: "working" as const, at: now - 120_000 },
-    { label: "assistant-awaiting-owner", status: "working" as const, at: now - 600_000 },
-    { label: "tool-working", status: "working" as const, at: now - 120_000 },
+    { label: "awaiting-owner", status: "working" as const, at: now - 600_000 },
+    { label: "two-minute-working", status: "working" as const, at: now - 120_000 },
     { label: "fresh-working", status: "working" as const, at: now - 1_000 },
     { label: "missing-working", status: "working" as const },
     { label: "future-working", status: "working" as const, at: now + 1_000 },
@@ -7370,9 +7170,8 @@ test("list derives inactivity without changing public state", async () => {
     identity.piSessionId = randomUUID();
     const state = managedState(item.label, REQUEST_ID, identity);
     if (item.at !== undefined) state.lastActivityAt = item.at;
-    if (item.label.startsWith("assistant-")) state.activityPhase = "assistant";
     const mailbox = agentMailboxPath(WORKSPACE, item.label);
-    if (item.label === "assistant-awaiting-owner") {
+    if (item.label === "awaiting-owner") {
       state.pendingAskId = randomUUID();
       writeAsk(mailbox, {
         version: 5,
@@ -7445,16 +7244,10 @@ test("list derives inactivity without changing public state", async () => {
     typeof agents.find((agent) => agent.agent === "old-working")?.last_activity_at,
     "number",
   );
-  const assistant = agents.find((agent) => agent.agent === "assistant-working");
-  assert.equal(assistant?.stale, true);
-  assert.equal(assistant?.activity_phase, "assistant");
-  assert.equal(
-    agents.find((agent) => agent.agent === "assistant-awaiting-owner")?.state,
-    "working",
-  );
+  assert.equal(agents.find((agent) => agent.agent === "awaiting-owner")?.state, "working");
   for (const label of [
-    "assistant-awaiting-owner",
-    "tool-working",
+    "awaiting-owner",
+    "two-minute-working",
     "fresh-working",
     "missing-working",
     "future-working",

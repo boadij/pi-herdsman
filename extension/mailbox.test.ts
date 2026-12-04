@@ -822,27 +822,24 @@ test("rejects malformed state records", () => {
     writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, lastActivityAt: value }));
     assert.throws(() => readAgentState(path), /lastActivityAt/);
   }
-  for (const observation of [
-    { activityPhase: "tool", activeRequestId: state.runId, lastActivityAt: 1 },
-    { activityPhase: "assistant", activeRequestId: state.runId },
-    { activityPhase: "assistant", lastActivityAt: 1 },
-  ]) {
-    writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, ...observation }));
-    assert.throws(() => readAgentState(path), /activityPhase/);
-  }
-  writeAgentState(path, {
-    ...state,
-    activeRequestId: state.runId,
-    activityPhase: "assistant",
-    lastActivityAt: 1,
-  });
-  assert.equal(readAgentState(path)?.activityPhase, "assistant");
   for (const value of ["", "   ", 1, null]) {
     writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, agentDefinition: value }));
     assert.throws(() => readAgentState(path), /agentDefinition/);
   }
   writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, workerLabel: "legacy" }));
   assert.throws(() => readAgentState(path), /Unknown mailbox field/);
+});
+test("rejects obsolete activity metadata without changing retained mailbox evidence", (t) => {
+  const path = mkdtempSync(join(tmpdir(), "herdsman-activity-transition-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const statePath = join(path, "state.json");
+  const current = { ...state, lastActivityAt: 12 };
+  writeAgentState(path, current);
+  assert.deepEqual(readAgentState(path), current);
+  const previous = JSON.stringify({ ...current, activityPhase: "assistant" });
+  writeFileSync(statePath, previous);
+  assert.throws(() => readAgentState(path), /Unknown mailbox field/);
+  assert.equal(readFileSync(statePath, "utf8"), previous);
 });
 test("waits on the exact state path and resolves after an update", async () => {
   const path = mkdtempSync(join(tmpdir(), "pi-herdsman-mailbox-test-"));
@@ -1085,7 +1082,7 @@ test("retained interrupts are skipped after ACK changes but still count as physi
   const active: ManagedAgentState = {
     ...state,
     activeRequestId,
-    lastAck: { requestId: randomUUID(), accepted: false, acknowledgedAt: 3 },
+    lastAck: { requestId: randomUUID(), accepted: false, code: "busy", acknowledgedAt: 3 },
     pendingInterrupt: {
       requestId: request.requestId,
       assignmentRequestId: activeRequestId,
@@ -1093,7 +1090,9 @@ test("retained interrupts are skipped after ACK changes but still count as physi
     },
   };
   writeRequest(path, request);
-  assert.equal(unacknowledgedRequestExists(path, active), false);
+  writeAgentState(path, active);
+  const reloaded = readAgentState(path)!;
+  assert.equal(unacknowledgedRequestExists(path, reloaded), false);
   assert.deepEqual(readUnacknowledgedRequest(path), request);
   const newer = { ...request, kind: "steer" as const, requestId: randomUUID() };
   writeRequest(path, newer);
