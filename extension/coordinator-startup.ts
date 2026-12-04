@@ -5,6 +5,7 @@ import {
   parseStartupModelExpectation,
   type inheritedStartupModelExpectation,
 } from "./agent-model-overrides.ts";
+import { isRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import { coordinatorLaunchPaneAbsent, type NativeStartupObservation } from "./herdr.ts";
 import {
   coordinatorAdmissionClaimIsCurrent,
@@ -24,13 +25,13 @@ export const COORDINATOR_LAUNCH_FLAG = "herdsman-launch";
 
 export class CoordinatorStartupError extends Error {}
 
-export type CoordinatorLaunch =
-  | { launchId: string; configuration: string }
+export type CoordinatorLaunch = { launchId: string; build: RuntimeBuild } & (
+  | { configuration: string }
   | {
-      launchId: string;
       projectTrusted: boolean;
       expectedModel?: ReturnType<typeof inheritedStartupModelExpectation>;
-    };
+    }
+);
 
 type CoordinatorLaunchEnvelope = Record<string, unknown> & { launchId: string };
 
@@ -64,7 +65,9 @@ export function validateCoordinatorLaunch(
   envelope: CoordinatorLaunchEnvelope,
   role: Extract<CoordinatorStartAttempt, { phase: "pending" }>["role"],
 ): CoordinatorLaunch {
-  const { launchId, ...expectations } = envelope;
+  const { launchId, build, ...expectations } = envelope;
+  if (!isRuntimeBuild(build))
+    throw new CoordinatorStartupError("Coordinator launch build is invalid");
   const keys = Object.keys(expectations);
   if (role !== "assigned-lead") {
     const { configuration } = expectations;
@@ -74,7 +77,7 @@ export function validateCoordinatorLaunch(
       typeof configuration === "string" &&
       /^[0-9a-f]{64}$/u.test(configuration)
     )
-      return { launchId, configuration };
+      return { launchId, build, configuration };
     throw new CoordinatorStartupError("Coordinator launch configuration is invalid");
   }
   const { projectTrusted, expectedModel } = expectations;
@@ -84,12 +87,12 @@ export function validateCoordinatorLaunch(
     keys.some((key) => key !== "projectTrusted" && key !== "expectedModel")
   )
     throw new CoordinatorStartupError("Assigned Lead launch expectations are invalid");
-  if (!keys.includes("expectedModel")) return { launchId, projectTrusted };
+  if (!keys.includes("expectedModel")) return { launchId, build, projectTrusted };
   try {
     const model = parseStartupModelExpectation(expectedModel);
     if ("provider" in model && model.thinking === undefined && model.thinkingMode === undefined) {
       const { provider, id, requireCatalog } = model;
-      return { launchId, projectTrusted, expectedModel: { provider, id, requireCatalog } };
+      return { launchId, build, projectTrusted, expectedModel: { provider, id, requireCatalog } };
     }
   } catch {
     // Do not publish parser details as Coordinator diagnostics.

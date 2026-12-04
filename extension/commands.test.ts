@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,7 +10,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { devNull, tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import {
@@ -22,6 +24,7 @@ import {
 
 import { Value } from "typebox/value";
 import { formatRuntimeBuild, sameRuntimeBuild } from "./compatibility.ts";
+import { AGENT_EXPECTED_BUILD_FLAG } from "./agent-controller.ts";
 import type { ManagedAgentState } from "./mailbox.ts";
 import {
   acquireCoordinatorAdmission,
@@ -5157,6 +5160,7 @@ for (const scenario of [
           COORDINATOR_LAUNCH_FLAG,
           JSON.stringify({
             launchId: foreign ? randomUUID() : launchId,
+            build: HERDSMAN_BUILD,
             configuration: badConfiguration
               ? "0".repeat(64)
               : coordinatorLaunchConfiguration(resolveDefinition("manager", "manager"), checkout),
@@ -14263,7 +14267,7 @@ test("root assignment preflight excludes concurrent Coordinator role activation"
   }
 });
 
-test("root assignment keeps role activation out while an Agent start is admitted", async () => {
+test("root assignment rejects a stale artifact and excludes role activation when admitted", async (t) => {
   setLeadEnvironment();
   const previousEnvironment = new Map(
     ["HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"].map((key) => [
@@ -14300,6 +14304,7 @@ test("root assignment keeps role activation out while an Agent start is admitted
   let releaseStart!: () => void;
   const startEntered = new Promise<void>((resolve) => (enteredStart = resolve));
   const startRelease = new Promise<void>((resolve) => (releaseStart = resolve));
+  let pauseStart = false;
   let paused = false;
   let started = false;
   let stopped = false;
@@ -14331,9 +14336,11 @@ test("root assignment keeps role activation out while an Agent start is admitted
       const result = await startup.exec(command, args, options);
       if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
         started = true;
-        paused = true;
-        enteredStart();
-        await startRelease;
+        if (pauseStart) {
+          paused = true;
+          enteredStart();
+          await startRelease;
+        }
       }
       return result;
     },
@@ -14342,17 +14349,53 @@ test("root assignment keeps role activation out while an Agent start is admitted
   registerExtension!(pi.pi as never);
   try {
     await pi.events.get("session_start")![0](undefined, context);
-    const pending = pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "role-start-race",
+    const delegate = pi.tools.find((tool) => tool.name === "delegate_agent")!;
+    const extensionPath = fileURLToPath(new URL("./index.ts", import.meta.url));
+    const replacedArtifact = t.mock.method(
+      fs,
+      "readFileSync",
+      new Proxy(fs.readFileSync, {
+        apply(target, thisArg, args) {
+          return args[0] === extensionPath
+            ? Buffer.from("// replaced artifact")
+            : Reflect.apply(target, thisArg, args);
+        },
+      }),
+    );
+    syncBuiltinESMExports();
+    try {
+      const rejected = await delegate.execute(
+        "stale-artifact",
         { definition: "agent", label, task: "must not be published" },
         undefined,
         undefined,
         context,
       );
+      assert.equal(rejected.details.error?.category, "incompatible_build");
+      assert.equal(rejected.details.error?.operation, "delegate");
+      assert.equal(realFs.existsSync(startup.mailbox), false);
+      assert.equal(started, false);
+    } finally {
+      replacedArtifact.mock.restore();
+      syncBuiltinESMExports();
+    }
+    pauseStart = true;
+    const pending = delegate.execute(
+      "role-start-race",
+      { definition: "agent", label, task: "must not be published" },
+      undefined,
+      undefined,
+      context,
+    );
     await startEntered;
     assert.equal(paused, true);
+    const nativeArgs = pi.calls.find(
+      ([object, action]) => object === "agent" && action === "start",
+    );
+    assert.ok(nativeArgs);
+    const flagIndex = nativeArgs.indexOf(`--${AGENT_EXPECTED_BUILD_FLAG}`);
+    assert.notEqual(flagIndex, -1);
+    assert.deepEqual(JSON.parse(nativeArgs[flagIndex + 1]!), HERDSMAN_BUILD);
     await pi.commandOptions.get("chief").handler("", context);
     assert.equal(pi.pi.getActiveTools().includes("list_environment"), false);
     releaseStart();

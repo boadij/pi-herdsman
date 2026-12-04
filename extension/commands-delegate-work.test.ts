@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import fs, { readFileSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { basename, dirname, join, toNamespacedPath } from "node:path";
 import { tmpdir } from "node:os";
@@ -29,6 +31,7 @@ import { rememberCoordinatorTarget } from "./coordinator-target.ts";
 import { readRequiredEvidenceSnapshot } from "./storage.ts";
 import {
   PI_AGENT_ROOT,
+  HERDSMAN_BUILD,
   LEAD_SESSION_ID,
   AGENT_ID,
   WORKSPACE,
@@ -44,6 +47,7 @@ import {
   setLeadEnvironment,
 } from "./support.ts";
 import { sameDirectory } from "./herdr.ts";
+import { OperationError } from "./errors.ts";
 
 const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
 
@@ -372,6 +376,15 @@ async function managerDelegateAssignmentTest(
         },
       });
     }
+    if (command === "herdr" && args[0] === "worktree" && args[1] === "open") {
+      assert.equal(args[args.indexOf("--path") + 1], childCwd);
+      return respond({
+        workspace: { workspace_id: childWorkspace },
+        tab: { tab_id: "worktree-tab" },
+        root_pane: { pane_id: "worktree-pane", tab_id: "worktree-tab" },
+        worktree: { branch: createdBranch, path: childCwd },
+      });
+    }
     if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
       assert.equal(args[args.indexOf("--workspace") + 1], childWorkspace);
       assert.equal(sameDirectory(args[args.indexOf("--cwd") + 1]!, childCwd), true);
@@ -480,6 +493,7 @@ async function managerDelegateAssignmentTest(
       childLaunchFlag = flags[0]!.slice(prefix.length);
       const launch = JSON.parse(childLaunchFlag);
       assert.equal(launch.launchId, attempt.launchId);
+      assert.deepEqual(launch.build, HERDSMAN_BUILD);
       assert.equal(launch.projectTrusted, projectTrusted);
       childLaunchId = attempt.launchId;
       const toolsIndex = args.indexOf("--tools");
@@ -630,7 +644,13 @@ async function managerDelegateAssignmentTest(
     options?: { cwd?: string; timeout?: number; signal?: AbortSignal },
   ) => {
     mutateRetainedSource?.();
-    if (managerUsesRootPane && command === "herdr" && args[0] === "pane" && args[1] === "get")
+    if (
+      managerUsesRootPane &&
+      command === "herdr" &&
+      args[0] === "pane" &&
+      args[1] === "get" &&
+      (started || args[2] === "root-pane")
+    )
       return respond({
         pane: {
           pane_id: "root-pane",
@@ -807,6 +827,48 @@ async function managerDelegateAssignmentTest(
       }),
       false,
     );
+    const withReplacedArtifact = async (check: () => Promise<void>, replace = () => true) => {
+      const extensionPath = fileURLToPath(new URL("./index.ts", import.meta.url));
+      const replacedArtifact = t.mock.method(
+        fs,
+        "readFileSync",
+        new Proxy(fs.readFileSync, {
+          apply(target, thisArg, args) {
+            return args[0] === extensionPath && replace()
+              ? Buffer.from("// replaced artifact")
+              : Reflect.apply(target, thisArg, args);
+          },
+        }),
+      );
+      syncBuiltinESMExports();
+      try {
+        await check();
+      } finally {
+        replacedArtifact.mock.restore();
+        syncBuiltinESMExports();
+      }
+    };
+    const checkStaleArtifact =
+      projectTrusted &&
+      targetDecision === null &&
+      ancestorDecision === null &&
+      !extendedPaths &&
+      !authorityContention &&
+      !childStartupFailure;
+    if (checkStaleArtifact) {
+      await withReplacedArtifact(async () => {
+        await assert.rejects(
+          staff.execute("stale", { task: "Must not start" }, undefined, undefined, ctx),
+          (error: unknown) =>
+            error instanceof OperationError &&
+            error.detail.category === "incompatible_build" &&
+            error.detail.operation === "delegate_work",
+        );
+        assert.equal(created, false);
+        assert.equal(started, false);
+        assert.deepEqual(listProjectAssignments(supervisionRuntime(), repoKey), []);
+      });
+    }
     let outcome: any;
     let delegationError: unknown;
     if (
@@ -903,6 +965,67 @@ async function managerDelegateAssignmentTest(
     const brief = assignment.requiredEvidence?.find((entry) => entry.name === "project-brief.md");
     assert.ok(brief && "path" in brief);
     assert.equal(readRequiredEvidenceSnapshot(assignment.id, brief), "Implement focused change");
+    if (checkStaleArtifact) {
+      const nativeStarts = () =>
+        pi.calls.filter(([object, action]) => object === "agent" && action === "start").length;
+      const count = nativeStarts();
+      await withReplacedArtifact(async () => {
+        const resumed = await pi.tools
+          .find((tool) => tool.name === "resume_work")!
+          .execute(
+            "stale-live-resume",
+            { branch: assignment.branch, message: "Continue the running assignment" },
+            undefined,
+            undefined,
+            ctx,
+          );
+        assert.equal(resumed.details.already_running, true);
+        assert.equal(resumed.details.message_queued, true);
+        assert.equal(nativeStarts(), count);
+        const queued = listCoordinationMessagePaths(supervisionRuntime(), childSession).find(
+          (path) => readChiefMessage(path).id === resumed.details.message_id,
+        );
+        assert.ok(queued);
+        rmSync(queued);
+      });
+      const inboxBefore = new Set(listCoordinationMessagePaths(supervisionRuntime(), childSession));
+      started = false;
+      coordinatorTabCreated = false;
+      try {
+        await withReplacedArtifact(
+          async () => {
+            const resumed = await pi.tools
+              .find((tool) => tool.name === "resume_work")!
+              .execute(
+                "stale-replacement-resume",
+                { branch: assignment.branch, message: "Recover the stopped assignment" },
+                undefined,
+                undefined,
+                ctx,
+              );
+            assert.equal(resumed.details.status, "recovery_unverified");
+            assert.equal(resumed.details.message_queued, true);
+            assert.equal(resumed.details.recovery_verified, false);
+            assert.equal(
+              resumed.details.error?.category,
+              "incompatible_build",
+              JSON.stringify(resumed.content),
+            );
+            assert.equal(nativeStarts(), count);
+            assert.equal(
+              readCoordinatorStartAttempt(supervisionRuntime(), childSession),
+              undefined,
+            );
+          },
+          () => !!readCoordinatorStartAttempt(supervisionRuntime(), childSession),
+        );
+      } finally {
+        started = true;
+        coordinatorTabCreated = true;
+        for (const path of listCoordinationMessagePaths(supervisionRuntime(), childSession))
+          if (!inboxBefore.has(path)) rmSync(path);
+      }
+    }
     const reviewFile = join(tmpdir(), `manager-review-${randomUUID()}.md`);
     t.after(() => rmSync(reviewFile, { force: true }));
     realFs.writeFileSync(reviewFile, "external review finding");

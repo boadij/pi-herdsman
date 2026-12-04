@@ -44,6 +44,7 @@ import {
 import { contentText } from "@earendil-works/pi-ai";
 import {
   AGENT_DEFINITION_ENTRY,
+  AGENT_EXPECTED_BUILD_FLAG,
   DELEGATING_AGENT_SCOPE_DESCRIPTION,
   sessionAgentIdentity,
   validateManagedAgentControllerIdentity,
@@ -81,7 +82,12 @@ import {
 } from "./presentation.ts";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
-import { sameRuntimeBuild, formatRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
+import {
+  isRuntimeBuild,
+  sameRuntimeBuild,
+  formatRuntimeBuild,
+  type RuntimeBuild,
+} from "./compatibility.ts";
 import {
   taskAcceptanceAllowed,
   steerAcceptanceAllowed,
@@ -520,20 +526,17 @@ function validateManagedAgentDefinition(definitions: AgentDefinition[]): void {
   validateAgentDefinitionReferences(definition, definitions);
 }
 
-export function ensureManagedAgentIdentity(
-  pi: ExtensionAPI,
+function unboundManagedAgentSessionId(
   ctx: ExtensionContext,
   definition: string,
   label: string,
-): void {
+): string | undefined {
   const sessionId = ctx.sessionManager.getSessionId();
   const identity = sessionAgentIdentity(ctx.sessionManager.getEntries(), sessionId);
-  if (identity) {
-    if (identity.definition !== definition || identity.label !== label)
-      throw new Error("agent session identity does not match environment");
-    return;
-  }
-  pi.appendEntry(AGENT_DEFINITION_ENTRY, { sessionId, definition, label });
+  if (!identity) return sessionId;
+  if (identity.definition !== definition || identity.label !== label)
+    throw new Error("agent session identity does not match environment");
+  return undefined;
 }
 
 export function managedAgentEnvironmentIdentity(
@@ -2764,6 +2767,10 @@ export function registerManagedAgentRuntime(
     getAgentDefinitions(ctx: ExtensionContext): Promise<AgentDefinition[]>;
   },
 ): (sessionId: string) => boolean {
+  pi.registerFlag(AGENT_EXPECTED_BUILD_FLAG, {
+    type: "string",
+    description: "Expected Herdsman build for a managed Agent launch",
+  });
   let leafStatus: ReturnType<typeof createManagedAgentLeafStatus> | undefined;
   let getLocalActivity: (
     ctx: ExtensionContext,
@@ -3373,13 +3380,6 @@ export function registerManagedAgentRuntime(
     reportMetadata: (state, ctx, patch, reset) =>
       metadataPublisher.report(state, ctx, patch, reset),
     environmentIdentity: (ctx) => managedAgentEnvironmentIdentity(ctx, options.build),
-    ensureAgentIdentity: (ctx) =>
-      ensureManagedAgentIdentity(
-        pi,
-        ctx,
-        process.env.PI_HERDSMAN_AGENT_DEFINITION!,
-        process.env.PI_HERDSMAN_LABEL!,
-      ),
     getAgentDefinitions: options.getAgentDefinitions,
     sameIdentity: sameManagedAgentIdentity,
     sameDurableState: sameManagedAgentDurableState,
@@ -3919,6 +3919,22 @@ export function registerManagedAgentContextHandlers(
   pi.on("session_before_fork", () => ({ cancel: true }));
 }
 
+function expectedAgentBuildError(raw: string | boolean | undefined, build: RuntimeBuild) {
+  if (raw === undefined) return undefined;
+  let expected: unknown;
+  if (typeof raw === "string") {
+    try {
+      expected = JSON.parse(raw);
+    } catch {
+      // Report only a bounded diagnostic, never the flag contents.
+    }
+  }
+  if (!isRuntimeBuild(expected)) return "Managed Agent launch build is invalid";
+  if (!sameRuntimeBuild(build, expected))
+    return "Managed Agent launch build differs from the launching supervisor; restart the initiating session.";
+  return undefined;
+}
+
 export function registerManagedAgentSessionStartHandler(
   pi: ExtensionAPI,
   execution: ReturnType<typeof createManagedAgentExecutionState>,
@@ -3939,7 +3955,6 @@ export function registerManagedAgentSessionStartHandler(
       reset?: boolean,
     ): void;
     environmentIdentity(ctx: ExtensionContext): ManagedAgentState | undefined;
-    ensureAgentIdentity(ctx: ExtensionContext): void;
     getAgentDefinitions(ctx: ExtensionContext): Promise<AgentDefinition[]>;
     sameIdentity(left: ManagedAgentState, right: ManagedAgentState): boolean;
     sameDurableState(left: ManagedAgentState, right: ManagedAgentState): boolean;
@@ -3958,14 +3973,14 @@ export function registerManagedAgentSessionStartHandler(
   },
 ): void {
   let pendingStartup: (() => Promise<void>) | undefined;
-  pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
+  pi.on("session_start", async (event, ctx) => {
     pendingStartup = undefined;
     let verified: ManagedAgentState | undefined;
+    let startupBuildError: string | undefined;
     let clearInitialStartupModel: (() => void) | undefined;
     let startupStage: ManagedAgentStartupStage = "definition";
     try {
       options.statusRuntime.prepareSession(ctx);
-      options.startControllerSession();
       options.resetRequestPump();
       options.resetLeafStatus();
       if (options.delegationEnabled) options.clearControllerRuntimes();
@@ -3978,7 +3993,24 @@ export function registerManagedAgentSessionStartHandler(
       execution.agentContext = ctx;
       const candidate = options.environmentIdentity(ctx);
       if (!candidate) throw new Error("invalid agent environment");
-      options.ensureAgentIdentity(ctx);
+      const definition = process.env.PI_HERDSMAN_AGENT_DEFINITION!;
+      const label = candidate.agentLabel;
+      // Verify transcript identity without persisting it so refusal can use the existing
+      // locked, identity-checked failure publisher without binding a new Agent.
+      const unboundSessionId = unboundManagedAgentSessionId(ctx, definition, label);
+      if (event?.reason === "startup") {
+        startupBuildError = expectedAgentBuildError(
+          pi.getFlag(AGENT_EXPECTED_BUILD_FLAG),
+          options.build,
+        );
+        if (startupBuildError) {
+          verified = candidate;
+          throw new Error(startupBuildError);
+        }
+      }
+      options.startControllerSession();
+      if (unboundSessionId !== undefined)
+        pi.appendEntry(AGENT_DEFINITION_ENTRY, { sessionId: unboundSessionId, definition, label });
       verified = candidate;
       // Capture the child catalog before roster preparation yields or bootstrap runs.
       let expectedStartupModel: CapturedStartupModelExpectation | undefined;
@@ -4315,9 +4347,10 @@ export function registerManagedAgentSessionStartHandler(
                 paneId: verified.paneId,
                 status: "failed",
                 error:
-                  startupStage === "model_restore"
+                  startupBuildError ??
+                  (startupStage === "model_restore"
                     ? String(error).slice(0, 256)
-                    : "Managed Agent initialization failed",
+                    : "Managed Agent initialization failed"),
                 stage: startupStage,
               });
           } finally {

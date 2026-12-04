@@ -98,7 +98,7 @@ import {
 } from "../storage.ts";
 import { acceptedCloseProof, STOP_CLOSURE_ENTRY } from "../agent-controller.ts";
 import type { ExpectedSession, HerdrRecord } from "../herdr.ts";
-import type { RuntimeBuild } from "../compatibility.ts";
+import { requireCurrentLaunchArtifact, type RuntimeBuild } from "../compatibility.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "../coordinator-target.ts";
 import {
   agentLaunchArgs,
@@ -3677,6 +3677,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     };
     if (operation.action !== "resume" && branchWorktrees[0]?.open_workspace_id)
       await assertUnoccupied(branchWorktrees[0].open_workspace_id);
+    // A retained attempt in the existing workspace can still prove live readiness.
+    // Defer the check in that case until reconciliation requires a new process.
+    const retainedAtOpenWorkspace =
+      operation.action === "resume" &&
+      branchWorktrees[0]?.open_workspace_id &&
+      readCoordinatorStartupRecord(runtime, id)?.workspaceId ===
+        branchWorktrees[0].open_workspace_id;
+    if (!retainedAtOpenWorkspace)
+      requireCurrentLaunchArtifact(HERDSMAN_BUILD, HERDSMAN_EXTENSION_PATH, operationName);
     if (operation.action === "delegate" && branchWorktrees.length === 0)
       requireHerdrPiIntegration(agentDir);
     let assignment: ProjectAssignment;
@@ -4387,6 +4396,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         if (!piAlreadyRunning) {
           await assertResumePlacement();
           await assertUnoccupied(workspaceId!);
+          requireCurrentLaunchArtifact(HERDSMAN_BUILD, HERDSMAN_EXTENSION_PATH, operationName);
           requireHerdrPiIntegration(agentDir);
           const projectTrusted = effectiveProjectTrusted ?? ctx.isProjectTrusted();
           effectiveProjectTrusted = projectTrusted;
@@ -4499,6 +4509,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             sessionPath,
             ...coordinatorLaunchArgs({
               launchId,
+              build: HERDSMAN_BUILD,
               projectTrusted,
               ...(expectedStartupModel ? { expectedModel: expectedStartupModel } : {}),
             }),
@@ -4534,6 +4545,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             label,
             runId: id,
             extensionPath: HERDSMAN_EXTENSION_PATH,
+            build: HERDSMAN_BUILD,
             session: { id: assignment.id, path: sessionPath },
             assertCurrentAuthority: async () => {
               await assertManagerCurrent();
@@ -4550,16 +4562,36 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             agentArgs,
             signal,
           }).catch((error: unknown) => {
-            if (error instanceof HerdrStartFailure && !error.attempt.launchMayHaveStarted) {
+            if (!(error instanceof HerdrStartFailure)) throw error;
+            const primary = error.cause;
+            const incompatible =
+              primary instanceof OperationError && primary.detail.category === "incompatible_build";
+            if (!error.attempt.launchMayHaveStarted) {
               try {
                 settleCoordinatorStartupRecord(runtime, intent);
               } catch (cleanupError) {
-                throw new Error(
-                  `${error.message}; unused Lead startup intent could not be removed: ${String(cleanupError)}`,
+                const cleanupMessage = `Unused Lead startup intent could not be removed: ${String(cleanupError)}`;
+                const cause = new AggregateError(
+                  [error, cleanupError],
+                  `${error.message}; ${cleanupMessage}`,
                   { cause: error },
+                );
+                if (!incompatible) throw cause;
+                throw Object.assign(
+                  new OperationError({
+                    ...primary.detail,
+                    message: cause.message,
+                    cleanup: {
+                      category: "internal_failure",
+                      operation: "rollback",
+                      message: cleanupMessage,
+                    },
+                  }),
+                  { cause },
                 );
               }
             }
+            if (incompatible) throw primary;
             throw error;
           });
           startedLead = true;
@@ -4813,6 +4845,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       };
     } catch (error) {
       appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
+      const launchError =
+        error instanceof OperationError && error.detail.category === "incompatible_build"
+          ? { error: error.detail }
+          : {};
       if (resumeMessageQueued)
         return {
           content: [
@@ -4830,6 +4866,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             message_id: resumeMessageId,
             recovery_verified: false,
             status: "recovery_unverified",
+            ...launchError,
             ...(operation.action === "resume" && operation.retain === true
               ? { evidence_retained: evidenceRetained }
               : {}),
@@ -4873,6 +4910,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             recovery_verified: false,
             evidence_retained: true,
             status: "handoff_incomplete",
+            ...launchError,
           },
         };
       throw error;

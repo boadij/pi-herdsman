@@ -15,6 +15,7 @@ import { isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
+import { requireCurrentLaunchArtifact, type RuntimeBuild } from "./compatibility.ts";
 import { fail, OperationError } from "./errors.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 
@@ -1218,12 +1219,15 @@ export async function reportLeadMetadata(
   });
 }
 
-export type StartHerdrOptions = {
+type LaunchArtifactOptions =
+  | { extensionPath: string; build: RuntimeBuild }
+  | { extensionPath?: never; build?: never };
+
+type StartHerdrBaseOptions = {
   agentDir: string;
   label: string;
   runId: string;
   cwd: string;
-  extensionPath?: string;
   placement: HerdrStartPlacement;
   placementRevalidator?: (placement: HerdrStartPlacement) => Promise<HerdrStartPlacement>;
   // Final authorization of the launch cwd after placement awaits.
@@ -1235,8 +1239,10 @@ export type StartHerdrOptions = {
   signal?: AbortSignal;
 };
 
-export type StartHerdrInPaneOptions = Omit<
-  StartHerdrOptions,
+export type StartHerdrOptions = StartHerdrBaseOptions & LaunchArtifactOptions;
+
+type StartHerdrInPaneBaseOptions = Omit<
+  StartHerdrBaseOptions,
   "placement" | "placementRevalidator" | "assertLaunchAuthorized" | "direction" | "env"
 > & {
   primaryWorkspaceId: string;
@@ -1244,6 +1250,8 @@ export type StartHerdrInPaneOptions = Omit<
   tabId: string;
   paneId: string;
 };
+
+export type StartHerdrInPaneOptions = StartHerdrInPaneBaseOptions & LaunchArtifactOptions;
 
 export type HerdrStartPlacement =
   | { kind: "tab"; label: string; tabId?: string }
@@ -1680,9 +1688,16 @@ export async function startHerdrAgent(
     for (;;) {
       const authorization = options.assertLaunchAuthorized?.(cwd);
       if (authorization) await authorization;
-      const remaining = startupCallTimeout(startupDeadline, childTimeout);
+      let remaining = startupCallTimeout(startupDeadline, childTimeout);
       if (remaining < HERDR_START_TIMEOUT_MIN)
         error("start", "startup deadline exhausted before agent start");
+      if (options.extensionPath !== undefined) {
+        requireCurrentLaunchArtifact(options.build, options.extensionPath, "start");
+        remaining = startupCallTimeout(startupDeadline, childTimeout);
+        if (remaining < HERDR_START_TIMEOUT_MIN)
+          error("start", "startup deadline exhausted before agent start");
+      }
+      options.signal?.throwIfAborted();
       try {
         started = await runHerdr(
           pi,
@@ -1793,10 +1808,9 @@ export type HerdrManagerPaneSelection = Readonly<{
 export type StartHerdrManagerInPaneOptions = ManagerPaneOptions & {
   pane: HerdrManagerPaneSelection;
   session: Readonly<{ id: string; path?: string }>;
-  extensionPath?: string;
   agentArgs?: string[];
   beforeNativeLaunch?: () => void | Promise<void>;
-};
+} & LaunchArtifactOptions;
 
 export class HerdrManagerPreparationFailure extends Error {
   readonly stage: "workspace_create" | "workspace_verify" | "tab_create" | "pane_verify";
@@ -2240,7 +2254,9 @@ export async function startHerdrManagerInPane(
       label: "manager",
       runId: id,
       timeoutMs: options.timeoutMs,
-      extensionPath: options.extensionPath,
+      ...(options.extensionPath === undefined
+        ? { extensionPath: undefined, build: undefined }
+        : { extensionPath: options.extensionPath, build: options.build }),
       signal,
       // Let Pi determine project trust in its own checkout.
       agentArgs: [
@@ -2287,13 +2303,13 @@ export async function startHerdrAgentInPane(
 }
 
 export type StartHerdrCoordinatorInPaneOptions = Omit<
-  StartHerdrInPaneOptions,
+  StartHerdrInPaneBaseOptions,
   "primaryWorkspaceId"
 > & {
   session: ExpectedSession;
   terminalId: string;
   assertCurrentAuthority: () => void | Promise<void>;
-};
+} & LaunchArtifactOptions;
 
 /** Launch an exact new or recovered Coordinator session in a prepared pane. */
 export async function startHerdrCoordinatorInPane(
@@ -2372,7 +2388,7 @@ export async function startHerdrCoordinatorInPane(
 async function launchPiInVerifiedPane(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  options: Omit<StartHerdrInPaneOptions, "primaryWorkspaceId">,
+  options: Omit<StartHerdrInPaneBaseOptions, "primaryWorkspaceId"> & LaunchArtifactOptions,
   lockId: string,
   verifyTarget: (deadline: number) => Promise<void>,
   manager?: {
@@ -2542,14 +2558,27 @@ async function launchPiInVerifiedPane(
         assertReadinessBudget(until);
       }
       stage = "agent_start";
-      let remaining = startupCallTimeout(deadline, childTimeout);
-      if (remaining < HERDR_START_TIMEOUT_MIN)
-        error("start", "startup deadline exhausted before agent start");
+      const remainingBudget = () => {
+        if (until !== undefined) assertReadinessBudget(until);
+        const remaining = startupCallTimeout(deadline, childTimeout);
+        if (remaining < HERDR_START_TIMEOUT_MIN)
+          error("start", "startup deadline exhausted before agent start");
+        return remaining;
+      };
+      let remaining = remainingBudget();
+      if (options.extensionPath !== undefined) {
+        requireCurrentLaunchArtifact(options.build, options.extensionPath, "start");
+        remaining = remainingBudget();
+      }
       if (until !== undefined && manager?.beforeNativeLaunch) {
         await manager.beforeNativeLaunch();
-        assertReadinessBudget(until);
-        remaining = startupCallTimeout(deadline, childTimeout);
+        remaining = remainingBudget();
+        if (options.extensionPath !== undefined) {
+          requireCurrentLaunchArtifact(options.build, options.extensionPath, "start");
+          remaining = remainingBudget();
+        }
       }
+      options.signal?.throwIfAborted();
       retryDeadline ??= readinessEnd(startupEnd);
       attempt.launchMayHaveStarted = true;
       try {

@@ -38,6 +38,40 @@ export function formatRuntimeBuild(build: RuntimeBuild): string {
   return `v${build.version} · ${build.sha256.slice(0, 12)}`;
 }
 
+export function requireCurrentLaunchArtifact(
+  loaded: RuntimeBuild,
+  extensionPath: string,
+  operation: string,
+): void {
+  let artifactSha256: string;
+  try {
+    artifactSha256 = runtimeBuild(loaded.version, extensionPath).sha256;
+  } catch {
+    fail(
+      "incompatible_build",
+      "Cannot verify the Herdsman artifact selected for managed launch.",
+      operation,
+      {
+        nextAction:
+          "Verify the installation and restart the initiating Pi session before retrying.",
+        details: { localBuild: loaded, artifactSha256: null },
+      },
+    );
+  }
+  if (artifactSha256 !== loaded.sha256) {
+    fail(
+      "incompatible_build",
+      `Herdsman launch artifact no longer matches the loaded build (${formatRuntimeBuild(loaded)}). Restart this Pi session before launching managed work.`,
+      operation,
+      {
+        nextAction:
+          "Restart the initiating Pi session and verify /herdsman-version; assess migration requirements if the build changed.",
+        details: { localBuild: loaded, artifactSha256 },
+      },
+    );
+  }
+}
+
 export function requireCompatibleBuild(
   local: RuntimeBuild,
   remote: RuntimeBuild | undefined,

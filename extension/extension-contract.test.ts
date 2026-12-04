@@ -6803,6 +6803,10 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "empty launch envelope",
     "missing launch configuration",
     "wrong launch role",
+    "launch build mismatch",
+    "no flag with live pending launcher",
+    "no flag with conflicting terminal",
+    "no flag with replaced launcher",
     "launch configuration mismatch",
     "unexpected execution failure",
     "ready",
@@ -6829,7 +6833,12 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const restoredFromAbsence = scenario === "native absent launch";
       let snapshotCount = 0;
       const ambiguous = scenario === "native same-pane ambiguity";
-      const native = absent || ambiguous;
+      const livePending = scenario.startsWith("no flag with");
+      const conflictingTerminal = scenario === "no flag with conflicting terminal";
+      const replacedLauncher = scenario === "no flag with replaced launcher";
+      const verifiedConflict = livePending && !conflictingTerminal && !replacedLauncher;
+      const buildMismatch = scenario === "launch build mismatch";
+      const native = absent || ambiguous || livePending;
       const attemptPaneId = absent ? "old-coordinator-pane" : paneId;
       process.env.HERDR_PANE_ID = paneId;
       process.env.HERDR_TAB_ID = tabId;
@@ -6880,6 +6889,12 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           ? ""
           : JSON.stringify({
               launchId: scenario === "stale launch ID" ? randomUUID() : launchId,
+              build: buildMismatch
+                ? {
+                    ...HERDSMAN_BUILD,
+                    sha256: (HERDSMAN_BUILD.sha256[0] === "0" ? "1" : "0").repeat(64),
+                  }
+                : HERDSMAN_BUILD,
               ...(scenario === "missing launch configuration"
                 ? {}
                 : scenario === "wrong launch role"
@@ -6996,6 +7011,8 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
             admission.release();
             admissionReleased = true;
           }
+          if (buildMismatch && command === "herdr" && args[0] === "pane" && args[1] === "get")
+            assert.equal(readCoordinatorStartAttempt(runtime, sessionId)?.phase, "pending");
           const result =
             command !== "herdr"
               ? undefined
@@ -7007,7 +7024,10 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
                     ? {
                         pane: {
                           ...agent,
-                          terminal_id: scenario === "wrong terminal" ? "replacement" : terminalId,
+                          terminal_id:
+                            scenario === "wrong terminal" || conflictingTerminal
+                              ? "replacement"
+                              : terminalId,
                         },
                       }
                     : undefined;
@@ -7033,7 +7053,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           workspaceId: WORKSPACE,
           checkoutPath: context.cwd,
           createdAt: Date.now(),
-          admission: admission.claim,
+          admission: replacedLauncher ? { ...admission.claim, id: randomUUID() } : admission.claim,
         } as const;
         writeCoordinatorStartAttempt(runtime, pending);
         const retained = ambiguous ? claimCoordinatorStartAttempt(runtime, pending) : pending;
@@ -7063,7 +7083,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         assert.deepEqual(readCoordinatorStartAttempt(runtime, sessionId), retained);
         assert.deepEqual(readLeadCoordinationState(runtime, sessionId), foreignReadiness);
         if (scenario === "cancelled") abort.abort();
-        if (native) {
+        if (native && !livePending) {
           admission.release();
           admissionReleased = true;
         }
@@ -7071,13 +7091,17 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         const attempt = readCoordinatorStartAttempt(runtime, sessionId);
         const invalidConfiguration =
           scenario === "missing launch configuration" || scenario === "wrong launch role";
-        const failureReason = invalidConfiguration
-          ? "Coordinator launch configuration is invalid"
-          : scenario === "launch configuration mismatch"
-            ? "Coordinator launch configuration differs from the effective definition. Verify target project trust and definition overrides before retrying."
-            : scenario === "unexpected execution failure"
-              ? "Coordinator initialization failed. Inspect the exact Pi session for details."
-              : undefined;
+        const buildError =
+          "Coordinator launch build differs from the launching supervisor; restart the initiating session.";
+        const failureReason = buildMismatch
+          ? buildError
+          : invalidConfiguration
+            ? "Coordinator launch configuration is invalid"
+            : scenario === "launch configuration mismatch"
+              ? "Coordinator launch configuration differs from the effective definition. Verify target project trust and definition overrides before retrying."
+              : scenario === "unexpected execution failure"
+                ? "Coordinator initialization failed. Inspect the exact Pi session for details."
+                : undefined;
         assert.equal(
           attempt?.phase,
           failureReason
@@ -7092,7 +7116,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         if (attempt?.phase === "failed") {
           assert.equal(
             attempt.failure.stage,
-            invalidConfiguration
+            invalidConfiguration || buildMismatch
               ? "identity"
               : scenario === "unexpected execution failure"
                 ? "model_restore"
@@ -7122,6 +7146,16 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
         } else if (restoredFromAbsence) {
           assert.ok(state);
           assert.equal(state.startupAttestation, undefined);
+        } else if (livePending) {
+          assert.deepEqual(attempt, retained);
+          assert.equal(state, undefined);
+          assert.match(
+            JSON.stringify(entries),
+            verifiedConflict
+              ? /Coordinator launch authorization was not recognized for the pending supervised attempt/
+              : /Coordinator admission is busy/,
+          );
+          assert.deepEqual(await pi.events.get("input")![0]({}, context), { action: "handled" });
         } else if (ambiguous || absent) {
           assert.deepEqual(attempt, retained);
           assert.deepEqual(state, foreignReadiness);
@@ -7146,6 +7180,15 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           assert.doesNotMatch(JSON.stringify(errors), /Private provider diagnostic/);
           if (scenario === "empty launch envelope")
             assert.equal(errors[0]?.message, "Coordinator launch envelope is invalid");
+          if (buildMismatch) assert.equal(errors[0]?.message, buildError);
+          if (livePending)
+            assert.equal(
+              errors[0]?.message,
+              verifiedConflict
+                ? "Coordinator launch authorization was not recognized for the pending supervised attempt. " +
+                    "Execution was not admitted; inspect the exact session before retrying."
+                : "Herdsman startup blocked. Inspect this session's role error.",
+            );
         }
         assert.equal(pi.sentMessageCalls.length, 0);
       } finally {
