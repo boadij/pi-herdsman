@@ -1,0 +1,366 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { createConnection, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { mock } from "node:test";
+import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CoreA3ProcessDetail, CoreA3ProcessObservation } from "./core-a3.ts";
+
+const darwin = process.platform === "darwin";
+const supported = (darwin || process.platform === "linux") && !!process.getuid?.();
+const serverPid = darwin ? process.pid + 1 : process.pid;
+const ownerPid = process.pid + 2;
+const exe = realpathSync(process.execPath);
+const cwd = process.cwd();
+const argv = darwin
+  ? [exe, "--mock-pi", "arg with spaces", ""]
+  : supported
+    ? readFileSync("/proc/self/cmdline", "utf8").split("\0").slice(0, -1)
+    : [];
+const helper = "/trusted/core-a3-observer-macos";
+const terminalArgv = darwin ? [helper, "clean-pi-lead", ...argv] : argv;
+const execution = { exe, argv, cwd };
+const child = { kind: "present", birth: "child-instance", uid: process.getuid?.() ?? -1 } as const;
+let instance: CoreA3ProcessObservation = child;
+let peer = `${serverPid}:1`;
+let launchedExecution: typeof execution | undefined;
+let details: CoreA3ProcessObservation = { ...child, execution };
+if (darwin) {
+  const originalRealpath = fs.realpathSync;
+  mock.method(fs, "realpathSync", (path: Parameters<typeof fs.realpathSync>[0]) => {
+    if (path === process.env.PI_HERDSMAN_CORE_A3_SOCKET)
+      throw Object.assign(new Error("Bun cannot realpath a socket leaf"), { code: "EOPNOTSUPP" });
+    return originalRealpath(path);
+  });
+  syncBuiltinESMExports();
+  mock.module("./core-a3-process.ts", {
+    namedExports: {
+      coreA3ProcessSupported: () => true,
+      trustedHelper: () => helper,
+      async withCoreA3Relay(
+        endpoint: string,
+        _signal: unknown,
+        use: (pin: string, exchange: (line: string) => Promise<string>) => Promise<unknown>,
+      ) {
+        if (!peer) throw new Error("native peer unavailable");
+        const socket = createConnection(endpoint);
+        const reader = createInterface({ input: socket });
+        const lines = reader[Symbol.asyncIterator]();
+        try {
+          await once(socket, "connect");
+          return await use(peer, async (line) => {
+            socket.write(line + "\n");
+            const reply = await lines.next();
+            if (reply.done) throw new Error("native transport closed");
+            return reply.value;
+          });
+        } finally {
+          reader.close();
+          socket.destroy();
+        }
+      },
+      observeCoreA3Process(pid: number, detail: CoreA3ProcessDetail): CoreA3ProcessObservation {
+        if (pid === serverPid && detail === "instance")
+          return { ...child, birth: "server-instance" };
+        if (pid === ownerPid + 1)
+          return { ...child, birth: "launched-instance", execution: launchedExecution };
+        if (pid === ownerPid) return { ...child, birth: "owner-instance", execution };
+        assert.equal(pid, process.pid);
+        assert.notEqual(detail, "environment");
+        return detail === "instance" ? instance : details;
+      },
+    },
+  });
+}
+const {
+  assertCoreA3LaunchSupported,
+  coreA3Settled,
+  coreA3StartupProof,
+  launchCoreA3,
+  observeCoreA3Session,
+  verifyCoreA3Child,
+  verifyCoreA3Live,
+  verifyCoreA3Startup,
+} = await import("./core-a3.ts");
+
+test(
+  "A3 verifies native Pi and Core generations and refuses incomplete startup proof",
+  { skip: !supported },
+  async () => {
+    const lane = mkdtempSync(join(realpathSync(tmpdir()), "core-a3-test-"));
+    const profile = join(lane, "pi");
+    const sessions = join(lane, "sessions");
+    const run = join(lane, "run");
+    const tmp = join(lane, "tmp");
+    const home = join(lane, "home");
+    for (const dir of [profile, sessions, run, tmp, home]) mkdirSync(dir, { mode: 0o700 });
+    const endpoint = join(run, "core.sock");
+    const id = "a".repeat(32);
+    const ambient = { ...process.env };
+    const sessionManager = SessionManager.create(cwd, sessions);
+    const sessionFile = sessionManager.getSessionFile()!;
+    const header = sessionManager.getHeader();
+    writeFileSync(sessionFile, JSON.stringify(header) + "\n", { mode: 0o600 });
+    const ctx = { cwd, sessionManager } as unknown as ExtensionContext;
+    const terminal = {
+      address: "t1",
+      argv: terminalArgv,
+      cwd,
+      pid: process.pid,
+      state: "live",
+      created_ms: 1,
+      keep: darwin,
+      labels: { "herdr.space": "scratch" },
+      reason: "exited",
+      rm: false,
+      parent: null,
+      exit_code: 0,
+      signal: null,
+    };
+    const ownerTerminal = { ...terminal, address: "t2", pid: ownerPid };
+    let statusId = id;
+    let writes = 0;
+    let loseLaunchReply = false;
+    let launched: typeof terminal | undefined;
+    const rpc = createServer((socket) => {
+      const methods: string[] = [];
+      let buffer = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (data: string) => {
+        buffer += data;
+        if (!buffer.endsWith("\n")) return;
+        const request = JSON.parse(buffer);
+        buffer = "";
+        methods.push(request.method);
+        assert.equal(request.jsonrpc, "2.0");
+        assert.equal(request.id, darwin ? methods.length : 1);
+        let result;
+        switch (request.method) {
+          case "hello":
+            assert.deepEqual(request.params, { generation: 1 });
+            result = { generation: 1, version: "0.1.23", core: { id } };
+            break;
+          case "server.status":
+            assert.deepEqual(request.params, {});
+            result = { version: "0.1.23", pid: serverPid, core: { id: statusId } };
+            break;
+          case "terminal.get":
+            if (darwin && request.params.terminal === "t2") result = ownerTerminal;
+            else if (launched && request.params.terminal === launched.address) result = launched;
+            else {
+              assert.deepEqual(request.params, { terminal: "t1" });
+              result = terminal;
+            }
+            break;
+          case "terminal.run":
+            assert.deepEqual(methods, ["hello", "server.status", "terminal.get", "terminal.run"]);
+            writes++;
+            if (loseLaunchReply) {
+              socket.destroy();
+              return;
+            }
+            assert.equal(request.params.on, undefined);
+            assert.equal(request.params.cwd, cwd);
+            assert.equal(request.params.keep, true);
+            assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
+            assert.deepEqual(request.params.labels, {
+              "herdr.space": "scratch",
+              "herdr.tab": "a3-run",
+            });
+            assert.deepEqual(request.params.argv.slice(0, 3), [helper, "clean-pi-agent", exe]);
+            launchedExecution = { ...execution, argv: request.params.argv.slice(2) };
+            launched = { ...terminal, address: "t3", pid: ownerPid + 1, argv: request.params.argv };
+            result = launched;
+            break;
+          default:
+            assert.fail("unexpected A3 RPC: " + request.method);
+        }
+        const reply = JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n";
+        if (darwin) socket.write(reply);
+        else socket.end(reply);
+      });
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        rpc.once("error", reject);
+        rpc.listen(endpoint, resolve);
+      });
+      for (const key of Object.keys(ambient)) if (key.startsWith("HERDR_")) delete process.env[key];
+      Object.assign(process.env, {
+        PI_HERDSMAN_CORE_A3: "1",
+        PI_HERDSMAN_CORE_A3_ID: id,
+        PI_HERDSMAN_CORE_A3_SOCKET: endpoint,
+        PI_HERDSMAN_CORE_A3_PI: exe,
+        HC_TERMINAL_ID: terminal.address,
+        HC_TERMINAL_SOCKET: endpoint,
+        PI_CODING_AGENT_DIR: profile,
+        PI_CODING_AGENT_SESSION_DIR: sessions,
+        TMPDIR: tmp,
+        HOME: home,
+      });
+      const binding = await observeCoreA3Session(ctx, true);
+      assert.deepEqual(binding.session, { id: sessionManager.getSessionId(), path: sessionFile });
+      assert.equal(binding.server.id, id);
+      assert.equal(binding.process.pid, process.pid);
+      await verifyCoreA3Live(binding);
+      assert.equal(await coreA3Settled(binding), false);
+      terminal.state = "finished";
+      await assert.rejects(coreA3Settled(binding), /clean process exit unproven/);
+      if (darwin) {
+        instance = { kind: "unknown" };
+        await assert.rejects(coreA3Settled(binding), /clean process exit unproven/);
+        for (const absent of [
+          { kind: "gone" },
+          { ...child, birth: "replacement-instance" },
+        ] as const) {
+          instance = absent;
+          assert.equal(await coreA3Settled(binding), true);
+        }
+        instance = { kind: "gone" };
+        terminal.reason = "lost";
+        await assert.rejects(coreA3Settled(binding), /clean process exit unproven/);
+        terminal.reason = "exited";
+        instance = child;
+      }
+      terminal.state = "live";
+      if (darwin) {
+        details = { ...child, uid: child.uid + 1, execution };
+        await assert.rejects(verifyCoreA3Live(binding), /invalid owner/);
+        for (const wrong of [
+          { exe: exe + ".wrong" },
+          { argv: [...argv, "extra"] },
+          { cwd: cwd + ".wrong" },
+        ]) {
+          details = { ...child, execution: { ...execution, ...wrong } };
+          await assert.rejects(verifyCoreA3Live(binding), /process instance\/argv\/cwd mismatch/);
+        }
+        details = { ...child, execution };
+
+        const ownerSession = SessionManager.create(cwd, sessions);
+        const path = ownerSession.getSessionFile()!;
+        writeFileSync(path, JSON.stringify(ownerSession.getHeader()) + "\n", { mode: 0o600 });
+        const ownerId = ownerSession.getSessionId();
+        process.env.PI_HERDSMAN_CORE_A3_RESERVATION = JSON.stringify({
+          session: binding.session,
+          owner: {
+            server: binding.server,
+            session: { id: ownerId, path },
+            process: { ...binding.process, address: "t2", pid: ownerPid, birth: "owner-instance" },
+          },
+          runId: "nested-run",
+        });
+        terminal.argv = [helper, "clean-pi-agent", ...argv];
+        await assert.rejects(
+          verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session"),
+          /managed owner workspace\/root mismatch/,
+        );
+        terminal.argv = terminalArgv;
+        delete process.env.PI_HERDSMAN_CORE_A3_RESERVATION;
+      }
+      const proof = coreA3StartupProof(binding);
+      assert.doesNotThrow(() => verifyCoreA3Startup(binding, JSON.parse(JSON.stringify(proof))));
+      for (const incompatible of [
+        undefined,
+        { ...proof, server: { ...proof.server, endpoint: endpoint + ".wrong" } },
+        { ...proof, server: { ...proof.server, id: "b".repeat(32) } },
+        { ...proof, process: { ...proof.process, address: "t2" } },
+        {
+          ...proof,
+          process: { ...proof.process, birth: proof.process.birth + ".wrong" },
+        },
+        { ...proof, session: { ...proof.session, id: "different" } },
+        { ...proof, session: { ...proof.session, path: sessionFile + ".wrong" } },
+      ])
+        assert.throws(() => verifyCoreA3Startup(binding, incompatible), /missing or mismatched/);
+      terminal.created_ms++;
+      await assert.rejects(verifyCoreA3Live(binding), /live process generation mismatch/);
+      terminal.created_ms--;
+      terminal.address = "t2";
+      await assert.rejects(observeCoreA3Session(ctx, true), /terminal identity/);
+      terminal.address = "t1";
+      statusId = "b".repeat(32);
+      await assert.rejects(verifyCoreA3Live(binding), /Core instance changed/);
+      statusId = id;
+      delete process.env.HC_TERMINAL_SOCKET;
+      await assert.rejects(observeCoreA3Session(ctx, true), /missing native endpoint/);
+      process.env.HC_TERMINAL_SOCKET = endpoint;
+      writeFileSync(sessionFile, JSON.stringify({ ...header, id: "different" }) + "\n");
+      await assert.rejects(observeCoreA3Session(ctx, true), /session header mismatch/);
+      writeFileSync(sessionFile, JSON.stringify(header) + "\n");
+      const childSession = SessionManager.create(cwd, sessions);
+      const target = { path: childSession.getSessionFile()!, id: childSession.getSessionId() };
+      writeFileSync(target.path, JSON.stringify(childSession.getHeader()) + "\n", { mode: 0o600 });
+      const launch = () => launchCoreA3(binding, target, "run", "/extension", [], []);
+      if (darwin) {
+        delete process.env.PI_HERDSMAN_CORE_A3_RESERVATION;
+        assert.doesNotThrow(assertCoreA3LaunchSupported);
+        assert.equal(binding.server.peer, peer);
+        peer = "";
+        await assert.rejects(launch(), /native peer unavailable/);
+        peer = `${serverPid}:2`;
+        await assert.rejects(launch(), /Core peer generation changed/);
+        peer = binding.server.peer!;
+        statusId = "b".repeat(32);
+        await assert.rejects(launch(), /Core instance changed/);
+        statusId = id;
+        assert.equal(writes, 0);
+        assert.equal((await launch()).process.address, "t3");
+        assert.equal(writes, 1);
+        loseLaunchReply = true;
+        await assert.rejects(
+          launch(),
+          /launch outcome unverified; preserve reservation and do not retry/,
+        );
+        assert.equal(writes, 2, "lost response must not trigger another dispatch");
+      } else {
+        await assert.rejects(launch(), /native launch transport unavailable/);
+      }
+
+      const alias = endpoint + ".alias";
+      symlinkSync(endpoint, alias);
+      process.env.HC_TERMINAL_SOCKET = process.env.PI_HERDSMAN_CORE_A3_SOCKET = alias;
+      await assert.rejects(observeCoreA3Session(ctx, true), /invalid socket/);
+      process.env.HC_TERMINAL_SOCKET = process.env.PI_HERDSMAN_CORE_A3_SOCKET = endpoint;
+
+      // Leave the original server listening while a new listener takes its pathname.
+      unlinkSync(endpoint);
+      let replacementConnections = 0;
+      const replacement = createServer((socket) => {
+        replacementConnections++;
+        socket.destroy();
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          replacement.once("error", reject);
+          replacement.listen(endpoint, resolve);
+        });
+        await assert.rejects(
+          launch(),
+          darwin ? /Core process instance changed/ : /native launch transport unavailable/,
+        );
+        assert.equal(replacementConnections, 0, "launch must not connect to the replacement");
+      } finally {
+        await new Promise<void>((resolve) => replacement.close(() => resolve()));
+      }
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in ambient)) delete process.env[key];
+      Object.assign(process.env, ambient);
+      await new Promise<void>((resolve) => rpc.close(() => resolve()));
+      rmSync(lane, { recursive: true, force: true });
+    }
+  },
+);

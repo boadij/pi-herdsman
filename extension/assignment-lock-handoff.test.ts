@@ -65,7 +65,173 @@ mock.module("./mailbox.ts", {
   },
 });
 
+const realCore = await import("./core-a3.ts");
+let coreSession: { id: string; path: string } | undefined;
+let coreUncertain: { sessionDir: string; attempts: number; retained: string[] } | undefined;
+mock.module("./core-a3.ts", {
+  namedExports: {
+    ...realCore,
+    assertCoreA3LaunchSupported() {
+      if (!coreUncertain) realCore.assertCoreA3LaunchSupported();
+    },
+    coreA3SessionDirectory() {
+      assert.ok(coreUncertain);
+      return coreUncertain.sessionDir;
+    },
+    async launchCoreA3(
+      _owner: unknown,
+      reservation: { path: string },
+      _runId: string,
+      _ext: string,
+      args: string[],
+      env: string[],
+    ) {
+      assert.ok(coreUncertain);
+      coreUncertain.attempts++;
+      coreUncertain.retained = [
+        reservation.path,
+        ...args.filter(
+          (arg, index) =>
+            (args[index - 1] === "--append-system-prompt" ||
+              args[index - 1] === "--system-prompt") &&
+            support.realFs.existsSync(arg),
+        ),
+      ];
+      assert.ok(coreUncertain.retained.length > 1, "expected launch prompt evidence");
+      const mailboxPath = env
+        .filter((entry) => entry.startsWith("PI_HERDSMAN_MAILBOX="))
+        .at(-1)
+        ?.split("=")
+        .slice(1)
+        .join("=");
+      assert.ok(mailboxPath);
+      const mailboxEvidence = mailboxPath + "/synthetic-launch-evidence";
+      support.realFs.writeFileSync(mailboxEvidence, "already-starting child");
+      coreUncertain.retained.push(mailboxEvidence);
+      throw new Error("Core A3 launch outcome unverified; preserve reservation and do not retry");
+    },
+    async observeCoreA3Session() {
+      assert.ok(coreSession, "unexpected Core observation");
+      return { session: coreSession, server: { id: "scratch" }, process: { address: "t1" } };
+    },
+  },
+});
 const support = await import("./support.ts");
+const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
+
+test("Core scratch Lead startup takes only the exact session lock and rejects Coordinator intent", async (t) => {
+  support.setLeadEnvironment();
+  const previous = process.env.PI_HERDSMAN_CORE_A3;
+  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
+    else process.env.PI_HERDSMAN_CORE_A3 = previous;
+    coreSession = undefined;
+  });
+  const sessionPath = support.testTmpRoot + "/scratch-lead.jsonl";
+  const lock = realLock.sessionActivationLockPath(sessionPath);
+  const ctx = support.fakeContext();
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  const exec = async () => assert.fail("unexpected external command");
+  const supervised = support.fakePi({
+    exec,
+    flagValues: new Map([[COORDINATOR_LAUNCH_FLAG, "intent"]]),
+  });
+  support.registerExtension!(supervised.pi as never);
+  await supervised.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.match(notices.at(-1)!, /does not support supervised Coordinator startup/);
+  assert.equal(support.realFs.existsSync(lock), false);
+
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
+  const lead = support.fakePi({ exec });
+  support.registerExtension!(lead.pi as never);
+  const locks = () =>
+    support.realFs
+      .readdirSync(support.testTmpRoot, { recursive: true })
+      .filter((entry) => entry.includes("coordinator-admission-"));
+  const before = locks();
+  try {
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.match(notices.at(-1)!, /ordinary Flexible Lead binding verified/);
+    assert.equal(support.realFs.existsSync(lock), true);
+    assert.deepEqual(locks(), before);
+    assert.deepEqual(
+      lead.tools.map((tool) => tool.name),
+      ["delegate_agent"],
+    );
+  } finally {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+  }
+  assert.equal(support.realFs.existsSync(lock), false);
+});
+
+test("Core launch refusal leaves no delegation locks, mailbox, evidence or reserved session", async (t) => {
+  support.setLeadEnvironment();
+  const previous = process.env.PI_HERDSMAN_CORE_A3;
+  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
+    else process.env.PI_HERDSMAN_CORE_A3 = previous;
+  });
+  const pi = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  support.registerExtension!(pi.pi as never);
+  const delegate = pi.tools.find((tool) => tool.name === "delegate_agent");
+  assert.ok(delegate);
+  const durablePaths = () =>
+    [support.testTmpRoot, support.PI_AGENT_ROOT].map((root) =>
+      support.realFs.readdirSync(root, { recursive: true }).sort(),
+    );
+  const before = durablePaths();
+  const result = await delegate.execute(
+    "core-refusal",
+    { definition: "scout", label: "core-refusal", task: "Read the assignment." },
+    undefined,
+    undefined,
+    support.fakeContext(),
+  );
+  assert.equal(result.details.ok, false);
+  assert.match(result.details.error.message, /native launch transport unavailable/);
+  assert.deepEqual(durablePaths(), before);
+});
+
+test("uncertain Core dispatch retains launch inputs and refuses a second attempt", async (t) => {
+  support.setLeadEnvironment();
+  const previous = process.env.PI_HERDSMAN_CORE_A3;
+  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  const ctx = support.fakeContext();
+  const sessionDir = support.realFs.mkdtempSync(support.testTmpRoot + "/core-uncertain-");
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionDir + "/lead.jsonl" };
+  coreUncertain = { sessionDir, attempts: 0, retained: [] };
+  const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
+    else process.env.PI_HERDSMAN_CORE_A3 = previous;
+    coreUncertain = undefined;
+    coreSession = undefined;
+  });
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  const tool = lead.tools.find((item) => item.name === "delegate_agent")!;
+  const delegate = (label: string) =>
+    tool.execute(
+      label,
+      { definition: "scout", label, task: "Test only." },
+      undefined,
+      undefined,
+      ctx,
+    );
+  const result = await delegate("core-uncertain");
+  assert.match(result.details.error.message, /preserving lane evidence.*launch outcome unverified/);
+  for (const [index, path] of coreUncertain.retained.entries())
+    assert.equal(support.realFs.existsSync(path), true, "retained launch input " + index);
+  const retry = await delegate("core-uncertain-retry");
+  assert.match(retry.details.error.message, /one launch attempt/);
+  assert.equal(coreUncertain.attempts, 1);
+});
 
 test("startup hands one held assignment-lock claim through task publication", async (t) => {
   support.setLeadEnvironment();

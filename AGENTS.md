@@ -150,6 +150,8 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinators/`: Bundled Coordinator profiles in `leads/`, `managers/`, and `chief.md`.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
+- `extension/core-a3.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
+- `extension/core-a3-process.ts` and `extension/core-a3-observer-macos.c`: macOS process identity observation and same-connection Core RPC relay with native peer verification.
 - `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.

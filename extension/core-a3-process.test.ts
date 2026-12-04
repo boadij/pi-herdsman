@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { parseCoreA3ProcessSnapshot } from "./core-a3-process.ts";
+
+const wire = (...fields: string[]) => Buffer.from([...fields, ""].join("\0"));
+const instance = ["present", "18446744073709551615:999999", "501"];
+const present = { kind: "present", birth: instance[1], uid: 501 };
+const unknown = { kind: "unknown" };
+
+test("native snapshot preserves birth and counted argv without treating argv as environment", () => {
+  const argv = ["/pí", "", "HINT=not-provenance", "line\nbreak", "\ufeffarg"];
+  const execution = wire(...instance, "/pí", "/work", String(argv.length), ...argv);
+  assert.deepEqual(parseCoreA3ProcessSnapshot(execution, "execution"), {
+    ...present,
+    execution: { exe: "/pí", cwd: "/work", argv },
+  });
+  assert.deepEqual(parseCoreA3ProcessSnapshot(wire(...instance), "environment"), present);
+  assert.deepEqual(parseCoreA3ProcessSnapshot(execution, "environment"), unknown);
+});
+
+test("native protocol accepts only an explicit absence and rejects bad framing", () => {
+  assert.deepEqual(parseCoreA3ProcessSnapshot(wire("gone"), "instance"), { kind: "gone" });
+  for (const bad of [
+    Buffer.alloc(0),
+    Buffer.from("gone"),
+    wire("gone", ""),
+    wire("present", "18446744073709551616:0", "501"),
+    wire("present", "1:1000000", "501"),
+    wire("present", "1:0", "501\n"),
+    wire(...instance, "/pi", "/work", "1", ""),
+    wire(...instance, "/pi", "/work", "2", "/pi"),
+    wire(...instance, "/pi", "/work", "1", "/pi", "extra"),
+    Buffer.concat([wire(...instance, "/pi", "/work", "1"), Buffer.from([255, 0])]),
+  ]) {
+    assert.deepEqual(parseCoreA3ProcessSnapshot(bad, "execution"), unknown);
+  }
+});
+
+test(
+  "Darwin native relay keeps its admitted socket for the bounded exchange",
+  { skip: process.platform !== "darwin" },
+  async () => {
+    const dir = mkdtempSync("/private/tmp/core-a3-relay-");
+    const helper = dir + "/observer";
+    const endpoint = dir + "/test.sock";
+    let connections = 0;
+    const requests: string[] = [];
+    const server = createServer((socket) => {
+      connections++;
+      createInterface({ input: socket }).on("line", (line) => {
+        requests.push(line);
+        socket.write(line + "\n");
+      });
+    });
+    try {
+      execFileSync("/usr/bin/clang", [
+        "-std=gnu11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "extension/core-a3-observer-macos.c",
+        "-lbsm",
+        "-o",
+        helper,
+      ]);
+      const exe = realpathSync(process.execPath);
+      const args = [
+        "-e",
+        "console.log('ready'); setInterval(() => {}, 1000)",
+        "--",
+        "session path",
+        "a'\"b",
+        "",
+      ];
+      for (const role of ["lead", "agent"]) {
+        const env = JSON.parse(
+          execFileSync(helper, ["clean-pi-" + role, exe, "-p", "JSON.stringify(process.env)"], {
+            env: {
+              PI_HERDSMAN_CORE_A3_PI: exe,
+              HOME: dir,
+              TMPDIR: dir,
+              HC_TERMINAL_ID: "t1",
+              HC_TERMINAL_SOCKET: endpoint,
+              PI_HERDSMAN_MAILBOX: dir + "/mailbox",
+              PI_HERDSMAN_CORE_A3_RESERVATION: "reserved",
+              HERDR_ENV: "",
+              PI_HERDSMAN_UNRELATED: "discard",
+              APP_DEFAULT: "discard",
+            },
+          }).toString(),
+        );
+        assert.equal(env.HOME, dir);
+        assert.equal(env.TMPDIR, dir);
+        assert.equal(env.HC_TERMINAL_ID, "t1");
+        assert.equal(env.HC_TERMINAL_SOCKET, endpoint);
+        assert.equal(env.PI_HERDSMAN_MAILBOX, role === "agent" ? dir + "/mailbox" : undefined);
+        assert.equal(
+          env.PI_HERDSMAN_CORE_A3_RESERVATION,
+          role === "agent" ? "reserved" : undefined,
+        );
+        assert.equal(env.HERDR_ENV, undefined);
+        assert.equal(env.PI_HERDSMAN_UNRELATED, undefined);
+        assert.equal(env.APP_DEFAULT, undefined);
+      }
+      const target = spawn(helper, ["clean-pi-lead", exe, ...args], {
+        env: { PI_HERDSMAN_CORE_A3_PI: exe },
+      });
+      try {
+        await once(target.stdout, "data");
+        const output = execFileSync(helper, [String(target.pid), "execution"]);
+        const snapshot = parseCoreA3ProcessSnapshot(output, "execution");
+        assert.equal(snapshot.kind, "present");
+        assert.deepEqual(snapshot.execution, { exe, cwd: process.cwd(), argv: [exe, ...args] });
+      } finally {
+        target.kill();
+      }
+      server.listen(endpoint);
+      await once(server, "listening");
+      const child = spawn(helper, ["relay", endpoint], { timeout: 5000 });
+      const exited = once(child, "close");
+      const reader = createInterface({ input: child.stdout });
+      const lines = reader[Symbol.asyncIterator]();
+      try {
+        assert.match((await lines.next()).value, new RegExp("^" + process.pid + ":[1-9][0-9]*$"));
+        for (const request of ["synthetic identity", "synthetic mutation"]) {
+          child.stdin.write(request + "\n");
+          assert.equal((await lines.next()).value, request);
+        }
+        assert.deepEqual(requests, ["synthetic identity", "synthetic mutation"]);
+        assert.equal(connections, 1);
+        child.stdin.end();
+        assert.equal((await exited)[0], 0);
+      } finally {
+        reader.close();
+        child.kill();
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

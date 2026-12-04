@@ -51,6 +51,7 @@ export function worktreePiCommand(args) {
 }
 const scenarioNames = [
   "core",
+  "core-app",
   "continuation",
   "chief-tree",
   "role-switching",
@@ -120,6 +121,11 @@ export function parseSmokeArgs(args) {
     },
   });
   const scenario = parseScenario(positionals);
+  if (scenario === "core-app") {
+    throw new Error(
+      "core-app setup refused before launch: disposable macOS isolation and the App/Core terminal contract are unverified (see scripts/core-app-smoke.md)",
+    );
+  }
   const simulated = values.simulated ?? false;
   if (simulated && values.model !== undefined)
     throw new Error("--simulated cannot be combined with --model");

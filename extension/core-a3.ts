@@ -1,0 +1,649 @@
+// Opt-in Core execution and exact native binding.
+import {
+  getAgentDir,
+  SessionManager,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
+import { dirname, isAbsolute, normalize, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { isDeepStrictEqual as equal } from "node:util";
+import {
+  coreA3ProcessSupported as darwinProcessSupported,
+  observeCoreA3Process as observeDarwinProcess,
+  trustedHelper,
+  withCoreA3Relay,
+} from "./core-a3-process.ts";
+import { readLinuxBirth } from "./lock.ts";
+
+const CORE_A3_ENV = "PI_HERDSMAN_CORE_A3";
+const ID = "PI_HERDSMAN_CORE_A3_ID";
+const SOCKET = "PI_HERDSMAN_CORE_A3_SOCKET";
+const PI = "PI_HERDSMAN_CORE_A3_PI";
+const RESERVATION = "PI_HERDSMAN_CORE_A3_RESERVATION";
+
+export function coreA3Enabled(env = process.env): boolean {
+  return env[CORE_A3_ENV] === "1";
+}
+
+export function managedPaneId(env = process.env): string | undefined {
+  if (!coreA3Enabled(env)) return env.HERDR_PANE_ID;
+  const address = env.HC_TERMINAL_ID;
+  return address && /^t[0-9a-z]+$/.test(address) ? address : undefined;
+}
+
+function check(condition: unknown, detail: string): asserts condition {
+  if (!condition) throw new Error("Core A3 binding refused: " + detail);
+}
+
+function settings() {
+  const e = process.env;
+  check(
+    coreA3Enabled() && coreA3ProcessSupported() && !!process.getuid?.(),
+    "unsupported environment",
+  );
+  check(!Object.keys(e).some((key) => key.startsWith("HERDR_")), "mixed terminal runtimes");
+  const endpoint = e[SOCKET];
+  const id = e[ID];
+  const pi = e[PI];
+  const profile = e.PI_CODING_AGENT_DIR;
+  const sessionDir = e.PI_CODING_AGENT_SESSION_DIR;
+  const tmp = e.TMPDIR;
+  check(
+    endpoint && endpoint === e.HC_TERMINAL_SOCKET && managedPaneId(),
+    "missing native endpoint/address",
+  );
+  check(id && /^[a-f0-9]{32}$/.test(id), "missing pinned Core ID");
+  check(
+    pi && isAbsolute(pi) && realpathSync(pi) === pi && statSync(pi).isFile(),
+    "missing pinned Pi executable",
+  );
+  check(
+    profile && profile === getAgentDir() && sessionDir && tmp && tmpdir() === tmp,
+    "missing isolated Pi profile, session directory or TMPDIR",
+  );
+  const lane = dirname(profile);
+  for (const dir of [lane, profile, sessionDir, tmp]) {
+    const stat = lstatSync(dir);
+    check(
+      (dir === lane || dir.startsWith(lane + sep)) &&
+        isAbsolute(dir) &&
+        realpathSync(dir) === dir &&
+        stat.isDirectory() &&
+        stat.uid === process.getuid!() &&
+        !(stat.mode & 0o077),
+      "noncanonical or nonprivate lane directory",
+    );
+  }
+  const socketDir = dirname(endpoint);
+  const parent = lstatSync(socketDir);
+  check(
+    isAbsolute(endpoint) &&
+      realpathSync(socketDir) === socketDir &&
+      parent.isDirectory() &&
+      parent.uid === process.getuid!() &&
+      !(parent.mode & 0o022) &&
+      (process.platform === "darwin" || socketDir === lane || socketDir.startsWith(lane + sep)),
+    "noncanonical or untrusted endpoint directory",
+  );
+  const helper = trustedHelper();
+  check(process.platform !== "darwin" || helper, "missing trusted clean Pi launcher");
+  return { endpoint, id, pi, profile, sessionDir, tmp, helper };
+}
+
+function socketIdentity(endpoint: string): string {
+  const s = lstatSync(endpoint, { bigint: true });
+  check(
+    // Bun cannot realpath a socket leaf; lstat plus a canonical parent still rejects symlinks.
+    s.isSocket() &&
+      s.uid === BigInt(process.getuid!()) &&
+      normalize(endpoint) === endpoint &&
+      realpathSync(dirname(endpoint)) === dirname(endpoint),
+    "invalid socket",
+  );
+  return String(s.dev) + ":" + String(s.ino);
+}
+
+function rpc(
+  endpoint: string,
+  method: "hello" | "server.status" | "terminal.get",
+  params = {},
+  signal?: AbortSignal,
+): Promise<any> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(endpoint);
+    let buffer = "";
+    const finish = (error?: Error, value?: unknown) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const abort = () => finish(new Error("Core A3 RPC aborted: " + method));
+    const timer = setTimeout(() => finish(new Error("Core A3 RPC timed out: " + method)), 5000);
+    signal?.addEventListener("abort", abort, { once: true });
+    socket.on("error", finish);
+    socket.on("end", () => finish(new Error("Core A3 RPC closed: " + method)));
+    socket.on("connect", () =>
+      socket.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n"),
+    );
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      try {
+        buffer += chunk;
+        check(buffer.length < 1024 * 1024, "oversize RPC response");
+        const end = buffer.indexOf("\n");
+        if (end < 0) return;
+        const response = JSON.parse(buffer.slice(0, end));
+        check(
+          response?.jsonrpc === "2.0" &&
+            response.id === 1 &&
+            !response.error &&
+            Object.hasOwn(response, "result"),
+          "RPC response rejected: " + method,
+        );
+        finish(undefined, response.result);
+      } catch (error) {
+        finish(error as Error);
+      }
+    });
+  });
+}
+
+export type CoreA3ProcessDetail = "instance" | "execution" | "environment";
+export type CoreA3ProcessObservation =
+  | { kind: "gone" | "unknown" }
+  | {
+      kind: "present";
+      // Opaque per-platform instance identity, including across PID reuse.
+      birth: string;
+      uid: number;
+      execution?: { exe: string; argv: string[]; cwd: string };
+      environment?: string[];
+    };
+
+// Only authoritative absence is "gone"; bracket details with a matching birth and UID.
+function coreA3ProcessSupported(): boolean {
+  return (
+    process.platform === "linux" || (process.platform === "darwin" && darwinProcessSupported())
+  );
+}
+
+function readLinuxProcessList(path: string): string[] {
+  const data = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+    readFileSync(path),
+  );
+  if (!data) return [];
+  if (!data.endsWith("\0")) throw new Error("Incomplete Linux process list");
+  return data.slice(0, -1).split("\0");
+}
+
+function observeCoreA3Process(pid: number, detail: CoreA3ProcessDetail): CoreA3ProcessObservation {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { kind: "unknown" };
+  if (process.platform === "darwin") return observeDarwinProcess(pid, detail);
+  try {
+    const born = readLinuxBirth(pid);
+    if (!born) return { kind: "gone" };
+    const path = "/proc/" + pid;
+    const uid = statSync(path).uid;
+    const sample = { kind: "present", birth: born.bootId + ":" + born.startTicks, uid } as const;
+    const execution =
+      detail === "execution" && uid === process.getuid?.()
+        ? {
+            exe: readlinkSync(path + "/exe"),
+            argv: readLinuxProcessList(path + "/cmdline"),
+            cwd: readlinkSync(path + "/cwd"),
+          }
+        : undefined;
+    const environment =
+      detail === "environment" && uid === process.getuid?.()
+        ? readLinuxProcessList(path + "/environ")
+        : undefined;
+    if (statSync(path).uid !== uid || !equal(readLinuxBirth(pid), born)) return { kind: "unknown" };
+    return { ...sample, execution, environment };
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+function ownedProcess(pid: number, detail: CoreA3ProcessDetail) {
+  check(Number.isSafeInteger(pid) && pid > 0, "invalid PID");
+  const sample = observeCoreA3Process(pid, detail);
+  check(
+    sample.kind === "present" && sample.birth && sample.uid === process.getuid!(),
+    "missing process instance or invalid owner",
+  );
+  return sample;
+}
+
+type Server = {
+  endpoint: string;
+  id: string;
+  socket: string;
+  pid: number;
+  birth: string;
+  peer?: string;
+};
+type ReadRpc = (
+  method: "hello" | "server.status" | "terminal.get",
+  params?: object,
+) => Promise<any>;
+type ConnectedRpc = (
+  method: Parameters<ReadRpc>[0] | "terminal.run",
+  params?: object,
+) => Promise<any>;
+
+async function withServer<T>(
+  config: ReturnType<typeof settings>,
+  signal: AbortSignal | undefined,
+  expected: Server | undefined,
+  use: (binding: Server, call: ReadRpc, launch?: (params: object) => Promise<any>) => Promise<T>,
+): Promise<T> {
+  const { endpoint, id } = config;
+  const socket = socketIdentity(endpoint);
+  if (expected)
+    check(
+      expected.socket === socket && expected.endpoint === endpoint,
+      "Core process instance changed",
+    );
+  const verify = async (
+    call: ReadRpc,
+    peer?: string,
+    launch?: (params: object) => Promise<any>,
+  ) => {
+    if (expected) check(expected.peer === peer, "Core peer generation changed");
+    const hello = await call("hello", { generation: 1 });
+    const status = await call("server.status");
+    check(
+      hello?.generation === 1 &&
+        hello?.version === "0.1.23" &&
+        hello.core?.id === id &&
+        status?.core?.id === id &&
+        (!peer || (peer.split(":")[0] === String(status.pid) && status.version === "0.1.23")) &&
+        socketIdentity(endpoint) === socket,
+      "Core instance changed or is not the pinned release",
+    );
+    const binding = {
+      endpoint,
+      id,
+      socket,
+      pid: status.pid as number,
+      birth: ownedProcess(status.pid, "instance").birth,
+      ...(peer ? { peer } : {}),
+    };
+    if (expected) check(equal(expected, binding), "Core process instance changed");
+    return await use(binding, call, launch);
+  };
+  if (process.platform !== "darwin")
+    return await verify((method, params) => rpc(endpoint, method, params, signal));
+  return await withCoreA3Relay(endpoint, signal, async (peer, exchange) => {
+    let sequence = 0;
+    const call: ConnectedRpc = async (method, params = {}) => {
+      const id = ++sequence;
+      const response = JSON.parse(
+        await exchange(JSON.stringify({ jsonrpc: "2.0", id, method, params })),
+      );
+      check(
+        response?.jsonrpc === "2.0" &&
+          response.id === id &&
+          !response.error &&
+          Object.hasOwn(response, "result"),
+        "RPC response rejected: " + method,
+      );
+      return response.result;
+    };
+    return await verify(
+      call,
+      peer,
+      expected?.peer ? (params) => call("terminal.run", params) : undefined,
+    );
+  });
+}
+
+type Session = { id: string; path: string };
+type Process = {
+  address: string;
+  created: number;
+  pid: number;
+  birth: string;
+  argv: string[];
+  cwd: string;
+};
+export type CoreA3Binding = { server: Server; process: Process; session: Session };
+type Reservation = { session: Session; owner: CoreA3Binding; runId: string };
+
+function sessionHeader(session: Session, cwd: string) {
+  check(
+    realpathSync(session.path) === session.path && lstatSync(session.path).isFile(),
+    "noncanonical session file",
+  );
+  const header = SessionManager.open(session.path).getHeader();
+  check(header?.id === session.id && header.cwd === cwd, "session header mismatch");
+}
+
+function nativeSession(
+  ctx: ExtensionContext,
+  config: ReturnType<typeof settings>,
+  persisted: boolean,
+): Session {
+  const path = ctx.sessionManager.getSessionFile();
+  const id = ctx.sessionManager.getSessionId();
+  check(
+    id && path && dirname(path) === config.sessionDir && ctx.cwd === process.cwd(),
+    "native Pi session/file unavailable",
+  );
+  if (persisted || statSync(path, { throwIfNoEntry: false })) sessionHeader({ id, path }, ctx.cwd);
+  return { id, path };
+}
+
+function sameTerminal(t: any, address: string, cwd: string, argv?: string[]) {
+  check(
+    t?.address === address &&
+      t.cwd === cwd &&
+      (process.platform === "darwin" || t.keep === false) &&
+      t.rm === false &&
+      t.parent === null &&
+      Number.isSafeInteger(t.created_ms) &&
+      (!argv || equal(t.argv, argv)),
+    "terminal identity/configuration mismatch",
+  );
+}
+
+function liveProcess(t: any, config: ReturnType<typeof settings>): Process {
+  check(t.state === "live" && Array.isArray(t.argv), "not a live Pi terminal");
+  if (config.helper)
+    check(
+      t.argv[0] === config.helper &&
+        (t.argv[1] === "clean-pi-agent" || t.argv[1] === "clean-pi-lead"),
+      "not the trusted clean Pi invocation",
+    );
+  const argv = config.helper ? t.argv.slice(2) : t.argv;
+  check(argv[0] === config.pi, "not the pinned Pi invocation");
+  const pid = t.pid as number;
+  const { birth, execution } = ownedProcess(pid, "execution");
+  check(
+    execution?.exe === config.pi && execution.cwd === t.cwd && equal(execution.argv, argv),
+    "process instance/argv/cwd mismatch",
+  );
+  return {
+    address: t.address,
+    created: t.created_ms,
+    pid,
+    birth,
+    argv: t.argv,
+    cwd: t.cwd,
+  };
+}
+
+async function terminal(
+  config: ReturnType<typeof settings>,
+  expected: Server,
+  address: string,
+  signal?: AbortSignal,
+) {
+  check(/^t[0-9a-z]+$/.test(address), "invalid terminal address");
+  return await withServer(config, signal, expected, async (binding, call) => {
+    const result = await call("terminal.get", { terminal: address });
+    checkServerProcess(binding);
+    return result;
+  });
+}
+
+function checkServerProcess(binding: Server) {
+  check(
+    socketIdentity(binding.endpoint) === binding.socket &&
+      binding.birth === ownedProcess(binding.pid, "instance").birth,
+    "Core changed during observation",
+  );
+}
+
+let admittedServer: Server | undefined;
+
+export async function observeCoreA3Session(
+  ctx: ExtensionContext,
+  persisted: boolean,
+  expected = admittedServer,
+): Promise<CoreA3Binding> {
+  const config = settings();
+  const session = nativeSession(ctx, config, persisted);
+  const address = managedPaneId()!;
+  if (admittedServer) check(equal(admittedServer, expected), "Core admission already pinned");
+  return await withServer(config, ctx.signal, expected, async (server, call) => {
+    const t = await call("terminal.get", { terminal: address });
+    sameTerminal(t, address, ctx.cwd);
+    if (config.helper)
+      check(
+        t.argv?.[1] === (process.env[RESERVATION] ? "clean-pi-agent" : "clean-pi-lead"),
+        "clean Pi role mismatch",
+      );
+    const current = liveProcess(t, config);
+    checkServerProcess(server);
+    check(
+      current.pid === process.pid && equal(nativeSession(ctx, config, persisted), session),
+      "current Pi execution changed",
+    );
+    if (server.peer) admittedServer = server;
+    return { server, process: current, session };
+  });
+}
+
+export function coreA3Workspace(owner: CoreA3Binding): string {
+  return "core-a3-" + owner.server.id + "-" + owner.process.address;
+}
+
+export function coreA3SessionDirectory(): string {
+  return settings().sessionDir;
+}
+
+export async function verifyCoreA3Child(
+  ctx: ExtensionContext,
+  runId: string,
+  ownerId: string,
+  workspace: string,
+  rootSessionId: string | undefined,
+) {
+  const value = process.env[RESERVATION];
+  check(value, "missing launch reservation");
+  const reserved = JSON.parse(value) as Reservation;
+  const current = await observeCoreA3Session(ctx, true, reserved.owner.server);
+  check(
+    reserved.runId === runId &&
+      reserved.owner.session.id === ownerId &&
+      equal(reserved.session, current.session) &&
+      equal(reserved.owner.server, current.server) &&
+      current.process.address !== reserved.owner.process.address,
+    "owner/run/reservation mismatch",
+  );
+  await verifyCoreA3Live(reserved.owner, ctx.signal);
+  if (rootSessionId === ownerId) {
+    check(coreA3Workspace(reserved.owner) === workspace, "Lead workspace mismatch");
+  } else {
+    const p = reserved.owner.process;
+    const { birth, environment } = ownedProcess(p.pid, "environment");
+    check(
+      rootSessionId &&
+        p.birth === birth &&
+        environment?.includes("PI_HERDSMAN_ROOT_SESSION_ID=" + rootSessionId) &&
+        environment.includes("PI_HERDSMAN_WORKSPACE_ID=" + workspace) &&
+        environment.includes("PI_HERDSMAN_DEPTH=1"),
+      "managed owner workspace/root mismatch",
+    );
+  }
+  return current;
+}
+
+export function assertCoreA3LaunchSupported(): void {
+  check(
+    process.platform === "darwin" && darwinProcessSupported(),
+    "native launch transport unavailable",
+  );
+  check(!process.env[RESERVATION], "nested Core launch has no environment provenance");
+}
+
+export async function launchCoreA3(
+  owner: CoreA3Binding,
+  session: Session,
+  runId: string,
+  extension: string,
+  args: string[],
+  env: string[],
+  signal?: AbortSignal,
+): Promise<CoreA3Binding> {
+  assertCoreA3LaunchSupported();
+  const config = settings();
+  const home = process.env.HOME;
+  check(home && isAbsolute(home), "missing absolute owner HOME");
+  check(
+    owner.server.peer &&
+      equal(owner.server, admittedServer) &&
+      owner.process.pid === process.pid &&
+      owner.process.address === managedPaneId() &&
+      dirname(owner.session.path) === config.sessionDir &&
+      dirname(session.path) === config.sessionDir &&
+      session.path !== owner.session.path &&
+      session.id !== owner.session.id,
+    "missing peer or exact launch sessions",
+  );
+  const argv = [
+    ...(config.helper ? [config.helper, "clean-pi-agent"] : []),
+    config.pi,
+    "--agent-dir",
+    config.profile,
+    "--session-dir",
+    config.sessionDir,
+    "--session",
+    session.path,
+    "--extension",
+    extension,
+    "--no-mcp",
+    ...args,
+  ];
+  const childEnv = Object.fromEntries(
+    env.map((entry) => {
+      const index = entry.indexOf("=");
+      check(index > 0, "invalid child environment");
+      return [entry.slice(0, index), entry.slice(index + 1)];
+    }),
+  );
+  let dispatched = false;
+  try {
+    return await withServer(config, signal, owner.server, async (server, call, launch) => {
+      check(launch, "native launch transport unavailable");
+      const p = owner.process;
+      const current = await call("terminal.get", { terminal: p.address });
+      sameTerminal(current, p.address, p.cwd, p.argv);
+      check(equal(liveProcess(current, config), p), "live process generation mismatch");
+      sessionHeader(owner.session, p.cwd);
+      sessionHeader(session, p.cwd);
+      checkServerProcess(server);
+      const space = current.labels?.["herdr.space"];
+      check(typeof space === "string" && space.length > 0, "missing Lead App space label");
+      const name = "a3-" + runId.slice(0, 20);
+      dispatched = true;
+      const t = await launch({
+        argv,
+        cwd: p.cwd,
+        name,
+        no_parent: true,
+        no_notify: true,
+        keep: true,
+        rm: false,
+        wait: false,
+        labels: { "herdr.space": space, "herdr.tab": childEnv.PI_HERDSMAN_LABEL ?? name },
+        env: {
+          ...childEnv,
+          [CORE_A3_ENV]: "1",
+          [ID]: config.id,
+          [SOCKET]: config.endpoint,
+          [PI]: config.pi,
+          [RESERVATION]: JSON.stringify({ session, owner, runId } satisfies Reservation),
+          PI_CODING_AGENT_DIR: config.profile,
+          PI_CODING_AGENT_SESSION_DIR: config.sessionDir,
+          // Core inherits its own environment unless a launch explicitly overrides it.
+          HOME: home,
+          TMPDIR: config.tmp,
+        },
+      });
+      check(
+        typeof t?.address === "string" && /^t[0-9a-z]+$/.test(t.address) && t.address !== p.address,
+        "missing/ambiguous launch address",
+      );
+      sameTerminal(t, t.address, p.cwd, argv);
+      const found = await call("terminal.get", { terminal: t.address });
+      sameTerminal(found, t.address, p.cwd, argv);
+      check(
+        found.created_ms === t.created_ms && (t.pid === null || t.pid === found.pid),
+        "launch generation changed",
+      );
+      checkServerProcess(server);
+      return { server, process: liveProcess(found, config), session };
+    });
+  } catch (error) {
+    if (!dispatched) throw error;
+    throw new Error("Core A3 launch outcome unverified; preserve reservation and do not retry", {
+      cause: error,
+    });
+  }
+}
+
+export async function verifyCoreA3Live(
+  binding: CoreA3Binding,
+  signal?: AbortSignal,
+): Promise<void> {
+  const config = settings();
+  const p = binding.process;
+  const t = await terminal(config, binding.server, p.address, signal);
+  sameTerminal(t, p.address, p.cwd, p.argv);
+  check(equal(liveProcess(t, config), p), "live process generation mismatch");
+  sessionHeader(binding.session, p.cwd);
+}
+
+// argv is verified independently on both sides. Don't duplicate it in the
+// bounded startup envelope, which already carries the assignment identity.
+export function coreA3StartupProof(binding: CoreA3Binding) {
+  const { argv: _argv, ...process } = binding.process;
+  return { ...binding, process };
+}
+
+export function verifyCoreA3Startup(expected: CoreA3Binding, observed: unknown): void {
+  check(
+    equal(observed, coreA3StartupProof(expected)),
+    "missing or mismatched managed startup binding",
+  );
+}
+
+export function verifyCoreA3Owner(expected: CoreA3Binding, current: CoreA3Binding): void {
+  check(equal(expected, current), "verified owner changed");
+}
+
+export async function coreA3Settled(
+  binding: CoreA3Binding,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const config = settings();
+  const p = binding.process;
+  const t = await terminal(config, binding.server, p.address, signal);
+  sameTerminal(t, p.address, p.cwd, p.argv);
+  check(t.created_ms === p.created, "settlement generation mismatch");
+  if (t.state === "live") {
+    check(equal(liveProcess(t, config), p), "settlement process changed");
+    return false;
+  }
+  check(
+    t.state === "finished" &&
+      t.exit_code === 0 &&
+      t.signal === null &&
+      (process.platform !== "darwin" || t.reason === "exited"),
+    "clean process exit unproven",
+  );
+  const current = observeCoreA3Process(p.pid, "instance");
+  check(
+    current.kind === "gone" ||
+      (current.kind === "present" && current.birth && current.birth !== p.birth),
+    "clean process exit unproven",
+  );
+  return true;
+}

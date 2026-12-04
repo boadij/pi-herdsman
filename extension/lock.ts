@@ -195,7 +195,7 @@ function readProcessLockOwner(path: string, owner: string, verifyIntegrity: bool
   return claim;
 }
 
-function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
+export function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
   const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
   let stat: string;
   try {

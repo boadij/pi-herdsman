@@ -66,7 +66,7 @@ export type ManagedAgentStartupOutcome = Pick<
   ManagedAgentState,
   "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId"
 > & { version: 5; build: RuntimeBuild } & (
-    | { status: "ready" }
+    | { status: "ready"; coreA3?: unknown }
     | { status: "failed"; error: string; stage: ManagedAgentStartupStage }
   );
 export type ManagedAgentStartupStage =
@@ -432,6 +432,7 @@ function validate(
       "status",
       "error",
       "stage",
+      "coreA3",
     ];
     if (Object.keys(v).some((key) => !allowed.includes(key)))
       throw new Error("Unknown mailbox field");
@@ -444,6 +445,7 @@ function validate(
       v.status === "ready"
         ? "error" in v || "stage" in v
         : v.status !== "failed" ||
+          "coreA3" in v ||
           typeof v.error !== "string" ||
           !v.error.trim() ||
           v.error.length > 256 ||
