@@ -4,10 +4,11 @@ Thank you to everyone who has meaningfully contributed to Pi Herdsman's
 development through code, bug reports, investigations, testing, technical
 discussions, and ideas.
 
-These acknowledgments recognize documented contributions that helped improve
-the project, deepen understanding, or inform its technical direction.
-Contributions do not need to result in merged code or accepted proposals to
-qualify.
+These acknowledgments recognize contributions with documented practical impact:
+merged changes, reports and investigations that helped resolve or diagnose
+problems, testing that validated solutions, and proposals that informed
+implemented decisions. Contributions do not need to include authored code, but
+participation or a proposal alone is not sufficient.
 
 This is not a ranking or exhaustive history. Credit reflects each person's
 actual contribution, without attributing implementations to people who did not
@@ -29,21 +30,21 @@ author them. Corrections and additions are welcome.
 
 - **[@FireTheDevil](https://github.com/FireTheDevil)** - Helped shape and test managed-Agent context sharing ([issue #232](https://github.com/boadij/pi-herdsman/issues/232); [PR #329](https://github.com/boadij/pi-herdsman/pull/329)), lean capability discovery ([issue #367](https://github.com/boadij/pi-herdsman/issues/367); [PR #380](https://github.com/boadij/pi-herdsman/pull/380)), and dynamic tool inheritance ([issue #451](https://github.com/boadij/pi-herdsman/issues/451); [PR #463](https://github.com/boadij/pi-herdsman/pull/463)).
 
-- **[@G4bar](https://github.com/G4bar)** - Researched an opt-in project memory proposal with a prototype, tests, and benchmarks, helping clarify the boundary with standalone Pi extensions ([issue #410](https://github.com/boadij/pi-herdsman/issues/410)).
-
 - **[@gian-reto](https://github.com/gian-reto)** - Shared a working declarative Nix derivation for Pi Herdsman, demonstrating an installation approach without requiring a dedicated flake ([issue #327](https://github.com/boadij/pi-herdsman/issues/327)).
 
 - **[@gnuts](https://github.com/gnuts)** - Shared multi-repository and cross-model review experience, highlighting supervision challenges and motivating an on-demand workflow guide and opt-in cross-directory delegation ([discussion #179](https://github.com/boadij/pi-herdsman/discussions/179); follow-up [PR #1054](https://github.com/boadij/pi-herdsman/pull/1054), [PR #1058](https://github.com/boadij/pi-herdsman/pull/1058)).
 
-- **[@jadc](https://github.com/jadc)** - Identified shell-history pollution from automatically launched Pi commands, prompting discussion of an upstream Herdr improvement ([issue #143](https://github.com/boadij/pi-herdsman/issues/143)).
+- **[@jadc](https://github.com/jadc)** - Identified shell-history pollution from automatically launched Pi commands, leading to an [upstream Herdr discussion](https://github.com/herdrdev/herdr/discussions/4629) about addressing it at the launcher ([issue #143](https://github.com/boadij/pi-herdsman/issues/143)).
 
-- **[@jszaday](https://github.com/jszaday)** - Implemented configurable Agent nesting and prompt visibility of nested descendants, and proposed nonblocking owner notifications ([PR #866](https://github.com/boadij/pi-herdsman/pull/866), [PR #877](https://github.com/boadij/pi-herdsman/pull/877), [issue #908](https://github.com/boadij/pi-herdsman/issues/908); follow-up [PR #917](https://github.com/boadij/pi-herdsman/pull/917)).
+- **[@jszaday](https://github.com/jszaday)** - Implemented configurable Agent nesting, diagnosed and fixed delayed nested descendant visibility in the root status tree with measurements and regression coverage, and proposed nonblocking owner notifications ([PR #866](https://github.com/boadij/pi-herdsman/pull/866), [issue #872](https://github.com/boadij/pi-herdsman/issues/872), [PR #877](https://github.com/boadij/pi-herdsman/pull/877), [issue #908](https://github.com/boadij/pi-herdsman/issues/908); follow-up [PR #917](https://github.com/boadij/pi-herdsman/pull/917)).
 
 - **[@kozer](https://github.com/kozer)** - Fixed delegated-child model resolution for extension-provided providers and preserved useful startup failures ([PR #139](https://github.com/boadij/pi-herdsman/pull/139), [PR #140](https://github.com/boadij/pi-herdsman/pull/140)).
 
 - **[@leakless21](https://github.com/leakless21)** - Diagnosed and fixed safe shell settlement when prompt hooks share a foreground process group ([issue #386](https://github.com/boadij/pi-herdsman/issues/386), [PR #388](https://github.com/boadij/pi-herdsman/pull/388)).
 
 - **[@Lellarap](https://github.com/Lellarap)** - Diagnosed provider-incompatible tool schemas with a minimal reproduction ([issue #132](https://github.com/boadij/pi-herdsman/issues/132); follow-up [PR #133](https://github.com/boadij/pi-herdsman/pull/133)).
+
+- **[@MA22DE](https://github.com/MA22DE)** - Proposed named Lead definitions for project delegation and resumption, providing a concrete R&D use case that informed the shipped Coordinator profile system ([issue #1127](https://github.com/boadij/pi-herdsman/issues/1127); follow-up [PR #1145](https://github.com/boadij/pi-herdsman/pull/1145)).
 
 - **[@mcdp-adk](https://github.com/mcdp-adk)** - Reproduced and traced the loss of late-activated Code Mode and MCP tools during session-tree navigation ([issue #1006](https://github.com/boadij/pi-herdsman/issues/1006); follow-up [PR #1010](https://github.com/boadij/pi-herdsman/pull/1010)).
 
@@ -61,11 +62,11 @@ author them. Corrections and additions are welcome.
 
 - **[@punk-dev-robot](https://github.com/punk-dev-robot)** - Fixed discovery of symlinked Agent definitions, including disabled overlays ([issue #390](https://github.com/boadij/pi-herdsman/issues/390), [PR #392](https://github.com/boadij/pi-herdsman/pull/392)).
 
-- **[@raphaelbahat](https://github.com/raphaelbahat)** - Explored explicit delegation dependencies and the Manager/runtime scheduling boundary ([issue #343](https://github.com/boadij/pi-herdsman/issues/343)), and reproduced incorrect Pi agent-directory inheritance in Manager-created worktree Leads ([issue #1072](https://github.com/boadij/pi-herdsman/issues/1072); follow-up [PR #1076](https://github.com/boadij/pi-herdsman/pull/1076)).
+- **[@raphaelbahat](https://github.com/raphaelbahat)** - Reproduced incorrect Pi agent-directory inheritance in Manager-created worktree Leads and traced missing Herdr integration files in alternate Pi homes to misleading startup failures, leading to consistent Pi-home forwarding and actionable preflight diagnostics ([issue #1072](https://github.com/boadij/pi-herdsman/issues/1072), [issue #1123](https://github.com/boadij/pi-herdsman/issues/1123); follow-up [PR #1076](https://github.com/boadij/pi-herdsman/pull/1076), [PR #1129](https://github.com/boadij/pi-herdsman/pull/1129)).
 
 - **[@teddyhwang](https://github.com/teddyhwang)** - Identified misleading shell-tool guidance for read-only Agents ([issue #395](https://github.com/boadij/pi-herdsman/issues/395); follow-up [PR #396](https://github.com/boadij/pi-herdsman/pull/396)) and documented the operational cost of managed-Agent startup timeouts after child exit ([issue #1002](https://github.com/boadij/pi-herdsman/issues/1002)).
 
-- **[@teicheld](https://github.com/teicheld)** - Traced Chief's inability to discover ordinary Leads outside Git repositories and reproduced Manager-to-Chief reply delivery failures on a fresh default installation ([issue #918](https://github.com/boadij/pi-herdsman/issues/918), [issue #1045](https://github.com/boadij/pi-herdsman/issues/1045); follow-up [PR #937](https://github.com/boadij/pi-herdsman/pull/937), [PR #1050](https://github.com/boadij/pi-herdsman/pull/1050)).
+- **[@teicheld](https://github.com/teicheld)** - Reproduced Chief/Manager discovery and communication regressions, proposed clearer Manager reply instructions, helped confirm restrictive authority-directory permissions as a startup failure cause, and reported Coordinator shell-readiness failures. Diagnosed the Codex-incompatible Coordinator schema pattern and proposed the fix that informed the merged correction ([issue #918](https://github.com/boadij/pi-herdsman/issues/918), [issue #1045](https://github.com/boadij/pi-herdsman/issues/1045), [issue #1065](https://github.com/boadij/pi-herdsman/issues/1065), [issue #1229](https://github.com/boadij/pi-herdsman/issues/1229), [issue #1251](https://github.com/boadij/pi-herdsman/issues/1251), [issue #1267](https://github.com/boadij/pi-herdsman/issues/1267); follow-up [PR #937](https://github.com/boadij/pi-herdsman/pull/937), [PR #1050](https://github.com/boadij/pi-herdsman/pull/1050), [PR #1253](https://github.com/boadij/pi-herdsman/pull/1253), [PR #1254](https://github.com/boadij/pi-herdsman/pull/1254), [PR #1269](https://github.com/boadij/pi-herdsman/pull/1269)).
 
 - **[@tsubus](https://github.com/tsubus)** - Reported repeated invalid delegation attempts that exposed a tool-input regression ([issue #146](https://github.com/boadij/pi-herdsman/issues/146); follow-up [PR #148](https://github.com/boadij/pi-herdsman/pull/148)).
 

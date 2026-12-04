@@ -1098,7 +1098,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       ),
       definition: Type.Optional(
         Type.String({
-          pattern: DEFINITION_NAME_PATTERN.source,
+          pattern: DEFINITION_NAME_PATTERN,
           description: "Assigned Lead launch definition. Defaults to managed-lead.",
         }),
       ),
@@ -1121,7 +1121,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       ...staffBranchParameters.properties,
       definition: Type.Optional(
         Type.String({
-          pattern: DEFINITION_NAME_PATTERN.source,
+          pattern: DEFINITION_NAME_PATTERN,
           description:
             "Assert the saved assigned Lead definition. Omit to use the saved selection.",
         }),
