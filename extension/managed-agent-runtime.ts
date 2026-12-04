@@ -1,4 +1,11 @@
 import { isAbsolute, join, resolve } from "node:path";
+import {
+  coreA3Enabled,
+  coreA3StartupProof,
+  managedPaneId,
+  verifyCoreA3Child,
+  type CoreA3Binding,
+} from "./core-a3.ts";
 import { existsSync, realpathSync } from "node:fs";
 import type {
   ExtensionAPI,
@@ -546,7 +553,7 @@ export function managedAgentEnvironmentIdentity(
   const ownerSessionId = e.PI_HERDSMAN_OWNER_SESSION_ID;
   const workspaceId = e.PI_HERDSMAN_WORKSPACE_ID;
   const agentLabel = e.PI_HERDSMAN_LABEL;
-  const paneId = e.HERDR_PANE_ID;
+  const paneId = managedPaneId(e);
   const agentDefinition = e.PI_HERDSMAN_AGENT_DEFINITION;
   if (
     typeof runId !== "string" ||
@@ -667,7 +674,7 @@ export function validateManagedAgentIdentity(input: {
     !mailbox ||
     state.workspaceId !== env.PI_HERDSMAN_WORKSPACE_ID ||
     state.agentLabel !== env.PI_HERDSMAN_LABEL ||
-    state.paneId !== env.HERDR_PANE_ID ||
+    state.paneId !== managedPaneId(env) ||
     state.ownerSessionId !== env.PI_HERDSMAN_OWNER_SESSION_ID ||
     (state.rootSessionId !== undefined &&
       (!env.PI_HERDSMAN_ROOT_SESSION_ID?.trim() ||
@@ -1038,6 +1045,7 @@ export function createManagedAgentMetadataPublisher(pi: ExtensionAPI) {
       patch: ManagedAgentMetadataPatch,
       resetSession = false,
     ) {
+      if (coreA3Enabled()) return;
       const runtime = {
         label: state.agentLabel,
         paneId: state.paneId,
@@ -2781,6 +2789,11 @@ export function registerManagedAgentRuntime(
       event.input.timeout = options.shellTimeoutSeconds;
   });
   const allowedAgentDefinitions = allowedAgentDefinitionsFromEnv();
+  if (coreA3Enabled())
+    pi.on("tool_call", (event) => {
+      if (event.toolName === "await_owner" || event.toolName === "notify_owner")
+        return { block: true, reason: "Owner interaction is outside Core A3." };
+    });
   const agentDepth = agentDepthFromEnv();
   const delegationEnabled = allowedAgentDefinitions.length > 0;
   const ownToolsSnapshot = (): { ownTools?: string[] } => {
@@ -2794,9 +2807,14 @@ export function registerManagedAgentRuntime(
     | { sessionId: string; definitions: Record<string, unknown>[] }
     | undefined;
   let modelCatalogSnapshot: { sessionId: string; text: string } | undefined;
+  let coreOwner: CoreA3Binding | undefined;
   const controller = delegationEnabled
     ? createAgentController(pi, {
         ...options.controllerOptions,
+        ...(coreA3Enabled() && {
+          coreA3Owner: () => coreOwner,
+          workspaceId: () => (coreOwner ? process.env.PI_HERDSMAN_WORKSPACE_ID! : ""),
+        }),
         managedAgentRootSessionId: (ctx) => {
           const rootSessionId = managedAgentControllerIdentity(ctx).rootSessionId;
           if (!rootSessionId?.trim())
@@ -2812,7 +2830,7 @@ export function registerManagedAgentRuntime(
         build: options.build,
       })
     : undefined;
-  if (controller) {
+  if (controller && !coreA3Enabled()) {
     const scope = {
       kind: "managed-agent" as const,
       allowedAgentDefinitions: new Set(allowedAgentDefinitions),
@@ -3101,7 +3119,7 @@ export function registerManagedAgentRuntime(
     requestState.reset();
   };
   const clearAgentRuntimes = () => controller?.clearRuntimes();
-  if (controller) {
+  if (controller && !coreA3Enabled()) {
     pi.on("session_tree", (_event: unknown, ctx: ExtensionContext) => {
       if (controller.sessionActive())
         controller.sessionTreeChanged(ctx, controller.sessionSignal());
@@ -3358,6 +3376,9 @@ export function registerManagedAgentRuntime(
     build: options.build,
     delegationEnabled,
     statusRuntime: options.statusRuntime,
+    setCoreOwnerBinding: (binding) => {
+      coreOwner = binding;
+    },
     startControllerSession: () => {
       if (!controller) return;
       controller.abortSession();
@@ -3519,6 +3540,7 @@ export function registerManagedAgentRuntime(
     clearControllerRuntimes: clearAgentRuntimes,
     cleanupResultTimers: resultLifecycle.cleanup,
     shutdownController: () => {
+      coreOwner = undefined;
       if (!controller) return;
       controller.abortSession();
       controller.clearSession();
@@ -3756,8 +3778,15 @@ export function managedAgentEnvironmentError(): string | undefined {
   if (agentMailboxPath(e.PI_HERDSMAN_WORKSPACE_ID, e.PI_HERDSMAN_LABEL) !== e.PI_HERDSMAN_MAILBOX)
     return "PI_HERDSMAN_MAILBOX does not match workspace/label";
   if (!e.PI_HERDSMAN_AGENT_DEFINITION?.trim()) return "PI_HERDSMAN_AGENT_DEFINITION missing";
-  if (!e.HERDR_PANE_ID?.trim()) return "HERDR_PANE_ID missing";
+  if (!managedPaneId(e)?.trim())
+    return coreA3Enabled(e) ? "Core terminal address missing" : "HERDR_PANE_ID missing";
   try {
+    if (
+      coreA3Enabled(e) &&
+      parseAllowedAgentDefinitions(e.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS).length &&
+      parseAgentDepth(e.PI_HERDSMAN_DEPTH) !== 1
+    )
+      return "Core A4 only supports delegation at managed depth 1";
     parseAllowedAgentDefinitions(e.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS);
     parseAgentDepth(e.PI_HERDSMAN_DEPTH);
   } catch (error) {
@@ -3925,6 +3954,7 @@ export function registerManagedAgentSessionStartHandler(
   options: {
     build: RuntimeBuild;
     delegationEnabled: boolean;
+    setCoreOwnerBinding?(binding: CoreA3Binding): void;
     startControllerSession(): void;
     resetRequestPump(): void;
     resetLeafStatus(): void;
@@ -3958,7 +3988,7 @@ export function registerManagedAgentSessionStartHandler(
   },
 ): void {
   let pendingStartup: (() => Promise<void>) | undefined;
-  pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
+  pi.on("session_start", async (event, ctx: ExtensionContext) => {
     pendingStartup = undefined;
     let verified: ManagedAgentState | undefined;
     let clearInitialStartupModel: (() => void) | undefined;
@@ -3978,8 +4008,18 @@ export function registerManagedAgentSessionStartHandler(
       execution.agentContext = ctx;
       const candidate = options.environmentIdentity(ctx);
       if (!candidate) throw new Error("invalid agent environment");
-      options.ensureAgentIdentity(ctx);
+      if (coreA3Enabled() && event.reason !== "startup")
+        throw new Error("Core A3 only supports a fresh managed startup");
       verified = candidate;
+      if (coreA3Enabled())
+        await verifyCoreA3Child(
+          ctx,
+          candidate.runId,
+          candidate.ownerSessionId,
+          candidate.workspaceId,
+          candidate.rootSessionId,
+        );
+      options.ensureAgentIdentity(ctx);
       // Capture the child catalog before roster preparation yields or bootstrap runs.
       let expectedStartupModel: CapturedStartupModelExpectation | undefined;
       if (process.env[EXPECTED_STARTUP_MODEL_ENV] !== undefined) {
@@ -3994,9 +4034,10 @@ export function registerManagedAgentSessionStartHandler(
         startupStage = "definition";
       }
       if (options.delegationEnabled) await options.prepareDelegatingRoster(ctx);
-      if (options.delegationEnabled) options.statusRuntime.start(ctx);
+      if (options.delegationEnabled && !coreA3Enabled()) options.statusRuntime.start(ctx);
       const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
       const existing = readAgentState(mailbox);
+      if (coreA3Enabled() && existing) throw new Error("Core A3 does not recover managed state");
       if (existing && !options.sameIdentity(existing, candidate))
         throw new Error("agent session identity changed while state existed");
       execution.assignment = candidate;
@@ -4099,6 +4140,15 @@ export function registerManagedAgentSessionStartHandler(
       }
       const finishStartup = async () => {
         if (!execution.assignment) throw new Error("Managed Agent startup state is unavailable");
+        const coreA3 = coreA3Enabled()
+          ? await verifyCoreA3Child(
+              ctx,
+              candidate.runId,
+              candidate.ownerSessionId,
+              candidate.workspaceId,
+              candidate.rootSessionId,
+            )
+          : undefined;
         startupStage = "mailbox_state";
         const release = options.claimAssignmentLock(mailbox, "session_start", {
           label: execution.assignment.agentLabel,
@@ -4130,7 +4180,8 @@ export function registerManagedAgentSessionStartHandler(
         if (options.delegationEnabled) {
           startupStage = "controller_recovery";
           managedAgentControllerIdentity(ctx);
-          await options.recoverControllerRuntimes(ctx, metadataSignal);
+          if (!coreA3) await options.recoverControllerRuntimes(ctx, metadataSignal);
+          else options.setCoreOwnerBinding?.(coreA3);
         }
         if (expectedStartupModel) {
           startupStage = "model_restore";
@@ -4145,7 +4196,8 @@ export function registerManagedAgentSessionStartHandler(
         if (options.delegationEnabled) options.setControllerReady(true);
         if (execution.assignment.activeRequestId)
           options.touchActivity(Date.now(), forceActivityTouch);
-        if (options.delegationEnabled) options.startControllerHealthScanner(ctx, metadataSignal);
+        if (options.delegationEnabled && !coreA3)
+          options.startControllerHealthScanner(ctx, metadataSignal);
         execution.initialized = true;
         const definition = process.env.PI_HERDSMAN_AGENT_DEFINITION!;
         const label = execution.assignment.agentLabel;
@@ -4162,7 +4214,7 @@ export function registerManagedAgentSessionStartHandler(
           (error) => options.appendError(ctx, error),
         );
         options.pumpRequest(ctx);
-        if (!options.delegationEnabled && ctx.mode === "tui" && ctx.hasUI)
+        if (!coreA3 && !options.delegationEnabled && ctx.mode === "tui" && ctx.hasUI)
           options.startLeafStatus(ctx);
         startupStage = "metadata";
         const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
@@ -4195,6 +4247,7 @@ export function registerManagedAgentSessionStartHandler(
             agentLabel: candidate.agentLabel,
             paneId: candidate.paneId,
             status: "ready",
+            ...(coreA3 && { coreA3: coreA3StartupProof(coreA3) }),
           });
         } finally {
           releaseStartup();

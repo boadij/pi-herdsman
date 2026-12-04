@@ -1,4 +1,10 @@
 import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
+import {
+  coreA3Enabled,
+  coreA3Workspace,
+  observeCoreA3Session,
+  type CoreA3Binding,
+} from "./core-a3.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -118,6 +124,7 @@ import {
   LEAD_SCOPE_DESCRIPTION,
   canonicalSessionPath,
   createAgentStatusRuntime,
+  createAgentController,
   importResultBindings,
   collectSessionUsage,
   openOwnedAssignmentSession,
@@ -135,6 +142,7 @@ import {
 import {
   acquireCoordinatorAdmission,
   acquireProcessLock,
+  claimSessionActivationLock,
   claimAssignmentLock as claimManagedAssignmentLock,
   ProcessLockOccupiedError,
   tryClaimAssignmentLock,
@@ -413,7 +421,7 @@ const role = (): Role =>
     ? "managed-agent"
     : process.env.PI_HERDSMAN_MAILBOX !== undefined
       ? "unmanaged"
-      : process.env.HERDR_ENV === "1"
+      : coreA3Enabled() || process.env.HERDR_ENV === "1"
         ? "lead"
         : "unmanaged";
 async function placementSettings(_ctx: ExtensionContext): Promise<{ effective: SpawnPlacement }> {
@@ -1004,6 +1012,65 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       appendDurableError(pi, ctx, "pi_herdsman_cleanup_error", error);
     },
   };
+  if (processRole === "lead" && coreA3Enabled()) {
+    let owner: CoreA3Binding | undefined;
+    let releaseSession: (() => void) | undefined;
+    let releaseAdmission: (() => void) | undefined;
+    const controller = createAgentController(pi, {
+      ...controllerServices,
+      build: HERDSMAN_BUILD,
+      scope: { kind: "root" },
+      coreA3Owner: () => owner,
+      rootDelegationPolicy: () => (owner ? "all" : new Set()),
+      rootDelegationGeneration: () => {
+        if (!owner) throw new Error("Core A3 Lead is not initialized");
+        return {
+          sessionId: owner.session.id,
+          roleGeneration: 1,
+          role: "lead",
+          sessionKind: "ordinary",
+          authority: owner,
+          profile: undefined,
+        };
+      },
+      workspaceId: () => (owner ? coreA3Workspace(owner) : ""),
+      onChanged: () => {},
+      onWorkChanged: () => {},
+    });
+    controller.registerTools();
+    pi.on("session_start", async (event, ctx) => {
+      if (event.reason !== "startup") return;
+      try {
+        const binding = await observeCoreA3Session(ctx, false);
+        releaseAdmission = acquireCoordinatorAdmission(
+          getAgentDir(),
+          binding.server.endpoint,
+        ).release;
+        releaseSession = claimSessionActivationLock(binding.session.path);
+        owner = binding;
+        controller.beginSession();
+        controller.sessionStart();
+        ctx.ui.notify("Core A3 ordinary Lead ready (one fresh assignment).", "info");
+      } catch (error) {
+        releaseSession?.();
+        releaseAdmission?.();
+        releaseSession = releaseAdmission = undefined;
+        ctx.ui.notify(String(error), "error");
+      }
+    });
+    // Navigation and reloading into a new authority generation are outside A3.
+    pi.on("session_before_switch", () => ({ cancel: true }));
+    pi.on("session_before_fork", () => ({ cancel: true }));
+    pi.on("session_shutdown", () => {
+      owner = undefined;
+      controller.abortSession();
+      controller.shutdown();
+      releaseSession?.();
+      releaseAdmission?.();
+      releaseSession = releaseAdmission = undefined;
+    });
+    return;
+  }
   const FILES_SCHEMA = Type.Optional(
     Type.Array(
       Type.String({
