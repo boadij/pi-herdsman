@@ -11,6 +11,7 @@ import { initTheme, ProjectTrustStore, SessionManager } from "@earendil-works/pi
 import { Value } from "typebox/value";
 import { acquireProcessLock, claimProcessLock } from "./lock.ts";
 import {
+  COORDINATOR_DEFINITION_ENTRY,
   listPendingRetirements,
   listProjectAssignments,
   projectAssignmentPath,
@@ -44,6 +45,8 @@ import {
 } from "./support.ts";
 import { sameDirectory } from "./herdr.ts";
 
+const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
+
 initTheme("dark");
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -71,6 +74,7 @@ async function managerDelegateAssignmentTest(
   ancestorDecision: boolean | null = null,
   extendedPaths = false,
   authorityContention?: "publication" | "branch" | "conflict" | "cancel",
+  childStartupFailure?: "cancel-scope" | "trust-mismatch",
 ) {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "root-pane";
@@ -144,7 +148,11 @@ async function managerDelegateAssignmentTest(
   let primaryWorkspace = WORKSPACE;
   let savedSessionPath: string;
   const childSessionPath = () => savedSessionPath;
-  const childLaunchEnvironment = new Map<string, string>();
+  let childLaunchFlag: string;
+  let childLaunchId: string;
+  const childAbort = new AbortController();
+  const dispatchAbort = childStartupFailure === "cancel-scope" ? new AbortController() : undefined;
+  let childFailureVerified = false;
   let created = false;
   let createdBranch = "";
   let coordinatorTabCreated = false;
@@ -369,14 +377,7 @@ async function managerDelegateAssignmentTest(
       assert.equal(sameDirectory(args[args.indexOf("--cwd") + 1]!, childCwd), true);
       assert.equal(args[args.indexOf("--env") + 1], `PI_CODING_AGENT_DIR=${PI_AGENT_ROOT}`);
       assert.ok(args.includes("--no-focus"));
-      for (const [index, arg] of args.entries()) {
-        if (arg !== "--env") continue;
-        const entry = args[index + 1]!;
-        const separator = entry.indexOf("=");
-        const name = entry.slice(0, separator);
-        if (name.startsWith("PI_HERDSMAN_"))
-          childLaunchEnvironment.set(name, entry.slice(separator + 1));
-      }
+      assert.equal(args.filter((arg) => arg === "--env").length, 1);
       coordinatorTabCreated = true;
       return respond({
         tab: { tab_id: "child-tab", workspace_id: childWorkspace },
@@ -473,10 +474,14 @@ async function managerDelegateAssignmentTest(
       assert.equal(attempt.phase, "pending");
       assert.equal(attempt.sessionFile, savedSessionPath);
       assert.equal(attempt.terminalId, "child-terminal");
-      assert.equal(
-        attempt.launchId,
-        childLaunchEnvironment.get("PI_HERDSMAN_COORDINATOR_LAUNCH_ID"),
-      );
+      const prefix = `--${COORDINATOR_LAUNCH_FLAG}=`;
+      const flags = args.filter((arg) => arg.startsWith(prefix));
+      assert.equal(flags.length, 1);
+      childLaunchFlag = flags[0]!.slice(prefix.length);
+      const launch = JSON.parse(childLaunchFlag);
+      assert.equal(launch.launchId, attempt.launchId);
+      assert.equal(launch.projectTrusted, projectTrusted);
+      childLaunchId = attempt.launchId;
       const toolsIndex = args.indexOf("--tools");
       assert.notEqual(toolsIndex, -1);
       assert.equal(args.includes("--no-tools"), false);
@@ -637,36 +642,53 @@ async function managerDelegateAssignmentTest(
       });
     const result = await exec(command, args, options);
     if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
-      const previous = new Map<string, string | undefined>();
       try {
         await initializeLeadRuntime();
-        for (const [key, value] of childLaunchEnvironment) {
-          previous.set(key, process.env[key]);
-          process.env[key] = value;
-        }
+        lead.flagValues.set(COORDINATOR_LAUNCH_FLAG, childLaunchFlag);
         assert.equal(listCoordinationMessagePaths(supervisionRuntime(), childSession).length, 0);
         await invokeEventHandlers(lead, "session_start")({ reason: "startup" }, leadCtx);
         assert.equal(
           readLeadCoordinationState(supervisionRuntime(), childSession)?.startupAttestation,
           undefined,
         );
+        const identityEntries = () =>
+          lead.entries.filter(
+            (entry: any) =>
+              entry.type === "custom" &&
+              ["pi-herdsman-session-kind", COORDINATOR_DEFINITION_ENTRY].includes(entry.customType),
+          );
+        const beforeIdentity = identityEntries();
+        const beforeAttempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
+        assert.equal(beforeAttempt?.phase, "pending");
         await invokeEventHandlers(lead, "resources_discover")({}, leadCtx);
         const state = readLeadCoordinationState(supervisionRuntime(), childSession);
+        if (childStartupFailure) {
+          const attempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
+          assert.deepEqual(identityEntries(), beforeIdentity);
+          assert.equal(state, undefined);
+          if (childStartupFailure === "cancel-scope") {
+            assert.equal(childAbort.signal.aborted, true);
+            assert.deepEqual(attempt, beforeAttempt);
+            dispatchAbort!.abort(); // Do not wait for readiness from a cancelled child.
+          } else {
+            assert.ok(attempt?.phase === "failed");
+            assert.equal(attempt.launchId, childLaunchId);
+            assert.equal(attempt.failure.stage, "identity");
+            assert.equal(
+              attempt.failure.message,
+              "Assigned Lead startup assignment, definition or project trust did not match the verified launch",
+            );
+          }
+          childFailureVerified = true;
+          return result;
+        }
         const errors = lead.entries.filter(
           (entry: any) => entry.customType === "pi_herdsman_role_error",
         );
-        assert.equal(
-          state?.startupAttestation?.launchId,
-          childLaunchEnvironment.get("PI_HERDSMAN_COORDINATOR_LAUNCH_ID"),
-          JSON.stringify(errors),
-        );
+        assert.equal(state?.startupAttestation?.launchId, childLaunchId, JSON.stringify(errors));
         // Complete the startup presentation while the mock still has the child's environment.
         await t.waitFor(() => assert.equal(tabLabels.get("child-tab"), "Managed Lead"));
       } finally {
-        for (const [key, value] of previous) {
-          if (value === undefined) delete process.env[key];
-          else process.env[key] = value;
-        }
         process.env.HERDR_WORKSPACE_ID = WORKSPACE;
         process.env.HERDR_PANE_ID = "root-pane";
         process.env.HERDR_TAB_ID = "root-tab";
@@ -735,7 +757,22 @@ async function managerDelegateAssignmentTest(
     });
     lead = fakeChiefPi({
       activeTools: ["read"],
-      exec,
+      exec: async (command, args, options) => {
+        const response = await exec(command, args, options);
+        if (
+          childStartupFailure === "cancel-scope" &&
+          options?.signal === childAbort.signal &&
+          command === "herdr" &&
+          args[0] === "worktree" &&
+          args[1] === "list" &&
+          args[3] === childWorkspace
+        ) {
+          assert.equal(response.code, 0);
+          // Simulate an in-flight lookup that returns valid scope despite cancellation.
+          childAbort.abort();
+        }
+        return response;
+      },
       sessionName: "Existing session name",
       entries: [{ type: "session_info", name: "Existing session name" }],
     });
@@ -749,7 +786,9 @@ async function managerDelegateAssignmentTest(
     leadCtx.cwd = childCwd;
     // With no selected model, Pi reports off even when a profile requests thinking.
     leadCtx.thinkingLevel = "off";
-    leadCtx.isProjectTrusted = () => projectTrusted;
+    leadCtx.isProjectTrusted = () =>
+      childStartupFailure === "trust-mismatch" ? !projectTrusted : projectTrusted;
+    if (childStartupFailure === "cancel-scope") leadCtx.signal = childAbort.signal;
     leadCtx.hasUI = true;
     leadCtx.isIdle = () => false;
     leadCtx.sessionManager.getSessionId = () => childSession;
@@ -787,7 +826,7 @@ async function managerDelegateAssignmentTest(
     const delegate = staff.execute(
       "delegate",
       { task: "Implement focused change" },
-      authorityWaitController?.signal,
+      authorityWaitController?.signal ?? dispatchAbort?.signal,
       undefined,
       ctx,
     );
@@ -841,6 +880,13 @@ async function managerDelegateAssignmentTest(
       } catch (error) {
         delegationError = error;
       }
+    }
+    if (childStartupFailure) {
+      assert.equal(childFailureVerified, true, String(delegationError));
+      assert.ok(delegationError);
+      if (childStartupFailure === "trust-mismatch")
+        assert.match(String(delegationError), /Lead startup failed [(]identity[)]/);
+      return;
     }
     assert.equal(delegationError, undefined);
     assert.equal(outcome.details.ok, true);
@@ -1504,6 +1550,10 @@ async function managerDelegateAssignmentTest(
     setLeadEnvironment();
   }
 }
+
+for (const failure of ["cancel-scope", "trust-mismatch"] as const)
+  test(`Manager delegate does not establish a child with ${failure}`, (t) =>
+    managerDelegateAssignmentTest(t, true, undefined, undefined, false, undefined, failure));
 
 for (const projectTrusted of [true, false])
   test(`Manager delegate persists an exact worktree Lead assignment (${projectTrusted ? "trusted" : "untrusted"})`, (t) =>

@@ -7380,6 +7380,10 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               });
             case "tab create":
               assert.equal(args[3], workspaceId);
+              assert.deepEqual(
+                args.flatMap((arg, index) => (arg === "--env" ? [args[index + 1]] : [])),
+                [`PI_CODING_AGENT_DIR=${TEST_AGENT_DIR}`],
+              );
               mutations.push(key);
               hasTab = true;
               return response({ tab: { tab_id: tabId }, root_pane: pane });

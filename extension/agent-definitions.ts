@@ -1459,8 +1459,6 @@ export function selectedAgentContextFiles(
   });
 }
 
-export const EXPECTED_COORDINATOR_LAUNCH_ENV = "PI_HERDSMAN_EXPECTED_COORDINATOR_LAUNCH";
-
 export function coordinatorLaunchConfiguration(definition: AgentDefinition, cwd: string): string {
   return createHash("sha256")
     .update(

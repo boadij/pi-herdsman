@@ -1088,6 +1088,7 @@ export function fakePi(
     thinkingLevel?: string;
     status?: ExecResult;
     allTools?: unknown[] | (() => unknown[]);
+    flagValues?: ReadonlyMap<string, string | boolean>;
   } = {},
 ) {
   type StoredEventHandler = (event?: unknown, ctx?: ExtensionContext) => unknown;
@@ -1095,6 +1096,7 @@ export function fakePi(
   const eventListeners = new Map<string, ((event: unknown) => unknown)[]>();
   const commands: string[] = [];
   const commandOptions = new Map<string, any>();
+  const flagValues = new Map(options.flagValues);
   const entryRenderers: { customType: string; renderer: unknown }[] = [];
   const messageRenderers: { customType: string; renderer: unknown }[] = [];
   const tools: any[] = [];
@@ -1122,6 +1124,12 @@ export function fakePi(
     },
     on(name: string, handler: StoredEventHandler) {
       events.set(name, [...(events.get(name) ?? []), handler]);
+    },
+    registerFlag(name: string, flag: { default?: string | boolean }) {
+      if (!flagValues.has(name) && flag.default !== undefined) flagValues.set(name, flag.default);
+    },
+    getFlag(name: string) {
+      return flagValues.get(name);
     },
     registerCommand(name: string, options: any) {
       commands.push(name);
@@ -1231,6 +1239,7 @@ export function fakePi(
     events,
     commands,
     commandOptions,
+    flagValues,
     entryRenderers,
     messageRenderers,
     tools,

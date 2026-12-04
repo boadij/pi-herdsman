@@ -1,6 +1,10 @@
 import { lstatSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  parseStartupModelExpectation,
+  type inheritedStartupModelExpectation,
+} from "./agent-model-overrides.ts";
 import { coordinatorLaunchPaneAbsent, type NativeStartupObservation } from "./herdr.ts";
 import {
   coordinatorAdmissionClaimIsCurrent,
@@ -15,6 +19,83 @@ import {
   type CoordinatorStartupRecord,
   type StartupInventoryProblem,
 } from "./supervision.ts";
+
+export const COORDINATOR_LAUNCH_FLAG = "herdsman-launch";
+
+export class CoordinatorStartupError extends Error {}
+
+export type CoordinatorLaunch =
+  | { launchId: string; configuration: string }
+  | {
+      launchId: string;
+      projectTrusted: boolean;
+      expectedModel?: ReturnType<typeof inheritedStartupModelExpectation>;
+    };
+
+type CoordinatorLaunchEnvelope = Record<string, unknown> & { launchId: string };
+
+export function coordinatorLaunchArgs(launch: CoordinatorLaunch): string[] {
+  return [`--${COORDINATOR_LAUNCH_FLAG}=${JSON.stringify(launch)}`];
+}
+
+export function decodeCoordinatorLaunchEnvelope(raw: unknown): CoordinatorLaunchEnvelope {
+  let parsed: unknown;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // Report the same bounded error as for a malformed envelope.
+    }
+  }
+  if (
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    "launchId" in parsed &&
+    Object.hasOwn(parsed, "launchId") &&
+    typeof parsed.launchId === "string" &&
+    parsed.launchId.length > 0
+  )
+    return parsed as CoordinatorLaunchEnvelope;
+  throw new CoordinatorStartupError("Coordinator launch envelope is invalid");
+}
+
+export function validateCoordinatorLaunch(
+  envelope: CoordinatorLaunchEnvelope,
+  role: Extract<CoordinatorStartAttempt, { phase: "pending" }>["role"],
+): CoordinatorLaunch {
+  const { launchId, ...expectations } = envelope;
+  const keys = Object.keys(expectations);
+  if (role !== "assigned-lead") {
+    const { configuration } = expectations;
+    if (
+      keys.length === 1 &&
+      keys[0] === "configuration" &&
+      typeof configuration === "string" &&
+      /^[0-9a-f]{64}$/u.test(configuration)
+    )
+      return { launchId, configuration };
+    throw new CoordinatorStartupError("Coordinator launch configuration is invalid");
+  }
+  const { projectTrusted, expectedModel } = expectations;
+  if (
+    !keys.includes("projectTrusted") ||
+    typeof projectTrusted !== "boolean" ||
+    keys.some((key) => key !== "projectTrusted" && key !== "expectedModel")
+  )
+    throw new CoordinatorStartupError("Assigned Lead launch expectations are invalid");
+  if (!keys.includes("expectedModel")) return { launchId, projectTrusted };
+  try {
+    const model = parseStartupModelExpectation(expectedModel);
+    if ("provider" in model && model.thinking === undefined && model.thinkingMode === undefined) {
+      const { provider, id, requireCatalog } = model;
+      return { launchId, projectTrusted, expectedModel: { provider, id, requireCatalog } };
+    }
+  } catch {
+    // Do not publish parser details as Coordinator diagnostics.
+  }
+  throw new CoordinatorStartupError("Assigned Lead launch model expectation is invalid");
+}
 
 export type StartupReconciliation =
   | { status: "ready" }

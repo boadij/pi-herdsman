@@ -102,8 +102,6 @@ export function readSessionKind(
 }
 
 export const COORDINATOR_DEFINITION_ENTRY = "pi-herdsman-coordinator-definition";
-export const EXPECTED_ASSIGNED_LEAD_DEFINITION_ENV =
-  "PI_HERDSMAN_EXPECTED_ASSIGNED_LEAD_DEFINITION";
 
 export type CoordinatorDefinitionBinding = Readonly<{
   version: 1;
