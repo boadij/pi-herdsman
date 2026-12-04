@@ -1,5 +1,80 @@
 # Changelog
 
+## [0.58.0](https://github.com/boadij/pi-herdsman/compare/v0.57.0...v0.58.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **recovery:** activityPhase is no longer persisted or read. Installations with affected records should handle only that obsolete key offline: stop affected writers across profiles and sockets, preserve verified backups, and remove only activityPhase. Do not remove or bulk-strip pendingInterrupt or its request. Preserve unresolved/ambiguous accepted intent and resolve it using a compatible build and authorized controls. Validate remaining records against the target schema and verify the intended loaded build with /herdsman-version before resuming affected writers. No automatic migration or live data change is included.
+* **manager:** Manager authority now uses `<canonical OS account home>/.pi/agent/pi-herdsman/account/manager-authority-v1` instead of `<canonical OS account home>/.pi-herdsman/manager-authority-v1`. Use the actual OS account home, not shell `HOME`. The runtime neither checks nor imports historical authority; a verifiably absent source needs no transfer, but skipping migration of retained authority can abandon unresolved launches. Before starting Managers on the new build, run `/skill:herdsman-upgrade` and request Manager authority migration if you have retained authority. Stop or safely pause affected Chief and Manager writers and outstanding launch execution across local profiles and Herdr sockets, and prevent older builds from relaunching; idle sessions that cannot write need not close. Resolve competing writers before transfer. Inspect source, destination, and their ancestors without following redirects; require real directories, account ownership and no group or other write bits on POSIX, and a verified absent destination. Create missing target parents privately. Prefer a verified backup outside both namespaces preserving inventory, bytes, metadata, and literal symlink targets; if impractical, keep the original recoverable by other means. Rename the whole subtree on the same filesystem when possible; otherwise copy to inactive staging, verify the copy, publish it to the absent destination, and verify it before retiring the source. Never overwrite, nest, or automatically merge stores. Preserve repository keys, launch origins, profile identities, lock evidence, and unresolved `.unsettled` records unchanged; leave profile-local session history and recovery references in place. If both stores exist, a transfer was interrupted, or verification or retirement is uncertain, stop, preserve the available copies, and reconcile the evidence before continuing. Verify destination contents and path integrity and confirm source retirement after a completed transfer; remove the old parent only if empty and desired. Verify the intended build is actually loaded in each participating profile before resuming exact sessions through the usual recovery and launch reconciliation checks. Mixed-version operation is unsupported; assess downgrades against the older target’s contract and perform any required reverse transfer offline with writers stopped and evidence verified.
+* **agent:** Managed `resume_agent` now resolves omitted model and thinking settings independently from the immediate controller, as fresh delegation does, rather than restoring the saved Agent's execution settings. Set explicit Agent definition values to retain fixed preferences; the saved conversation, identity and Coordinator recovery semantics are unchanged.
+* **container:** Custom Docker builds can no longer select the bundled pi-web-access version using `PI_WEB_ACCESS_VERSION`. Remove that build argument and, if a different bundled version is required, update the pinned optional-package inventory in `docker/bundled-extensions.cjs`. Existing Pi homes are preserved and are not automatically seeded; manage their installed packages through Pi.
+* **upgrade:** Changed or unknown Herdsman builds now prompt eligible interactive users to inspect migration requirements with `/skill:herdsman-upgrade`. As refined by #1231, #1258 and #1260, bare invocation performs a read-only installation assessment; an explicit upgrade, migration or repair request authorizes ordinary scoped maintenance without separate plan approval. Compare affected settings, definitions, persistent state and workflows with the target build; preserve customization identity, scope, trust, unrelated configuration and recoverable data. Respect actual writer safety and authority constraints; no migration is performed automatically at startup.
+* **runtime:** Eligible ordinary Coordinator sessions can now switch directly between Lead, Manager and Chief using destination commands (`/lead`, `/manager`, `/chief`) without an intermediate leave command or Pi restart. Review custom workflows that assume a role must be left before another is entered; existing placement, lease, profile and authority constraints still apply, and Managed Leads cannot switch roles. No persisted-data or configuration migration is required.
+
+### Features
+
+* **agent:** unify model and thinking inheritance on resume ([#1228](https://github.com/boadij/pi-herdsman/issues/1228)) ([78793cc](https://github.com/boadij/pi-herdsman/commit/78793cc63e2881e28d7510585f8496ecec52eb71)), closes [#1219](https://github.com/boadij/pi-herdsman/issues/1219)
+* **chief:** allow preapproved Git initialization and separate Chief settings ([#1222](https://github.com/boadij/pi-herdsman/issues/1222)) ([c98bcdb](https://github.com/boadij/pi-herdsman/commit/c98bcdb7e894c71b61730c7c522c4740f88db09b))
+* **container:** bundle and recommend pi-file and pi-bots ([#1221](https://github.com/boadij/pi-herdsman/issues/1221)) ([d92e2e7](https://github.com/boadij/pi-herdsman/commit/d92e2e70ce7d8cb75cee972bc3a9bdb281706b06)), closes [#1220](https://github.com/boadij/pi-herdsman/issues/1220)
+* **container:** manage preinstalled CLI versions with mise and Renovate ([#1225](https://github.com/boadij/pi-herdsman/issues/1225)) ([ce09870](https://github.com/boadij/pi-herdsman/commit/ce09870259f7374a4970c8adac31cf48cb34aee9))
+* **runtime:** allow direct switching between eligible Coordinator roles ([#1205](https://github.com/boadij/pi-herdsman/issues/1205)) ([b75145b](https://github.com/boadij/pi-herdsman/commit/b75145b74ce6da1e088ee35416a4d96e319661d1)), closes [#1199](https://github.com/boadij/pi-herdsman/issues/1199)
+* **upgrade:** assess build changes automatically on skill invocation ([#1231](https://github.com/boadij/pi-herdsman/issues/1231)) ([b375bc8](https://github.com/boadij/pi-herdsman/commit/b375bc87ff47f4a77e606d1b23a8ba4494ad0db5))
+* **upgrade:** notify on build changes and support agent-assisted migration ([#1213](https://github.com/boadij/pi-herdsman/issues/1213)) ([d7a4b87](https://github.com/boadij/pi-herdsman/commit/d7a4b8798c3b6c1022e8fca84fc86051cc273e4a)), closes [#1204](https://github.com/boadij/pi-herdsman/issues/1204)
+
+
+### Fixes
+
+* **coordination:** clarify Lead relationships and staff addressing ([#1238](https://github.com/boadij/pi-herdsman/issues/1238)) ([0b7705c](https://github.com/boadij/pi-herdsman/commit/0b7705ccb87814eae30644d12ff7dfe3b57a0384))
+* **herdr:** tolerate transient Coordinator shell readiness ([#1254](https://github.com/boadij/pi-herdsman/issues/1254)) ([c667449](https://github.com/boadij/pi-herdsman/commit/c66744933405685eea3bb02f02496db518a0b3a2))
+* **manager:** consolidate account-wide authority storage ([#1253](https://github.com/boadij/pi-herdsman/issues/1253)) ([02299e0](https://github.com/boadij/pi-herdsman/commit/02299e0b15138abf64e58af505670ef9dddf8dba)), closes [#1229](https://github.com/boadij/pi-herdsman/issues/1229)
+* **manager:** remove legacy authority detection ([#1262](https://github.com/boadij/pi-herdsman/issues/1262)) ([41326c1](https://github.com/boadij/pi-herdsman/commit/41326c15bb54e63091e887856f744bfd09867ef4))
+* **peer:** preserve status responses during acceptance replay ([#1239](https://github.com/boadij/pi-herdsman/issues/1239)) ([13dd8bc](https://github.com/boadij/pi-herdsman/commit/13dd8bc9512c72921a64c017c3881fb849cd0e36))
+* **peer:** preserve UTF-8 across transport chunks ([#1240](https://github.com/boadij/pi-herdsman/issues/1240)) ([0a55c43](https://github.com/boadij/pi-herdsman/commit/0a55c431ed9ecbbacee5c38284d80b86df3b51ab))
+* **recovery:** converge stalled Agent detection and failed interruption ([#1227](https://github.com/boadij/pi-herdsman/issues/1227)) ([7cc0516](https://github.com/boadij/pi-herdsman/commit/7cc0516ce9336bf7de202fba8e331581c2839ab4))
+* **recovery:** detect stalled assistant responses and reconcile owner attention ([#1247](https://github.com/boadij/pi-herdsman/issues/1247)) ([d53fe13](https://github.com/boadij/pi-herdsman/commit/d53fe135d148e070b7811a634c6091f279604896)), closes [#1224](https://github.com/boadij/pi-herdsman/issues/1224)
+* **release:** streamline nested release orchestration ([#1197](https://github.com/boadij/pi-herdsman/issues/1197)) ([c1cfb2c](https://github.com/boadij/pi-herdsman/commit/c1cfb2c249e29ca788962c25de0923d73ac7934e))
+* **runtime:** reconcile Coordinator startup across restarts and upgrades ([#1214](https://github.com/boadij/pi-herdsman/issues/1214)) ([892b7fa](https://github.com/boadij/pi-herdsman/commit/892b7fa047a6f02929ba0e72c671fab34309bdbd))
+* **runtime:** scope Coordinator launch intent to Pi invocation ([#1265](https://github.com/boadij/pi-herdsman/issues/1265)) ([01ca361](https://github.com/boadij/pi-herdsman/commit/01ca361597b8c44d145a21247504a1e0936430fd)), closes [#1263](https://github.com/boadij/pi-herdsman/issues/1263)
+* **runtime:** unify verified Coordinator startup and recovery ([#1212](https://github.com/boadij/pi-herdsman/issues/1212)) ([26b60a9](https://github.com/boadij/pi-herdsman/commit/26b60a97b86b188cb7a96ef7cc16225a1c974193))
+* **upgrade:** make agent-assisted migration intent-driven ([#1258](https://github.com/boadij/pi-herdsman/issues/1258)) ([334c4b6](https://github.com/boadij/pi-herdsman/commit/334c4b6d158abde653dc952749c7d47154e84083))
+* **upgrade:** proactively discover installation migration requirements ([#1260](https://github.com/boadij/pi-herdsman/issues/1260)) ([9c0cc1a](https://github.com/boadij/pi-herdsman/commit/9c0cc1a09d98ffc7bb29eac22e3a16f65937b596))
+
+
+### Performance
+
+* **coordination:** eliminate redundant idle inbox verification ([#1207](https://github.com/boadij/pi-herdsman/issues/1207)) ([a6666a1](https://github.com/boadij/pi-herdsman/commit/a6666a18b149a321374ebe6137532534d3640931)), closes [#714](https://github.com/boadij/pi-herdsman/issues/714)
+* **manager:** use bounded session checkout provenance ([#1203](https://github.com/boadij/pi-herdsman/issues/1203)) ([b27f566](https://github.com/boadij/pi-herdsman/commit/b27f566a2f45d69e735cbef028548eb063f59f7b)), closes [#1200](https://github.com/boadij/pi-herdsman/issues/1200)
+* **peer:** reconcile only outstanding federation obligations ([#1206](https://github.com/boadij/pi-herdsman/issues/1206)) ([6cc0e55](https://github.com/boadij/pi-herdsman/commit/6cc0e55c18593541b9786e1d79e36d90ac045980)), closes [#1202](https://github.com/boadij/pi-herdsman/issues/1202)
+* **runtime:** consolidate purpose-specific Agent observations ([#1208](https://github.com/boadij/pi-herdsman/issues/1208)) ([fe21d33](https://github.com/boadij/pi-herdsman/commit/fe21d332d624d1995cfa0a76556b25bd8dd8d53f)), closes [#1201](https://github.com/boadij/pi-herdsman/issues/1201)
+
+
+### Refactoring
+
+* **git:** consolidate worktree inventory observation ([#1243](https://github.com/boadij/pi-herdsman/issues/1243)) ([f341c32](https://github.com/boadij/pi-herdsman/commit/f341c325266bc60925b358b7c381b2ac1b3e9a92))
+* **recovery:** remove unnecessary recovery machinery ([#1264](https://github.com/boadij/pi-herdsman/issues/1264)) ([eb2675b](https://github.com/boadij/pi-herdsman/commit/eb2675bf6ab475c2a99be2919fda8335f8de8981))
+* **storage:** remove obsolete result reservation writer ([#1242](https://github.com/boadij/pi-herdsman/issues/1242)) ([8e569af](https://github.com/boadij/pi-herdsman/commit/8e569afe4ecba54180c13785be06a556434282e7))
+* **supervision:** reuse durable assignment publication ([#1241](https://github.com/boadij/pi-herdsman/issues/1241)) ([3b0bb18](https://github.com/boadij/pi-herdsman/commit/3b0bb18873476a5bf74d8b1a67a0da86616358de))
+
+
+### Documentation
+
+* establish forward-only runtime and agent-assisted migration ([#1259](https://github.com/boadij/pi-herdsman/issues/1259)) ([f9177bb](https://github.com/boadij/pi-herdsman/commit/f9177bb29795de68a0286d1d8e8c955c1246a7fb))
+
+
+### Other Changes
+
+* **deps:** update dependency github-cli to v2.106.1 ([#1266](https://github.com/boadij/pi-herdsman/issues/1266)) ([cb35d19](https://github.com/boadij/pi-herdsman/commit/cb35d1980a0ee52a192d47b85e42ffadef0bd8ba))
+* **deps:** update dependency ubuntu to v26 ([#1226](https://github.com/boadij/pi-herdsman/issues/1226)) ([70149d2](https://github.com/boadij/pi-herdsman/commit/70149d239ee7d6442b15192fa793e7fc3e948177))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.11.16 ([#1210](https://github.com/boadij/pi-herdsman/issues/1210)) ([d4c5015](https://github.com/boadij/pi-herdsman/commit/d4c5015b11fb5a8bee8d53c9935115e1ce4fa646))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.0 ([#1215](https://github.com/boadij/pi-herdsman/issues/1215)) ([41acec5](https://github.com/boadij/pi-herdsman/commit/41acec5196de809f27216f9ca97b226e3dda92f5))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.1 ([#1232](https://github.com/boadij/pi-herdsman/issues/1232)) ([8309ec1](https://github.com/boadij/pi-herdsman/commit/8309ec1a0a2c3ea5c5a2fed92ec79cf904803bca))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.2 ([#1249](https://github.com/boadij/pi-herdsman/issues/1249)) ([23f0579](https://github.com/boadij/pi-herdsman/commit/23f057954e89559d34464016659e68cb8d28534b))
+* **deps:** update node.js to v26.14.0 ([#1216](https://github.com/boadij/pi-herdsman/issues/1216)) ([b3c9df2](https://github.com/boadij/pi-herdsman/commit/b3c9df2c89d098174d1c2202f30835742230981b))
+* **deps:** update npm non-major updates ([#1211](https://github.com/boadij/pi-herdsman/issues/1211)) ([c1bccae](https://github.com/boadij/pi-herdsman/commit/c1bccaee56e0a2cc46e03384c261b4f9e353cbd1))
+* **deps:** update tailscale/tailscale docker tag to v1.106.3 ([#1248](https://github.com/boadij/pi-herdsman/issues/1248)) ([5811562](https://github.com/boadij/pi-herdsman/commit/5811562862701e6e6c048f95446b1e3e8be29baa))
+* **runtime:** adopt Pi 1.8.0 ([#1261](https://github.com/boadij/pi-herdsman/issues/1261)) ([5622754](https://github.com/boadij/pi-herdsman/commit/5622754c7b5e9d825ec20e141c4abe4f2a6732b7))
+
 ## [0.57.0](https://github.com/boadij/pi-herdsman/compare/v0.56.0...v0.57.0) (2026-11-29)
 
 
