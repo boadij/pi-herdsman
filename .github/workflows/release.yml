@@ -11,11 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  issues: write
-  pull-requests: write
-  packages: write
+  contents: read
 
 concurrency:
   group: release
@@ -23,8 +19,17 @@ concurrency:
   queue: max
 
 jobs:
-  release:
+  resolve:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      publish: ${{ steps.target.outputs.publish }}
+      tag: ${{ steps.target.outputs.tag }}
+      version: ${{ steps.target.outputs.version }}
+      sha: ${{ steps.target.outputs.sha }}
     steps:
       - id: source
         uses: actions/checkout@v7
@@ -88,75 +93,299 @@ jobs:
           test "$(jq -er '.name' package.json)" = pi-herdsman
           test "v$VERSION" = "$TAG"
 
-          LATEST=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
-          [[ "$LATEST" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          DIST_TAG=backfill
-          if [ "$LATEST" = "$TAG" ]; then
-            DIST_TAG=latest
-          fi
           {
             echo "publish=true"
             echo "tag=$TAG"
             echo "version=$VERSION"
-            echo "npm_tag=$DIST_TAG"
-            echo 'docker_tags<<EOF'
-            echo "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
-            if [ "$DIST_TAG" = latest ]; then
-              echo "ghcr.io/$GITHUB_REPOSITORY:latest"
-            fi
-            echo EOF
+            echo "sha=$TAG_SHA"
           } >> "$GITHUB_OUTPUT"
 
-      - id: node
-        if: ${{ !cancelled() && steps.target.outputs.publish == 'true' }}
-        uses: actions/setup-node@v7
+  npm:
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Verify release checkout
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - run: npm install -g npm@11.21.0
 
-      - name: Publish released npm version
-        if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.target.outputs.publish == 'true' }}
+      - name: Reconcile npm release
         env:
-          PACKAGE: pi-herdsman
-          VERSION: ${{ steps.target.outputs.version }}
-          DIST_TAG: ${{ steps.target.outputs.npm_tag }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
-          VERSIONS=$(npm view "$PACKAGE" versions --json)
-          if jq -e --arg v "$VERSION" 'if type == "array" then index($v) != null else . == $v end' <<<"$VERSIONS" >/dev/null; then
-            echo "$PACKAGE@$VERSION is already published; skipping npm publish"
+          PACKAGE=pi-herdsman
+          REGISTRY=https://registry.npmjs.org
+          SHA512='\Asha512-[A-Za-z0-9+/]{85}[AQgw]==\z'
+
+          release_metadata() {
+            local metadata
+            metadata=$(npm view "$PACKAGE@$VERSION" --json --prefer-online --registry "$REGISTRY") || return
+            jq -sec --arg p "$PACKAGE" --arg v "$VERSION" --arg sha "$SHA" --arg sri "$SHA512" '
+              if length == 1 and (.[0] | type == "object" and .name == $p and .version == $v
+                and (.dist.integrity | strings | test($sri))
+                and (if has("gitHead") then .gitHead == $sha else true end))
+              then .[0] else error("invalid npm metadata or conflicting gitHead") end
+            ' <<<"$metadata"
+          }
+
+          pack_release() {
+            local pack
+            pack=$(npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP")
+            TARBALL="$RUNNER_TEMP/$(jq -er --arg p "$PACKAGE" --arg v "$VERSION" '
+              if length == 1 and (.[0] | .name == $p and .version == $v and .filename == ($p + "-" + $v + ".tgz"))
+              then .[0].filename else error("unexpected npm pack output") end
+            ' <<<"$pack")"
+            INTEGRITY=$(jq -er --arg sri "$SHA512" '.[0].integrity | select(type == "string" and test($sri))' <<<"$pack")
+            test -f "$TARBALL"
+          }
+
+          latest_release() {
+            local latest
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name') || return
+            if ! [[ "$latest" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Invalid latest GitHub release tag" >&2
+              return 1
+            fi
+            printf '%s\n' "$latest"
+          }
+
+          VERSIONS=$(npm view "$PACKAGE" versions --json --prefer-online --registry "$REGISTRY")
+          PRESENT=$(jq -sr --arg v "$VERSION" '
+            if length != 1 then error("expected one npm versions response") else .[0] end
+            | if type == "string" then [.] else . end
+            | if type == "array" and all(.[]; type == "string" and length > 0) then index($v) != null
+              else error("invalid npm versions list") end
+          ' <<<"$VERSIONS")
+          if [ "$PRESENT" = true ]; then
+            METADATA=$(release_metadata)
+            if ! jq -e 'has("gitHead")' <<<"$METADATA" >/dev/null; then
+              npm ci
+              npm run build
+              npm run package:audit
+              pack_release
+              if [ "$(jq -er '.dist.integrity' <<<"$METADATA")" != "$INTEGRITY" ]; then
+                echo "Cannot reproduce $PACKAGE@$VERSION integrity; maintainer verification required" >&2
+                exit 1
+              fi
+            fi
+            echo "$PACKAGE@$VERSION is already verified; skipping npm publish"
           else
             npm ci
-            npm run release:check -- --tag "$DIST_TAG"
-            npm publish --tag "$DIST_TAG"
+            npm run validate
+            pack_release
+            LATEST=$(latest_release)
+            DIST_TAG=backfill
+            if [ "$TAG" = "$LATEST" ]; then DIST_TAG=latest; fi
+            if npm publish "$TARBALL" --ignore-scripts --tag "$DIST_TAG" --registry "$REGISTRY"; then
+              :
+            else
+              status=$?
+              if METADATA=$(release_metadata) && jq -e --arg sri "$INTEGRITY" '.dist.integrity == $sri' <<<"$METADATA" >/dev/null; then
+                echo "$PACKAGE@$VERSION now exists with the prepared tarball integrity"
+              else
+                echo "Publish failed and the prepared tarball could not be verified in the registry" >&2
+                exit "$status"
+              fi
+            fi
           fi
 
-      - id: qemu
-        if: ${{ !cancelled() && steps.target.outputs.publish == 'true' }}
-        uses: docker/setup-qemu-action@v4
+          LATEST=$(latest_release)
+          if [ "$TAG" = "$LATEST" ]; then
+            DIST_TAGS=$(curl -qfsS --max-time 30 "$REGISTRY/-/package/$PACKAGE/dist-tags")
+            CURRENT=$(jq -ser '
+              if length == 1 and (.[0] | type == "object" and all(.[]; type == "string" and length > 0))
+              then .[0].latest // "" else error("invalid npm dist-tags") end
+            ' <<<"$DIST_TAGS")
+            if [ "$CURRENT" != "$VERSION" ]; then
+              npm dist-tag add "$PACKAGE@$VERSION" latest --registry "$REGISTRY"
+            fi
+          fi
 
-      - id: buildx
-        if: ${{ !cancelled() && steps.qemu.outcome == 'success' }}
-        uses: docker/setup-buildx-action@v4
-
-      - id: login
-        if: ${{ !cancelled() && steps.buildx.outcome == 'success' }}
-        uses: docker/login-action@v4
+  container:
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.outputs.publish == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Verify release checkout and native runner
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          case "$ARCH:$(uname -m)" in
+            amd64:x86_64|arm64:aarch64) ;;
+            *) echo "Runner does not match $ARCH" >&2; exit 1 ;;
+          esac
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish container
-        if: ${{ !cancelled() && steps.login.outcome == 'success' }}
+      - id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.target.outputs.docker_tags }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
           pull: true
           no-cache-filters: runtime
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max,ignore-error=true
+      - name: Record platform digest
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PLATFORM: linux/${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg sha "$SHA" --arg platform "$PLATFORM" --arg digest "$DIGEST" \
+            '{$sha, $platform, $digest}' > "$RUNNER_TEMP/release-digest.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-digest.json
+          if-no-files-found: error
+          overwrite: true
+
+  manifest:
+    needs: [resolve, container]
+    if: ${{ !cancelled() && needs.resolve.outputs.publish == 'true' && needs.container.result == 'success' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-digest-amd64
+          path: ${{ runner.temp }}/release-digest-amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-digest-arm64
+          path: ${{ runner.temp }}/release-digest-arm64
+      - name: Publish and verify container index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$GITHUB_REPOSITORY"
+          DIGEST_PATTERN='sha256:[0-9a-f]{64}'
+
+          read_digest() {
+            local arch="$1"
+            local dir="$RUNNER_TEMP/release-digest-$arch"
+            local files=("$dir"/*)
+            if [ "${#files[@]}" != 1 ] || [ "${files[0]}" != "$dir/release-digest.json" ]; then
+              echo "Expected exactly one $arch digest record" >&2
+              return 1
+            fi
+            jq -ser --arg sha "$SHA" --arg platform "linux/$arch" --arg re "\A$DIGEST_PATTERN\z" '
+              if length == 1 and (.[0] | .sha == $sha and .platform == $platform
+                and (.digest | strings | test($re)))
+              then .[0].digest else error("invalid platform digest record") end
+            ' "${files[0]}"
+          }
+
+          source_descriptors() {
+            local arch="$1" digest="$2" descriptors attestations attestation raw
+            descriptors=$(docker buildx imagetools inspect --raw "$IMAGE@$digest" | jq -ec \
+              --arg arch "$arch" --arg re "\A$DIGEST_PATTERN\z" '
+              .manifests
+              | map(select(.platform.os == "linux" and .platform.architecture == $arch)) as $runnable
+              | if ($runnable | length) == 1 and length > 1
+                  and ($runnable[0].mediaType | IN("application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.docker.distribution.manifest.v2+json"))
+                  and all(.[]; .digest | type == "string" and test($re))
+                  and all(.[]; . == $runnable[0] or (
+                    .platform.os == "unknown" and .platform.architecture == "unknown"
+                    and .annotations["vnd.docker.reference.type"] == "attestation-manifest"
+                    and .annotations["vnd.docker.reference.digest"] == $runnable[0].digest))
+                then . else error("expected one runnable image and its attestations for " + $arch) end
+            ') || return
+            attestations=$(jq -er '.[] | select(.platform.os == "unknown") | .digest' <<<"$descriptors") || return
+            while IFS= read -r attestation; do
+              raw=$(docker buildx imagetools inspect --raw "$IMAGE@$attestation") || return
+              if jq -e 'any(.layers[]; .mediaType == "application/vnd.in-toto+json"
+                and (.annotations["in-toto.io/predicate-type"] | IN("https://slsa.dev/provenance/v0.2", "https://slsa.dev/provenance/v1")))' <<<"$raw" >/dev/null; then
+                printf '%s\n' "$descriptors"
+                return
+              fi
+            done <<<"$attestations"
+            echo "Missing BuildKit provenance for $arch" >&2
+            return 1
+          }
+
+          verify_descriptors() {
+            jq -e --argjson expected "$EXPECTED" '(.manifests | sort) == $expected' >/dev/null
+          }
+
+          shopt -s dotglob nullglob
+          AMD64_DIGEST=$(read_digest amd64)
+          ARM64_DIGEST=$(read_digest arm64)
+          AMD64=$(source_descriptors amd64 "$AMD64_DIGEST")
+          ARM64=$(source_descriptors arm64 "$ARM64_DIGEST")
+          EXPECTED=$(jq -cen --argjson amd "$AMD64" --argjson arm "$ARM64" '
+            ($amd + $arm | sort) as $all
+            | if ($all | length) == ($all | unique_by(.digest) | length) then $all
+              else error("duplicate source descriptors") end
+          ')
+          sources=("$IMAGE@$AMD64_DIGEST" "$IMAGE@$ARM64_DIGEST")
+          docker buildx imagetools create --dry-run "${sources[@]}" | verify_descriptors
+
+          LATEST=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          [[ "$LATEST" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          tags=(-t "$IMAGE:$VERSION")
+          if [ "$TAG" = "$LATEST" ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+          INDEX=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$VERSION")
+          [[ "$INDEX" =~ ^$DIGEST_PATTERN$ ]]
+          docker buildx imagetools inspect --raw "$IMAGE@$INDEX" | verify_descriptors
+          if [ "$TAG" = "$LATEST" ]; then
+            test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:latest")" = "$INDEX"
+          fi
