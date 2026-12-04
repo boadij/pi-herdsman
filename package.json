@@ -1,6 +1,6 @@
 {
   "name": "pi-herdsman",
-  "version": "0.58.0",
+  "version": "0.58.1",
   "description": "Asynchronous Pi subagents and agent fleet orchestration for parallel coding agents with nested delegation, background work, and supervision in herdr.",
   "keywords": [
     "agent-fleet",
