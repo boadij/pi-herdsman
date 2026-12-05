@@ -465,6 +465,51 @@ test("conflicting same-request entries do not suppress an exact combined result"
   }
 });
 
+test("legacy recovery preserves a fresh-terminal result despite matching Herdr inventory", async (t) => {
+  setLeadEnvironment();
+  const label = "wrong-terminal-recovery";
+  const state = {
+    ...managedState(label, undefined, recoveryIdentity(label)),
+    workspaceId: "core-a3-server-t1",
+    completedRequestId: REQUEST_ID,
+  };
+  process.env.HERDR_WORKSPACE_ID = state.workspaceId;
+  const mailbox = agentMailboxPath(state.workspaceId, label);
+  const lifecycle = cascadeExecutor([state]);
+  const pi = fakePi({ exec: lifecycle.exec, persistMessages: true });
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    realFs.rmSync(mailbox, { recursive: true, force: true });
+    process.env.HERDR_WORKSPACE_ID = WORKSPACE;
+  });
+  writeAgentState(mailbox, state);
+  writeResult(mailbox, {
+    version: 5,
+    runId: state.runId,
+    requestId: REQUEST_ID,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: label,
+    paneId: state.paneId,
+    status: "completed",
+    text: "must not replay through Herdr",
+    completedAt: Date.now(),
+  });
+  registerExtension!(pi.pi as never);
+  await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries));
+  assert.ok(
+    pi.entries.some(
+      (entry: any) =>
+        entry.customType === "pi_herdsman_recovery_error" &&
+        String(entry.data?.error).includes("Legacy Herdr cannot recover this execution"),
+    ),
+  );
+  assert.equal(pi.sent.length, 0);
+  assert.deepEqual(lifecycle.closeOrder, []);
+  assert.ok(readResult(mailbox, REQUEST_ID));
+  assert.deepEqual(readAgentState(mailbox), state);
+});
+
 test("reload result recovery rejects wrong owners and replacement identities", async () => {
   const label = "reload-proof-child";
   const identity = recoveryIdentity(label);

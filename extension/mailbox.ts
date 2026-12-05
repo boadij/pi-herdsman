@@ -80,6 +80,14 @@ export function sameAgentLaunch(
   );
 }
 
+// The current prototype reserves its namespace; legacy execution may not claim it.
+export function isFreshTerminalScope(workspaceId: string): boolean {
+  return workspaceId.startsWith("core-a3-");
+}
+
+export type ManagedAgentReadyOutcome = Extract<ManagedAgentStartupOutcome, { status: "ready" }>;
+export type ManagedAgentStartupEvidence = Pick<ManagedAgentReadyOutcome, "coreA3">;
+
 export type ManagedAgentStartupOutcome = ManagedAgentLaunchIdentity & {
   version: 5;
   build: RuntimeBuild;
@@ -461,7 +469,9 @@ function validate(
     if (!UUID.test(v.runId)) throw new Error("Invalid mailbox UUID");
     if (
       v.status === "ready"
-        ? "error" in v || "stage" in v
+        ? "error" in v ||
+          "stage" in v ||
+          (isFreshTerminalScope(v.workspaceId) ? v.coreA3 == null : "coreA3" in v)
         : v.status !== "failed" ||
           "coreA3" in v ||
           typeof v.error !== "string" ||
@@ -661,6 +671,8 @@ function validate(
   };
   if (kind === "state") {
     finite("updatedAt");
+    if (isFreshTerminalScope(v.workspaceId) && ("terminalId" in v || "launchShellPid" in v))
+      throw new Error("Fresh terminal state cannot carry legacy launch identity");
     if ((v.terminalId === undefined) !== (v.launchShellPid === undefined))
       throw new Error("Launch terminal identity fields must be paired");
     if (

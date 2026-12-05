@@ -1,3 +1,4 @@
+import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { mock, test } from "node:test";
@@ -71,6 +72,11 @@ mock.module("./mailbox.ts", {
 const realCore = await import("./core-a3.ts");
 let coreSession: { id: string; path: string } | undefined;
 let ordinarySession: typeof coreSession;
+let managedObservation:
+  | ((
+      ...args: Parameters<typeof realCore.verifyCoreA3Child>
+    ) => ReturnType<typeof realCore.verifyCoreA3Child>)
+  | undefined;
 let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
 let coreUncertain: { sessionDir: string; attempts: number; retained: string[] } | undefined;
 mock.module("./core-a3.ts", {
@@ -137,9 +143,13 @@ mock.module("./core-a3.ts", {
       const mailboxEvidence = mailboxPath + "/synthetic-launch-evidence";
       support.realFs.writeFileSync(mailboxEvidence, "already-starting child");
       coreUncertain.retained.push(mailboxEvidence);
-      throw new realCore.CoreA3LaunchUnverified(
+      throw new TerminalLaunchUnverified(
         "Core A3 launch outcome unverified; preserve reservation and do not retry",
       );
+    },
+    async verifyCoreA3Child(...args: Parameters<typeof realCore.verifyCoreA3Child>) {
+      assert.ok(managedObservation, "unexpected managed Core observation");
+      return managedObservation(...args);
     },
     async observeCoreA3Agent(_owner: CoreA3Binding, target: { address: string }) {
       const state = nativeStatus?.get(target.address);
@@ -226,6 +236,65 @@ test("a partial Core managed launch does not fall back to ordinary admission", a
   await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
   assert.match(notices.at(-1)!, /Managed Agent startup rejected/);
   assert.deepEqual(lead.tools, []);
+});
+
+test("Core managed admission verifies again before publishing the ready proof", async (t) => {
+  for (const allow of [false, true]) {
+    await t.test(allow ? "exact startup" : "identity lost before ready", async (t) => {
+      setCoreEnvironment(t);
+      support.setAgentEnvironment("core-managed", ["child"]);
+      for (const key of Object.keys(process.env))
+        if (key.startsWith("HERDR_")) delete process.env[key];
+      const workspaceId = "core-a3-test-t1";
+      const mailbox = realMailbox.agentMailboxPath(workspaceId, "core-managed");
+      const releaseMailbox = realMailbox.claimAgentMailbox(mailbox);
+      process.env.PI_HERDSMAN_WORKSPACE_ID = workspaceId;
+      process.env.PI_HERDSMAN_MAILBOX = mailbox;
+      process.env.PI_HERDSMAN_ROOT_SESSION_ID = process.env.PI_HERDSMAN_OWNER_SESSION_ID;
+      process.env.PI_HERDSMAN_DEPTH = "1";
+      process.env.HC_TERMINAL_ID = "t2";
+      const entries: unknown[] = [];
+      const ctx = support.fakeAgentContext(entries);
+      const binding = {
+        process: { argv: ["native-observed"], address: "t2", cwd: ctx.cwd },
+        session: {
+          id: ctx.sessionManager.getSessionId(),
+          path: ctx.sessionManager.getSessionFile(),
+        },
+      } as CoreA3Binding;
+      let observations = 0;
+      managedObservation = async (context, runId, owner, scope, root) => {
+        assert.equal(context, ctx);
+        assert.equal(runId, process.env.PI_HERDSMAN_RUN_ID);
+        assert.equal(scope, workspaceId);
+        assert.equal(owner, process.env.PI_HERDSMAN_OWNER_SESSION_ID);
+        assert.equal(root, owner);
+        assert.equal(realMailbox.readAgentState(mailbox), undefined);
+        if (++observations === 2 && !allow) throw new Error("managed binding changed");
+        return binding;
+      };
+      const pi = support.fakePi({ entries });
+      t.after(() => {
+        for (const shutdown of pi.events.get("session_shutdown") ?? []) shutdown();
+        managedObservation = undefined;
+        releaseMailbox();
+        realMailbox.removeAgentMailbox(mailbox);
+      });
+      support.registerExtension!(pi.pi as never);
+      for (const start of pi.events.get("session_start") ?? [])
+        await start({ reason: "startup" }, ctx);
+      assert.equal(observations, 2);
+      const outcome = realMailbox.readAgentStartupOutcome(mailbox);
+      if (allow) {
+        assert.equal(outcome?.status, "ready", JSON.stringify(outcome));
+        assert.deepEqual(outcome.coreA3, realCore.coreA3StartupProof(binding));
+        assert.equal(realMailbox.readAgentState(mailbox)?.piSessionId, binding.session.id);
+      } else {
+        assert.equal(outcome?.status, "failed");
+        assert.equal(realMailbox.readAgentState(mailbox), undefined);
+      }
+    });
+  }
 });
 
 test("Core scratch Lead startup takes only the exact session lock and rejects Coordinator intent", async (t) => {
@@ -339,10 +408,10 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   const { StatusWidget } = await import("./presentation.ts");
   const ctx = support.fakeContext();
   const rootSessionId = ctx.sessionManager.getSessionId();
-  const workspaceId = "core-status-test";
+  const workspaceId = "core-a3-status-test";
   const requestId = support.REQUEST_ID;
   const build = support.HERDSMAN_BUILD;
-  const owner = { session: { id: rootSessionId } } as CoreA3Binding;
+  const binding = { session: { id: rootSessionId } } as CoreA3Binding;
   nativeStatus = new Map([
     ["t31", "live"],
     ["t32", "exited"],
@@ -351,16 +420,21 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   const sessionDir = support.realFs.realpathSync(support.testTmpRoot);
   const parentFile = join(sessionDir, support.PARENT_SESSION_ID + ".jsonl");
   const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
-  const controller = createAgentController(
-    support.fakePi().pi as never,
-    {
-      build,
-      coreA3Owner: () => owner,
-      scope: { kind: "root" },
-      workspaceId: () => workspaceId,
-      registerRecipientFanIn: false,
-    } as AgentControllerOptions,
-  );
+  const { coreA3TerminalOwner } = await import("./core-a3-execution.ts");
+  const { legacyAgentExecution } = await import("./herdr.ts");
+  const owner = coreA3TerminalOwner(binding);
+  const pi = support.fakePi().pi as never;
+  const controller = createAgentController(pi, {
+    build,
+    legacyTerminal: legacyAgentExecution(pi),
+    freshTerminal: {
+      owner: () => owner,
+      assertLaunchSupported: realCore.assertCoreA3LaunchSupported,
+    },
+    scope: { kind: "root" },
+    workspaceId: () => workspaceId,
+    registerRecipientFanIn: false,
+  } as AgentControllerOptions);
   const widget = new StatusWidget();
   t.after(() => {
     widget.dispose();

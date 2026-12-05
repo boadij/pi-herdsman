@@ -1,3 +1,4 @@
+import { legacyAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -723,6 +724,7 @@ test("health scans skip Herdr when only foreign ownership exists", async () => {
   writeAgentState(mailbox, state);
   const pi = fakePi();
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     registerRecipientFanIn: false,
     build: HERDSMAN_BUILD,

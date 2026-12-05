@@ -1,16 +1,9 @@
 import {
-  assertCoreA3LaunchSupported,
-  CoreA3LaunchUnverified,
-  coreA3SessionDirectory,
-  coreA3Settled,
-  launchCoreA3,
-  observeCoreA3Agent,
-  observeCoreA3Session,
-  verifyCoreA3Live,
-  verifyCoreA3Owner,
-  verifyCoreA3Startup,
-  type CoreA3Binding,
-} from "./core-a3.ts";
+  TerminalLaunchUnverified,
+  type ExitVerifiedExecution,
+  type FreshTerminal,
+  type PreparedAgentInvocation,
+} from "./terminal-backend.ts";
 import { reservePiSession } from "./pi-session.ts";
 import type {
   ExtensionAPI,
@@ -55,6 +48,7 @@ import {
   agentStatePath,
   listAgentStates,
   listAgentStateIssues,
+  isFreshTerminalScope,
   scanAgentStates,
   observeMailbox,
   observeNewAgentStates,
@@ -153,7 +147,7 @@ import {
   listHerdrAgents,
   requireHerdrPiIntegration,
   rollbackHerdrStart,
-  startHerdrAgent,
+  type LegacyAgentExecution,
   paneProcess,
   settledShell,
   HerdrStartFailure,
@@ -166,6 +160,7 @@ import {
   verifyRetainedHerdrPane,
   closeRetainedHerdrPane,
   matchesExpectedSession,
+  herdrAliasMatchesIfReported,
   sameCwd,
   sessionIdentity,
   type ExpectedSession,
@@ -477,7 +472,7 @@ export function createAgentStatusRuntime() {
     if (!pendingStarts.length) return snapshot;
     const agents = snapshot.agents.map((agent) => {
       const pending = pendingStarts.find(({ label }) => label === agent.label);
-      if (pending?.coreLaunchFailure) return { ...agent, state: "unknown" as const };
+      if (pending?.unsettledLaunch) return { ...agent, state: "unknown" as const };
       if (agent.state === "settling" && options!.hasPendingStart(agent.label))
         return { ...agent, state: "starting" as const };
       if (
@@ -495,10 +490,10 @@ export function createAgentStatusRuntime() {
     });
     const pendingAgents = pendingStarts
       .filter(({ label }) => !snapshot.agents.some((agent) => agent.label === label))
-      .map(({ label, definition, task, startedAt, parentLabel, coreLaunchFailure }) => ({
+      .map(({ label, definition, task, startedAt, parentLabel, unsettledLaunch }) => ({
         label,
         definition,
-        state: coreLaunchFailure ? ("unknown" as const) : ("starting" as const),
+        state: unsettledLaunch ? ("unknown" as const) : ("starting" as const),
         ...(task !== undefined ? { task } : {}),
         startedAt,
         ...(parentLabel ? { parentLabel } : {}),
@@ -513,7 +508,7 @@ export function createAgentStatusRuntime() {
   const reconcilePendingStarts = (snapshot: StatusSnapshot): void => {
     if (!options) return;
     for (const pending of options.pendingStartEntries()) {
-      if (pending.coreLaunchFailure) continue;
+      if (pending.unsettledLaunch) continue;
       const { label } = pending;
       const agent = snapshot.agents.find((item) => item.label === label);
       const runtime = options.runtimeForLabel(label);
@@ -872,8 +867,6 @@ silently take over delegated work.
 Return a concise actionable handoff covering what you inspected or changed,
 validation performed, material findings or decisions, unresolved risks or
 blockers, remaining work, and reusable paths or artifacts.`;
-const INTEGRATION_SESSION_RETRY_MS = 250;
-const INTEGRATION_SESSION_RETRIES = 8;
 const INTERRUPT_RECOVERY_GRACE_MS = 60_000;
 const GENERAL_INACTIVITY_MS = 600_000;
 const HANDOFF_ATTENTION_AFTER_MS = 600_000;
@@ -1882,6 +1875,12 @@ export function managedAgentPresence(
   state: ManagedAgentState,
   inventory: HerdrSessionSnapshot,
 ): ManagedAgentPresence {
+  if (isFreshTerminalScope(state.workspaceId))
+    return {
+      kind: "unknown",
+      relatedAgents: [],
+      diagnostic: "Legacy Herdr cannot verify this execution",
+    };
   const expectedAlias = herdrAgentAlias(state.workspaceId, state.agentLabel, state.runId);
   const expected = { id: state.piSessionId, path: state.piSessionFile };
   const aliasMatchesIfReported = (agent: any): boolean => {
@@ -3500,7 +3499,7 @@ export function validateAssignmentRequest(params: Params): void {
 }
 
 export type Runtime = {
-  coreExecution?: { binding: CoreA3Binding; settlementDeadline?: number; settled?: true };
+  exitExecution?: { binding: ExitVerifiedExecution; settlementDeadline?: number; settled?: true };
   label: string;
   herdrAgent?: string;
   workspaceId: string;
@@ -3575,13 +3574,6 @@ export function stateAgentDefinition(state: ManagedAgentState): string {
 
 export function herdrSessionsMatch(agent: any, expected: ExpectedSession | undefined): boolean {
   return matchesExpectedSession(agent?.agent_session, expected);
-}
-
-export function herdrAliasMatchesIfReported(agent: any, expectedAlias: string): boolean {
-  const aliases = [agent?.name].filter(
-    (value): value is string => typeof value === "string" && value.length > 0,
-  );
-  return aliases.every((alias) => alias === expectedAlias);
 }
 
 export function parsePresentationTokens(tokens: unknown): {
@@ -3675,7 +3667,7 @@ export function validateIdentity(
 }
 
 export type PendingStart = {
-  coreLaunchFailure?: CoreA3Binding | "unverified";
+  unsettledLaunch?: ExitVerifiedExecution | "unverified";
   label: string;
   runId: string;
   definition: string;
@@ -3951,7 +3943,7 @@ export function assertManagedAgentCascadeSafe(
   deliveredRootResultId?: string,
 ): void {
   for (const [index, snapshot] of snapshots.entries()) {
-    if (snapshot.presence.kind === "unknown")
+    if (isFreshTerminalScope(snapshot.state.workspaceId) || snapshot.presence.kind === "unknown")
       fail("target_ambiguous", "Managed agent presence cannot be proved safely", "close");
     const mailbox = agentMailboxPath(snapshot.state.workspaceId, snapshot.state.agentLabel);
     let current: ManagedAgentState | undefined;
@@ -4455,7 +4447,8 @@ export type ManagerEvidenceScope = {
 };
 
 export type AgentControllerOptions = {
-  coreA3Owner?(): CoreA3Binding | undefined;
+  legacyTerminal: LegacyAgentExecution;
+  freshTerminal?: FreshTerminal;
   /** Disable standalone boundary hooks when the owning recipient composes its drains. */
   registerRecipientFanIn?: boolean;
   scope: ControllerScope | undefined;
@@ -4546,14 +4539,14 @@ type ManagedAgentBootstrapPrepare = () =>
   | Promise<ManagedAgentBootstrapPreparation | undefined>;
 
 export function createAgentController(pi: ExtensionAPI, options: AgentControllerOptions) {
-  const verifyCoreAssignment = async (runtime: Runtime, ctx: ExtensionContext) => {
-    const owner = options.coreA3Owner?.();
-    const child = runtime.coreExecution?.binding;
+  const verifyFreshAssignment = async (runtime: Runtime, ctx: ExtensionContext) => {
+    const owner = options.freshTerminal?.owner();
+    const child = runtime.exitExecution?.binding;
     if (
       !owner ||
       !child ||
-      owner.session.id !== runtime.ownerSessionId ||
-      child.process.address !== runtime.paneId ||
+      owner.sessionId !== runtime.ownerSessionId ||
+      child.paneId !== runtime.paneId ||
       child.session.id !== runtime.piSessionId ||
       child.session.path !== runtime.piSessionFile
     )
@@ -4562,7 +4555,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         "Core A3 binding refused: owner/child identity unavailable",
         "integration",
       );
-    verifyCoreA3Owner(owner, await observeCoreA3Session(ctx, true));
+    await owner.verify(ctx);
     const startup = readAgentStartupOutcome(runtime.mailboxPath);
     if (
       startup?.status !== "ready" ||
@@ -4570,7 +4563,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     )
       fail("target_not_found", "Core A3 binding refused: startup envelope changed", "integration");
     requireCompatibleBuild(options.build, startup.build, "integration", "Core A3 managed startup");
-    verifyCoreA3Startup(child, startup.coreA3);
+    child.verifyStartup(startup);
     return child;
   };
   let ready = false;
@@ -4925,47 +4918,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     context: ExtensionContext,
     integrationOptions: { signal?: AbortSignal; waitForSession?: boolean } = {},
   ): Promise<void> => {
-    const signal = integrationOptions.signal;
-    let agent: any;
-    for (let attempt = 0; ; attempt++) {
-      let payload: any;
-      try {
-        payload = await runHerdr(pi, context, ["agent", "get", runtime.paneId], { signal });
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        fail(
-          "invalid_request",
-          `Unable to validate the official Herdr Pi integration: ${String(error)}`,
-          "integration",
-        );
-      }
-      agent = payload.agent;
-      if (!runtime.herdrAgent || !herdrAliasMatchesIfReported(agent, runtime.herdrAgent))
-        fail("target_not_found", "live Herdr agent alias mismatch", "integration");
-      if (
-        (typeof agent.pane_id === "string" && agent.pane_id !== runtime.paneId) ||
-        (typeof agent.workspace_id === "string" && agent.workspace_id !== runtime.workspaceId) ||
-        (typeof agent.cwd === "string" && !sameCwd(agent.cwd, runtime.cwd))
-      )
-        fail("target_not_found", "live Herdr agent identity mismatch", "integration");
-      const observation = sessionIdentity(agent?.agent_session);
-      if (!observation) {
-        if (integrationOptions.waitForSession === true && attempt < INTEGRATION_SESSION_RETRIES) {
-          await delay(INTEGRATION_SESSION_RETRY_MS, undefined, { signal });
-          continue;
-        }
-        fail(
-          "invalid_request",
-          "Herdr detected this agent, but the official Pi integration did not report its session identity. Run `herdr integration install pi`, restart Pi, and verify with `herdr integration status`.",
-          "integration",
-          { retryAttempted: attempt > 0 },
-        );
-      }
-      if (!herdrSessionsMatch(agent, expectedSession(runtime.piSessionId, runtime.piSessionFile)))
-        fail("target_not_found", "live Herdr agent Pi session mismatch", "integration");
-      break;
-    }
-    const presentation = parsePresentationTokens(agent.tokens);
+    if (isFreshTerminalScope(runtime.workspaceId))
+      fail("target_not_found", "Legacy Herdr cannot verify this execution", "integration");
+    const tokens = await options.legacyTerminal.verifySession(context, runtime, integrationOptions);
+    const presentation = parsePresentationTokens(tokens);
     if (presentation.task !== undefined) runtime.task = presentation.task;
     if (presentation.startedAt !== undefined) runtime.startedAt = presentation.startedAt;
     if (presentation.model !== undefined) runtime.model = presentation.model;
@@ -5015,6 +4971,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     let state: ManagedAgentState | undefined;
     try {
       state = readAgentState(mailbox);
+      if (state && isFreshTerminalScope(state.workspaceId))
+        throw new Error("Legacy Herdr cannot roll back this execution");
     } catch (error) {
       throw new Error(
         `Agent disappeared with malformed mailbox state; retaining cleanup resources: ${String(error)}`,
@@ -5156,48 +5114,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     });
     return runtime;
   };
-  const validateRuntimeIntegration = async (
-    runtime: Runtime,
-    context: ExtensionContext,
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    let payload: any;
-    try {
-      payload = await runHerdr(pi, context, ["agent", "get", runtime.paneId], {
-        signal,
-      });
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      fail(
-        "invalid_request",
-        `Unable to validate the official Herdr Pi integration: ${String(error)}`,
-        "integration",
-      );
-    }
-    const agent = payload?.agent;
-    const aliases = [agent?.name].filter(
-      (value): value is string => typeof value === "string" && value.length > 0,
-    );
-    if (aliases.some((alias) => alias !== runtime.herdrAgent))
-      fail("target_not_found", "live Herdr agent alias mismatch", "integration");
-    if (
-      (typeof agent?.pane_id === "string" && agent.pane_id !== runtime.paneId) ||
-      (typeof agent?.workspace_id === "string" && agent.workspace_id !== runtime.workspaceId) ||
-      (typeof agent?.cwd === "string" && !sameCwd(agent.cwd, runtime.cwd))
-    )
-      fail("target_not_found", "live Herdr agent identity mismatch", "integration");
-    if (
-      !matchesExpectedSession(agent?.agent_session, {
-        id: runtime.piSessionId,
-        path: runtime.piSessionFile,
-      })
-    )
-      fail(
-        "invalid_request",
-        "Herdr detected this agent, but the official Pi integration did not report its session identity. Run `herdr integration install pi`, restart Pi, and verify with `herdr integration status`.",
-        "integration",
-      );
-  };
   const resolveRuntime = async (
     context: ExtensionContext,
     agentLabel: string,
@@ -5219,7 +5135,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     const state = agent.label
       ? readAgentState(agentMailboxPath(agent.workspace_id, agent.label))
       : undefined;
-    if (!state) fail("target_not_found", "No valid managed state matched the agent", operation);
+    if (!state || isFreshTerminalScope(state.workspaceId))
+      fail("target_not_found", "No valid managed state matched the agent", operation);
     if (state.ownerSessionId !== context.sessionManager.getSessionId())
       fail("target_not_found", "Agent belongs to another owner session", operation);
     if (
@@ -5240,7 +5157,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     runtimes.set(runtime.label, runtime);
     if (!runtimeIdentityMatches(runtime, state, agent))
       fail("target_not_found", "Agent identity does not match managed state", "identity");
-    await validateRuntimeIntegration(runtime, context, signal);
+    await options.legacyTerminal.verifyLive(context, runtime, signal);
     return {
       runtime,
       agent,
@@ -5302,7 +5219,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         `Mailbox payload is ${bytes} bytes; configured limit is ${limits.mailboxPayloadLimitBytes} bytes`,
         operation,
       );
-    if (!options.coreA3Owner) await validateRuntimeIntegration(runtime, context, signal);
+    if (isFreshTerminalScope(runtime.workspaceId) !== !!options.freshTerminal)
+      fail(
+        "target_not_found",
+        "Managed workspace does not match the terminal execution mode",
+        operation,
+      );
+    if (!options.freshTerminal) await options.legacyTerminal.verifyLive(context, runtime, signal);
     const release = submitOptions.waitForLock
       ? await acquireAssignmentLock(runtime.mailboxPath, signal, operation, runtime.label)
       : claimAssignmentLock(runtime.mailboxPath, operation, {
@@ -5385,12 +5308,12 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         requestWritten = true;
         options.afterRequestPublishedForTest?.(runtime.mailboxPath, request);
       };
-      if (options.coreA3Owner) {
+      if (options.freshTerminal) {
         await submitOptions.beforeWrite?.(() => {
           throw new Error("External publication guards are unsupported for Core A3");
         });
-        const child = await verifyCoreAssignment(runtime, context);
-        await verifyCoreA3Live(child, signal);
+        const child = await verifyFreshAssignment(runtime, context);
+        await child.verifyLive(signal);
         signal?.throwIfAborted();
         publish();
       } else {
@@ -5551,9 +5474,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         watchResult(
           runtime,
           context,
-          options.coreA3Owner ? sessionAbortController?.signal : signal,
+          options.freshTerminal ? sessionAbortController?.signal : signal,
         );
-        if (!options.coreA3Owner && runtime.activeRequestId === requestId) {
+        if (!options.freshTerminal && runtime.activeRequestId === requestId) {
           watchAsk(runtime, context, signal);
           watchOwnerMessages(runtime, context, signal);
         }
@@ -6030,6 +5953,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
     assignmentLockHeld = false,
   ): Promise<void> => {
+    if (isFreshTerminalScope(state.workspaceId))
+      fail("target_ambiguous", "Legacy Herdr cannot settle this execution", "cleanup");
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const release = assignmentLockHeld
       ? undefined
@@ -6134,6 +6059,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     preserveOwnerMessages = false,
   ): Promise<void> => {
     const state = snapshot.state;
+    if (isFreshTerminalScope(state.workspaceId))
+      fail("target_ambiguous", "Legacy Herdr cannot close this execution", "close");
     const pending = pendingStarts.get(state.agentLabel);
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const release = assignmentLockHeld
@@ -6304,6 +6231,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     report?: StopReport,
     heldLocks?: ReadonlySet<string>,
   ): Promise<void> => {
+    if (isFreshTerminalScope(expected.workspaceId))
+      fail("target_ambiguous", "Legacy Herdr cannot close this execution", "close");
     const lockKey = `${expected.workspaceId}\0${expected.piSessionId}`;
     const release = heldLocks?.has(lockKey)
       ? undefined
@@ -6721,6 +6650,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     )) {
       if (signal.aborted) return;
       try {
+        if (isFreshTerminalScope(state.workspaceId))
+          throw new Error("Legacy Herdr cannot recover this execution");
         const match = snapshot.agents.find(
           (candidate) =>
             candidate.state.workspaceId === state.workspaceId &&
@@ -7356,10 +7287,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
   ): Promise<boolean> => {
     if (!resultCleanupReady(runtime, result.requestId, context)) return false;
-    const execution = runtime.coreExecution;
+    const execution = runtime.exitExecution;
     if (execution) {
       if (execution.settled) return true;
-      if (!(await coreA3Settled(execution.binding, signal))) return false;
+      if (!(await execution.binding.settled(signal))) return false;
       if (!execution.settled) {
         // Retain original mailbox/result and terminal for the disposable harness.
         pi.appendEntry("pi_herdsman_core_a3_settled", {
@@ -7387,7 +7318,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
     error?: unknown,
   ): void => {
-    const execution = runtime.coreExecution;
+    const execution = runtime.exitExecution;
     if (execution && Date.now() >= (execution.settlementDeadline ??= Date.now() + 30_000)) {
       options.appendError(
         context,
@@ -7423,7 +7354,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal: AbortSignal | undefined,
     error: unknown,
   ): void => {
-    const execution = runtime.coreExecution;
+    const execution = runtime.exitExecution;
     if (execution && Date.now() >= (execution.settlementDeadline ??= Date.now() + 30_000)) return;
     markRetryAttempted(error);
     const key = `${runtime.mailboxPath}:${result.requestId}`;
@@ -7480,8 +7411,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         result.rootSessionId !== runtime.rootSessionId ||
         result.rootSessionId !== persistedState?.rootSessionId ||
         result.requestId !== (runtime.activeRequestId ?? runtime.completedRequestId);
-      if (identityMismatch) return false;
-      if (options.coreA3Owner) {
+      if (identityMismatch || isFreshTerminalScope(runtime.workspaceId) !== !!options.freshTerminal)
+        return false;
+      if (options.freshTerminal) {
         if (
           !persistedState ||
           !sameIdentity(persistedState, recordDependencies.runtimeIdentityState(runtime)) ||
@@ -7496,8 +7428,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           "result",
           "Core A3 managed state",
         );
-        const child = await verifyCoreAssignment(runtime, context);
-        if (!(await coreA3Settled(child, signal)))
+        const child = await verifyFreshAssignment(runtime, context);
+        if (!(await child.settled(signal)))
           throw new Error("Core A3 Agent has not exited naturally yet");
         signal?.throwIfAborted();
         if (!active || runtimes.get(runtime.label) !== runtime) return false;
@@ -7600,7 +7532,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         const content = [
           header,
           ...(semanticResult ? [`Result ref: ${semanticResult.ref}`] : []),
-          ...(options.coreA3Owner
+          ...(options.freshTerminal
             ? []
             : usableSemanticResult
               ? [
@@ -7775,7 +7707,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     if (p.action === "delegate") p.retentionPersisted = false;
     const scope = options.scope;
     validateAssignmentRequest(p);
-    const coreOwner = options.coreA3Owner?.();
+    const freshOwner = options.freshTerminal?.owner();
     if (p.action === "delegate" && scope?.kind === "root" && Object.hasOwn(p, "retain"))
       fail("invalid_request", "retain is available only to managed Agents", p.action);
     const explicitCwd = p.action === "delegate" && Object.hasOwn(p, "cwd");
@@ -7816,7 +7748,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             requestId: randomUUID(),
             runId: randomUUID(),
             ownerSessionId: initiatingSessionId ?? ctx.sessionManager.getSessionId(),
-            workspaceId: coreOwner ? options.workspaceId() : (process.env.HERDR_WORKSPACE_ID ?? ""),
+            workspaceId: freshOwner
+              ? options.workspaceId()
+              : (process.env.HERDR_WORKSPACE_ID ?? ""),
           }
         : undefined;
     let assignmentInput: ReturnType<typeof prepareMessageInput> | undefined;
@@ -7893,7 +7827,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           initiatingRootGeneration.sessionKind !== "ordinary")
       )
         fail("invalid_request", "Cross-directory delegation requires an ordinary Lead", "delegate");
-      if (!coreOwner) await herdrVersion(pi, ctx, signal);
+      if (!freshOwner) await herdrVersion(pi, ctx, signal);
       const agentDefinition =
         p.action === "continue"
           ? (
@@ -8003,7 +7937,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         );
       const sessionArgs = resumed ? ["--session", resumed.path] : [];
       let releaseSessionActivation: (() => void) | undefined;
-      const live = coreOwner
+      const live = freshOwner
         ? []
         : (await snapshots(ctx, signal)).agents.map(({ listed }) => listed);
       if (!agentDefinitionEnabled(definition))
@@ -8031,7 +7965,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           .map((agent) => agent.label)
           .filter((agent): agent is string => typeof agent === "string"),
       );
-      if (coreOwner) {
+      if (freshOwner) {
         for (const label of pendingStarts.keys()) labels.add(label);
         for (const label of runtimes.keys()) labels.add(label);
       }
@@ -8193,6 +8127,12 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         )
           fail("agent_label_exists", `Agent label already exists: ${requestedLabel}`, p.action);
         const workspaceId = assignment!.workspaceId;
+        if (isFreshTerminalScope(workspaceId) !== !!freshOwner)
+          fail(
+            "invalid_request",
+            "Managed workspace does not match the terminal execution mode",
+            p.action,
+          );
         let label = requestedLabel ?? chooseLabel(agentDefinition, labels);
         if (!validAgentLabel(label))
           fail(
@@ -8427,7 +8367,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         const evidenceAssignmentId =
           continuationEvidence?.evidenceAssignmentId ?? assignment!.requestId;
         const agentDir = resolve(getAgentDir());
-        if (!coreOwner) requireHerdrPiIntegration(agentDir);
+        if (!freshOwner) requireHerdrPiIntegration(agentDir);
         const taskEvidence = persistRequiredEvidenceSnapshot(
           evidenceAssignmentId,
           "work-assignment.md",
@@ -8713,7 +8653,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             ? (process.env.PI_SUBAGENT_PARENT_SESSION ?? owner)
             : owner;
         const configuredPlacement = readConfig().spawnPlacement;
-        const placement = coreOwner
+        const placement = freshOwner
           ? undefined
           : await physicalPlacement(ctx, label, configuredPlacement, signal);
         const placementRevalidator =
@@ -8820,7 +8760,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         let promptPaths: string[] = [];
         let promptWriteFailed = false;
         let started: StartedHerdrAgent | undefined;
-        let coreBinding: CoreA3Binding | undefined;
+        let exitBinding: ExitVerifiedExecution | undefined;
         let accepted = false;
         const preparedBootstrap: Array<{
           id: string;
@@ -8850,7 +8790,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 throw error;
               }
             }
-            if (coreOwner) {
+            if (freshOwner) {
               if (readdirSync(mailbox).some((name) => name !== ".starting"))
                 throw new Error("Core A3 requires a fresh mailbox; preserving existing evidence");
             } else resetAgentMailbox(mailbox);
@@ -8930,7 +8870,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               open = false;
               preparing = false;
             }
-            if (coreOwner && (participants.length || reservedChildSessionId))
+            if (freshOwner && (participants.length || reservedChildSessionId))
               fail(
                 "invalid_request",
                 "Core A3 does not support external bootstrap participants",
@@ -9171,30 +9111,29 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               recheckModelPolicy();
             })();
           };
-          if (coreOwner) {
-            verifyCoreA3Owner(coreOwner, await observeCoreA3Session(ctx, true));
-            const reservation = reservePiSession(agentCwd, coreA3SessionDirectory());
+          const invocation: PreparedAgentInvocation = {
+            label,
+            runId,
+            cwd: agentCwd,
+            extensionPath: options.extensionPath,
+            build: options.build,
+            agentArgs: [...launchArgs, ...expectedBuildArgs],
+            env,
+            signal,
+          };
+          if (freshOwner) {
+            await freshOwner.verify(ctx);
+            const reservation = reservePiSession(agentCwd, freshOwner.sessionDirectory());
             reservedChildSessionId = reservation.id;
             releaseSessionActivation = claimSessionActivationLock(reservation.path);
             requireCurrentLaunchArtifact(options.build, options.extensionPath, p.action);
-            coreBinding = await launchCoreA3(
-              coreOwner,
-              reservation,
-              runId,
-              options.extensionPath,
-              [...launchArgs, ...expectedBuildArgs],
-              env,
-              signal,
-            );
+            assertRootDelegationAllowed();
+            exitBinding = await freshOwner.launch(ctx, { ...invocation, session: reservation });
           } else
-            started = await startHerdrAgent(pi, ctx, {
+            started = await options.legacyTerminal.launch(ctx, {
+              ...invocation,
               agentDir,
-              label,
-              runId,
-              cwd: agentCwd,
               ...(verifiedCwd || overrides ? { assertLaunchAuthorized } : {}),
-              extensionPath: options.extensionPath,
-              build: options.build,
               placement: placement!,
               ...(placementRevalidator ? { placementRevalidator } : {}),
               agentArgs: [
@@ -9205,10 +9144,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 ...sessionArgs,
                 ...expectedBuildArgs,
               ],
-              env,
-              signal,
             });
-          const startedPane = coreBinding?.process.address ?? started?.paneId;
+          const startedPane = exitBinding?.paneId ?? started?.paneId;
           if (!startedPane) fail("pane_not_ready", "Launch did not identify a terminal", p.action);
           const outcome = await waitForStartupOutcome(mailbox, {
             timeoutMs: 30_000,
@@ -9218,7 +9155,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             throw error;
           });
           if (!outcome) {
-            if (coreOwner)
+            if (freshOwner)
               fail("pane_not_ready", "Core A3 Agent did not report a startup outcome", p.action);
             let startupDiagnostic: string | undefined;
             let startupProcess: Record<string, unknown> | undefined;
@@ -9325,14 +9262,14 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             p.action,
             `Agent ${label} in pane ${startedPane}`,
           );
-          const expectedHerdrAgent = coreBinding
+          const expectedHerdrAgent = exitBinding
             ? undefined
             : herdrAgentAlias(workspaceId, label, state.runId);
-          let launchIdentity: { terminalId: string; launchShellPid: number } | undefined;
-          if (coreBinding) {
-            verifyCoreA3Startup(coreBinding, outcome.coreA3);
+          let launchIdentity: ReturnType<LegacyAgentExecution["verifyLaunch"]> | undefined;
+          if (exitBinding) {
+            exitBinding.verifyStartup(outcome);
             if (
-              state.piSessionFile !== coreBinding.session.path ||
+              state.piSessionFile !== exitBinding.session.path ||
               state.rootSessionId !== verifiedRootSessionId
             )
               fail(
@@ -9341,31 +9278,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 p.action,
               );
           } else {
-            const shellPid = started?.shellProcess?.shell_pid;
-            if (!Number.isInteger(shellPid) || shellPid! <= 0 || !started?.terminalId?.trim())
-              fail("target_ambiguous", "Original pane shell is unproven", p.action);
-            launchIdentity = { terminalId: started.terminalId, launchShellPid: shellPid! };
-            if (!expectedHerdrAgent || started.herdrAgent !== expectedHerdrAgent)
-              fail(
-                "target_not_found",
-                "Agent launch returned an unexpected Herdr agent alias",
-                p.action,
-                { ids: { label, paneId: startedPane } },
-              );
-            if (started.agent && !herdrAliasMatchesIfReported(started.agent, expectedHerdrAgent))
-              fail(
-                "target_not_found",
-                "Agent launch returned conflicting Herdr agent aliases",
-                p.action,
-                { ids: { label, paneId: startedPane } },
-              );
+            launchIdentity = options.legacyTerminal.verifyLaunch(started, expectedHerdrAgent, {
+              label,
+              paneId: startedPane,
+              operation: p.action,
+            });
           }
           const runtime: Runtime = {
             label,
             ...(expectedHerdrAgent && { herdrAgent: expectedHerdrAgent }),
             workspaceId,
             paneId: startedPane,
-            ...(coreBinding && { coreExecution: { binding: coreBinding } }),
+            ...(exitBinding && { exitExecution: { binding: exitBinding } }),
             cwd: started?.cwd ?? agentCwd,
             runId: state.runId,
             ownerSessionId: owner,
@@ -9441,7 +9365,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 bindings.push(entry.result);
             assignmentInput = { ...assignmentInput, resultBindings: bindings };
           }
-          if (!coreOwner)
+          if (!freshOwner)
             await validateIntegration(runtime, ctx, {
               signal,
               waitForSession: true,
@@ -9713,7 +9637,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             | undefined;
           const ids = {
             label,
-            ...(coreBinding && { paneId: coreBinding.process.address }),
+            ...(exitBinding && { paneId: exitBinding.paneId }),
             ...(started?.paneId ? { paneId: started.paneId } : {}),
             ...(started?.tabId ? { tabId: started.tabId } : {}),
             ...(embeddedIds?.paneId ? { paneId: embeddedIds.paneId } : {}),
@@ -9731,9 +9655,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 resultDeliverySemanticRefs.delete(key);
               }
           invalidateRuntime(label);
-          if (coreOwner) {
-            pendingStart.coreLaunchFailure =
-              coreBinding ?? (error instanceof CoreA3LaunchUnverified ? "unverified" : undefined);
+          if (freshOwner) {
+            pendingStart.unsettledLaunch =
+              exitBinding ?? (error instanceof TerminalLaunchUnverified ? "unverified" : undefined);
             options.onChanged();
             fail(
               "internal_failure",
@@ -9817,14 +9741,14 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         } finally {
           if (
             !accepted &&
-            !pendingStart.coreLaunchFailure &&
+            !pendingStart.unsettledLaunch &&
             pendingStarts.get(label) === pendingStart
           ) {
             pendingStarts.delete(label);
             options.onChanged();
           }
           // A Core child may still be starting and need its prompt files after a lost reply.
-          if (!pendingStart.coreLaunchFailure || accepted)
+          if (!pendingStart.unsettledLaunch || accepted)
             for (const promptPath of promptPaths)
               if (statSync(promptPath, { throwIfNoEntry: false })) unlinkSync(promptPath);
           if (releaseClaim) releaseClaim();
@@ -9854,7 +9778,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       ),
     );
     const emptyParameters = Type.Object({}, { additionalProperties: false });
-    if (controllerScope.kind === "root" && !options.coreA3Owner) {
+    if (controllerScope.kind === "root" && !options.freshTerminal) {
       pi.registerTool({
         name: "read_evidence",
         label: "Read accepted evidence",
@@ -10149,7 +10073,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       renderResult: (result: any, options: any, theme: any, context: any) =>
         renderCoordinationResult("agent", "list", result, options, theme, context),
     };
-    if (!options.coreA3Owner)
+    if (!options.freshTerminal)
       pi.registerTool({
         ...agentTool,
         execute: (
@@ -10190,7 +10114,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         model: config.allowAgentModelOverrides,
       };
     };
-    if (options.coreA3Owner) {
+    if (options.freshTerminal) {
       registerDelegate(false, false);
       return;
     }
@@ -10363,8 +10287,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     const scope = options.scope;
     const actionUnsafeWithRetentionOutcome = async () => {
       if (
-        options.coreA3Owner &&
-        [...pendingStarts.values()].some((start) => start.coreLaunchFailure === "unverified")
+        options.freshTerminal &&
+        [...pendingStarts.values()].some((start) => start.unsettledLaunch === "unverified")
       )
         fail(
           "agent_busy",
@@ -10398,19 +10322,19 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         },
       );
     if (
-      options.coreA3Owner &&
+      options.freshTerminal &&
       (params.action !== "delegate" ||
         ["cwd", "model", "thinking", "retain"].some((key) => Object.hasOwn(params, key)))
     )
       fail("invalid_request", "Operation not supported by Core A3", "controller");
-    if (options.coreA3Owner) {
+    if (options.freshTerminal) {
       // Refuse an unavailable launch before claiming a mailbox or reserving a Pi session.
       try {
-        assertCoreA3LaunchSupported();
+        options.freshTerminal.assertLaunchSupported();
       } catch (error) {
         fail("invalid_request", String(error), "delegate");
       }
-      if (!active || !options.coreA3Owner())
+      if (!active || !options.freshTerminal.owner())
         fail("invalid_request", "Core A3 requires a verified delegation owner", "delegate");
     }
     if (scope.kind === "root") {
@@ -11348,8 +11272,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     hasPendingDirectChildWork,
     allDirectChildrenAskBlocked,
     hasUndeliveredDirectChildWork: (parent: ManagedAgentState, entries: readonly unknown[]) =>
-      (options.coreA3Owner !== undefined &&
-        [...pendingStarts.values()].some((start) => start.coreLaunchFailure !== undefined)) ||
+      (options.freshTerminal !== undefined &&
+        [...pendingStarts.values()].some((start) => start.unsettledLaunch !== undefined)) ||
       hasUndeliveredDirectChildWork(parent, entries),
     listedAgents(
       context: ExtensionContext,
@@ -11361,10 +11285,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       );
     },
     async observeFreshAgentStatus(ctx: ExtensionContext): Promise<StatusSnapshot> {
-      const owner = options.coreA3Owner?.();
-      if (!active || !owner || owner.session.id !== ctx.sessionManager.getSessionId())
+      const owner = options.freshTerminal?.owner();
+      if (!active || !owner || owner.sessionId !== ctx.sessionManager.getSessionId())
         throw new Error("Fresh Agent owner is unavailable");
-      const root = owner.session.id;
+      const root = owner.sessionId;
       const inventory = scanAgentStates();
       const workspaceId = options.workspaceId();
       const candidates = inventory.states.filter(
@@ -11377,7 +11301,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         {
           agents: candidates.filter(({ state }) => {
             const runtime = runtimes.get(state.agentLabel);
-            return !(runtime?.runId === state.runId && runtime.coreExecution?.settled);
+            return !(runtime?.runId === state.runId && runtime.exitExecution?.settled);
           }),
         },
         options.scope,
@@ -11402,14 +11326,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                   candidate.state.paneId === state.paneId,
               ).length === 1
             ) {
-              const execution = await observeCoreA3Agent(
-                owner,
+              const execution = await owner.observe(
                 {
-                  address: state.paneId,
+                  paneId: state.paneId,
                   cwd: state.cwd,
                   session: { id: state.piSessionId, path: state.piSessionFile },
                 },
-                startup.coreA3,
+                startup,
                 sessionAbortController?.signal,
               );
               if (
@@ -11477,7 +11400,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       );
       if (
         !active ||
-        options.coreA3Owner?.() !== owner ||
+        options.freshTerminal?.owner() !== owner ||
         ctx.sessionManager.getSessionId() !== root
       )
         throw new Error("Fresh Agent status observation is obsolete");

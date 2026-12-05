@@ -1,12 +1,15 @@
 import { COORDINATOR_LAUNCH_FLAG, reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import {
+  assertCoreA3LaunchSupported,
   coreA3PrototypeLaunch,
+  coreA3TerminalAddress,
   detectTerminalEnvironment,
   observeOrdinaryCoreA3Session,
   coreA3Workspace,
   observeCoreA3Session,
   type CoreA3Binding,
 } from "./core-a3.ts";
+import { coreA3TerminalOwner, coreA3ManagedAdmission } from "./core-a3-execution.ts";
 import { editLeadDisplaySetting, openHerdsmanMenu, openLeadSettingsMenu } from "./lead/commands.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
@@ -87,6 +90,7 @@ import { DEFINITION_NAME_PATTERN } from "./definition-identity.ts";
 import { sessionAgentModelCatalog } from "./agent-model-overrides.ts";
 import {
   captureStartupDiagnostic,
+  legacyAgentExecution,
   herdrSessionSnapshot,
   paneProcess,
   matchesCoordinatorObservation,
@@ -853,8 +857,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const managed =
     process.env.PI_HERDSMAN_MAILBOX !== undefined ||
     ((terminalEnvironment === "core" || invalidTerminal) && hasCoreManagedAgentMarkers());
+  const terminalAdmission = terminalEnvironment === "core" ? coreA3ManagedAdmission : undefined;
+  const managedPaneId = terminalAdmission ? coreA3TerminalAddress() : undefined;
   const agentEnvError =
-    managed && (invalidTerminal ? "invalid terminal environment" : managedAgentEnvironmentError());
+    managed &&
+    (invalidTerminal
+      ? "invalid terminal environment"
+      : managedAgentEnvironmentError(managedPaneId, !!terminalAdmission));
   if (agentEnvError) {
     pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
       pi.setActiveTools([]);
@@ -1033,6 +1042,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     "scope" | "build" | "onWorkChanged" | "onWorktreeRemoved"
   > = {
     afterRequestPublishedForTest: lockHooks?.afterRequestPublished,
+    legacyTerminal: legacyAgentExecution(pi),
     extensionPath: HERDSMAN_EXTENSION_PATH,
     isContextRetired: (manager) => retiredManagedSession(manager),
     snapshotDependencies: {
@@ -1193,7 +1203,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       type: "string",
       description: "Herdsman supervised Coordinator launch intent (unsupported in Core A3)",
     });
-    let owner: CoreA3Binding | undefined;
+    let owner: (ReturnType<typeof coreA3TerminalOwner> & { workspaceId: string }) | undefined;
     let profile: AgentDefinition | undefined;
     let leadContext: ExtensionContext | undefined;
     let roster: Record<string, unknown>[] | undefined;
@@ -1203,7 +1213,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         owner &&
         profile &&
         leadContext &&
-        owner.session.id === leadContext.sessionManager.getSessionId()
+        owner.sessionId === leadContext.sessionManager.getSessionId()
       ) {
         try {
           return leadProfileDelegationPolicy(leadContext, profile);
@@ -1227,12 +1237,12 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       ...controllerServices,
       build: HERDSMAN_BUILD,
       scope: { kind: "root" },
-      coreA3Owner: () => owner,
+      freshTerminal: { owner: () => owner, assertLaunchSupported: assertCoreA3LaunchSupported },
       rootDelegationPolicy: currentPolicy,
       rootDelegationGeneration: () => {
         if (!owner) throw new Error("Core A3 Lead is not initialized");
         return {
-          sessionId: owner.session.id,
+          sessionId: owner.sessionId,
           roleGeneration: 1,
           role: "lead",
           sessionKind: "ordinary",
@@ -1240,7 +1250,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           profile,
         };
       },
-      workspaceId: () => (owner ? coreA3Workspace(owner) : ""),
+      workspaceId: () => owner?.workspaceId ?? "",
       onChanged: status.requestRefresh,
       onWorkChanged: () => {},
     });
@@ -1270,7 +1280,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             );
             return;
           }
-          if (owner?.session.id !== ctx.sessionManager.getSessionId())
+          if (owner?.sessionId !== ctx.sessionManager.getSessionId())
             throw new Error("Core A3 requires a verified ordinary Lead session");
           return openHerdsmanMenu(
             ctx,
@@ -1327,7 +1337,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         if (!prototype) {
           const { id, path } = binding.session;
           const unsettled = listUnsettledManagerLaunches();
+          const mailboxes = scanAgentStates();
           if (
+            mailboxes.issues.length ||
+            mailboxes.states.some(({ state }) => state.piSessionId === id) ||
             !unsettled.complete ||
             unsettled.sessions.includes(id) ||
             hasAccountManagerSession(id, path) ||
@@ -1366,7 +1379,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         }
         tools.setLeadTools(pi.getActiveTools());
         // The controlled Core lane owns the fresh profile and exact session paths.
-        owner = binding;
+        owner = { ...coreA3TerminalOwner(binding), workspaceId: coreA3Workspace(binding) };
         leadContext = ctx;
         controller.beginSession();
         controller.sessionStart();
@@ -1389,7 +1402,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       }
     });
     pi.on("before_agent_start", (event, ctx) => {
-      if (!profile || owner?.session.id !== ctx.sessionManager.getSessionId()) return;
+      if (!profile || owner?.sessionId !== ctx.sessionManager.getSessionId()) return;
       applyLeadPrompt(event, profile.body, roster, false);
       event.systemPromptOptions.sections.pi_herdsman_role = withRuntimeIdentity(
         ordinaryLeadCharter(false),
@@ -3152,9 +3165,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       ctx: ExtensionContext,
     ) => {
       try {
-        const accepted = managedAgentRequiredEvidence(ctx);
+        const accepted = managedAgentRequiredEvidence(ctx, managedPaneId, !!terminalAdmission);
         if (!accepted) throw new Error();
-        const state = managedAgentIdentity(ctx);
+        const state = managedAgentIdentity(ctx, managedPaneId, !!terminalAdmission);
         const scoped = authorizedScopedResult(
           params.ref,
           state.rootSessionId ?? "",
@@ -3177,6 +3190,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     shellTimeoutSeconds: BUILTIN_SHELL_TIMEOUT_SECONDS,
     statusRuntime: leadStatusRuntime!,
     controllerOptions: { ...controllerServices, onWorkChanged: () => {} },
+    terminalAdmission,
+    paneId: managedPaneId,
     activityWriteMinMs: ACTIVITY_WRITE_MIN_MS,
     resultWriteMaxAttempts: RESULT_WRITE_MAX_ATTEMPTS,
     tryClaimAssignmentLock,

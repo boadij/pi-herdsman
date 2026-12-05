@@ -76,7 +76,7 @@ import {
   startHerdrCoordinatorInPane,
   HerdrStartFailure,
 } from "../herdr.ts";
-import { readResult, unacknowledgedRequestExists } from "../mailbox.ts";
+import { isFreshTerminalScope, readResult, unacknowledgedRequestExists } from "../mailbox.ts";
 import {
   acquireCoordinatorAdmission,
   claimSessionActivationLock,
@@ -2266,6 +2266,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       }
       for (const { path, state } of inventory.states) {
         if (!owned.has(state.piSessionId) || state.piSessionId === target.assignment.id) continue;
+        if (isFreshTerminalScope(state.workspaceId)) return "owned_work_unresolved";
         try {
           if (
             state.activeRequestId ||

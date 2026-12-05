@@ -15,6 +15,7 @@ import {
   withCoreA3Relay,
 } from "./core-a3-process.ts";
 import { readLinuxBirth } from "./lock.ts";
+import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 
 const CORE_A3_ENV = "PI_HERDSMAN_CORE_A3";
 const ID = "PI_HERDSMAN_CORE_A3_ID";
@@ -30,10 +31,6 @@ export function detectTerminalEnvironment(env = process.env) {
   }
   if (coreA3PrototypeLaunch(env)) return "incomplete";
   return legacy ? "herdr" : undefined;
-}
-
-export function coreA3Enabled(env = process.env): boolean {
-  return detectTerminalEnvironment(env) === "core";
 }
 
 export function coreA3PrototypeLaunch(env = process.env): boolean {
@@ -395,7 +392,10 @@ export async function observeOrdinaryCoreA3Session(ctx: ExtensionContext): Promi
     process.platform === "darwin" && uid && trustedHelper(),
     "native Core observer unavailable",
   );
-  check(coreA3Enabled() && !coreA3PrototypeLaunch(), "not an ordinary Core environment");
+  check(
+    detectTerminalEnvironment() === "core" && !coreA3PrototypeLaunch(),
+    "not an ordinary Core environment",
+  );
   const address = coreA3TerminalAddress()!;
   const endpoint = process.env.HC_TERMINAL_SOCKET!;
   validateSocketDirectory(endpoint);
@@ -585,8 +585,6 @@ export function assertCoreA3LaunchSupported(): void {
   );
 }
 
-export class CoreA3LaunchUnverified extends Error {}
-
 export async function launchCoreA3(
   owner: CoreA3Binding,
   session: Session,
@@ -690,7 +688,7 @@ export async function launchCoreA3(
     });
   } catch (error) {
     if (!dispatched) throw error;
-    throw new CoreA3LaunchUnverified(
+    throw new TerminalLaunchUnverified(
       "Core A3 launch outcome unverified; preserve reservation and do not retry",
       {
         cause: error,
