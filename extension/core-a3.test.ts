@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as nativeProcess from "./core-a3-process.ts";
 import type { CoreA3ProcessDetail, CoreA3ProcessObservation } from "./core-a3.ts";
 
 const darwin = process.platform === "darwin";
@@ -49,6 +50,7 @@ if (darwin) {
   syncBuiltinESMExports();
   mock.module("./core-a3-process.ts", {
     namedExports: {
+      ...nativeProcess,
       coreA3ProcessSupported: () => true,
       trustedHelper: () => helper,
       async withCoreA3Relay(

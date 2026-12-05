@@ -5,8 +5,13 @@ cd "$(dirname "$0")/.."
 test -f dist/index.js
 out=dist/core-a3-observer-macos
 test ! -d "$out"
-tmp=$(mktemp "${out}.XXXXXXXX")
-trap 'rm -f "$tmp"' EXIT
-/usr/bin/clang -std=gnu11 -Wall -Wextra -Werror -O2 extension/core-a3-observer-macos.c -lbsm -o "$tmp"
-chmod 755 "$tmp"
-mv -f "$tmp" "$out"
+tmp=$(mktemp -d "dist/.core-a3-observer.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}" "${CARGO:-cargo}" build --release --offline --locked \
+    --manifest-path extension/native/core-a3-observer/Cargo.toml --target-dir "$tmp"
+built="$tmp/release/core-a3-observer-macos"
+chmod 755 "$built"
+mv -f "$built" "$out"
+# Local-only operator entry; not built by npm prepack.
+node_modules/.bin/esbuild bin/core-app-lead.ts --bundle --platform=node --format=esm --target=node22 \
+    --outfile=dist/core-app-lead.js

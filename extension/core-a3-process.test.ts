@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
@@ -46,7 +46,10 @@ test(
   { skip: process.platform !== "darwin" },
   async () => {
     const dir = mkdtempSync("/private/tmp/core-a3-relay-");
-    const helper = dir + "/observer";
+    const cargo = process.env.CARGO ?? "cargo";
+    const manifest = "extension/native/core-a3-observer/Cargo.toml";
+    const targetDir = dir + "/target";
+    const helper = targetDir + "/debug/core-a3-observer-macos";
     const endpoint = dir + "/test.sock";
     let connections = 0;
     const requests: string[] = [];
@@ -58,16 +61,9 @@ test(
       });
     });
     try {
-      execFileSync("/usr/bin/clang", [
-        "-std=gnu11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "extension/core-a3-observer-macos.c",
-        "-lbsm",
-        "-o",
-        helper,
-      ]);
+      const build = ["--locked", "--manifest-path", manifest, "--target-dir", targetDir];
+      execFileSync(cargo, ["test", ...build, "--bin", "core-a3-observer-macos"]);
+      execFileSync(cargo, ["build", ...build, "--bins", "--examples"]);
       const exe = realpathSync(process.execPath);
       const args = [
         "-e",
@@ -94,6 +90,7 @@ test(
             },
           }).toString(),
         );
+        assert.equal(env.PATH, "/usr/bin:/bin:/usr/sbin:/sbin");
         assert.equal(env.HOME, dir);
         assert.equal(env.TMPDIR, dir);
         assert.equal(env.HC_TERMINAL_ID, "t1");
@@ -112,9 +109,19 @@ test(
       });
       try {
         await once(target.stdout, "data");
-        const output = execFileSync(helper, [String(target.pid), "execution"]);
+        const pid = String(target.pid);
+        const output = execFileSync(helper, [pid, "execution"]);
         const snapshot = parseCoreA3ProcessSnapshot(output, "execution");
         assert.equal(snapshot.kind, "present");
+        assert.equal(snapshot.uid, process.getuid?.());
+        assert.deepEqual(
+          parseCoreA3ProcessSnapshot(execFileSync(helper, [pid, "instance"]), "instance"),
+          {
+            kind: "present",
+            birth: snapshot.birth,
+            uid: snapshot.uid,
+          },
+        );
         assert.deepEqual(snapshot.execution, { exe, cwd: process.cwd(), argv: [exe, ...args] });
       } finally {
         target.kill();
@@ -138,6 +145,61 @@ test(
       } finally {
         reader.close();
         child.kill();
+      }
+
+      const app = dir + "/synthetic-app";
+      const client = dir + "/synthetic-client";
+      copyFileSync(targetDir + "/debug/examples/app-fixture", app);
+      copyFileSync(app, client);
+      const fakeApp = spawn(app, ["app", client, endpoint], { env: {} });
+      const appExited = once(fakeApp, "close");
+      try {
+        await once(fakeApp.stdout, "data");
+        const frame = (id: number, method: string, params = {}) =>
+          JSON.stringify({ jsonrpc: "2.0", id, method, params });
+        const hello = frame(1, "hello", { generation: 1 });
+        const status = frame(2, "server.status");
+        const run = frame(3, "terminal.run");
+        for (const loseLink of [false, true]) {
+          const guarded = spawn(helper, ["app-relay", app, client, exe], { timeout: 5000 });
+          const guardedExit = once(guarded, "close");
+          const output = createInterface({ input: guarded.stdout });
+          const guardedLines = output[Symbol.asyncIterator]();
+          try {
+            assert.match(
+              (await guardedLines.next()).value,
+              new RegExp("^" + process.pid + ":[1-9][0-9]*$"),
+            );
+            assert.equal((await guardedLines.next()).value, endpoint);
+            for (const request of loseLink ? [hello, status] : [hello, status, run]) {
+              guarded.stdin.write(request + "\n");
+              assert.equal((await guardedLines.next()).value, request);
+            }
+            if (loseLink) {
+              fakeApp.stdin.end();
+              assert.equal((await appExited)[0], 0);
+            }
+            guarded.stdin.end(run + "\n");
+            assert.equal((await guardedExit)[0], 1);
+          } finally {
+            output.close();
+            guarded.stdin.destroy();
+            guarded.kill();
+          }
+        }
+        assert.deepEqual(requests, [
+          "synthetic identity",
+          "synthetic mutation",
+          hello,
+          status,
+          run,
+          hello,
+          status,
+        ]);
+        assert.equal(connections, 4);
+      } finally {
+        fakeApp.stdin.destroy();
+        fakeApp.kill();
       }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

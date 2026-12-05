@@ -95,20 +95,48 @@ export function observeCoreA3Process(
   return { kind: "unknown" };
 }
 
+export const CORE_A3_VERSION = "0.1.23";
+
+export function coreA3Rpc(exchange: (line: string) => Promise<string>) {
+  let sequence = 0;
+  return async (
+    method: "hello" | "server.status" | "terminal.get" | "terminal.run",
+    params = {},
+  ) => {
+    const id = ++sequence;
+    const response = JSON.parse(
+      await exchange(JSON.stringify({ jsonrpc: "2.0", id, method, params })),
+    );
+    if (
+      response?.jsonrpc !== "2.0" ||
+      response.id !== id ||
+      Object.hasOwn(response, "error") ||
+      !Object.hasOwn(response, "result")
+    )
+      throw new Error("Core A3 RPC response rejected: " + method);
+    return response.result;
+  };
+}
+
 export async function withCoreA3Relay<T>(
-  endpoint: string,
+  target: string | { app: string; client: string; core: string },
   signal: AbortSignal | undefined,
-  use: (peer: string, exchange: (line: string) => Promise<string>) => Promise<T>,
+  use: (peer: string, exchange: (line: string) => Promise<string>, endpoint: string) => Promise<T>,
 ): Promise<T> {
   signal?.throwIfAborted();
   const helper = trustedHelper();
   if (!helper) throw new Error("Core A3 native transport unavailable");
-  const child = spawn(helper, ["relay", endpoint], {
-    env: {},
-    stdio: ["pipe", "pipe", "ignore"],
-    timeout: 15000,
-    signal,
-  });
+  const byApp = typeof target !== "string";
+  const child = spawn(
+    helper,
+    byApp ? ["app-relay", target.app, target.client, target.core] : ["relay", target],
+    {
+      env: {},
+      stdio: ["pipe", "pipe", "ignore"],
+      timeout: 15000,
+      signal,
+    },
+  );
   const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const lines = reader[Symbol.asyncIterator]();
   const closed = new Promise<never>((_, reject) => {
@@ -134,13 +162,18 @@ export async function withCoreA3Relay<T>(
     const peer = await next();
     if (!/^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$/.test(peer))
       throw new Error("Core A3 native peer unavailable");
-    return await use(peer, async (line) => {
-      signal?.throwIfAborted();
-      if (child.exitCode !== null || child.signalCode !== null || !child.stdin.writable)
-        throw new Error("Core A3 native transport closed");
-      child.stdin.write(line + "\n");
-      return await next();
-    });
+    const endpoint = byApp ? await next() : target;
+    return await use(
+      peer,
+      async (line) => {
+        signal?.throwIfAborted();
+        if (child.exitCode !== null || child.signalCode !== null || !child.stdin.writable)
+          throw new Error("Core A3 native transport closed");
+        child.stdin.write(line + "\n");
+        return await next();
+      },
+      endpoint,
+    );
   } finally {
     reader.close();
     child.stdin.destroy();

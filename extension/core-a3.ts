@@ -10,7 +10,9 @@ import { dirname, isAbsolute, normalize, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
+  CORE_A3_VERSION,
   coreA3ProcessSupported as darwinProcessSupported,
+  coreA3Rpc,
   observeCoreA3Process as observeDarwinProcess,
   trustedHelper,
   withCoreA3Relay,
@@ -231,10 +233,6 @@ type ReadRpc = (
   method: "hello" | "server.status" | "terminal.get",
   params?: object,
 ) => Promise<any>;
-type ConnectedRpc = (
-  method: Parameters<ReadRpc>[0] | "terminal.run",
-  params?: object,
-) => Promise<any>;
 
 async function withServer<T>(
   config: ReturnType<typeof settings>,
@@ -259,10 +257,11 @@ async function withServer<T>(
     const status = await call("server.status");
     check(
       hello?.generation === 1 &&
-        hello?.version === "0.1.23" &&
+        hello?.version === CORE_A3_VERSION &&
         hello.core?.id === id &&
         status?.core?.id === id &&
-        (!peer || (peer.split(":")[0] === String(status.pid) && status.version === "0.1.23")) &&
+        (!peer ||
+          (peer.split(":")[0] === String(status.pid) && status.version === CORE_A3_VERSION)) &&
         socketIdentity(endpoint) === socket,
       "Core instance changed or is not the pinned release",
     );
@@ -280,21 +279,7 @@ async function withServer<T>(
   if (process.platform !== "darwin")
     return await verify((method, params) => rpc(endpoint, method, params, signal));
   return await withCoreA3Relay(endpoint, signal, async (peer, exchange) => {
-    let sequence = 0;
-    const call: ConnectedRpc = async (method, params = {}) => {
-      const id = ++sequence;
-      const response = JSON.parse(
-        await exchange(JSON.stringify({ jsonrpc: "2.0", id, method, params })),
-      );
-      check(
-        response?.jsonrpc === "2.0" &&
-          response.id === id &&
-          !response.error &&
-          Object.hasOwn(response, "result"),
-        "RPC response rejected: " + method,
-      );
-      return response.result;
-    };
+    const call = coreA3Rpc(exchange);
     return await verify(
       call,
       peer,
