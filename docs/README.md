@@ -12,6 +12,7 @@ the model; references specify exact behavior.
   - [Networking and storage](guides/container-configuration.md)
   - [Updates and maintenance](guides/container-maintenance.md)
 - [Work with Agents in an ordinary Pi session](guides/working-with-agents.md)
+- [Use experimental Herdr Core on macOS](guides/herdr-core.md)
 
 ## Coordinate work
 

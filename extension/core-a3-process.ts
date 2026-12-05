@@ -125,22 +125,15 @@ export function coreA3Rpc(exchange: (line: string) => Promise<string>) {
 }
 
 export async function withCoreA3Relay<T>(
-  target:
-    | string
-    | { endpoint: string; core: string }
-    | { app: string; client: string; core: string },
+  target: string | { endpoint: string; core: string },
   signal: AbortSignal | undefined,
-  use: (peer: string, exchange: (line: string) => Promise<string>, endpoint: string) => Promise<T>,
+  use: (peer: string, exchange: (line: string) => Promise<string>) => Promise<T>,
 ): Promise<T> {
   signal?.throwIfAborted();
   const helper = trustedHelper();
   if (!helper) throw new Error("Core A3 native transport unavailable");
   const args =
-    typeof target === "string"
-      ? ["relay", target]
-      : "app" in target
-        ? ["app-relay", target.app, target.client, target.core]
-        : ["relay", target.endpoint, target.core];
+    typeof target === "string" ? ["relay", target] : ["relay", target.endpoint, target.core];
   const child = spawn(helper, args, {
     env: {},
     stdio: ["pipe", "pipe", "ignore"],
@@ -172,19 +165,13 @@ export async function withCoreA3Relay<T>(
     const peer = await next();
     if (!/^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$/.test(peer))
       throw new Error("Core A3 native peer unavailable");
-    const endpoint =
-      typeof target === "string" ? target : "app" in target ? await next() : target.endpoint;
-    return await use(
-      peer,
-      async (line) => {
-        signal?.throwIfAborted();
-        if (child.exitCode !== null || child.signalCode !== null || !child.stdin.writable)
-          throw new Error("Core A3 native transport closed");
-        child.stdin.write(line + "\n");
-        return await next();
-      },
-      endpoint,
-    );
+    return await use(peer, async (line) => {
+      signal?.throwIfAborted();
+      if (child.exitCode !== null || child.signalCode !== null || !child.stdin.writable)
+        throw new Error("Core A3 native transport closed");
+      child.stdin.write(line + "\n");
+      return await next();
+    });
   } finally {
     reader.close();
     child.stdin.destroy();

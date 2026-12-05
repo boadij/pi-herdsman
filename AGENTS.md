@@ -155,10 +155,8 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/core-a3-execution.ts`: Experimental Core adapter for fresh-owner execution and managed admission.
 - `extension/core-a3.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
 - `extension/core-a3-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
-- `extension/native/core-a3-observer/`: Rust macOS helper for process identity, clean Pi exec, App-linked Core discovery, and same-connection RPC relay with native peer verification.
+- `extension/native/core-a3-observer/`: Rust macOS helper for process identity, clean Pi exec and same-connection RPC relay with native peer verification.
 - `scripts/build.mjs`: Portable package build and private immutable generations for ordinary macOS Core development.
-- `scripts/core-lead.mjs`: Prototype launcher and its independent immutable Core Lead build.
-- `bin/core-app-lead.ts`: Local-only guarded macOS command for starting one ordinary Core Lead in a fresh Pi lane.
 - `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.

@@ -1,5 +1,5 @@
 //! Only the Darwin process-observation and socket-peer boundary uses FFI.
-use libc::{self as c, c_char, c_int, c_void, uid_t};
+use libc::{self as c, c_int, c_void, uid_t};
 use std::ffi::CStr;
 use std::io;
 use std::mem::{MaybeUninit, size_of, size_of_val};
@@ -21,14 +21,6 @@ unsafe extern "C" {
 
 // libproc.h; libc supplies the other process calls and observation layouts.
 unsafe extern "C" {
-    fn proc_listpidspath(
-        ty: u32,
-        typeinfo: u32,
-        path: *const c_char,
-        pathflags: u32,
-        buffer: *mut c_void,
-        buffersize: c_int,
-    ) -> c_int;
     fn proc_pidpath_audittoken(
         token: *mut PeerToken,
         buffer: *mut c_void,
@@ -210,113 +202,4 @@ pub fn process_args(pid: c_int, max: usize) -> Option<Vec<u8>> {
     }
     buf.truncate(size);
     Some(buf)
-}
-
-pub fn app_pids<'a>(path: &CStr, pids: &'a mut [c_int]) -> Option<&'a [c_int]> {
-    const PROC_UID_ONLY: u32 = 4; // sys/proc_info.h
-    let size = size_of_val(pids);
-    // SAFETY: path is NUL-terminated and the PID buffer covers the supplied byte count.
-    let bytes = unsafe {
-        proc_listpidspath(
-            PROC_UID_ONLY,
-            uid(),
-            path.as_ptr(),
-            0,
-            pids.as_mut_ptr().cast(),
-            size as c_int,
-        )
-    };
-    pids.get(..bounded_count(bytes, size, size_of::<c_int>())?)
-}
-
-pub fn children(pid: c_int, pids: &mut [c_int]) -> Option<&[c_int]> {
-    // SAFETY: the PID buffer covers the supplied byte count. libproc returns an element count here.
-    let count =
-        unsafe { c::proc_listchildpids(pid, pids.as_mut_ptr().cast(), size_of_val(pids) as c_int) };
-    (count > 0 && (count as usize) < pids.len()).then(|| &pids[..count as usize])
-}
-
-pub fn sockets(pid: c_int) -> Option<impl Iterator<Item = c_int>> {
-    let mut fds = vec![
-        c::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0
-        };
-        4096
-    ];
-    let size = size_of_val(fds.as_slice());
-    // SAFETY: the initialized array is writable for exactly size bytes.
-    let bytes = unsafe {
-        c::proc_pidinfo(
-            pid,
-            c::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast(),
-            size as c_int,
-        )
-    };
-    fds.truncate(bounded_count(bytes, size, size_of::<c::proc_fdinfo>())?);
-    Some(
-        fds.into_iter()
-            .filter(|fd| fd.proc_fdtype == c::PROX_FDTYPE_SOCKET as u32)
-            .map(|fd| fd.proc_fd),
-    )
-}
-
-fn bounded_count(bytes: c_int, capacity: usize, element: usize) -> Option<usize> {
-    (bytes > 0 && (bytes as usize) < capacity && (bytes as usize).is_multiple_of(element))
-        .then_some(bytes as usize / element)
-}
-
-// 64-bit sys/proc_info.h socket_fdinfo, retaining only the fields used here.
-// The two address slots each occupy SOCK_MAXADDRLEN bytes, not sizeof(sockaddr_un).
-#[repr(C)]
-pub struct UnixSocket {
-    _pfi_and_stat: [u8; 160],
-    pub id: u64, // psi.soi_so
-    _pcb: u64,
-    socket_type: c_int, // psi.soi_type
-    _protocol: c_int,
-    family: c_int,
-    options: i16,
-    _state_and_buffers: [u8; 66],
-    kind: c_int,
-    _reserved: u32,
-    pub connected_id: u64, // psi.soi_proto.pri_un.unsi_conn_so
-    _connected_pcb: u64,
-    pub bound: [u8; c::SOCK_MAXADDRLEN as usize],
-    pub connected: [u8; c::SOCK_MAXADDRLEN as usize],
-}
-
-const _: () = assert!(size_of::<UnixSocket>() == 792);
-
-impl UnixSocket {
-    pub fn listening(&self) -> bool {
-        i32::from(self.options) & c::SO_ACCEPTCONN != 0
-    }
-}
-
-pub fn unix_stream(pid: c_int, fd: c_int) -> Result<Option<UnixSocket>, ()> {
-    const SOCKINFO_UN: c_int = 3; // sys/proc_info.h
-    const PROC_PIDFDSOCKETINFO: c_int = 3; // sys/proc_info.h
-    let mut info = MaybeUninit::<UnixSocket>::zeroed();
-    let size = size_of::<UnixSocket>() as c_int;
-    // SAFETY: matching 64-bit SDK layout and size; all field types accept any byte pattern.
-    let info = unsafe {
-        if c::proc_pidfdinfo(
-            pid,
-            fd,
-            PROC_PIDFDSOCKETINFO,
-            info.as_mut_ptr().cast(),
-            size,
-        ) != size
-        {
-            return Err(());
-        }
-        info.assume_init()
-    };
-    Ok((info.family == c::AF_UNIX
-        && info.kind == SOCKINFO_UN
-        && info.socket_type == c::SOCK_STREAM)
-        .then_some(info))
 }
