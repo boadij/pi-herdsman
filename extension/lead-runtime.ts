@@ -1919,12 +1919,10 @@ export function createLeadAgentEventRuntime(host: {
       if (prompt) sections.pi_herdsman_lead_execution = prompt;
       else delete sections.pi_herdsman_lead_execution;
       if (roster && roster.sessionId === ctx.sessionManager.getSessionId())
-        sections.agent_definitions =
-          `${JSON.stringify(roster.definitions)}\n\n` +
-          `This is the session-start definition snapshot.` +
-          (host.canListAgents?.() === false
-            ? ""
-            : " Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.");
+        sections.agent_definitions = leadDefinitionRoster(
+          roster.definitions,
+          host.canListAgents?.() !== false,
+        );
       else delete sections.agent_definitions;
       const catalog = activeLead ? host.modelCatalog?.(ctx) : undefined;
       if (catalog) sections.agent_models = catalog;
@@ -2010,6 +2008,33 @@ export function createLeadAgentEventRuntime(host: {
       };
     },
   };
+}
+
+export function resolveLeadProfile(
+  ctx: ExtensionContext,
+  name: string,
+  resolve: LeadRuntimeOptions["commandHost"]["resolveDefinition"],
+  validateAgentReferences = true,
+): AgentDefinition {
+  const definition = resolve("lead", name, {
+    ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
+    onWarning: (message) => notifyDefinitionWarning(ctx, message),
+    ...(!validateAgentReferences ? { validateAgentReferences: false } : {}),
+  });
+  return {
+    ...definition,
+    body: expandAgentBodyFiles(definition.body, [], definition.name + " execution profile"),
+  };
+}
+
+export function leadDefinitionRoster(definitions: Record<string, unknown>[], canList: boolean) {
+  return (
+    JSON.stringify(definitions) +
+    "\n\nThis is the session-start definition snapshot." +
+    (canList
+      ? " Use list_agents for live Agent state or to refresh Agent definitions after configuration changes."
+      : "")
+  );
 }
 
 export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOptions) {
@@ -4301,29 +4326,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   ): AgentDefinition => {
     const binding = ordinaryDefinitionBinding(ctx);
     const bound = boundLeadName(binding);
-    if (bound) {
-      const custom = options.commandHost.resolveDefinition("lead", bound, {
-        ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
-        onWarning: (message) => notifyDefinitionWarning(ctx, message),
-      });
-      return {
-        ...custom,
-        body: expandAgentBodyFiles(custom.body, [], `${custom.name} execution profile`),
-      };
-    }
     const name =
-      mode === "flexible" ? FLEXIBLE_LEAD_DEFINITION_NAME : ORCHESTRATOR_LEAD_DEFINITION_NAME;
-    const definition = options.commandHost.resolveDefinition("lead", name, {
-      ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
-      onWarning: (message) => notifyDefinitionWarning(ctx, message),
-      ...(sessionKind?.kind === "ordinary" && binding === undefined && mode === "flexible"
-        ? { validateAgentReferences: false }
-        : {}),
-    });
-    return {
-      ...definition,
-      body: expandAgentBodyFiles(definition.body, [], `${definition.name} execution profile`),
-    };
+      bound ??
+      (mode === "flexible" ? FLEXIBLE_LEAD_DEFINITION_NAME : ORCHESTRATOR_LEAD_DEFINITION_NAME);
+    return resolveLeadProfile(
+      ctx,
+      name,
+      options.commandHost.resolveDefinition,
+      !(sessionKind?.kind === "ordinary" && binding === undefined && mode === "flexible"),
+    );
   };
   const managedLeadDefinition = (ctx: ExtensionContext): AgentDefinition =>
     options.commandHost.resolveDefinition("lead", assignedLeadDefinitionName, {

@@ -381,7 +381,7 @@ fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()>
     let _ = Command::new(pi)
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
         .envs(
             COMMON
                 .iter()

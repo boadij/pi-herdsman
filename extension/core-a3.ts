@@ -468,6 +468,8 @@ export function assertCoreA3LaunchSupported(): void {
   check(!process.env[RESERVATION], "nested Core launch has no environment provenance");
 }
 
+export class CoreA3LaunchUnverified extends Error {}
+
 export async function launchCoreA3(
   owner: CoreA3Binding,
   session: Session,
@@ -568,9 +570,12 @@ export async function launchCoreA3(
     });
   } catch (error) {
     if (!dispatched) throw error;
-    throw new Error("Core A3 launch outcome unverified; preserve reservation and do not retry", {
-      cause: error,
-    });
+    throw new CoreA3LaunchUnverified(
+      "Core A3 launch outcome unverified; preserve reservation and do not retry",
+      {
+        cause: error,
+      },
+    );
   }
 }
 

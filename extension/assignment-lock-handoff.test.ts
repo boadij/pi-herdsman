@@ -108,7 +108,9 @@ mock.module("./core-a3.ts", {
       const mailboxEvidence = mailboxPath + "/synthetic-launch-evidence";
       support.realFs.writeFileSync(mailboxEvidence, "already-starting child");
       coreUncertain.retained.push(mailboxEvidence);
-      throw new Error("Core A3 launch outcome unverified; preserve reservation and do not retry");
+      throw new realCore.CoreA3LaunchUnverified(
+        "Core A3 launch outcome unverified; preserve reservation and do not retry",
+      );
     },
     async observeCoreA3Session() {
       assert.ok(coreSession, "unexpected Core observation");
@@ -158,6 +160,10 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
     assert.match(notices.at(-1)!, /ordinary Flexible Lead binding verified/);
     assert.equal(support.realFs.existsSync(lock), true);
     assert.deepEqual(locks(), before);
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+    assert.match(event.systemPromptOptions.sections.agent_definitions!, /"name":"scout"/);
+    assert.ok(event.systemPromptOptions.sections.pi_herdsman_lead_execution);
     assert.deepEqual(
       lead.tools.map((tool) => tool.name),
       ["delegate_agent"],
@@ -229,7 +235,7 @@ test("uncertain Core dispatch retains launch inputs and refuses a second attempt
   for (const [index, path] of coreUncertain.retained.entries())
     assert.equal(support.realFs.existsSync(path), true, "retained launch input " + index);
   const retry = await delegate("core-uncertain-retry");
-  assert.match(retry.details.error.message, /one launch attempt/);
+  assert.match(retry.details.error.message, /previous execution to settle/);
   assert.equal(coreUncertain.attempts, 1);
 });
 

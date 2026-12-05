@@ -1,5 +1,6 @@
 import {
   assertCoreA3LaunchSupported,
+  CoreA3LaunchUnverified,
   coreA3SessionDirectory,
   coreA3Settled,
   launchCoreA3,
@@ -3487,6 +3488,7 @@ export function validateAssignmentRequest(params: Params): void {
 }
 
 export type Runtime = {
+  coreExecution?: { binding: CoreA3Binding; settlementDeadline?: number; settled?: true };
   label: string;
   herdrAgent: string;
   workspaceId: string;
@@ -3661,6 +3663,7 @@ export function validateIdentity(
 }
 
 export type PendingStart = {
+  coreLaunchUnverified?: true;
   label: string;
   runId: string;
   definition: string;
@@ -4531,13 +4534,9 @@ type ManagedAgentBootstrapPrepare = () =>
   | Promise<ManagedAgentBootstrapPreparation | undefined>;
 
 export function createAgentController(pi: ExtensionAPI, options: AgentControllerOptions) {
-  let coreAttempted = false;
-  let coreBinding: CoreA3Binding | undefined;
-  let coreSettlementDeadline: number | undefined;
-  let coreSettlementConfirmed = false;
   const verifyCoreAssignment = async (runtime: Runtime, ctx: ExtensionContext) => {
     const owner = options.coreA3Owner?.();
-    const child = coreBinding;
+    const child = runtime.coreExecution?.binding;
     if (
       !owner ||
       !child ||
@@ -7337,17 +7336,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
   ): Promise<boolean> => {
     if (!resultCleanupReady(runtime, result.requestId, context)) return false;
-    if (options.coreA3Owner) {
-      if (coreSettlementConfirmed) return true;
-      if (!coreBinding || !(await coreA3Settled(coreBinding, signal))) return false;
-      if (!coreSettlementConfirmed) {
+    const execution = runtime.coreExecution;
+    if (execution) {
+      if (execution.settled) return true;
+      if (!(await coreA3Settled(execution.binding, signal))) return false;
+      if (!execution.settled) {
         // Retain original mailbox/result and terminal for the disposable harness.
         pi.appendEntry("pi_herdsman_core_a3_settled", {
           runId: runtime.runId,
           requestId: result.requestId,
           address: runtime.paneId,
         });
-        coreSettlementConfirmed = true;
+        execution.settled = true;
       }
       return true;
     }
@@ -7366,7 +7366,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
     error?: unknown,
   ): void => {
-    if (options.coreA3Owner && Date.now() >= (coreSettlementDeadline ??= Date.now() + 30_000)) {
+    const execution = runtime.coreExecution;
+    if (execution && Date.now() >= (execution.settlementDeadline ??= Date.now() + 30_000)) {
       options.appendError(
         context,
         "pi_herdsman_cleanup_error",
@@ -8789,7 +8790,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         let promptPaths: string[] = [];
         let promptWriteFailed = false;
         let started: StartedHerdrAgent | undefined;
-        let coreLaunchStarted = false;
+        let coreBinding: CoreA3Binding | undefined;
         let accepted = false;
         const preparedBootstrap: Array<{
           id: string;
@@ -9137,14 +9138,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             })();
           };
           if (coreOwner) {
-            if (coreAttempted)
-              fail("invalid_request", "Core A3 permits one launch attempt per owner", p.action);
-            coreAttempted = true;
             verifyCoreA3Owner(coreOwner, await observeCoreA3Session(ctx, true));
             const reservation = reserveCoordinatorSession(agentCwd, coreA3SessionDirectory());
             reservedChildSessionId = reservation.id;
             releaseSessionActivation = claimSessionActivationLock(reservation.path);
-            coreLaunchStarted = true;
             coreBinding = await launchCoreA3(
               coreOwner,
               reservation,
@@ -9327,6 +9324,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             herdrAgent: expectedHerdrAgent,
             workspaceId,
             paneId: startedPane,
+            ...(coreBinding && { coreExecution: { binding: coreBinding } }),
             cwd: started?.cwd ?? agentCwd,
             runId: state.runId,
             ownerSessionId: owner,
@@ -9699,7 +9697,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 resultDeliverySemanticRefs.delete(key);
               }
           invalidateRuntime(label);
-          if (coreOwner)
+          if (coreOwner) {
+            if (coreBinding || error instanceof CoreA3LaunchUnverified)
+              pendingStart.coreLaunchUnverified = true;
             fail(
               "internal_failure",
               "Core A3 refused assignment; preserving lane evidence without rollback: " +
@@ -9707,6 +9707,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               p.action,
               { ids },
             );
+          }
           try {
             if (started) {
               await rollbackStartedAgent(ctx, started, label, workspaceId, runId, mailbox);
@@ -9779,12 +9780,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             ...(startupFailure ? { details: { stage: startupFailure.stage } } : {}),
           });
         } finally {
-          if (!accepted && pendingStarts.get(label) === pendingStart) {
+          if (
+            !accepted &&
+            !pendingStart.coreLaunchUnverified &&
+            pendingStarts.get(label) === pendingStart
+          ) {
             pendingStarts.delete(label);
             options.onChanged();
           }
           // A Core child may still be starting and need its prompt files after a lost reply.
-          if (!coreLaunchStarted || accepted)
+          if (!pendingStart.coreLaunchUnverified || accepted)
             for (const promptPath of promptPaths)
               if (statSync(promptPath, { throwIfNoEntry: false })) unlinkSync(promptPath);
           if (releaseClaim) releaseClaim();
@@ -10361,12 +10366,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       } catch (error) {
         fail("invalid_request", String(error), "delegate");
       }
-      if (scope?.kind !== "root" || !active || !options.coreA3Owner?.() || coreAttempted)
-        fail(
-          "invalid_request",
-          "Core A3 permits one launch attempt per verified ordinary Lead",
-          "delegate",
-        );
+      if (scope?.kind !== "root" || !active || !options.coreA3Owner?.())
+        fail("invalid_request", "Core A3 requires a verified ordinary Lead", "delegate");
     }
     if (scope.kind === "root") {
       if (params.action === "list") return listAction(ctx, signal);
@@ -10387,6 +10388,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         try {
           if (options.rootAgentAdmissionBlocked?.())
             fail("agent_busy", "A hierarchy shutdown or role switch is in progress", "lifecycle");
+          if (
+            options.coreA3Owner &&
+            (pendingStarts.size > 0 ||
+              [...runtimes.values()].some(
+                (runtime) => runtime.coreExecution && !runtime.coreExecution.settled,
+              ))
+          )
+            fail(
+              "agent_busy",
+              "Core A3 requires the previous execution to settle with verified identity before another launch",
+              "delegate",
+            );
           return await actionUnsafeWithRetentionOutcome();
         } finally {
           release();

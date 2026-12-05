@@ -87,10 +87,11 @@ test(
               HERDR_ENV: "",
               PI_HERDSMAN_UNRELATED: "discard",
               APP_DEFAULT: "discard",
+              PATH: dir + "/untrusted-path",
             },
           }).toString(),
         );
-        assert.equal(env.PATH, "/usr/bin:/bin:/usr/sbin:/sbin");
+        assert.equal(env.PATH, "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin");
         assert.equal(env.HOME, dir);
         assert.equal(env.TMPDIR, dir);
         assert.equal(env.HC_TERMINAL_ID, "t1");

@@ -66,6 +66,8 @@ import {
 } from "./core.ts";
 import {
   AGENT_COORDINATION_TOOLS,
+  FLEXIBLE_LEAD_DEFINITION_NAME,
+  validateRoleAgentDefinitionReferences,
   agentDefinitionEnabled,
   agentDefinitionMetadata,
   contextAgentDefinitions,
@@ -222,6 +224,8 @@ import {
   createLeadToolState,
   type LeadRuntimeState,
   registerLeadRuntime,
+  resolveLeadProfile,
+  leadDefinitionRoster,
   createLeadRoleTransitions,
 } from "./lead-runtime.ts";
 import { readRootOwners } from "./lead/coordination.ts";
@@ -1019,13 +1023,16 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       description: "Herdsman supervised Coordinator launch intent (unsupported in Core A3)",
     });
     let owner: CoreA3Binding | undefined;
+    let profile: AgentDefinition | undefined;
+    let policy: RootDelegationPolicy = new Set();
+    let roster: string | undefined;
     let releaseSession: (() => void) | undefined;
     const controller = createAgentController(pi, {
       ...controllerServices,
       build: HERDSMAN_BUILD,
       scope: { kind: "root" },
       coreA3Owner: () => owner,
-      rootDelegationPolicy: () => (owner ? "all" : new Set()),
+      rootDelegationPolicy: () => policy,
       rootDelegationGeneration: () => {
         if (!owner) throw new Error("Core A3 Lead is not initialized");
         return {
@@ -1034,7 +1041,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           role: "lead",
           sessionKind: "ordinary",
           authority: owner,
-          profile: undefined,
+          profile,
         };
       },
       workspaceId: () => (owner ? coreA3Workspace(owner) : ""),
@@ -1060,6 +1067,15 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             )
         )
           throw new Error("Core A3 requires a fresh ordinary Flexible Lead session");
+        profile = resolveLeadProfile(ctx, FLEXIBLE_LEAD_DEFINITION_NAME, resolveDefinition, false);
+        const { definitions } = await contextAgentDefinitions(ctx);
+        validateRoleAgentDefinitionReferences(profile, definitions);
+        const agents = profile.frontmatter.agents;
+        policy = agents === undefined ? "all" : new Set(agents);
+        roster = leadDefinitionRoster(
+          visibleAgentCapabilities(definitions, { kind: "root" }, policy, 1),
+          false,
+        );
         // The controlled Core lane owns the fresh profile and exact session paths.
         owner = binding;
         controller.beginSession();
@@ -1070,6 +1086,12 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         releaseSession = undefined;
         ctx.ui.notify(String(error), "error");
       }
+    });
+    pi.on("before_agent_start", (event, ctx) => {
+      if (!profile || !roster || owner?.session.id !== ctx.sessionManager.getSessionId()) return;
+      const sections = event.systemPromptOptions.sections;
+      sections.pi_herdsman_lead_execution = profile.body;
+      sections.agent_definitions = roster;
     });
     // Navigation and reloading into a new authority generation are outside A3.
     pi.on("session_before_switch", () => ({ cancel: true }));
