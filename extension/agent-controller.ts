@@ -7402,6 +7402,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal: AbortSignal | undefined,
     error: unknown,
   ): void => {
+    const execution = runtime.coreExecution;
+    if (execution && Date.now() >= (execution.settlementDeadline ??= Date.now() + 30_000)) return;
     markRetryAttempted(error);
     const key = `${runtime.mailboxPath}:${result.requestId}`;
     if (resultDeliveryRetries.has(key)) return;
@@ -7473,7 +7475,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           "result",
           "Core A3 managed state",
         );
-        await verifyCoreAssignment(runtime, context);
+        const child = await verifyCoreAssignment(runtime, context);
+        if (!(await coreA3Settled(child, signal)))
+          throw new Error("Core A3 Agent has not exited naturally yet");
         signal?.throwIfAborted();
         if (!active || runtimes.get(runtime.label) !== runtime) return false;
       } else deliverOwnerMessages(runtime, context, signal, false, budget);
@@ -8671,7 +8675,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         const childDepth = childAgentDepth(scope);
         const effectiveDefinition = projectAgentDefinition(
           preparedDefinition,
-          coreOwner ? "leaf" : agentScopeAtDepth(childDepth, maxAgentDepth),
+          agentScopeAtDepth(childDepth, maxAgentDepth),
         );
         const delegationEnabled = agentDefinitionDelegationEnabled(effectiveDefinition);
         const runId = assignment!.runId;
@@ -10331,6 +10335,15 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   ): Promise<Record<string, unknown>> => {
     const scope = options.scope;
     const actionUnsafeWithRetentionOutcome = async () => {
+      if (
+        options.coreA3Owner &&
+        [...pendingStarts.values()].some((start) => start.coreLaunchFailure === "unverified")
+      )
+        fail(
+          "agent_busy",
+          "Core A3 has an unverified launch; preserve its evidence and do not retry",
+          "delegate",
+        );
       try {
         return await actionUnsafe(ctx, params, signal);
       } catch (error) {
@@ -10370,8 +10383,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       } catch (error) {
         fail("invalid_request", String(error), "delegate");
       }
-      if (scope?.kind !== "root" || !active || !options.coreA3Owner?.())
-        fail("invalid_request", "Core A3 requires a verified ordinary Lead", "delegate");
+      if (!active || !options.coreA3Owner())
+        fail("invalid_request", "Core A3 requires a verified delegation owner", "delegate");
     }
     if (scope.kind === "root") {
       if (params.action === "list") return listAction(ctx, signal);
@@ -10392,15 +10405,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         try {
           if (options.rootAgentAdmissionBlocked?.())
             fail("agent_busy", "A hierarchy shutdown or role switch is in progress", "lifecycle");
-          if (
-            options.coreA3Owner &&
-            [...pendingStarts.values()].some((start) => start.coreLaunchFailure === "unverified")
-          )
-            fail(
-              "agent_busy",
-              "Core A3 has an unverified launch; preserve its evidence and do not retry",
-              "delegate",
-            );
           return await actionUnsafeWithRetentionOutcome();
         } finally {
           release();
@@ -11316,7 +11320,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     listedAgentRecord: listRecord,
     hasPendingDirectChildWork,
     allDirectChildrenAskBlocked,
-    hasUndeliveredDirectChildWork,
+    hasUndeliveredDirectChildWork: (parent: ManagedAgentState, entries: readonly unknown[]) =>
+      (options.coreA3Owner !== undefined &&
+        [...pendingStarts.values()].some((start) => start.coreLaunchFailure !== undefined)) ||
+      hasUndeliveredDirectChildWork(parent, entries),
     listedAgents(
       context: ExtensionContext,
       scope: ControllerScope | undefined,

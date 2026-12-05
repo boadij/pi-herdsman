@@ -1,5 +1,12 @@
 import { isAbsolute, join, resolve } from "node:path";
-import { coreA3Enabled, coreA3StartupProof, managedPaneId, verifyCoreA3Child } from "./core-a3.ts";
+import {
+  coreA3Enabled,
+  coreA3StartupProof,
+  managedPaneId,
+  verifyCoreA3Child,
+  verifyCoreA3Startup,
+  type CoreA3Binding,
+} from "./core-a3.ts";
 import { existsSync, realpathSync } from "node:fs";
 import type {
   ExtensionAPI,
@@ -23,6 +30,8 @@ import {
   readRequest,
   readOwnerMessages,
   readAgentState,
+  readAgentStartupOutcome,
+  listAgentStates,
   readUnacknowledgedRequest,
   removeRequest,
   removeAsk as removeMailboxAsk,
@@ -58,6 +67,7 @@ import {
   createAgentStatusRuntime,
   observeLocalHeaderActivity,
   hasPendingDirectChildWork,
+  durableAgentDepth,
   allDirectChildrenAskBlocked,
   hasUndeliveredDirectChildWork,
   managedAgentIdentitySnapshot,
@@ -711,6 +721,46 @@ export function managedAgentIdentity(ctx: ExtensionContext): ManagedAgentState {
   });
 }
 
+function verifyManagedCoreOwner(owner: CoreA3Binding, child: ManagedAgentState): void {
+  const states = listAgentStates();
+  const matches = states.filter(({ state }) => state.piSessionId === owner.session.id);
+  const match = matches.length === 1 ? matches[0] : undefined;
+  const parent = match?.state;
+  if (
+    !match ||
+    !parent ||
+    match.path !== agentMailboxPath(child.workspaceId, parent.agentLabel) ||
+    parent.workspaceId !== child.workspaceId ||
+    parent.rootSessionId !== child.rootSessionId ||
+    parent.piSessionFile !== owner.session.path ||
+    parent.paneId !== owner.process.address ||
+    parent.cwd !== owner.process.cwd ||
+    !parent.build ||
+    !child.build ||
+    !sameRuntimeBuild(parent.build, child.build) ||
+    !parent.activeRequestId ||
+    parent.lastAck?.requestId !== parent.activeRequestId ||
+    !parent.lastAck.accepted ||
+    durableAgentDepth(
+      states.map(({ state }) => state),
+      child,
+    ) !== agentDepthFromEnv()
+  )
+    throw new Error("Core A3 managed owner identity or active assignment unproven");
+  const startup = readAgentStartupOutcome(match.path);
+  if (
+    startup?.status !== "ready" ||
+    !sameRuntimeBuild(startup.build, parent.build) ||
+    startup.runId !== parent.runId ||
+    startup.ownerSessionId !== parent.ownerSessionId ||
+    startup.workspaceId !== parent.workspaceId ||
+    startup.agentLabel !== parent.agentLabel ||
+    startup.paneId !== parent.paneId
+  )
+    throw new Error("Core A3 managed owner startup identity unproven");
+  verifyCoreA3Startup(owner, startup.coreA3);
+}
+
 function managedAgentControllerIdentity(ctx: ExtensionContext): ManagedAgentState {
   const state = managedAgentIdentity(ctx);
   return validateManagedAgentControllerIdentity(ctx, state);
@@ -826,6 +876,7 @@ type LiveInterrupt = {
 export function createManagedAgentExecutionState() {
   return {
     assignment: undefined as ManagedAgentState | undefined,
+    coreBinding: undefined as CoreA3Binding | undefined,
     initialized: false,
     latest: "",
     observation: undefined as
@@ -2812,6 +2863,7 @@ export function registerManagedAgentRuntime(
   const controller = delegationEnabled
     ? createAgentController(pi, {
         ...options.controllerOptions,
+        ...(coreA3Enabled() && { coreA3Owner: () => execution.coreBinding }),
         managedAgentRootSessionId: (ctx) => {
           const rootSessionId = managedAgentControllerIdentity(ctx).rootSessionId;
           if (!rootSessionId?.trim())
@@ -2966,7 +3018,9 @@ export function registerManagedAgentRuntime(
         event.systemPromptOptions.sections.agent_definitions =
           `${JSON.stringify(availableRoster.definitions)}\n\n` +
           `This is the session-start definition snapshot. ` +
-          `Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.`;
+          (coreA3Enabled()
+            ? ""
+            : "Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.");
       if (verified && pi.getActiveTools().includes("delegate_agent")) {
         try {
           const config = readConfig();
@@ -3774,15 +3828,8 @@ export function managedAgentEnvironmentError(): string | undefined {
   if (!managedPaneId(e)?.trim())
     return coreA3Enabled(e) ? "Core terminal address missing" : "HERDR_PANE_ID missing";
   try {
-    const allowed = parseAllowedAgentDefinitions(e.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS);
-    const depth = parseAgentDepth(e.PI_HERDSMAN_DEPTH);
-    if (
-      coreA3Enabled(e) &&
-      (depth !== 1 ||
-        allowed.length ||
-        e.PI_HERDSMAN_ROOT_SESSION_ID !== e.PI_HERDSMAN_OWNER_SESSION_ID)
-    )
-      return "Core A3 only supports a direct leaf assignment from an ordinary Lead";
+    parseAllowedAgentDefinitions(e.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS);
+    parseAgentDepth(e.PI_HERDSMAN_DEPTH);
   } catch (error) {
     return String(error).replace(/^Error: /, "");
   }
@@ -4003,14 +4050,17 @@ export function registerManagedAgentSessionStartHandler(
       if (!candidate) throw new Error("invalid agent environment");
       if (coreA3Enabled() && event.reason !== "startup")
         throw new Error("Core A3 only supports a fresh managed startup");
-      if (coreA3Enabled())
-        await verifyCoreA3Child(
+      execution.coreBinding = undefined;
+      const verifyCoreBinding = () =>
+        verifyCoreA3Child(
           ctx,
           candidate.runId,
           candidate.ownerSessionId,
           candidate.workspaceId,
           candidate.rootSessionId,
+          (owner) => verifyManagedCoreOwner(owner, candidate),
         );
+      if (coreA3Enabled()) await verifyCoreBinding();
       options.ensureAgentIdentity(ctx);
       verified = candidate;
       // Capture the child catalog before roster preparation yields or bootstrap runs.
@@ -4027,7 +4077,7 @@ export function registerManagedAgentSessionStartHandler(
         startupStage = "definition";
       }
       if (options.delegationEnabled) await options.prepareDelegatingRoster(ctx);
-      if (options.delegationEnabled) options.statusRuntime.start(ctx);
+      if (options.delegationEnabled && !coreA3Enabled()) options.statusRuntime.start(ctx);
       const mailbox = process.env.PI_HERDSMAN_MAILBOX!;
       const existing = readAgentState(mailbox);
       if (coreA3Enabled() && existing) throw new Error("Core A3 does not recover managed state");
@@ -4135,15 +4185,8 @@ export function registerManagedAgentSessionStartHandler(
       }
       const finishStartup = async () => {
         if (!execution.assignment) throw new Error("Managed Agent startup state is unavailable");
-        const coreA3 = coreA3Enabled()
-          ? await verifyCoreA3Child(
-              ctx,
-              candidate.runId,
-              candidate.ownerSessionId,
-              candidate.workspaceId,
-              candidate.rootSessionId,
-            )
-          : undefined;
+        const coreA3 = coreA3Enabled() ? await verifyCoreBinding() : undefined;
+        execution.coreBinding = coreA3;
         startupStage = "mailbox_state";
         const release = options.claimAssignmentLock(mailbox, "session_start", {
           label: execution.assignment.agentLabel,
@@ -4176,7 +4219,7 @@ export function registerManagedAgentSessionStartHandler(
         if (options.delegationEnabled) {
           startupStage = "controller_recovery";
           managedAgentControllerIdentity(ctx);
-          await options.recoverControllerRuntimes(ctx, metadataSignal);
+          if (!coreA3) await options.recoverControllerRuntimes(ctx, metadataSignal);
         }
         if (expectedStartupModel) {
           startupStage = "model_restore";
@@ -4191,7 +4234,8 @@ export function registerManagedAgentSessionStartHandler(
         if (options.delegationEnabled) options.setControllerReady(true);
         if (execution.assignment.activeRequestId)
           options.touchActivity(Date.now(), forceActivityTouch);
-        if (options.delegationEnabled) options.startControllerHealthScanner(ctx, metadataSignal);
+        if (options.delegationEnabled && !coreA3)
+          options.startControllerHealthScanner(ctx, metadataSignal);
         execution.initialized = true;
         const definition = process.env.PI_HERDSMAN_AGENT_DEFINITION!;
         const label = execution.assignment.agentLabel;

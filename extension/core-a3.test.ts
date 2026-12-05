@@ -82,7 +82,6 @@ if (darwin) {
           return { ...child, birth: "launched-instance", execution: launchedExecution };
         if (pid === ownerPid) return { ...child, birth: "owner-instance", execution };
         assert.equal(pid, process.pid);
-        assert.notEqual(detail, "environment");
         return detail === "instance" ? instance : details;
       },
     },
@@ -270,6 +269,30 @@ test(
           verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session"),
           /managed owner workspace\/root mismatch/,
         );
+        await assert.rejects(
+          verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session", () =>
+            assert.fail("wrong native owner role"),
+          ),
+          /owner is not a managed Agent/,
+        );
+        ownerTerminal.argv = terminal.argv;
+        const reservation = JSON.parse(process.env.PI_HERDSMAN_CORE_A3_RESERVATION!);
+        reservation.owner.process.argv = ownerTerminal.argv;
+        process.env.PI_HERDSMAN_CORE_A3_RESERVATION = JSON.stringify(reservation);
+        let verifiedOwner: unknown;
+        const admitted = await verifyCoreA3Child(
+          ctx,
+          "nested-run",
+          ownerId,
+          "workspace",
+          "root-session",
+          (owner) => {
+            verifiedOwner = owner;
+          },
+        );
+        assert.deepEqual(verifiedOwner, reservation.owner);
+        assert.deepEqual(admitted.session, binding.session);
+        ownerTerminal.argv = terminalArgv;
         terminal.argv = terminalArgv;
         delete process.env.PI_HERDSMAN_CORE_A3_RESERVATION;
       }

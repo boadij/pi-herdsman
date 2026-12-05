@@ -155,7 +155,7 @@ function rpc(
   });
 }
 
-export type CoreA3ProcessDetail = "instance" | "execution" | "environment";
+export type CoreA3ProcessDetail = "instance" | "execution";
 export type CoreA3ProcessObservation =
   | { kind: "gone" | "unknown" }
   | {
@@ -164,7 +164,6 @@ export type CoreA3ProcessObservation =
       birth: string;
       uid: number;
       execution?: { exe: string; argv: string[]; cwd: string };
-      environment?: string[];
     };
 
 // Only authoritative absence is "gone"; bracket details with a matching birth and UID.
@@ -200,12 +199,8 @@ function observeCoreA3Process(pid: number, detail: CoreA3ProcessDetail): CoreA3P
             cwd: readlinkSync(path + "/cwd"),
           }
         : undefined;
-    const environment =
-      detail === "environment" && uid === process.getuid?.()
-        ? readLinuxProcessList(path + "/environ")
-        : undefined;
     if (statSync(path).uid !== uid || !equal(readLinuxBirth(pid), born)) return { kind: "unknown" };
-    return { ...sample, execution, environment };
+    return { ...sample, execution };
   } catch {
     return { kind: "unknown" };
   }
@@ -429,6 +424,7 @@ export async function verifyCoreA3Child(
   ownerId: string,
   workspace: string,
   rootSessionId: string | undefined,
+  verifyManagedOwner?: (owner: CoreA3Binding) => void,
 ) {
   const value = process.env[RESERVATION];
   check(value, "missing launch reservation");
@@ -445,17 +441,14 @@ export async function verifyCoreA3Child(
   await verifyCoreA3Live(reserved.owner, ctx.signal);
   if (rootSessionId === ownerId) {
     check(coreA3Workspace(reserved.owner) === workspace, "Lead workspace mismatch");
-  } else {
-    const p = reserved.owner.process;
-    const { birth, environment } = ownedProcess(p.pid, "environment");
     check(
-      rootSessionId &&
-        p.birth === birth &&
-        environment?.includes("PI_HERDSMAN_ROOT_SESSION_ID=" + rootSessionId) &&
-        environment.includes("PI_HERDSMAN_WORKSPACE_ID=" + workspace) &&
-        environment.includes("PI_HERDSMAN_DEPTH=1"),
-      "managed owner workspace/root mismatch",
+      !settings().helper || reserved.owner.process.argv[1] === "clean-pi-lead",
+      "owner is not a Lead",
     );
+  } else {
+    check(rootSessionId && verifyManagedOwner, "managed owner workspace/root mismatch");
+    check(reserved.owner.process.argv[1] === "clean-pi-agent", "owner is not a managed Agent");
+    verifyManagedOwner(reserved.owner);
   }
   return current;
 }
@@ -465,7 +458,6 @@ export function assertCoreA3LaunchSupported(): void {
     process.platform === "darwin" && darwinProcessSupported(),
     "native launch transport unavailable",
   );
-  check(!process.env[RESERVATION], "nested Core launch has no environment provenance");
 }
 
 export class CoreA3LaunchUnverified extends Error {}

@@ -1073,7 +1073,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         const agents = profile.frontmatter.agents;
         policy = agents === undefined ? "all" : new Set(agents);
         roster = leadDefinitionRoster(
-          visibleAgentCapabilities(definitions, { kind: "root" }, policy, 1),
+          visibleAgentCapabilities(definitions, { kind: "root" }, policy),
           false,
         );
         // The controlled Core lane owns the fresh profile and exact session paths.

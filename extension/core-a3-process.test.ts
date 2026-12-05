@@ -19,8 +19,6 @@ test("native snapshot preserves birth and counted argv without treating argv as 
     ...present,
     execution: { exe: "/pí", cwd: "/work", argv },
   });
-  assert.deepEqual(parseCoreA3ProcessSnapshot(wire(...instance), "environment"), present);
-  assert.deepEqual(parseCoreA3ProcessSnapshot(execution, "environment"), unknown);
 });
 
 test("native protocol accepts only an explicit absence and rejects bad framing", () => {
