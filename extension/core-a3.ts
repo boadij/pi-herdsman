@@ -446,7 +446,7 @@ export async function verifyCoreA3Child(
       "owner is not a Lead",
     );
   } else {
-    check(rootSessionId && verifyManagedOwner, "managed owner workspace/root mismatch");
+    check(rootSessionId && verifyManagedOwner, "managed owner workspace or root mismatch");
     check(reserved.owner.process.argv[1] === "clean-pi-agent", "owner is not a managed Agent");
     verifyManagedOwner(reserved.owner);
   }

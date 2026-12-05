@@ -41,29 +41,33 @@ test("live auth checks twice only when it needs the source auth.json link", asyn
   assert.equal(calls, 2);
 });
 
-test("requires the active native Pi installation, not a wrapper or another version", (t) => {
-  const home = mkdtempSync(join(realpathSync(tmpdir()), "core-pi-test-"));
-  t.after(() => rmSync(home, { recursive: true }));
-  const base = join(home, ".local/share/pi");
-  const version = join(base, "versions/1.8.0");
-  mkdirSync(version, { recursive: true });
-  const pi = join(version, "pi");
-  const current = join(base, "current");
-  const uid = lstatSync(home).uid;
-  writeFileSync(pi, "#!/bin/sh\n", { mode: 0o700 });
-  symlinkSync(version, current);
-  assert.throws(() => installedPi(home, uid));
-  const header = Buffer.alloc(16);
-  header.writeUInt32LE(0xfeedfacf, 0);
-  header.writeUInt32LE(process.arch === "arm64" ? 0x0100000c : 0x01000007, 4);
-  header.writeUInt32LE(2, 12);
-  writeFileSync(pi, header);
-  assert.equal(installedPi(home, uid), pi);
-  rmSync(current);
-  symlinkSync(home, current);
-  writeFileSync(join(home, "pi"), header, { mode: 0o700 });
-  assert.throws(() => installedPi(home, uid));
-});
+test(
+  "requires the active native macOS Pi installation, not a wrapper or another version",
+  { skip: process.platform !== "darwin" },
+  (t) => {
+    const home = mkdtempSync(join(realpathSync(tmpdir()), "core-pi-test-"));
+    t.after(() => rmSync(home, { recursive: true }));
+    const base = join(home, ".local/share/pi");
+    const version = join(base, "versions/1.8.0");
+    mkdirSync(version, { recursive: true });
+    const pi = join(version, "pi");
+    const current = join(base, "current");
+    const uid = lstatSync(home).uid;
+    writeFileSync(pi, "#!/bin/sh\n", { mode: 0o700 });
+    symlinkSync(version, current);
+    assert.throws(() => installedPi(home, uid));
+    const header = Buffer.alloc(16);
+    header.writeUInt32LE(0xfeedfacf, 0);
+    header.writeUInt32LE(process.arch === "arm64" ? 0x0100000c : 0x01000007, 4);
+    header.writeUInt32LE(2, 12);
+    writeFileSync(pi, header);
+    assert.equal(installedPi(home, uid), pi);
+    rmSync(current);
+    symlinkSync(home, current);
+    writeFileSync(join(home, "pi"), header, { mode: 0o700 });
+    assert.throws(() => installedPi(home, uid));
+  },
+);
 
 test("requires a qualified model ID and explicit supported thinking level", () => {
   assert.deepEqual(exactSmokeSelector("provider/group/model:medium"), {

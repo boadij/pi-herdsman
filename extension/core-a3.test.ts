@@ -267,7 +267,7 @@ test(
         terminal.argv = [helper, "clean-pi-agent", ...argv];
         await assert.rejects(
           verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session"),
-          /managed owner workspace\/root mismatch/,
+          /managed owner workspace or root mismatch/,
         );
         await assert.rejects(
           verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session", () =>

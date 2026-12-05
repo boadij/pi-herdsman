@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { mock, test } from "node:test";
 import type { RequestRecord } from "./mailbox.ts";
 
@@ -154,7 +155,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
     else process.env.PI_HERDSMAN_CORE_A3 = previous;
     coreSession = undefined;
   });
-  const sessionPath = support.testTmpRoot + "/scratch-lead.jsonl";
+  const sessionPath = join(support.testTmpRoot, "scratch-lead.jsonl");
   const lock = realLock.sessionActivationLockPath(sessionPath);
   const ctx = support.fakeContext();
   const notices: string[] = [];
@@ -231,9 +232,9 @@ test("a bound Core failure reserves its own label; an unverified dispatch fences
   support.setLeadEnvironment();
   const previous = process.env.PI_HERDSMAN_CORE_A3;
   process.env.PI_HERDSMAN_CORE_A3 = "1";
-  const ctx = support.fakeContext();
-  const sessionDir = support.realFs.mkdtempSync(support.testTmpRoot + "/core-uncertain-");
-  coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionDir + "/lead.jsonl" };
+  const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
+  const sessionDir = support.realFs.mkdtempSync(join(ctx.cwd, "core-uncertain-"));
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: join(sessionDir, "lead.jsonl") };
   coreUncertain = { sessionDir, attempts: 0, retained: [] };
   const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
   support.registerExtension!(lead.pi as never);
