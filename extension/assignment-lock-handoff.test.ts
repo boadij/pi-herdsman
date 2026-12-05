@@ -1,6 +1,7 @@
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { relative, join } from "node:path";
 import { mock, test } from "node:test";
 import type { RequestRecord } from "./mailbox.ts";
 import type { AgentControllerOptions } from "./agent-controller.ts";
@@ -79,7 +80,9 @@ let managedObservation:
     ) => ReturnType<typeof realCore.verifyCoreA3Child>)
   | undefined;
 let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
-let coreUncertain: { sessionDir: string; attempts: number; retained: string[] } | undefined;
+let coreUncertain:
+  | { sessionDir: string; attempts: number; retained: string[]; beforeDispatch?: () => void }
+  | undefined;
 mock.module("./core-a3.ts", {
   namedExports: {
     ...realCore,
@@ -105,6 +108,7 @@ mock.module("./core-a3.ts", {
       assert.notEqual(buildFlag, -1);
       assert.deepEqual(JSON.parse(args[buildFlag + 1]!), support.HERDSMAN_BUILD);
       assert.ok(authority, "launch must carry checkout and owner authorization");
+      coreUncertain.beforeDispatch?.();
       authority.dispatchIfAuthorized(() => {
         coreUncertain!.attempts++;
       });
@@ -201,7 +205,7 @@ function setCoreEnvironment(t: import("node:test").TestContext, prototype = true
 
 test("ordinary Core admission holds the exact session lock and projects fresh delegation", async (t) => {
   setCoreEnvironment(t, false);
-  const ctx = support.fakeContext();
+  const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
   const path = join(support.testTmpRoot, "ordinary-core.jsonl");
   const id = ctx.sessionManager.getSessionId();
   ordinarySession = { id, path };
@@ -267,18 +271,74 @@ test("ordinary Core admission refuses saved supervision or an assigned checkout"
     ),
     /saved role/,
   );
-  const checkoutPath = support.realFs.realpathSync(support.testTmpRoot);
+  const checkoutPath = support.realFs.realpathSync.native(support.testTmpRoot);
   const cwd = join(checkoutPath, "assigned-project");
   support.realFs.mkdirSync(cwd);
-  storage.writeProjectAssignment(runtime, {
+  const assignment = {
     version: 2,
     id: support.PARENT_SESSION_ID,
     repoKey: "assigned-repo",
     branch: "assigned-branch",
     checkoutPath,
     text: "owned by a different session",
-  });
+  } as const;
+  storage.writeProjectAssignment(runtime, assignment);
+  const [stored] = storage.globalProjectAssignmentSnapshot().get(assignment.id) ?? [];
+  assert.deepEqual(stored?.assignment, assignment);
+  assert.equal(
+    relative(stored.assignment.checkoutPath!, support.realFs.realpathSync.native(cwd)),
+    "assigned-project",
+  );
   await refuse({ ...support.fakeContext(), cwd }, /Manager-assigned checkout/);
+});
+
+test("Core requires native repository and checkout nonconflict for incomplete assignments", async (t) => {
+  const storage = await import("./supervision.ts");
+  const { prepareUnassignedLeadCheckout } = await import("./lead-runtime.ts");
+  const root = support.realFs.mkdtempSync(join(support.testTmpRoot, "core-checkout-"));
+  const runtime = storage.supervisionRuntime(join(root, "assignment.sock"));
+  t.after(() => support.realFs.rmSync(runtime.root, { recursive: true, force: true }));
+  const init = (cwd: string) => {
+    support.realFs.mkdirSync(cwd);
+    execFileSync("git", ["init", "--quiet"], { cwd });
+    return support.realFs.realpathSync.native(join(cwd, ".git"));
+  };
+  const unrelated = init(join(root, "unrelated"));
+  const checkout = join(root, "checkout");
+  const related = init(checkout);
+  const nested = join(checkout, "nested");
+  init(nested);
+  const pi: Parameters<typeof prepareUnassignedLeadCheckout>[0] = {
+    async exec(command, args, options) {
+      assert.equal(command, "git");
+      return {
+        stdout: execFileSync(command, args, { cwd: options?.cwd, encoding: "utf8" }),
+        stderr: "",
+        code: 0,
+        killed: false,
+        truncated: false,
+      };
+    },
+  };
+  const ctx = { ...support.fakeContext(), cwd: checkout };
+  const incomplete = {
+    version: 2,
+    id: support.PARENT_SESSION_ID,
+    branch: "not-checkout-identity",
+    text: "missing checkout provenance",
+  } as const;
+  storage.writeProjectAssignment(runtime, { ...incomplete, repoKey: unrelated });
+  let admitted = false;
+  (await prepareUnassignedLeadCheckout(pi, ctx))(() => {
+    admitted = true;
+  });
+  assert.ok(admitted);
+  storage.writeProjectAssignment(runtime, { ...incomplete, repoKey: related });
+  for (const cwd of [checkout, nested])
+    await assert.rejects(
+      prepareUnassignedLeadCheckout(pi, { ...ctx, cwd }),
+      /Cannot disambiguate a Manager checkout/,
+    );
 });
 
 test("a partial Core managed launch does not fall back to ordinary admission", async (t) => {
@@ -368,7 +428,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
   });
   const sessionPath = join(support.testTmpRoot, "scratch-lead.jsonl");
   const lock = realLock.sessionActivationLockPath(sessionPath);
-  const ctx = support.fakeContext();
+  const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
   const notices: string[] = [];
   ctx.ui.notify = (message) => {
     notices.push(message);
@@ -413,7 +473,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
 test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {
   setCoreEnvironment(t);
   const context = support.fakeContext();
-  const ctx = { ...context, mode: "rpc" as const, hasUI: true };
+  const ctx = { ...context, cwd: support.testTmpRoot, mode: "rpc" as const, hasUI: true };
   const sessionPath = join(support.testTmpRoot, "menu-lead.jsonl");
   coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
   const { readConfig, updateConfig } = await import("./config.ts");
@@ -754,6 +814,24 @@ test("a bound Core failure reserves its own label; an unverified dispatch fences
       undefined,
       ctx,
     );
+  const storage = await import("./supervision.ts");
+  const runtime = storage.supervisionRuntime(join(sessionDir, "dispatch-assignment.sock"));
+  t.after(() => support.realFs.rmSync(runtime.root, { recursive: true, force: true }));
+  coreUncertain.beforeDispatch = () => {
+    storage.writeProjectAssignment(runtime, {
+      version: 2,
+      id: support.PARENT_SESSION_ID,
+      repoKey: "late-assignment",
+      branch: "late",
+      checkoutPath: support.realFs.realpathSync.native(ctx.cwd),
+      text: "published between preflight and dispatch",
+    });
+  };
+  const refused = await delegate("core-checkout-changed");
+  assert.match(refused.details.error.message, /Manager-assigned checkout/);
+  assert.equal(coreUncertain.attempts, 0);
+  coreUncertain.beforeDispatch = undefined;
+  support.realFs.rmSync(runtime.root, { recursive: true });
   const boundFailure = await delegate("core-bound");
   assert.match(boundFailure.details.error.message, /initialization failed: definition failed/);
   assert.match((await delegate("core-bound")).details.error.message, /label already exists/);

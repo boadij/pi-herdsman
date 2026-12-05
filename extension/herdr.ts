@@ -636,26 +636,46 @@ export function resolveAssignmentCheckout<T extends HerdrRecord>(
   return { status: "matched", worktree: matches[0]!, path };
 }
 
+async function gitPath(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  argument: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", argument], {
+    cwd,
+    signal,
+    timeout: 10_000,
+  });
+  const path = String(result.stdout ?? "").trim();
+  if (
+    result.code !== 0 ||
+    result.killed ||
+    result.truncated ||
+    result.stderr?.trim() ||
+    !isAbsolute(path)
+  )
+    throw new Error("Git local repository identity is unavailable");
+  return realpathSync.native(path);
+}
+
+export function gitCommonDirectory(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  return gitPath(pi, cwd, "--git-common-dir", signal);
+}
+
 export async function gitRepositoryScope(
   pi: Pick<ExtensionAPI, "exec">,
   cwd: string,
   signal?: AbortSignal,
 ) {
-  const gitPath = async (argument: string) => {
-    const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", argument], {
-      cwd,
-      signal,
-      timeout: 10_000,
-    });
-    const path = String(result.stdout ?? "").trim();
-    if (result.code !== 0 || result.killed || result.stderr?.trim() || !isAbsolute(path))
-      throw new Error("Git local repository identity is unavailable");
-    return realpathSync.native(path);
-  };
   const [checkoutPath, gitDir, commonDir] = await Promise.all([
-    gitPath("--show-toplevel"),
-    gitPath("--git-dir"),
-    gitPath("--git-common-dir"),
+    gitPath(pi, cwd, "--show-toplevel", signal),
+    gitPath(pi, cwd, "--git-dir", signal),
+    gitCommonDirectory(pi, cwd, signal),
   ]);
   const isPrimary = sameDirectory(gitDir, commonDir);
   return { checkoutPath, canonicalRepoKey: commonDir, isPrimary };

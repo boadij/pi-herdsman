@@ -229,7 +229,7 @@ import {
   createLeadToolState,
   type LeadRuntimeState,
   registerLeadRuntime,
-  withUnassignedLeadCheckout,
+  prepareUnassignedLeadCheckout,
   createLeadRoleTransitions,
 } from "./lead-runtime.ts";
 import { readRootOwners } from "./lead/coordination.ts";
@@ -848,8 +848,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const managed =
     process.env.PI_HERDSMAN_MAILBOX !== undefined ||
     ((terminalEnvironment === "core" || invalidTerminal) && hasCoreManagedAgentMarkers());
+  const prepareCoreCheckout = (ctx: ExtensionContext, signal?: AbortSignal) =>
+    prepareUnassignedLeadCheckout(pi, ctx, signal);
   const terminalAdmission =
-    terminalEnvironment === "core" ? coreA3ManagedAdmission(withUnassignedLeadCheckout) : undefined;
+    terminalEnvironment === "core" ? coreA3ManagedAdmission(prepareCoreCheckout) : undefined;
   const managedPaneId = terminalAdmission ? coreA3TerminalAddress() : undefined;
   const agentEnvError =
     managed &&
@@ -1224,24 +1226,27 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               throw new Error(
                 "Ordinary Core admission cannot verify an unassigned non-Manager session",
               );
-            withUnassignedLeadCheckout(ctx, () => {});
+            const withCheckoutAuthority = await prepareCoreCheckout(ctx, signal);
+            withCheckoutAuthority(assertUnassignedSession);
             coreOwner = {
-              ...coreA3TerminalOwner(binding, (launchContext, dispatch) => {
-                withUnassignedLeadCheckout(launchContext, () => {
-                  const { live, claim } = readProcessLockStatus(
-                    activationPath,
-                    "session activation",
-                    true,
-                  );
-                  if (
-                    !live ||
-                    claim.pid !== activation.claim.pid ||
-                    claim.id !== activation.claim.id
-                  )
-                    throw new Error("Ordinary Core Lead lost its session admission");
-                  assertUnassignedSession();
-                  dispatch();
-                });
+              ...coreA3TerminalOwner(binding, async (launchContext, launchSignal) => {
+                const withLaunchCheckout = await prepareCoreCheckout(launchContext, launchSignal);
+                return (dispatch) =>
+                  withLaunchCheckout(() => {
+                    const { live, claim } = readProcessLockStatus(
+                      activationPath,
+                      "session activation",
+                      true,
+                    );
+                    if (
+                      !live ||
+                      claim.pid !== activation.claim.pid ||
+                      claim.id !== activation.claim.id
+                    )
+                      throw new Error("Ordinary Core Lead lost its session admission");
+                    assertUnassignedSession();
+                    dispatch();
+                  });
               }),
               workspaceId: coreA3Workspace(binding.server.id, binding.session.id),
             };

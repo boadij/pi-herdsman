@@ -32,11 +32,14 @@ function verifiedExecution(binding: CoreA3Binding): ExitVerifiedExecution {
   };
 }
 
-type CheckoutAuthority = (ctx: ExtensionContext, dispatch: () => void) => void;
+type PrepareCheckoutAuthority = (
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+) => Promise<(dispatch: () => void) => void>;
 
 export function coreA3TerminalOwner(
   binding: CoreA3Binding | OrdinaryCoreA3Binding,
-  withCheckoutAuthority?: CheckoutAuthority,
+  prepareCheckoutAuthority?: PrepareCheckoutAuthority,
 ): FreshTerminalOwner {
   return {
     sessionId: binding.session.id,
@@ -46,6 +49,7 @@ export function coreA3TerminalOwner(
     },
     sessionDirectory: () => coreA3SessionDirectory(binding),
     async launch(ctx, input) {
+      const withCheckoutAuthority = await prepareCheckoutAuthority?.(ctx, input.signal);
       return verifiedExecution(
         await launchCoreA3(
           binding,
@@ -63,7 +67,7 @@ export function coreA3TerminalOwner(
                 input.assertAuthorized();
                 dispatch();
               };
-              if (withCheckoutAuthority) withCheckoutAuthority(ctx, authorized);
+              if (withCheckoutAuthority) withCheckoutAuthority(authorized);
               else authorized();
             },
           },
@@ -82,7 +86,7 @@ export function coreA3TerminalOwner(
 }
 
 export function coreA3ManagedAdmission(
-  withCheckoutAuthority: CheckoutAuthority,
+  prepareCheckoutAuthority: PrepareCheckoutAuthority,
 ): ManagedTerminalAdmission {
   return {
     assertLaunchSupported: assertCoreA3LaunchSupported,
@@ -99,7 +103,7 @@ export function coreA3ManagedAdmission(
         },
       );
       return {
-        owner: coreA3TerminalOwner(child, withCheckoutAuthority),
+        owner: coreA3TerminalOwner(child, prepareCheckoutAuthority),
         startupEvidence: { execution: coreA3StartupProof(child) },
       };
     },
