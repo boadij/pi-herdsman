@@ -38,7 +38,7 @@ test(
     const cargo = join(root, "cargo-fixture");
     writeFileSync(
       cargo,
-      '#!/bin/sh\nset -eu\nfor target do :; done\nmkdir "$target/release"\nprintf fixture > "$target/release/core-a3-observer-macos"\n',
+      '#!/bin/sh\nset -eu\nfor target do :; done\nmkdir "$target/release"\nprintf fixture > "$target/release/herdr-core-observer-macos"\n',
       { mode: 0o700 },
     );
     const env = {
@@ -60,7 +60,7 @@ test(
     run("npm", ["run", "build"]);
     const entry = join(root, "dist", "index.js");
     assert.equal(realpathSync(entry), join(realpathSync(root), "dist", "index.js"));
-    assert.equal(existsSync(join(root, "dist", "core-a3-observer-macos")), false);
+    assert.equal(existsSync(join(root, "dist", "herdr-core-observer-macos")), false);
     if (process.platform === "darwin") {
       const coreEnv = {
         ...env,
@@ -73,7 +73,7 @@ test(
       assert.notEqual(normal, join(realpathSync(root), "dist", "index.js"));
       const normalDirectory = dirname(normal);
       assert.equal(dirname(normalDirectory), join(realpathSync(root), ".core-build"));
-      const observer = join(normalDirectory, "core-a3-observer-macos");
+      const observer = join(normalDirectory, "herdr-core-observer-macos");
       assert.equal(readFileSync(observer, "utf8"), "fixture");
       const original = statSync(normal).ino;
       run("npm", ["run", "build"], coreEnv);
@@ -82,7 +82,7 @@ test(
       assert.equal(readFileSync(observer, "utf8"), "fixture");
       run("npm", ["run", "prepack"], coreEnv);
       assert.equal(realpathSync(entry), join(realpathSync(root), "dist", "index.js"));
-      assert.equal(existsSync(join(root, "dist", "core-a3-observer-macos")), false);
+      assert.equal(existsSync(join(root, "dist", "herdr-core-observer-macos")), false);
       assert.equal(statSync(normal).ino, original);
     }
   },

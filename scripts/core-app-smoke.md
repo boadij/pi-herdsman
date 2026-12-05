@@ -8,8 +8,8 @@ npm run smoke -- core-app --simulated
 ```
 
 This starts a private native Core server and an ordinary interactive Pi Lead
-using the standard immutable development build. It never uses the prototype
-launcher or connects to an existing Core or App. The existing scripted smoke
+using the standard immutable development build. It does not connect to an
+existing Core or App. The scripted smoke
 decisions run via a per-run loopback-only provider configured in the disposable
 Pi profile; no managed provider extension or real model credential is needed.
 

@@ -194,12 +194,12 @@ test("startup readers refuse mismatched terminal evidence without changing the w
   }
   writeFileSync(
     join(path, "startup.json"),
-    JSON.stringify({ ...ready, workspaceId: "core-a3-server-t1" }),
+    JSON.stringify({ ...ready, workspaceId: "core-invalid-server-t1" }),
   );
   assert.throws(() => readAgentStartupOutcome(path), /Invalid fresh terminal root scope/);
   writeFileSync(
     join(path, "startup.json"),
-    JSON.stringify({ ...ready, execution: undefined, coreA3: {} }),
+    JSON.stringify({ ...ready, execution: undefined, core: {} }),
   );
   assert.throws(() => readAgentStartupOutcome(path), /Unknown mailbox field/);
   const freshState = {

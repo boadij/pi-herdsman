@@ -4566,7 +4566,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     )
       fail(
         "target_not_found",
-        "Core A3 binding refused: owner/child identity unavailable",
+        "Core binding refused: owner/child identity unavailable",
         "integration",
       );
     await owner.verify(ctx);
@@ -4575,8 +4575,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       startup?.status !== "ready" ||
       !sameAgentLaunch(startup, { ...runtime, agentLabel: runtime.label })
     )
-      fail("target_not_found", "Core A3 binding refused: startup envelope changed", "integration");
-    requireCompatibleBuild(options.build, startup.build, "integration", "Core A3 managed startup");
+      fail("target_not_found", "Core binding refused: startup envelope changed", "integration");
+    requireCompatibleBuild(options.build, startup.build, "integration", "Core managed startup");
     child.verifyStartup(startup);
     return child;
   };
@@ -5324,7 +5324,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       };
       if (options.freshTerminal) {
         await submitOptions.beforeWrite?.(() => {
-          throw new Error("External publication guards are unsupported for Core A3");
+          throw new Error("External publication guards are unsupported for Core");
         });
         const child = await verifyFreshAssignment(runtime, context);
         await child.verifyLive(signal);
@@ -7306,8 +7306,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (execution.settled) return true;
       if (!(await execution.binding.settled(signal))) return false;
       if (!execution.settled) {
-        // Retain original mailbox/result and terminal for the disposable harness.
-        pi.appendEntry("pi_herdsman_core_a3_settled", {
+        // Settlement is non-destructive; retain the exact mailbox and terminal evidence.
+        pi.appendEntry("pi_herdsman_core_settled", {
           runId: runtime.runId,
           requestId: result.requestId,
           address: runtime.paneId,
@@ -7337,7 +7337,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       options.appendError(
         context,
         "pi_herdsman_cleanup_error",
-        "Core A3 settlement unverified; preserving the exact terminal and mailbox",
+        "Core settlement unverified; preserving the exact terminal and mailbox",
       );
       return;
     }
@@ -7436,15 +7436,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           !persistedState.lastAck.accepted
         )
           return false;
-        requireCompatibleBuild(
-          options.build,
-          persistedState.build,
-          "result",
-          "Core A3 managed state",
-        );
+        requireCompatibleBuild(options.build, persistedState.build, "result", "Core managed state");
         const child = await verifyFreshAssignment(runtime, context);
         if (!(await child.settled(signal)))
-          throw new Error("Core A3 Agent has not exited naturally yet");
+          throw new Error("Core Agent has not exited naturally yet");
         signal?.throwIfAborted();
         if (!active || runtimes.get(runtime.label) !== runtime) return false;
       } else deliverOwnerMessages(runtime, context, signal, false, budget);
@@ -8808,7 +8803,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             }
             if (freshOwner) {
               if (readdirSync(mailbox).some((name) => name !== ".starting"))
-                throw new Error("Core A3 requires a fresh mailbox; preserving existing evidence");
+                throw new Error("Core requires a fresh mailbox; preserving existing evidence");
             } else resetAgentMailbox(mailbox);
           } finally {
             resetRelease();
@@ -8889,7 +8884,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             if (freshOwner && (participants.length || reservedChildSessionId))
               fail(
                 "invalid_request",
-                "Core A3 does not support external bootstrap participants",
+                "Core does not support external bootstrap participants",
                 p.action,
               );
             if (participants.length)
@@ -9189,7 +9184,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           });
           if (!outcome) {
             if (freshOwner)
-              fail("pane_not_ready", "Core A3 Agent did not report a startup outcome", p.action);
+              fail("pane_not_ready", "Core Agent did not report a startup outcome", p.action);
             let startupDiagnostic: string | undefined;
             let startupProcess: Record<string, unknown> | undefined;
             try {
@@ -9307,7 +9302,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             )
               fail(
                 "target_not_found",
-                "Core A3 reserved session file or ownership root mismatch",
+                "Core reserved session file or ownership root mismatch",
                 p.action,
               );
           } else {
@@ -9694,7 +9689,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             options.onChanged();
             fail(
               "internal_failure",
-              "Core A3 refused assignment; preserving lane evidence without rollback: " +
+              "Core refused assignment; preserving lane evidence without rollback: " +
                 primaryCause.message,
               p.action,
               { ids },
@@ -10325,7 +10320,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       )
         fail(
           "agent_busy",
-          "Core A3 has an unverified launch; preserve its evidence and do not retry",
+          "Core has an unverified launch; preserve its evidence and do not retry",
           "delegate",
         );
       try {
@@ -10359,7 +10354,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       (params.action !== "delegate" ||
         ["cwd", "model", "thinking", "retain"].some((key) => Object.hasOwn(params, key)))
     )
-      fail("invalid_request", "Operation not supported by Core A3", "controller");
+      fail("invalid_request", "Operation not supported by Core", "controller");
     if (options.freshTerminal) {
       // Refuse an unavailable launch before claiming a mailbox or reserving a Pi session.
       try {
@@ -10368,7 +10363,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         fail("invalid_request", String(error), "delegate");
       }
       if (!active || !options.freshTerminal.owner())
-        fail("invalid_request", "Core A3 requires a verified delegation owner", "delegate");
+        fail("invalid_request", "Core requires a verified delegation owner", "delegate");
     }
     if (scope.kind === "root") {
       if (params.action === "list") return listAction(ctx, signal);
@@ -11394,7 +11389,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                       entries.some((entry, index) => {
                         if (
                           entry.type !== "custom" ||
-                          entry.customType !== "pi_herdsman_core_a3_settled"
+                          entry.customType !== "pi_herdsman_core_settled"
                         )
                           return false;
                         return (

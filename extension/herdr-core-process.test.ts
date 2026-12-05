@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { parseCoreA3ProcessSnapshot } from "./core-a3-process.ts";
+import { parseCoreProcessSnapshot } from "./herdr-core-process.ts";
 
 const wire = (...fields: string[]) => Buffer.from([...fields, ""].join("\0"));
 const instance = ["present", "18446744073709551615:999999", "501"];
@@ -15,14 +15,14 @@ const unknown = { kind: "unknown" };
 test("native snapshot preserves birth and counted argv without treating argv as environment", () => {
   const argv = ["/pí", "", "HINT=not-provenance", "line\nbreak", "\ufeffarg"];
   const execution = wire(...instance, "/pí", "/work", String(argv.length), ...argv);
-  assert.deepEqual(parseCoreA3ProcessSnapshot(execution, "execution"), {
+  assert.deepEqual(parseCoreProcessSnapshot(execution, "execution"), {
     ...present,
     execution: { exe: "/pí", cwd: "/work", argv },
   });
 });
 
 test("controlling terminal observation is separate from execution and rejects NODEV", () => {
-  assert.deepEqual(parseCoreA3ProcessSnapshot(wire(...instance, "134217728"), "terminal"), {
+  assert.deepEqual(parseCoreProcessSnapshot(wire(...instance, "134217728"), "terminal"), {
     ...present,
     tty: 134217728,
   });
@@ -32,11 +32,11 @@ test("controlling terminal observation is separate from execution and rejects NO
     [...instance, "01"],
     [...instance, "1", "extra"],
   ])
-    assert.deepEqual(parseCoreA3ProcessSnapshot(wire(...fields), "terminal"), unknown);
+    assert.deepEqual(parseCoreProcessSnapshot(wire(...fields), "terminal"), unknown);
 });
 
 test("native protocol accepts only an explicit absence and rejects bad framing", () => {
-  assert.deepEqual(parseCoreA3ProcessSnapshot(wire("gone"), "instance"), { kind: "gone" });
+  assert.deepEqual(parseCoreProcessSnapshot(wire("gone"), "instance"), { kind: "gone" });
   for (const bad of [
     Buffer.alloc(0),
     Buffer.from("gone"),
@@ -49,7 +49,7 @@ test("native protocol accepts only an explicit absence and rejects bad framing",
     wire(...instance, "/pi", "/work", "1", "/pi", "extra"),
     Buffer.concat([wire(...instance, "/pi", "/work", "1"), Buffer.from([255, 0])]),
   ]) {
-    assert.deepEqual(parseCoreA3ProcessSnapshot(bad, "execution"), unknown);
+    assert.deepEqual(parseCoreProcessSnapshot(bad, "execution"), unknown);
   }
 });
 
@@ -57,11 +57,11 @@ test(
   "Darwin native relay keeps its admitted socket for the bounded exchange",
   { skip: process.platform !== "darwin" },
   async () => {
-    const dir = mkdtempSync("/private/tmp/core-a3-relay-");
+    const dir = mkdtempSync("/private/tmp/herdr-core-relay-");
     const cargo = process.env.CARGO ?? "cargo";
-    const manifest = "extension/native/core-a3-observer/Cargo.toml";
+    const manifest = "extension/native/herdr-core-observer/Cargo.toml";
     const targetDir = dir + "/target";
-    const helper = targetDir + "/debug/core-a3-observer-macos";
+    const helper = targetDir + "/debug/herdr-core-observer-macos";
     const endpoint = dir + "/test.sock";
     let connections = 0;
     const requests: string[] = [];
@@ -74,7 +74,7 @@ test(
     });
     try {
       const build = ["--locked", "--manifest-path", manifest, "--target-dir", targetDir];
-      execFileSync(cargo, ["test", ...build, "--bin", "core-a3-observer-macos"]);
+      execFileSync(cargo, ["test", ...build, "--bin", "herdr-core-observer-macos"]);
       execFileSync(cargo, ["build", ...build, "--bins"]);
       const exe = realpathSync(process.execPath);
       const args = [
@@ -85,70 +85,50 @@ test(
         "a'\"b",
         "",
       ];
-      for (const role of ["lead", "agent", "normal"] as const) {
-        const normal = role === "normal";
-        const managed = role !== "lead";
-        const env = JSON.parse(
-          execFileSync(
-            helper,
-            [
-              managed ? "clean-pi-agent" : "clean-pi-lead",
-              exe,
-              "-p",
-              "JSON.stringify(process.env)",
-            ],
-            {
-              env: {
-                PI_HERDSMAN_CORE_A3_PI: exe,
-                HOME: dir,
-                TMPDIR: dir,
-                HC_TERMINAL_ID: "t1",
-                HC_TERMINAL_SOCKET: endpoint,
-                PI_HERDSMAN_MAILBOX: dir + "/mailbox",
-                PI_HERDSMAN_CORE_A3_RESERVATION: "reserved",
-                HERDR_ENV: "",
-                PI_HERDSMAN_UNRELATED: "discard",
-                APP_DEFAULT: "discard",
-                PATH: dir + (normal ? "/profile-path" : "/untrusted-path"),
-                ...(normal && {
-                  PI_HERDSMAN_CORE_A3_PROFILE_PROOF: "pinned-profile",
-                  PI_CODING_AGENT_DIR: dir + "/profile",
-                  PI_HERDSMAN_EXPECTED_STARTUP_MODEL: "model-pin",
-                }),
-              },
-            },
-          ).toString(),
-        );
-        assert.equal(
-          env.PATH,
-          normal
-            ? dir + "/profile-path"
-            : "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
-        );
-        assert.equal(env.PI_CODING_AGENT_DIR, normal ? dir + "/profile" : undefined);
-        assert.equal(env.PI_HERDSMAN_EXPECTED_STARTUP_MODEL, normal ? "model-pin" : undefined);
-        assert.equal(env.HOME, dir);
-        assert.equal(env.TMPDIR, dir);
-        assert.equal(env.HC_TERMINAL_ID, "t1");
-        assert.equal(env.HC_TERMINAL_SOCKET, endpoint);
-        assert.equal(env.PI_HERDSMAN_MAILBOX, managed ? dir + "/mailbox" : undefined);
-        assert.equal(env.PI_HERDSMAN_CORE_A3_RESERVATION, managed ? "reserved" : undefined);
-        assert.equal(env.HERDR_ENV, undefined);
-        assert.equal(env.PI_HERDSMAN_UNRELATED, undefined);
-        assert.equal(env.APP_DEFAULT, undefined);
-      }
-      const target = spawn(helper, ["clean-pi-lead", exe, ...args], {
-        env: { PI_HERDSMAN_CORE_A3_PI: exe },
-      });
+      const approved = {
+        PI_HERDSMAN_CORE_PI: exe,
+        HOME: dir,
+        TMPDIR: dir,
+        HC_TERMINAL_ID: "t1",
+        HC_TERMINAL_SOCKET: endpoint,
+        PI_HERDSMAN_MAILBOX: dir + "/mailbox",
+        PI_HERDSMAN_CORE_RESERVATION: "reserved",
+        PATH: dir + "/profile-path",
+        PI_HERDSMAN_CORE_PROFILE_PROOF: "pinned-profile",
+        PI_CODING_AGENT_DIR: dir + "/profile",
+        PI_HERDSMAN_EXPECTED_STARTUP_MODEL: "model-pin",
+      };
+      const env = JSON.parse(
+        execFileSync(helper, ["clean-pi-agent", exe, "-p", "JSON.stringify(process.env)"], {
+          env: {
+            ...approved,
+            HERDR_ENV: "1",
+            PI_HERDSMAN_UNRELATED: "discard",
+            APP_DEFAULT: "discard",
+          },
+        }).toString(),
+      );
+      for (const [key, value] of Object.entries(approved)) assert.equal(env[key], value);
+      assert.equal(env.HERDR_ENV, undefined);
+      assert.equal(env.PI_HERDSMAN_UNRELATED, undefined);
+      assert.equal(env.APP_DEFAULT, undefined);
+      assert.throws(
+        () =>
+          execFileSync(helper, ["clean-pi-agent", exe, "--version"], {
+            env: { ...approved, PI_HERDSMAN_CORE_PROFILE_PROOF: "" },
+          }),
+        { status: 1 },
+      );
+      const target = spawn(helper, ["clean-pi-agent", exe, ...args], { env: approved });
       try {
         await once(target.stdout, "data");
         const pid = String(target.pid);
         const output = execFileSync(helper, [pid, "execution"]);
-        const snapshot = parseCoreA3ProcessSnapshot(output, "execution");
+        const snapshot = parseCoreProcessSnapshot(output, "execution");
         assert.equal(snapshot.kind, "present");
         assert.equal(snapshot.uid, process.getuid?.());
         assert.deepEqual(
-          parseCoreA3ProcessSnapshot(execFileSync(helper, [pid, "instance"]), "instance"),
+          parseCoreProcessSnapshot(execFileSync(helper, [pid, "instance"]), "instance"),
           {
             kind: "present",
             birth: snapshot.birth,

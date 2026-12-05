@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
-import { CORE_A3_VERSION, coreA3Rpc } from "../extension/core-a3-process.ts";
+import { CORE_VERSION, coreRpc } from "../extension/herdr-core-process.ts";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -218,7 +218,7 @@ export async function coreAppRelay(helper, core, { endpoint, child }) {
         return line.value;
       };
       const peer = await next();
-      const call = coreA3Rpc(async (line) => {
+      const call = coreRpc(async (line) => {
         relay.stdin.write(line + "\n");
         return next();
       });
@@ -233,8 +233,8 @@ export async function coreAppRelay(helper, core, { endpoint, child }) {
         status.core?.id !== id ||
         !/^[a-f0-9]{32}$/.test(id) ||
         hello.generation !== 1 ||
-        hello.version !== CORE_A3_VERSION ||
-        status.version !== CORE_A3_VERSION ||
+        hello.version !== CORE_VERSION ||
+        status.version !== CORE_VERSION ||
         (binding && (binding.peer !== peer || binding.id !== id))
       )
         throw new Error("Isolated Core identity changed or was not proven");

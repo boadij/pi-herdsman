@@ -14267,7 +14267,7 @@ async function coreAppChildEvidence(ctx, relay, owner, label) {
   );
   const settlement = entries.filter(
     (entry) =>
-      entry.customType === "pi_herdsman_core_a3_settled" &&
+      entry.customType === "pi_herdsman_core_settled" &&
       entry.data?.runId === receipt.runId &&
       entry.data?.requestId === receipt.requestId &&
       entry.data?.address === receipt.paneId,
@@ -14391,7 +14391,7 @@ async function runCoreAppSmoke(args) {
       isSessionDescendant(join(repoRoot, ".core-build"), extension),
       "Core smoke needs the ordinary immutable build",
     );
-    const helper = join(dirname(extension), "core-a3-observer-macos");
+    const helper = join(dirname(extension), "herdr-core-observer-macos");
     const relay = await coreAppRelay(helper, core, coreServer);
     const rootId = randomUUID();
     const launch = {

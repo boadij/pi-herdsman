@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import type { CoreA3ProcessDetail, CoreA3ProcessObservation } from "./core-a3.ts";
+import type { CoreProcessDetail, CoreProcessObservation } from "./herdr-core.ts";
 
 const outputLimit = 1024 * 1024 + 8192;
 
@@ -15,7 +15,7 @@ export function trustedHelper(): string | undefined {
     // The installation must be trusted (including its ACLs), as it is for the JS bundle.
     // Resolve the installed module, never a workdir- or environment-selected executable.
     const directory = dirname(realpathSync(fileURLToPath(import.meta.url)));
-    const helper = directory + "/core-a3-observer-macos";
+    const helper = directory + "/herdr-core-observer-macos";
     const file = lstatSync(helper);
     const trusted = (stat: { uid: number; mode: number }) =>
       (stat.uid === 0 || stat.uid === uid) && (stat.mode & 0o022) === 0;
@@ -31,14 +31,14 @@ export function trustedHelper(): string | undefined {
   }
 }
 
-export function coreA3ProcessSupported(): boolean {
+export function coreProcessSupported(): boolean {
   return trustedHelper() !== undefined;
 }
 
-export function parseCoreA3ProcessSnapshot(
+export function parseCoreProcessSnapshot(
   output: Buffer,
-  detail: CoreA3ProcessDetail,
-): CoreA3ProcessObservation {
+  detail: CoreProcessDetail,
+): CoreProcessObservation {
   if (output.length > outputLimit || output.at(-1) !== 0) return { kind: "unknown" };
   let fields: string[];
   try {
@@ -79,10 +79,7 @@ export function parseCoreA3ProcessSnapshot(
   return { ...present, execution: { exe, argv, cwd } };
 }
 
-export function observeCoreA3Process(
-  pid: number,
-  detail: CoreA3ProcessDetail,
-): CoreA3ProcessObservation {
+export function observeCoreProcess(pid: number, detail: CoreProcessDetail): CoreProcessObservation {
   if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return { kind: "unknown" };
   const helper = trustedHelper();
   if (!helper) return { kind: "unknown" };
@@ -94,16 +91,16 @@ export function observeCoreA3Process(
       stdio: ["ignore", "pipe", "ignore"],
     });
     if (!result.error && result.status === 0)
-      return parseCoreA3ProcessSnapshot(result.stdout, detail);
+      return parseCoreProcessSnapshot(result.stdout, detail);
   } catch {
     // Cannot run the installed helper; this says nothing about the target PID.
   }
   return { kind: "unknown" };
 }
 
-export const CORE_A3_VERSION = "0.1.23";
+export const CORE_VERSION = "0.1.23";
 
-export function coreA3Rpc(exchange: (line: string) => Promise<string>) {
+export function coreRpc(exchange: (line: string) => Promise<string>) {
   let sequence = 0;
   return async (
     method: "hello" | "server.status" | "terminal.get" | "terminal.run",
@@ -119,21 +116,20 @@ export function coreA3Rpc(exchange: (line: string) => Promise<string>) {
       Object.hasOwn(response, "error") ||
       !Object.hasOwn(response, "result")
     )
-      throw new Error("Core A3 RPC response rejected: " + method);
+      throw new Error("Core RPC response rejected: " + method);
     return response.result;
   };
 }
 
-export async function withCoreA3Relay<T>(
-  target: string | { endpoint: string; core: string },
+export async function withCoreRelay<T>(
+  target: { endpoint: string; core: string },
   signal: AbortSignal | undefined,
   use: (peer: string, exchange: (line: string) => Promise<string>) => Promise<T>,
 ): Promise<T> {
   signal?.throwIfAborted();
   const helper = trustedHelper();
-  if (!helper) throw new Error("Core A3 native transport unavailable");
-  const args =
-    typeof target === "string" ? ["relay", target] : ["relay", target.endpoint, target.core];
+  if (!helper) throw new Error("Core native transport unavailable");
+  const args = ["relay", target.endpoint, target.core];
   const child = spawn(helper, args, {
     env: {},
     stdio: ["pipe", "pipe", "ignore"],
@@ -145,17 +141,17 @@ export async function withCoreA3Relay<T>(
   const closed = new Promise<never>((_, reject) => {
     child.once("error", reject);
     child.stdin.on("error", reject);
-    child.once("close", () => reject(new Error("Core A3 native transport closed")));
+    child.once("close", () => reject(new Error("Core native transport closed")));
   });
   void closed.catch(() => {});
   const next = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timedOut = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Core A3 native RPC timed out")), 5000);
+        timer = setTimeout(() => reject(new Error("Core native RPC timed out")), 5000);
       });
       const line = await Promise.race([lines.next(), closed, timedOut]);
-      if (line.done) throw new Error("Core A3 native transport closed");
+      if (line.done) throw new Error("Core native transport closed");
       return line.value;
     } finally {
       clearTimeout(timer);
@@ -164,11 +160,11 @@ export async function withCoreA3Relay<T>(
   try {
     const peer = await next();
     if (!/^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$/.test(peer))
-      throw new Error("Core A3 native peer unavailable");
+      throw new Error("Core native peer unavailable");
     return await use(peer, async (line) => {
       signal?.throwIfAborted();
       if (child.exitCode !== null || child.signalCode !== null || !child.stdin.writable)
-        throw new Error("Core A3 native transport closed");
+        throw new Error("Core native transport closed");
       child.stdin.write(line + "\n");
       return await next();
     });

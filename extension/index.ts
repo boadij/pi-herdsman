@@ -1,14 +1,13 @@
 import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import {
-  assertCoreA3LaunchSupported,
-  coreA3PrototypeLaunch,
-  coreA3TerminalAddress,
+  assertCoreLaunchSupported,
+  hasCoreManagedLaunch,
+  coreTerminalAddress,
   detectTerminalEnvironment,
-  observeOrdinaryCoreA3Session,
-  coreA3Workspace,
-  observeCoreA3Session,
-} from "./core-a3.ts";
-import { coreA3TerminalOwner, coreA3ManagedAdmission } from "./core-a3-execution.ts";
+  observeOrdinaryCoreSession,
+  coreWorkspace,
+} from "./herdr-core.ts";
+import { coreTerminalOwner, coreManagedAdmission } from "./herdr-core-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -427,21 +426,23 @@ function claimAssignmentLock(
 }
 
 function hasCoreManagedAgentMarkers(env = process.env): boolean {
-  return [
-    "PI_HERDSMAN_CORE_A3_RESERVATION",
-    "PI_HERDSMAN_RUN_ID",
-    "PI_HERDSMAN_OWNER_SESSION_ID",
-    "PI_HERDSMAN_ROOT_SESSION_ID",
-    "PI_HERDSMAN_OWNER_DISPLAY",
-    "PI_HERDSMAN_LABEL",
-    "PI_HERDSMAN_WORKSPACE_ID",
-    "PI_HERDSMAN_AGENT_DEFINITION",
-    "PI_HERDSMAN_DEPTH",
-    "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS",
-    "PI_HERDSMAN_EXPECTED_STARTUP_MODEL",
-    "PI_SUBAGENT_CHILD",
-    "PI_SUBAGENT_PARENT_SESSION",
-  ].some((key) => env[key] !== undefined);
+  return (
+    hasCoreManagedLaunch(env) ||
+    [
+      "PI_HERDSMAN_RUN_ID",
+      "PI_HERDSMAN_OWNER_SESSION_ID",
+      "PI_HERDSMAN_ROOT_SESSION_ID",
+      "PI_HERDSMAN_OWNER_DISPLAY",
+      "PI_HERDSMAN_LABEL",
+      "PI_HERDSMAN_WORKSPACE_ID",
+      "PI_HERDSMAN_AGENT_DEFINITION",
+      "PI_HERDSMAN_DEPTH",
+      "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS",
+      "PI_HERDSMAN_EXPECTED_STARTUP_MODEL",
+      "PI_SUBAGENT_CHILD",
+      "PI_SUBAGENT_PARENT_SESSION",
+    ].some((key) => env[key] !== undefined)
+  );
 }
 async function placementSettings(_ctx: ExtensionContext): Promise<{ effective: SpawnPlacement }> {
   return { effective: readConfig().spawnPlacement };
@@ -854,8 +855,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       operation();
     });
   const terminalAdmission =
-    terminalEnvironment === "core" ? coreA3ManagedAdmission(withUnassignedSession) : undefined;
-  const managedPaneId = terminalAdmission ? coreA3TerminalAddress() : undefined;
+    terminalEnvironment === "core" ? coreManagedAdmission(withUnassignedSession) : undefined;
+  const managedPaneId = terminalAdmission ? coreTerminalAddress() : undefined;
   const agentEnvError =
     managed &&
     (invalidTerminal
@@ -1194,14 +1195,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     },
   };
   const coreLead = processRole === "lead" && terminalEnvironment === "core";
-  let coreOwner: (ReturnType<typeof coreA3TerminalOwner> & { workspaceId: string }) | undefined;
+  let coreOwner: (ReturnType<typeof coreTerminalOwner> & { workspaceId: string }) | undefined;
   const ordinaryTerminal = coreLead
     ? {
         async admit(ctx: ExtensionContext, signal: AbortSignal) {
-          const prototype = coreA3PrototypeLaunch();
-          const binding = prototype
-            ? await observeCoreA3Session(ctx, false)
-            : await observeOrdinaryCoreA3Session(ctx);
+          const binding = await observeOrdinaryCoreSession(ctx);
           signal.throwIfAborted();
           const activationPath = sessionActivationLockPath(binding.session.path);
           const activation = acquireSessionActivationLock(binding.session.path, true);
@@ -1229,7 +1227,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           try {
             withUnassignedSession(id, assertOrdinarySession);
             coreOwner = {
-              ...coreA3TerminalOwner(binding, (dispatch) =>
+              ...coreTerminalOwner(binding, (dispatch) =>
                 withUnassignedSession(id, () => {
                   const { live, claim } = readProcessLockStatus(
                     activationPath,
@@ -1246,7 +1244,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                   dispatch();
                 }),
               ),
-              workspaceId: coreA3Workspace(binding.server.id, binding.session.id),
+              workspaceId: coreWorkspace(binding.server.id, binding.session.id),
             };
             return () => {
               coreOwner = undefined;
@@ -2749,7 +2747,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           ...(coreLead && {
             freshTerminal: {
               owner: () => coreOwner,
-              assertLaunchSupported: assertCoreA3LaunchSupported,
+              assertLaunchSupported: assertCoreLaunchSupported,
             },
             workspaceId: () => coreOwner?.workspaceId ?? "",
           }),

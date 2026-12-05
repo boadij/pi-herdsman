@@ -767,14 +767,14 @@ function readManagedOwnerStartup(
       child,
     ) !== agentDepthFromEnv()
   )
-    throw new Error("Core A3 managed owner identity or active assignment unproven");
+    throw new Error("Core managed owner identity or active assignment unproven");
   const startup = readAgentStartupOutcome(match.path);
   if (
     startup?.status !== "ready" ||
     !sameRuntimeBuild(startup.build, parent.build) ||
     !sameAgentLaunch(startup, parent)
   )
-    throw new Error("Core A3 managed owner startup identity unproven");
+    throw new Error("Core managed owner startup identity unproven");
   return startup;
 }
 
@@ -2872,7 +2872,7 @@ export function registerManagedAgentRuntime(
   if (fresh)
     pi.on("tool_call", (event) => {
       if (event.toolName === "await_owner" || event.toolName === "notify_owner")
-        return { block: true, reason: "Owner interaction is outside Core A3." };
+        return { block: true, reason: "Owner interaction is outside Core." };
     });
   const agentDepth = agentDepthFromEnv();
   const delegationEnabled = allowedAgentDefinitions.length > 0;
@@ -4105,7 +4105,7 @@ export function registerManagedAgentSessionStartHandler(
       if (!candidate) throw new Error("invalid agent environment");
       const admission = options.terminalAdmission;
       if (admission && event.reason !== "startup")
-        throw new Error("Core A3 only supports a fresh managed startup");
+        throw new Error("Core only supports a fresh managed startup");
       execution.terminalOwner = undefined;
       const verifyAdmission = () =>
         admission?.verifyChild(ctx, candidate, (owner) =>
@@ -4172,7 +4172,7 @@ export function registerManagedAgentSessionStartHandler(
       // The owner can refresh the same run while roster preparation yields. Adopt the
       // latest exact state and keep the locked check against any subsequent change.
       const existing = retainedLaunch ? readVerifiedReloadState() : readAgentState(mailbox);
-      if (admission && existing) throw new Error("Core A3 does not recover managed state");
+      if (admission && existing) throw new Error("Core does not recover managed state");
       verified = candidate;
       if (options.delegationEnabled && !admission) options.statusRuntime.start(ctx);
       if (existing && !options.sameIdentity(existing, candidate))
@@ -4254,7 +4254,7 @@ export function registerManagedAgentSessionStartHandler(
         startupStage = "bootstrap";
         bootstrap = readAgentBootstrap(mailbox);
         if (admission && (bootstrap || !reservedSessionIsFresh()))
-          throw new Error("Core A3 requires a fresh session without external bootstrap");
+          throw new Error("Core requires a fresh session without external bootstrap");
         if (bootstrap) {
           if (
             bootstrap.runId !== candidate.runId ||
@@ -4288,7 +4288,7 @@ export function registerManagedAgentSessionStartHandler(
         });
         try {
           const current = readAgentState(mailbox);
-          if (admitted && current) throw new Error("Core A3 requires a fresh mailbox");
+          if (admitted && current) throw new Error("Core requires a fresh mailbox");
           if (current && !options.sameIdentity(current, execution.assignment))
             throw new Error("agent session identity changed while state existed");
           if (existing !== undefined && current === undefined)

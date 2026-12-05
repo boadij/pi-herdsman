@@ -152,10 +152,10 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
 - `extension/terminal-backend.ts`: Prepared Agent invocation and execution verification contracts.
-- `extension/core-a3-execution.ts`: Experimental Core adapter for fresh-owner execution and managed admission.
-- `extension/core-a3.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
-- `extension/core-a3-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
-- `extension/native/core-a3-observer/`: Rust macOS helper for process identity, clean Pi exec and same-connection RPC relay with native peer verification.
+- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution and managed admission.
+- `extension/herdr-core.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
+- `extension/herdr-core-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
+- `extension/native/herdr-core-observer/`: Rust macOS helper for process identity, clean Pi exec, and same-connection RPC relay with native peer verification.
 - `scripts/build.mjs`: Portable package build and private immutable generations for ordinary macOS Core development.
 - `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.

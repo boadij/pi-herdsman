@@ -1921,7 +1921,7 @@ export default function install(pi) {
       let piPackage;
       try {
         if (model.id === "core-app-lead" || model.id === "core-app-agent") {
-          const executable = process.env.PI_HERDSMAN_CORE_A3_PI;
+          const executable = process.env.PI_HERDSMAN_CORE_PI;
           if (!executable || !isAbsolute(executable)) throw new Error("Missing pinned Core App Pi");
           // The clean Core launcher intentionally does not put Pi on PATH.
           piPackage = piPackageFromExecutingCli(undefined, executable);

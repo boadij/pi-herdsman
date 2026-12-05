@@ -50,7 +50,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (!lstatSync(cache).isDirectory()) throw new Error("Core build cache must not be a symlink");
     const generation = mkdtempSync(resolve(cache, "normal-"));
     await buildDistribution(sourceRoot, generation);
-    execFileSync("sh", ["scripts/build-core-a3-observer.sh", generation], {
+    execFileSync("sh", ["scripts/build-herdr-core-observer.sh", generation], {
       cwd: sourceRoot,
       stdio: "inherit",
     });

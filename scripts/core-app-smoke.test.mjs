@@ -97,7 +97,7 @@ test("Core App script delegates once, waits, and requires a correlated result", 
     content: [
       {
         type: "text",
-        text: "Agent delegate failed.\nCategory: invalid_request\nMessage: Error: Core A3 binding refused: launch requires an endpoint-instance guard before mutation\nOperation: delegate",
+        text: "Agent delegate failed.\nCategory: invalid_request\nMessage: Error: Core binding refused: launch requires an endpoint-instance guard before mutation\nOperation: delegate",
       },
     ],
     details: {
@@ -105,7 +105,7 @@ test("Core App script delegates once, waits, and requires a correlated result", 
       error: {
         category: "invalid_request",
         message:
-          "Error: Core A3 binding refused: launch requires an endpoint-instance guard before mutation",
+          "Error: Core binding refused: launch requires an endpoint-instance guard before mutation",
         operation: "delegate",
       },
       truncated: false,
@@ -121,7 +121,7 @@ test(
     const profile = mkdtempSync(join(tmpdir(), "core-app-provider-"));
     const env = {
       PI_CODING_AGENT_DIR: profile,
-      PI_HERDSMAN_CORE_A3_PI: process.execPath,
+      PI_HERDSMAN_CORE_PI: process.execPath,
       PATH: profile,
     };
     const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));

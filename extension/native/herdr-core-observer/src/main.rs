@@ -120,7 +120,7 @@ fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool>
     Ok(true)
 }
 
-fn relay(path: &OsStr, core: Option<&OsStr>) -> Option<()> {
+fn relay(path: &OsStr, core: &OsStr) -> Option<()> {
     if !path.as_bytes().starts_with(b"/") || path.len() >= SUN_PATH_CAPACITY {
         return None;
     }
@@ -128,10 +128,8 @@ fn relay(path: &OsStr, core: Option<&OsStr>) -> Option<()> {
     let stream = UnixStream::connect(path).ok()?;
     darwin::no_sigpipe(&stream).ok()?;
     let initial = peer(&stream)?;
-    if let Some(core) = core {
-        if executable(initial.pid(), Some(initial))?.as_slice() != core.as_bytes() {
-            return None;
-        }
+    if executable(initial.pid(), Some(initial))?.as_slice() != core.as_bytes() {
+        return None;
     }
     let mut output = io::stdout().lock();
     writeln!(output, "{}:{}", initial.pid(), initial.version()).ok()?;
@@ -155,8 +153,8 @@ fn relay(path: &OsStr, core: Option<&OsStr>) -> Option<()> {
 }
 
 // Core merges launch overrides. Keep the approved profile and terminal context, not server credentials.
-fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
-    const COMMON: &[&str] = &[
+fn clean_pi(pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
+    const ALLOWED: &[&str] = &[
         "HOME",
         "TMPDIR",
         "TERM",
@@ -172,15 +170,10 @@ fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()>
         "PI_OFFLINE",
         "PI_CODING_AGENT_DIR",
         "PI_CODING_AGENT_SESSION_DIR",
-        "PI_HERDSMAN_CORE_A3",
-        "PI_HERDSMAN_CORE_A3_ID",
-        "PI_HERDSMAN_CORE_A3_SOCKET",
-        "PI_HERDSMAN_CORE_A3_PI",
-    ];
-    const AGENT: &[&str] = &[
+        "PI_HERDSMAN_CORE_PI",
         "PI_SUBAGENT_PARENT_SESSION",
-        "PI_HERDSMAN_CORE_A3_RESERVATION",
-        "PI_HERDSMAN_CORE_A3_PROFILE_PROOF",
+        "PI_HERDSMAN_CORE_RESERVATION",
+        "PI_HERDSMAN_CORE_PROFILE_PROOF",
         "PI_HERDSMAN_MAILBOX",
         "PI_HERDSMAN_RUN_ID",
         "PI_HERDSMAN_OWNER_SESSION_ID",
@@ -193,25 +186,25 @@ fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()>
         "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS",
         "PI_HERDSMAN_EXPECTED_STARTUP_MODEL",
     ];
-    if !Path::new(pi).is_absolute() || env::var_os("PI_HERDSMAN_CORE_A3_PI")?.as_os_str() != pi {
+    if !Path::new(pi).is_absolute() || env::var_os("PI_HERDSMAN_CORE_PI")?.as_os_str() != pi {
         return None;
     }
-    let agent = if mode == "clean-pi-agent" { AGENT } else { &[] };
-    let path = if !agent.is_empty()
-        && env::var_os("PI_HERDSMAN_CORE_A3_PROFILE_PROOF").is_some_and(|proof| !proof.is_empty())
-    {
-        env::var_os("PATH")?
-    } else {
-        "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin".into()
-    };
+    for key in [
+        "PI_HERDSMAN_CORE_PROFILE_PROOF",
+        "PI_HERDSMAN_CORE_RESERVATION",
+    ] {
+        if env::var_os(key)?.is_empty() {
+            return None;
+        }
+    }
+    let path = env::var_os("PATH")?;
     let _ = Command::new(pi)
         .args(args)
         .env_clear()
         .env("PATH", path)
         .envs(
-            COMMON
+            ALLOWED
                 .iter()
-                .chain(agent)
                 .filter_map(|&key| Some((key, env::var_os(key)?))),
         )
         .exec();
@@ -221,11 +214,8 @@ fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()>
 fn run() -> Option<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [mode, pi, args @ ..] if mode == "clean-pi-lead" || mode == "clean-pi-agent" => {
-            clean_pi(mode, pi, args)
-        }
-        [mode, path] if mode == "relay" => relay(path, None),
-        [mode, path, core] if mode == "relay" => relay(path, Some(core)),
+        [mode, pi, args @ ..] if mode == "clean-pi-agent" => clean_pi(pi, args),
+        [mode, path, core] if mode == "relay" => relay(path, core),
         [value, mode] if mode == "instance" || mode == "execution" || mode == "terminal" => {
             if !matches!(value.as_bytes().first(), Some(b'1'..=b'9')) {
                 return None;
