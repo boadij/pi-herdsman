@@ -1922,14 +1922,12 @@ export function createLeadAgentEventRuntime(host: {
       } else host.selectSupervisorTool?.();
       const roster = activeLead ? host.definitionRoster() : undefined;
       const prompt = activeLead ? host.executionPrompt() : undefined;
-      if (prompt) sections.pi_herdsman_lead_execution = prompt;
-      else delete sections.pi_herdsman_lead_execution;
-      if (roster && roster.sessionId === ctx.sessionManager.getSessionId())
-        sections.agent_definitions = leadDefinitionRoster(
-          roster.definitions,
-          host.canListAgents?.() !== false,
-        );
-      else delete sections.agent_definitions;
+      applyLeadPrompt(
+        event,
+        prompt,
+        roster?.sessionId === ctx.sessionManager.getSessionId() ? roster?.definitions : undefined,
+        host.canListAgents?.() !== false,
+      );
       const catalog = activeLead ? host.modelCatalog?.(ctx) : undefined;
       if (catalog) sections.agent_models = catalog;
       return;
@@ -2033,7 +2031,65 @@ export function resolveLeadProfile(
   };
 }
 
-export function leadDefinitionRoster(definitions: Record<string, unknown>[], canList: boolean) {
+// Agent discovery must not discard an independently valid ordinary Flexible profile.
+export async function discoverLeadStartupDefinitions(
+  ctx: ExtensionContext,
+  discover: LeadRuntimeOptions["commandHost"]["contextAgentDefinitions"],
+  onError: (error: unknown) => void,
+): Promise<AgentDefinition[] | undefined> {
+  try {
+    return (await discover(ctx)).definitions;
+  } catch (error) {
+    onError(error);
+    return undefined;
+  }
+}
+
+export function leadProfileDelegationPolicy(
+  ctx: ExtensionContext,
+  profile: AgentDefinition,
+  definitions?: AgentDefinition[],
+): RootDelegationPolicy {
+  const agents = profile.frontmatter.agents;
+  if (agents?.length === 0) return new Set<string>();
+  validateRoleAgentDefinitionReferences(
+    profile,
+    definitions ??
+      discoverAgentDefinitions({
+        ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
+        onWarning: (message) => notifyDefinitionWarning(ctx, message),
+      }),
+  );
+  return agents === undefined ? "all" : new Set(agents);
+}
+
+export function restrictLeadAgentTools(
+  tools: readonly string[],
+  policy: RootDelegationPolicy,
+  hasOwned: boolean,
+): string[] {
+  const mayDelegate = policy === "all" || policy.size > 0;
+  return tools.filter((name) => {
+    if (!(AGENT_COORDINATION_TOOLS as readonly string[]).includes(name)) return true;
+    if (name === "delegate_agent" || name === "resume_agent") return mayDelegate;
+    return mayDelegate || hasOwned;
+  });
+}
+
+export function applyLeadPrompt(
+  event: { systemPromptOptions?: Pick<BuildSystemPromptOptions, "sections"> },
+  profile: string | undefined,
+  roster: Record<string, unknown>[] | undefined,
+  canList: boolean,
+) {
+  const sections = ((event.systemPromptOptions ??= {}).sections ??= {});
+  if (profile) sections.pi_herdsman_lead_execution = profile;
+  else delete sections.pi_herdsman_lead_execution;
+  if (roster) sections.agent_definitions = leadDefinitionRoster(roster, canList);
+  else delete sections.agent_definitions;
+}
+
+function leadDefinitionRoster(definitions: Record<string, unknown>[], canList: boolean) {
   return (
     JSON.stringify(definitions) +
     "\n\nThis is the session-start definition snapshot." +
@@ -2238,23 +2294,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ctx: ExtensionContext,
     definition: AgentDefinition,
   ): RootDelegationPolicy => {
-    const agents = definition.frontmatter.agents;
-    if (agents?.length === 0) return new Set<string>();
     try {
-      const definitions = discoverAgentDefinitions(
-        ctx.isProjectTrusted()
-          ? {
-              projectRoot: ctx.cwd,
-              onWarning: (message) => notifyDefinitionWarning(ctx, message),
-            }
-          : {
-              onWarning: (message) => notifyDefinitionWarning(ctx, message),
-            },
-      );
-      validateRoleAgentDefinitionReferences(definition, definitions);
+      const policy = leadProfileDelegationPolicy(ctx, definition);
       reportedDelegationFailureSessionId = undefined;
       reportedDelegationFailures.clear();
-      return agents === undefined ? "all" : new Set(agents);
+      return policy;
     } catch (error) {
       const sessionId = ctx.sessionManager.getSessionId();
       if (reportedDelegationFailureSessionId !== sessionId) {
@@ -2375,19 +2419,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           (name) => name !== "delegate_agent" && name !== "resume_agent",
         )
       : [];
-  const restrictLeadAgentTools = (
-    tools: readonly string[],
-    policy: RootDelegationPolicy,
-    ctx?: ExtensionContext,
-  ): string[] => {
-    const mayDelegate = policy === "all" || policy.size > 0;
-    const hasOwned = !!ctx && hasOwnedRootAgents(ctx);
-    return tools.filter((name) => {
-      if (!(AGENT_COORDINATION_TOOLS as readonly string[]).includes(name)) return true;
-      if (name === "delegate_agent" || name === "resume_agent") return mayDelegate;
-      return mayDelegate || hasOwned;
-    });
-  };
   const supervisoryAgentTools = (ctx: ExtensionContext, definition: AgentDefinition): string[] => {
     const discovery = definition.frontmatter.agents?.length
       ? ["list_agents", "delegate_agent", "resume_agent"]
@@ -2927,7 +2958,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       try {
         policy = rootDelegationPolicy();
       } catch {}
-      return restrictLeadAgentTools(tools, policy, leadRuntime.leadContext);
+      const ctx = leadRuntime.leadContext;
+      return restrictLeadAgentTools(tools, policy, !!ctx && hasOwnedRootAgents(ctx));
     };
     if (!sessionKind) return [];
     const managedRecoveryTools = () =>
@@ -4660,7 +4692,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const targetTools = restrictLeadAgentTools(
       leadToolState.projectLeadTools(baseline, definition),
       leadDelegationPolicy(ctx, definition),
-      ctx,
+      hasOwnedRootAgents(ctx),
     );
     const previousExecution = leadExecution;
     const previousTools = pi.getActiveTools();
@@ -4878,18 +4910,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     roleTransitions,
     normalizeBaseTools: leadToolState.normalizeBaseTools,
     prepareLeadExecution,
-    discoverSessionDefinitions: async (ctx: ExtensionContext) => {
-      let definitions: AgentDefinition[] = [];
-      try {
-        definitions = (await options.commandHost.contextAgentDefinitions(ctx)).definitions;
-      } catch (error) {
-        options.sessionStartOptions.appendDefinitionError(ctx, error);
-      }
-      return {
-        definitions,
-        projectTrusted: ctx.isProjectTrusted(),
-      };
-    },
+    discoverSessionDefinitions: async (ctx: ExtensionContext) => ({
+      definitions:
+        (await discoverLeadStartupDefinitions(
+          ctx,
+          options.commandHost.contextAgentDefinitions,
+          (error) => options.sessionStartOptions.appendDefinitionError(ctx, error),
+        )) ?? [],
+      projectTrusted: ctx.isProjectTrusted(),
+    }),
     initializeSessionKind,
     verifyManagedLeadModelRestoration,
     verifyCoordinatorLaunch,

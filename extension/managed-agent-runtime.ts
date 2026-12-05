@@ -2,7 +2,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   coreA3Enabled,
   coreA3StartupProof,
-  managedPaneId,
+  coreA3TerminalAddress,
   verifyCoreA3Child,
   verifyCoreA3Startup,
   type CoreA3Binding,
@@ -31,6 +31,7 @@ import {
   readOwnerMessages,
   readAgentState,
   readAgentStartupOutcome,
+  sameAgentLaunch,
   listAgentStates,
   readUnacknowledgedRequest,
   removeRequest,
@@ -550,6 +551,10 @@ function unboundManagedAgentSessionId(
   return undefined;
 }
 
+function managedTerminalAddress(env: NodeJS.ProcessEnv): string | undefined {
+  return coreA3Enabled(env) ? coreA3TerminalAddress(env) : env.HERDR_PANE_ID;
+}
+
 export function managedAgentEnvironmentIdentity(
   ctx: ExtensionContext,
   build: RuntimeBuild,
@@ -560,7 +565,7 @@ export function managedAgentEnvironmentIdentity(
   const ownerSessionId = e.PI_HERDSMAN_OWNER_SESSION_ID;
   const workspaceId = e.PI_HERDSMAN_WORKSPACE_ID;
   const agentLabel = e.PI_HERDSMAN_LABEL;
-  const paneId = managedPaneId(e);
+  const paneId = managedTerminalAddress(e);
   const agentDefinition = e.PI_HERDSMAN_AGENT_DEFINITION;
   if (
     typeof runId !== "string" ||
@@ -681,7 +686,7 @@ export function validateManagedAgentIdentity(input: {
     !mailbox ||
     state.workspaceId !== env.PI_HERDSMAN_WORKSPACE_ID ||
     state.agentLabel !== env.PI_HERDSMAN_LABEL ||
-    state.paneId !== managedPaneId(env) ||
+    state.paneId !== managedTerminalAddress(env) ||
     state.ownerSessionId !== env.PI_HERDSMAN_OWNER_SESSION_ID ||
     (state.rootSessionId !== undefined &&
       (!env.PI_HERDSMAN_ROOT_SESSION_ID?.trim() ||
@@ -754,11 +759,7 @@ function verifyManagedCoreOwner(owner: CoreA3Binding, child: ManagedAgentState):
   if (
     startup?.status !== "ready" ||
     !sameRuntimeBuild(startup.build, parent.build) ||
-    startup.runId !== parent.runId ||
-    startup.ownerSessionId !== parent.ownerSessionId ||
-    startup.workspaceId !== parent.workspaceId ||
-    startup.agentLabel !== parent.agentLabel ||
-    startup.paneId !== parent.paneId
+    !sameAgentLaunch(startup, parent)
   )
     throw new Error("Core A3 managed owner startup identity unproven");
   verifyCoreA3Startup(owner, startup.coreA3);
@@ -3825,7 +3826,7 @@ export function managedAgentEnvironmentError(): string | undefined {
   if (agentMailboxPath(e.PI_HERDSMAN_WORKSPACE_ID, e.PI_HERDSMAN_LABEL) !== e.PI_HERDSMAN_MAILBOX)
     return "PI_HERDSMAN_MAILBOX does not match workspace/label";
   if (!e.PI_HERDSMAN_AGENT_DEFINITION?.trim()) return "PI_HERDSMAN_AGENT_DEFINITION missing";
-  if (!managedPaneId(e)?.trim())
+  if (!managedTerminalAddress(e)?.trim())
     return coreA3Enabled(e) ? "Core terminal address missing" : "HERDR_PANE_ID missing";
   try {
     parseAllowedAgentDefinitions(e.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS);
@@ -4092,11 +4093,7 @@ export function registerManagedAgentSessionStartHandler(
           !state ||
           !options.sameIdentity(state, candidate) ||
           outcome?.status !== "ready" ||
-          outcome.runId !== candidate.runId ||
-          outcome.ownerSessionId !== candidate.ownerSessionId ||
-          outcome.workspaceId !== candidate.workspaceId ||
-          outcome.agentLabel !== label ||
-          outcome.paneId !== candidate.paneId ||
+          !sameAgentLaunch(outcome, candidate) ||
           state.build === undefined ||
           !sameRuntimeBuild(outcome.build, state.build)
         )

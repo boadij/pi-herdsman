@@ -10616,13 +10616,16 @@ test("time-specific process diagnostics retain only bounded match metadata", asy
 
 test("process evidence requires both exact extension paths and excludes root pane", async () => {
   const result = await inspectPaneProcesses(
-    ["root", "missing-extension", "missing-pane"],
+    ["root", "missing-extension", "missing-argv", "missing-pane"],
     "root",
     async (paneId) => {
       if (paneId === "missing-pane") throw new Error("pane disappeared");
       return {
         process_info: {
-          foreground_processes: [{ pid: 42, cmdline: "pi --extension /candidate/dist/index.js" }],
+          foreground_processes:
+            paneId === "missing-argv"
+              ? [{ pid: 43, name: "node" }]
+              : [{ pid: 42, cmdline: "pi --extension /candidate/dist/index.js" }],
         },
       };
     },
@@ -10634,6 +10637,7 @@ test("process evidence requires both exact extension paths and excludes root pan
     result.records.map(({ paneId, processMatch, error }) => [paneId, processMatch, error]),
     [
       ["missing-extension", false, null],
+      ["missing-argv", false, null],
       ["missing-pane", false, "pane disappeared"],
     ],
   );

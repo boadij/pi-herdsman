@@ -29,8 +29,7 @@ export function coreA3Enabled(env = process.env): boolean {
   return env[CORE_A3_ENV] === "1";
 }
 
-export function managedPaneId(env = process.env): string | undefined {
-  if (!coreA3Enabled(env)) return env.HERDR_PANE_ID;
+export function coreA3TerminalAddress(env = process.env): string | undefined {
   const address = env.HC_TERMINAL_ID;
   return address && /^t[0-9a-z]+$/.test(address) ? address : undefined;
 }
@@ -53,7 +52,7 @@ function settings() {
   const sessionDir = e.PI_CODING_AGENT_SESSION_DIR;
   const tmp = e.TMPDIR;
   check(
-    endpoint && endpoint === e.HC_TERMINAL_SOCKET && managedPaneId(),
+    endpoint && endpoint === e.HC_TERMINAL_SOCKET && coreA3TerminalAddress(),
     "missing native endpoint/address",
   );
   check(id && /^[a-f0-9]{32}$/.test(id), "missing pinned Core ID");
@@ -389,7 +388,7 @@ export async function observeCoreA3Session(
 ): Promise<CoreA3Binding> {
   const config = settings();
   const session = nativeSession(ctx, config, persisted);
-  const address = managedPaneId()!;
+  const address = coreA3TerminalAddress()!;
   if (admittedServer) check(equal(admittedServer, expected), "Core admission already pinned");
   return await withServer(config, ctx.signal, expected, async (server, call) => {
     const t = await call("terminal.get", { terminal: address });
@@ -479,7 +478,7 @@ export async function launchCoreA3(
     owner.server.peer &&
       equal(owner.server, admittedServer) &&
       owner.process.pid === process.pid &&
-      owner.process.address === managedPaneId() &&
+      owner.process.address === coreA3TerminalAddress() &&
       dirname(owner.session.path) === config.sessionDir &&
       dirname(session.path) === config.sessionDir &&
       session.path !== owner.session.path &&
@@ -519,7 +518,6 @@ export async function launchCoreA3(
       sessionHeader(session, p.cwd);
       checkServerProcess(server);
       const space = current.labels?.["herdr.space"];
-      check(typeof space === "string" && space.length > 0, "missing Lead App space label");
       const name = "a3-" + runId.slice(0, 20);
       dispatched = true;
       const t = await launch({
@@ -531,7 +529,11 @@ export async function launchCoreA3(
         keep: true,
         rm: false,
         wait: false,
-        labels: { "herdr.space": space, "herdr.tab": childEnv.PI_HERDSMAN_LABEL ?? name },
+        // Optional App display hints, not a placement guarantee or identity claim.
+        ...(typeof space === "string" &&
+          space && {
+            labels: { "herdr.space": space, "herdr.tab": childEnv.PI_HERDSMAN_LABEL ?? name },
+          }),
         env: {
           ...childEnv,
           [CORE_A3_ENV]: "1",
@@ -614,6 +616,11 @@ export async function coreA3Settled(
     check(equal(liveProcess(t, config), p), "settlement process changed");
     return false;
   }
+  assertCleanCoreExit(t, p);
+  return true;
+}
+
+function assertCleanCoreExit(t: any, p: Pick<Process, "pid" | "birth">): void {
   check(
     t.state === "finished" &&
       t.exit_code === 0 &&
@@ -627,5 +634,57 @@ export async function coreA3Settled(
       (current.kind === "present" && current.birth && current.birth !== p.birth),
     "clean process exit unproven",
   );
-  return true;
+}
+
+// Read-only descendant observation. The ready envelope contains the launch
+// generation, not a second copy of native argv. Never use this for control.
+export async function observeCoreA3Agent(
+  owner: CoreA3Binding,
+  target: { address: string; cwd: string; session: Session },
+  observed: unknown,
+  signal?: AbortSignal,
+): Promise<"live" | "exited"> {
+  const config = settings();
+  const { address, cwd, session } = target;
+  const proof = observed as ReturnType<typeof coreA3StartupProof> | undefined;
+  const p = proof?.process;
+  check(
+    p &&
+      equal(proof?.server, owner.server) &&
+      equal(proof?.session, session) &&
+      address !== owner.process.address &&
+      p.address === address &&
+      p.cwd === cwd &&
+      Number.isSafeInteger(p.pid) &&
+      p.pid > 0 &&
+      typeof p.birth === "string" &&
+      !!p.birth &&
+      dirname(session.path) === config.sessionDir,
+    "incompatible Agent observation proof",
+  );
+  const t = await terminal(config, owner.server, address, signal);
+  sameTerminal(t, address, cwd);
+  check(t.created_ms === p.created, "Agent observation generation mismatch");
+  const offset = config.helper ? 2 : 0;
+  check(
+    (!config.helper || (t.argv?.[0] === config.helper && t.argv?.[1] === "clean-pi-agent")) &&
+      t.argv?.[offset] === config.pi &&
+      equal(t.argv.slice(offset + 1, offset + 7), [
+        "--agent-dir",
+        config.profile,
+        "--session-dir",
+        config.sessionDir,
+        "--session",
+        session.path,
+      ]),
+    "Agent observation session argv mismatch",
+  );
+  sessionHeader(session, cwd);
+  if (t.state === "live") {
+    const process = liveProcess(t, config);
+    verifyCoreA3Startup({ server: owner.server, process, session }, observed);
+    return "live";
+  }
+  assertCleanCoreExit(t, p);
+  return "exited";
 }

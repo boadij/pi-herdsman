@@ -62,10 +62,28 @@ export interface ManagedAgentState {
   };
   updatedAt: number;
 }
-export type ManagedAgentStartupOutcome = Pick<
+type ManagedAgentLaunchIdentity = Pick<
   ManagedAgentState,
   "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId"
-> & { version: 5; build: RuntimeBuild } & (
+>;
+
+export function sameAgentLaunch(
+  left: ManagedAgentLaunchIdentity,
+  right: ManagedAgentLaunchIdentity,
+): boolean {
+  return (
+    left.runId === right.runId &&
+    left.ownerSessionId === right.ownerSessionId &&
+    left.workspaceId === right.workspaceId &&
+    left.agentLabel === right.agentLabel &&
+    left.paneId === right.paneId
+  );
+}
+
+export type ManagedAgentStartupOutcome = ManagedAgentLaunchIdentity & {
+  version: 5;
+  build: RuntimeBuild;
+} & (
     | { status: "ready"; coreA3?: unknown }
     | { status: "failed"; error: string; stage: ManagedAgentStartupStage }
   );

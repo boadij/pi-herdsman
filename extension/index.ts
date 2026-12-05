@@ -5,6 +5,7 @@ import {
   observeCoreA3Session,
   type CoreA3Binding,
 } from "./core-a3.ts";
+import { editLeadDisplaySetting, openHerdsmanMenu, openLeadSettingsMenu } from "./lead/commands.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -67,7 +68,6 @@ import {
 import {
   AGENT_COORDINATION_TOOLS,
   FLEXIBLE_LEAD_DEFINITION_NAME,
-  validateRoleAgentDefinitionReferences,
   agentDefinitionEnabled,
   agentDefinitionMetadata,
   contextAgentDefinitions,
@@ -127,6 +127,8 @@ import {
   canonicalSessionPath,
   createAgentStatusRuntime,
   createAgentController,
+  observeLocalHeaderActivity,
+  rootStatusBreadcrumb,
   importResultBindings,
   collectSessionUsage,
   openOwnedAssignmentSession,
@@ -225,7 +227,10 @@ import {
   type LeadRuntimeState,
   registerLeadRuntime,
   resolveLeadProfile,
-  leadDefinitionRoster,
+  applyLeadPrompt,
+  discoverLeadStartupDefinitions,
+  leadProfileDelegationPolicy,
+  restrictLeadAgentTools,
   createLeadRoleTransitions,
 } from "./lead-runtime.ts";
 import { readRootOwners } from "./lead/coordination.ts";
@@ -332,10 +337,13 @@ ${LEAD_SCOPE_DESCRIPTION}
 ${WORK_CONTINUATION_GUIDANCE}
 ${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
 ${LEAD_SUPERVISOR_PEER_GUIDANCE}`;
-const ORDINARY_LEAD_CHARTER = `## Lead role
+const ordinaryLeadCharter = (coordination: boolean) => `## Lead role
 You are an ordinary Lead for this Pi session.
-${COMMON_LEAD_GUIDANCE}
-Your Agent assignments and file handoffs are recipient-specific. Peer messages coordinate work but do not independently transfer execution ownership.`;
+${AUTHORITY_GUIDANCE}
+${LEAD_SCOPE_DESCRIPTION}
+${WORK_CONTINUATION_GUIDANCE}
+${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
+${coordination ? LEAD_SUPERVISOR_PEER_GUIDANCE + "\n" : ""}Your Agent assignments and file handoffs are recipient-specific.${coordination ? " Peer messages coordinate work but do not independently transfer execution ownership." : ""}`;
 const MANAGED_LEAD_GUIDANCE = `Managed Lead identity is permanent for this exact Pi session. Only a current exact work assignment permits execution of that assignment; unavailable or retired assignment state does not grant ordinary Lead execution authority. Exactly owned Agent recovery remains separate. Use native Pi /fork or /clone for independent ordinary continuation; this does not create a separate Git checkout or fresh process configuration.
 For a verified managed project assignment, assignment required evidence is automatically inherited by newly accepted descendant Agent assignments; sibling Lead assignments do not automatically inherit it.
 A Lead's delegation task and ordinary files are recipient-specific; they do not create assignment requirements.
@@ -651,6 +659,142 @@ export function registerExtensionForTest(
 export default function (pi: ExtensionAPI): void {
   registerExtensionImpl(pi);
 }
+
+type MenuItem = SelectItem & { help?: string; searchText?: string };
+const selectMenu = async (
+  ctx: ExtensionContext,
+  title: string,
+  items: readonly MenuItem[],
+  selectedValue?: string,
+): Promise<string | undefined> => {
+  if (ctx.mode !== "tui") {
+    const options = items.map((item) =>
+      item.description ? `${item.label}  ${item.description}` : item.label,
+    );
+    const selected = await ctx.ui.select(title, options);
+    const index = selected === undefined ? -1 : options.indexOf(selected);
+    return index >= 0 ? items[index]?.value : undefined;
+  }
+  return (await ctx.ui.custom(
+    (tui: any, theme: any, keybindings: any, done: (value: unknown) => void) => {
+      const input = new Input();
+      const listContainer = new Container();
+      const maxHelpCharacters = 280;
+      const helpArea = items.some((item) => collapseDisplayText(item.help, maxHelpCharacters))
+        ? new Container()
+        : undefined;
+      const helpText = new TuiText("", 1, 0);
+      const emptyHelp = new Spacer(1);
+      const updateHelp = (item: SelectItem | null): void => {
+        if (!helpArea) return;
+        const help = collapseDisplayText((item as MenuItem | null)?.help, maxHelpCharacters);
+        helpArea.clear();
+        if (help) {
+          helpText.setText(theme.fg("dim", help));
+          helpArea.addChild(helpText);
+        } else {
+          helpArea.addChild(emptyHelp);
+        }
+      };
+      const maxPrimaryColumnWidth = Math.max(
+        12,
+        ...items.map((item) => visibleWidth(item.label) + 2),
+      );
+      let filtered: MenuItem[] = [...items];
+      let list: SelectList | undefined;
+      let previousQuery = input.getValue();
+      const rebuildList = (): void => {
+        const query = input.getValue();
+        filtered = query.trim()
+          ? fuzzyFilter([...items], query, (item) =>
+              [item.label, item.description, item.searchText].filter(Boolean).join(" "),
+            )
+          : [...items];
+        listContainer.clear();
+        if (!filtered.length) {
+          list = undefined;
+          listContainer.addChild(new TuiText(theme.fg("muted", "No matching options"), 1, 0));
+          updateHelp(null);
+          return;
+        }
+        list = new SelectList(filtered, 8, getSelectListTheme(), {
+          minPrimaryColumnWidth: 12,
+          maxPrimaryColumnWidth,
+        });
+        const index = query.trim() ? 0 : filtered.findIndex((item) => item.value === selectedValue);
+        list.setSelectedIndex(index >= 0 ? index : 0);
+        list.onSelect = (item) => done(item.value);
+        list.onCancel = () => done(undefined);
+        list.onSelectionChange = updateHelp;
+        listContainer.addChild(list);
+        updateHelp(list.getSelectedItem());
+      };
+      input.onSubmit = () => {
+        const selected = list?.getSelectedItem();
+        if (selected) done(selected.value);
+      };
+      input.onEscape = () => done(undefined);
+      rebuildList();
+      const body = new Container();
+      body.addChild(input);
+      body.addChild(new Spacer(1));
+      body.addChild(listContainer);
+      const container = new Container();
+      populateMenuFrame(
+        container,
+        theme,
+        title,
+        body,
+        "Type to filter · ↑↓ navigate · Enter select · Esc back",
+        helpArea,
+      );
+      return {
+        get focused() {
+          return input.focused;
+        },
+        set focused(value: boolean) {
+          input.focused = value;
+        },
+        render: (width: number) => container.render(width),
+        invalidate: () => container.invalidate(),
+        handleInput: (data: string) => {
+          if (
+            keybindings.matches(data, "tui.select.up") ||
+            keybindings.matches(data, "tui.select.down")
+          ) {
+            const selected = list?.getSelectedItem();
+            if (selected && list) {
+              const index = filtered.findIndex((item) => item.value === selected.value);
+              const next = keybindings.matches(data, "tui.select.up")
+                ? index <= 0
+                  ? filtered.length - 1
+                  : index - 1
+                : index < 0 || index === filtered.length - 1
+                  ? 0
+                  : index + 1;
+              list.setSelectedIndex(next);
+              updateHelp(list.getSelectedItem());
+            }
+          } else if (keybindings.matches(data, "tui.select.confirm")) {
+            const selected = list?.getSelectedItem();
+            if (selected) done(selected.value);
+          } else if (keybindings.matches(data, "tui.select.cancel")) {
+            done(undefined);
+          } else {
+            input.handleInput(data);
+            const query = input.getValue();
+            if (query !== previousQuery) {
+              previousQuery = query;
+              rebuildList();
+            }
+          }
+          tui.requestRender();
+        },
+      };
+    },
+    { blocked: { kind: "question", message: title } },
+  )) as string | undefined;
+};
 
 function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignmentLockHooks): void {
   const registerNoArgs = (
@@ -1024,15 +1168,40 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     });
     let owner: CoreA3Binding | undefined;
     let profile: AgentDefinition | undefined;
-    let policy: RootDelegationPolicy = new Set();
-    let roster: string | undefined;
+    let leadContext: ExtensionContext | undefined;
+    let roster: Record<string, unknown>[] | undefined;
+    const tools = createLeadToolState(() => pi.getAllTools(), [], ["delegate_agent"]);
+    const currentPolicy = (): RootDelegationPolicy => {
+      if (
+        owner &&
+        profile &&
+        leadContext &&
+        owner.session.id === leadContext.sessionManager.getSessionId()
+      ) {
+        try {
+          return leadProfileDelegationPolicy(leadContext, profile);
+        } catch {
+          // Discovery is an authorization prerequisite, separate from the profile's tool policy.
+        }
+      }
+      return new Set();
+    };
+    const projectTools = (policy: RootDelegationPolicy) =>
+      profile
+        ? restrictLeadAgentTools(
+            tools.projectLeadTools(tools.getLeadTools() ?? [], profile),
+            policy,
+            false,
+          )
+        : [];
     let releaseSession: (() => void) | undefined;
+    const status = createAgentStatusRuntime();
     const controller = createAgentController(pi, {
       ...controllerServices,
       build: HERDSMAN_BUILD,
       scope: { kind: "root" },
       coreA3Owner: () => owner,
-      rootDelegationPolicy: () => policy,
+      rootDelegationPolicy: currentPolicy,
       rootDelegationGeneration: () => {
         if (!owner) throw new Error("Core A3 Lead is not initialized");
         return {
@@ -1045,10 +1214,62 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         };
       },
       workspaceId: () => (owner ? coreA3Workspace(owner) : ""),
-      onChanged: () => {},
+      onChanged: status.requestRefresh,
       onWorkChanged: () => {},
     });
+
     controller.registerTools();
+    const settings = {
+      selectMenu,
+      readConfig,
+      validStatusWidgetMaxRows,
+      validMaxAgentDepth,
+      input: (ctx: ExtensionCommandContext, label: string) => ctx.ui.input(label),
+      updateConfig: (key: "statusWidgetMaxRows" | "maxAgentDepth", value: number | undefined) => {
+        updateConfig(key, value);
+        if (key === "statusWidgetMaxRows")
+          status.setStatusWidgetMaxRows(value ?? DEFAULT_STATUS_WIDGET_MAX_ROWS);
+      },
+    };
+    registerNoArgs(
+      "herdsman",
+      "Open Pi Herdsman",
+      (ctx) =>
+        runHerdsmanAction(ctx, () => {
+          if (owner?.session.id !== ctx.sessionManager.getSessionId())
+            throw new Error("Core A3 requires a verified ordinary Lead session");
+          return openHerdsmanMenu(
+            ctx,
+            { selectMenu, build: HERDSMAN_BUILD },
+            {
+              settings: () =>
+                openLeadSettingsMenu(
+                  ctx,
+                  selectMenu,
+                  (category) =>
+                    editLeadDisplaySetting(
+                      ctx,
+                      settings,
+                      category === "interface" ? "statusWidgetMaxRows" : "maxAgentDepth",
+                    ),
+                  ["interface", "delegation"],
+                ),
+            },
+          );
+        }),
+      true,
+    );
+    registerNoArgs(
+      "herdsman-placement",
+      "Explain agent terminal placement availability",
+      (ctx) => {
+        ctx.ui.notify(
+          "Exact agent terminal placement is unavailable in this Herdr App integration. App's default layout is used; the placement preference was not changed.",
+          "info",
+        );
+      },
+      true,
+    );
     pi.on("session_start", async (event, ctx) => {
       if (event.reason !== "startup") return;
       try {
@@ -1068,40 +1289,91 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         )
           throw new Error("Core A3 requires a fresh ordinary Flexible Lead session");
         profile = resolveLeadProfile(ctx, FLEXIBLE_LEAD_DEFINITION_NAME, resolveDefinition, false);
-        const { definitions } = await contextAgentDefinitions(ctx);
-        validateRoleAgentDefinitionReferences(profile, definitions);
-        const agents = profile.frontmatter.agents;
-        policy = agents === undefined ? "all" : new Set(agents);
-        roster = leadDefinitionRoster(
-          visibleAgentCapabilities(definitions, { kind: "root" }, policy),
-          false,
+        const reportDefinitionError = (error: unknown) =>
+          appendDurableError(pi, ctx, "pi_herdsman_definition_error", error);
+        const definitions = await discoverLeadStartupDefinitions(
+          ctx,
+          contextAgentDefinitions,
+          reportDefinitionError,
         );
+        if (ctx.sessionManager.getSessionId() !== binding.session.id)
+          throw new Error("Core A3 Lead session changed during startup");
+        let policy: RootDelegationPolicy = new Set();
+        if (definitions) {
+          try {
+            policy = leadProfileDelegationPolicy(ctx, profile, definitions);
+            roster = visibleAgentCapabilities(definitions, { kind: "root" }, policy);
+          } catch (error) {
+            policy = new Set();
+            reportDefinitionError(error);
+          }
+        }
+        tools.setLeadTools(pi.getActiveTools());
         // The controlled Core lane owns the fresh profile and exact session paths.
         owner = binding;
+        leadContext = ctx;
         controller.beginSession();
         controller.sessionStart();
-        ctx.ui.notify("Core A3 ordinary Flexible Lead binding verified.", "info");
+        pi.setActiveTools(projectTools(policy));
       } catch (error) {
+        owner = undefined;
+        leadContext = undefined;
+        controller.abortSession();
         releaseSession?.();
         releaseSession = undefined;
         ctx.ui.notify(String(error), "error");
+        return;
+      }
+      ctx.ui.notify("Core A3 ordinary Flexible Lead binding verified.", "info");
+      try {
+        status.start(ctx);
+      } catch (error) {
+        ctx.ui.notify("Core A3 status unavailable: " + String(error), "warning");
       }
     });
     pi.on("before_agent_start", (event, ctx) => {
-      if (!profile || !roster || owner?.session.id !== ctx.sessionManager.getSessionId()) return;
-      const sections = event.systemPromptOptions.sections;
-      sections.pi_herdsman_lead_execution = profile.body;
-      sections.agent_definitions = roster;
+      if (!profile || owner?.session.id !== ctx.sessionManager.getSessionId()) return;
+      applyLeadPrompt(event, profile.body, roster, false);
+      event.systemPromptOptions.sections.pi_herdsman_role = withRuntimeIdentity(
+        ordinaryLeadCharter(false),
+      );
+    });
+    pi.on("tool_call", (event) => {
+      if (event.toolName !== "delegate_agent") return;
+      try {
+        if (projectTools(currentPolicy()).includes(event.toolName)) return;
+      } catch {
+        // Profile authorization failed; the controller also verifies policy at dispatch.
+      }
+      return { block: true, reason: "Tool is unavailable in the active Lead profile." };
     });
     // Navigation and reloading into a new authority generation are outside A3.
     pi.on("session_before_switch", () => ({ cancel: true }));
     pi.on("session_before_fork", () => ({ cancel: true }));
     pi.on("session_shutdown", () => {
       owner = undefined;
+      leadContext = undefined;
       controller.abortSession();
       controller.shutdown();
       releaseSession?.();
       releaseSession = undefined;
+      status.clear();
+    });
+    const ownToolsSnapshot = () => ({ ownTools: pi.getActiveTools() });
+    status.configure({
+      preserveUnavailableWithPending: true,
+      pendingStartEntries: controller.pendingStartEntries,
+      hasPendingStart: controller.hasPendingStart,
+      clearPendingStart: controller.clearPendingStart,
+      runtimeForLabel: controller.runtimeForLabel,
+      ownToolsSnapshot,
+      getLocalActivity: observeLocalHeaderActivity(pi, status.invalidateWidget),
+      loadSnapshot: async (ctx) => ({
+        ...(await controller.observeFreshAgentStatus(ctx)),
+        ...ownToolsSnapshot(),
+        breadcrumb: rootStatusBreadcrumb("lead"),
+        execution: { kind: "ordinary", mode: "flexible" },
+      }),
     });
     return;
   }
@@ -1351,7 +1623,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       return `${MANAGER_ROLE_CONTRACT}\n\n${leadRuntimes.supervisoryProfileBody(ctx, "manager")}`;
     const kind = leadRuntimes.sessionKindForPrompt(ctx);
     if (kind === "ordinary")
-      return `${ORDINARY_LEAD_CHARTER}${
+      return `${ordinaryLeadCharter(true)}${
         leadRuntimes.leadExecutionPresentation().nativeOnly
           ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
           : ""
@@ -1672,143 +1944,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           ];
     let ownTools: string[] | undefined;
     const ownToolsSnapshot = (): { ownTools?: string[] } => (ownTools ? { ownTools } : {});
-    type MenuItem = SelectItem & { help?: string; searchText?: string };
-    const selectMenu = async (
-      ctx: ExtensionContext,
-      title: string,
-      items: readonly MenuItem[],
-      selectedValue?: string,
-    ): Promise<string | undefined> => {
-      if (ctx.mode !== "tui") {
-        const options = items.map((item) =>
-          item.description ? `${item.label}  ${item.description}` : item.label,
-        );
-        const selected = await ctx.ui.select(title, options);
-        const index = selected === undefined ? -1 : options.indexOf(selected);
-        return index >= 0 ? items[index]?.value : undefined;
-      }
-      return (await ctx.ui.custom(
-        (tui: any, theme: any, keybindings: any, done: (value: unknown) => void) => {
-          const input = new Input();
-          const listContainer = new Container();
-          const maxHelpCharacters = 280;
-          const helpArea = items.some((item) => collapseDisplayText(item.help, maxHelpCharacters))
-            ? new Container()
-            : undefined;
-          const helpText = new TuiText("", 1, 0);
-          const emptyHelp = new Spacer(1);
-          const updateHelp = (item: SelectItem | null): void => {
-            if (!helpArea) return;
-            const help = collapseDisplayText((item as MenuItem | null)?.help, maxHelpCharacters);
-            helpArea.clear();
-            if (help) {
-              helpText.setText(theme.fg("dim", help));
-              helpArea.addChild(helpText);
-            } else {
-              helpArea.addChild(emptyHelp);
-            }
-          };
-          const maxPrimaryColumnWidth = Math.max(
-            12,
-            ...items.map((item) => visibleWidth(item.label) + 2),
-          );
-          let filtered: MenuItem[] = [...items];
-          let list: SelectList | undefined;
-          let previousQuery = input.getValue();
-          const rebuildList = (): void => {
-            const query = input.getValue();
-            filtered = query.trim()
-              ? fuzzyFilter([...items], query, (item) =>
-                  [item.label, item.description, item.searchText].filter(Boolean).join(" "),
-                )
-              : [...items];
-            listContainer.clear();
-            if (!filtered.length) {
-              list = undefined;
-              listContainer.addChild(new TuiText(theme.fg("muted", "No matching options"), 1, 0));
-              updateHelp(null);
-              return;
-            }
-            list = new SelectList(filtered, 8, getSelectListTheme(), {
-              minPrimaryColumnWidth: 12,
-              maxPrimaryColumnWidth,
-            });
-            const index = query.trim()
-              ? 0
-              : filtered.findIndex((item) => item.value === selectedValue);
-            list.setSelectedIndex(index >= 0 ? index : 0);
-            list.onSelect = (item) => done(item.value);
-            list.onCancel = () => done(undefined);
-            list.onSelectionChange = updateHelp;
-            listContainer.addChild(list);
-            updateHelp(list.getSelectedItem());
-          };
-          input.onSubmit = () => {
-            const selected = list?.getSelectedItem();
-            if (selected) done(selected.value);
-          };
-          input.onEscape = () => done(undefined);
-          rebuildList();
-          const body = new Container();
-          body.addChild(input);
-          body.addChild(new Spacer(1));
-          body.addChild(listContainer);
-          const container = new Container();
-          populateMenuFrame(
-            container,
-            theme,
-            title,
-            body,
-            "Type to filter · ↑↓ navigate · Enter select · Esc back",
-            helpArea,
-          );
-          return {
-            get focused() {
-              return input.focused;
-            },
-            set focused(value: boolean) {
-              input.focused = value;
-            },
-            render: (width: number) => container.render(width),
-            invalidate: () => container.invalidate(),
-            handleInput: (data: string) => {
-              if (
-                keybindings.matches(data, "tui.select.up") ||
-                keybindings.matches(data, "tui.select.down")
-              ) {
-                const selected = list?.getSelectedItem();
-                if (selected && list) {
-                  const index = filtered.findIndex((item) => item.value === selected.value);
-                  const next = keybindings.matches(data, "tui.select.up")
-                    ? index <= 0
-                      ? filtered.length - 1
-                      : index - 1
-                    : index < 0 || index === filtered.length - 1
-                      ? 0
-                      : index + 1;
-                  list.setSelectedIndex(next);
-                  updateHelp(list.getSelectedItem());
-                }
-              } else if (keybindings.matches(data, "tui.select.confirm")) {
-                const selected = list?.getSelectedItem();
-                if (selected) done(selected.value);
-              } else if (keybindings.matches(data, "tui.select.cancel")) {
-                done(undefined);
-              } else {
-                input.handleInput(data);
-                const query = input.getValue();
-                if (query !== previousQuery) {
-                  previousQuery = query;
-                  rebuildList();
-                }
-              }
-              tui.requestRender();
-            },
-          };
-        },
-        { blocked: { kind: "question", message: title } },
-      )) as string | undefined;
-    };
+
     const presentStopSummary = (summary: string): void => {
       pi.sendMessage(
         {

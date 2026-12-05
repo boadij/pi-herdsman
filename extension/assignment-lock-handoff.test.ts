@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import type { RequestRecord } from "./mailbox.ts";
+import type { AgentControllerOptions } from "./agent-controller.ts";
+import type { CoreA3Binding } from "./core-a3.ts";
 
 const realLock = await import("./lock.ts");
 const realMailbox = await import("./mailbox.ts");
@@ -68,6 +70,7 @@ mock.module("./mailbox.ts", {
 
 const realCore = await import("./core-a3.ts");
 let coreSession: { id: string; path: string } | undefined;
+let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
 let coreUncertain: { sessionDir: string; attempts: number; retained: string[] } | undefined;
 mock.module("./core-a3.ts", {
   namedExports: {
@@ -137,6 +140,11 @@ mock.module("./core-a3.ts", {
         "Core A3 launch outcome unverified; preserve reservation and do not retry",
       );
     },
+    async observeCoreA3Agent(_owner: CoreA3Binding, target: { address: string }) {
+      const state = nativeStatus?.get(target.address);
+      if (!state) throw new Error("native status unavailable");
+      return state;
+    },
     async observeCoreA3Session() {
       assert.ok(coreSession, "unexpected Core observation");
       return { session: coreSession, server: { id: "scratch" }, process: { address: "t1" } };
@@ -197,6 +205,299 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
     await lead.events.get("session_shutdown")![0]!({}, ctx);
   }
   assert.equal(support.realFs.existsSync(lock), false);
+});
+
+test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {
+  support.setLeadEnvironment();
+  const previous = process.env.PI_HERDSMAN_CORE_A3;
+  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  const context = support.fakeContext();
+  const ctx = { ...context, mode: "rpc" as const, hasUI: true };
+  const sessionPath = join(support.testTmpRoot, "menu-lead.jsonl");
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
+  const { readConfig, updateConfig } = await import("./config.ts");
+  const originalDepth = readConfig().maxAgentDepth;
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => notices.push(message);
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }, { name: "read" }],
+    activeTools: ["read"],
+    exec: async () => assert.fail("Core presentation must not call legacy Herdr"),
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
+    else process.env.PI_HERDSMAN_CORE_A3 = previous;
+    coreSession = undefined;
+    updateConfig("maxAgentDepth", originalDepth);
+  });
+  await lead.commandOptions.get("herdsman").handler("", ctx);
+  assert.match(notices.at(-1)!, /requires a verified ordinary Lead/);
+  ctx.ui.setWidget = (key, content) => {
+    assert.equal(key, "pi-herdsman");
+    assert.equal(typeof content, "function");
+    throw new Error("widget factory unavailable");
+  };
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, { ...ctx, mode: "tui" });
+  assert.match(notices.at(-1)!, /status unavailable.*widget factory unavailable/);
+  assert.ok(notices.some((notice) => notice.includes("binding verified")));
+  assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(sessionPath)));
+  assert.deepEqual(lead.pi.getActiveTools(), ["read", "delegate_agent"]);
+  assert.deepEqual(lead.commands, ["herdsman", "herdsman-placement"]);
+  const screens: string[] = [];
+  ctx.ui.select = async (title, items) => {
+    screens.push(title);
+    if (screens.length === 1) {
+      assert.deepEqual(items, ["Settings"]);
+      return "Settings";
+    }
+    if (screens.length === 2) {
+      assert.deepEqual(items, ["Interface", "Delegation options"]);
+      return "Delegation options";
+    }
+    if (screens.length === 3) return items.find((item) => item.startsWith("4 levels"));
+    return undefined;
+  };
+  await lead.commandOptions.get("herdsman").handler("", ctx);
+  assert.deepEqual(screens.slice(1, 3), ["Settings", "Agent nesting limit"]);
+  assert.equal(readConfig().maxAgentDepth, 4);
+  const placement = readConfig().spawnPlacement;
+  await lead.commandOptions.get("herdsman-placement").handler("", ctx);
+  assert.match(notices.at(-1)!, /Exact agent terminal placement is unavailable/);
+  assert.equal(readConfig().spawnPlacement, placement);
+});
+
+test("Core status keeps an exact nested completed or unknown child below its working parent", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
+  const { StatusWidget } = await import("./presentation.ts");
+  const ctx = support.fakeContext();
+  const rootSessionId = ctx.sessionManager.getSessionId();
+  const workspaceId = "core-status-test";
+  const requestId = support.REQUEST_ID;
+  const build = support.HERDSMAN_BUILD;
+  const owner = { session: { id: rootSessionId } } as CoreA3Binding;
+  nativeStatus = new Map([
+    ["t31", "live"],
+    ["t32", "exited"],
+  ]);
+  const paths: string[] = [];
+  const sessionDir = support.realFs.realpathSync(support.testTmpRoot);
+  const parentFile = join(sessionDir, support.PARENT_SESSION_ID + ".jsonl");
+  const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
+  const controller = createAgentController(
+    support.fakePi().pi as never,
+    {
+      build,
+      coreA3Owner: () => owner,
+      scope: { kind: "root" },
+      workspaceId: () => workspaceId,
+      registerRecipientFanIn: false,
+    } as AgentControllerOptions,
+  );
+  const widget = new StatusWidget();
+  t.after(() => {
+    widget.dispose();
+    controller.shutdown();
+    nativeStatus = undefined;
+    for (const path of paths) support.realFs.rmSync(path, { recursive: true });
+    support.realFs.rmSync(parentFile, { force: true });
+  });
+  const states = [
+    {
+      ownerSessionId: rootSessionId,
+      piSessionId: support.PARENT_SESSION_ID,
+      paneId: "t31",
+      agentLabel: "widget-parent",
+      activeRequestId: requestId,
+    },
+    {
+      ownerSessionId: support.PARENT_SESSION_ID,
+      piSessionId: support.CHILD_SESSION_ID,
+      paneId: "t32",
+      agentLabel: "widget-leaf",
+      completedRequestId: requestId,
+    },
+  ];
+  for (const identity of states) {
+    const path = realMailbox.agentMailboxPath(workspaceId, identity.agentLabel);
+    paths.push(path);
+    const now = Date.now();
+    const launch = {
+      workspaceId,
+      build,
+      runId: identity.piSessionId,
+      version: 5 as const,
+      ownerSessionId: identity.ownerSessionId,
+      agentLabel: identity.agentLabel,
+      paneId: identity.paneId,
+    };
+    realMailbox.writeAgentState(path, {
+      ...launch,
+      ...identity,
+      rootSessionId,
+      cwd: ctx.cwd,
+      piSessionFile: join(sessionDir, identity.piSessionId + ".jsonl"),
+      agentDefinition: "scout",
+      updatedAt: now,
+      lastAck: { requestId, accepted: true, acknowledgedAt: now },
+    });
+    realMailbox.writeAgentStartupOutcome(path, { ...launch, status: "ready", coreA3: {} });
+  }
+  const leaf = states[1]!;
+  const receipt = {
+    type: "custom_message",
+    customType: "pi-herdsman-agent-result",
+    details: {
+      runId: leaf.piSessionId,
+      requestId,
+      ownerSessionId: leaf.ownerSessionId,
+      workspaceId,
+      agentLabel: leaf.agentLabel,
+      paneId: leaf.paneId,
+      cwd: ctx.cwd,
+      piSessionId: leaf.piSessionId,
+      piSessionFile: join(sessionDir, leaf.piSessionId + ".jsonl"),
+      status: "completed",
+    },
+  };
+  const settlement = {
+    type: "custom",
+    customType: "pi_herdsman_core_a3_settled",
+    data: { runId: leaf.piSessionId, requestId, address: leaf.paneId },
+  };
+  for (const [entries, expected] of [
+    [[], "settling"],
+    [[receipt], "settling"],
+    [[settlement], "settling"],
+    [
+      [{ ...receipt, details: { ...receipt.details, ownerSessionId: rootSessionId } }, settlement],
+      "settling",
+    ],
+    [[receipt, { ...settlement, data: { ...settlement.data, address: "t99" } }], "settling"],
+    [[receipt, settlement], "done"],
+  ] as const) {
+    support.realFs.writeFileSync(
+      parentFile,
+      [
+        {
+          type: "session",
+          version: CURRENT_SESSION_VERSION,
+          id: support.PARENT_SESSION_ID,
+          cwd: ctx.cwd,
+        },
+        ...entries,
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n",
+    );
+    assert.equal((await controller.observeFreshAgentStatus(ctx)).agents[1]?.state, expected);
+  }
+  const snapshot = await controller.observeFreshAgentStatus(ctx);
+  assert.deepEqual(
+    snapshot.agents.map(({ label, state, parentLabel }) => [label, state, parentLabel]),
+    [
+      ["widget-parent", "working", undefined],
+      ["widget-leaf", "done", "widget-parent"],
+    ],
+  );
+  widget.setSnapshot(snapshot);
+  assert.equal(widget.render(40)[2], "   └─ ○ scout  widget-leaf");
+  assert.match(widget.render(16)[2]!, /^   └─ ○ scout/u);
+  nativeStatus = new Map([["t31", "live"]]);
+  const uncertain = await controller.observeFreshAgentStatus(ctx);
+  assert.equal(uncertain.agents[1]?.state, "unknown");
+  assert.equal(uncertain.agents[1]?.parentLabel, "widget-parent");
+});
+
+test("Core pending rows preserve unavailable inventory without changing the legacy widget", async () => {
+  const { createAgentStatusRuntime } = await import("./agent-controller.ts");
+  for (const preserveUnavailableWithPending of [false, true]) {
+    const runtime = createAgentStatusRuntime();
+    const snapshot = { agents: [], stale: false, unavailable: true };
+    runtime.configure({
+      preserveUnavailableWithPending,
+      loadSnapshot: async () => snapshot,
+      pendingStartEntries: () => [
+        { label: "pending", definition: "scout", runId: "run", startedAt: Date.now() },
+      ],
+      hasPendingStart: () => true,
+      clearPendingStart: () => false,
+      runtimeForLabel: () => undefined,
+      ownToolsSnapshot: () => ({}),
+    });
+    const ctx = { ...support.fakeContext(), hasUI: true };
+    let rows: readonly string[] = [];
+    ctx.ui.setWidget = (_key, factory) => {
+      if (typeof factory === "function")
+        rows = factory({ requestRender() {} } as never, ctx.ui.theme).render(60);
+    };
+    try {
+      runtime.setSnapshot(snapshot);
+      runtime.start(ctx);
+      assert.equal(rows[0]?.includes("unavailable"), preserveUnavailableWithPending);
+      assert.match(rows[1]!, /pending/);
+    } finally {
+      runtime.shutdown();
+    }
+  }
+});
+
+test("Core keeps valid Flexible tool restrictions when Agent discovery fails", async (t) => {
+  support.setLeadEnvironment();
+  const previous = process.env.PI_HERDSMAN_CORE_A3;
+  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  const cwd = support.realFs.mkdtempSync(join(support.testTmpRoot, "restricted-core-"));
+  const entries: unknown[] = [];
+  const ctx = { ...support.fakeContext(entries), cwd };
+  const path = join(cwd, "lead.jsonl");
+  coreSession = { id: ctx.sessionManager.getSessionId(), path };
+  const profiles = join(cwd, ".pi", "coordinators", "leads");
+  const agents = join(cwd, ".pi", "agents");
+  support.realFs.mkdirSync(profiles, { recursive: true });
+  support.realFs.mkdirSync(agents, { recursive: true });
+  support.realFs.writeFileSync(
+    join(profiles, "flexible-lead.md"),
+    "---\nname: flexible-lead\ntools: [read]\n---\nrestricted Core profile\n",
+  );
+  support.realFs.writeFileSync(join(agents, "invalid.md"), "---\nname: [\n---\n");
+  const lead = support.fakePi({
+    entries,
+    activeTools: ["read", "bash", "delegate_agent"],
+    allTools: ["read", "bash", "delegate_agent"].map((name) => ({ name })),
+    exec: async () => assert.fail("no external command"),
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
+    else process.env.PI_HERDSMAN_CORE_A3 = previous;
+    coreSession = undefined;
+    support.realFs.rmSync(cwd, { recursive: true });
+  });
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+  assert.deepEqual(lead.pi.getActiveTools(), ["read"]);
+  assert.equal(
+    (
+      (await lead.events.get("tool_call")![0]!({ toolName: "delegate_agent" }, ctx)) as {
+        block: boolean;
+      }
+    ).block,
+    true,
+  );
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+  assert.match(
+    event.systemPromptOptions.sections.pi_herdsman_lead_execution!,
+    /restricted Core profile/,
+  );
+  assert.equal(event.systemPromptOptions.sections.agent_definitions, undefined);
+  assert.ok(
+    entries.some(
+      (entry) => (entry as { customType?: string }).customType === "pi_herdsman_definition_error",
+    ),
+  );
 });
 
 test("Core launch refusal leaves no delegation locks, mailbox, evidence or reserved session", async (t) => {

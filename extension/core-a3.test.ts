@@ -39,6 +39,7 @@ const child = { kind: "present", birth: "child-instance", uid: process.getuid?.(
 let instance: CoreA3ProcessObservation = child;
 let peer = `${serverPid}:1`;
 let launchedExecution: typeof execution | undefined;
+let launchedGone = false;
 let details: CoreA3ProcessObservation = { ...child, execution };
 if (darwin) {
   const originalRealpath = fs.realpathSync;
@@ -79,7 +80,9 @@ if (darwin) {
         if (pid === serverPid && detail === "instance")
           return { ...child, birth: "server-instance" };
         if (pid === ownerPid + 1)
-          return { ...child, birth: "launched-instance", execution: launchedExecution };
+          return launchedGone
+            ? { kind: "gone" }
+            : { ...child, birth: "launched-instance", execution: launchedExecution };
         if (pid === ownerPid) return { ...child, birth: "owner-instance", execution };
         assert.equal(pid, process.pid);
         return detail === "instance" ? instance : details;
@@ -92,6 +95,7 @@ const {
   coreA3Settled,
   coreA3StartupProof,
   launchCoreA3,
+  observeCoreA3Agent,
   observeCoreA3Session,
   verifyCoreA3Child,
   verifyCoreA3Live,
@@ -178,10 +182,15 @@ test(
             assert.equal(request.params.cwd, cwd);
             assert.equal(request.params.keep, true);
             assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
-            assert.deepEqual(request.params.labels, {
-              "herdr.space": "scratch",
-              "herdr.tab": "a3-run",
-            });
+            assert.deepEqual(
+              request.params.labels,
+              terminal.labels["herdr.space"]
+                ? {
+                    "herdr.space": "scratch",
+                    "herdr.tab": "a3-run",
+                  }
+                : undefined,
+            );
             assert.deepEqual(request.params.argv.slice(0, 3), [helper, "clean-pi-agent", exe]);
             launchedExecution = { ...execution, argv: request.params.argv.slice(2) };
             launched = { ...terminal, address: "t3", pid: ownerPid + 1, argv: request.params.argv };
@@ -345,12 +354,31 @@ test(
         assert.equal(writes, 0);
         assert.equal((await launch()).process.address, "t3");
         assert.equal(writes, 1);
+        terminal.labels["herdr.space"] = "";
+        const childBinding = await launch();
+        assert.equal(writes, 2, "missing frontend hints must not prevent launch");
+        const childProof = coreA3StartupProof(childBinding);
+        const observation = { address: childBinding.process.address, cwd, session: target };
+        assert.equal(await observeCoreA3Agent(binding, observation, childProof), "live");
+        launched!.created_ms++;
+        await assert.rejects(
+          observeCoreA3Agent(binding, observation, childProof),
+          /generation mismatch/,
+        );
+        launched!.created_ms--;
+        launched!.state = "finished";
+        await assert.rejects(
+          observeCoreA3Agent(binding, observation, childProof),
+          /clean process exit unproven/,
+        );
+        launchedGone = true;
+        assert.equal(await observeCoreA3Agent(binding, observation, childProof), "exited");
         loseLaunchReply = true;
         await assert.rejects(
           launch(),
           /launch outcome unverified; preserve reservation and do not retry/,
         );
-        assert.equal(writes, 2, "lost response must not trigger another dispatch");
+        assert.equal(writes, 3, "lost response must not trigger another dispatch");
       } else {
         await assert.rejects(launch(), /native launch transport unavailable/);
       }

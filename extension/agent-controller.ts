@@ -4,13 +4,14 @@ import {
   coreA3SessionDirectory,
   coreA3Settled,
   launchCoreA3,
+  observeCoreA3Agent,
   observeCoreA3Session,
   verifyCoreA3Live,
   verifyCoreA3Owner,
   verifyCoreA3Startup,
   type CoreA3Binding,
 } from "./core-a3.ts";
-import { reserveCoordinatorSession } from "./coordinator-session.ts";
+import { reservePiSession } from "./pi-session.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -29,7 +30,7 @@ import {
   truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { contentText, getSupportedThinkingLevels, type ThinkingLevel } from "@earendil-works/pi-ai";
-import { accessSync, constants, readdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { unlinkSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -59,6 +60,7 @@ import {
   observeNewAgentStates,
   readAgentState,
   writeAgentState,
+  sameAgentLaunch,
   readRequest,
   removeResult,
   removeAgentMailbox,
@@ -423,6 +425,7 @@ export function createAgentStatusRuntime() {
   let options:
     | {
         loadSnapshot(ctx: ExtensionContext): Promise<StatusSnapshot>;
+        preserveUnavailableWithPending?: boolean;
         pendingStartEntries(): readonly PendingStart[];
         hasPendingStart(label: string): boolean;
         clearPendingStart(label: string, expected: PendingStart): boolean;
@@ -473,6 +476,8 @@ export function createAgentStatusRuntime() {
     const pendingStarts = options?.pendingStartEntries() ?? [];
     if (!pendingStarts.length) return snapshot;
     const agents = snapshot.agents.map((agent) => {
+      const pending = pendingStarts.find(({ label }) => label === agent.label);
+      if (pending?.coreLaunchFailure) return { ...agent, state: "unknown" as const };
       if (agent.state === "settling" && options!.hasPendingStart(agent.label))
         return { ...agent, state: "starting" as const };
       if (
@@ -482,7 +487,6 @@ export function createAgentStatusRuntime() {
         snapshot.unavailable
       )
         return agent;
-      const pending = pendingStarts.find(({ label }) => label === agent.label);
       const { runId, activeRequestId } = agent.startupTransition;
       return pending?.runId === runId &&
         (activeRequestId === undefined || activeRequestId === pending.requestId)
@@ -491,23 +495,25 @@ export function createAgentStatusRuntime() {
     });
     const pendingAgents = pendingStarts
       .filter(({ label }) => !snapshot.agents.some((agent) => agent.label === label))
-      .map(({ label, definition, task, startedAt, parentLabel }) => ({
+      .map(({ label, definition, task, startedAt, parentLabel, coreLaunchFailure }) => ({
         label,
         definition,
-        state: "starting" as const,
+        state: coreLaunchFailure ? ("unknown" as const) : ("starting" as const),
         ...(task !== undefined ? { task } : {}),
         startedAt,
         ...(parentLabel ? { parentLabel } : {}),
       }));
     return {
       ...snapshot,
-      unavailable: standalone ? false : snapshot.unavailable,
+      unavailable:
+        snapshot.unavailable && (!standalone || !!options?.preserveUnavailableWithPending),
       agents: [...agents, ...pendingAgents],
     };
   };
   const reconcilePendingStarts = (snapshot: StatusSnapshot): void => {
     if (!options) return;
     for (const pending of options.pendingStartEntries()) {
+      if (pending.coreLaunchFailure) continue;
       const { label } = pending;
       const agent = snapshot.agents.find((item) => item.label === label);
       const runtime = options.runtimeForLabel(label);
@@ -1932,18 +1938,18 @@ export function managedAgentPresence(
   };
 }
 
-export function visibleAgentSnapshots(
-  snapshot: { agents: readonly ManagedAgentSnapshot[] },
+export function visibleAgentSnapshots<T extends { state: ManagedAgentState }>(
+  snapshot: { agents: readonly T[] },
   scope: ControllerScope | undefined,
   ownerSessionId: string,
-): VisibleManagedAgentSnapshot[] {
+): (T & { parentLabel?: string })[] {
   const agents = snapshot.agents;
   if (!scope) return [...agents];
   const direct = agents.filter(({ state }) => state.ownerSessionId === ownerSessionId);
   if (scope.kind === "managed-agent") return direct;
-  const visible: VisibleManagedAgentSnapshot[] = [...direct];
-  const byIdentity = new Map<string, ManagedAgentSnapshot[]>();
-  const childrenByOwner = new Map<string, ManagedAgentSnapshot[]>();
+  const visible: (T & { parentLabel?: string })[] = [...direct];
+  const byIdentity = new Map<string, T[]>();
+  const childrenByOwner = new Map<string, T[]>();
   for (const agent of agents) {
     const identity = durableIdentityKey(agent.state);
     const owner = `${agent.state.workspaceId}\0${agent.state.ownerSessionId}`;
@@ -1954,7 +1960,7 @@ export function visibleAgentSnapshots(
     children.push(agent);
     childrenByOwner.set(owner, children);
   }
-  const seen = new Set<ManagedAgentSnapshot>(direct);
+  const seen = new Set(direct);
   for (let index = 0; index < visible.length; index++) {
     const parent = visible[index]!;
     const identity = durableIdentityKey(parent.state);
@@ -3496,7 +3502,7 @@ export function validateAssignmentRequest(params: Params): void {
 export type Runtime = {
   coreExecution?: { binding: CoreA3Binding; settlementDeadline?: number; settled?: true };
   label: string;
-  herdrAgent: string;
+  herdrAgent?: string;
   workspaceId: string;
   paneId: string;
   cwd: string;
@@ -3645,7 +3651,7 @@ export function validateIdentity(
     for (const [field, expected, actual] of liveValues)
       if (expected !== actual) liveDifferences.push([field, expected, actual]);
     if (!sameCwd(agent.cwd, runtime.cwd)) liveDifferences.push(["cwd", agent.cwd, runtime.cwd]);
-    if (!herdrAliasMatchesIfReported(agent, runtime.herdrAgent))
+    if (!runtime.herdrAgent || !herdrAliasMatchesIfReported(agent, runtime.herdrAgent))
       liveDifferences.push(["herdrAlias", agent, runtime.herdrAgent]);
     const liveExpectedSession = expectedSession(runtime.piSessionId, runtime.piSessionFile);
     if (
@@ -4559,13 +4565,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     verifyCoreA3Owner(owner, await observeCoreA3Session(ctx, true));
     const startup = readAgentStartupOutcome(runtime.mailboxPath);
     if (
-      !startup ||
-      startup.status !== "ready" ||
-      startup.runId !== runtime.runId ||
-      startup.ownerSessionId !== runtime.ownerSessionId ||
-      startup.workspaceId !== runtime.workspaceId ||
-      startup.agentLabel !== runtime.label ||
-      startup.paneId !== runtime.paneId
+      startup?.status !== "ready" ||
+      !sameAgentLaunch(startup, { ...runtime, agentLabel: runtime.label })
     )
       fail("target_not_found", "Core A3 binding refused: startup envelope changed", "integration");
     requireCompatibleBuild(options.build, startup.build, "integration", "Core A3 managed startup");
@@ -4939,7 +4940,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         );
       }
       agent = payload.agent;
-      if (!herdrAliasMatchesIfReported(agent, runtime.herdrAgent))
+      if (!runtime.herdrAgent || !herdrAliasMatchesIfReported(agent, runtime.herdrAgent))
         fail("target_not_found", "live Herdr agent alias mismatch", "integration");
       if (
         (typeof agent.pane_id === "string" && agent.pane_id !== runtime.paneId) ||
@@ -5066,13 +5067,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       agentDefinition: stateAgentDefinition(state),
     };
     validateIdentity(runtime, state, agent);
-    await stopHerdrAgentPreservingPane(pi, context, runtime.herdrAgent, {
+    const expectedAlias = herdrAgentAlias(state.workspaceId, state.agentLabel, state.runId);
+    await stopHerdrAgentPreservingPane(pi, context, expectedAlias, {
       paneId: runtime.paneId,
       workspaceId: runtime.workspaceId,
       cwd: runtime.cwd,
       session: expectedSession(runtime.piSessionId, runtime.piSessionFile),
     });
-    const expectedAlias = herdrAgentAlias(state.workspaceId, state.agentLabel, state.runId);
     const after = await listHerdrAgents(pi, context);
     if (
       after.agents.some(
@@ -6667,7 +6668,20 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     ownerMessageWatchers.set(runtime.mailboxPath, stop);
     check();
   };
-  const resultIdentity = (runtime: Runtime, requestId: string) => ({
+  const resultIdentity = (
+    runtime: Pick<
+      Runtime,
+      | "runId"
+      | "ownerSessionId"
+      | "workspaceId"
+      | "label"
+      | "paneId"
+      | "cwd"
+      | "piSessionId"
+      | "piSessionFile"
+    >,
+    requestId: string,
+  ) => ({
     runId: runtime.runId,
     requestId,
     ownerSessionId: runtime.ownerSessionId,
@@ -7354,6 +7368,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           address: runtime.paneId,
         });
         execution.settled = true;
+        options.onChanged();
       }
       return true;
     }
@@ -9158,7 +9173,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           };
           if (coreOwner) {
             verifyCoreA3Owner(coreOwner, await observeCoreA3Session(ctx, true));
-            const reservation = reserveCoordinatorSession(agentCwd, coreA3SessionDirectory());
+            const reservation = reservePiSession(agentCwd, coreA3SessionDirectory());
             reservedChildSessionId = reservation.id;
             releaseSessionActivation = claimSessionActivationLock(reservation.path);
             requireCurrentLaunchArtifact(options.build, options.extensionPath, p.action);
@@ -9266,11 +9281,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             );
           }
           if (
-            outcome.runId !== runId ||
-            outcome.ownerSessionId !== owner ||
-            outcome.workspaceId !== workspaceId ||
-            outcome.agentLabel !== label ||
-            outcome.paneId !== startedPane
+            !sameAgentLaunch(outcome, {
+              runId,
+              ownerSessionId: owner,
+              workspaceId,
+              agentLabel: label,
+              paneId: startedPane,
+            })
           )
             fail("target_not_found", "Managed Agent startup identity did not match", p.action);
           requireCompatibleBuild(options.build, outcome.build, p.action, `Agent ${label} startup`);
@@ -9308,7 +9325,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             p.action,
             `Agent ${label} in pane ${startedPane}`,
           );
-          const expectedHerdrAgent = herdrAgentAlias(workspaceId, label, state.runId);
+          const expectedHerdrAgent = coreBinding
+            ? undefined
+            : herdrAgentAlias(workspaceId, label, state.runId);
           let launchIdentity: { terminalId: string; launchShellPid: number } | undefined;
           if (coreBinding) {
             verifyCoreA3Startup(coreBinding, outcome.coreA3);
@@ -9326,7 +9345,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             if (!Number.isInteger(shellPid) || shellPid! <= 0 || !started?.terminalId?.trim())
               fail("target_ambiguous", "Original pane shell is unproven", p.action);
             launchIdentity = { terminalId: started.terminalId, launchShellPid: shellPid! };
-            if (started.herdrAgent !== expectedHerdrAgent)
+            if (!expectedHerdrAgent || started.herdrAgent !== expectedHerdrAgent)
               fail(
                 "target_not_found",
                 "Agent launch returned an unexpected Herdr agent alias",
@@ -9343,7 +9362,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           }
           const runtime: Runtime = {
             label,
-            herdrAgent: expectedHerdrAgent,
+            ...(expectedHerdrAgent && { herdrAgent: expectedHerdrAgent }),
             workspaceId,
             paneId: startedPane,
             ...(coreBinding && { coreExecution: { binding: coreBinding } }),
@@ -9358,14 +9377,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             model: started?.agent?.model ?? null,
             thinking: started?.agent?.thinking ?? null,
           };
-          validateIdentity(runtime, state, {
-            workspace_id: workspaceId,
-            label,
-            pane_id: startedPane,
-            cwd: started?.cwd ?? agentCwd,
-            pi_session_id: state.piSessionId,
-            pi_session_path: state.piSessionFile,
-          });
+          validateIdentity(runtime, state);
           // Herdr chooses the pane only while starting. Re-render now that the
           // authoritative final envelope identity is known.
           const prepareFinalAssignment = () => {
@@ -9722,6 +9734,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           if (coreOwner) {
             pendingStart.coreLaunchFailure =
               coreBinding ?? (error instanceof CoreA3LaunchUnverified ? "unverified" : undefined);
+            options.onChanged();
             fail(
               "internal_failure",
               "Core A3 refused assignment; preserving lane evidence without rollback: " +
@@ -11346,6 +11359,129 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       return snapshotView(context, scope, signal).then((view) =>
         view.visible.map(({ listed }) => listed),
       );
+    },
+    async observeFreshAgentStatus(ctx: ExtensionContext): Promise<StatusSnapshot> {
+      const owner = options.coreA3Owner?.();
+      if (!active || !owner || owner.session.id !== ctx.sessionManager.getSessionId())
+        throw new Error("Fresh Agent owner is unavailable");
+      const root = owner.session.id;
+      const inventory = scanAgentStates();
+      const workspaceId = options.workspaceId();
+      const candidates = inventory.states.filter(
+        ({ path, state }) =>
+          state.workspaceId === workspaceId &&
+          state.rootSessionId === root &&
+          path === agentMailboxPath(state.workspaceId, state.agentLabel),
+      );
+      const visible = visibleAgentSnapshots(
+        {
+          agents: candidates.filter(({ state }) => {
+            const runtime = runtimes.get(state.agentLabel);
+            return !(runtime?.runId === state.runId && runtime.coreExecution?.settled);
+          }),
+        },
+        options.scope,
+        root,
+      );
+      const agents = await Promise.all(
+        visible.map(async ({ state, path, parentLabel }): Promise<StatusAgent> => {
+          let lifecycle: StatusAgent["state"] = "unknown";
+          const runtime = runtimes.get(state.agentLabel);
+          try {
+            const startup = readAgentStartupOutcome(path);
+            if (
+              startup?.status === "ready" &&
+              sameRuntimeBuild(startup.build, options.build) &&
+              !!state.build &&
+              sameRuntimeBuild(startup.build, state.build) &&
+              sameAgentLaunch(startup, state) &&
+              !!state.piSessionFile &&
+              candidates.filter(
+                (candidate) =>
+                  candidate.state.piSessionId === state.piSessionId ||
+                  candidate.state.paneId === state.paneId,
+              ).length === 1
+            ) {
+              const execution = await observeCoreA3Agent(
+                owner,
+                {
+                  address: state.paneId,
+                  cwd: state.cwd,
+                  session: { id: state.piSessionId, path: state.piSessionFile },
+                },
+                startup.coreA3,
+                sessionAbortController?.signal,
+              );
+              if (
+                state.completedRequestId &&
+                state.lastAck?.accepted &&
+                state.lastAck.requestId === state.completedRequestId
+              ) {
+                lifecycle = "settling";
+                if (execution === "exited" && parentLabel) {
+                  const parents = candidates.filter(
+                    ({ state: candidate }) => candidate.piSessionId === state.ownerSessionId,
+                  );
+                  const parent = parents.length === 1 ? parents[0]?.state : undefined;
+                  if (parent?.agentLabel === parentLabel && parent.piSessionFile) {
+                    const entries = readPersistedSessionEntries(
+                      parent,
+                      (file) => readFileSync(file, "utf8"),
+                      (file) => canonicalSessionPath(file) === file && statSync(file).isFile(),
+                    );
+                    const requestId = state.completedRequestId;
+                    const expected = resultIdentity(
+                      { ...state, label: state.agentLabel },
+                      requestId,
+                    );
+                    if (
+                      entries.some((entry, index) => {
+                        if (
+                          entry.type !== "custom" ||
+                          entry.customType !== "pi_herdsman_core_a3_settled"
+                        )
+                          return false;
+                        return (
+                          isDeepStrictEqual(entry.data, {
+                            runId: state.runId,
+                            requestId,
+                            address: state.paneId,
+                          }) && hasDeliveredResult(entries.slice(0, index), expected)
+                        );
+                      })
+                    )
+                      lifecycle = "done";
+                  }
+                }
+              } else if (execution === "live")
+                lifecycle =
+                  state.activeRequestId &&
+                  state.lastAck?.accepted &&
+                  state.lastAck.requestId === state.activeRequestId
+                    ? "working"
+                    : "starting";
+            }
+          } catch {
+            // Durable state is not evidence that the exact execution is live.
+          }
+          return {
+            label: state.agentLabel,
+            definition: stateAgentDefinition(state),
+            state: lifecycle,
+            parentLabel,
+            task: runtime?.task,
+            startedAt: runtime?.startedAt,
+            activeRequestId: lifecycle === "working" ? state.activeRequestId : undefined,
+          };
+        }),
+      );
+      if (
+        !active ||
+        options.coreA3Owner?.() !== owner ||
+        ctx.sessionManager.getSessionId() !== root
+      )
+        throw new Error("Fresh Agent status observation is obsolete");
+      return { agents, stale: false, unavailable: inventory.issues.length > 0 };
     },
     pendingStartEntries: () => [...pendingStarts.values()],
     hasPendingStart: (label: string) => pendingStarts.has(label),

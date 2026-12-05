@@ -207,6 +207,7 @@ export type AgentLifecycleState =
   | "blocked"
   | "settling"
   | "starting"
+  | "done"
   | "unknown"
   | "lost";
 export type LocalHeaderActivity = "working" | "blocked" | "idle" | "unknown";
@@ -822,6 +823,7 @@ export function formatStatusCounts(agents: readonly StatusAgent[]): string {
     blocked: agents.filter((agent) => agent.state === "blocked").length,
     settling: agents.filter((agent) => agent.state === "settling").length,
     starting: agents.filter((agent) => agent.state === "starting").length,
+    done: agents.filter((agent) => agent.state === "done").length,
     unknown: agents.filter((agent) => agent.state === "unknown").length,
     lost: agents.filter((agent) => agent.state === "lost").length,
   };
