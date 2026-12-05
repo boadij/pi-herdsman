@@ -9,10 +9,8 @@ export async function resolveConfiguredSmokeModel(
   execute: (file: string, args: string[], options: { cwd: string }) => Promise<{ stdout: string }>,
 ) {
   try {
-    const { stdout } = await execute("git", ["config", "--get-all", smokeModelKey], { cwd });
-    const line = stdout.replace(/\r?\n$/, "");
-    if (/[\r\n]/.test(line)) throw new Error("configure exactly one pi-herdsman.smoke-model");
-    if (line.trim()) return line.trim();
+    const { stdout } = await execute("git", ["config", "--get", smokeModelKey], { cwd });
+    if (stdout.trim()) return stdout.trim();
   } catch (error) {
     if (!(error && typeof error === "object" && "code" in error && error.code === 1)) throw error;
   }

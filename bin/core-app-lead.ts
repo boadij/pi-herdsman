@@ -188,14 +188,13 @@ async function main() {
       false,
     );
     target = { app, core, client: core };
-    const configured = await resolveConfiguredSmokeModel(
-      join(dirname(extension), ".."),
-      (file, args, options) => exec(file, args, { ...options, timeout: 5000, maxBuffer: 4096 }),
+    const configured = await resolveConfiguredSmokeModel(process.cwd(), (file, args, options) =>
+      exec(file, args, { ...options, timeout: 5000, maxBuffer: 4096 }),
     );
     selected = { pi, helper, extension, ...exactSmokeSelector(configured) };
   } catch {
     console.error(
-      "Core Lead preflight refused: expected no arguments, a trusted local build, the installed App/Core/native Pi, and one exact pi-herdsman.smoke-model (see scripts/core-app-lead.md).",
+      "Core Lead preflight refused: expected no arguments, a trusted local build, the installed App/Core/native Pi, and an exact pi-herdsman.smoke-model (see scripts/core-app-lead.md).",
     );
     process.exitCode = 1;
     return;
