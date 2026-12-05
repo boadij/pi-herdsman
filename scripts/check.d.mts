@@ -1,37 +1,6 @@
-import type {
-  ChildProcess,
-  ExecFileException,
-  ExecFileOptionsWithStringEncoding,
-  StdioOptions,
-} from "node:child_process";
+import type { StdioOptions } from "node:child_process";
 
 export const CHECK_TIMEOUT_MS: 360_000;
-export const WORKER_SNAPSHOT_AT_MS: 335_000;
-export const windowsTestFileClassifierScript: string;
-
-export function windowsTestFile(command: string): string | undefined;
-
-type SnapshotCapture = {
-  promise: Promise<string>;
-  cancelAndWait?: () => boolean | Promise<boolean>;
-};
-
-type WindowsSnapshotCapture = {
-  promise: Promise<string>;
-  cancelAndWait: () => Promise<boolean>;
-};
-
-type SnapshotRunner = (
-  pid: number,
-  signal: AbortSignal,
-) => string | Promise<string> | SnapshotCapture;
-
-type SnapshotExecFile = (
-  file: string,
-  args: string[],
-  options: ExecFileOptionsWithStringEncoding,
-  callback: (error: ExecFileException | null, stdout: string, stderr?: string) => void,
-) => ChildProcess;
 
 type ActiveProcessCleanup =
   | {
@@ -109,8 +78,6 @@ type RunnerResult =
       pid: number;
       close: CloseResult;
       timedOut?: never;
-      captureStopUnconfirmed?: never;
-      workerDiagnostic?: never;
       diagnostic?: never;
     } & NoCleanup)
   | ({
@@ -121,8 +88,6 @@ type RunnerResult =
       pid?: never;
       close?: never;
       timedOut?: never;
-      captureStopUnconfirmed?: never;
-      workerDiagnostic?: never;
     } & NoCleanup)
   | ({
       ok: false;
@@ -131,9 +96,7 @@ type RunnerResult =
       pid: number;
       timedOut: true;
       close: CloseResult;
-      workerDiagnostic: string | undefined;
       diagnostic: string;
-      captureStopUnconfirmed?: never;
     } & SuccessfulTimeoutCleanup)
   | ({
       ok: false;
@@ -141,9 +104,7 @@ type RunnerResult =
       label: string;
       pid: number;
       timedOut: true;
-      captureStopUnconfirmed?: true;
       close: CloseResult | undefined;
-      workerDiagnostic: string | undefined;
       diagnostic: string;
     } & ActiveProcessCleanup)
   | ({
@@ -153,8 +114,6 @@ type RunnerResult =
       close: CloseResult | undefined;
       diagnostic: string;
       timedOut?: never;
-      captureStopUnconfirmed?: never;
-      workerDiagnostic?: never;
     } & ((ActiveProcessCleanup & { pid: number }) | (NoProcessCleanup & { pid?: never })))
   | {
       ok: false;
@@ -164,8 +123,6 @@ type RunnerResult =
       close: CloseResult;
       diagnostic: string;
       timedOut?: never;
-      captureStopUnconfirmed?: never;
-      workerDiagnostic?: never;
       forceSent?: never;
       runnerGone?: never;
       treeGone: true;
@@ -181,8 +138,6 @@ type RunnerResult =
       close: CloseResult;
       diagnostic: string;
       timedOut?: never;
-      captureStopUnconfirmed?: never;
-      workerDiagnostic?: never;
       forceSent?: never;
       runnerGone?: never;
       treeGone: false;
@@ -198,27 +153,13 @@ type RunnerResult =
       close: CloseResult;
       diagnostic: string;
       timedOut?: never;
-      captureStopUnconfirmed?: never;
-      workerDiagnostic?: never;
     } & NoCleanup);
-
-export function snapshotWindowsTestWorkers(
-  pid: number,
-  signal: AbortSignal,
-  execFileImpl?: SnapshotExecFile,
-  terminateTree?: (pid: number) => unknown,
-): WindowsSnapshotCapture;
 
 export function runTestRunner(
   args: readonly string[],
   deadline: number | Promise<number>,
   label?: string,
-  snapshot?: SnapshotRunner,
   stdio?: StdioOptions,
-  diagnosticOptions?: {
-    snapshotAt?: number;
-    emit?: (text: string) => void;
-  },
 ): Promise<RunnerResult>;
 
 export function runCheck(

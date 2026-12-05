@@ -63,6 +63,7 @@ import {
   type RemovedHerdrWorktree,
 } from "./herdr.ts";
 import { claimProcessLock } from "./lock.ts";
+import { runtimeBuild } from "./compatibility.ts";
 import { OperationError } from "./errors.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 
@@ -2162,13 +2163,15 @@ test("start injects mandatory extensions before definition args and configures t
   } as any;
 
   try {
+    const extensionPath = join(dirname(fileURLToPath(import.meta.url)), "index.ts");
     await startHerdrAgent(pi, { cwd } as any, {
       agentDir: TEST_AGENT_DIR,
       label: "agent",
       runId: "run-id",
       cwd,
       placement: { kind: "tab", label: "agents", tabId: "tab-1" },
-      extensionPath: join(dirname(fileURLToPath(import.meta.url)), "index.ts"),
+      extensionPath,
+      build: runtimeBuild("test", extensionPath),
       env: contract,
       agentArgs: [
         "--extension",
@@ -3055,6 +3058,7 @@ type StartAgentCase =
   | "terminal-mutation"
   | "transient-busy"
   | "busy-exhausted"
+  | "artifact changed during retry"
   | "malformed-process-info"
   | "mismatched-process-info-pane"
   | "success"
@@ -3065,6 +3069,7 @@ async function startAgentCase(
   onMarker?: () => void,
   timeoutMs = 30_000,
   paths?: { requested: string; observed: string },
+  extensionPath?: string,
 ) {
   const environment = globalThis.process.env;
   const previousWorkspace = environment.HERDR_WORKSPACE_ID;
@@ -3169,10 +3174,13 @@ async function startAgentCase(
       if (key === "agent start") {
         agentStarts++;
         if (kind === "busy-exhausted" && agentStarts === 2) onMarker?.();
+        if (kind === "artifact changed during retry" && agentStarts === 1)
+          writeFileSync(extensionPath!, "replacement");
         if (
           kind === "terminal-mutation" ||
           kind === "busy-exhausted" ||
-          (kind === "transient-busy" && agentStarts === 1)
+          ((kind === "transient-busy" || kind === "artifact changed during retry") &&
+            agentStarts === 1)
         )
           return {
             code: 1,
@@ -3211,6 +3219,9 @@ async function startAgentCase(
         cwd,
         placement: { kind: "tab", label: "agents" },
         timeoutMs,
+        ...(extensionPath === undefined
+          ? { extensionPath: undefined, build: undefined }
+          : { extensionPath, build: runtimeBuild("test", extensionPath) }),
       });
     } catch (errorValue) {
       failure = errorValue;
@@ -3268,6 +3279,33 @@ test("fresh prompt child retries busy only on the same terminal", async () => {
     1,
   );
 });
+
+test("fresh-pane busy retry refuses a replaced Herdsman artifact before native dispatch", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-artifact-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const extensionPath = join(dir, "extension.js");
+  writeFileSync(extensionPath, "original");
+  const { agentStarts, failure } = await startAgentCase(
+    "artifact changed during retry",
+    undefined,
+    undefined,
+    undefined,
+    extensionPath,
+  );
+  assert.equal(agentStarts, 1);
+  assertIncompatibleLaunchFailure(failure, true);
+});
+
+function assertIncompatibleLaunchFailure(failure: unknown, retryAttempted: boolean): true {
+  assert.ok(failure instanceof HerdrStartFailure);
+  assert.equal(failure.stage, "agent_start");
+  assert.equal(failure.retryAttempted, retryAttempted);
+  assert.equal(failure.attempt.launchMayHaveStarted, false);
+  assert.ok(failure.cause instanceof OperationError);
+  assert.equal(failure.cause.detail.category, "incompatible_build");
+  assert.equal(failure.cause.detail.operation, "start");
+  return true;
+}
 
 test("busy retry refuses replacement terminal", async () => {
   const result = await startAgentCase("terminal-mutation");
@@ -7193,6 +7231,7 @@ test("existing-pane startup waits for shell readiness before starting Pi", async
       runId: "existing-run",
       cwd: "/tmp/existing-agent",
       extensionPath,
+      build: runtimeBuild("test", extensionPath),
       agentArgs: ["--session-id", "lead-session"],
       primaryWorkspaceId: "primary-workspace",
       workspaceId: "existing-workspace",
@@ -7238,6 +7277,9 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
     "initial activity",
     "post-marker activity",
     "native busy",
+    "artifact changed before Manager guard",
+    "artifact changed while publishing Manager guard",
+    "artifact changed before Coordinator dispatch",
     "expired retry",
     "persistent activity",
     "incomplete evidence",
@@ -7281,6 +7323,7 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
       const checkBudget = scenario.endsWith("checkpoint budget");
       const coordinator =
         scenario === "Coordinator checkpoint budget" ||
+        scenario === "artifact changed before Coordinator dispatch" ||
         scenario === "session changed during settled sample";
       const checkpointCalls: Array<[string, number | undefined]> = [];
       const inMarkerRecheck = () => checkBudget && samples === 1 && markers === 0;
@@ -7535,8 +7578,12 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
         coordinator || ["resume", "wrong session", "session lost during wait"].includes(scenario)
           ? { id: scenario === "wrong session" ? randomUUID() : sessionId, path }
           : { id: sessionId };
+      const extensionPath = join(cwd, "extension.js");
+      writeFileSync(extensionPath, "original");
       const launchOptions = {
         ...options,
+        extensionPath,
+        build: runtimeBuild("test", extensionPath),
         pane: prepared,
         session,
         signal: controller.signal,
@@ -7544,9 +7591,19 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
           await options.assertCurrentAuthority();
           admission.push("authority");
           if (scenario === "expired retry" && starts === 1) elapsed += 2_000;
+          if (
+            markers > 0 &&
+            (scenario === "artifact changed before Manager guard" ||
+              scenario === "artifact changed before Coordinator dispatch")
+          )
+            writeFileSync(extensionPath, "replacement");
         },
-        beforeNativeLaunch: () => {
+        beforeNativeLaunch: async () => {
           admission.push("commit");
+          if (scenario === "artifact changed while publishing Manager guard") {
+            await Promise.resolve();
+            writeFileSync(extensionPath, "replacement");
+          }
         },
       };
       const launching = coordinator
@@ -7559,6 +7616,20 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
           })
         : startHerdrManagerInPane(pi, ctx, launchOptions);
       switch (scenario) {
+        case "artifact changed before Manager guard":
+        case "artifact changed while publishing Manager guard":
+        case "artifact changed before Coordinator dispatch":
+          await assert.rejects(launching, (failure) =>
+            assertIncompatibleLaunchFailure(failure, false),
+          );
+          assert.equal(starts, 0);
+          assert.deepEqual(admission, [
+            "authority",
+            "marker",
+            "authority",
+            ...(scenario === "artifact changed while publishing Manager guard" ? ["commit"] : []),
+          ]);
+          break;
         case "changed primary workspace":
           await assert.rejects(launching, /require an existing primary Git workspace/);
           assert.equal(markers, 0);

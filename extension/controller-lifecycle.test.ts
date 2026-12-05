@@ -626,6 +626,7 @@ import {
   REQUEST_ID,
   OTHER_HERDSMAN_BUILD,
   HERDSMAN_BUILD,
+  HERDSMAN_EXTENSION_PATH,
   LEAD_SESSION_ID,
   AGENT_ID,
   WORKSPACE,
@@ -1039,6 +1040,7 @@ function assignedWorktree(branch: string) {
 }
 
 test("parent delegates two same-definition children with exact ownership", async () => {
+  const { AGENT_EXPECTED_BUILD_FLAG } = await import("./agent-controller.ts");
   setAgentEnvironment("multiplicity-parent", ["child"]);
   const previousForwardingSession = process.env.PI_SUBAGENT_PARENT_SESSION;
   process.env.PI_SUBAGENT_PARENT_SESSION = LEAD_SESSION_ID;
@@ -1206,6 +1208,8 @@ test("parent delegates two same-definition children with exact ownership", async
         assert.deepEqual(starts[0]!.slice(starts[0]!.indexOf("--session-id")), [
           "--session-id",
           reservations[0],
+          `--${AGENT_EXPECTED_BUILD_FLAG}`,
+          JSON.stringify(HERDSMAN_BUILD),
         ]);
         assert.deepEqual(order, [
           "prepare",
@@ -1513,7 +1517,7 @@ test("manager and chief root generations set launch owner without changing owner
           profile: undefined,
         }),
         build: HERDSMAN_BUILD,
-        extensionPath: "test",
+        extensionPath: HERDSMAN_EXTENSION_PATH,
         isContextRetired: () => false,
         snapshotDependencies: {
           runtimeForLabel: () => undefined,

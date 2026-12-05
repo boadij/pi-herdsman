@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { readGitWorktreeInventory } from "./git-worktree.ts";
 import type { ShutdownIssue } from "./lead/shutdown.ts";
 import {
@@ -1221,6 +1222,7 @@ function notifyStartupBlocked(ctx: ExtensionContext, error?: unknown): void {
 type PendingCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "pending" }>;
 type ClaimedCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "claimed" }>;
 type ExplicitCoordinatorStartup = {
+  localBuild: RuntimeBuild;
   isCurrent(): boolean;
   verify(): Promise<{
     attempt: PendingCoordinatorStartup;
@@ -1364,6 +1366,10 @@ export function createLeadSessionStartRuntime(host: {
         if (sessionSignal.aborted || !explicit.isCurrent()) return;
         explicit.attempt = attempt;
         explicit.launch = validateCoordinatorLaunch(envelope, attempt.role);
+        if (!sameRuntimeBuild(explicit.localBuild, explicit.launch.build))
+          throw new CoordinatorStartupError(
+            "Coordinator launch build differs from the launching supervisor; restart the initiating session.",
+          );
       }
       host.resetNativeAgentRestoreQuarantine?.(ctx);
       if (isRoot() && host.rejectNativeAgentRestore?.(ctx)) {
@@ -5136,7 +5142,35 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       return file;
     };
     revalidate();
-    const admission = acquireCoordinatorAdmission();
+    let admission: ReturnType<typeof acquireCoordinatorAdmission>;
+    try {
+      admission = acquireCoordinatorAdmission();
+    } catch (error) {
+      if (
+        !(error instanceof ProcessLockOccupiedError) ||
+        record.version !== 2 ||
+        record.phase !== "pending"
+      )
+        throw error;
+      let verified: boolean;
+      try {
+        await verifyCoordinatorPlacement(ctx, record);
+        revalidate();
+        verified =
+          isDeepStrictEqual(
+            readCoordinatorStartupRecord(roleHost.supervisionRuntime(), record.sessionId),
+            record,
+          ) && coordinatorAdmissionClaimIsCurrent(record.admission);
+      } catch {
+        // Missing or changed evidence cannot explain the admission conflict.
+        throw error;
+      }
+      if (!verified) throw error;
+      throw new CoordinatorStartupError(
+        "Coordinator launch authorization was not recognized for the pending supervised attempt. " +
+          "Execution was not admitted; inspect the exact session before retrying.",
+      );
+    }
     try {
       const result = await reconcileCoordinatorStartup(pi, ctx, record, {
         mode: "settle",
@@ -5221,6 +5255,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     coordinatorStartupDeliveryBlocked = verifyExplicit || reconcileNative;
     const explicit: ExplicitCoordinatorStartup | undefined = verifyExplicit
       ? {
+          localBuild: roleHost.build,
           isCurrent,
           stage: "identity",
           verify: async () => {

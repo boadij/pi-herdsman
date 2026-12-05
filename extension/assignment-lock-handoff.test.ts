@@ -87,6 +87,9 @@ mock.module("./core-a3.ts", {
       env: string[],
     ) {
       assert.ok(coreUncertain);
+      const buildFlag = args.indexOf("--herdsman-expected-build");
+      assert.notEqual(buildFlag, -1);
+      assert.deepEqual(JSON.parse(args[buildFlag + 1]!), support.HERDSMAN_BUILD);
       coreUncertain.attempts++;
       coreUncertain.retained = [
         reservation.path,

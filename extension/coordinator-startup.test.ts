@@ -27,9 +27,11 @@ const { listCoordinatorStartupRecords, readCoordinatorStartupRecord, supervision
 
 test("Coordinator launch argv preserves exact role-specific expectations", () => {
   const launchId = randomUUID();
-  const configured = { launchId, configuration: "a".repeat(64) };
+  const build = { version: "test", sha256: "b".repeat(64) };
+  const configured = { launchId, build, configuration: "a".repeat(64) };
   const assigned = {
     launchId,
+    build,
     projectTrusted: false,
     expectedModel: {
       provider: "test/provider",
@@ -41,7 +43,7 @@ test("Coordinator launch argv preserves exact role-specific expectations", () =>
     ["manager", configured],
     ["lead", configured],
     ["assigned-lead", assigned],
-    ["assigned-lead", { launchId, projectTrusted: true }],
+    ["assigned-lead", { launchId, build, projectTrusted: true }],
   ] as const) {
     const prefix = `--${COORDINATOR_LAUNCH_FLAG}=`;
     const args = coordinatorLaunchArgs(launch);
@@ -64,6 +66,21 @@ test("Coordinator launch rejects malformed envelopes and invalid correlated expe
 
   const launchId = randomUUID();
   const configuration = "a".repeat(64);
+  const build = { version: "test", sha256: "b".repeat(64) };
+  for (const [role, expectations] of [
+    ["manager", { configuration }],
+    ["lead", { configuration }],
+    ["assigned-lead", { projectTrusted: true }],
+  ] as const) {
+    for (const invalidBuild of [undefined, null, { ...build, sha256: "bad" }]) {
+      const envelope = decodeCoordinatorLaunchEnvelope(
+        JSON.stringify({ launchId, build: invalidBuild, ...expectations }),
+      );
+      assert.throws(() => validateCoordinatorLaunch(envelope, role), {
+        message: "Coordinator launch build is invalid",
+      });
+    }
+  }
   for (const [role, expectations] of [
     ["manager", {}],
     ["lead", { configuration: configuration.toUpperCase() }],
@@ -83,7 +100,9 @@ test("Coordinator launch rejects malformed envelopes and invalid correlated expe
       },
     ],
   ] as const) {
-    const envelope = decodeCoordinatorLaunchEnvelope(JSON.stringify({ launchId, ...expectations }));
+    const envelope = decodeCoordinatorLaunchEnvelope(
+      JSON.stringify({ launchId, build, ...expectations }),
+    );
     assert.equal(envelope.launchId, launchId, "invalid expectations remain correlatable");
     assert.throws(
       () => validateCoordinatorLaunch(envelope, role),

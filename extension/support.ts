@@ -702,10 +702,8 @@ export { registerExtension };
 export { registerExtensionForTest };
 export { sessionContextRetired };
 export { registerManagedAgentContextHandlers };
-export const HERDSMAN_BUILD = runtimeBuild(
-  packageMetadata.version,
-  fileURLToPath(new URL("./index.ts", import.meta.url)),
-);
+export const HERDSMAN_EXTENSION_PATH = fileURLToPath(new URL("./index.ts", import.meta.url));
+export const HERDSMAN_BUILD = runtimeBuild(packageMetadata.version, HERDSMAN_EXTENSION_PATH);
 export const OTHER_HERDSMAN_BUILD = {
   ...HERDSMAN_BUILD,
   sha256:
