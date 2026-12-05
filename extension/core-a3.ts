@@ -972,8 +972,9 @@ export async function launchCoreA3(
 export async function verifyCoreA3Live(
   binding: CoreA3Binding,
   signal?: AbortSignal,
+  owner = binding,
 ): Promise<void> {
-  const config = settings(binding);
+  const config = settings(owner);
   const p = binding.process;
   const t = await terminal(config, binding.server, p.address, signal);
   sameTerminal(t, p.address, p.cwd, p.argv);
@@ -1002,8 +1003,9 @@ export function verifyCoreA3Owner(expected: CoreA3Binding, current: CoreA3Bindin
 export async function coreA3Settled(
   binding: CoreA3Binding,
   signal?: AbortSignal,
+  owner = binding,
 ): Promise<boolean> {
-  const config = settings(binding);
+  const config = settings(owner);
   const p = binding.process;
   const t = await terminal(config, binding.server, p.address, signal);
   sameTerminal(t, p.address, p.cwd, p.argv);

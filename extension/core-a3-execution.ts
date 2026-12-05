@@ -21,14 +21,15 @@ import type {
   ManagedTerminalAdmission,
 } from "./terminal-backend.ts";
 
-function verifiedExecution(binding: CoreA3Binding): ExitVerifiedExecution {
+function verifiedExecution(binding: CoreA3Binding, owner = binding): ExitVerifiedExecution {
   return {
     paneId: binding.process.address,
     cwd: binding.process.cwd,
     session: binding.session,
     verifyStartup: (startup) => verifyCoreA3Startup(binding, startup.execution),
-    verifyLive: (signal) => verifyCoreA3Live(binding, signal),
-    settled: (signal) => coreA3Settled(binding, signal),
+    // Child startup evidence describes the child, not the ordinary owner’s verified installation.
+    verifyLive: (signal) => verifyCoreA3Live(binding, signal, owner),
+    settled: (signal) => coreA3Settled(binding, signal, owner),
   };
 }
 
@@ -72,6 +73,7 @@ export function coreA3TerminalOwner(
             },
           },
         ),
+        binding,
       );
     },
     observe({ paneId, cwd, session }, startup, signal) {

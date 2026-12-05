@@ -44,6 +44,7 @@ let instance: CoreA3ProcessObservation = child;
 let peer = `${serverPid}:1`;
 let launchedExecution: typeof execution | undefined;
 let launchedGone = false;
+let launchedUid = child.uid;
 let details: CoreA3ProcessObservation = { ...child, execution };
 if (darwin) {
   const originalRealpath = fs.realpathSync;
@@ -86,7 +87,12 @@ if (darwin) {
         if (pid === ownerPid + 1)
           return launchedGone
             ? { kind: "gone" }
-            : { ...child, birth: "launched-instance", execution: launchedExecution };
+            : {
+                ...child,
+                uid: launchedUid,
+                birth: "launched-instance",
+                execution: launchedExecution,
+              };
         if (pid === ownerPid) return { ...child, birth: "owner-instance", execution, tty: 42 };
         assert.equal(pid, process.pid);
         if (detail === "terminal") return { ...child, tty: observedTty };
@@ -110,6 +116,7 @@ const {
   verifyCoreA3Startup,
   verifyOrdinaryCoreA3Session,
 } = await import("./core-a3.ts");
+const { coreA3TerminalOwner } = await import("./core-a3-execution.ts");
 
 test("terminal environment only selects native candidates, never a partial prototype", () => {
   const core = { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/core.sock" };
@@ -400,15 +407,72 @@ test(
           );
           assert.equal(writes, 0);
           writeFileSync(helperFile, "immutable helper");
-          const launchedBinding = await launch((dispatch) => {
-            authorized = true;
-            dispatch();
+          const owner = coreA3TerminalOwner(ordinary);
+          const build = { version: "0.0.0", sha256: "a".repeat(64) };
+          const childExecution = await owner.launch(ctx, {
+            label: "scout",
+            runId: "run",
+            cwd,
+            extensionPath: "/extension",
+            build,
+            agentArgs: ["--provider", "profile-provider", "--model", "profile-model"],
+            env: [],
+            session: reserved,
+            assertAuthorized() {
+              authorized = true;
+            },
           });
-          assert.equal(launchedBinding.process.address, "t3");
+          assert.equal(childExecution.paneId, "t3");
+          assert.deepEqual(childExecution.session, reserved);
           assert.equal(writes, 1);
+          const proof = {
+            server: ordinary.server,
+            session: reserved,
+            process: {
+              address: "t3",
+              created: launched!.created_ms,
+              pid: ownerPid + 1,
+              birth: "launched-instance",
+              cwd,
+            },
+          };
+          const startup = {
+            version: 5,
+            status: "ready",
+            build,
+            runId: "run",
+            ownerSessionId: ordinary.session.id,
+            workspaceId: coreA3Workspace(id, ordinary.session.id),
+            agentLabel: "scout",
+            paneId: "t3",
+            execution: proof,
+          } as const;
+          childExecution.verifyStartup(startup);
+          assert.throws(
+            () =>
+              childExecution.verifyStartup({
+                ...startup,
+                execution: { ...proof, session: ordinary.session },
+              }),
+            /mismatched managed startup/,
+          );
+          await childExecution.verifyLive();
+          assert.equal(await childExecution.settled(), false);
+          launchedUid++;
+          await assert.rejects(childExecution.verifyLive(), /invalid owner/);
+          launchedUid--;
+          peer = `${serverPid}:2`;
+          await assert.rejects(childExecution.verifyLive(), /Core peer generation changed/);
+          peer = ordinary.server.peer!;
+          launched!.state = "finished";
+          await assert.rejects(childExecution.settled(), /clean process exit unproven/);
+          launchedGone = true;
+          assert.equal(await childExecution.settled(), true);
+          launchedGone = false;
+          writeFileSync(helperFile, "replacement helper");
+          await assert.rejects(childExecution.settled(), /observer changed/);
           writes = 0;
           launched = undefined;
-          writeFileSync(helperFile, "replacement helper");
           await assert.rejects(
             verifyOrdinaryCoreA3Session(ordinary, ctx, true),
             /observer changed/,
@@ -499,6 +563,10 @@ test(
         await assert.rejects(
           verifyCoreA3Child(ctx, "nested-run", ownerId, coreA3Workspace(id, ownerId), root),
           /Core instance or root scope mismatch/,
+        );
+        await assert.rejects(
+          verifyCoreA3Child(ctx, "nested-run", root, scope, root),
+          /reservation mismatch/,
         );
         let verifiedOwner: unknown;
         const admitted = await verifyCoreA3Child(
