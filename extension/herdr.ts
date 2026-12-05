@@ -18,6 +18,7 @@ import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 import { requireCurrentLaunchArtifact, type RuntimeBuild } from "./compatibility.ts";
 import { fail, OperationError } from "./errors.ts";
 import { herdsmanTempRoot } from "./storage.ts";
+import type { PreparedAgentInvocation, TerminalExecution } from "./terminal-backend.ts";
 
 const HERDR_VERSION_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-preview(?:\.[0-9A-Za-z-]+)?)?$/;
@@ -635,26 +636,46 @@ export function resolveAssignmentCheckout<T extends HerdrRecord>(
   return { status: "matched", worktree: matches[0]!, path };
 }
 
+async function gitPath(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  argument: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", argument], {
+    cwd,
+    signal,
+    timeout: 10_000,
+  });
+  const path = String(result.stdout ?? "").trim();
+  if (
+    result.code !== 0 ||
+    result.killed ||
+    result.truncated ||
+    result.stderr?.trim() ||
+    !isAbsolute(path)
+  )
+    throw new Error("Git local repository identity is unavailable");
+  return realpathSync.native(path);
+}
+
+export function gitCommonDirectory(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  return gitPath(pi, cwd, "--git-common-dir", signal);
+}
+
 export async function gitRepositoryScope(
   pi: Pick<ExtensionAPI, "exec">,
   cwd: string,
   signal?: AbortSignal,
 ) {
-  const gitPath = async (argument: string) => {
-    const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", argument], {
-      cwd,
-      signal,
-      timeout: 10_000,
-    });
-    const path = String(result.stdout ?? "").trim();
-    if (result.code !== 0 || result.killed || result.stderr?.trim() || !isAbsolute(path))
-      throw new Error("Git local repository identity is unavailable");
-    return realpathSync.native(path);
-  };
   const [checkoutPath, gitDir, commonDir] = await Promise.all([
-    gitPath("--show-toplevel"),
-    gitPath("--git-dir"),
-    gitPath("--git-common-dir"),
+    gitPath(pi, cwd, "--show-toplevel", signal),
+    gitPath(pi, cwd, "--git-dir", signal),
+    gitCommonDirectory(pi, cwd, signal),
   ]);
   const isPrimary = sameDirectory(gitDir, commonDir);
   return { checkoutPath, canonicalRepoKey: commonDir, isPrimary };
@@ -1240,6 +1261,153 @@ type StartHerdrBaseOptions = {
 };
 
 export type StartHerdrOptions = StartHerdrBaseOptions & LaunchArtifactOptions;
+
+export function herdrAliasMatchesIfReported(agent: any, expectedAlias: string): boolean {
+  const aliases = [agent?.name].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
+  return aliases.every((alias) => alias === expectedAlias);
+}
+
+type LegacyAgentIdentity = {
+  paneId: string;
+  workspaceId: string;
+  cwd: string;
+  herdrAgent?: string;
+  piSessionId?: string;
+  piSessionFile?: string;
+};
+
+export type LegacyAgentExecution = TerminalExecution<
+  PreparedAgentInvocation & StartHerdrOptions,
+  StartedHerdrAgent
+> & {
+  verifyLive(
+    ctx: ExtensionContext,
+    identity: LegacyAgentIdentity,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  verifySession(
+    ctx: ExtensionContext,
+    identity: LegacyAgentIdentity,
+    options: { signal?: AbortSignal; waitForSession?: boolean },
+  ): Promise<unknown>;
+  verifyLaunch(
+    started: StartedHerdrAgent | undefined,
+    expectedAlias: string | undefined,
+    context: { label: string; paneId: string; operation: string },
+  ): { terminalId: string; launchShellPid: number };
+};
+
+export function legacyAgentExecution(pi: ExtensionAPI): LegacyAgentExecution {
+  return {
+    launch: (ctx, invocation) => startHerdrAgent(pi, ctx, invocation),
+    verifyLaunch(started, expectedHerdrAgent, { label, paneId, operation }) {
+      const shellPid = started?.shellProcess?.shell_pid;
+      if (!Number.isInteger(shellPid) || shellPid! <= 0 || !started?.terminalId?.trim())
+        fail("target_ambiguous", "Original pane shell is unproven", operation);
+      if (!expectedHerdrAgent || started.herdrAgent !== expectedHerdrAgent)
+        fail(
+          "target_not_found",
+          "Agent launch returned an unexpected Herdr agent alias",
+          operation,
+          { ids: { label, paneId } },
+        );
+      if (started.agent && !herdrAliasMatchesIfReported(started.agent, expectedHerdrAgent))
+        fail(
+          "target_not_found",
+          "Agent launch returned conflicting Herdr agent aliases",
+          operation,
+          { ids: { label, paneId } },
+        );
+      return { terminalId: started.terminalId, launchShellPid: shellPid! };
+    },
+    async verifySession(context, runtime, integrationOptions) {
+      const signal = integrationOptions.signal;
+      for (let attempt = 0; ; attempt++) {
+        let payload: any;
+        try {
+          payload = await runHerdr(pi, context, ["agent", "get", runtime.paneId], { signal });
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          fail(
+            "invalid_request",
+            `Unable to validate the official Herdr Pi integration: ${String(error)}`,
+            "integration",
+          );
+        }
+        const agent = payload.agent;
+        if (!runtime.herdrAgent || !herdrAliasMatchesIfReported(agent, runtime.herdrAgent))
+          fail("target_not_found", "live Herdr agent alias mismatch", "integration");
+        if (
+          (typeof agent.pane_id === "string" && agent.pane_id !== runtime.paneId) ||
+          (typeof agent.workspace_id === "string" && agent.workspace_id !== runtime.workspaceId) ||
+          (typeof agent.cwd === "string" && !sameCwd(agent.cwd, runtime.cwd))
+        )
+          fail("target_not_found", "live Herdr agent identity mismatch", "integration");
+        const observation = sessionIdentity(agent?.agent_session);
+        if (!observation) {
+          if (integrationOptions.waitForSession === true && attempt < 8) {
+            await sleep(250, undefined, { signal });
+            continue;
+          }
+          fail(
+            "invalid_request",
+            "Herdr detected this agent, but the official Pi integration did not report its session identity. Run `herdr integration install pi`, restart Pi, and verify with `herdr integration status`.",
+            "integration",
+            { retryAttempted: attempt > 0 },
+          );
+        }
+        if (
+          !matchesExpectedSession(agent?.agent_session, {
+            id: runtime.piSessionId,
+            path: runtime.piSessionFile,
+          })
+        )
+          fail("target_not_found", "live Herdr agent Pi session mismatch", "integration");
+        return agent.tokens;
+      }
+    },
+    async verifyLive(context, runtime, signal) {
+      let payload: any;
+      try {
+        payload = await runHerdr(pi, context, ["agent", "get", runtime.paneId], {
+          signal,
+        });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        fail(
+          "invalid_request",
+          `Unable to validate the official Herdr Pi integration: ${String(error)}`,
+          "integration",
+        );
+      }
+      const agent = payload?.agent;
+      const aliases = [agent?.name].filter(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      );
+      if (aliases.some((alias) => alias !== runtime.herdrAgent))
+        fail("target_not_found", "live Herdr agent alias mismatch", "integration");
+      if (
+        (typeof agent?.pane_id === "string" && agent.pane_id !== runtime.paneId) ||
+        (typeof agent?.workspace_id === "string" && agent.workspace_id !== runtime.workspaceId) ||
+        (typeof agent?.cwd === "string" && !sameCwd(agent.cwd, runtime.cwd))
+      )
+        fail("target_not_found", "live Herdr agent identity mismatch", "integration");
+      if (
+        !matchesExpectedSession(agent?.agent_session, {
+          id: runtime.piSessionId,
+          path: runtime.piSessionFile,
+        })
+      )
+        fail(
+          "invalid_request",
+          "Herdr detected this agent, but the official Pi integration did not report its session identity. Run `herdr integration install pi`, restart Pi, and verify with `herdr integration status`.",
+          "integration",
+        );
+    },
+  };
+}
 
 type StartHerdrInPaneBaseOptions = Omit<
   StartHerdrBaseOptions,

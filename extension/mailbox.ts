@@ -62,11 +62,42 @@ export interface ManagedAgentState {
   };
   updatedAt: number;
 }
-export type ManagedAgentStartupOutcome = Pick<
+type ManagedAgentLaunchIdentity = Pick<
   ManagedAgentState,
   "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId"
-> & { version: 5; build: RuntimeBuild } & (
-    | { status: "ready" }
+>;
+
+export function sameAgentLaunch(
+  left: ManagedAgentLaunchIdentity,
+  right: ManagedAgentLaunchIdentity,
+): boolean {
+  return (
+    left.runId === right.runId &&
+    left.ownerSessionId === right.ownerSessionId &&
+    left.workspaceId === right.workspaceId &&
+    left.agentLabel === right.agentLabel &&
+    left.paneId === right.paneId
+  );
+}
+
+// Reserve the whole Core namespace so malformed records cannot grant legacy authority.
+export function isFreshTerminalScope(workspaceId: string): boolean {
+  return workspaceId.startsWith("core-");
+}
+
+export function freshTerminalRootSessionId(workspaceId: string): string | undefined {
+  const match = /^core-[a-f0-9]{32}-([a-f0-9-]{36})$/u.exec(workspaceId);
+  return match && UUID.test(match[1]!) ? match[1] : undefined;
+}
+
+export type ManagedAgentReadyOutcome = Extract<ManagedAgentStartupOutcome, { status: "ready" }>;
+export type ManagedAgentStartupEvidence = Pick<ManagedAgentReadyOutcome, "execution">;
+
+export type ManagedAgentStartupOutcome = ManagedAgentLaunchIdentity & {
+  version: 5;
+  build: RuntimeBuild;
+} & (
+    | { status: "ready"; execution?: unknown }
     | { status: "failed"; error: string; stage: ManagedAgentStartupStage }
   );
 export type ManagedAgentStartupStage =
@@ -420,6 +451,11 @@ function validate(
   if (Buffer.byteLength(text, "utf8") > LIMITS[kind])
     throw new Error("Mailbox record is too large");
   const v = value as Record<string, any>;
+  if (typeof v.workspaceId === "string" && isFreshTerminalScope(v.workspaceId)) {
+    const rootSessionId = freshTerminalRootSessionId(v.workspaceId);
+    if (!rootSessionId || (kind === "state" && v.rootSessionId !== rootSessionId))
+      throw new Error("Invalid fresh terminal root scope");
+  }
   if (kind === "startup") {
     const allowed = [
       "version",
@@ -432,6 +468,7 @@ function validate(
       "status",
       "error",
       "stage",
+      "execution",
     ];
     if (Object.keys(v).some((key) => !allowed.includes(key)))
       throw new Error("Unknown mailbox field");
@@ -442,8 +479,11 @@ function validate(
     if (!UUID.test(v.runId)) throw new Error("Invalid mailbox UUID");
     if (
       v.status === "ready"
-        ? "error" in v || "stage" in v
+        ? "error" in v ||
+          "stage" in v ||
+          (isFreshTerminalScope(v.workspaceId) ? v.execution == null : "execution" in v)
         : v.status !== "failed" ||
+          "execution" in v ||
           typeof v.error !== "string" ||
           !v.error.trim() ||
           v.error.length > 256 ||
@@ -641,6 +681,8 @@ function validate(
   };
   if (kind === "state") {
     finite("updatedAt");
+    if (isFreshTerminalScope(v.workspaceId) && ("terminalId" in v || "launchShellPid" in v))
+      throw new Error("Fresh terminal state cannot carry legacy launch identity");
     if ((v.terminalId === undefined) !== (v.launchShellPid === undefined))
       throw new Error("Launch terminal identity fields must be paired");
     if (

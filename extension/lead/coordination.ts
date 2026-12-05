@@ -48,6 +48,7 @@ import {
 } from "../recipient-fan-in.ts";
 
 import { prepareMessageInput } from "../core.ts";
+import { isFreshTerminalScope } from "../mailbox.ts";
 import { persistPeerAttachment, persistPeerResultArtifact, isResultBinding } from "../storage.ts";
 import { canonicalRefsForSemanticResult, type VerifiedRootOwner } from "../agent-controller.ts";
 import {
@@ -189,7 +190,7 @@ export function readRootOwners(
   },
 ): VerifiedRootOwner[] {
   const panes = inventory.panes;
-  if (!Array.isArray(panes)) return [];
+  if (isFreshTerminalScope(workspaceId) || !Array.isArray(panes)) return [];
   const rootOwners: VerifiedRootOwner[] = [];
   let runtime: ReturnType<typeof import("../supervision.ts").supervisionRuntime>;
   try {
@@ -217,7 +218,11 @@ export function readRootOwners(
   } catch {
     /* Unavailable authority remains unknown. */
   }
-  const ownerSessionIds = new Set(mailboxes.map(({ state }) => state.ownerSessionId));
+  const ownerSessionIds = new Set(
+    mailboxes.flatMap(({ state }) =>
+      state.workspaceId === workspaceId ? [state.ownerSessionId] : [],
+    ),
+  );
   for (const ownerSessionId of ownerSessionIds) {
     const ownerAgents = inventory.agents.filter((agent: HerdrRecord) => {
       try {

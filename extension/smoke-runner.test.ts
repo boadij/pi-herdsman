@@ -6631,18 +6631,28 @@ test("smoke model override wins without reading Git config", async () => {
   );
 });
 
-test("smoke model falls back to effective Git config", async () => {
-  const model = await resolveSmokeModel(
-    undefined,
-    async (file: string, args: string[], options?: { cwd?: string }) => {
+test("smoke model uses repository Git config before the global fallback", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "herdsman-smoke-model-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: join(root, "global.gitconfig"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, env, encoding: "utf8" });
+  const key = "pi-herdsman.smoke-model";
+  git("init", "-q");
+  git("config", "--global", key, "provider/default:medium");
+  git("config", "--local", key, "provider/project:high");
+  const model = () =>
+    resolveSmokeModel(undefined, async (file, args) => {
       assert.equal(file, "git");
-      assert.deepEqual(args, ["config", "--get", "pi-herdsman.smoke-model"]);
-      assert.ok(options);
-      assert.ok(options.cwd);
-      return { stdout: "provider/model:xhigh\n", stderr: "", pid: 1 };
-    },
-  );
-  assert.equal(model, "provider/model:xhigh");
+      return { stdout: git(...args) };
+    });
+  assert.equal(await model(), "provider/project:high");
+  git("config", "--local", "--unset", key);
+  assert.equal(await model(), "provider/default:medium");
 });
 
 test("smoke model requires configuration when no override exists", async () => {
@@ -10606,13 +10616,16 @@ test("time-specific process diagnostics retain only bounded match metadata", asy
 
 test("process evidence requires both exact extension paths and excludes root pane", async () => {
   const result = await inspectPaneProcesses(
-    ["root", "missing-extension", "missing-pane"],
+    ["root", "missing-extension", "missing-argv", "missing-pane"],
     "root",
     async (paneId) => {
       if (paneId === "missing-pane") throw new Error("pane disappeared");
       return {
         process_info: {
-          foreground_processes: [{ pid: 42, cmdline: "pi --extension /candidate/dist/index.js" }],
+          foreground_processes:
+            paneId === "missing-argv"
+              ? [{ pid: 43, name: "node" }]
+              : [{ pid: 42, cmdline: "pi --extension /candidate/dist/index.js" }],
         },
       };
     },
@@ -10624,6 +10637,7 @@ test("process evidence requires both exact extension paths and excludes root pan
     result.records.map(({ paneId, processMatch, error }) => [paneId, processMatch, error]),
     [
       ["missing-extension", false, null],
+      ["missing-argv", false, null],
       ["missing-pane", false, "pane disappeared"],
     ],
   );

@@ -56,6 +56,7 @@ const {
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
+  hasAccountManagerSession,
   sameChiefDescriptor,
   sameManagerDescriptor,
   writeProjectAssignment,
@@ -3489,6 +3490,9 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   );
   assert.throws(() => readManagerDescriptorStatus(second, canonicalRepoKey), /another Pi profile/);
   assert.deepEqual(listManagerDescriptors(second, true), []);
+  assert.equal(hasAccountManagerSession(identity.piSessionId, "/not-the-same-path"), true);
+  assert.equal(hasAccountManagerSession(id(), identity.piSessionFile), true);
+  assert.equal(hasAccountManagerSession(id(), "/not-the-same-path"), false);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherKey }, second);
   t.after(other.release);
   const otherStartup = claimManagerStartupLock(otherKey);

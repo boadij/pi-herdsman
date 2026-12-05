@@ -1,4 +1,9 @@
 import { isAbsolute, join, resolve } from "node:path";
+import type {
+  FreshTerminalOwner,
+  ManagedTerminalAdmission,
+  TerminalIdentity,
+} from "./terminal-backend.ts";
 import { existsSync, realpathSync } from "node:fs";
 import type {
   ExtensionAPI,
@@ -23,6 +28,11 @@ import {
   readOwnerMessages,
   readAgentState,
   readAgentStartupOutcome,
+  sameAgentLaunch,
+  listAgentStates,
+  isFreshTerminalScope,
+  freshTerminalRootSessionId,
+  type ManagedAgentReadyOutcome,
   readUnacknowledgedRequest,
   removeRequest,
   removeAsk as removeMailboxAsk,
@@ -59,6 +69,7 @@ import {
   createAgentStatusRuntime,
   observeLocalHeaderActivity,
   hasPendingDirectChildWork,
+  durableAgentDepth,
   allDirectChildrenAskBlocked,
   hasUndeliveredDirectChildWork,
   managedAgentIdentitySnapshot,
@@ -313,7 +324,11 @@ export function readEvidencePage(
 }
 
 /** Read only the exact session branch; malformed or foreign entries fail closed. */
-export function managedAgentRequiredEvidence(ctx: ExtensionContext):
+export function managedAgentRequiredEvidence(
+  ctx: ExtensionContext,
+  paneId?: string,
+  fresh = false,
+):
   | {
       projectAssignmentId?: string;
       evidenceAssignmentId: string;
@@ -325,7 +340,7 @@ export function managedAgentRequiredEvidence(ctx: ExtensionContext):
     }
   | undefined {
   const sessionId = ctx.sessionManager.getSessionId();
-  const assignment = managedAgentIdentity(ctx);
+  const assignment = managedAgentIdentity(ctx, paneId, fresh);
   const identity = sessionAgentIdentity(ctx.sessionManager.getEntries(), sessionId);
   const matches = ctx.sessionManager
     .getBranch()
@@ -543,14 +558,15 @@ function unboundManagedAgentSessionId(
 export function managedAgentEnvironmentIdentity(
   ctx: ExtensionContext,
   build: RuntimeBuild,
+  paneId = process.env.HERDR_PANE_ID,
+  fresh = false,
 ): ManagedAgentState | undefined {
   const e = process.env;
-  if (managedAgentEnvironmentError()) return undefined;
+  if (managedAgentEnvironmentError(paneId, fresh)) return undefined;
   const runId = e.PI_HERDSMAN_RUN_ID;
   const ownerSessionId = e.PI_HERDSMAN_OWNER_SESSION_ID;
   const workspaceId = e.PI_HERDSMAN_WORKSPACE_ID;
   const agentLabel = e.PI_HERDSMAN_LABEL;
-  const paneId = e.HERDR_PANE_ID;
   const agentDefinition = e.PI_HERDSMAN_AGENT_DEFINITION;
   if (
     typeof runId !== "string" ||
@@ -651,6 +667,8 @@ export function validateManagedAgentIdentity(input: {
   stateError?: unknown;
   mailbox: string | undefined;
   env: NodeJS.ProcessEnv;
+  paneId: string | undefined;
+  fresh: boolean;
   sessionId: string;
   sessionFile: string | undefined;
   cwd: string;
@@ -663,7 +681,7 @@ export function validateManagedAgentIdentity(input: {
       `Agent mailbox state is malformed or oversized: ${String(input.stateError)}`,
       "controller",
       {
-        ids: { label: env.PI_HERDSMAN_LABEL, paneId: env.HERDR_PANE_ID },
+        ids: { label: env.PI_HERDSMAN_LABEL, paneId: input.paneId },
       },
     );
   if (
@@ -671,7 +689,8 @@ export function validateManagedAgentIdentity(input: {
     !mailbox ||
     state.workspaceId !== env.PI_HERDSMAN_WORKSPACE_ID ||
     state.agentLabel !== env.PI_HERDSMAN_LABEL ||
-    state.paneId !== env.HERDR_PANE_ID ||
+    state.paneId !== input.paneId ||
+    isFreshTerminalScope(state.workspaceId) !== input.fresh ||
     state.ownerSessionId !== env.PI_HERDSMAN_OWNER_SESSION_ID ||
     (state.rootSessionId !== undefined &&
       (!env.PI_HERDSMAN_ROOT_SESSION_ID?.trim() ||
@@ -686,13 +705,17 @@ export function validateManagedAgentIdentity(input: {
       "Delegation controller identity is not a valid managed agent",
       "controller",
       {
-        ids: { label: env.PI_HERDSMAN_LABEL, paneId: env.HERDR_PANE_ID },
+        ids: { label: env.PI_HERDSMAN_LABEL, paneId: input.paneId },
       },
     );
   return state;
 }
 
-export function managedAgentIdentity(ctx: ExtensionContext): ManagedAgentState {
+export function managedAgentIdentity(
+  ctx: ExtensionContext,
+  paneId = process.env.HERDR_PANE_ID,
+  fresh = false,
+): ManagedAgentState {
   const env = process.env;
   const mailbox = env.PI_HERDSMAN_MAILBOX;
   let state: ManagedAgentState | undefined;
@@ -707,6 +730,8 @@ export function managedAgentIdentity(ctx: ExtensionContext): ManagedAgentState {
     stateError,
     mailbox,
     env,
+    paneId,
+    fresh,
     sessionId: ctx.sessionManager.getSessionId(),
     sessionFile: ctx.sessionManager.getSessionFile(),
     cwd: ctx.cwd,
@@ -714,9 +739,43 @@ export function managedAgentIdentity(ctx: ExtensionContext): ManagedAgentState {
   });
 }
 
-function managedAgentControllerIdentity(ctx: ExtensionContext): ManagedAgentState {
-  const state = managedAgentIdentity(ctx);
-  return validateManagedAgentControllerIdentity(ctx, state);
+function readManagedOwnerStartup(
+  owner: TerminalIdentity,
+  child: ManagedAgentState,
+): ManagedAgentReadyOutcome {
+  const states = listAgentStates();
+  const matches = states.filter(({ state }) => state.piSessionId === owner.session.id);
+  const match = matches.length === 1 ? matches[0] : undefined;
+  const parent = match?.state;
+  if (
+    !match ||
+    !parent ||
+    match.path !== agentMailboxPath(child.workspaceId, parent.agentLabel) ||
+    parent.workspaceId !== child.workspaceId ||
+    parent.rootSessionId !== child.rootSessionId ||
+    parent.piSessionFile !== owner.session.path ||
+    parent.paneId !== owner.paneId ||
+    parent.cwd !== owner.cwd ||
+    !parent.build ||
+    !child.build ||
+    !sameRuntimeBuild(parent.build, child.build) ||
+    !parent.activeRequestId ||
+    parent.lastAck?.requestId !== parent.activeRequestId ||
+    !parent.lastAck.accepted ||
+    durableAgentDepth(
+      states.map(({ state }) => state),
+      child,
+    ) !== agentDepthFromEnv()
+  )
+    throw new Error("Core A3 managed owner identity or active assignment unproven");
+  const startup = readAgentStartupOutcome(match.path);
+  if (
+    startup?.status !== "ready" ||
+    !sameRuntimeBuild(startup.build, parent.build) ||
+    !sameAgentLaunch(startup, parent)
+  )
+    throw new Error("Core A3 managed owner startup identity unproven");
+  return startup;
 }
 
 const AGENT_LABEL_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -829,6 +888,7 @@ type LiveInterrupt = {
 export function createManagedAgentExecutionState() {
   return {
     assignment: undefined as ManagedAgentState | undefined,
+    terminalOwner: undefined as FreshTerminalOwner | undefined,
     initialized: false,
     latest: "",
     observation: undefined as
@@ -875,7 +935,7 @@ function pendingStartupModel(ctx: ExtensionContext, state: ManagedAgentState) {
   return pending && sameManagedAgentIdentity(pending.identity, state) ? pending : undefined;
 }
 
-export function createManagedAgentMetadataPublisher(pi: ExtensionAPI) {
+export function createManagedAgentMetadataPublisher(pi: ExtensionAPI, enabled = true) {
   let generation = 0;
   let desired: MetadataDesiredState | undefined;
   let published: MetadataPublishedState = {
@@ -1042,6 +1102,7 @@ export function createManagedAgentMetadataPublisher(pi: ExtensionAPI) {
       patch: ManagedAgentMetadataPatch,
       resetSession = false,
     ) {
+      if (!enabled) return;
       const runtime = {
         label: state.agentLabel,
         paneId: state.paneId,
@@ -1825,6 +1886,7 @@ export function createManagedAgentEvidenceUpdater(pi: ExtensionAPI) {
 export function registerManagedAgentInputHandlers(
   pi: ExtensionAPI,
   options: {
+    singleAssignment?: boolean;
     state(): ManagedAgentState | undefined;
     setState(state: ManagedAgentState): void;
     initialized(): boolean;
@@ -1852,8 +1914,9 @@ export function registerManagedAgentInputHandlers(
 ): void {
   pi.on("input", (event: any, ctx: ExtensionContext) => {
     const text = event.text;
+    if (options.singleAssignment && event.source !== "extension") return { action: "handled" };
     if (typeof text !== "string" || !text.startsWith(RESERVED_PREFIX))
-      return { action: "continue" };
+      return { action: options.singleAssignment ? "handled" : "continue" };
     const id = parseControlMarker(text);
     if (!id) return { action: "handled" };
     let request: RequestRecord | undefined;
@@ -1872,6 +1935,11 @@ export function registerManagedAgentInputHandlers(
     if (!request) return { action: "handled" };
     let state = options.state();
     if (!options.initialized() || !state) return { action: "handled" };
+    if (
+      options.singleAssignment &&
+      (request.kind !== "task" || state.activeRequestId || state.completedRequestId)
+    )
+      return { action: "handled" };
     if (state.lastAck?.requestId === id || state.pendingInterrupt?.requestId === id)
       return { action: "handled" };
     if (
@@ -2302,6 +2370,7 @@ export function registerManagedAgentSettlementHandlers(
   pi: ExtensionAPI,
   execution: ReturnType<typeof createManagedAgentExecutionState>,
   options: {
+    exitAfterResult?: boolean;
     mutateState(
       update: (state: ManagedAgentState) => ManagedAgentState | undefined,
     ): ManagedAgentState | undefined;
@@ -2364,6 +2433,8 @@ export function registerManagedAgentSettlementHandlers(
       if (execution.stateRetryTimer) clearInterval(execution.stateRetryTimer);
       execution.stateRetryTimer = undefined;
       execution.latest = "";
+      // The result was written before this transition. Only now may Pi exit naturally.
+      if (options.exitAfterResult) ctx.shutdown();
       options.reportMetadata(nextState, ctx, {
         activity: null,
         context: null,
@@ -2748,6 +2819,8 @@ export function registerManagedAgentShutdownHandler(
 export function registerManagedAgentRuntime(
   pi: ExtensionAPI,
   options: {
+    terminalAdmission?: ManagedTerminalAdmission;
+    paneId?: string;
     build: RuntimeBuild;
     shellTimeoutSeconds: number;
     statusRuntime: ReturnType<typeof createAgentStatusRuntime>;
@@ -2772,6 +2845,13 @@ export function registerManagedAgentRuntime(
     type: "string",
     description: "Expected Herdsman build for a managed Agent launch",
   });
+  const { terminalAdmission, paneId } = options;
+  const fresh = terminalAdmission !== undefined;
+  const readIdentity = (ctx: ExtensionContext) => managedAgentIdentity(ctx, paneId, fresh);
+  const environmentIdentity = (ctx: ExtensionContext) =>
+    managedAgentEnvironmentIdentity(ctx, options.build, paneId, fresh);
+  const managedAgentControllerIdentity = (ctx: ExtensionContext) =>
+    validateManagedAgentControllerIdentity(ctx, readIdentity(ctx));
   let leafStatus: ReturnType<typeof createManagedAgentLeafStatus> | undefined;
   let getLocalActivity: (
     ctx: ExtensionContext,
@@ -2789,6 +2869,11 @@ export function registerManagedAgentRuntime(
       event.input.timeout = options.shellTimeoutSeconds;
   });
   const allowedAgentDefinitions = allowedAgentDefinitionsFromEnv();
+  if (fresh)
+    pi.on("tool_call", (event) => {
+      if (event.toolName === "await_owner" || event.toolName === "notify_owner")
+        return { block: true, reason: "Owner interaction is outside Core A3." };
+    });
   const agentDepth = agentDepthFromEnv();
   const delegationEnabled = allowedAgentDefinitions.length > 0;
   const ownToolsSnapshot = (): { ownTools?: string[] } => {
@@ -2805,6 +2890,12 @@ export function registerManagedAgentRuntime(
   const controller = delegationEnabled
     ? createAgentController(pi, {
         ...options.controllerOptions,
+        ...(terminalAdmission && {
+          freshTerminal: {
+            owner: () => execution.terminalOwner,
+            assertLaunchSupported: terminalAdmission.assertLaunchSupported,
+          },
+        }),
         managedAgentRootSessionId: (ctx) => {
           const rootSessionId = managedAgentControllerIdentity(ctx).rootSessionId;
           if (!rootSessionId?.trim())
@@ -2844,7 +2935,7 @@ export function registerManagedAgentRuntime(
           scope,
           listedAgentRecord: controller.listedAgentRecord,
           runtimeForLabel: controller.runtimeForLabel,
-          environmentIdentity: (context) => managedAgentEnvironmentIdentity(context, options.build),
+          environmentIdentity,
           identityFromEnvironment: () => ({
             definition: process.env.PI_HERDSMAN_AGENT_DEFINITION,
             label: process.env.PI_HERDSMAN_LABEL,
@@ -2852,7 +2943,7 @@ export function registerManagedAgentRuntime(
           sameIdentity: sameManagedAgentIdentity,
           ownToolsSnapshot,
         });
-        const currentIdentity = managedAgentEnvironmentIdentity(ctx, options.build);
+        const currentIdentity = environmentIdentity(ctx);
         const breadcrumb = currentIdentity
           ? statusBreadcrumb(
               view,
@@ -2919,8 +3010,7 @@ export function registerManagedAgentRuntime(
           scope,
           listedAgentRecord: controller.listedAgentRecord,
           runtimeForLabel: controller.runtimeForLabel,
-          environmentIdentity: (context: ExtensionContext) =>
-            managedAgentEnvironmentIdentity(context, options.build),
+          environmentIdentity,
           identityFromEnvironment: () => ({
             definition: process.env.PI_HERDSMAN_AGENT_DEFINITION,
             label: process.env.PI_HERDSMAN_LABEL,
@@ -2959,7 +3049,9 @@ export function registerManagedAgentRuntime(
         event.systemPromptOptions.sections.agent_definitions =
           `${JSON.stringify(availableRoster.definitions)}\n\n` +
           `This is the session-start definition snapshot. ` +
-          `Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.`;
+          (fresh
+            ? ""
+            : "Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.");
       if (verified && pi.getActiveTools().includes("delegate_agent")) {
         try {
           const config = readConfig();
@@ -2989,12 +3081,12 @@ export function registerManagedAgentRuntime(
         reason: "Skill loading requires a verified managed Agent session.",
       };
   });
-  const metadataPublisher = createManagedAgentMetadataPublisher(pi);
+  const metadataPublisher = createManagedAgentMetadataPublisher(pi, !fresh);
   const leafIdentitySnapshot = (ctx: ExtensionContext, signal?: AbortSignal) =>
     managedAgentIdentitySnapshot(pi, ctx, options.controllerOptions.snapshotDependencies, signal);
   leafStatus = createManagedAgentLeafStatus({
     snapshot: leafIdentitySnapshot,
-    identity: (ctx) => managedAgentEnvironmentIdentity(ctx, options.build),
+    identity: environmentIdentity,
     sameIdentity: sameManagedAgentIdentity,
     signal: () => metadataPublisher.signal,
     ownToolsSnapshot,
@@ -3005,7 +3097,7 @@ export function registerManagedAgentRuntime(
       const signal = metadataPublisher.signal;
       const sessionId = ctx.sessionManager.getSessionId();
       const snapshot = await leafIdentitySnapshot(ctx, signal);
-      const identity = managedAgentEnvironmentIdentity(ctx, options.build);
+      const identity = environmentIdentity(ctx);
       const breadcrumb = identity
         ? statusBreadcrumb(
             snapshot,
@@ -3123,7 +3215,7 @@ export function registerManagedAgentRuntime(
         "There is no matching active assignment for handoff selection",
         ATTACH_HANDOFF_TOOL,
       );
-    const managed = managedAgentIdentity(ctx);
+    const managed = readIdentity(ctx);
     const assignmentMatches = (current: ManagedAgentState) =>
       current.activeRequestId === state.activeRequestId &&
       state.activeRequestId === managed.activeRequestId &&
@@ -3151,7 +3243,7 @@ export function registerManagedAgentRuntime(
         ATTACH_HANDOFF_TOOL,
       );
     const bindings = verifyHandoffSelection(ctx, resolved as ResultBinding[]);
-    const latest = managedAgentIdentity(ctx);
+    const latest = readIdentity(ctx);
     if (!assignmentMatches(latest) || latest.activeRequestId !== state.activeRequestId)
       fail(
         "invalid_request",
@@ -3190,7 +3282,7 @@ export function registerManagedAgentRuntime(
       signal?.throwIfAborted();
       const changed = "Agent assignment changed during owner-message publication";
       if (process.env.PI_HERDSMAN_MAILBOX !== mailbox) throw new Error(changed);
-      const current = managedAgentIdentity(ctx);
+      const current = readIdentity(ctx);
       const live = execution.assignment;
       if (
         !live ||
@@ -3363,6 +3455,8 @@ export function registerManagedAgentRuntime(
     }
   };
   registerManagedAgentSessionStartHandler(pi, execution, {
+    terminalAdmission,
+    managedAgentControllerIdentity,
     build: options.build,
     delegationEnabled,
     statusRuntime: options.statusRuntime,
@@ -3380,7 +3474,7 @@ export function registerManagedAgentRuntime(
     prepareDelegatingRoster,
     reportMetadata: (state, ctx, patch, reset) =>
       metadataPublisher.report(state, ctx, patch, reset),
-    environmentIdentity: (ctx) => managedAgentEnvironmentIdentity(ctx, options.build),
+    environmentIdentity,
     getAgentDefinitions: options.getAgentDefinitions,
     sameIdentity: sameManagedAgentIdentity,
     sameDurableState: sameManagedAgentDurableState,
@@ -3393,6 +3487,7 @@ export function registerManagedAgentRuntime(
     appendError: (ctx, error) => options.appendError(ctx, "pi_herdsman_state_error", error),
   });
   registerManagedAgentInputHandlers(pi, {
+    singleAssignment: fresh,
     state: () => execution.assignment,
     setState: (state) => {
       execution.assignment = state;
@@ -3498,6 +3593,7 @@ export function registerManagedAgentRuntime(
     reportMetadata: (state, ctx, patch) => metadataPublisher.report(state, ctx, patch),
   });
   const resultLifecycle = registerManagedAgentSettlementHandlers(pi, execution, {
+    exitAfterResult: fresh,
     mutateState: mutateAgentState,
     delegationEnabled,
     tryClaimAssignmentLock: options.tryClaimAssignmentLock,
@@ -3744,7 +3840,10 @@ export function allowedAgentDefinitionsFromEnv(): string[] {
   return parseAllowedAgentDefinitions(process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS);
 }
 
-export function managedAgentEnvironmentError(): string | undefined {
+export function managedAgentEnvironmentError(
+  paneId = process.env.HERDR_PANE_ID,
+  fresh = false,
+): string | undefined {
   const e = process.env;
   if (!e.PI_HERDSMAN_MAILBOX) return "PI_HERDSMAN_MAILBOX missing";
   if (!isAbsolute(e.PI_HERDSMAN_MAILBOX)) return "PI_HERDSMAN_MAILBOX is not absolute";
@@ -3754,10 +3853,18 @@ export function managedAgentEnvironmentError(): string | undefined {
   if (!e.PI_HERDSMAN_LABEL || !AGENT_LABEL_PATTERN.test(e.PI_HERDSMAN_LABEL))
     return "PI_HERDSMAN_LABEL invalid";
   if (!e.PI_HERDSMAN_WORKSPACE_ID?.trim()) return "PI_HERDSMAN_WORKSPACE_ID missing";
+  if (isFreshTerminalScope(e.PI_HERDSMAN_WORKSPACE_ID) !== fresh)
+    return "Managed workspace does not match the terminal execution mode";
+  if (
+    fresh &&
+    (!e.PI_HERDSMAN_ROOT_SESSION_ID ||
+      freshTerminalRootSessionId(e.PI_HERDSMAN_WORKSPACE_ID) !== e.PI_HERDSMAN_ROOT_SESSION_ID)
+  )
+    return "Managed workspace does not match the exact root session";
   if (agentMailboxPath(e.PI_HERDSMAN_WORKSPACE_ID, e.PI_HERDSMAN_LABEL) !== e.PI_HERDSMAN_MAILBOX)
     return "PI_HERDSMAN_MAILBOX does not match workspace/label";
   if (!e.PI_HERDSMAN_AGENT_DEFINITION?.trim()) return "PI_HERDSMAN_AGENT_DEFINITION missing";
-  if (!e.HERDR_PANE_ID?.trim()) return "HERDR_PANE_ID missing";
+  if (!paneId?.trim()) return fresh ? "Core terminal address missing" : "HERDR_PANE_ID missing";
   try {
     parseAllowedAgentDefinitions(e.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS);
     parseAgentDepth(e.PI_HERDSMAN_DEPTH);
@@ -3940,6 +4047,8 @@ export function registerManagedAgentSessionStartHandler(
   pi: ExtensionAPI,
   execution: ReturnType<typeof createManagedAgentExecutionState>,
   options: {
+    terminalAdmission?: ManagedTerminalAdmission;
+    managedAgentControllerIdentity(ctx: ExtensionContext): ManagedAgentState;
     build: RuntimeBuild;
     delegationEnabled: boolean;
     startControllerSession(): void;
@@ -3994,6 +4103,15 @@ export function registerManagedAgentSessionStartHandler(
       execution.agentContext = ctx;
       const candidate = options.environmentIdentity(ctx);
       if (!candidate) throw new Error("invalid agent environment");
+      const admission = options.terminalAdmission;
+      if (admission && event.reason !== "startup")
+        throw new Error("Core A3 only supports a fresh managed startup");
+      execution.terminalOwner = undefined;
+      const verifyAdmission = () =>
+        admission?.verifyChild(ctx, candidate, (owner) =>
+          readManagedOwnerStartup(owner, candidate),
+        );
+      if (admission) await verifyAdmission();
       const definition = process.env.PI_HERDSMAN_AGENT_DEFINITION!;
       const label = candidate.agentLabel;
       // Verify transcript identity without persisting it so refusal can use the existing
@@ -4010,11 +4128,7 @@ export function registerManagedAgentSessionStartHandler(
           !state ||
           !options.sameIdentity(state, candidate) ||
           outcome?.status !== "ready" ||
-          outcome.runId !== candidate.runId ||
-          outcome.ownerSessionId !== candidate.ownerSessionId ||
-          outcome.workspaceId !== candidate.workspaceId ||
-          outcome.agentLabel !== label ||
-          outcome.paneId !== candidate.paneId ||
+          !sameAgentLaunch(outcome, candidate) ||
           state.build === undefined ||
           !sameRuntimeBuild(outcome.build, state.build)
         )
@@ -4058,8 +4172,9 @@ export function registerManagedAgentSessionStartHandler(
       // The owner can refresh the same run while roster preparation yields. Adopt the
       // latest exact state and keep the locked check against any subsequent change.
       const existing = retainedLaunch ? readVerifiedReloadState() : readAgentState(mailbox);
+      if (admission && existing) throw new Error("Core A3 does not recover managed state");
       verified = candidate;
-      if (options.delegationEnabled) options.statusRuntime.start(ctx);
+      if (options.delegationEnabled && !admission) options.statusRuntime.start(ctx);
       if (existing && !options.sameIdentity(existing, candidate))
         throw new Error("agent session identity changed while state existed");
       execution.assignment = candidate;
@@ -4138,6 +4253,8 @@ export function registerManagedAgentSessionStartHandler(
         validateManagedAgentDefinition(await options.getAgentDefinitions(ctx));
         startupStage = "bootstrap";
         bootstrap = readAgentBootstrap(mailbox);
+        if (admission && (bootstrap || !reservedSessionIsFresh()))
+          throw new Error("Core A3 requires a fresh session without external bootstrap");
         if (bootstrap) {
           if (
             bootstrap.runId !== candidate.runId ||
@@ -4162,6 +4279,8 @@ export function registerManagedAgentSessionStartHandler(
       }
       const finishStartup = async () => {
         if (!execution.assignment) throw new Error("Managed Agent startup state is unavailable");
+        const admitted = admission ? await verifyAdmission() : undefined;
+        execution.terminalOwner = admitted?.owner;
         startupStage = "mailbox_state";
         const release = options.claimAssignmentLock(mailbox, "session_start", {
           label: execution.assignment.agentLabel,
@@ -4169,6 +4288,7 @@ export function registerManagedAgentSessionStartHandler(
         });
         try {
           const current = readAgentState(mailbox);
+          if (admitted && current) throw new Error("Core A3 requires a fresh mailbox");
           if (current && !options.sameIdentity(current, execution.assignment))
             throw new Error("agent session identity changed while state existed");
           if (existing !== undefined && current === undefined)
@@ -4192,8 +4312,8 @@ export function registerManagedAgentSessionStartHandler(
         }
         if (options.delegationEnabled) {
           startupStage = "controller_recovery";
-          managedAgentControllerIdentity(ctx);
-          await options.recoverControllerRuntimes(ctx, metadataSignal);
+          options.managedAgentControllerIdentity(ctx);
+          if (!admitted) await options.recoverControllerRuntimes(ctx, metadataSignal);
         }
         if (expectedStartupModel) {
           startupStage = "model_restore";
@@ -4208,7 +4328,8 @@ export function registerManagedAgentSessionStartHandler(
         if (options.delegationEnabled) options.setControllerReady(true);
         if (execution.assignment.activeRequestId)
           options.touchActivity(Date.now(), forceActivityTouch);
-        if (options.delegationEnabled) options.startControllerHealthScanner(ctx, metadataSignal);
+        if (options.delegationEnabled && !admitted)
+          options.startControllerHealthScanner(ctx, metadataSignal);
         execution.initialized = true;
         const definition = process.env.PI_HERDSMAN_AGENT_DEFINITION!;
         const label = execution.assignment.agentLabel;
@@ -4225,7 +4346,7 @@ export function registerManagedAgentSessionStartHandler(
           (error) => options.appendError(ctx, error),
         );
         options.pumpRequest(ctx);
-        if (!options.delegationEnabled && ctx.mode === "tui" && ctx.hasUI)
+        if (!admitted && !options.delegationEnabled && ctx.mode === "tui" && ctx.hasUI)
           options.startLeafStatus(ctx);
         startupStage = "metadata";
         const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
@@ -4250,6 +4371,7 @@ export function registerManagedAgentSessionStartHandler(
           if (!current || !options.sameIdentity(current, candidate))
             throw new Error("agent session identity changed before startup outcome");
           writeAgentStartupOutcome(mailbox, {
+            ...admitted?.startupEvidence,
             version: 5,
             build: options.build,
             runId: candidate.runId,

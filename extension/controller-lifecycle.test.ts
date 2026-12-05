@@ -51,7 +51,7 @@ import {
   writeProjectAssignment,
   writeProjectMessage,
 } from "./supervision.ts";
-import { worktreeGroupScope } from "./herdr.ts";
+import { legacyAgentExecution, worktreeGroupScope } from "./herdr.ts";
 import support from "./support.ts";
 
 test("local header activity follows Pi lifecycle and session-scoped prompts", async () => {
@@ -1507,6 +1507,7 @@ test("manager and chief root generations set launch owner without changing owner
     const controller = createAgentController(
       pi.pi as never,
       {
+        legacyTerminal: legacyAgentExecution(pi.pi as never),
         scope: { kind: "root" },
         rootDelegationPolicy: () => "all",
         rootDelegationGeneration: () => ({

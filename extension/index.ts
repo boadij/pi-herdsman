@@ -1,4 +1,14 @@
 import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
+import {
+  assertCoreA3LaunchSupported,
+  coreA3PrototypeLaunch,
+  coreA3TerminalAddress,
+  detectTerminalEnvironment,
+  observeOrdinaryCoreA3Session,
+  coreA3Workspace,
+  observeCoreA3Session,
+} from "./core-a3.ts";
+import { coreA3TerminalOwner, coreA3ManagedAdmission } from "./core-a3-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -20,7 +30,7 @@ import {
   chiefGlobalInstructions as selectChiefGlobalInstructions,
   chiefSystemPrompt as buildChiefSystemPrompt,
 } from "./chief-prompt.ts";
-import { createChiefProjectRuntime } from "./chief-project.ts";
+import { createChiefProjectRuntime, listUnsettledManagerLaunches } from "./chief-project.ts";
 import { openWorkspace, renameWorkspace } from "./workspace-lifecycle.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "./coordinator-target.ts";
 import { discoverEnvironment } from "./project-discovery.ts";
@@ -77,6 +87,7 @@ import { DEFINITION_NAME_PATTERN } from "./definition-identity.ts";
 import { sessionAgentModelCatalog } from "./agent-model-overrides.ts";
 import {
   captureStartupDiagnostic,
+  legacyAgentExecution,
   herdrSessionSnapshot,
   paneProcess,
   matchesCoordinatorObservation,
@@ -135,6 +146,9 @@ import {
 import {
   acquireCoordinatorAdmission,
   acquireProcessLock,
+  sessionActivationLockPath,
+  readProcessLockStatus,
+  acquireSessionActivationLock,
   claimAssignmentLock as claimManagedAssignmentLock,
   ProcessLockOccupiedError,
   tryClaimAssignmentLock,
@@ -166,6 +180,7 @@ import {
   readManagerDescriptorStatus,
   listManagerDescriptors,
   listCoordinatorStartupRecords,
+  hasAccountManagerSession,
   matchesStartupAttestation,
   sameManagerDescriptor,
   writeProjectAssignment,
@@ -194,6 +209,7 @@ import {
   samePeerLeadGeneration,
   writePeerLeadRecord,
   drainCoordinationInbox,
+  withProjectAssignmentAuthority,
   COORDINATION_MESSAGE_KINDS,
 } from "./supervision.ts";
 import { fail, OperationError } from "./errors.ts";
@@ -320,10 +336,13 @@ ${LEAD_SCOPE_DESCRIPTION}
 ${WORK_CONTINUATION_GUIDANCE}
 ${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
 ${LEAD_SUPERVISOR_PEER_GUIDANCE}`;
-const ORDINARY_LEAD_CHARTER = `## Lead role
+const ordinaryLeadCharter = (coordination: boolean) => `## Lead role
 You are an ordinary Lead for this Pi session.
-${COMMON_LEAD_GUIDANCE}
-Your Agent assignments and file handoffs are recipient-specific. Peer messages coordinate work but do not independently transfer execution ownership.`;
+${AUTHORITY_GUIDANCE}
+${LEAD_SCOPE_DESCRIPTION}
+${WORK_CONTINUATION_GUIDANCE}
+${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
+${coordination ? LEAD_SUPERVISOR_PEER_GUIDANCE + "\n" : ""}Your Agent assignments and file handoffs are recipient-specific.${coordination ? " Peer messages coordinate work but do not independently transfer execution ownership." : ""}`;
 const MANAGED_LEAD_GUIDANCE = `Managed Lead identity is permanent for this exact Pi session. Only a current exact work assignment permits execution of that assignment; unavailable or retired assignment state does not grant ordinary Lead execution authority. Exactly owned Agent recovery remains separate. Use native Pi /fork or /clone for independent ordinary continuation; this does not create a separate Git checkout or fresh process configuration.
 For a verified managed project assignment, assignment required evidence is automatically inherited by newly accepted descendant Agent assignments; sibling Lead assignments do not automatically inherit it.
 A Lead's delegation task and ordinary files are recipient-specific; they do not create assignment requirements.
@@ -407,17 +426,23 @@ function claimAssignmentLock(
   }
 }
 
-function isManagedAgentEnvironment(): boolean {
-  return managedAgentEnvironmentError() === undefined;
+function hasCoreManagedAgentMarkers(env = process.env): boolean {
+  return [
+    "PI_HERDSMAN_CORE_A3_RESERVATION",
+    "PI_HERDSMAN_RUN_ID",
+    "PI_HERDSMAN_OWNER_SESSION_ID",
+    "PI_HERDSMAN_ROOT_SESSION_ID",
+    "PI_HERDSMAN_OWNER_DISPLAY",
+    "PI_HERDSMAN_LABEL",
+    "PI_HERDSMAN_WORKSPACE_ID",
+    "PI_HERDSMAN_AGENT_DEFINITION",
+    "PI_HERDSMAN_DEPTH",
+    "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS",
+    "PI_HERDSMAN_EXPECTED_STARTUP_MODEL",
+    "PI_SUBAGENT_CHILD",
+    "PI_SUBAGENT_PARENT_SESSION",
+  ].some((key) => env[key] !== undefined);
 }
-const role = (): Role =>
-  isManagedAgentEnvironment()
-    ? "managed-agent"
-    : process.env.PI_HERDSMAN_MAILBOX !== undefined
-      ? "unmanaged"
-      : process.env.HERDR_ENV === "1"
-        ? "lead"
-        : "unmanaged";
 async function placementSettings(_ctx: ExtensionContext): Promise<{ effective: SpawnPlacement }> {
   return { effective: readConfig().spawnPlacement };
 }
@@ -640,6 +665,142 @@ export default function (pi: ExtensionAPI): void {
   registerExtensionImpl(pi);
 }
 
+type MenuItem = SelectItem & { help?: string; searchText?: string };
+const selectMenu = async (
+  ctx: ExtensionContext,
+  title: string,
+  items: readonly MenuItem[],
+  selectedValue?: string,
+): Promise<string | undefined> => {
+  if (ctx.mode !== "tui") {
+    const options = items.map((item) =>
+      item.description ? `${item.label}  ${item.description}` : item.label,
+    );
+    const selected = await ctx.ui.select(title, options);
+    const index = selected === undefined ? -1 : options.indexOf(selected);
+    return index >= 0 ? items[index]?.value : undefined;
+  }
+  return (await ctx.ui.custom(
+    (tui: any, theme: any, keybindings: any, done: (value: unknown) => void) => {
+      const input = new Input();
+      const listContainer = new Container();
+      const maxHelpCharacters = 280;
+      const helpArea = items.some((item) => collapseDisplayText(item.help, maxHelpCharacters))
+        ? new Container()
+        : undefined;
+      const helpText = new TuiText("", 1, 0);
+      const emptyHelp = new Spacer(1);
+      const updateHelp = (item: SelectItem | null): void => {
+        if (!helpArea) return;
+        const help = collapseDisplayText((item as MenuItem | null)?.help, maxHelpCharacters);
+        helpArea.clear();
+        if (help) {
+          helpText.setText(theme.fg("dim", help));
+          helpArea.addChild(helpText);
+        } else {
+          helpArea.addChild(emptyHelp);
+        }
+      };
+      const maxPrimaryColumnWidth = Math.max(
+        12,
+        ...items.map((item) => visibleWidth(item.label) + 2),
+      );
+      let filtered: MenuItem[] = [...items];
+      let list: SelectList | undefined;
+      let previousQuery = input.getValue();
+      const rebuildList = (): void => {
+        const query = input.getValue();
+        filtered = query.trim()
+          ? fuzzyFilter([...items], query, (item) =>
+              [item.label, item.description, item.searchText].filter(Boolean).join(" "),
+            )
+          : [...items];
+        listContainer.clear();
+        if (!filtered.length) {
+          list = undefined;
+          listContainer.addChild(new TuiText(theme.fg("muted", "No matching options"), 1, 0));
+          updateHelp(null);
+          return;
+        }
+        list = new SelectList(filtered, 8, getSelectListTheme(), {
+          minPrimaryColumnWidth: 12,
+          maxPrimaryColumnWidth,
+        });
+        const index = query.trim() ? 0 : filtered.findIndex((item) => item.value === selectedValue);
+        list.setSelectedIndex(index >= 0 ? index : 0);
+        list.onSelect = (item) => done(item.value);
+        list.onCancel = () => done(undefined);
+        list.onSelectionChange = updateHelp;
+        listContainer.addChild(list);
+        updateHelp(list.getSelectedItem());
+      };
+      input.onSubmit = () => {
+        const selected = list?.getSelectedItem();
+        if (selected) done(selected.value);
+      };
+      input.onEscape = () => done(undefined);
+      rebuildList();
+      const body = new Container();
+      body.addChild(input);
+      body.addChild(new Spacer(1));
+      body.addChild(listContainer);
+      const container = new Container();
+      populateMenuFrame(
+        container,
+        theme,
+        title,
+        body,
+        "Type to filter · ↑↓ navigate · Enter select · Esc back",
+        helpArea,
+      );
+      return {
+        get focused() {
+          return input.focused;
+        },
+        set focused(value: boolean) {
+          input.focused = value;
+        },
+        render: (width: number) => container.render(width),
+        invalidate: () => container.invalidate(),
+        handleInput: (data: string) => {
+          if (
+            keybindings.matches(data, "tui.select.up") ||
+            keybindings.matches(data, "tui.select.down")
+          ) {
+            const selected = list?.getSelectedItem();
+            if (selected && list) {
+              const index = filtered.findIndex((item) => item.value === selected.value);
+              const next = keybindings.matches(data, "tui.select.up")
+                ? index <= 0
+                  ? filtered.length - 1
+                  : index - 1
+                : index < 0 || index === filtered.length - 1
+                  ? 0
+                  : index + 1;
+              list.setSelectedIndex(next);
+              updateHelp(list.getSelectedItem());
+            }
+          } else if (keybindings.matches(data, "tui.select.confirm")) {
+            const selected = list?.getSelectedItem();
+            if (selected) done(selected.value);
+          } else if (keybindings.matches(data, "tui.select.cancel")) {
+            done(undefined);
+          } else {
+            input.handleInput(data);
+            const query = input.getValue();
+            if (query !== previousQuery) {
+              previousQuery = query;
+              rebuildList();
+            }
+          }
+          tui.requestRender();
+        },
+      };
+    },
+    { blocked: { kind: "question", message: title } },
+  )) as string | undefined;
+};
+
 function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignmentLockHooks): void {
   const registerNoArgs = (
     name: string,
@@ -681,8 +842,25 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   let leadStatusRuntime: ReturnType<typeof registerLeadRuntime>["statusRuntime"];
   let leadHerdRunRuntime!: NonNullable<ReturnType<typeof registerLeadRuntime>["herdRunRuntime"]>;
 
+  const terminalEnvironment = detectTerminalEnvironment();
+  const invalidTerminal =
+    terminalEnvironment === "conflict" || terminalEnvironment === "incomplete";
+  const managed =
+    process.env.PI_HERDSMAN_MAILBOX !== undefined ||
+    ((terminalEnvironment === "core" || invalidTerminal) && hasCoreManagedAgentMarkers());
+  const withUnassignedSession = (id: string, operation: () => void) =>
+    withProjectAssignmentAuthority((assignments) => {
+      if (assignments.has(id)) throw new Error("This Pi session has a Manager assignment");
+      operation();
+    });
+  const terminalAdmission =
+    terminalEnvironment === "core" ? coreA3ManagedAdmission(withUnassignedSession) : undefined;
+  const managedPaneId = terminalAdmission ? coreA3TerminalAddress() : undefined;
   const agentEnvError =
-    process.env.PI_HERDSMAN_MAILBOX !== undefined ? managedAgentEnvironmentError() : undefined;
+    managed &&
+    (invalidTerminal
+      ? "invalid terminal environment"
+      : managedAgentEnvironmentError(managedPaneId, !!terminalAdmission));
   if (agentEnvError) {
     pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
       pi.setActiveTools([]);
@@ -699,6 +877,15 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       block: true,
       reason: "Invalid managed Agent startup environment.",
     }));
+    return;
+  }
+  if (invalidTerminal) {
+    pi.on("session_start", (_event, ctx) => {
+      ctx.ui.notify(
+        "Herdsman unavailable: conflicting or incomplete native terminal environment.",
+        "error",
+      );
+    });
     return;
   }
   pi.registerEntryRenderer(AGENT_DEFINITIONS_ENTRY, (entry, options, theme) => {
@@ -824,7 +1011,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const showHerdsmanVersion = (ctx: ExtensionCommandContext) => {
     ctx.ui.notify(formatRuntimeBuildDetails(HERDSMAN_BUILD, HERDSMAN_EXTENSION_PATH));
   };
-  const processRole = role();
+  const processRole: Role = managed ? "managed-agent" : terminalEnvironment ? "lead" : "unmanaged";
   if (processRole === "unmanaged") {
     registerUpgradeNotice(pi, HERDSMAN_BUILD);
     registerNoArgs(
@@ -852,6 +1039,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     "scope" | "build" | "onWorkChanged" | "onWorktreeRemoved"
   > = {
     afterRequestPublishedForTest: lockHooks?.afterRequestPublished,
+    legacyTerminal: legacyAgentExecution(pi),
     extensionPath: HERDSMAN_EXTENSION_PATH,
     isContextRetired: (manager) => retiredManagedSession(manager),
     snapshotDependencies: {
@@ -1005,6 +1193,72 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       appendDurableError(pi, ctx, "pi_herdsman_cleanup_error", error);
     },
   };
+  const coreLead = processRole === "lead" && terminalEnvironment === "core";
+  let coreOwner: (ReturnType<typeof coreA3TerminalOwner> & { workspaceId: string }) | undefined;
+  const ordinaryTerminal = coreLead
+    ? {
+        async admit(ctx: ExtensionContext, signal: AbortSignal) {
+          const prototype = coreA3PrototypeLaunch();
+          const binding = prototype
+            ? await observeCoreA3Session(ctx, false)
+            : await observeOrdinaryCoreA3Session(ctx);
+          signal.throwIfAborted();
+          const activationPath = sessionActivationLockPath(binding.session.path);
+          const activation = acquireSessionActivationLock(binding.session.path, true);
+          const { id, path } = binding.session;
+          const assertOrdinarySession = () => {
+            const unsettled = listUnsettledManagerLaunches();
+            if (
+              ctx.sessionManager.getSessionId() !== id ||
+              !unsettled.complete ||
+              unsettled.sessions.includes(id) ||
+              hasAccountManagerSession(id, path)
+            )
+              throw new Error("Ordinary Core admission cannot verify a non-Manager session");
+            const mailboxes = scanAgentStates();
+            if (
+              mailboxes.issues.length ||
+              mailboxes.states.some(
+                ({ state }) => state.piSessionId === id || state.piSessionFile === path,
+              )
+            )
+              throw new Error(
+                "Ordinary Core admission cannot verify an unassigned non-Manager session",
+              );
+          };
+          try {
+            withUnassignedSession(id, assertOrdinarySession);
+            coreOwner = {
+              ...coreA3TerminalOwner(binding, (dispatch) =>
+                withUnassignedSession(id, () => {
+                  const { live, claim } = readProcessLockStatus(
+                    activationPath,
+                    "session activation",
+                    true,
+                  );
+                  if (
+                    !live ||
+                    claim.pid !== activation.claim.pid ||
+                    claim.id !== activation.claim.id
+                  )
+                    throw new Error("Ordinary Core Lead lost its session admission");
+                  assertOrdinarySession();
+                  dispatch();
+                }),
+              ),
+              workspaceId: coreA3Workspace(binding.server.id, binding.session.id),
+            };
+            return () => {
+              coreOwner = undefined;
+              activation.release();
+            };
+          } catch (error) {
+            activation.release();
+            throw error;
+          }
+        },
+      }
+    : undefined;
   const FILES_SCHEMA = Type.Optional(
     Type.Array(
       Type.String({
@@ -1251,9 +1505,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       return `${MANAGER_ROLE_CONTRACT}\n\n${leadRuntimes.supervisoryProfileBody(ctx, "manager")}`;
     const kind = leadRuntimes.sessionKindForPrompt(ctx);
     if (kind === "ordinary")
-      return `${ORDINARY_LEAD_CHARTER}${
+      return `${ordinaryLeadCharter(!coreLead)}${
         leadRuntimes.leadExecutionPresentation().nativeOnly
-          ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
+          ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile before trying again. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
           : ""
       }`;
     if (kind === "managed") return MANAGED_LEAD_CHARTER;
@@ -1523,8 +1777,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       managerTools: MANAGER_TOOLS,
       isActiveManager: () => activeRole() === "manager" && !leadRuntime.roleSuspended,
       isActiveLead: () => activeRole() === "lead",
-      prepareLeadSupervisorStateMessage: (ctx: ExtensionContext) =>
-        leadRuntimes.coordinationRuntime!.prepareLeadSupervisorStateMessage(ctx),
+      prepareLeadSupervisorStateMessage: async (ctx: ExtensionContext) =>
+        coreLead
+          ? undefined
+          : leadRuntimes.coordinationRuntime!.prepareLeadSupervisorStateMessage(ctx),
       selectSupervisorTool: (destination?: "manager" | "chief") => {
         const current = pi.getActiveTools();
         const next = current.filter(
@@ -1536,7 +1792,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       },
       definitionRoster: () => startupDefinitionRoster,
       modelCatalog: (ctx: ExtensionContext) => {
-        if (!pi.getActiveTools().includes("delegate_agent")) return undefined;
+        if (coreLead || !pi.getActiveTools().includes("delegate_agent")) return undefined;
         const config = readConfig();
         if (!config.allowAgentModelOverrides) return undefined;
 
@@ -1572,143 +1828,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           ];
     let ownTools: string[] | undefined;
     const ownToolsSnapshot = (): { ownTools?: string[] } => (ownTools ? { ownTools } : {});
-    type MenuItem = SelectItem & { help?: string; searchText?: string };
-    const selectMenu = async (
-      ctx: ExtensionContext,
-      title: string,
-      items: readonly MenuItem[],
-      selectedValue?: string,
-    ): Promise<string | undefined> => {
-      if (ctx.mode !== "tui") {
-        const options = items.map((item) =>
-          item.description ? `${item.label}  ${item.description}` : item.label,
-        );
-        const selected = await ctx.ui.select(title, options);
-        const index = selected === undefined ? -1 : options.indexOf(selected);
-        return index >= 0 ? items[index]?.value : undefined;
-      }
-      return (await ctx.ui.custom(
-        (tui: any, theme: any, keybindings: any, done: (value: unknown) => void) => {
-          const input = new Input();
-          const listContainer = new Container();
-          const maxHelpCharacters = 280;
-          const helpArea = items.some((item) => collapseDisplayText(item.help, maxHelpCharacters))
-            ? new Container()
-            : undefined;
-          const helpText = new TuiText("", 1, 0);
-          const emptyHelp = new Spacer(1);
-          const updateHelp = (item: SelectItem | null): void => {
-            if (!helpArea) return;
-            const help = collapseDisplayText((item as MenuItem | null)?.help, maxHelpCharacters);
-            helpArea.clear();
-            if (help) {
-              helpText.setText(theme.fg("dim", help));
-              helpArea.addChild(helpText);
-            } else {
-              helpArea.addChild(emptyHelp);
-            }
-          };
-          const maxPrimaryColumnWidth = Math.max(
-            12,
-            ...items.map((item) => visibleWidth(item.label) + 2),
-          );
-          let filtered: MenuItem[] = [...items];
-          let list: SelectList | undefined;
-          let previousQuery = input.getValue();
-          const rebuildList = (): void => {
-            const query = input.getValue();
-            filtered = query.trim()
-              ? fuzzyFilter([...items], query, (item) =>
-                  [item.label, item.description, item.searchText].filter(Boolean).join(" "),
-                )
-              : [...items];
-            listContainer.clear();
-            if (!filtered.length) {
-              list = undefined;
-              listContainer.addChild(new TuiText(theme.fg("muted", "No matching options"), 1, 0));
-              updateHelp(null);
-              return;
-            }
-            list = new SelectList(filtered, 8, getSelectListTheme(), {
-              minPrimaryColumnWidth: 12,
-              maxPrimaryColumnWidth,
-            });
-            const index = query.trim()
-              ? 0
-              : filtered.findIndex((item) => item.value === selectedValue);
-            list.setSelectedIndex(index >= 0 ? index : 0);
-            list.onSelect = (item) => done(item.value);
-            list.onCancel = () => done(undefined);
-            list.onSelectionChange = updateHelp;
-            listContainer.addChild(list);
-            updateHelp(list.getSelectedItem());
-          };
-          input.onSubmit = () => {
-            const selected = list?.getSelectedItem();
-            if (selected) done(selected.value);
-          };
-          input.onEscape = () => done(undefined);
-          rebuildList();
-          const body = new Container();
-          body.addChild(input);
-          body.addChild(new Spacer(1));
-          body.addChild(listContainer);
-          const container = new Container();
-          populateMenuFrame(
-            container,
-            theme,
-            title,
-            body,
-            "Type to filter · ↑↓ navigate · Enter select · Esc back",
-            helpArea,
-          );
-          return {
-            get focused() {
-              return input.focused;
-            },
-            set focused(value: boolean) {
-              input.focused = value;
-            },
-            render: (width: number) => container.render(width),
-            invalidate: () => container.invalidate(),
-            handleInput: (data: string) => {
-              if (
-                keybindings.matches(data, "tui.select.up") ||
-                keybindings.matches(data, "tui.select.down")
-              ) {
-                const selected = list?.getSelectedItem();
-                if (selected && list) {
-                  const index = filtered.findIndex((item) => item.value === selected.value);
-                  const next = keybindings.matches(data, "tui.select.up")
-                    ? index <= 0
-                      ? filtered.length - 1
-                      : index - 1
-                    : index < 0 || index === filtered.length - 1
-                      ? 0
-                      : index + 1;
-                  list.setSelectedIndex(next);
-                  updateHelp(list.getSelectedItem());
-                }
-              } else if (keybindings.matches(data, "tui.select.confirm")) {
-                const selected = list?.getSelectedItem();
-                if (selected) done(selected.value);
-              } else if (keybindings.matches(data, "tui.select.cancel")) {
-                done(undefined);
-              } else {
-                input.handleInput(data);
-                const query = input.getValue();
-                if (query !== previousQuery) {
-                  previousQuery = query;
-                  rebuildList();
-                }
-              }
-              tui.requestRender();
-            },
-          };
-        },
-        { blocked: { kind: "question", message: title } },
-      )) as string | undefined;
-    };
+
     const presentStopSummary = (summary: string): void => {
       pi.sendMessage(
         {
@@ -1944,6 +2064,69 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       formatSessionUsage,
     };
     if (controllerScope.kind === "root") {
+      if (!coreLead) {
+        registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
+          leadCommandRuntime.openExecutionMenu(ctx),
+        );
+        registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
+          leadCommandRuntime.setLeadMode("flexible", ctx),
+        );
+        registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
+          leadCommandRuntime.setLeadMode("orchestrate", ctx),
+        );
+      }
+      registerNoArgs(
+        "herdsman",
+        "Open Pi Herdsman",
+        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openHerdsmanMenu(ctx)),
+        true,
+      );
+      registerNoArgs(
+        "herdsman-version",
+        "Show loaded Herdsman version and fingerprint",
+        showHerdsmanVersion,
+        true,
+      );
+      if (!coreLead) {
+        registerNoArgs(
+          "herdsman-stats",
+          "Show session usage and costs",
+          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.showSessionStats(ctx)),
+          true,
+        );
+        registerNoArgs(
+          "herdsman-definitions",
+          "Open agent and coordinator definitions",
+          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
+          true,
+        );
+        registerNoArgs(
+          "herdsman-stop",
+          "Emergency stop current execution hierarchy",
+          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.confirmAndStopHierarchy(ctx)),
+          true,
+        );
+      }
+      pi.registerCommand("herdsman-placement", {
+        description: "Configure agent terminal layout",
+        getArgumentCompletions: (prefix) =>
+          coreLead ? [] : completeValues(["tab", "subtree", "split"], prefix),
+        handler: async (rawArgs, ctx) => {
+          if (!ctx.hasUI) return;
+          const placement = rawArgs.trim();
+          if (!placement || coreLead) {
+            await runHerdsmanAction(ctx, () => leadCommandRuntime.openPlacementMenu(ctx));
+            return;
+          }
+          if (!isSpawnPlacement(placement)) {
+            ctx.ui.notify("Usage: /herdsman-placement [tab|subtree|split]", "error");
+            return;
+          }
+          await runHerdsmanAction(ctx, () => leadCommandRuntime.setPlacement(placement, ctx));
+        },
+      });
+    }
+    if (controllerScope.kind === "root" && !coreLead) {
       const completeAssignedBranches = (prefix: string) => {
         const lease = leadRuntime.managerLease;
         if (!lease) return [];
@@ -1957,62 +2140,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           return [];
         }
       };
-      registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
-        leadCommandRuntime.openExecutionMenu(ctx),
-      );
-      registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
-        leadCommandRuntime.setLeadMode("flexible", ctx),
-      );
-      registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
-        leadCommandRuntime.setLeadMode("orchestrate", ctx),
-      );
-      registerNoArgs(
-        "herdsman",
-        "Open Pi Herdsman",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openHerdsmanMenu(ctx)),
-        true,
-      );
-      registerNoArgs(
-        "herdsman-version",
-        "Show loaded Herdsman version and fingerprint",
-        showHerdsmanVersion,
-        true,
-      );
-      registerNoArgs(
-        "herdsman-stats",
-        "Show session usage and costs",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.showSessionStats(ctx)),
-        true,
-      );
-      registerNoArgs(
-        "herdsman-definitions",
-        "Open agent and coordinator definitions",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
-        true,
-      );
-      registerNoArgs(
-        "herdsman-stop",
-        "Emergency stop current execution hierarchy",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.confirmAndStopHierarchy(ctx)),
-        true,
-      );
-      pi.registerCommand("herdsman-placement", {
-        description: "Configure agent terminal layout",
-        getArgumentCompletions: (prefix) => completeValues(["tab", "subtree", "split"], prefix),
-        handler: async (rawArgs, ctx) => {
-          if (!ctx.hasUI) return;
-          const placement = rawArgs.trim();
-          if (!placement) {
-            await runHerdsmanAction(ctx, () => leadCommandRuntime.openPlacementMenu(ctx));
-            return;
-          }
-          if (!isSpawnPlacement(placement)) {
-            ctx.ui.notify("Usage: /herdsman-placement [tab|subtree|split]", "error");
-            return;
-          }
-          await runHerdsmanAction(ctx, () => leadCommandRuntime.setPlacement(placement, ctx));
-        },
-      });
       if (process.env.HERDR_PANE_ID) {
         for (const role of ["manager", "chief"] as const) {
           const label = role === "manager" ? "Manager" : "Chief";
@@ -2555,7 +2682,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           }
         },
         autoActivateManager: (ctx: ExtensionContext) =>
-          readEffectiveConfig(ctx).autoActivateManager,
+          !coreLead && readEffectiveConfig(ctx).autoActivateManager,
         clearDefinitionRoster: () => {
           startupDefinitionRoster = undefined;
         },
@@ -2608,8 +2735,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       leadRuntimes = registerLeadRuntime(pi, {
         leadRuntime,
         leadToolState,
+        ordinaryTerminal,
         ownedToolNames,
-        leadCoordinationToolNames: LEAD_COORDINATION_TOOLS,
+        leadCoordinationToolNames: coreLead ? ["delegate_agent"] : LEAD_COORDINATION_TOOLS,
         supervisorToolNames: SUPERVISOR_TOOLS,
         onLeadRuntimeReady: (runtime: LeadRuntimeState, tools: typeof leadToolState) => {
           leadRuntime = runtime;
@@ -2618,6 +2746,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         controllerServices: {
           ...controllerServices,
           rootAgentAdmissionBlocked: hierarchyShutdown.blocksRootAgents,
+          ...(coreLead && {
+            freshTerminal: {
+              owner: () => coreOwner,
+              assertLaunchSupported: assertCoreA3LaunchSupported,
+            },
+            workspaceId: () => coreOwner?.workspaceId ?? "",
+          }),
         },
         identityHost: {
           build: HERDSMAN_BUILD,
@@ -2723,7 +2858,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         sessionStartOptions,
         sessionTreeOptions,
         shutdownOptions,
-        hasPane: () => !!process.env.HERDR_PANE_ID,
+        hasPane: () => !coreLead && !!process.env.HERDR_PANE_ID,
         sessionName: () => pi.getSessionName(),
         queueLeadPresentation,
       });
@@ -2734,9 +2869,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       projectRuntime = leadRuntimes.projectRuntime!;
       leadHerdRunRuntime = leadRuntimes.herdRunRuntime!;
       leadRuntimes.controller!.registerTools(
-        controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
+        !coreLead && controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
       );
-      if (controllerScope.kind === "root") {
+      if (controllerScope.kind === "root" && !coreLead) {
         for (const destination of ["manager", "chief"] as const) {
           const name = `message_${destination}`;
           pi.registerTool({
@@ -2833,7 +2968,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   }
   if (processRole !== "managed-agent") {
     registerUpgradeNotice(pi, HERDSMAN_BUILD);
-    registerSkillLoader(pi, () => activeRole() === "chief");
+    if (!coreLead) registerSkillLoader(pi, () => activeRole() === "chief");
     return;
   }
   pi.registerTool({
@@ -2858,9 +2993,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       ctx: ExtensionContext,
     ) => {
       try {
-        const accepted = managedAgentRequiredEvidence(ctx);
+        const accepted = managedAgentRequiredEvidence(ctx, managedPaneId, !!terminalAdmission);
         if (!accepted) throw new Error();
-        const state = managedAgentIdentity(ctx);
+        const state = managedAgentIdentity(ctx, managedPaneId, !!terminalAdmission);
         const scoped = authorizedScopedResult(
           params.ref,
           state.rootSessionId ?? "",
@@ -2883,6 +3018,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     shellTimeoutSeconds: BUILTIN_SHELL_TIMEOUT_SECONDS,
     statusRuntime: leadStatusRuntime!,
     controllerOptions: { ...controllerServices, onWorkChanged: () => {} },
+    terminalAdmission,
+    paneId: managedPaneId,
     activityWriteMinMs: ACTIVITY_WRITE_MIN_MS,
     resultWriteMaxAttempts: RESULT_WRITE_MAX_ATTEMPTS,
     tryClaimAssignmentLock,
