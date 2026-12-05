@@ -220,6 +220,58 @@ test("ordinary Core admission holds the exact session lock but registers no dele
   assert.ok(!support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
 });
 
+test("ordinary Core admission refuses saved supervision or an assigned checkout", async (t) => {
+  setCoreEnvironment(t, false);
+  const storage = await import("./supervision.ts");
+  const runtime = storage.supervisionRuntime(join(support.testTmpRoot, "legacy-assignment.sock"));
+  const base = support.fakeContext();
+  const id = base.sessionManager.getSessionId();
+  const path = join(support.testTmpRoot, "core-authority-refusal.jsonl");
+  ordinarySession = { id, path };
+  t.after(() => {
+    ordinarySession = undefined;
+    support.realFs.rmSync(runtime.root, { recursive: true, force: true });
+  });
+  const refuse = async (ctx: typeof base, expected: RegExp) => {
+    const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+    const notices: string[] = [];
+    ctx.ui.notify = (message) => {
+      notices.push(message);
+    };
+    support.registerExtension!(lead.pi as never);
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.match(notices.at(-1)!, expected);
+    assert.equal(support.realFs.existsSync(realLock.sessionActivationLockPath(path)), false);
+    assert.deepEqual(lead.tools, []);
+    lead.events.get("session_shutdown")![0]!({}, ctx);
+  };
+  await refuse(
+    support.fakeContext(
+      [],
+      [
+        {
+          type: "custom",
+          customType: "pi-herdsman-role",
+          data: { sessionId: id, role: "chief", leadTools: [] },
+        },
+      ],
+    ),
+    /saved role/,
+  );
+  const checkoutPath = support.realFs.realpathSync(support.testTmpRoot);
+  const cwd = join(checkoutPath, "assigned-project");
+  support.realFs.mkdirSync(cwd);
+  storage.writeProjectAssignment(runtime, {
+    version: 2,
+    id: support.PARENT_SESSION_ID,
+    repoKey: "assigned-repo",
+    branch: "assigned-branch",
+    checkoutPath,
+    text: "owned by a different session",
+  });
+  await refuse({ ...support.fakeContext(), cwd }, /Manager-assigned checkout/);
+});
+
 test("a partial Core managed launch does not fall back to ordinary admission", async (t) => {
   setCoreEnvironment(t, false);
   process.env.PI_HERDSMAN_CORE_A3_RESERVATION = "";

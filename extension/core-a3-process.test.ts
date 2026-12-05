@@ -21,6 +21,20 @@ test("native snapshot preserves birth and counted argv without treating argv as 
   });
 });
 
+test("controlling terminal observation is separate from execution and rejects NODEV", () => {
+  assert.deepEqual(parseCoreA3ProcessSnapshot(wire(...instance, "134217728"), "terminal"), {
+    ...present,
+    tty: 134217728,
+  });
+  for (const fields of [
+    instance,
+    [...instance, "4294967295"],
+    [...instance, "01"],
+    [...instance, "1", "extra"],
+  ])
+    assert.deepEqual(parseCoreA3ProcessSnapshot(wire(...fields), "terminal"), unknown);
+});
+
 test("native protocol accepts only an explicit absence and rejects bad framing", () => {
   assert.deepEqual(parseCoreA3ProcessSnapshot(wire("gone"), "instance"), { kind: "gone" });
   for (const bad of [

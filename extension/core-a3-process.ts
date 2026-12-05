@@ -60,6 +60,12 @@ export function parseCoreA3ProcessSnapshot(
   )
     return { kind: "unknown" };
   const present = { kind: "present", birth, uid: Number(owner) } as const;
+  if (detail === "terminal") {
+    if (fields.length !== 4 || !/^(?:0|[1-9][0-9]{0,9})$/.test(exe ?? ""))
+      return { kind: "unknown" };
+    const tty = Number(exe);
+    return tty < 0xffffffff ? { ...present, tty } : { kind: "unknown" };
+  }
   if (fields.length === 3) return present;
   if (
     detail !== "execution" ||
@@ -81,7 +87,7 @@ export function observeCoreA3Process(
   const helper = trustedHelper();
   if (!helper) return { kind: "unknown" };
   try {
-    const result = spawnSync(helper, [String(pid), detail === "execution" ? detail : "instance"], {
+    const result = spawnSync(helper, [String(pid), detail], {
       env: {},
       timeout: 1000,
       maxBuffer: outputLimit,

@@ -82,6 +82,29 @@ fn observe(pid: i32, execution: bool) -> io::Result<()> {
     out.flush()
 }
 
+fn observe_terminal(pid: i32) -> Option<()> {
+    // Darwin sys/proc_info.h: the process has a controlling terminal.
+    const PROC_FLAG_CONTROLT: u32 = 0x80;
+    let before = instance(pid)?;
+    if before.pbi_uid != uid()
+        || before.pbi_flags & PROC_FLAG_CONTROLT == 0
+        || before.e_tdev == u32::MAX
+    {
+        return None;
+    }
+    let after = instance(pid)?;
+    if !same_instance(&before, &after)
+        || after.pbi_flags & PROC_FLAG_CONTROLT == 0
+        || before.e_tdev != after.e_tdev
+    {
+        return None;
+    }
+    let (sec, usec, owner) = birth(&before);
+    let mut out = io::stdout().lock();
+    write!(out, "present\0{sec}:{usec}\0{owner}\0{}\0", before.e_tdev).ok()?;
+    out.flush().ok()
+}
+
 fn same_instance(a: &libc::proc_bsdinfo, b: &libc::proc_bsdinfo) -> bool {
     a.pbi_pid == b.pbi_pid && a.pbi_ppid == b.pbi_ppid && birth(a) == birth(b)
 }
@@ -418,11 +441,16 @@ fn run() -> Option<()> {
             let link = AppLink::discover(&target)?;
             relay(OsStr::from_bytes(&link.path), None, Some((&target, &link)))
         }
-        [value, mode] if mode == "instance" || mode == "execution" => {
+        [value, mode] if mode == "instance" || mode == "execution" || mode == "terminal" => {
             if !matches!(value.as_bytes().first(), Some(b'1'..=b'9')) {
                 return None;
             }
-            observe(value.to_str()?.parse().ok()?, mode == "execution").ok()
+            let pid = value.to_str()?.parse().ok()?;
+            if mode == "terminal" {
+                observe_terminal(pid)
+            } else {
+                observe(pid, mode == "execution").ok()
+            }
         }
         _ => None,
     }

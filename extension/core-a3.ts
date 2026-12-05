@@ -1,4 +1,5 @@
 // Opt-in Core execution and exact native binding.
+import { createHash } from "node:crypto";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -167,7 +168,7 @@ function rpc(
   });
 }
 
-export type CoreA3ProcessDetail = "instance" | "execution";
+export type CoreA3ProcessDetail = "instance" | "execution" | "terminal";
 export type CoreA3ProcessObservation =
   | { kind: "gone" | "unknown" }
   | {
@@ -175,6 +176,7 @@ export type CoreA3ProcessObservation =
       // Opaque per-platform instance identity, including across PID reuse.
       birth: string;
       uid: number;
+      tty?: number;
       execution?: { exe: string; argv: string[]; cwd: string };
     };
 
@@ -311,6 +313,11 @@ type Process = {
   cwd: string;
 };
 export type CoreA3Binding = { server: Server; process: Process; session: Session };
+type OrdinaryTerminal = { tty: number; launchPid: number; launchBirth: string };
+export type OrdinaryCoreA3Binding = CoreA3Binding & {
+  terminal: OrdinaryTerminal;
+  installed: { core: string; pi: string; helperSha256: string };
+};
 type Reservation = { session: Session; owner: CoreA3Binding; runId: string };
 
 function sessionHeader(session: Session, cwd: string) {
@@ -386,7 +393,25 @@ function trustedInstalledExecutable(path: string, uid: number) {
   }
 }
 
-export async function observeOrdinaryCoreA3Session(ctx: ExtensionContext): Promise<CoreA3Binding> {
+function observeOrdinaryTerminal(t: { pid: number }, pid: number, birth: string): OrdinaryTerminal {
+  const current = ownedProcess(pid, "terminal");
+  const launch = ownedProcess(t.pid, "terminal");
+  check(
+    current.birth === birth && current.tty !== undefined && current.tty === launch.tty,
+    "Core terminal controlling device or Pi generation mismatch",
+  );
+  return { tty: current.tty, launchPid: t.pid, launchBirth: launch.birth };
+}
+
+function helperFingerprint() {
+  const helper = trustedHelper();
+  check(helper, "native Core observer unavailable");
+  return createHash("sha256").update(readFileSync(helper)).digest("hex");
+}
+
+export async function observeOrdinaryCoreA3Session(
+  ctx: ExtensionContext,
+): Promise<OrdinaryCoreA3Binding> {
   const uid = process.getuid?.();
   check(
     process.platform === "darwin" && uid && trustedHelper(),
@@ -409,6 +434,7 @@ export async function observeOrdinaryCoreA3Session(ctx: ExtensionContext): Promi
     join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
     uid,
   );
+  const helperSha256 = helperFingerprint();
   const session = ordinaryCoreA3Session(ctx);
   const { birth, execution } = ownedProcess(process.pid, "execution");
   check(execution?.exe === pi && execution.cwd === ctx.cwd, "current Pi executable/cwd mismatch");
@@ -423,15 +449,17 @@ export async function observeOrdinaryCoreA3Session(ctx: ExtensionContext): Promi
         t.foreground?.pid === process.pid,
       "current Pi is not the exact Core foreground leader",
     );
+    const terminal = observeOrdinaryTerminal(t, process.pid, birth);
     checkServerProcess(server);
     check(
-      ownedProcess(process.pid, "instance").birth === birth &&
-        equal(ordinaryCoreA3Session(ctx), session),
+      helperFingerprint() === helperSha256 && equal(ordinaryCoreA3Session(ctx), session),
       "current Pi execution changed",
     );
     return {
       server,
       session,
+      terminal,
+      installed: { pi, core, helperSha256 },
       process: {
         address,
         created: t.created_ms,
@@ -442,6 +470,61 @@ export async function observeOrdinaryCoreA3Session(ctx: ExtensionContext): Promi
       },
     };
   });
+}
+
+export async function verifyOrdinaryCoreA3Session(
+  owner: OrdinaryCoreA3Binding,
+  ctx: ExtensionContext,
+  persisted: boolean,
+): Promise<void> {
+  const { installed, process: p, server, session } = owner;
+  check(
+    process.pid === p.pid &&
+      ctx.cwd === p.cwd &&
+      process.cwd() === p.cwd &&
+      ctx.isProjectTrusted() &&
+      ctx.sessionManager.getSessionId() === session.id &&
+      ctx.sessionManager.getSessionFile() === session.path &&
+      ctx.sessionManager.getHeader()?.id === session.id &&
+      ctx.sessionManager.getHeader()?.cwd === p.cwd &&
+      detectTerminalEnvironment() === "core" &&
+      !coreA3PrototypeLaunch() &&
+      coreA3TerminalAddress() === p.address &&
+      process.env.HC_TERMINAL_SOCKET === server.endpoint,
+    "admitted Pi session or native environment changed",
+  );
+  check(helperFingerprint() === installed.helperSha256, "admitted native Core observer changed");
+  await withServer(
+    { endpoint: server.endpoint, core: installed.core },
+    ctx.signal,
+    server,
+    async (connected, call) => {
+      const t = await call("terminal.get", { terminal: p.address });
+      check(
+        t?.address === p.address && t.state === "live" && t.created_ms === p.created,
+        "admitted Core terminal generation changed",
+      );
+      const { birth, execution } = ownedProcess(p.pid, "execution");
+      check(
+        birth === p.birth &&
+          execution?.exe === installed.pi &&
+          execution.cwd === p.cwd &&
+          equal(execution.argv, p.argv),
+        "admitted Pi execution changed",
+      );
+      check(
+        equal(observeOrdinaryTerminal(t, p.pid, birth), owner.terminal),
+        "admitted controlling terminal association changed",
+      );
+      if (persisted || lstatSync(session.path, { throwIfNoEntry: false }))
+        sessionHeader(session, p.cwd);
+      checkServerProcess(connected);
+      check(
+        helperFingerprint() === installed.helperSha256,
+        "admitted native Core observer changed",
+      );
+    },
+  );
 }
 
 function sameTerminal(t: any, address: string, cwd: string, argv?: string[]) {

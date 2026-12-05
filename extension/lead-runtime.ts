@@ -206,7 +206,7 @@ import {
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
 import { ensureManagerGitRepository } from "./manager-git.ts";
 
@@ -2012,6 +2012,60 @@ export function createLeadAgentEventRuntime(host: {
       };
     },
   };
+}
+
+function leadSessionKindEvidence(entries: readonly unknown[], sessionId: string) {
+  return {
+    identity: readSessionKind(entries, sessionId),
+    binding: readCoordinatorDefinitionBinding(entries, sessionId),
+    assignments: globalProjectAssignmentSnapshot(),
+  };
+}
+
+export function assertFreshOrdinaryLeadIdentity(ctx: ExtensionContext): void {
+  const sessionId = ctx.sessionManager.getSessionId();
+  const entries = ctx.sessionManager.getEntries();
+  const { identity, binding, assignments } = leadSessionKindEvidence(entries, sessionId);
+  if (
+    identity ||
+    binding ||
+    assignments.has(sessionId) ||
+    sessionLeadRoleState(ctx.sessionManager.getBranch(), sessionId) ||
+    entries.some(
+      (entry) =>
+        !(
+          entry.type === "model_change" ||
+          entry.type === "thinking_level_change" ||
+          (entry.type === "message" && entry.message.role === "system")
+        ),
+    )
+  )
+    throw new Error(
+      "Fresh ordinary Lead required; saved role, assigned session or prior session history found",
+    );
+}
+
+export function assertUnassignedLeadCheckout(ctx: ExtensionContext): void {
+  const cwd = realpathSync.native(ctx.cwd);
+  for (const matches of globalProjectAssignmentSnapshot().values()) {
+    for (const { assignment } of matches) {
+      let checkout = assignment.checkoutPath;
+      if (!checkout) {
+        const saved = readAssignmentSessionCheckout(assignment);
+        if (saved.status !== "verified")
+          throw new Error(
+            "Cannot disambiguate a Manager checkout without exact session checkout evidence",
+          );
+        checkout = realpathSync.native(saved.cwd);
+      }
+      const target = relative(checkout, cwd);
+      if (
+        target === "" ||
+        (target !== ".." && !target.startsWith(".." + sep) && !isAbsolute(target))
+      )
+        throw new Error("Working directory is inside a Manager-assigned checkout");
+    }
+  }
 }
 
 export function resolveLeadProfile(
@@ -4075,17 +4129,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     // Keep the runtime unavailable until assignment evidence agrees with identity.
     sessionKind = undefined;
     assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
-    const entries = ctx.sessionManager.getEntries();
-    const identity = readSessionKind(entries, sessionId);
-    const binding = readCoordinatorDefinitionBinding(entries, sessionId);
+    const { identity, binding, assignments } = leadSessionKindEvidence(
+      ctx.sessionManager.getEntries(),
+      sessionId,
+    );
+    const matches = assignments.get(sessionId) ?? [];
     const attempt = explicit?.attempt;
     const launch = explicit?.launch;
     const assigned = attempt?.role === "assigned-lead";
     if (identity?.kind === "managed" && binding?.category === "lead")
       assignedLeadDefinitionName = binding.name;
-    const exactAssignments = globalProjectAssignmentSnapshot();
     const socket = process.env.HERDR_SOCKET_PATH;
-    const matches = exactAssignments.get(sessionId) ?? [];
     if (matches.length > 1) throw new Error("Multiple project assignments match the Lead session");
     if (
       matches.length === 1 &&

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import {
@@ -33,6 +34,8 @@ const argv = darwin
     ? readFileSync("/proc/self/cmdline", "utf8").split("\0").slice(0, -1)
     : [];
 const helper = "/trusted/core-a3-observer-macos";
+let helperFile: string | undefined;
+let observedTty = 42;
 const terminalArgv = darwin ? [helper, "clean-pi-lead", ...argv] : argv;
 const execution = { exe, argv, cwd };
 const child = { kind: "present", birth: "child-instance", uid: process.getuid?.() ?? -1 } as const;
@@ -53,14 +56,14 @@ if (darwin) {
     namedExports: {
       ...nativeProcess,
       coreA3ProcessSupported: () => true,
-      trustedHelper: () => helper,
+      trustedHelper: () => helperFile ?? helper,
       async withCoreA3Relay(
-        endpoint: string,
+        target: string | { endpoint: string },
         _signal: unknown,
         use: (pin: string, exchange: (line: string) => Promise<string>) => Promise<unknown>,
       ) {
         if (!peer) throw new Error("native peer unavailable");
-        const socket = createConnection(endpoint);
+        const socket = createConnection(typeof target === "string" ? target : target.endpoint);
         const reader = createInterface({ input: socket });
         const lines = reader[Symbol.asyncIterator]();
         try {
@@ -83,8 +86,9 @@ if (darwin) {
           return launchedGone
             ? { kind: "gone" }
             : { ...child, birth: "launched-instance", execution: launchedExecution };
-        if (pid === ownerPid) return { ...child, birth: "owner-instance", execution };
+        if (pid === ownerPid) return { ...child, birth: "owner-instance", execution, tty: 42 };
         assert.equal(pid, process.pid);
+        if (detail === "terminal") return { ...child, tty: observedTty };
         return detail === "instance" ? instance : details;
       },
     },
@@ -102,6 +106,7 @@ const {
   verifyCoreA3Child,
   verifyCoreA3Live,
   verifyCoreA3Startup,
+  verifyOrdinaryCoreA3Session,
 } = await import("./core-a3.ts");
 
 test("terminal environment only selects native candidates, never a partial prototype", () => {
@@ -169,7 +174,11 @@ test(
     const sessionFile = sessionManager.getSessionFile()!;
     const header = sessionManager.getHeader();
     writeFileSync(sessionFile, JSON.stringify(header) + "\n", { mode: 0o600 });
-    const ctx = { cwd, sessionManager } as unknown as ExtensionContext;
+    const ctx = {
+      cwd,
+      sessionManager,
+      isProjectTrusted: () => true,
+    } as unknown as ExtensionContext;
     const terminal = {
       address: "t1",
       argv: terminalArgv,
@@ -275,6 +284,55 @@ test(
       assert.deepEqual(binding.session, { id: sessionManager.getSessionId(), path: sessionFile });
       assert.equal(binding.server.id, id);
       assert.equal(binding.process.pid, process.pid);
+      if (darwin) {
+        // Core reports the original shell and a different foreground group leader.
+        const foreground = Object.assign(terminal, { foreground: { pid: ownerPid + 1 } });
+        foreground.pid = ownerPid;
+        helperFile = join(lane, "helper");
+        writeFileSync(helperFile, "immutable helper");
+        const ordinary = {
+          ...binding,
+          process: { ...binding.process, argv },
+          terminal: { tty: 42, launchPid: ownerPid, launchBirth: "owner-instance" },
+          installed: {
+            pi: exe,
+            core: exe,
+            helperSha256: createHash("sha256").update(readFileSync(helperFile)).digest("hex"),
+          },
+        };
+        delete process.env.PI_HERDSMAN_CORE_A3;
+        delete process.env.PI_HERDSMAN_CORE_A3_ID;
+        delete process.env.PI_HERDSMAN_CORE_A3_SOCKET;
+        delete process.env.PI_HERDSMAN_CORE_A3_PI;
+        try {
+          await verifyOrdinaryCoreA3Session(ordinary, ctx, true);
+          observedTty++;
+          await assert.rejects(
+            verifyOrdinaryCoreA3Session(ordinary, ctx, true),
+            /controlling device/,
+          );
+          observedTty--;
+          unlinkSync(sessionFile);
+          await verifyOrdinaryCoreA3Session(ordinary, ctx, false);
+          await assert.rejects(verifyOrdinaryCoreA3Session(ordinary, ctx, true));
+          writeFileSync(sessionFile, JSON.stringify(header) + "\n", { mode: 0o600 });
+          writeFileSync(helperFile, "replacement helper");
+          await assert.rejects(
+            verifyOrdinaryCoreA3Session(ordinary, ctx, true),
+            /observer changed/,
+          );
+          assert.equal(writes, 0);
+        } finally {
+          helperFile = undefined;
+          terminal.pid = process.pid;
+          Object.assign(process.env, {
+            PI_HERDSMAN_CORE_A3: "1",
+            PI_HERDSMAN_CORE_A3_ID: id,
+            PI_HERDSMAN_CORE_A3_SOCKET: endpoint,
+            PI_HERDSMAN_CORE_A3_PI: exe,
+          });
+        }
+      }
       await verifyCoreA3Live(binding);
       assert.equal(await coreA3Settled(binding), false);
       terminal.state = "finished";
