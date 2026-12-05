@@ -296,6 +296,25 @@ jobs:
         run: |
           expected=$(node -p "require('./package.json').devDependencies['@earendil-works/pi-coding-agent']")
           test "$(node_modules/.bin/pi --version)" = "$expected"
+      - name: Verify Herdr release checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          version=$(node -p "require('./package.json').piHerdsman.runtime.herdr.version")
+          gh api "repos/herdrdev/herdr/releases/tags/v${version}" |
+            jq -e --slurpfile manifest package.json '
+              $manifest[0].piHerdsman.runtime.herdr as $runtime |
+              . as $release |
+              .tag_name == ("v" + $runtime.version) and
+              .draft == false and .prerelease == false and
+              all($runtime.sha256 | to_entries[];
+                . as $pin |
+                [$release.assets[] | select(.name == ("herdr-" + $pin.key)) | .digest]
+                  == ["sha256:" + $pin.value])
+            ' >/dev/null
       - name: Install verified Herdr
         shell: bash
         run: |
