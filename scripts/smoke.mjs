@@ -11,7 +11,6 @@ import {
   readdir,
   realpath,
   rm,
-  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -22,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { matchesProjectMessageContent } from "./smoke-faux.mjs";
+import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
   correlatedOwnedAgentQuestion,
   correlatedOwnerMessage,
@@ -67,7 +67,6 @@ const scenarioNames = [
   "agent-crash-recovery",
   "deep-chain",
 ];
-const SMOKE_MODEL_KEY = "pi-herdsman.smoke-model";
 const MAX_SOCKET_PATH_BYTES = 100;
 const MAX_SESSION_BYTES = 8 * 1024 * 1024;
 const MAX_CHIEF_TREE_RESULT_BYTES = 16 * 1024;
@@ -465,18 +464,7 @@ export async function resolveSmokeModel(override, execute = run) {
     if (!model) throw new Error("smoke --model must not be empty");
     return model;
   }
-  try {
-    const { stdout } = await execute("git", ["config", "--get", SMOKE_MODEL_KEY], {
-      cwd: repoRoot,
-    });
-    const model = stdout.trim();
-    if (model) return model;
-  } catch (error) {
-    if (error?.code !== 1) throw error;
-  }
-  throw new Error(
-    `smoke model is not configured; run: git config --local ${SMOKE_MODEL_KEY} 'provider/model:thinking' or pass --model`,
-  );
+  return resolveConfiguredSmokeModel(repoRoot, execute);
 }
 
 export function selectSmokeModel(args, execute = run) {
@@ -3295,39 +3283,11 @@ async function createIsolation() {
   }
 }
 
-async function linkIfPresent(source, target) {
-  try {
-    await symlink(source, target);
-    return true;
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-export async function preparePi(paths, model, execute = run) {
-  const sourceAgentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+export function preparePi(paths, model, execute = run) {
   const env = isolatedEnv(process.env, paths);
-  const authArgs = ["auth", "check", "--model", model, "--no-refresh"];
-  try {
-    await execute("pi", authArgs, {
-      env,
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    return "ambient";
-  } catch {
-    if (!(await linkIfPresent(join(sourceAgentDir, "auth.json"), paths.authLink)))
-      throw new Error("Pi auth check failed and no current auth.json is available");
-    try {
-      await execute("pi", authArgs, {
-        env,
-        stdio: ["ignore", "ignore", "ignore"],
-      });
-      return "auth.json symlink";
-    } catch {
-      throw new Error("Pi auth check failed with ambient credentials and auth.json");
-    }
-  }
+  return preparePiAuth(paths.authLink, model, (args) =>
+    execute("pi", args, { env, stdio: ["ignore", "ignore", "ignore"] }),
+  );
 }
 
 export async function prepareFauxAgentOverlays(paths, extensionPath, names, execution = "") {

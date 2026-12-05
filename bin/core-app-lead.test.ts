@@ -1,8 +1,83 @@
 import assert from "node:assert/strict";
-import { lstatSync, readdirSync, rmSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { launchAppLead } from "./core-app-lead.ts";
+import { preparePiAuth } from "../scripts/live-smoke-pi.ts";
+import { exactSmokeSelector, installedPi, launchAppLead } from "./core-app-lead.ts";
+
+test("live auth checks twice only when it needs the source auth.json link", async (t) => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "core-pi-auth-test-"));
+  const old = process.env.PI_CODING_AGENT_DIR;
+  t.after(() => {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+    rmSync(root, { recursive: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = join(root, "source");
+  mkdirSync(process.env.PI_CODING_AGENT_DIR);
+  const source = join(root, "source", "auth.json");
+  const link = join(root, "auth.json");
+  writeFileSync(source, "{}", { mode: 0o600 });
+  let calls = 0;
+  assert.equal(
+    await preparePiAuth(link, "provider/model:high", async (args) => {
+      assert.deepEqual(args, ["auth", "check", "--model", "provider/model:high", "--no-refresh"]);
+      if (++calls === 1) throw new Error("not available in clean environment");
+      assert.equal(readlinkSync(link), source);
+    }),
+    "auth.json symlink",
+  );
+  assert.equal(calls, 2);
+});
+
+test("requires the active native Pi installation, not a wrapper or another version", (t) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "core-pi-test-"));
+  t.after(() => rmSync(home, { recursive: true }));
+  const base = join(home, ".local/share/pi");
+  const version = join(base, "versions/1.8.0");
+  mkdirSync(version, { recursive: true });
+  const pi = join(version, "pi");
+  const current = join(base, "current");
+  const uid = lstatSync(home).uid;
+  writeFileSync(pi, "#!/bin/sh\n", { mode: 0o700 });
+  symlinkSync(version, current);
+  assert.throws(() => installedPi(home, uid));
+  const header = Buffer.alloc(16);
+  header.writeUInt32LE(0xfeedfacf, 0);
+  header.writeUInt32LE(process.arch === "arm64" ? 0x0100000c : 0x01000007, 4);
+  header.writeUInt32LE(2, 12);
+  writeFileSync(pi, header);
+  assert.equal(installedPi(home, uid), pi);
+  rmSync(current);
+  symlinkSync(home, current);
+  writeFileSync(join(home, "pi"), header, { mode: 0o700 });
+  assert.throws(() => installedPi(home, uid));
+});
+
+test("requires a qualified model ID and explicit supported thinking level", () => {
+  assert.deepEqual(exactSmokeSelector("provider/group/model:medium"), {
+    provider: "provider",
+    model: "group/model:medium",
+  });
+  for (const selector of [
+    "model:medium",
+    "provider/model",
+    "provider/*:high",
+    "provider/model:bogus",
+  ])
+    assert.throws(() => exactSmokeSelector(selector));
+});
 
 const endpoint = "/private/tmp/synthetic/core.sock";
 const selected = {
@@ -34,6 +109,7 @@ test("refuses an unpinned handshake before allocating state or asking for a laun
         endpoint,
         selected,
         () => assert.fail("staged"),
+        async () => assert.fail("prepared"),
       ),
       /handshake refused/,
     );
@@ -45,7 +121,7 @@ test(
   "launches once with only fresh exclusive state, exact Pi selectors and Core identity",
   { skip: process.platform !== "darwin" },
   async () => {
-    for (const loseReply of [false, true]) {
+    for (const outcome of ["ready", "lost", "auth failure"]) {
       const methods: string[] = [];
       let lane: string | undefined;
       let name: string | undefined;
@@ -106,6 +182,7 @@ test(
               env: {
                 HOME: join(lane, "home"),
                 TMPDIR: join(lane, "tmp"),
+                PI_OFFLINE: "1",
                 PI_CODING_AGENT_DIR: join(lane, "profile"),
                 PI_CODING_AGENT_SESSION_DIR: join(lane, "sessions"),
                 PI_HERDSMAN_CORE_A3: "1",
@@ -114,7 +191,7 @@ test(
                 PI_HERDSMAN_CORE_A3_PI: selected.pi,
               },
             });
-            if (loseReply) throw new Error("synthetic lost launch reply");
+            if (outcome === "lost") throw new Error("synthetic lost launch reply");
             result = { ...params, address: "t1", parent: null, created_ms: 123 };
           }
           return JSON.stringify({ jsonrpc: "2.0", id, result });
@@ -125,11 +202,23 @@ test(
           lane = path;
           name = label;
         },
+        async (cwd) => {
+          if (outcome === "auth failure") {
+            lane = join(cwd, "..");
+            throw new Error("synthetic auth failure");
+          }
+        },
       );
       try {
-        if (loseReply) await assert.rejects(promise, /synthetic lost launch reply/);
-        else assert.equal(await promise, "t1");
-        assert.deepEqual(methods, ["hello", "server.status", "terminal.run"]);
+        if (outcome === "auth failure") {
+          await assert.rejects(promise, /synthetic auth failure/);
+          assert.equal(name, undefined);
+          assert.deepEqual(methods, ["hello", "server.status"]);
+        } else {
+          if (outcome === "lost") await assert.rejects(promise, /synthetic lost launch reply/);
+          else assert.equal(await promise, "t1");
+          assert.deepEqual(methods, ["hello", "server.status", "terminal.run"]);
+        }
       } finally {
         if (lane) rmSync(lane, { recursive: true });
       }

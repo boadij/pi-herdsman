@@ -6636,13 +6636,20 @@ test("smoke model falls back to effective Git config", async () => {
     undefined,
     async (file: string, args: string[], options?: { cwd?: string }) => {
       assert.equal(file, "git");
-      assert.deepEqual(args, ["config", "--get", "pi-herdsman.smoke-model"]);
+      assert.deepEqual(args, ["config", "--get-all", "pi-herdsman.smoke-model"]);
       assert.ok(options);
       assert.ok(options.cwd);
       return { stdout: "provider/model:xhigh\n", stderr: "", pid: 1 };
     },
   );
   assert.equal(model, "provider/model:xhigh");
+});
+
+test("smoke model refuses multiple configured values", async () => {
+  await assert.rejects(
+    resolveSmokeModel(undefined, async () => ({ stdout: "provider/one:low\nprovider/two:high\n" })),
+    /exactly one/,
+  );
 });
 
 test("smoke model requires configuration when no override exists", async () => {

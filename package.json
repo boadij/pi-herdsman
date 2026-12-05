@@ -61,6 +61,7 @@
     "lint": "oxlint",
     "check": "node scripts/check.mjs",
     "build": "node scripts/build.mjs",
+    "core:lead": "node dist/core-app-lead.js",
     "typecheck": "tsc --project tsconfig.json",
     "package:audit": "node scripts/package-audit.mjs",
     "validate": "npm run format:check && npm run typecheck && npm run lint -- --deny-warnings && npm run check && npm run build && npm run package:audit",
