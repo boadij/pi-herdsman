@@ -22,9 +22,22 @@ unchanged and does not dispatch an Agent. Legacy placement is unchanged.
 Core supports ordinary Lead delegation with natural exit verified before result
 delivery. It does not support Manager, Chief, assigned Leads, recovery, forced
 termination, or destructive terminal cleanup. Settlement evidence is retained.
+Core execution does not require the App, but keep the owning Pi session active
+until its Agents settle. Exiting that session can leave Agents unresolved:
+reopening it does not restore Core execution bindings.
+
+Managed Core Agents load explicitly configured extensions but disable ambient
+extension discovery and MCP. External managed bootstrap participants are not
+supported. The native launcher passes only an allowlist of environment variables
+needed for Pi, Core and Herdsman, plus basic shell context; arbitrary inherited
+variables, including provider credentials supplied through the environment, are
+not forwarded.
+
 Normal-profile delegation was exercised; Scout inspector and Generalist CPA
 extension registration were not verified. Do not infer registration from a
 managed startup record or from the absence of a filtered tool.
 
 See the [isolated simulated smoke](../../scripts/core-app-smoke.md) for
-launch-through-settlement verification without real-model inference.
+launch-through-settlement verification without real-model inference. The
+isolated Core smoke refuses real-model mode before launch: it cannot safely
+reuse normal-profile authentication without risking changes to it.

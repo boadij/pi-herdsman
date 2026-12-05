@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import type { RequestRecord } from "./mailbox.ts";
-import type { AgentControllerOptions } from "./agent-controller.ts";
+import type { AgentControllerOptions, Runtime } from "./agent-controller.ts";
 import type { CoreBinding } from "./herdr-core.ts";
 
 const realLock = await import("./lock.ts");
@@ -467,6 +467,115 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     assert.equal(readConfig().spawnPlacement, placement);
   }
   assert.equal(lead.calls.length, 0);
+});
+
+test("Core result delivery reports retry exhaustion without releasing ownership or evidence", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
+  const context = support.fakeContext();
+  const build = support.HERDSMAN_BUILD;
+  const ownerSessionId = context.sessionManager.getSessionId();
+  const workspaceId = realCore.coreWorkspace(coreId, ownerSessionId);
+  const label = "core-delivery-deadline";
+  const mailboxPath = realMailbox.agentMailboxPath(workspaceId, label);
+  const requestId = support.REQUEST_ID;
+  const piSessionId = support.CHILD_SESSION_ID;
+  const piSessionFile = join(support.testTmpRoot, piSessionId + ".jsonl");
+  const identity = {
+    version: 5 as const,
+    workspaceId,
+    ownerSessionId,
+    runId: piSessionId,
+    agentLabel: label,
+    paneId: "t35",
+  };
+  const state = {
+    ...identity,
+    build,
+    rootSessionId: ownerSessionId,
+    cwd: context.cwd,
+    piSessionId,
+    piSessionFile,
+    activeRequestId: requestId,
+    agentDefinition: "scout",
+    updatedAt: Date.now(),
+    lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+  };
+  const startup = { ...identity, build, status: "ready" as const, execution: {} };
+  const result = {
+    ...identity,
+    rootSessionId: ownerSessionId,
+    requestId,
+    status: "completed" as const,
+    text: "retain the result",
+    completedAt: Date.now(),
+  };
+  let probes = 0;
+  const runtime: Runtime = {
+    ...state,
+    label,
+    mailboxPath,
+    exitExecution: {
+      binding: {
+        paneId: identity.paneId,
+        cwd: context.cwd,
+        async verifyLive() {},
+        session: { id: piSessionId, path: piSessionFile },
+        verifyStartup() {},
+        async settled() {
+          probes++;
+          return false;
+        },
+      },
+    },
+  };
+  const errors: unknown[][] = [];
+  const controller = createAgentController(
+    support.fakePi().pi as never,
+    {
+      build,
+      freshTerminal: { owner: () => ({ sessionId: ownerSessionId, async verify() {} }) },
+      scope: { kind: "root" },
+      registerRecipientFanIn: false,
+      appendError: (_ctx: unknown, kind: string, error: unknown) => {
+        errors.push([kind, error]);
+      },
+      onChanged() {},
+      sendResultMessage: () => assert.fail("delivery must not precede settlement"),
+    } as unknown as AgentControllerOptions,
+  );
+  t.after(() => {
+    controller.shutdown();
+    support.realFs.rmSync(mailboxPath, { recursive: true, force: true });
+  });
+  realMailbox.writeAgentState(mailboxPath, state);
+  realMailbox.writeAgentStartupOutcome(mailboxPath, startup);
+  realMailbox.writeResult(mailboxPath, result);
+  controller.setRuntime(runtime);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+
+  assert.equal(await controller.deliverResult(runtime, context as never, result), false);
+  assert.match(runtime.cleanupError!, /Result delivery failed; retrying:.*not exited naturally/);
+  assert.equal(probes, 1);
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const diagnostic = runtime.cleanupError;
+  assert.match(
+    diagnostic!,
+    /retry deadline reached.*Core settlement unverified.*terminal and mailbox/,
+  );
+  assert.deepEqual(errors, [["pi_herdsman_cleanup_error", diagnostic]]);
+  assert.equal(probes, 2);
+  t.mock.timers.tick(250);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(probes, 2, "exhaustion schedules no further retry");
+  assert.equal(controller.runtimeForLabel(label), runtime);
+  assert.equal(runtime.activeRequestId, requestId);
+  assert.equal(runtime.completedRequestId, undefined);
+  assert.equal(runtime.exitExecution?.settled, undefined);
+  assert.deepEqual(realMailbox.readAgentState(mailboxPath), state);
+  assert.deepEqual(realMailbox.readAgentStartupOutcome(mailboxPath), startup);
+  assert.deepEqual(realMailbox.readResult(mailboxPath, requestId), result);
 });
 
 test("Core status keeps an exact nested completed or unknown child below its working parent", async (t) => {

@@ -7369,7 +7369,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     error: unknown,
   ): void => {
     const execution = runtime.exitExecution;
-    if (execution && Date.now() >= (execution.settlementDeadline ??= Date.now() + 30_000)) return;
+    if (execution && Date.now() >= (execution.settlementDeadline ??= Date.now() + 30_000)) {
+      const message =
+        "Result delivery failed; retry deadline reached. Core settlement unverified; preserving the exact terminal and mailbox";
+      if (runtime.cleanupError !== message) {
+        options.appendError(context, "pi_herdsman_cleanup_error", message);
+        runtime.cleanupError = message;
+        options.onChanged();
+      }
+      return;
+    }
     markRetryAttempted(error);
     const key = `${runtime.mailboxPath}:${result.requestId}`;
     if (resultDeliveryRetries.has(key)) return;
@@ -7617,7 +7626,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         pendingStarts.delete(runtime.label);
       if (!(await finalizeDeliveredResult(runtime, result, context, signal)))
         scheduleResultCleanupRetry(runtime, result, context, signal);
-      clearCleanupError(runtime, "Result delivery failed; retrying:");
+      clearCleanupError(runtime, "Result delivery failed;");
       cancelResultRetry(resultDeliveryRetries, runtime, result.requestId);
       return submitted;
     } catch (error) {
