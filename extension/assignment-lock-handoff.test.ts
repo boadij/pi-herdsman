@@ -70,6 +70,7 @@ mock.module("./mailbox.ts", {
 
 const realCore = await import("./core-a3.ts");
 let coreSession: { id: string; path: string } | undefined;
+let ordinarySession: typeof coreSession;
 let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
 let coreUncertain: { sessionDir: string; attempts: number; retained: string[] } | undefined;
 mock.module("./core-a3.ts", {
@@ -145,6 +146,10 @@ mock.module("./core-a3.ts", {
       if (!state) throw new Error("native status unavailable");
       return state;
     },
+    async observeOrdinaryCoreA3Session() {
+      assert.ok(ordinarySession, "unexpected ordinary Core observation");
+      return { session: ordinarySession, server: { id: "ordinary" }, process: { address: "t1" } };
+    },
     async observeCoreA3Session() {
       assert.ok(coreSession, "unexpected Core observation");
       return { session: coreSession, server: { id: "scratch" }, process: { address: "t1" } };
@@ -154,13 +159,78 @@ mock.module("./core-a3.ts", {
 const support = await import("./support.ts");
 const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
 
-test("Core scratch Lead startup takes only the exact session lock and rejects Coordinator intent", async (t) => {
+function setCoreEnvironment(t: import("node:test").TestContext, prototype = true) {
   support.setLeadEnvironment();
-  const previous = process.env.PI_HERDSMAN_CORE_A3;
-  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  const keys = [
+    ...Object.keys(process.env).filter((key) => key.startsWith("HERDR_")),
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "PI_HERDSMAN_CORE_A3",
+    "PI_SUBAGENT_CHILD",
+    "PI_SUBAGENT_PARENT_SESSION",
+  ];
+  const previous = keys.map((key) => process.env[key]);
+  for (const key of keys) delete process.env[key];
+  process.env.HC_TERMINAL_ID = "t1";
+  process.env.HC_TERMINAL_SOCKET = join(support.testTmpRoot, "core.sock");
+  if (prototype) process.env.PI_HERDSMAN_CORE_A3 = "1";
+  t.after(() =>
+    keys.forEach((key, index) => {
+      const value = previous[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }),
+  );
+}
+
+test("ordinary Core admission holds the exact session lock but registers no delegation", async (t) => {
+  setCoreEnvironment(t, false);
+  const ctx = support.fakeContext();
+  const path = join(support.testTmpRoot, "ordinary-core.jsonl");
+  const id = ctx.sessionManager.getSessionId();
+  ordinarySession = { id, path };
   t.after(() => {
-    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
-    else process.env.PI_HERDSMAN_CORE_A3 = previous;
+    ordinarySession = undefined;
+  });
+  const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  support.registerExtension!(lead.pi as never);
+  try {
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.match(notices.at(-1)!, /binding verified.*delegation unavailable/);
+    assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+    assert.ok(!support.realFs.existsSync(path));
+    assert.deepEqual(lead.tools, []);
+  } finally {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+  }
+  assert.ok(!support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+});
+
+test("a partial Core managed launch does not fall back to ordinary admission", async (t) => {
+  setCoreEnvironment(t, false);
+  process.env.PI_HERDSMAN_CORE_A3_RESERVATION = "";
+  t.after(() => {
+    delete process.env.PI_HERDSMAN_CORE_A3_RESERVATION;
+  });
+  const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  const ctx = support.fakeContext();
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  support.registerExtension!(lead.pi as never);
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.match(notices.at(-1)!, /Managed Agent startup rejected/);
+  assert.deepEqual(lead.tools, []);
+});
+
+test("Core scratch Lead startup takes only the exact session lock and rejects Coordinator intent", async (t) => {
+  setCoreEnvironment(t);
+  t.after(() => {
     coreSession = undefined;
   });
   const sessionPath = join(support.testTmpRoot, "scratch-lead.jsonl");
@@ -208,9 +278,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
 });
 
 test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {
-  support.setLeadEnvironment();
-  const previous = process.env.PI_HERDSMAN_CORE_A3;
-  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  setCoreEnvironment(t);
   const context = support.fakeContext();
   const ctx = { ...context, mode: "rpc" as const, hasUI: true };
   const sessionPath = join(support.testTmpRoot, "menu-lead.jsonl");
@@ -227,8 +295,6 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
   support.registerExtension!(lead.pi as never);
   t.after(async () => {
     await lead.events.get("session_shutdown")![0]!({}, ctx);
-    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
-    else process.env.PI_HERDSMAN_CORE_A3 = previous;
     coreSession = undefined;
     updateConfig("maxAgentDepth", originalDepth);
   });
@@ -444,9 +510,7 @@ test("Core pending rows preserve unavailable inventory without changing the lega
 });
 
 test("Core keeps valid Flexible tool restrictions when Agent discovery fails", async (t) => {
-  support.setLeadEnvironment();
-  const previous = process.env.PI_HERDSMAN_CORE_A3;
-  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  setCoreEnvironment(t);
   const cwd = support.realFs.mkdtempSync(join(support.testTmpRoot, "restricted-core-"));
   const entries: unknown[] = [];
   const ctx = { ...support.fakeContext(entries), cwd };
@@ -470,8 +534,6 @@ test("Core keeps valid Flexible tool restrictions when Agent discovery fails", a
   support.registerExtension!(lead.pi as never);
   t.after(async () => {
     await lead.events.get("session_shutdown")![0]!({}, ctx);
-    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
-    else process.env.PI_HERDSMAN_CORE_A3 = previous;
     coreSession = undefined;
     support.realFs.rmSync(cwd, { recursive: true });
   });
@@ -501,13 +563,7 @@ test("Core keeps valid Flexible tool restrictions when Agent discovery fails", a
 });
 
 test("Core launch refusal leaves no delegation locks, mailbox, evidence or reserved session", async (t) => {
-  support.setLeadEnvironment();
-  const previous = process.env.PI_HERDSMAN_CORE_A3;
-  process.env.PI_HERDSMAN_CORE_A3 = "1";
-  t.after(() => {
-    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
-    else process.env.PI_HERDSMAN_CORE_A3 = previous;
-  });
+  setCoreEnvironment(t);
   const pi = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
   support.registerExtension!(pi.pi as never);
   const delegate = pi.tools.find((tool) => tool.name === "delegate_agent");
@@ -530,9 +586,7 @@ test("Core launch refusal leaves no delegation locks, mailbox, evidence or reser
 });
 
 test("a bound Core failure reserves its own label; an unverified dispatch fences further launches", async (t) => {
-  support.setLeadEnvironment();
-  const previous = process.env.PI_HERDSMAN_CORE_A3;
-  process.env.PI_HERDSMAN_CORE_A3 = "1";
+  setCoreEnvironment(t);
   const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
   const sessionDir = support.realFs.mkdtempSync(join(ctx.cwd, "core-uncertain-"));
   coreSession = { id: ctx.sessionManager.getSessionId(), path: join(sessionDir, "lead.jsonl") };
@@ -541,8 +595,6 @@ test("a bound Core failure reserves its own label; an unverified dispatch fences
   support.registerExtension!(lead.pi as never);
   t.after(async () => {
     await lead.events.get("session_shutdown")![0]!({}, ctx);
-    if (previous === undefined) delete process.env.PI_HERDSMAN_CORE_A3;
-    else process.env.PI_HERDSMAN_CORE_A3 = previous;
     coreUncertain = undefined;
     coreSession = undefined;
   });

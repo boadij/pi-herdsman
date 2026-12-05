@@ -119,24 +119,28 @@ export function coreA3Rpc(exchange: (line: string) => Promise<string>) {
 }
 
 export async function withCoreA3Relay<T>(
-  target: string | { app: string; client: string; core: string },
+  target:
+    | string
+    | { endpoint: string; core: string }
+    | { app: string; client: string; core: string },
   signal: AbortSignal | undefined,
   use: (peer: string, exchange: (line: string) => Promise<string>, endpoint: string) => Promise<T>,
 ): Promise<T> {
   signal?.throwIfAborted();
   const helper = trustedHelper();
   if (!helper) throw new Error("Core A3 native transport unavailable");
-  const byApp = typeof target !== "string";
-  const child = spawn(
-    helper,
-    byApp ? ["app-relay", target.app, target.client, target.core] : ["relay", target],
-    {
-      env: {},
-      stdio: ["pipe", "pipe", "ignore"],
-      timeout: 15000,
-      signal,
-    },
-  );
+  const args =
+    typeof target === "string"
+      ? ["relay", target]
+      : "app" in target
+        ? ["app-relay", target.app, target.client, target.core]
+        : ["relay", target.endpoint, target.core];
+  const child = spawn(helper, args, {
+    env: {},
+    stdio: ["pipe", "pipe", "ignore"],
+    timeout: 15000,
+    signal,
+  });
   const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const lines = reader[Symbol.asyncIterator]();
   const closed = new Promise<never>((_, reject) => {
@@ -162,7 +166,8 @@ export async function withCoreA3Relay<T>(
     const peer = await next();
     if (!/^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$/.test(peer))
       throw new Error("Core A3 native peer unavailable");
-    const endpoint = byApp ? await next() : target;
+    const endpoint =
+      typeof target === "string" ? target : "app" in target ? await next() : target.endpoint;
     return await use(
       peer,
       async (line) => {

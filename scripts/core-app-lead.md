@@ -21,3 +21,15 @@ The ordinary Lead status widget is available in Pi. It shows verified live assig
 Exact `tab`, `subtree` and `split` placement is unavailable. The [App 0.1.20 command contract](https://github.com/herdrdev/herdr-app/blob/v0.1.20/docs/commands.md#L135-L145) accepts a terminal and a generic new tab or a split next to the focused pane, not a destination tab/space or an exact caller. The [Core 0.1.23 released API](https://github.com/herdrdev/herdr-core/blob/v0.1.23/schema/released.openrpc.json) has no App layout operation. App controls its default layout; optional display labels are not placement or execution proof. `/herdsman-placement` explains the limitation and does not change the legacy preference.
 
 This command starts in an empty scratch working directory, not the repository. Pi and the existing Core admission path still verify the exact execution and fresh session. The empty directory keeps arbitrary project settings and Agent overrides out of this first bundled-only path; the existing definition resolver still supplies bundled Agents. To verify startup alone, check for the ordinary Flexible Lead binding notice and confirm the exact provider, model and thinking level in the new pane; there is no need to delegate.
+
+## Ordinary interactive admission checkpoint
+
+On the supported macOS App/Core pair, a local development build can verify a fresh Pi session started from an App shell. In a new shell in the trusted checkout, run:
+
+```sh
+npm run build
+sh scripts/build-core-a3-observer.sh
+pi -ne -e .
+```
+
+The native observer preparation is a local development step, not part of the npm build. The startup notice confirms exact native Core, foreground Pi process, and fresh session admission. Pi uses its normal profile and creates the session file only when it normally would. This checkpoint does not grant ordinary Core sessions Agent delegation, recovery, or Coordinator authority. The isolated launcher above keeps its existing behavior.

@@ -97,10 +97,59 @@ const {
   launchCoreA3,
   observeCoreA3Agent,
   observeCoreA3Session,
+  detectTerminalEnvironment,
+  ordinaryCoreA3Session,
   verifyCoreA3Child,
   verifyCoreA3Live,
   verifyCoreA3Startup,
 } = await import("./core-a3.ts");
+
+test("terminal environment only selects native candidates, never a partial prototype", () => {
+  const core = { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/core.sock" };
+  for (const [env, expected] of [
+    [{}, undefined],
+    [{ HERDR_ENV: "1" }, "herdr"],
+    [core, "core"],
+    [{ ...core, HERDR_ENV: "1" }, "conflict"],
+    [{ ...core, HERDR_PANE_ID: "p1" }, "conflict"],
+    [{ HC_TERMINAL_ID: "t1" }, "incomplete"],
+    [{ ...core, HC_TERMINAL_ID: "" }, "incomplete"],
+    [{ HC_TERMINAL_SOCKET: "/tmp/core.sock" }, "incomplete"],
+    [{ PI_HERDSMAN_CORE_A3: "1" }, "incomplete"],
+  ] as const)
+    assert.equal(detectTerminalEnvironment(env), expected);
+});
+
+test("ordinary Core session uses Pi's intended path without creating it", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "core-pi-session-"));
+  try {
+    const dir = join(root, "sessions");
+    const sessionManager = SessionManager.create(cwd, dir);
+    const ctx = {
+      cwd,
+      mode: "tui",
+      isProjectTrusted: () => true,
+      sessionManager,
+    } as unknown as ExtensionContext;
+    const path = sessionManager.getSessionFile()!;
+    const id = sessionManager.getSessionId();
+    assert.deepEqual(ordinaryCoreA3Session(ctx), { id, path });
+    assert.throws(() => readFileSync(path), { code: "ENOENT" });
+    assert.throws(
+      () => ordinaryCoreA3Session({ ...ctx, isProjectTrusted: () => false }),
+      /trusted interactive/,
+    );
+    assert.throws(
+      () => ordinaryCoreA3Session({ ...ctx, sessionManager: SessionManager.inMemory(cwd) }),
+      /native persistence/,
+    );
+    mkdirSync(dir);
+    writeFileSync(path, JSON.stringify(sessionManager.getHeader()) + "\n");
+    assert.throws(() => ordinaryCoreA3Session(ctx), /does not restore/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test(
   "A3 verifies native Pi and Core generations and refuses incomplete startup proof",
@@ -351,6 +400,9 @@ test(
         statusId = "b".repeat(32);
         await assert.rejects(launch(), /Core instance changed/);
         statusId = id;
+        writeFileSync(sessionFile, JSON.stringify({ ...header, cwd: "/wrong" }) + "\n");
+        await assert.rejects(launch(), /session header mismatch/);
+        writeFileSync(sessionFile, JSON.stringify(header) + "\n");
         assert.equal(writes, 0);
         assert.equal((await launch()).process.address, "t3");
         assert.equal(writes, 1);

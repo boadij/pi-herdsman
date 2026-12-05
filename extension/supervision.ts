@@ -3171,6 +3171,27 @@ function managerDescriptorEntries(directory: string): string[] {
   }
 }
 
+function readAccountManagerDescriptor(directory: string, entry: string): ManagerDescriptor {
+  const path = join(directory, entry);
+  inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
+  const candidate: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (
+    !validManagerDescriptor(candidate) ||
+    managerIdentityPath(directory, candidate.canonicalRepoKey) !== path
+  )
+    throw new Error("Invalid Manager descriptor");
+  return candidate;
+}
+
+// A descriptor can exclude an ordinary session, never confer Manager authority here.
+export function hasAccountManagerSession(id: string, path: string): boolean {
+  const directory = managerAuthorityDirectory();
+  return managerDescriptorEntries(directory).some((entry) => {
+    const descriptor = readAccountManagerDescriptor(directory, entry);
+    return descriptor.piSessionId === id || descriptor.piSessionFile === path;
+  });
+}
+
 export function listManagerDescriptors(
   runtime = supervisionRuntime(),
   strict = false,
@@ -3179,13 +3200,7 @@ export function listManagerDescriptors(
   return managerDescriptorEntries(directory).flatMap((entry) => {
     try {
       const path = join(directory, entry);
-      inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
-      const candidate: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (
-        !validManagerDescriptor(candidate) ||
-        managerIdentityPath(directory, candidate.canonicalRepoKey) !== path
-      )
-        throw new Error("Invalid Manager descriptor");
+      const candidate = readAccountManagerDescriptor(directory, entry);
       if (
         candidate.profileKey !== runtime.managerProfileKey ||
         candidate.socketKey !== basename(runtime.root)

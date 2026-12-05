@@ -1,6 +1,8 @@
 import { COORDINATOR_LAUNCH_FLAG, reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import {
-  coreA3Enabled,
+  coreA3PrototypeLaunch,
+  detectTerminalEnvironment,
+  observeOrdinaryCoreA3Session,
   coreA3Workspace,
   observeCoreA3Session,
   type CoreA3Binding,
@@ -27,7 +29,7 @@ import {
   chiefGlobalInstructions as selectChiefGlobalInstructions,
   chiefSystemPrompt as buildChiefSystemPrompt,
 } from "./chief-prompt.ts";
-import { createChiefProjectRuntime } from "./chief-project.ts";
+import { createChiefProjectRuntime, listUnsettledManagerLaunches } from "./chief-project.ts";
 import { openWorkspace, renameWorkspace } from "./workspace-lifecycle.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "./coordinator-target.ts";
 import { discoverEnvironment } from "./project-discovery.ts";
@@ -178,6 +180,8 @@ import {
   readManagerDescriptorStatus,
   listManagerDescriptors,
   listCoordinatorStartupRecords,
+  globalProjectAssignmentSnapshot,
+  hasAccountManagerSession,
   matchesStartupAttestation,
   sameManagerDescriptor,
   writeProjectAssignment,
@@ -427,17 +431,23 @@ function claimAssignmentLock(
   }
 }
 
-function isManagedAgentEnvironment(): boolean {
-  return managedAgentEnvironmentError() === undefined;
+function hasCoreManagedAgentMarkers(env = process.env): boolean {
+  return [
+    "PI_HERDSMAN_CORE_A3_RESERVATION",
+    "PI_HERDSMAN_RUN_ID",
+    "PI_HERDSMAN_OWNER_SESSION_ID",
+    "PI_HERDSMAN_ROOT_SESSION_ID",
+    "PI_HERDSMAN_OWNER_DISPLAY",
+    "PI_HERDSMAN_LABEL",
+    "PI_HERDSMAN_WORKSPACE_ID",
+    "PI_HERDSMAN_AGENT_DEFINITION",
+    "PI_HERDSMAN_DEPTH",
+    "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS",
+    "PI_HERDSMAN_EXPECTED_STARTUP_MODEL",
+    "PI_SUBAGENT_CHILD",
+    "PI_SUBAGENT_PARENT_SESSION",
+  ].some((key) => env[key] !== undefined);
 }
-const role = (): Role =>
-  isManagedAgentEnvironment()
-    ? "managed-agent"
-    : process.env.PI_HERDSMAN_MAILBOX !== undefined
-      ? "unmanaged"
-      : coreA3Enabled() || process.env.HERDR_ENV === "1"
-        ? "lead"
-        : "unmanaged";
 async function placementSettings(_ctx: ExtensionContext): Promise<{ effective: SpawnPlacement }> {
   return { effective: readConfig().spawnPlacement };
 }
@@ -837,8 +847,14 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   let leadStatusRuntime: ReturnType<typeof registerLeadRuntime>["statusRuntime"];
   let leadHerdRunRuntime!: NonNullable<ReturnType<typeof registerLeadRuntime>["herdRunRuntime"]>;
 
+  const terminalEnvironment = detectTerminalEnvironment();
+  const invalidTerminal =
+    terminalEnvironment === "conflict" || terminalEnvironment === "incomplete";
+  const managed =
+    process.env.PI_HERDSMAN_MAILBOX !== undefined ||
+    ((terminalEnvironment === "core" || invalidTerminal) && hasCoreManagedAgentMarkers());
   const agentEnvError =
-    process.env.PI_HERDSMAN_MAILBOX !== undefined ? managedAgentEnvironmentError() : undefined;
+    managed && (invalidTerminal ? "invalid terminal environment" : managedAgentEnvironmentError());
   if (agentEnvError) {
     pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
       pi.setActiveTools([]);
@@ -855,6 +871,15 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       block: true,
       reason: "Invalid managed Agent startup environment.",
     }));
+    return;
+  }
+  if (invalidTerminal) {
+    pi.on("session_start", (_event, ctx) => {
+      ctx.ui.notify(
+        "Herdsman unavailable: conflicting or incomplete native terminal environment.",
+        "error",
+      );
+    });
     return;
   }
   pi.registerEntryRenderer(AGENT_DEFINITIONS_ENTRY, (entry, options, theme) => {
@@ -980,7 +1005,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const showHerdsmanVersion = (ctx: ExtensionCommandContext) => {
     ctx.ui.notify(formatRuntimeBuildDetails(HERDSMAN_BUILD, HERDSMAN_EXTENSION_PATH));
   };
-  const processRole = role();
+  const processRole: Role = managed ? "managed-agent" : terminalEnvironment ? "lead" : "unmanaged";
   if (processRole === "unmanaged") {
     registerUpgradeNotice(pi, HERDSMAN_BUILD);
     registerNoArgs(
@@ -1161,7 +1186,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       appendDurableError(pi, ctx, "pi_herdsman_cleanup_error", error);
     },
   };
-  if (processRole === "lead" && coreA3Enabled()) {
+  if (processRole === "lead" && terminalEnvironment === "core") {
+    const prototype = coreA3PrototypeLaunch();
+    let ordinary: CoreA3Binding | undefined;
     pi.registerFlag(COORDINATOR_LAUNCH_FLAG, {
       type: "string",
       description: "Herdsman supervised Coordinator launch intent (unsupported in Core A3)",
@@ -1218,7 +1245,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       onWorkChanged: () => {},
     });
 
-    controller.registerTools();
+    if (prototype) controller.registerTools();
     const settings = {
       selectMenu,
       readConfig,
@@ -1236,6 +1263,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       "Open Pi Herdsman",
       (ctx) =>
         runHerdsmanAction(ctx, () => {
+          if (ordinary?.session.id === ctx.sessionManager.getSessionId()) {
+            ctx.ui.notify(
+              "Ordinary Core admission verified. Agent delegation is not enabled for this checkpoint.",
+              "info",
+            );
+            return;
+          }
           if (owner?.session.id !== ctx.sessionManager.getSessionId())
             throw new Error("Core A3 requires a verified ordinary Lead session");
           return openHerdsmanMenu(
@@ -1275,7 +1309,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       try {
         if (pi.getFlag(COORDINATOR_LAUNCH_FLAG) !== undefined)
           throw new Error("Core A3 does not support supervised Coordinator startup");
-        const binding = await observeCoreA3Session(ctx, false);
+        const binding = prototype
+          ? await observeCoreA3Session(ctx, false)
+          : await observeOrdinaryCoreA3Session(ctx);
         releaseSession = claimSessionActivationLock(binding.session.path);
         if (
           ctx.sessionManager.getSessionId() !== binding.session.id ||
@@ -1288,6 +1324,26 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             )
         )
           throw new Error("Core A3 requires a fresh ordinary Flexible Lead session");
+        if (!prototype) {
+          const { id, path } = binding.session;
+          const unsettled = listUnsettledManagerLaunches();
+          if (
+            !unsettled.complete ||
+            unsettled.sessions.includes(id) ||
+            hasAccountManagerSession(id, path) ||
+            globalProjectAssignmentSnapshot().has(id)
+          )
+            throw new Error(
+              "Ordinary Core admission cannot verify an unassigned non-Manager session",
+            );
+          // shortcut: observation only, enable delegation after verifying ordinary managed-launch authority and environment.
+          ordinary = binding;
+          ctx.ui.notify(
+            "Ordinary Core Pi binding verified (admission only; delegation unavailable).",
+            "info",
+          );
+          return;
+        }
         profile = resolveLeadProfile(ctx, FLEXIBLE_LEAD_DEFINITION_NAME, resolveDefinition, false);
         const reportDefinitionError = (error: unknown) =>
           appendDurableError(pi, ctx, "pi_herdsman_definition_error", error);
@@ -1316,6 +1372,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         controller.sessionStart();
         pi.setActiveTools(projectTools(policy));
       } catch (error) {
+        ordinary = undefined;
         owner = undefined;
         leadContext = undefined;
         controller.abortSession();
@@ -1351,6 +1408,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     pi.on("session_before_switch", () => ({ cancel: true }));
     pi.on("session_before_fork", () => ({ cancel: true }));
     pi.on("session_shutdown", () => {
+      ordinary = undefined;
       owner = undefined;
       leadContext = undefined;
       controller.abortSession();

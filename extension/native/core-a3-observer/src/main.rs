@@ -285,7 +285,11 @@ fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool>
     Ok(true)
 }
 
-fn relay(path: &OsStr, guarded: Option<(&AppTarget<'_>, &AppLink)>) -> Option<()> {
+fn relay(
+    path: &OsStr,
+    core: Option<&OsStr>,
+    guarded: Option<(&AppTarget<'_>, &AppLink)>,
+) -> Option<()> {
     if !path.as_bytes().starts_with(b"/") || path.len() >= SUN_PATH_CAPACITY {
         return None;
     }
@@ -293,6 +297,11 @@ fn relay(path: &OsStr, guarded: Option<(&AppTarget<'_>, &AppLink)>) -> Option<()
     let stream = UnixStream::connect(path).ok()?;
     darwin::no_sigpipe(&stream).ok()?;
     let initial = peer(&stream)?;
+    if let Some(core) = core {
+        if executable(initial.pid(), Some(initial))?.as_slice() != core.as_bytes() {
+            return None;
+        }
+    }
     if let Some((target, link)) = guarded {
         link.verify_peer(initial, target.core)?;
     }
@@ -398,7 +407,8 @@ fn run() -> Option<()> {
         [mode, pi, args @ ..] if mode == "clean-pi-lead" || mode == "clean-pi-agent" => {
             clean_pi(mode, pi, args)
         }
-        [mode, path] if mode == "relay" => relay(path, None),
+        [mode, path] if mode == "relay" => relay(path, None, None),
+        [mode, path, core] if mode == "relay" => relay(path, Some(core), None),
         [mode, app, client, core] if mode == "app-relay" => {
             let target = AppTarget {
                 app: CString::new(app.as_bytes()).ok()?,
@@ -406,7 +416,7 @@ fn run() -> Option<()> {
                 core: core.as_bytes(),
             };
             let link = AppLink::discover(&target)?;
-            relay(OsStr::from_bytes(&link.path), Some((&target, &link)))
+            relay(OsStr::from_bytes(&link.path), None, Some((&target, &link)))
         }
         [value, mode] if mode == "instance" || mode == "execution" => {
             if !matches!(value.as_bytes().first(), Some(b'1'..=b'9')) {

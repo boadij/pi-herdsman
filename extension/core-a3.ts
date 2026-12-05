@@ -1,13 +1,10 @@
 // Opt-in Core execution and exact native binding.
-import {
-  getAgentDir,
-  SessionManager,
-  type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
-import { dirname, isAbsolute, normalize, sep } from "node:path";
-import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, normalize, sep } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import { readPiSessionHeaderIdentity } from "./herdr.ts";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
   CORE_A3_VERSION,
@@ -25,8 +22,22 @@ const SOCKET = "PI_HERDSMAN_CORE_A3_SOCKET";
 const PI = "PI_HERDSMAN_CORE_A3_PI";
 const RESERVATION = "PI_HERDSMAN_CORE_A3_RESERVATION";
 
+export function detectTerminalEnvironment(env = process.env) {
+  const legacy = env.HERDR_ENV === "1";
+  if (env.HC_TERMINAL_ID !== undefined || env.HC_TERMINAL_SOCKET !== undefined) {
+    if (Object.keys(env).some((key) => key.startsWith("HERDR_"))) return "conflict";
+    return coreA3TerminalAddress(env) && env.HC_TERMINAL_SOCKET ? "core" : "incomplete";
+  }
+  if (coreA3PrototypeLaunch(env)) return "incomplete";
+  return legacy ? "herdr" : undefined;
+}
+
 export function coreA3Enabled(env = process.env): boolean {
-  return env[CORE_A3_ENV] === "1";
+  return detectTerminalEnvironment(env) === "core";
+}
+
+export function coreA3PrototypeLaunch(env = process.env): boolean {
+  return Object.keys(env).some((key) => key.startsWith(CORE_A3_ENV));
 }
 
 export function coreA3TerminalAddress(env = process.env): string | undefined {
@@ -41,7 +52,7 @@ function check(condition: unknown, detail: string): asserts condition {
 function settings() {
   const e = process.env;
   check(
-    coreA3Enabled() && coreA3ProcessSupported() && !!process.getuid?.(),
+    e[CORE_A3_ENV] === "1" && coreA3ProcessSupported() && !!process.getuid?.(),
     "unsupported environment",
   );
   check(!Object.keys(e).some((key) => key.startsWith("HERDR_")), "mixed terminal runtimes");
@@ -77,6 +88,13 @@ function settings() {
       "noncanonical or nonprivate lane directory",
     );
   }
+  validateSocketDirectory(endpoint, lane);
+  const helper = trustedHelper();
+  check(process.platform !== "darwin" || helper, "missing trusted clean Pi launcher");
+  return { endpoint, id, pi, profile, sessionDir, tmp, helper };
+}
+
+function validateSocketDirectory(endpoint: string, lane?: string) {
   const socketDir = dirname(endpoint);
   const parent = lstatSync(socketDir);
   check(
@@ -85,12 +103,10 @@ function settings() {
       parent.isDirectory() &&
       parent.uid === process.getuid!() &&
       !(parent.mode & 0o022) &&
-      (process.platform === "darwin" || socketDir === lane || socketDir.startsWith(lane + sep)),
+      (process.platform === "darwin" ||
+        (lane && (socketDir === lane || socketDir.startsWith(lane + sep)))),
     "noncanonical or untrusted endpoint directory",
   );
-  const helper = trustedHelper();
-  check(process.platform !== "darwin" || helper, "missing trusted clean Pi launcher");
-  return { endpoint, id, pi, profile, sessionDir, tmp, helper };
 }
 
 function socketIdentity(endpoint: string): string {
@@ -229,12 +245,12 @@ type ReadRpc = (
 ) => Promise<any>;
 
 async function withServer<T>(
-  config: ReturnType<typeof settings>,
+  config: { endpoint: string; id?: string; core?: string },
   signal: AbortSignal | undefined,
   expected: Server | undefined,
   use: (binding: Server, call: ReadRpc, launch?: (params: object) => Promise<any>) => Promise<T>,
 ): Promise<T> {
-  const { endpoint, id } = config;
+  const { endpoint, core } = config;
   const socket = socketIdentity(endpoint);
   if (expected)
     check(
@@ -249,6 +265,8 @@ async function withServer<T>(
     if (expected) check(expected.peer === peer, "Core peer generation changed");
     const hello = await call("hello", { generation: 1 });
     const status = await call("server.status");
+    const id = config.id ?? expected?.id ?? hello?.core?.id;
+    check(typeof id === "string" && /^[a-f0-9]{32}$/.test(id), "invalid Core ID");
     check(
       hello?.generation === 1 &&
         hello?.version === CORE_A3_VERSION &&
@@ -272,14 +290,18 @@ async function withServer<T>(
   };
   if (process.platform !== "darwin")
     return await verify((method, params) => rpc(endpoint, method, params, signal));
-  return await withCoreA3Relay(endpoint, signal, async (peer, exchange) => {
-    const call = coreA3Rpc(exchange);
-    return await verify(
-      call,
-      peer,
-      expected?.peer ? (params) => call("terminal.run", params) : undefined,
-    );
-  });
+  return await withCoreA3Relay(
+    core ? { endpoint, core } : endpoint,
+    signal,
+    async (peer, exchange) => {
+      const call = coreA3Rpc(exchange);
+      return await verify(
+        call,
+        peer,
+        expected?.peer ? (params) => call("terminal.run", params) : undefined,
+      );
+    },
+  );
 }
 
 type Session = { id: string; path: string };
@@ -299,7 +321,7 @@ function sessionHeader(session: Session, cwd: string) {
     realpathSync(session.path) === session.path && lstatSync(session.path).isFile(),
     "noncanonical session file",
   );
-  const header = SessionManager.open(session.path).getHeader();
+  const header = readPiSessionHeaderIdentity(session.path);
   check(header?.id === session.id && header.cwd === cwd, "session header mismatch");
 }
 
@@ -316,6 +338,110 @@ function nativeSession(
   );
   if (persisted || statSync(path, { throwIfNoEntry: false })) sessionHeader({ id, path }, ctx.cwd);
   return { id, path };
+}
+
+// Pi owns creation of a fresh file. Verify its intended path without materializing it.
+export function ordinaryCoreA3Session(ctx: ExtensionContext): Session {
+  const sm = ctx.sessionManager;
+  const path = sm.getSessionFile();
+  const dir = sm.getSessionDir();
+  const id = sm.getSessionId();
+  const header = sm.getHeader();
+  check(
+    ctx.mode === "tui" &&
+      ctx.isProjectTrusted() &&
+      ctx.cwd === process.cwd() &&
+      id &&
+      header?.type === "session" &&
+      header.id === id &&
+      header.cwd === ctx.cwd &&
+      !header.parentSession &&
+      path &&
+      isAbsolute(path) &&
+      normalize(path) === path &&
+      dirname(path) === dir &&
+      path.endsWith("_" + id + ".jsonl"),
+    "fresh trusted interactive Pi session with native persistence required",
+  );
+  const directory = lstatSync(dir, { throwIfNoEntry: false });
+  check(
+    directory
+      ? directory.isDirectory() && realpathSync(dir) === dir
+      : realpathSync(dirname(dir)) === dirname(dir),
+    "noncanonical native session directory",
+  );
+  check(!lstatSync(path, { throwIfNoEntry: false }), "Core does not restore existing sessions");
+  return { id, path };
+}
+
+function trustedInstalledExecutable(path: string, uid: number) {
+  const target = realpathSync(path);
+  const stat = lstatSync(target);
+  const owned = (s: typeof stat) => (s.uid === 0 || s.uid === uid) && !(s.mode & 0o022);
+  check(
+    stat.isFile() && owned(stat) && !(stat.mode & 0o6000) && !!(stat.mode & 0o111),
+    "untrusted installed executable",
+  );
+  for (let dir = dirname(target); ; dir = dirname(dir)) {
+    const parent = lstatSync(dir);
+    check(parent.isDirectory() && owned(parent), "untrusted executable directory");
+    if (dirname(dir) === dir) return target;
+  }
+}
+
+export async function observeOrdinaryCoreA3Session(ctx: ExtensionContext): Promise<CoreA3Binding> {
+  const uid = process.getuid?.();
+  check(
+    process.platform === "darwin" && uid && trustedHelper(),
+    "native Core observer unavailable",
+  );
+  check(coreA3Enabled() && !coreA3PrototypeLaunch(), "not an ordinary Core environment");
+  const address = coreA3TerminalAddress()!;
+  const endpoint = process.env.HC_TERMINAL_SOCKET!;
+  validateSocketDirectory(endpoint);
+  const home = realpathSync(userInfo().homedir);
+  const pi = trustedInstalledExecutable(join(home, ".local/share/pi/current/pi"), uid);
+  check(
+    pi === join(home, ".local/share/pi/versions/1.8.0/pi") && process.execPath === pi,
+    "not the supported native Pi release",
+  );
+  const core = trustedInstalledExecutable(
+    join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
+    uid,
+  );
+  const session = ordinaryCoreA3Session(ctx);
+  const { birth, execution } = ownedProcess(process.pid, "execution");
+  check(execution?.exe === pi && execution.cwd === ctx.cwd, "current Pi executable/cwd mismatch");
+  return await withServer({ endpoint, core }, ctx.signal, undefined, async (server, call) => {
+    const t = await call("terminal.get", { terminal: address });
+    // The released foreground PID denotes the process group leader, not the original shell.
+    check(
+      t?.address === address &&
+        t.state === "live" &&
+        Number.isSafeInteger(t.created_ms) &&
+        t.created_ms > 0 &&
+        t.foreground?.pid === process.pid,
+      "current Pi is not the exact Core foreground leader",
+    );
+    checkServerProcess(server);
+    check(
+      ownedProcess(process.pid, "instance").birth === birth &&
+        equal(ordinaryCoreA3Session(ctx), session),
+      "current Pi execution changed",
+    );
+    return {
+      server,
+      session,
+      process: {
+        address,
+        created: t.created_ms,
+        pid: process.pid,
+        birth,
+        argv: execution.argv,
+        cwd: execution.cwd,
+      },
+    };
+  });
 }
 
 function sameTerminal(t: any, address: string, cwd: string, argv?: string[]) {

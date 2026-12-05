@@ -127,7 +127,12 @@ test(
       }
       server.listen(endpoint);
       await once(server, "listening");
-      const child = spawn(helper, ["relay", endpoint], { timeout: 5000 });
+      const wrongPeer = spawn(helper, ["relay", endpoint, "/bin/sh"], { timeout: 5000 });
+      const wrongExit = once(wrongPeer, "close");
+      wrongPeer.stdin.end("must not reach server\n");
+      assert.equal((await wrongExit)[0], 1);
+      assert.deepEqual(requests, []);
+      const child = spawn(helper, ["relay", endpoint, exe], { timeout: 5000 });
       const exited = once(child, "close");
       const reader = createInterface({ input: child.stdout });
       const lines = reader[Symbol.asyncIterator]();
@@ -138,7 +143,7 @@ test(
           assert.equal((await lines.next()).value, request);
         }
         assert.deepEqual(requests, ["synthetic identity", "synthetic mutation"]);
-        assert.equal(connections, 1);
+        assert.equal(connections, 2);
         child.stdin.end();
         assert.equal((await exited)[0], 0);
       } finally {
@@ -195,7 +200,7 @@ test(
           hello,
           status,
         ]);
-        assert.equal(connections, 4);
+        assert.equal(connections, 5);
       } finally {
         fakeApp.stdin.destroy();
         fakeApp.kill();

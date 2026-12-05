@@ -182,7 +182,7 @@ function requireLaunchAttempt(runtime: SupervisionRuntime, expected: Coordinator
 
 const LAUNCH_GUARD_MAX_BYTES = 8192;
 
-export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
+export function listUnsettledManagerLaunches(runtime?: SupervisionRuntime): {
   complete: boolean;
   sessions: string[];
 } {
@@ -204,7 +204,7 @@ export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
   for (const name of names.filter((entry) => /^[0-9a-f]{64}\.json\.unsettled$/u.test(entry))) {
     try {
       const guard = readLaunchGuard(join(directory, name));
-      if (guard?.chiefRoot === runtime.root) sessions.push(guard.session.id);
+      if (guard && (!runtime || guard.chiefRoot === runtime.root)) sessions.push(guard.session.id);
     } catch {
       complete = false;
     }
