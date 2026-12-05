@@ -26,7 +26,7 @@ function verifiedExecution(binding: CoreA3Binding): ExitVerifiedExecution {
     paneId: binding.process.address,
     cwd: binding.process.cwd,
     session: binding.session,
-    verifyStartup: (startup) => verifyCoreA3Startup(binding, startup.coreA3),
+    verifyStartup: (startup) => verifyCoreA3Startup(binding, startup.execution),
     verifyLive: (signal) => verifyCoreA3Live(binding, signal),
     settled: (signal) => coreA3Settled(binding, signal),
   };
@@ -71,7 +71,12 @@ export function coreA3TerminalOwner(
       );
     },
     observe({ paneId, cwd, session }, startup, signal) {
-      return observeCoreA3Agent(binding, { address: paneId, cwd, session }, startup.coreA3, signal);
+      return observeCoreA3Agent(
+        binding,
+        { address: paneId, cwd, session },
+        startup.execution,
+        signal,
+      );
     },
   };
 }
@@ -95,7 +100,7 @@ export function coreA3ManagedAdmission(
       );
       return {
         owner: coreA3TerminalOwner(child, withCheckoutAuthority),
-        startupEvidence: { coreA3: coreA3StartupProof(child) },
+        startupEvidence: { execution: coreA3StartupProof(child) },
       };
     },
   };

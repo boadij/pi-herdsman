@@ -2857,6 +2857,20 @@ export function resolveAssignmentSession(
           "continue",
         );
       const currentState = matchingStates[0];
+      if (
+        !options.readOnlyEvidence &&
+        ((currentState && isFreshTerminalScope(currentState.workspaceId)) ||
+          entries.some((entry) => {
+            const result = ownedAssignmentResult(entry, ownerId);
+            const workspaceId = agentResultDetails(entry)?.workspaceId;
+            return (
+              result?.id === child.id &&
+              typeof workspaceId === "string" &&
+              isFreshTerminalScope(workspaceId)
+            );
+          }))
+      )
+        fail("invalid_request", "Legacy Herdr cannot continue this execution", "continue");
       let historicalTerminal: Record<string, unknown> | undefined;
       const latestAccepted = acceptedAssignmentReceipts(entries, ownerId, child).at(-1);
       const historicalClose = closedAssignmentReceipt(entries, ownerId, child);
@@ -7980,6 +7994,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               (state.piSessionFile !== undefined &&
                 samePersistedSessionPath(state.piSessionFile, resumed.path)),
           );
+          if (savedStates.some(({ state }) => isFreshTerminalScope(state.workspaceId)))
+            fail("invalid_request", "Legacy Herdr cannot continue this execution", "continue");
           const exactState = savedStates.length === 1 ? savedStates[0]!.state : undefined;
           if (savedStates.length > 1)
             fail(

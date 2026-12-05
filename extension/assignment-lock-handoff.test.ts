@@ -69,6 +69,7 @@ mock.module("./mailbox.ts", {
   },
 });
 
+const coreId = "a".repeat(32);
 const realCore = await import("./core-a3.ts");
 let coreSession: { id: string; path: string } | undefined;
 let ordinarySession: typeof coreSession;
@@ -163,11 +164,11 @@ mock.module("./core-a3.ts", {
     },
     async observeOrdinaryCoreA3Session() {
       assert.ok(ordinarySession, "unexpected ordinary Core observation");
-      return { session: ordinarySession, server: { id: "ordinary" }, process: { address: "t1" } };
+      return { session: ordinarySession, server: { id: coreId }, process: { address: "t1" } };
     },
     async observeCoreA3Session() {
       assert.ok(coreSession, "unexpected Core observation");
-      return { session: coreSession, server: { id: "scratch" }, process: { address: "t1" } };
+      return { session: coreSession, server: { id: coreId }, process: { address: "t1" } };
     },
   },
 });
@@ -198,7 +199,7 @@ function setCoreEnvironment(t: import("node:test").TestContext, prototype = true
   );
 }
 
-test("ordinary Core admission holds the exact session lock but registers no delegation", async (t) => {
+test("ordinary Core admission holds the exact session lock and projects fresh delegation", async (t) => {
   setCoreEnvironment(t, false);
   const ctx = support.fakeContext();
   const path = join(support.testTmpRoot, "ordinary-core.jsonl");
@@ -207,7 +208,10 @@ test("ordinary Core admission holds the exact session lock but registers no dele
   t.after(() => {
     ordinarySession = undefined;
   });
-  const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }],
+    exec: async () => assert.fail("unexpected external command"),
+  });
   const notices: string[] = [];
   ctx.ui.notify = (message) => {
     notices.push(message);
@@ -215,10 +219,10 @@ test("ordinary Core admission holds the exact session lock but registers no dele
   support.registerExtension!(lead.pi as never);
   try {
     await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
-    assert.match(notices.at(-1)!, /binding verified.*delegation unavailable/);
+    assert.match(notices.at(-1)!, /ordinary Flexible Lead binding verified/);
     assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
     assert.ok(!support.realFs.existsSync(path));
-    assert.deepEqual(lead.tools, []);
+    assert.deepEqual(lead.pi.getActiveTools(), ["delegate_agent"]);
   } finally {
     await lead.events.get("session_shutdown")![0]!({}, ctx);
   }
@@ -247,7 +251,7 @@ test("ordinary Core admission refuses saved supervision or an assigned checkout"
     await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
     assert.match(notices.at(-1)!, expected);
     assert.equal(support.realFs.existsSync(realLock.sessionActivationLockPath(path)), false);
-    assert.deepEqual(lead.tools, []);
+    assert.deepEqual(lead.pi.getActiveTools(), []);
     lead.events.get("session_shutdown")![0]!({}, ctx);
   };
   await refuse(
@@ -302,7 +306,10 @@ test("Core managed admission verifies again before publishing the ready proof", 
       support.setAgentEnvironment("core-managed", ["child"]);
       for (const key of Object.keys(process.env))
         if (key.startsWith("HERDR_")) delete process.env[key];
-      const workspaceId = "core-a3-test-t1";
+      const workspaceId = realCore.coreA3Workspace(
+        coreId,
+        process.env.PI_HERDSMAN_OWNER_SESSION_ID!,
+      );
       const mailbox = realMailbox.agentMailboxPath(workspaceId, "core-managed");
       const releaseMailbox = realMailbox.claimAgentMailbox(mailbox);
       process.env.PI_HERDSMAN_WORKSPACE_ID = workspaceId;
@@ -344,7 +351,7 @@ test("Core managed admission verifies again before publishing the ready proof", 
       const outcome = realMailbox.readAgentStartupOutcome(mailbox);
       if (allow) {
         assert.equal(outcome?.status, "ready", JSON.stringify(outcome));
-        assert.deepEqual(outcome.coreA3, realCore.coreA3StartupProof(binding));
+        assert.deepEqual(outcome.execution, realCore.coreA3StartupProof(binding));
         assert.equal(realMailbox.readAgentState(mailbox)?.piSessionId, binding.session.id);
       } else {
         assert.equal(outcome?.status, "failed");
@@ -470,7 +477,7 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   const { StatusWidget } = await import("./presentation.ts");
   const ctx = support.fakeContext();
   const rootSessionId = ctx.sessionManager.getSessionId();
-  const workspaceId = "core-a3-status-test";
+  const workspaceId = realCore.coreA3Workspace(coreId, rootSessionId);
   const requestId = support.REQUEST_ID;
   const build = support.HERDSMAN_BUILD;
   const binding = { session: { id: rootSessionId } } as CoreA3Binding;
@@ -544,7 +551,7 @@ test("Core status keeps an exact nested completed or unknown child below its wor
       updatedAt: now,
       lastAck: { requestId, accepted: true, acknowledgedAt: now },
     });
-    realMailbox.writeAgentStartupOutcome(path, { ...launch, status: "ready", coreA3: {} });
+    realMailbox.writeAgentStartupOutcome(path, { ...launch, status: "ready", execution: {} });
   }
   const leaf = states[1]!;
   const receipt = {

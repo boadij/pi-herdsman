@@ -470,7 +470,7 @@ test("legacy recovery preserves a fresh-terminal result despite matching Herdr i
   const label = "wrong-terminal-recovery";
   const state = {
     ...managedState(label, undefined, recoveryIdentity(label)),
-    workspaceId: "core-a3-server-t1",
+    workspaceId: "core-" + "a".repeat(32) + "-" + LEAD_SESSION_ID,
     completedRequestId: REQUEST_ID,
   };
   process.env.HERDR_WORKSPACE_ID = state.workspaceId;

@@ -80,19 +80,24 @@ export function sameAgentLaunch(
   );
 }
 
-// The current prototype reserves its namespace; legacy execution may not claim it.
+// Reserve the whole Core namespace so malformed records cannot grant legacy authority.
 export function isFreshTerminalScope(workspaceId: string): boolean {
-  return workspaceId.startsWith("core-a3-");
+  return workspaceId.startsWith("core-");
+}
+
+export function freshTerminalRootSessionId(workspaceId: string): string | undefined {
+  const match = /^core-[a-f0-9]{32}-([a-f0-9-]{36})$/u.exec(workspaceId);
+  return match && UUID.test(match[1]!) ? match[1] : undefined;
 }
 
 export type ManagedAgentReadyOutcome = Extract<ManagedAgentStartupOutcome, { status: "ready" }>;
-export type ManagedAgentStartupEvidence = Pick<ManagedAgentReadyOutcome, "coreA3">;
+export type ManagedAgentStartupEvidence = Pick<ManagedAgentReadyOutcome, "execution">;
 
 export type ManagedAgentStartupOutcome = ManagedAgentLaunchIdentity & {
   version: 5;
   build: RuntimeBuild;
 } & (
-    | { status: "ready"; coreA3?: unknown }
+    | { status: "ready"; execution?: unknown }
     | { status: "failed"; error: string; stage: ManagedAgentStartupStage }
   );
 export type ManagedAgentStartupStage =
@@ -446,6 +451,11 @@ function validate(
   if (Buffer.byteLength(text, "utf8") > LIMITS[kind])
     throw new Error("Mailbox record is too large");
   const v = value as Record<string, any>;
+  if (typeof v.workspaceId === "string" && isFreshTerminalScope(v.workspaceId)) {
+    const rootSessionId = freshTerminalRootSessionId(v.workspaceId);
+    if (!rootSessionId || (kind === "state" && v.rootSessionId !== rootSessionId))
+      throw new Error("Invalid fresh terminal root scope");
+  }
   if (kind === "startup") {
     const allowed = [
       "version",
@@ -458,7 +468,7 @@ function validate(
       "status",
       "error",
       "stage",
-      "coreA3",
+      "execution",
     ];
     if (Object.keys(v).some((key) => !allowed.includes(key)))
       throw new Error("Unknown mailbox field");
@@ -471,9 +481,9 @@ function validate(
       v.status === "ready"
         ? "error" in v ||
           "stage" in v ||
-          (isFreshTerminalScope(v.workspaceId) ? v.coreA3 == null : "coreA3" in v)
+          (isFreshTerminalScope(v.workspaceId) ? v.execution == null : "execution" in v)
         : v.status !== "failed" ||
-          "coreA3" in v ||
+          "execution" in v ||
           typeof v.error !== "string" ||
           !v.error.trim() ||
           v.error.length > 256 ||

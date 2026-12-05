@@ -1189,8 +1189,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     },
   };
   const coreLead = processRole === "lead" && terminalEnvironment === "core";
-  // Normal dispatch remains fenced until the exact-root record contract can switch.
-  const coreDelegation = coreLead && coreA3PrototypeLaunch();
   let coreOwner: (ReturnType<typeof coreA3TerminalOwner> & { workspaceId: string }) | undefined;
   const ordinaryTerminal = coreLead
     ? {
@@ -1245,7 +1243,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                   dispatch();
                 });
               }),
-              workspaceId: coreA3Workspace(binding),
+              workspaceId: coreA3Workspace(binding.server.id, binding.session.id),
             };
             return () => {
               coreOwner = undefined;
@@ -2747,7 +2745,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           rootAgentAdmissionBlocked: hierarchyShutdown.blocksRootAgents,
           ...(coreLead && {
             freshTerminal: {
-              owner: () => (coreDelegation ? coreOwner : undefined),
+              owner: () => coreOwner,
               assertLaunchSupported: assertCoreA3LaunchSupported,
             },
             workspaceId: () => coreOwner?.workspaceId ?? "",
@@ -2867,10 +2865,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       leadStatusRuntime = leadRuntimes.statusRuntime;
       projectRuntime = leadRuntimes.projectRuntime!;
       leadHerdRunRuntime = leadRuntimes.herdRunRuntime!;
-      if (!coreLead || coreDelegation)
-        leadRuntimes.controller!.registerTools(
-          !coreLead && controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
-        );
+      leadRuntimes.controller!.registerTools(
+        !coreLead && controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
+      );
       if (controllerScope.kind === "root" && !coreLead) {
         for (const destination of ["manager", "chief"] as const) {
           const name = `message_${destination}`;

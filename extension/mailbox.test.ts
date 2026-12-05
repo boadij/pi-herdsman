@@ -170,7 +170,7 @@ test("startup outcome is strict, transient, and independently awaited", async ()
 test("startup readers refuse mismatched terminal evidence without changing the wire format", (t) => {
   const path = mkdtempSync(join(tmpdir(), "herdsman-terminal-scope-"));
   t.after(() => rmSync(path, { recursive: true, force: true }));
-  const freshScope = "core-a3-server-t1";
+  const freshScope = "core-" + "a".repeat(32) + "-" + state.ownerSessionId;
   const ready = {
     version: 5 as const,
     build: state.build!,
@@ -180,20 +180,40 @@ test("startup readers refuse mismatched terminal evidence without changing the w
     paneId: "t2",
     agentLabel: state.agentLabel,
     status: "ready" as const,
-    coreA3: { opaque: true },
+    execution: { opaque: true },
   };
   writeAgentStartupOutcome(path, ready);
   assert.deepEqual(readAgentStartupOutcome(path), ready);
   for (const invalid of [
     { ...ready, workspaceId: state.workspaceId },
-    { ...ready, coreA3: undefined },
-    { ...ready, coreA3: null },
+    { ...ready, execution: undefined },
+    { ...ready, execution: null },
   ]) {
     writeFileSync(join(path, "startup.json"), JSON.stringify(invalid), { mode: 0o600 });
     assert.throws(() => readAgentStartupOutcome(path), /Invalid startup outcome/);
   }
-  const freshState = { ...state, workspaceId: freshScope, paneId: "t2" };
+  writeFileSync(
+    join(path, "startup.json"),
+    JSON.stringify({ ...ready, workspaceId: "core-a3-server-t1" }),
+  );
+  assert.throws(() => readAgentStartupOutcome(path), /Invalid fresh terminal root scope/);
+  writeFileSync(
+    join(path, "startup.json"),
+    JSON.stringify({ ...ready, execution: undefined, coreA3: {} }),
+  );
+  assert.throws(() => readAgentStartupOutcome(path), /Unknown mailbox field/);
+  const freshState = {
+    ...state,
+    workspaceId: freshScope,
+    rootSessionId: state.ownerSessionId,
+    paneId: "t2",
+  };
   writeAgentState(path, freshState);
+  writeFileSync(
+    join(path, "state.json"),
+    JSON.stringify({ ...freshState, rootSessionId: state.piSessionId }),
+  );
+  assert.throws(() => readAgentState(path), /Invalid fresh terminal root scope/);
   writeFileSync(
     join(path, "state.json"),
     JSON.stringify({

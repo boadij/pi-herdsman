@@ -16,6 +16,7 @@ import {
   withCoreA3Relay,
 } from "./core-a3-process.ts";
 import { readLinuxBirth } from "./lock.ts";
+import { freshTerminalRootSessionId } from "./mailbox.ts";
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 
 const CORE_A3_ENV = "PI_HERDSMAN_CORE_A3";
@@ -727,8 +728,10 @@ export async function observeCoreA3Session(
   });
 }
 
-export function coreA3Workspace(owner: CoreA3Binding): string {
-  return "core-a3-" + owner.server.id + "-" + owner.process.address;
+export function coreA3Workspace(coreId: string, rootSessionId: string): string {
+  const scope = "core-" + coreId + "-" + rootSessionId;
+  check(freshTerminalRootSessionId(scope) === rootSessionId, "invalid exact root scope");
+  return scope;
 }
 
 export function coreA3SessionDirectory(owner?: CoreA3Binding): string {
@@ -755,9 +758,12 @@ export async function verifyCoreA3Child(
       current.process.address !== reserved.owner.process.address,
     "owner/run/reservation mismatch",
   );
+  check(
+    rootSessionId && coreA3Workspace(current.server.id, rootSessionId) === workspace,
+    "Core instance or root scope mismatch",
+  );
   const config = settings();
   if (rootSessionId === ownerId) {
-    check(coreA3Workspace(reserved.owner) === workspace, "Lead workspace mismatch");
     if (isOrdinaryCoreOwner(reserved.owner)) {
       const owner = reserved.owner;
       check(

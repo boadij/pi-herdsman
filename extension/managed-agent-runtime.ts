@@ -31,6 +31,7 @@ import {
   sameAgentLaunch,
   listAgentStates,
   isFreshTerminalScope,
+  freshTerminalRootSessionId,
   type ManagedAgentReadyOutcome,
   readUnacknowledgedRequest,
   removeRequest,
@@ -3854,6 +3855,12 @@ export function managedAgentEnvironmentError(
   if (!e.PI_HERDSMAN_WORKSPACE_ID?.trim()) return "PI_HERDSMAN_WORKSPACE_ID missing";
   if (isFreshTerminalScope(e.PI_HERDSMAN_WORKSPACE_ID) !== fresh)
     return "Managed workspace does not match the terminal execution mode";
+  if (
+    fresh &&
+    (!e.PI_HERDSMAN_ROOT_SESSION_ID ||
+      freshTerminalRootSessionId(e.PI_HERDSMAN_WORKSPACE_ID) !== e.PI_HERDSMAN_ROOT_SESSION_ID)
+  )
+    return "Managed workspace does not match the exact root session";
   if (agentMailboxPath(e.PI_HERDSMAN_WORKSPACE_ID, e.PI_HERDSMAN_LABEL) !== e.PI_HERDSMAN_MAILBOX)
     return "PI_HERDSMAN_MAILBOX does not match workspace/label";
   if (!e.PI_HERDSMAN_AGENT_DEFINITION?.trim()) return "PI_HERDSMAN_AGENT_DEFINITION missing";

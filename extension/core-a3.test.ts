@@ -98,6 +98,7 @@ if (darwin) {
 const {
   assertCoreA3LaunchSupported,
   coreA3Settled,
+  coreA3Workspace,
   coreA3StartupProof,
   detectTerminalEnvironment,
   launchCoreA3,
@@ -467,6 +468,10 @@ test(
         const path = ownerSession.getSessionFile()!;
         writeFileSync(path, JSON.stringify(ownerSession.getHeader()) + "\n", { mode: 0o600 });
         const ownerId = ownerSession.getSessionId();
+        const root = SessionManager.create(cwd, sessions).getSessionId();
+        const scope = coreA3Workspace(id, root);
+        assert.notEqual(scope, coreA3Workspace(id, ownerId));
+        await assert.rejects(async () => coreA3Workspace(id, "t1"), /invalid exact root scope/);
         process.env.PI_HERDSMAN_CORE_A3_RESERVATION = JSON.stringify({
           session: binding.session,
           owner: {
@@ -478,11 +483,11 @@ test(
         });
         terminal.argv = [helper, "clean-pi-agent", ...argv];
         await assert.rejects(
-          verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session"),
+          verifyCoreA3Child(ctx, "nested-run", ownerId, scope, root),
           /managed owner workspace or root mismatch/,
         );
         await assert.rejects(
-          verifyCoreA3Child(ctx, "nested-run", ownerId, "workspace", "root-session", () =>
+          verifyCoreA3Child(ctx, "nested-run", ownerId, scope, root, () =>
             assert.fail("wrong native owner role"),
           ),
           /owner is not a managed Agent/,
@@ -491,13 +496,17 @@ test(
         const reservation = JSON.parse(process.env.PI_HERDSMAN_CORE_A3_RESERVATION!);
         reservation.owner.process.argv = ownerTerminal.argv;
         process.env.PI_HERDSMAN_CORE_A3_RESERVATION = JSON.stringify(reservation);
+        await assert.rejects(
+          verifyCoreA3Child(ctx, "nested-run", ownerId, coreA3Workspace(id, ownerId), root),
+          /Core instance or root scope mismatch/,
+        );
         let verifiedOwner: unknown;
         const admitted = await verifyCoreA3Child(
           ctx,
           "nested-run",
           ownerId,
-          "workspace",
-          "root-session",
+          scope,
+          root,
           (owner) => {
             verifiedOwner = owner;
           },

@@ -11024,6 +11024,37 @@ test("public assignment normalizes invalid and unknown session sources", async (
   }
 });
 
+test("legacy continuation does not reopen a Core result's exact Pi session", async (t) => {
+  setLeadEnvironment();
+  const id = randomUUID();
+  const path = join(testTmpRoot, id + ".jsonl");
+  realFs.writeFileSync(path, "{}", "utf8");
+  nativeSessions.set(id, { id, path, cwd: "/tmp" });
+  const pi = fakePi();
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    nativeSessions.delete(id);
+    realFs.rmSync(path, { force: true });
+  });
+  const receipt = ownershipResult(id, LEAD_SESSION_ID, { path });
+  Object.assign(receipt.details, { workspaceId: "core-" + "a".repeat(32) + "-" + LEAD_SESSION_ID });
+  const context = fakeContext([receipt]);
+  registerExtension!(pi.pi as never);
+  await pi.events.get("session_start")![0](undefined, context);
+  const result = await agentTool(pi, "continue").execute(
+    "id",
+    { session: path, task: "resume the saved session" },
+    undefined,
+    undefined,
+    context,
+  );
+  assert.match(result.details.error.message, /Legacy Herdr cannot continue this execution/);
+  assert.equal(
+    pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
+    false,
+  );
+});
+
 test("session assignment rejects the controller's active session", async () => {
   setLeadEnvironment();
   nativeSessions.clear();
