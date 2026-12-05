@@ -80,8 +80,8 @@ mock.module("./core-a3.ts", {
     },
     async launchCoreA3(
       _owner: unknown,
-      reservation: { path: string },
-      _runId: string,
+      reservation: { id: string; path: string },
+      runId: string,
       _ext: string,
       args: string[],
       env: string[],
@@ -105,6 +105,27 @@ mock.module("./core-a3.ts", {
         .slice(1)
         .join("=");
       assert.ok(mailboxPath);
+      const envValue = (key: string) =>
+        env
+          .filter((entry) => entry.startsWith(key + "="))
+          .at(-1)!
+          .slice(key.length + 1);
+      const label = envValue("PI_HERDSMAN_LABEL");
+      if (label === "core-bound") {
+        realMailbox.writeAgentStartupOutcome(mailboxPath, {
+          version: 5,
+          build: support.HERDSMAN_BUILD,
+          status: "failed",
+          stage: "definition",
+          error: "definition failed",
+          agentLabel: label,
+          ownerSessionId: envValue("PI_HERDSMAN_OWNER_SESSION_ID"),
+          workspaceId: envValue("PI_HERDSMAN_WORKSPACE_ID"),
+          runId,
+          paneId: "t2",
+        });
+        return { session: reservation, process: { address: "t2" } };
+      }
       const mailboxEvidence = mailboxPath + "/synthetic-launch-evidence";
       support.realFs.writeFileSync(mailboxEvidence, "already-starting child");
       coreUncertain.retained.push(mailboxEvidence);
@@ -203,7 +224,7 @@ test("Core launch refusal leaves no delegation locks, mailbox, evidence or reser
   assert.deepEqual(durablePaths(), before);
 });
 
-test("uncertain Core dispatch retains launch inputs and refuses a second attempt", async (t) => {
+test("a bound Core failure reserves its own label; an unverified dispatch fences further launches", async (t) => {
   support.setLeadEnvironment();
   const previous = process.env.PI_HERDSMAN_CORE_A3;
   process.env.PI_HERDSMAN_CORE_A3 = "1";
@@ -230,13 +251,17 @@ test("uncertain Core dispatch retains launch inputs and refuses a second attempt
       undefined,
       ctx,
     );
+  const boundFailure = await delegate("core-bound");
+  assert.match(boundFailure.details.error.message, /initialization failed: definition failed/);
+  assert.match((await delegate("core-bound")).details.error.message, /label already exists/);
+  assert.equal(coreUncertain.attempts, 1);
   const result = await delegate("core-uncertain");
   assert.match(result.details.error.message, /preserving lane evidence.*launch outcome unverified/);
   for (const [index, path] of coreUncertain.retained.entries())
     assert.equal(support.realFs.existsSync(path), true, "retained launch input " + index);
   const retry = await delegate("core-uncertain-retry");
-  assert.match(retry.details.error.message, /previous execution to settle/);
-  assert.equal(coreUncertain.attempts, 1);
+  assert.match(retry.details.error.message, /unverified launch.*do not retry/);
+  assert.equal(coreUncertain.attempts, 2);
 });
 
 test("startup hands one held assignment-lock claim through task publication", async (t) => {

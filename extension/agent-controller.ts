@@ -3663,7 +3663,7 @@ export function validateIdentity(
 }
 
 export type PendingStart = {
-  coreLaunchUnverified?: true;
+  coreLaunchFailure?: CoreA3Binding | "unverified";
   label: string;
   runId: string;
   definition: string;
@@ -8006,6 +8006,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           .map((agent) => agent.label)
           .filter((agent): agent is string => typeof agent === "string"),
       );
+      if (coreOwner) {
+        for (const label of pendingStarts.keys()) labels.add(label);
+        for (const label of runtimes.keys()) labels.add(label);
+      }
       let reusableCompletedState: ManagedAgentState | undefined;
       try {
         if (resumed) {
@@ -9698,8 +9702,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               }
           invalidateRuntime(label);
           if (coreOwner) {
-            if (coreBinding || error instanceof CoreA3LaunchUnverified)
-              pendingStart.coreLaunchUnverified = true;
+            pendingStart.coreLaunchFailure =
+              coreBinding ?? (error instanceof CoreA3LaunchUnverified ? "unverified" : undefined);
             fail(
               "internal_failure",
               "Core A3 refused assignment; preserving lane evidence without rollback: " +
@@ -9782,14 +9786,14 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         } finally {
           if (
             !accepted &&
-            !pendingStart.coreLaunchUnverified &&
+            !pendingStart.coreLaunchFailure &&
             pendingStarts.get(label) === pendingStart
           ) {
             pendingStarts.delete(label);
             options.onChanged();
           }
           // A Core child may still be starting and need its prompt files after a lost reply.
-          if (!pendingStart.coreLaunchUnverified || accepted)
+          if (!pendingStart.coreLaunchFailure || accepted)
             for (const promptPath of promptPaths)
               if (statSync(promptPath, { throwIfNoEntry: false })) unlinkSync(promptPath);
           if (releaseClaim) releaseClaim();
@@ -10390,14 +10394,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             fail("agent_busy", "A hierarchy shutdown or role switch is in progress", "lifecycle");
           if (
             options.coreA3Owner &&
-            (pendingStarts.size > 0 ||
-              [...runtimes.values()].some(
-                (runtime) => runtime.coreExecution && !runtime.coreExecution.settled,
-              ))
+            [...pendingStarts.values()].some((start) => start.coreLaunchFailure === "unverified")
           )
             fail(
               "agent_busy",
-              "Core A3 requires the previous execution to settle with verified identity before another launch",
+              "Core A3 has an unverified launch; preserve its evidence and do not retry",
               "delegate",
             );
           return await actionUnsafeWithRetentionOutcome();
