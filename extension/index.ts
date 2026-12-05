@@ -209,6 +209,7 @@ import {
   samePeerLeadGeneration,
   writePeerLeadRecord,
   drainCoordinationInbox,
+  withProjectAssignmentAuthority,
   COORDINATION_MESSAGE_KINDS,
 } from "./supervision.ts";
 import { fail, OperationError } from "./errors.ts";
@@ -229,7 +230,6 @@ import {
   createLeadToolState,
   type LeadRuntimeState,
   registerLeadRuntime,
-  prepareUnassignedLeadCheckout,
   createLeadRoleTransitions,
 } from "./lead-runtime.ts";
 import { readRootOwners } from "./lead/coordination.ts";
@@ -848,10 +848,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const managed =
     process.env.PI_HERDSMAN_MAILBOX !== undefined ||
     ((terminalEnvironment === "core" || invalidTerminal) && hasCoreManagedAgentMarkers());
-  const prepareCoreCheckout = (ctx: ExtensionContext, signal?: AbortSignal) =>
-    prepareUnassignedLeadCheckout(pi, ctx, signal);
+  const withUnassignedSession = (id: string, operation: () => void) =>
+    withProjectAssignmentAuthority((assignments) => {
+      if (assignments.has(id)) throw new Error("This Pi session has a Manager assignment");
+      operation();
+    });
   const terminalAdmission =
-    terminalEnvironment === "core" ? coreA3ManagedAdmission(prepareCoreCheckout) : undefined;
+    terminalEnvironment === "core" ? coreA3ManagedAdmission(withUnassignedSession) : undefined;
   const managedPaneId = terminalAdmission ? coreA3TerminalAddress() : undefined;
   const agentEnvError =
     managed &&
@@ -1202,8 +1205,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           signal.throwIfAborted();
           const activationPath = sessionActivationLockPath(binding.session.path);
           const activation = acquireSessionActivationLock(binding.session.path, true);
-          const assertUnassignedSession = () => {
-            const { id, path } = binding.session;
+          const { id, path } = binding.session;
+          const assertOrdinarySession = () => {
             const unsettled = listUnsettledManagerLaunches();
             if (
               ctx.sessionManager.getSessionId() !== id ||
@@ -1212,10 +1215,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               hasAccountManagerSession(id, path)
             )
               throw new Error("Ordinary Core admission cannot verify a non-Manager session");
-          };
-          try {
-            const { id, path } = binding.session;
-            assertUnassignedSession();
             const mailboxes = scanAgentStates();
             if (
               mailboxes.issues.length ||
@@ -1226,28 +1225,27 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               throw new Error(
                 "Ordinary Core admission cannot verify an unassigned non-Manager session",
               );
-            const withCheckoutAuthority = await prepareCoreCheckout(ctx, signal);
-            withCheckoutAuthority(assertUnassignedSession);
+          };
+          try {
+            withUnassignedSession(id, assertOrdinarySession);
             coreOwner = {
-              ...coreA3TerminalOwner(binding, async (launchContext, launchSignal) => {
-                const withLaunchCheckout = await prepareCoreCheckout(launchContext, launchSignal);
-                return (dispatch) =>
-                  withLaunchCheckout(() => {
-                    const { live, claim } = readProcessLockStatus(
-                      activationPath,
-                      "session activation",
-                      true,
-                    );
-                    if (
-                      !live ||
-                      claim.pid !== activation.claim.pid ||
-                      claim.id !== activation.claim.id
-                    )
-                      throw new Error("Ordinary Core Lead lost its session admission");
-                    assertUnassignedSession();
-                    dispatch();
-                  });
-              }),
+              ...coreA3TerminalOwner(binding, (dispatch) =>
+                withUnassignedSession(id, () => {
+                  const { live, claim } = readProcessLockStatus(
+                    activationPath,
+                    "session activation",
+                    true,
+                  );
+                  if (
+                    !live ||
+                    claim.pid !== activation.claim.pid ||
+                    claim.id !== activation.claim.id
+                  )
+                    throw new Error("Ordinary Core Lead lost its session admission");
+                  assertOrdinarySession();
+                  dispatch();
+                }),
+              ),
               workspaceId: coreA3Workspace(binding.server.id, binding.session.id),
             };
             return () => {

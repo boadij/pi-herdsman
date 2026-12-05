@@ -1,4 +1,3 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   assertCoreA3LaunchSupported,
   coreA3SessionDirectory,
@@ -33,14 +32,9 @@ function verifiedExecution(binding: CoreA3Binding, owner = binding): ExitVerifie
   };
 }
 
-type PrepareCheckoutAuthority = (
-  ctx: ExtensionContext,
-  signal?: AbortSignal,
-) => Promise<(dispatch: () => void) => void>;
-
 export function coreA3TerminalOwner(
   binding: CoreA3Binding | OrdinaryCoreA3Binding,
-  prepareCheckoutAuthority?: PrepareCheckoutAuthority,
+  withSessionAuthority?: (dispatch: () => void) => void,
 ): FreshTerminalOwner {
   return {
     sessionId: binding.session.id,
@@ -50,7 +44,6 @@ export function coreA3TerminalOwner(
     },
     sessionDirectory: () => coreA3SessionDirectory(binding),
     async launch(ctx, input) {
-      const withCheckoutAuthority = await prepareCheckoutAuthority?.(ctx, input.signal);
       return verifiedExecution(
         await launchCoreA3(
           binding,
@@ -68,7 +61,7 @@ export function coreA3TerminalOwner(
                 input.assertAuthorized();
                 dispatch();
               };
-              if (withCheckoutAuthority) withCheckoutAuthority(authorized);
+              if (withSessionAuthority) withSessionAuthority(authorized);
               else authorized();
             },
           },
@@ -88,7 +81,7 @@ export function coreA3TerminalOwner(
 }
 
 export function coreA3ManagedAdmission(
-  prepareCheckoutAuthority: PrepareCheckoutAuthority,
+  withSessionAuthority: (sessionId: string, dispatch: () => void) => void,
 ): ManagedTerminalAdmission {
   return {
     assertLaunchSupported: assertCoreA3LaunchSupported,
@@ -105,7 +98,9 @@ export function coreA3ManagedAdmission(
         },
       );
       return {
-        owner: coreA3TerminalOwner(child, prepareCheckoutAuthority),
+        owner: coreA3TerminalOwner(child, (dispatch) =>
+          withSessionAuthority(child.session.id, dispatch),
+        ),
         startupEvidence: { execution: coreA3StartupProof(child) },
       };
     },

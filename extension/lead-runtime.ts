@@ -114,8 +114,6 @@ import {
   type DeliveryPhase,
 } from "./recipient-fan-in.ts";
 import {
-  gitCommonDirectory,
-  gitRepositoryScope,
   localRepositoryScope,
   sameDirectory,
   sameObservedSessionPath,
@@ -208,7 +206,7 @@ import {
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
 import { ensureManagerGitRepository } from "./manager-git.ts";
 
@@ -2071,95 +2069,6 @@ function assertFreshOrdinaryLeadIdentity(ctx: ExtensionContext): void {
     throw new Error(
       "Fresh ordinary Lead required; saved role, assigned session or prior session history found",
     );
-}
-
-export async function prepareUnassignedLeadCheckout(
-  pi: Pick<ExtensionAPI, "exec">,
-  ctx: ExtensionContext,
-  signal?: AbortSignal,
-): Promise<(operation: () => void) => void> {
-  const cwd = realpathSync.native(ctx.cwd);
-  const sessionId = ctx.sessionManager.getSessionId();
-  const containsCwd = (checkout: string) => {
-    const target = relative(checkout, cwd);
-    return target !== ".." && !target.startsWith(".." + sep) && !isAbsolute(target);
-  };
-  const unresolvedRepositories = (assignments: Map<string, GlobalProjectAssignment[]>) => {
-    if (assignments.has(sessionId)) throw new Error("This Pi session has a Manager assignment");
-    const unresolved = new Set<string>();
-    for (const matches of assignments.values()) {
-      for (const { assignment } of matches) {
-        let checkout = assignment.checkoutPath;
-        if (!checkout) {
-          const saved = readAssignmentSessionCheckout(assignment);
-          if (saved.status === "verified") {
-            try {
-              checkout = realpathSync.native(saved.cwd);
-            } catch {
-              // An unavailable saved checkout still needs repository evidence.
-            }
-          }
-        }
-        if (!checkout) unresolved.add(assignment.repoKey);
-        else if (containsCwd(checkout))
-          throw new Error("Working directory is inside a Manager-assigned checkout");
-      }
-    }
-    return unresolved;
-  };
-  const unresolved = withProjectAssignmentAuthority(unresolvedRepositories);
-  const nonconflicting = new Map<string, () => boolean>();
-  const ambiguous = () =>
-    new Error("Cannot disambiguate a Manager checkout without verified nonconflict");
-  if (unresolved.size) {
-    const local = await gitRepositoryScope(pi, cwd, signal).catch(() => undefined);
-    if (!local || !containsCwd(local.checkoutPath)) throw ambiguous();
-    const current = statSync(local.canonicalRepoKey, { bigint: true });
-    if (!current.isDirectory() || !current.ino) throw ambiguous();
-    for (const repoKey of unresolved) {
-      if (!isAbsolute(repoKey)) throw ambiguous();
-      const common = await gitCommonDirectory(pi, repoKey, signal).catch(() => undefined);
-      if (!common || !sameDirectory(repoKey, common)) throw ambiguous();
-      const other = statSync(common, { bigint: true });
-      if (
-        !other.isDirectory() ||
-        !other.ino ||
-        (other.dev === current.dev && other.ino === current.ino)
-      )
-        throw ambiguous();
-      // A separate repository can still contain this checkout (e.g. a nested repository).
-      const inventory = await readGitWorktreeInventory(pi, {
-        cwd: common,
-        signal,
-        timeout: 10_000,
-      });
-      if (!inventory) throw ambiguous();
-      const paths = inventory.map(({ path }) => [path, realpathSync.native(path)] as const);
-      if (paths.some(([, checkout]) => containsCwd(checkout))) throw ambiguous();
-      nonconflicting.set(repoKey, () => {
-        const retained = statSync(repoKey, { bigint: true });
-        const retainedLocal = statSync(local.canonicalRepoKey, { bigint: true });
-        return (
-          retained.dev === other.dev &&
-          retained.ino === other.ino &&
-          retainedLocal.dev === current.dev &&
-          retainedLocal.ino === current.ino &&
-          paths.every(([path, checkout]) => realpathSync.native(path) === checkout)
-        );
-      });
-    }
-  }
-  // Native observation never holds the assignment lock; final dispatch does, against a fresh scan.
-  return (operation) =>
-    withProjectAssignmentAuthority((assignments) => {
-      signal?.throwIfAborted();
-      if (ctx.sessionManager.getSessionId() !== sessionId || realpathSync.native(ctx.cwd) !== cwd)
-        throw new Error("Session or checkout changed during Manager checkout preflight");
-      for (const repoKey of unresolvedRepositories(assignments)) {
-        if (!nonconflicting.get(repoKey)?.()) throw ambiguous();
-      }
-      operation();
-    });
 }
 
 export function resolveLeadProfile(
