@@ -423,6 +423,9 @@ type SupervisoryProfile = {
 };
 
 type LeadRuntimeOptions = {
+  ordinaryTerminal?: {
+    admit(ctx: ExtensionContext, signal: AbortSignal): Promise<() => void>;
+  };
   leadRuntime?: LeadRuntimeState;
   leadToolState?: ReturnType<typeof createLeadToolState>;
   ownedToolNames: readonly string[];
@@ -1236,6 +1239,7 @@ type ExplicitCoordinatorStartup = {
 };
 
 export function createLeadSessionStartRuntime(host: {
+  ordinaryOnly?: boolean;
   prepareLeadExecution(
     ctx: ExtensionContext,
     signal: AbortSignal,
@@ -1336,7 +1340,7 @@ export function createLeadSessionStartRuntime(host: {
       host.leadInboxRuntime.beginSession();
       host.controller.clearPendingStarts();
       const present = (operation: () => void) => {
-        if (!explicit) return operation();
+        if (!explicit && !host.ordinaryOnly) return operation();
         try {
           operation();
         } catch (error) {
@@ -1373,10 +1377,8 @@ export function createLeadSessionStartRuntime(host: {
       }
       host.resetNativeAgentRestoreQuarantine?.(ctx);
       if (isRoot() && host.rejectNativeAgentRestore?.(ctx)) {
-        if (explicit)
-          throw new CoordinatorStartupError(
-            "Coordinator startup cannot restore a managed Agent session",
-          );
+        if (explicit || host.ordinaryOnly)
+          throw new CoordinatorStartupError("Startup cannot restore a managed Agent session");
         host.quarantineNativeAgentRestore?.(ctx);
         host.setLeadExecutionPending(false);
         return;
@@ -1394,7 +1396,7 @@ export function createLeadSessionStartRuntime(host: {
         try {
           await host.initializeSessionKind?.(ctx, sessionSignal, freshSession, explicit);
         } catch (error) {
-          if (explicit) throw error;
+          if (explicit || host.ordinaryOnly) throw error;
           malformedRole = true;
           await host.failClosedRole(ctx, error);
         }
@@ -1405,6 +1407,8 @@ export function createLeadSessionStartRuntime(host: {
         try {
           const persisted = host.sessionLeadRoleState(ctx.sessionManager.getBranch(), sessionId);
           if (persisted) {
+            if (host.ordinaryOnly)
+              throw new Error("Ordinary terminal startup found saved supervisory role state");
             hasPersistedRole = true;
             persistedRole = persisted.role;
             if (!host.hasLeadExecutionState(ctx)) {
@@ -1420,7 +1424,7 @@ export function createLeadSessionStartRuntime(host: {
             host.setLeadTools(host.normalizeBaseTools(host.activeTools()));
           }
         } catch (error) {
-          if (explicit) throw error;
+          if (explicit || host.ordinaryOnly) throw error;
           malformedRole = true;
           await host.failClosedRole(ctx, error);
           if (sessionSignal.aborted) return;
@@ -1431,7 +1435,13 @@ export function createLeadSessionStartRuntime(host: {
         let leadStateRestored = false;
         let leadStateValid = true;
         const startupIntent = explicit?.attempt;
-        if (freshSession && !hasPersistedRole && !startupIntent && !malformedRole) {
+        if (
+          !host.ordinaryOnly &&
+          freshSession &&
+          !hasPersistedRole &&
+          !startupIntent &&
+          !malformedRole
+        ) {
           try {
             optionalManager = host.autoActivateManager(ctx);
           } catch (error) {
@@ -1486,7 +1496,7 @@ export function createLeadSessionStartRuntime(host: {
                   claimed.admission,
                 );
               }
-            } else
+            } else if (!host.ordinaryOnly)
               await host.roleTransitions.resolveControllerRole(
                 ctx,
                 persistedRole,
@@ -1503,6 +1513,7 @@ export function createLeadSessionStartRuntime(host: {
         if (optionalManager && leadStateValid)
           host.roleTransitions.finalizeOptionalManagerStartup(ctx);
         if (
+          !host.ordinaryOnly &&
           !leadStateRestored &&
           !malformedRole &&
           host.roleTransitions.canRestoreChiefState() &&
@@ -1526,7 +1537,11 @@ export function createLeadSessionStartRuntime(host: {
           host.roleTransitions.suspendMalformedRole(ctx);
           if (!ctx.signal?.aborted) notifyStartupBlocked(ctx);
         }
-        if (!explicit && host.roleTransitions.shouldRestoreChief(persistedRole)) {
+        if (
+          !explicit &&
+          !host.ordinaryOnly &&
+          host.roleTransitions.shouldRestoreChief(persistedRole)
+        ) {
           try {
             await host.activateChief(ctx, true);
             if (sessionSignal.aborted) return;
@@ -1554,6 +1569,7 @@ export function createLeadSessionStartRuntime(host: {
           }
         }
         if (
+          !host.ordinaryOnly &&
           !sessionSignal.aborted &&
           !malformedRole &&
           host.roleTransitions.mayPublishLeadPresence()
@@ -1589,6 +1605,12 @@ export function createLeadSessionStartRuntime(host: {
       }
       if (isRoot() && (host.roleTransitions.chiefModeActive() || activeManager)) {
         present(() => host.startSupervisionUI(ctx));
+      } else if (host.ordinaryOnly) {
+        try {
+          host.leadStatusRuntime.start(ctx);
+        } catch (error) {
+          ctx.ui.notify("Lead status unavailable: " + String(error), "warning");
+        }
       } else present(() => host.leadStatusRuntime.start(ctx));
       let definitionSnapshot:
         | {
@@ -1660,10 +1682,12 @@ export function createLeadSessionStartRuntime(host: {
             isRoot() ? (host.rootDelegationPolicy?.() ?? new Set<string>()) : "all",
           );
           if (sessionSignal.aborted) return;
-          host.setDefinitionRoster({
-            sessionId: ctx.sessionManager.getSessionId(),
-            definitions,
-          });
+          if (!host.ordinaryOnly || definitions.length) {
+            host.setDefinitionRoster({
+              sessionId: ctx.sessionManager.getSessionId(),
+              definitions,
+            });
+          }
         } catch (error) {
           if (sessionSignal.aborted) return;
           host.clearDefinitionRoster();
@@ -1675,10 +1699,12 @@ export function createLeadSessionStartRuntime(host: {
         return;
       }
       if (sessionSignal.aborted) return;
-      await host.controller.recoverRuntimes(ctx, sessionSignal);
-      if (sessionSignal.aborted) return;
-      if (isRoot() && !explicit) host.herdRun.finishIfIdle(ctx);
-      host.controller.startHealthScanner(ctx, sessionSignal);
+      if (!host.ordinaryOnly) {
+        await host.controller.recoverRuntimes(ctx, sessionSignal);
+        if (sessionSignal.aborted) return;
+        if (isRoot() && !explicit) host.herdRun.finishIfIdle(ctx);
+        host.controller.startHealthScanner(ctx, sessionSignal);
+      }
       if (explicit?.attempt?.phase === "claimed" && attestation) {
         explicit.stage = "publication";
         await host.completeCoordinatorLaunch?.(ctx, explicit.attempt, attestation, sessionSignal);
@@ -2022,7 +2048,7 @@ function leadSessionKindEvidence(entries: readonly unknown[], sessionId: string)
   };
 }
 
-export function assertFreshOrdinaryLeadIdentity(ctx: ExtensionContext): void {
+function assertFreshOrdinaryLeadIdentity(ctx: ExtensionContext): void {
   const sessionId = ctx.sessionManager.getSessionId();
   const entries = ctx.sessionManager.getEntries();
   const { identity, binding, assignments } = leadSessionKindEvidence(entries, sessionId);
@@ -2045,27 +2071,32 @@ export function assertFreshOrdinaryLeadIdentity(ctx: ExtensionContext): void {
     );
 }
 
-export function assertUnassignedLeadCheckout(ctx: ExtensionContext): void {
-  const cwd = realpathSync.native(ctx.cwd);
-  for (const matches of globalProjectAssignmentSnapshot().values()) {
-    for (const { assignment } of matches) {
-      let checkout = assignment.checkoutPath;
-      if (!checkout) {
-        const saved = readAssignmentSessionCheckout(assignment);
-        if (saved.status !== "verified")
-          throw new Error(
-            "Cannot disambiguate a Manager checkout without exact session checkout evidence",
-          );
-        checkout = realpathSync.native(saved.cwd);
+export function withUnassignedLeadCheckout(ctx: ExtensionContext, operation: () => void): void {
+  withProjectAssignmentAuthority((assignments) => {
+    const cwd = realpathSync.native(ctx.cwd);
+    if (assignments.has(ctx.sessionManager.getSessionId()))
+      throw new Error("This Pi session has a Manager assignment");
+    for (const matches of assignments.values()) {
+      for (const { assignment } of matches) {
+        let checkout = assignment.checkoutPath;
+        if (!checkout) {
+          const saved = readAssignmentSessionCheckout(assignment);
+          if (saved.status !== "verified")
+            throw new Error(
+              "Cannot disambiguate a Manager checkout without exact session checkout evidence",
+            );
+          checkout = realpathSync.native(saved.cwd);
+        }
+        const target = relative(checkout, cwd);
+        if (
+          target === "" ||
+          (target !== ".." && !target.startsWith(".." + sep) && !isAbsolute(target))
+        )
+          throw new Error("Working directory is inside a Manager-assigned checkout");
       }
-      const target = relative(checkout, cwd);
-      if (
-        target === "" ||
-        (target !== ".." && !target.startsWith(".." + sep) && !isAbsolute(target))
-      )
-        throw new Error("Working directory is inside a Manager-assigned checkout");
     }
-  }
+    operation();
+  });
 }
 
 export function resolveLeadProfile(
@@ -2158,6 +2189,13 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     type: "string",
     description: "Herdsman supervised Coordinator launch intent",
   });
+  const ordinaryTerminal = options.ordinaryTerminal;
+  let releaseTerminalAdmission: (() => void) | undefined;
+  const revokeTerminalAdmission = () => {
+    const release = releaseTerminalAdmission;
+    releaseTerminalAdmission = undefined;
+    release?.();
+  };
   const statusRuntime = createAgentStatusRuntime();
   let invalidateSupervisionWidget = () => {};
   let getLocalActivity: (
@@ -2415,6 +2453,16 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       return new Set<string>();
     if (role === "lead") {
       if (!leadExecution?.valid) return new Set<string>();
+      if (
+        ordinaryTerminal &&
+        (!releaseTerminalAdmission ||
+          leadExecutionPending ||
+          !options.controllerServices.freshTerminal?.owner() ||
+          !leadToolState
+            .projectLeadTools(leadToolState.getLeadTools() ?? [], leadExecution.definition)
+            .includes("delegate_agent"))
+      )
+        return new Set<string>();
       const ctx = leadRuntime.leadContext;
       if (!ctx || sessionKind?.sessionId !== ctx.sessionManager.getSessionId())
         return new Set<string>();
@@ -3057,6 +3105,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     return tools;
   };
   const activationGuard = (_sessionId: string, _role: "Chief" | "Manager"): void => {
+    if (ordinaryTerminal) throw new Error("This terminal supports ordinary Lead execution only");
     if (!sessionKind || sessionKind.sessionId !== _sessionId || sessionKind.kind === "managed")
       throw new Error("Dedicated Managed Lead sessions cannot activate Manager or Chief.");
     if (!coordinationRuntime.coordinationHealthy())
@@ -3410,7 +3459,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const controller = createAgentController(pi, {
     ...options.controllerServices,
     rootAgentAdmissionBlocked: () =>
-      transitionBlocksDelivery() || !!options.controllerServices.rootAgentAdmissionBlocked?.(),
+      transitionBlocksDelivery() ||
+      (ordinaryTerminal !== undefined && (!releaseTerminalAdmission || leadExecutionPending)) ||
+      !!options.controllerServices.rootAgentAdmissionBlocked?.(),
     registerRecipientFanIn: false,
     scope: { kind: "root" },
     managerEvidence,
@@ -3878,6 +3929,14 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   };
   const observeStatus = async (ctx: ExtensionContext): Promise<StatusSnapshot> => {
     const signal = controller.sessionSignal();
+    if (ordinaryTerminal) {
+      return {
+        ...(await controller.observeFreshAgentStatus(ctx)),
+        ...options.statusSnapshotHost.ownToolsSnapshot(),
+        breadcrumb: [{ text: "lead" }],
+        execution: { kind: "ordinary", mode: "flexible" },
+      };
+    }
     if (combinedStatusContext !== ctx) return loadStatusSnapshot(ctx, signal, false);
 
     const current = supervisionUiRuntime.captureRefresh(ctx);
@@ -3926,8 +3985,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     clearPendingStart: (label: string, expected: PendingStart) =>
       controller.clearPendingStart(label, expected),
     loadSnapshot: observeStatus,
+    ...(ordinaryTerminal && { preserveUnavailableWithPending: true }),
     runtimeForLabel: (label: string) => controller.runtimeForLabel(label),
-    focusTarget,
+    ...(!ordinaryTerminal && { focusTarget }),
     getGitSummary: () => {
       const snapshot = statusRuntime.getSnapshot();
       const cached = leadGitCache;
@@ -4053,6 +4113,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const commandRuntime = createLeadCommandRuntime({
     ...options.commandHost,
+    ...(ordinaryTerminal && {
+      nativeLayout: (ctx: ExtensionContext) => {
+        if (
+          !releaseTerminalAdmission ||
+          ctx.sessionManager.getSessionId() !== sessionKind?.sessionId
+        )
+          throw new Error("This menu requires a verified ordinary Lead");
+      },
+    }),
     refreshManagedLeadAssignment,
     getRemovalPreauthorization: (ctx: ExtensionContext) =>
       projectRuntime.getRemovalPreauthorization(ctx),
@@ -4102,6 +4171,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         ? leadRuntime.controllerRole === "manager"
         : leadRuntime.chiefMode === "active"),
     switchRole: async (ctx, target) => {
+      if (ordinaryTerminal) throw new Error("Role changes are unavailable in this terminal");
       try {
         const result = await roleTransitions.switchRole(ctx, target);
         if (result) ctx.ui.notify(result);
@@ -4129,10 +4199,23 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     // Keep the runtime unavailable until assignment evidence agrees with identity.
     sessionKind = undefined;
     assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
+    if (ordinaryTerminal) {
+      assertFreshOrdinaryLeadIdentity(ctx);
+      if (!freshSession || explicit)
+        throw new Error("This terminal supports fresh ordinary Lead sessions only");
+      const release = await ordinaryTerminal.admit(ctx, signal);
+      if (cancelled()) {
+        release();
+        return;
+      }
+      releaseTerminalAdmission = release;
+    }
     const { identity, binding, assignments } = leadSessionKindEvidence(
       ctx.sessionManager.getEntries(),
       sessionId,
     );
+    if (ordinaryTerminal && (identity || binding || assignments.has(sessionId)))
+      throw new Error("Lead identity changed during ordinary terminal admission");
     const matches = assignments.get(sessionId) ?? [];
     const attempt = explicit?.attempt;
     const launch = explicit?.launch;
@@ -4591,6 +4674,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const mode = assignment
       ? "orchestrate"
       : (saved?.mode ?? options.commandHost.readConfig().defaultLeadExecution);
+    if (ordinaryTerminal && mode !== "flexible")
+      throw new Error("This terminal supports the Flexible Lead profile only");
     leadToolState.setLeadTools(baseline);
     if (!saved && sessionKind?.kind === "ordinary") persistLeadExecution(mode, baseline);
     if (sessionKind?.kind === "managed") {
@@ -4955,6 +5040,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let ownStartup: { attestation: LeadStartupAttestation; signal: AbortSignal } | undefined;
   const sessionStart = createLeadSessionStartRuntime({
     ...options.sessionStartOptions,
+    ordinaryOnly: ordinaryTerminal !== undefined,
     rootDelegationPolicy,
     isRoot: () => options.roleTransitionHost.processRole === "lead",
     initialStatusBreadcrumb: () => [{ text: activeRootRoleForPresentation() ?? "controller" }],
@@ -5125,7 +5211,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (isQuarantinedSession(ctx)) return;
     await roleTransitions.persistPendingManagerRecovery(ctx);
     const result = agentEvents.agentSettled(ctx, event.aborted);
-    projectRuntime.updateRemovalStatus(ctx);
+    if (!ordinaryTerminal) projectRuntime.updateRemovalStatus(ctx);
     return result;
   });
   pi.on("tool_call", (event: any, ctx: ExtensionContext) => {
@@ -5320,6 +5406,18 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       !ctx.signal?.aborted &&
       ctx.sessionManager.getSessionId() === sessionId;
     const rawLaunch = event?.reason === "startup" ? pi.getFlag(COORDINATOR_LAUNCH_FLAG) : undefined;
+    if (ordinaryTerminal && (rawLaunch !== undefined || event?.reason !== "startup")) {
+      controller.abortSession();
+      revokeTerminalAdmission();
+      pi.setActiveTools([]);
+      ctx.ui.notify(
+        rawLaunch !== undefined
+          ? "This terminal does not support supervised Coordinator startup"
+          : "This terminal supports fresh ordinary Lead startup only",
+        "error",
+      );
+      return;
+    }
     const verifyExplicit = rawLaunch !== undefined;
     let retained: CoordinatorStartupRecord | undefined;
     let unreadable = false;
@@ -5375,6 +5473,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             : undefined,
         );
       } catch (error) {
+        if (ordinaryTerminal) {
+          controller.abortSession();
+          revokeTerminalAdmission();
+          statusRuntime.clear();
+          roleTransitions.suspendMalformedRole(ctx);
+          options.sessionStartOptions.appendRoleError(ctx, error);
+          ctx.ui.notify("Herdsman startup blocked: " + String(error), "error");
+          return;
+        }
         if (!explicit && !reconcileNative) throw error;
         if (!isCurrent() || explicit?.signal?.aborted) return;
         if (explicit?.attempt) {
@@ -5403,6 +5510,19 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         return;
       }
       if (explicit && (!isCurrent() || explicit.signal?.aborted)) return;
+      if (ordinaryTerminal) {
+        if (!isCurrent()) {
+          revokeTerminalAdmission();
+          return;
+        }
+        ctx.ui.notify(
+          options.controllerServices.freshTerminal?.owner()
+            ? "Core ordinary Flexible Lead binding verified."
+            : "Ordinary Core Pi binding verified (admission only; delegation unavailable).",
+          "info",
+        );
+        return;
+      }
       try {
         syncRootSessionName(ctx);
         projectRuntime.updateRemovalStatus(ctx);
@@ -5457,7 +5577,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     options.queueLeadPresentation(ctx),
   );
   const beforeNavigation = () =>
-    reconcilingTree ? { cancel: true } : roleTransitions.beforeNavigation();
+    ordinaryTerminal || reconcilingTree ? { cancel: true } : roleTransitions.beforeNavigation();
   pi.on("session_before_tree", beforeNavigation);
   pi.on("session_before_switch", beforeNavigation);
   pi.on("session_before_fork", beforeNavigation);
@@ -5492,13 +5612,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (controller.sessionActive() && !signal?.aborted && controller.sessionSignal() === signal)
       controller.sessionTreeChanged(ctx, signal);
   });
-  pi.on("session_shutdown", (_event: unknown, ctx: ExtensionContext) => {
+  pi.on("session_shutdown", async (_event: unknown, ctx: ExtensionContext) => {
     roleTransitions.invalidateNavigation();
     abortedRoleChangeRun = false;
     startupGeneration++;
     pendingCoordinatorStartup = undefined;
     inheritedProjection = undefined;
-    return shutdown.shutdown(ctx);
+    try {
+      return await shutdown.shutdown(ctx);
+    } finally {
+      revokeTerminalAdmission();
+    }
   });
   getLocalActivity = observeLocalHeaderActivity(pi, () => {
     statusRuntime.invalidateWidget();

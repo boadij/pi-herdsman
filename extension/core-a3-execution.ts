@@ -1,3 +1,4 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   assertCoreA3LaunchSupported,
   coreA3SessionDirectory,
@@ -9,8 +10,10 @@ import {
   verifyCoreA3Child,
   verifyCoreA3Live,
   verifyCoreA3Owner,
+  verifyOrdinaryCoreA3Session,
   verifyCoreA3Startup,
   type CoreA3Binding,
+  type OrdinaryCoreA3Binding,
 } from "./core-a3.ts";
 import type {
   ExitVerifiedExecution,
@@ -29,14 +32,20 @@ function verifiedExecution(binding: CoreA3Binding): ExitVerifiedExecution {
   };
 }
 
-export function coreA3TerminalOwner(binding: CoreA3Binding): FreshTerminalOwner {
+type CheckoutAuthority = (ctx: ExtensionContext, dispatch: () => void) => void;
+
+export function coreA3TerminalOwner(
+  binding: CoreA3Binding | OrdinaryCoreA3Binding,
+  withCheckoutAuthority?: CheckoutAuthority,
+): FreshTerminalOwner {
   return {
     sessionId: binding.session.id,
     async verify(ctx) {
-      verifyCoreA3Owner(binding, await observeCoreA3Session(ctx, true));
+      if ("terminal" in binding) await verifyOrdinaryCoreA3Session(binding, ctx, true);
+      else verifyCoreA3Owner(binding, await observeCoreA3Session(ctx, true));
     },
-    sessionDirectory: coreA3SessionDirectory,
-    async launch(_ctx, input) {
+    sessionDirectory: () => coreA3SessionDirectory(binding),
+    async launch(ctx, input) {
       return verifiedExecution(
         await launchCoreA3(
           binding,
@@ -46,6 +55,18 @@ export function coreA3TerminalOwner(binding: CoreA3Binding): FreshTerminalOwner 
           input.agentArgs,
           input.env,
           input.signal,
+          {
+            ctx,
+            cwd: input.cwd,
+            dispatchIfAuthorized(dispatch) {
+              const authorized = () => {
+                input.assertAuthorized();
+                dispatch();
+              };
+              if (withCheckoutAuthority) withCheckoutAuthority(ctx, authorized);
+              else authorized();
+            },
+          },
         ),
       );
     },
@@ -55,23 +76,27 @@ export function coreA3TerminalOwner(binding: CoreA3Binding): FreshTerminalOwner 
   };
 }
 
-export const coreA3ManagedAdmission: ManagedTerminalAdmission = {
-  assertLaunchSupported: assertCoreA3LaunchSupported,
-  async verifyChild(ctx, identity, readOwnerStartup) {
-    const child = await verifyCoreA3Child(
-      ctx,
-      identity.runId,
-      identity.ownerSessionId,
-      identity.workspaceId,
-      identity.rootSessionId,
-      (owner) => {
-        const execution = verifiedExecution(owner);
-        execution.verifyStartup(readOwnerStartup(execution));
-      },
-    );
-    return {
-      owner: coreA3TerminalOwner(child),
-      startupEvidence: { coreA3: coreA3StartupProof(child) },
-    };
-  },
-};
+export function coreA3ManagedAdmission(
+  withCheckoutAuthority: CheckoutAuthority,
+): ManagedTerminalAdmission {
+  return {
+    assertLaunchSupported: assertCoreA3LaunchSupported,
+    async verifyChild(ctx, identity, readOwnerStartup) {
+      const child = await verifyCoreA3Child(
+        ctx,
+        identity.runId,
+        identity.ownerSessionId,
+        identity.workspaceId,
+        identity.rootSessionId,
+        (owner) => {
+          const execution = verifiedExecution(owner);
+          execution.verifyStartup(readOwnerStartup(execution));
+        },
+      );
+      return {
+        owner: coreA3TerminalOwner(child, withCheckoutAuthority),
+        startupEvidence: { coreA3: coreA3StartupProof(child) },
+      };
+    },
+  };
+}

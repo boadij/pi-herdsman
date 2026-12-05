@@ -368,7 +368,7 @@ fn relay(
     Some(())
 }
 
-// Core merges launch overrides; forward only the scratch runtime and native terminal contract.
+// Core merges launch overrides. Keep the approved profile and terminal context, not server credentials.
 fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
     const COMMON: &[&str] = &[
         "HOME",
@@ -394,6 +394,7 @@ fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()>
     const AGENT: &[&str] = &[
         "PI_SUBAGENT_PARENT_SESSION",
         "PI_HERDSMAN_CORE_A3_RESERVATION",
+        "PI_HERDSMAN_CORE_A3_PROFILE_PROOF",
         "PI_HERDSMAN_MAILBOX",
         "PI_HERDSMAN_RUN_ID",
         "PI_HERDSMAN_OWNER_SESSION_ID",
@@ -410,10 +411,17 @@ fn clean_pi(mode: &OsStr, pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()>
         return None;
     }
     let agent = if mode == "clean-pi-agent" { AGENT } else { &[] };
+    let path = if !agent.is_empty()
+        && env::var_os("PI_HERDSMAN_CORE_A3_PROFILE_PROOF").is_some_and(|proof| !proof.is_empty())
+    {
+        env::var_os("PATH")?
+    } else {
+        "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin".into()
+    };
     let _ = Command::new(pi)
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
+        .env("PATH", path)
         .envs(
             COMMON
                 .iter()

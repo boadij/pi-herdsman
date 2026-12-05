@@ -96,12 +96,17 @@ mock.module("./core-a3.ts", {
       _ext: string,
       args: string[],
       env: string[],
+      _signal?: AbortSignal,
+      authority?: { dispatchIfAuthorized(dispatch: () => void): void },
     ) {
       assert.ok(coreUncertain);
       const buildFlag = args.indexOf("--herdsman-expected-build");
       assert.notEqual(buildFlag, -1);
       assert.deepEqual(JSON.parse(args[buildFlag + 1]!), support.HERDSMAN_BUILD);
-      coreUncertain.attempts++;
+      assert.ok(authority, "launch must carry checkout and owner authorization");
+      authority.dispatchIfAuthorized(() => {
+        coreUncertain!.attempts++;
+      });
       coreUncertain.retained = [
         reservation.path,
         ...args.filter(
@@ -372,7 +377,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
   assert.equal(support.realFs.existsSync(lock), false);
 
   coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
-  const lead = support.fakePi({ exec });
+  const lead = support.fakePi({ exec, allTools: [{ name: "delegate_agent" }] });
   support.registerExtension!(lead.pi as never);
   const locks = () =>
     support.realFs
@@ -427,11 +432,13 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     throw new Error("widget factory unavailable");
   };
   await lead.events.get("session_start")![0]!({ reason: "startup" }, { ...ctx, mode: "tui" });
-  assert.match(notices.at(-1)!, /status unavailable.*widget factory unavailable/);
+  assert.ok(
+    notices.some((notice) => /status unavailable.*widget factory unavailable/.test(notice)),
+  );
   assert.ok(notices.some((notice) => notice.includes("binding verified")));
   assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(sessionPath)));
   assert.deepEqual(lead.pi.getActiveTools(), ["read", "delegate_agent"]);
-  assert.deepEqual(lead.commands, ["herdsman", "herdsman-placement"]);
+  assert.deepEqual(lead.commands, ["herdsman", "herdsman-version", "herdsman-placement"]);
   const screens: string[] = [];
   ctx.ui.select = async (title, items) => {
     screens.push(title);
@@ -450,9 +457,12 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
   assert.deepEqual(screens.slice(1, 3), ["Settings", "Agent nesting limit"]);
   assert.equal(readConfig().maxAgentDepth, 4);
   const placement = readConfig().spawnPlacement;
-  await lead.commandOptions.get("herdsman-placement").handler("", ctx);
-  assert.match(notices.at(-1)!, /Exact agent terminal placement is unavailable/);
-  assert.equal(readConfig().spawnPlacement, placement);
+  for (const requested of ["", "tab", "subtree", "split"]) {
+    await lead.commandOptions.get("herdsman-placement").handler(requested, ctx);
+    assert.match(notices.at(-1)!, /Exact agent terminal placement is unavailable/);
+    assert.equal(readConfig().spawnPlacement, placement);
+  }
+  assert.equal(lead.calls.length, 0);
 });
 
 test("Core status keeps an exact nested completed or unknown child below its working parent", async (t) => {
@@ -717,7 +727,10 @@ test("a bound Core failure reserves its own label; an unverified dispatch fences
   const sessionDir = support.realFs.mkdtempSync(join(ctx.cwd, "core-uncertain-"));
   coreSession = { id: ctx.sessionManager.getSessionId(), path: join(sessionDir, "lead.jsonl") };
   coreUncertain = { sessionDir, attempts: 0, retained: [] };
-  const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }],
+    exec: async () => assert.fail("unexpected external command"),
+  });
   support.registerExtension!(lead.pi as never);
   t.after(async () => {
     await lead.events.get("session_shutdown")![0]!({}, ctx);

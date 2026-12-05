@@ -1,4 +1,4 @@
-import { COORDINATOR_LAUNCH_FLAG, reconcileCoordinatorStartup } from "./coordinator-startup.ts";
+import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import {
   assertCoreA3LaunchSupported,
   coreA3PrototypeLaunch,
@@ -7,11 +7,8 @@ import {
   observeOrdinaryCoreA3Session,
   coreA3Workspace,
   observeCoreA3Session,
-  verifyOrdinaryCoreA3Session,
-  type OrdinaryCoreA3Binding,
 } from "./core-a3.ts";
 import { coreA3TerminalOwner, coreA3ManagedAdmission } from "./core-a3-execution.ts";
-import { editLeadDisplaySetting, openHerdsmanMenu, openLeadSettingsMenu } from "./lead/commands.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -73,7 +70,6 @@ import {
 } from "./core.ts";
 import {
   AGENT_COORDINATION_TOOLS,
-  FLEXIBLE_LEAD_DEFINITION_NAME,
   agentDefinitionEnabled,
   agentDefinitionMetadata,
   contextAgentDefinitions,
@@ -133,9 +129,6 @@ import {
   LEAD_SCOPE_DESCRIPTION,
   canonicalSessionPath,
   createAgentStatusRuntime,
-  createAgentController,
-  observeLocalHeaderActivity,
-  rootStatusBreadcrumb,
   importResultBindings,
   collectSessionUsage,
   openOwnedAssignmentSession,
@@ -153,7 +146,9 @@ import {
 import {
   acquireCoordinatorAdmission,
   acquireProcessLock,
-  claimSessionActivationLock,
+  sessionActivationLockPath,
+  readProcessLockStatus,
+  acquireSessionActivationLock,
   claimAssignmentLock as claimManagedAssignmentLock,
   ProcessLockOccupiedError,
   tryClaimAssignmentLock,
@@ -234,13 +229,7 @@ import {
   createLeadToolState,
   type LeadRuntimeState,
   registerLeadRuntime,
-  assertFreshOrdinaryLeadIdentity,
-  assertUnassignedLeadCheckout,
-  resolveLeadProfile,
-  applyLeadPrompt,
-  discoverLeadStartupDefinitions,
-  leadProfileDelegationPolicy,
-  restrictLeadAgentTools,
+  withUnassignedLeadCheckout,
   createLeadRoleTransitions,
 } from "./lead-runtime.ts";
 import { readRootOwners } from "./lead/coordination.ts";
@@ -859,7 +848,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const managed =
     process.env.PI_HERDSMAN_MAILBOX !== undefined ||
     ((terminalEnvironment === "core" || invalidTerminal) && hasCoreManagedAgentMarkers());
-  const terminalAdmission = terminalEnvironment === "core" ? coreA3ManagedAdmission : undefined;
+  const terminalAdmission =
+    terminalEnvironment === "core" ? coreA3ManagedAdmission(withUnassignedLeadCheckout) : undefined;
   const managedPaneId = terminalAdmission ? coreA3TerminalAddress() : undefined;
   const agentEnvError =
     managed &&
@@ -1198,256 +1188,76 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       appendDurableError(pi, ctx, "pi_herdsman_cleanup_error", error);
     },
   };
-  if (processRole === "lead" && terminalEnvironment === "core") {
-    const prototype = coreA3PrototypeLaunch();
-    let ordinary: OrdinaryCoreA3Binding | undefined;
-    pi.registerFlag(COORDINATOR_LAUNCH_FLAG, {
-      type: "string",
-      description: "Herdsman supervised Coordinator launch intent (unsupported in Core A3)",
-    });
-    let owner: (ReturnType<typeof coreA3TerminalOwner> & { workspaceId: string }) | undefined;
-    let profile: AgentDefinition | undefined;
-    let leadContext: ExtensionContext | undefined;
-    let roster: Record<string, unknown>[] | undefined;
-    const tools = createLeadToolState(() => pi.getAllTools(), [], ["delegate_agent"]);
-    const currentPolicy = (): RootDelegationPolicy => {
-      if (
-        owner &&
-        profile &&
-        leadContext &&
-        owner.sessionId === leadContext.sessionManager.getSessionId()
-      ) {
-        try {
-          return leadProfileDelegationPolicy(leadContext, profile);
-        } catch {
-          // Discovery is an authorization prerequisite, separate from the profile's tool policy.
-        }
-      }
-      return new Set();
-    };
-    const projectTools = (policy: RootDelegationPolicy) =>
-      profile
-        ? restrictLeadAgentTools(
-            tools.projectLeadTools(tools.getLeadTools() ?? [], profile),
-            policy,
-            false,
-          )
-        : [];
-    let releaseSession: (() => void) | undefined;
-    const status = createAgentStatusRuntime();
-    const controller = createAgentController(pi, {
-      ...controllerServices,
-      build: HERDSMAN_BUILD,
-      scope: { kind: "root" },
-      freshTerminal: { owner: () => owner, assertLaunchSupported: assertCoreA3LaunchSupported },
-      rootDelegationPolicy: currentPolicy,
-      rootDelegationGeneration: () => {
-        if (!owner) throw new Error("Core A3 Lead is not initialized");
-        return {
-          sessionId: owner.sessionId,
-          roleGeneration: 1,
-          role: "lead",
-          sessionKind: "ordinary",
-          authority: owner,
-          profile,
-        };
-      },
-      workspaceId: () => owner?.workspaceId ?? "",
-      onChanged: status.requestRefresh,
-      onWorkChanged: () => {},
-    });
-
-    if (prototype) controller.registerTools();
-    const settings = {
-      selectMenu,
-      readConfig,
-      validStatusWidgetMaxRows,
-      validMaxAgentDepth,
-      input: (ctx: ExtensionCommandContext, label: string) => ctx.ui.input(label),
-      updateConfig: (key: "statusWidgetMaxRows" | "maxAgentDepth", value: number | undefined) => {
-        updateConfig(key, value);
-        if (key === "statusWidgetMaxRows")
-          status.setStatusWidgetMaxRows(value ?? DEFAULT_STATUS_WIDGET_MAX_ROWS);
-      },
-    };
-    registerNoArgs(
-      "herdsman",
-      "Open Pi Herdsman",
-      (ctx) =>
-        runHerdsmanAction(ctx, async () => {
-          if (ordinary?.session.id === ctx.sessionManager.getSessionId()) {
-            await verifyOrdinaryCoreA3Session(ordinary, ctx, false);
-            assertUnassignedLeadCheckout(ctx);
-            ctx.ui.notify(
-              "Ordinary Core admission verified. Agent delegation is not enabled for this checkpoint.",
-              "info",
-            );
-            return;
-          }
-          if (owner?.sessionId !== ctx.sessionManager.getSessionId())
-            throw new Error("Core A3 requires a verified ordinary Lead session");
-          return openHerdsmanMenu(
-            ctx,
-            { selectMenu, build: HERDSMAN_BUILD },
-            {
-              settings: () =>
-                openLeadSettingsMenu(
-                  ctx,
-                  selectMenu,
-                  (category) =>
-                    editLeadDisplaySetting(
-                      ctx,
-                      settings,
-                      category === "interface" ? "statusWidgetMaxRows" : "maxAgentDepth",
-                    ),
-                  ["interface", "delegation"],
-                ),
-            },
-          );
-        }),
-      true,
-    );
-    registerNoArgs(
-      "herdsman-placement",
-      "Explain agent terminal placement availability",
-      (ctx) => {
-        ctx.ui.notify(
-          "Exact agent terminal placement is unavailable in this Herdr App integration. App's default layout is used; the placement preference was not changed.",
-          "info",
-        );
-      },
-      true,
-    );
-    pi.on("session_start", async (event, ctx) => {
-      if (event.reason !== "startup") return;
-      try {
-        if (pi.getFlag(COORDINATOR_LAUNCH_FLAG) !== undefined)
-          throw new Error("Core A3 does not support supervised Coordinator startup");
-        const ordinaryBinding = prototype ? undefined : await observeOrdinaryCoreA3Session(ctx);
-        const binding = ordinaryBinding ?? (await observeCoreA3Session(ctx, false));
-        releaseSession = claimSessionActivationLock(binding.session.path);
-        if (ctx.sessionManager.getSessionId() !== binding.session.id)
-          throw new Error("Core Lead session changed during startup");
-        assertFreshOrdinaryLeadIdentity(ctx);
-        if (!prototype) {
-          const { id, path } = binding.session;
-          const unsettled = listUnsettledManagerLaunches();
-          const mailboxes = scanAgentStates();
-          if (
-            mailboxes.issues.length ||
-            mailboxes.states.some(
-              ({ state }) => state.piSessionId === id || state.piSessionFile === path,
-            ) ||
-            !unsettled.complete ||
-            unsettled.sessions.includes(id) ||
-            hasAccountManagerSession(id, path)
-          )
-            throw new Error(
-              "Ordinary Core admission cannot verify an unassigned non-Manager session",
-            );
-          assertUnassignedLeadCheckout(ctx);
-        }
-        profile = resolveLeadProfile(ctx, FLEXIBLE_LEAD_DEFINITION_NAME, resolveDefinition, false);
-        const reportDefinitionError = (error: unknown) =>
-          appendDurableError(pi, ctx, "pi_herdsman_definition_error", error);
-        const definitions = await discoverLeadStartupDefinitions(
-          ctx,
-          contextAgentDefinitions,
-          reportDefinitionError,
-        );
-        if (ctx.sessionManager.getSessionId() !== binding.session.id)
-          throw new Error("Core A3 Lead session changed during startup");
-        let policy: RootDelegationPolicy = new Set();
-        if (definitions) {
+  const coreLead = processRole === "lead" && terminalEnvironment === "core";
+  // Normal dispatch remains fenced until the exact-root record contract can switch.
+  const coreDelegation = coreLead && coreA3PrototypeLaunch();
+  let coreOwner: (ReturnType<typeof coreA3TerminalOwner> & { workspaceId: string }) | undefined;
+  const ordinaryTerminal = coreLead
+    ? {
+        async admit(ctx: ExtensionContext, signal: AbortSignal) {
+          const prototype = coreA3PrototypeLaunch();
+          const binding = prototype
+            ? await observeCoreA3Session(ctx, false)
+            : await observeOrdinaryCoreA3Session(ctx);
+          signal.throwIfAborted();
+          const activationPath = sessionActivationLockPath(binding.session.path);
+          const activation = acquireSessionActivationLock(binding.session.path, true);
+          const assertUnassignedSession = () => {
+            const { id, path } = binding.session;
+            const unsettled = listUnsettledManagerLaunches();
+            if (
+              ctx.sessionManager.getSessionId() !== id ||
+              !unsettled.complete ||
+              unsettled.sessions.includes(id) ||
+              hasAccountManagerSession(id, path)
+            )
+              throw new Error("Ordinary Core admission cannot verify a non-Manager session");
+          };
           try {
-            policy = leadProfileDelegationPolicy(ctx, profile, definitions);
-            roster = visibleAgentCapabilities(definitions, { kind: "root" }, policy);
+            const { id, path } = binding.session;
+            assertUnassignedSession();
+            const mailboxes = scanAgentStates();
+            if (
+              mailboxes.issues.length ||
+              mailboxes.states.some(
+                ({ state }) => state.piSessionId === id || state.piSessionFile === path,
+              )
+            )
+              throw new Error(
+                "Ordinary Core admission cannot verify an unassigned non-Manager session",
+              );
+            withUnassignedLeadCheckout(ctx, () => {});
+            coreOwner = {
+              ...coreA3TerminalOwner(binding, (launchContext, dispatch) => {
+                withUnassignedLeadCheckout(launchContext, () => {
+                  const { live, claim } = readProcessLockStatus(
+                    activationPath,
+                    "session activation",
+                    true,
+                  );
+                  if (
+                    !live ||
+                    claim.pid !== activation.claim.pid ||
+                    claim.id !== activation.claim.id
+                  )
+                    throw new Error("Ordinary Core Lead lost its session admission");
+                  assertUnassignedSession();
+                  dispatch();
+                });
+              }),
+              workspaceId: coreA3Workspace(binding),
+            };
+            return () => {
+              coreOwner = undefined;
+              activation.release();
+            };
           } catch (error) {
-            policy = new Set();
-            reportDefinitionError(error);
+            activation.release();
+            throw error;
           }
-        }
-        tools.setLeadTools(pi.getActiveTools());
-        // The controlled Core lane owns the fresh profile and exact session paths.
-        if (ordinaryBinding) ordinary = ordinaryBinding;
-        else owner = { ...coreA3TerminalOwner(binding), workspaceId: coreA3Workspace(binding) };
-        leadContext = ctx;
-        controller.beginSession();
-        controller.sessionStart();
-        pi.setActiveTools(projectTools(prototype ? policy : new Set()));
-      } catch (error) {
-        ordinary = undefined;
-        owner = undefined;
-        leadContext = undefined;
-        controller.abortSession();
-        releaseSession?.();
-        releaseSession = undefined;
-        ctx.ui.notify(String(error), "error");
-        return;
+        },
       }
-      if (ordinary) {
-        ctx.ui.notify(
-          "Ordinary Core Pi binding verified (admission only; delegation unavailable).",
-          "info",
-        );
-        return;
-      }
-      ctx.ui.notify("Core A3 ordinary Flexible Lead binding verified.", "info");
-      try {
-        status.start(ctx);
-      } catch (error) {
-        ctx.ui.notify("Core A3 status unavailable: " + String(error), "warning");
-      }
-    });
-    pi.on("before_agent_start", (event, ctx) => {
-      const sessionId = ctx.sessionManager.getSessionId();
-      if (!profile || (owner?.sessionId ?? ordinary?.session.id) !== sessionId) return;
-      applyLeadPrompt(event, profile.body, owner ? roster : undefined, false);
-      if (!owner) return;
-      event.systemPromptOptions.sections.pi_herdsman_role = withRuntimeIdentity(
-        ordinaryLeadCharter(false),
-      );
-    });
-    pi.on("tool_call", (event) => {
-      if (event.toolName !== "delegate_agent") return;
-      try {
-        if (projectTools(currentPolicy()).includes(event.toolName)) return;
-      } catch {
-        // Profile authorization failed; the controller also verifies policy at dispatch.
-      }
-      return { block: true, reason: "Tool is unavailable in the active Lead profile." };
-    });
-    // Navigation and reloading into a new authority generation are outside A3.
-    pi.on("session_before_switch", () => ({ cancel: true }));
-    pi.on("session_before_fork", () => ({ cancel: true }));
-    pi.on("session_shutdown", () => {
-      ordinary = undefined;
-      owner = undefined;
-      leadContext = undefined;
-      controller.abortSession();
-      controller.shutdown();
-      releaseSession?.();
-      releaseSession = undefined;
-      status.clear();
-    });
-    const ownToolsSnapshot = () => ({ ownTools: pi.getActiveTools() });
-    status.configure({
-      preserveUnavailableWithPending: true,
-      pendingStartEntries: controller.pendingStartEntries,
-      hasPendingStart: controller.hasPendingStart,
-      clearPendingStart: controller.clearPendingStart,
-      runtimeForLabel: controller.runtimeForLabel,
-      ownToolsSnapshot,
-      getLocalActivity: observeLocalHeaderActivity(pi, status.invalidateWidget),
-      loadSnapshot: async (ctx) => ({
-        ...(await controller.observeFreshAgentStatus(ctx)),
-        ...ownToolsSnapshot(),
-        breadcrumb: rootStatusBreadcrumb("lead"),
-        execution: { kind: "ordinary", mode: "flexible" },
-      }),
-    });
-    return;
-  }
+    : undefined;
   const FILES_SCHEMA = Type.Optional(
     Type.Array(
       Type.String({
@@ -1694,9 +1504,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       return `${MANAGER_ROLE_CONTRACT}\n\n${leadRuntimes.supervisoryProfileBody(ctx, "manager")}`;
     const kind = leadRuntimes.sessionKindForPrompt(ctx);
     if (kind === "ordinary")
-      return `${ordinaryLeadCharter(true)}${
+      return `${ordinaryLeadCharter(!coreLead)}${
         leadRuntimes.leadExecutionPresentation().nativeOnly
-          ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
+          ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile before trying again. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
           : ""
       }`;
     if (kind === "managed") return MANAGED_LEAD_CHARTER;
@@ -1966,8 +1776,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       managerTools: MANAGER_TOOLS,
       isActiveManager: () => activeRole() === "manager" && !leadRuntime.roleSuspended,
       isActiveLead: () => activeRole() === "lead",
-      prepareLeadSupervisorStateMessage: (ctx: ExtensionContext) =>
-        leadRuntimes.coordinationRuntime!.prepareLeadSupervisorStateMessage(ctx),
+      prepareLeadSupervisorStateMessage: async (ctx: ExtensionContext) =>
+        coreLead
+          ? undefined
+          : leadRuntimes.coordinationRuntime!.prepareLeadSupervisorStateMessage(ctx),
       selectSupervisorTool: (destination?: "manager" | "chief") => {
         const current = pi.getActiveTools();
         const next = current.filter(
@@ -1979,7 +1791,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       },
       definitionRoster: () => startupDefinitionRoster,
       modelCatalog: (ctx: ExtensionContext) => {
-        if (!pi.getActiveTools().includes("delegate_agent")) return undefined;
+        if (coreLead || !pi.getActiveTools().includes("delegate_agent")) return undefined;
         const config = readConfig();
         if (!config.allowAgentModelOverrides) return undefined;
 
@@ -2251,6 +2063,69 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       formatSessionUsage,
     };
     if (controllerScope.kind === "root") {
+      if (!coreLead) {
+        registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
+          leadCommandRuntime.openExecutionMenu(ctx),
+        );
+        registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
+          leadCommandRuntime.setLeadMode("flexible", ctx),
+        );
+        registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
+          leadCommandRuntime.setLeadMode("orchestrate", ctx),
+        );
+      }
+      registerNoArgs(
+        "herdsman",
+        "Open Pi Herdsman",
+        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openHerdsmanMenu(ctx)),
+        true,
+      );
+      registerNoArgs(
+        "herdsman-version",
+        "Show loaded Herdsman version and fingerprint",
+        showHerdsmanVersion,
+        true,
+      );
+      if (!coreLead) {
+        registerNoArgs(
+          "herdsman-stats",
+          "Show session usage and costs",
+          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.showSessionStats(ctx)),
+          true,
+        );
+        registerNoArgs(
+          "herdsman-definitions",
+          "Open agent and coordinator definitions",
+          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
+          true,
+        );
+        registerNoArgs(
+          "herdsman-stop",
+          "Emergency stop current execution hierarchy",
+          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.confirmAndStopHierarchy(ctx)),
+          true,
+        );
+      }
+      pi.registerCommand("herdsman-placement", {
+        description: "Configure agent terminal layout",
+        getArgumentCompletions: (prefix) =>
+          coreLead ? [] : completeValues(["tab", "subtree", "split"], prefix),
+        handler: async (rawArgs, ctx) => {
+          if (!ctx.hasUI) return;
+          const placement = rawArgs.trim();
+          if (!placement || coreLead) {
+            await runHerdsmanAction(ctx, () => leadCommandRuntime.openPlacementMenu(ctx));
+            return;
+          }
+          if (!isSpawnPlacement(placement)) {
+            ctx.ui.notify("Usage: /herdsman-placement [tab|subtree|split]", "error");
+            return;
+          }
+          await runHerdsmanAction(ctx, () => leadCommandRuntime.setPlacement(placement, ctx));
+        },
+      });
+    }
+    if (controllerScope.kind === "root" && !coreLead) {
       const completeAssignedBranches = (prefix: string) => {
         const lease = leadRuntime.managerLease;
         if (!lease) return [];
@@ -2264,62 +2139,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           return [];
         }
       };
-      registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
-        leadCommandRuntime.openExecutionMenu(ctx),
-      );
-      registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
-        leadCommandRuntime.setLeadMode("flexible", ctx),
-      );
-      registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
-        leadCommandRuntime.setLeadMode("orchestrate", ctx),
-      );
-      registerNoArgs(
-        "herdsman",
-        "Open Pi Herdsman",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openHerdsmanMenu(ctx)),
-        true,
-      );
-      registerNoArgs(
-        "herdsman-version",
-        "Show loaded Herdsman version and fingerprint",
-        showHerdsmanVersion,
-        true,
-      );
-      registerNoArgs(
-        "herdsman-stats",
-        "Show session usage and costs",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.showSessionStats(ctx)),
-        true,
-      );
-      registerNoArgs(
-        "herdsman-definitions",
-        "Open agent and coordinator definitions",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
-        true,
-      );
-      registerNoArgs(
-        "herdsman-stop",
-        "Emergency stop current execution hierarchy",
-        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.confirmAndStopHierarchy(ctx)),
-        true,
-      );
-      pi.registerCommand("herdsman-placement", {
-        description: "Configure agent terminal layout",
-        getArgumentCompletions: (prefix) => completeValues(["tab", "subtree", "split"], prefix),
-        handler: async (rawArgs, ctx) => {
-          if (!ctx.hasUI) return;
-          const placement = rawArgs.trim();
-          if (!placement) {
-            await runHerdsmanAction(ctx, () => leadCommandRuntime.openPlacementMenu(ctx));
-            return;
-          }
-          if (!isSpawnPlacement(placement)) {
-            ctx.ui.notify("Usage: /herdsman-placement [tab|subtree|split]", "error");
-            return;
-          }
-          await runHerdsmanAction(ctx, () => leadCommandRuntime.setPlacement(placement, ctx));
-        },
-      });
       if (process.env.HERDR_PANE_ID) {
         for (const role of ["manager", "chief"] as const) {
           const label = role === "manager" ? "Manager" : "Chief";
@@ -2862,7 +2681,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           }
         },
         autoActivateManager: (ctx: ExtensionContext) =>
-          readEffectiveConfig(ctx).autoActivateManager,
+          !coreLead && readEffectiveConfig(ctx).autoActivateManager,
         clearDefinitionRoster: () => {
           startupDefinitionRoster = undefined;
         },
@@ -2915,8 +2734,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       leadRuntimes = registerLeadRuntime(pi, {
         leadRuntime,
         leadToolState,
+        ordinaryTerminal,
         ownedToolNames,
-        leadCoordinationToolNames: LEAD_COORDINATION_TOOLS,
+        leadCoordinationToolNames: coreLead ? ["delegate_agent"] : LEAD_COORDINATION_TOOLS,
         supervisorToolNames: SUPERVISOR_TOOLS,
         onLeadRuntimeReady: (runtime: LeadRuntimeState, tools: typeof leadToolState) => {
           leadRuntime = runtime;
@@ -2925,6 +2745,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         controllerServices: {
           ...controllerServices,
           rootAgentAdmissionBlocked: hierarchyShutdown.blocksRootAgents,
+          ...(coreLead && {
+            freshTerminal: {
+              owner: () => (coreDelegation ? coreOwner : undefined),
+              assertLaunchSupported: assertCoreA3LaunchSupported,
+            },
+            workspaceId: () => coreOwner?.workspaceId ?? "",
+          }),
         },
         identityHost: {
           build: HERDSMAN_BUILD,
@@ -3030,7 +2857,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         sessionStartOptions,
         sessionTreeOptions,
         shutdownOptions,
-        hasPane: () => !!process.env.HERDR_PANE_ID,
+        hasPane: () => !coreLead && !!process.env.HERDR_PANE_ID,
         sessionName: () => pi.getSessionName(),
         queueLeadPresentation,
       });
@@ -3040,10 +2867,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       leadStatusRuntime = leadRuntimes.statusRuntime;
       projectRuntime = leadRuntimes.projectRuntime!;
       leadHerdRunRuntime = leadRuntimes.herdRunRuntime!;
-      leadRuntimes.controller!.registerTools(
-        controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
-      );
-      if (controllerScope.kind === "root") {
+      if (!coreLead || coreDelegation)
+        leadRuntimes.controller!.registerTools(
+          !coreLead && controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
+        );
+      if (controllerScope.kind === "root" && !coreLead) {
         for (const destination of ["manager", "chief"] as const) {
           const name = `message_${destination}`;
           pi.registerTool({
@@ -3140,7 +2968,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   }
   if (processRole !== "managed-agent") {
     registerUpgradeNotice(pi, HERDSMAN_BUILD);
-    registerSkillLoader(pi, () => activeRole() === "chief");
+    if (!coreLead) registerSkillLoader(pi, () => activeRole() === "chief");
     return;
   }
   pi.registerTool({

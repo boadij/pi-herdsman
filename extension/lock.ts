@@ -107,11 +107,19 @@ export async function waitForAssignmentLock(
   }
 }
 
-export function claimSessionActivationLock(canonicalSessionPath: string): () => void {
-  return claimProcessLock(sessionActivationLockPath(canonicalSessionPath), {
+export function acquireSessionActivationLock(
+  canonicalSessionPath: string,
+  verifyIntegrity = false,
+): ProcessLockLease {
+  return acquireProcessLock(sessionActivationLockPath(canonicalSessionPath), {
     name: "session activation",
+    verifyIntegrity,
     occupiedMessage: "The exact Pi session is already being activated",
   });
+}
+
+export function claimSessionActivationLock(canonicalSessionPath: string): () => void {
+  return acquireSessionActivationLock(canonicalSessionPath).release;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

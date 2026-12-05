@@ -23,6 +23,7 @@ const ID = "PI_HERDSMAN_CORE_A3_ID";
 const SOCKET = "PI_HERDSMAN_CORE_A3_SOCKET";
 const PI = "PI_HERDSMAN_CORE_A3_PI";
 const RESERVATION = "PI_HERDSMAN_CORE_A3_RESERVATION";
+const PROFILE_PROOF = "PI_HERDSMAN_CORE_A3_PROFILE_PROOF";
 
 export function detectTerminalEnvironment(env = process.env) {
   const legacy = env.HERDR_ENV === "1";
@@ -47,7 +48,30 @@ function check(condition: unknown, detail: string): asserts condition {
   if (!condition) throw new Error("Core A3 binding refused: " + detail);
 }
 
-function settings() {
+type CoreLaunchConfig = {
+  endpoint: string;
+  id: string;
+  pi: string;
+  profile: string;
+  sessionDir: string;
+  tmp: string;
+  helper?: string;
+  core?: string;
+  normal?: { proof: string; path: string };
+};
+
+function settings(owner?: CoreA3Binding): CoreLaunchConfig {
+  if (owner && isOrdinaryCoreOwner(owner)) {
+    const { server, installed, session, process: execution } = owner;
+    check(getAgentDir() === installed.profile, "effective Pi profile changed");
+    return normalSettings(
+      server.endpoint,
+      server.id,
+      installed,
+      dirname(session.path),
+      execution.cwd,
+    );
+  }
   const e = process.env;
   check(
     e[CORE_A3_ENV] === "1" && coreA3ProcessSupported() && !!process.getuid?.(),
@@ -65,6 +89,31 @@ function settings() {
     "missing native endpoint/address",
   );
   check(id && /^[a-f0-9]{32}$/.test(id), "missing pinned Core ID");
+  if (e[PROFILE_PROOF]) {
+    check(
+      e[RESERVATION] && pi && sessionDir && profile === getAgentDir(),
+      "missing exact managed profile or reservation",
+    );
+    const home = realpathSync(userInfo().homedir);
+    const uid = process.getuid!();
+    const supportedPi = trustedInstalledExecutable(join(home, ".local/share/pi/current/pi"), uid);
+    check(pi === supportedPi && process.execPath === pi, "managed Pi executable changed");
+    return normalSettings(
+      endpoint,
+      id,
+      {
+        pi,
+        core: trustedInstalledExecutable(
+          join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
+          uid,
+        ),
+        profile,
+        proof: e[PROFILE_PROOF],
+      },
+      sessionDir,
+      process.cwd(),
+    );
+  }
   check(
     pi && isAbsolute(pi) && realpathSync(pi) === pi && statSync(pi).isFile(),
     "missing pinned Pi executable",
@@ -316,8 +365,12 @@ export type CoreA3Binding = { server: Server; process: Process; session: Session
 type OrdinaryTerminal = { tty: number; launchPid: number; launchBirth: string };
 export type OrdinaryCoreA3Binding = CoreA3Binding & {
   terminal: OrdinaryTerminal;
-  installed: { core: string; pi: string; helperSha256: string };
+  installed: { core: string; pi: string; profile: string; proof: string };
 };
+function isOrdinaryCoreOwner(owner: CoreA3Binding): owner is OrdinaryCoreA3Binding {
+  return "terminal" in owner && "installed" in owner;
+}
+
 type Reservation = { session: Session; owner: CoreA3Binding; runId: string };
 
 function sessionHeader(session: Session, cwd: string) {
@@ -403,10 +456,55 @@ function observeOrdinaryTerminal(t: { pid: number }, pid: number, birth: string)
   return { tty: current.tty, launchPid: t.pid, launchBirth: launch.birth };
 }
 
-function helperFingerprint() {
+function profileProof(cwd: string) {
+  const checkout = lstatSync(cwd, { bigint: true });
+  check(checkout.isDirectory() && realpathSync.native(cwd) === cwd, "noncanonical checkout");
   const helper = trustedHelper();
   check(helper, "native Core observer unavailable");
-  return createHash("sha256").update(readFileSync(helper)).digest("hex");
+  const sha = createHash("sha256").update(readFileSync(helper)).digest("hex");
+  return sha + ":" + checkout.dev + ":" + checkout.ino;
+}
+
+function normalSettings(
+  endpoint: string,
+  id: string,
+  installed: OrdinaryCoreA3Binding["installed"],
+  sessionDir: string,
+  cwd: string,
+): CoreLaunchConfig {
+  const { core, pi, profile, proof } = installed;
+  const home = realpathSync(userInfo().homedir);
+  const tmp = realpathSync(tmpdir());
+  const uid = process.getuid?.();
+  const path = process.env.PATH;
+  check(uid && process.env.HOME === home, "noncanonical Pi home");
+  check(
+    path && path.split(":").every((part) => isAbsolute(part)),
+    "native Pi requires an absolute PATH",
+  );
+  for (const dir of [profile, sessionDir, tmp]) {
+    const directory = lstatSync(dir);
+    check(
+      directory.isDirectory() &&
+        directory.uid === uid &&
+        !(directory.mode & 0o022) &&
+        realpathSync(dir) === dir,
+      "untrusted Pi profile, session directory or temporary directory",
+    );
+  }
+  validateSocketDirectory(endpoint);
+  check(profileProof(cwd) === proof, "admitted checkout or native Core observer changed");
+  return {
+    endpoint,
+    id,
+    core,
+    pi,
+    profile,
+    sessionDir,
+    tmp,
+    helper: trustedHelper(),
+    normal: { proof, path },
+  };
 }
 
 export async function observeOrdinaryCoreA3Session(
@@ -434,7 +532,7 @@ export async function observeOrdinaryCoreA3Session(
     join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
     uid,
   );
-  const helperSha256 = helperFingerprint();
+  const installed = { core, pi, profile: getAgentDir(), proof: profileProof(ctx.cwd) };
   const session = ordinaryCoreA3Session(ctx);
   const { birth, execution } = ownedProcess(process.pid, "execution");
   check(execution?.exe === pi && execution.cwd === ctx.cwd, "current Pi executable/cwd mismatch");
@@ -452,14 +550,14 @@ export async function observeOrdinaryCoreA3Session(
     const terminal = observeOrdinaryTerminal(t, process.pid, birth);
     checkServerProcess(server);
     check(
-      helperFingerprint() === helperSha256 && equal(ordinaryCoreA3Session(ctx), session),
+      profileProof(ctx.cwd) === installed.proof && equal(ordinaryCoreA3Session(ctx), session),
       "current Pi execution changed",
     );
     return {
       server,
       session,
       terminal,
-      installed: { pi, core, helperSha256 },
+      installed,
       process: {
         address,
         created: t.created_ms,
@@ -472,11 +570,7 @@ export async function observeOrdinaryCoreA3Session(
   });
 }
 
-export async function verifyOrdinaryCoreA3Session(
-  owner: OrdinaryCoreA3Binding,
-  ctx: ExtensionContext,
-  persisted: boolean,
-): Promise<void> {
+function verifyOrdinaryContext(owner: OrdinaryCoreA3Binding, ctx: ExtensionContext) {
   const { installed, process: p, server, session } = owner;
   check(
     process.pid === p.pid &&
@@ -487,42 +581,56 @@ export async function verifyOrdinaryCoreA3Session(
       ctx.sessionManager.getSessionFile() === session.path &&
       ctx.sessionManager.getHeader()?.id === session.id &&
       ctx.sessionManager.getHeader()?.cwd === p.cwd &&
+      installed.profile === getAgentDir() &&
       detectTerminalEnvironment() === "core" &&
       !coreA3PrototypeLaunch() &&
       coreA3TerminalAddress() === p.address &&
       process.env.HC_TERMINAL_SOCKET === server.endpoint,
     "admitted Pi session or native environment changed",
   );
-  check(helperFingerprint() === installed.helperSha256, "admitted native Core observer changed");
+  check(
+    profileProof(p.cwd) === installed.proof,
+    "admitted checkout or native Core observer changed",
+  );
+}
+
+function verifyOrdinaryTerminal(owner: OrdinaryCoreA3Binding, t: any, verifyArgv: boolean) {
+  const { installed, process: p } = owner;
+  check(
+    t?.address === p.address && t.state === "live" && t.created_ms === p.created,
+    "admitted Core terminal generation changed",
+  );
+  const { birth, execution } = ownedProcess(p.pid, "execution");
+  check(
+    birth === p.birth &&
+      execution?.exe === installed.pi &&
+      execution.cwd === p.cwd &&
+      (!verifyArgv || equal(execution.argv, p.argv)),
+    "admitted Pi execution changed",
+  );
+  check(
+    equal(observeOrdinaryTerminal(t, p.pid, birth), owner.terminal),
+    "admitted controlling terminal association changed",
+  );
+}
+
+export async function verifyOrdinaryCoreA3Session(
+  owner: OrdinaryCoreA3Binding,
+  ctx: ExtensionContext,
+  persisted: boolean,
+): Promise<void> {
+  verifyOrdinaryContext(owner, ctx);
+  const { installed, process: p, server, session } = owner;
   await withServer(
     { endpoint: server.endpoint, core: installed.core },
     ctx.signal,
     server,
     async (connected, call) => {
-      const t = await call("terminal.get", { terminal: p.address });
-      check(
-        t?.address === p.address && t.state === "live" && t.created_ms === p.created,
-        "admitted Core terminal generation changed",
-      );
-      const { birth, execution } = ownedProcess(p.pid, "execution");
-      check(
-        birth === p.birth &&
-          execution?.exe === installed.pi &&
-          execution.cwd === p.cwd &&
-          equal(execution.argv, p.argv),
-        "admitted Pi execution changed",
-      );
-      check(
-        equal(observeOrdinaryTerminal(t, p.pid, birth), owner.terminal),
-        "admitted controlling terminal association changed",
-      );
+      verifyOrdinaryTerminal(owner, await call("terminal.get", { terminal: p.address }), true);
       if (persisted || lstatSync(session.path, { throwIfNoEntry: false }))
         sessionHeader(session, p.cwd);
       checkServerProcess(connected);
-      check(
-        helperFingerprint() === installed.helperSha256,
-        "admitted native Core observer changed",
-      );
+      verifyOrdinaryContext(owner, ctx);
     },
   );
 }
@@ -596,6 +704,7 @@ export async function observeCoreA3Session(
   expected = admittedServer,
 ): Promise<CoreA3Binding> {
   const config = settings();
+  if (config.normal) check(ctx.isProjectTrusted(), "trusted managed checkout required");
   const session = nativeSession(ctx, config, persisted);
   const address = coreA3TerminalAddress()!;
   if (admittedServer) check(equal(admittedServer, expected), "Core admission already pinned");
@@ -622,8 +731,8 @@ export function coreA3Workspace(owner: CoreA3Binding): string {
   return "core-a3-" + owner.server.id + "-" + owner.process.address;
 }
 
-export function coreA3SessionDirectory(): string {
-  return settings().sessionDir;
+export function coreA3SessionDirectory(owner?: CoreA3Binding): string {
+  return owner && isOrdinaryCoreOwner(owner) ? dirname(owner.session.path) : settings().sessionDir;
 }
 
 export async function verifyCoreA3Child(
@@ -646,15 +755,40 @@ export async function verifyCoreA3Child(
       current.process.address !== reserved.owner.process.address,
     "owner/run/reservation mismatch",
   );
-  await verifyCoreA3Live(reserved.owner, ctx.signal);
+  const config = settings();
   if (rootSessionId === ownerId) {
     check(coreA3Workspace(reserved.owner) === workspace, "Lead workspace mismatch");
-    check(
-      !settings().helper || reserved.owner.process.argv[1] === "clean-pi-lead",
-      "owner is not a Lead",
-    );
+    if (isOrdinaryCoreOwner(reserved.owner)) {
+      const owner = reserved.owner;
+      check(
+        config.normal &&
+          owner.installed.proof === config.normal.proof &&
+          owner.installed.core === config.core &&
+          owner.installed.pi === config.pi &&
+          owner.installed.profile === config.profile &&
+          owner.process.cwd === ctx.cwd &&
+          dirname(owner.session.path) === config.sessionDir,
+        "ordinary owner profile or checkout mismatch",
+      );
+      verifyOrdinaryTerminal(
+        owner,
+        await terminal(config, owner.server, owner.process.address, ctx.signal),
+        false,
+      );
+      sessionHeader(owner.session, ctx.cwd);
+    } else {
+      check(
+        !config.normal && (!config.helper || reserved.owner.process.argv[1] === "clean-pi-lead"),
+        "owner is not a Lead",
+      );
+      await verifyCoreA3Live(reserved.owner, ctx.signal);
+    }
   } else {
-    check(rootSessionId && verifyManagedOwner, "managed owner workspace or root mismatch");
+    check(
+      rootSessionId && verifyManagedOwner && !isOrdinaryCoreOwner(reserved.owner),
+      "managed owner workspace or root mismatch",
+    );
+    await verifyCoreA3Live(reserved.owner, ctx.signal);
     check(reserved.owner.process.argv[1] === "clean-pi-agent", "owner is not a managed Agent");
     verifyManagedOwner(reserved.owner);
   }
@@ -676,16 +810,34 @@ export async function launchCoreA3(
   args: string[],
   env: string[],
   signal?: AbortSignal,
+  authority?: {
+    ctx: ExtensionContext;
+    cwd: string;
+    dispatchIfAuthorized(dispatch: () => void): void;
+  },
 ): Promise<CoreA3Binding> {
   assertCoreA3LaunchSupported();
-  const config = settings();
+  const ordinary = isOrdinaryCoreOwner(owner) ? owner : undefined;
+  if (ordinary) {
+    check(authority, "missing ordinary launch authority");
+    verifyOrdinaryContext(ordinary, authority.ctx);
+  }
+  const config = settings(owner);
+  if (config.normal) {
+    check(authority?.ctx.isProjectTrusted(), "trusted launch authority required");
+    check(
+      !args.some((arg, index) => arg === "--extension" && args[index + 1] !== "builtin:codemode"),
+      "additional extensions are unsupported in the normal Core profile",
+    );
+  }
   const home = process.env.HOME;
   check(home && isAbsolute(home), "missing absolute owner HOME");
   check(
     owner.server.peer &&
-      equal(owner.server, admittedServer) &&
+      (ordinary || equal(owner.server, admittedServer)) &&
       owner.process.pid === process.pid &&
       owner.process.address === coreA3TerminalAddress() &&
+      (!authority || authority.cwd === owner.process.cwd) &&
       dirname(owner.session.path) === config.sessionDir &&
       dirname(session.path) === config.sessionDir &&
       session.path !== owner.session.path &&
@@ -704,6 +856,7 @@ export async function launchCoreA3(
     "--extension",
     extension,
     "--no-mcp",
+    ...(config.normal && !args.includes("--no-extensions") ? ["--no-extensions"] : []),
     ...args,
   ];
   const childEnv = Object.fromEntries(
@@ -719,15 +872,17 @@ export async function launchCoreA3(
       check(launch, "native launch transport unavailable");
       const p = owner.process;
       const current = await call("terminal.get", { terminal: p.address });
-      sameTerminal(current, p.address, p.cwd, p.argv);
-      check(equal(liveProcess(current, config), p), "live process generation mismatch");
-      sessionHeader(owner.session, p.cwd);
-      sessionHeader(session, p.cwd);
-      checkServerProcess(server);
+      if (ordinary) verifyOrdinaryTerminal(ordinary, current, true);
+      else {
+        sameTerminal(current, p.address, p.cwd, p.argv);
+        check(equal(liveProcess(current, config), p), "live process generation mismatch");
+      }
       const space = current.labels?.["herdr.space"];
       const name = "a3-" + runId.slice(0, 20);
-      dispatched = true;
-      const t = await launch({
+      const reservationOwner = ordinary
+        ? { ...ordinary, process: { ...p, argv: [] } } // Native user argv stays in the owning process.
+        : owner;
+      const params = {
         argv,
         cwd: p.cwd,
         name,
@@ -747,14 +902,42 @@ export async function launchCoreA3(
           [ID]: config.id,
           [SOCKET]: config.endpoint,
           [PI]: config.pi,
-          [RESERVATION]: JSON.stringify({ session, owner, runId } satisfies Reservation),
+          [RESERVATION]: JSON.stringify({
+            session,
+            owner: reservationOwner,
+            runId,
+          } satisfies Reservation),
+          [PROFILE_PROOF]: config.normal?.proof ?? "",
+          ...(config.normal && { PATH: config.normal.path }),
           PI_CODING_AGENT_DIR: config.profile,
           PI_CODING_AGENT_SESSION_DIR: config.sessionDir,
           // Core inherits its own environment unless a launch explicitly overrides it.
           HOME: home,
           TMPDIR: config.tmp,
         },
-      });
+      };
+      let reply: Promise<any> | undefined;
+      const dispatch = () => {
+        check(!dispatched, "launch already dispatched");
+        signal?.throwIfAborted();
+        if (ordinary) verifyOrdinaryContext(ordinary, authority!.ctx);
+        else if (config.normal)
+          check(
+            profileProof(p.cwd) === config.normal.proof,
+            "admitted checkout or native Core observer changed",
+          );
+        sessionHeader(owner.session, p.cwd);
+        sessionHeader(session, p.cwd);
+        checkServerProcess(server);
+        dispatched = true;
+        reply = launch(params);
+        // Authority lock release can fail after the request was submitted.
+        void reply.catch(() => {});
+      };
+      if (authority) authority.dispatchIfAuthorized(dispatch);
+      else dispatch();
+      check(reply, "launch authority did not admit dispatch");
+      const t = await reply;
       check(
         typeof t?.address === "string" && /^t[0-9a-z]+$/.test(t.address) && t.address !== p.address,
         "missing/ambiguous launch address",
@@ -784,7 +967,7 @@ export async function verifyCoreA3Live(
   binding: CoreA3Binding,
   signal?: AbortSignal,
 ): Promise<void> {
-  const config = settings();
+  const config = settings(binding);
   const p = binding.process;
   const t = await terminal(config, binding.server, p.address, signal);
   sameTerminal(t, p.address, p.cwd, p.argv);
@@ -814,7 +997,7 @@ export async function coreA3Settled(
   binding: CoreA3Binding,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const config = settings();
+  const config = settings(binding);
   const p = binding.process;
   const t = await terminal(config, binding.server, p.address, signal);
   sameTerminal(t, p.address, p.cwd, p.argv);
@@ -851,7 +1034,7 @@ export async function observeCoreA3Agent(
   observed: unknown,
   signal?: AbortSignal,
 ): Promise<"live" | "exited"> {
-  const config = settings();
+  const config = settings(owner);
   const { address, cwd, session } = target;
   const proof = observed as ReturnType<typeof coreA3StartupProof> | undefined;
   const p = proof?.process;

@@ -85,34 +85,54 @@ test(
         "a'\"b",
         "",
       ];
-      for (const role of ["lead", "agent"]) {
+      for (const role of ["lead", "agent", "normal"] as const) {
+        const normal = role === "normal";
+        const managed = role !== "lead";
         const env = JSON.parse(
-          execFileSync(helper, ["clean-pi-" + role, exe, "-p", "JSON.stringify(process.env)"], {
-            env: {
-              PI_HERDSMAN_CORE_A3_PI: exe,
-              HOME: dir,
-              TMPDIR: dir,
-              HC_TERMINAL_ID: "t1",
-              HC_TERMINAL_SOCKET: endpoint,
-              PI_HERDSMAN_MAILBOX: dir + "/mailbox",
-              PI_HERDSMAN_CORE_A3_RESERVATION: "reserved",
-              HERDR_ENV: "",
-              PI_HERDSMAN_UNRELATED: "discard",
-              APP_DEFAULT: "discard",
-              PATH: dir + "/untrusted-path",
+          execFileSync(
+            helper,
+            [
+              managed ? "clean-pi-agent" : "clean-pi-lead",
+              exe,
+              "-p",
+              "JSON.stringify(process.env)",
+            ],
+            {
+              env: {
+                PI_HERDSMAN_CORE_A3_PI: exe,
+                HOME: dir,
+                TMPDIR: dir,
+                HC_TERMINAL_ID: "t1",
+                HC_TERMINAL_SOCKET: endpoint,
+                PI_HERDSMAN_MAILBOX: dir + "/mailbox",
+                PI_HERDSMAN_CORE_A3_RESERVATION: "reserved",
+                HERDR_ENV: "",
+                PI_HERDSMAN_UNRELATED: "discard",
+                APP_DEFAULT: "discard",
+                PATH: dir + (normal ? "/profile-path" : "/untrusted-path"),
+                ...(normal && {
+                  PI_HERDSMAN_CORE_A3_PROFILE_PROOF: "pinned-profile",
+                  PI_CODING_AGENT_DIR: dir + "/profile",
+                  PI_HERDSMAN_EXPECTED_STARTUP_MODEL: "model-pin",
+                }),
+              },
             },
-          }).toString(),
+          ).toString(),
         );
-        assert.equal(env.PATH, "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin");
+        assert.equal(
+          env.PATH,
+          normal
+            ? dir + "/profile-path"
+            : "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+        );
+        assert.equal(env.PI_CODING_AGENT_DIR, normal ? dir + "/profile" : undefined);
+        assert.equal(env.PI_HERDSMAN_EXPECTED_STARTUP_MODEL, normal ? "model-pin" : undefined);
         assert.equal(env.HOME, dir);
         assert.equal(env.TMPDIR, dir);
         assert.equal(env.HC_TERMINAL_ID, "t1");
         assert.equal(env.HC_TERMINAL_SOCKET, endpoint);
-        assert.equal(env.PI_HERDSMAN_MAILBOX, role === "agent" ? dir + "/mailbox" : undefined);
-        assert.equal(
-          env.PI_HERDSMAN_CORE_A3_RESERVATION,
-          role === "agent" ? "reserved" : undefined,
-        );
+        assert.equal(env.PI_HERDSMAN_MAILBOX, managed ? dir + "/mailbox" : undefined);
+        assert.equal(env.PI_HERDSMAN_CORE_A3_RESERVATION, managed ? "reserved" : undefined);
         assert.equal(env.HERDR_ENV, undefined);
         assert.equal(env.PI_HERDSMAN_UNRELATED, undefined);
         assert.equal(env.APP_DEFAULT, undefined);

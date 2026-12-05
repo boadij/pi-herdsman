@@ -38,6 +38,7 @@ import {
 } from "../presentation.ts";
 
 type LeadCommandHost = {
+  nativeLayout?(ctx: ExtensionContext): void;
   hierarchyShutdown: ReturnType<typeof createHierarchyShutdown>;
   collectOwnedSessionUsage(
     ctx: ExtensionContext,
@@ -398,6 +399,13 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     `${model.provider}/${model.id}`;
   return {
     async openPlacementMenu(ctx: ExtensionCommandContext): Promise<void> {
+      if (host.nativeLayout) {
+        ctx.ui.notify(
+          "Exact agent terminal placement is unavailable. The App's native layout is used; the placement preference was not changed.",
+          "info",
+        );
+        return;
+      }
       const current = await host.placementSettings(ctx);
       const selected = await host.selectMenu(
         ctx,
@@ -1367,6 +1375,20 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     openSettingsMenu(ctx: ExtensionCommandContext): Promise<void> {
+      if (host.nativeLayout) {
+        host.nativeLayout(ctx);
+        return openLeadSettingsMenu(
+          ctx,
+          host.selectMenu,
+          (category) =>
+            editLeadDisplaySetting(
+              ctx,
+              host,
+              category === "interface" ? "statusWidgetMaxRows" : "maxAgentDepth",
+            ),
+          ["interface", "delegation"],
+        );
+      }
       return openLeadSettingsMenu(ctx, host.selectMenu, (category) =>
         this.openSettingsCategory(ctx, category),
       );
@@ -2061,6 +2083,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
+      if (host.nativeLayout) {
+        host.nativeLayout(ctx);
+        return openHerdsmanMenu(ctx, host, { settings: () => this.openSettingsMenu(ctx) });
+      }
       return openHerdsmanMenu(ctx, host, {
         execution: () => this.openExecutionMenu(ctx),
         agents: () => this.openAgentsMenu(ctx),
@@ -2152,6 +2178,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     async setPlacement(placement: SpawnPlacement, ctx: ExtensionCommandContext): Promise<void> {
+      if (host.nativeLayout) return this.openPlacementMenu(ctx);
       host.updateConfig("spawnPlacement", placement);
       const verified = await host.placementSettings(ctx);
       if (verified.effective !== placement)

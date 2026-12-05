@@ -9128,7 +9128,24 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             releaseSessionActivation = claimSessionActivationLock(reservation.path);
             requireCurrentLaunchArtifact(options.build, options.extensionPath, p.action);
             assertRootDelegationAllowed();
-            exitBinding = await freshOwner.launch(ctx, { ...invocation, session: reservation });
+            exitBinding = await freshOwner.launch(ctx, {
+              ...invocation,
+              session: reservation,
+              assertAuthorized() {
+                signal?.throwIfAborted();
+                if (
+                  !active ||
+                  options.freshTerminal?.owner() !== freshOwner ||
+                  options.rootAgentAdmissionBlocked?.() ||
+                  !sameCwd(agentCwd, ctx.cwd) ||
+                  ctx.isProjectTrusted() !== agentContext.projectTrusted ||
+                  readConfig().maxAgentDepth !== maxAgentDepth
+                )
+                  fail("invalid_request", "Launch authority changed during preparation", p.action);
+                assertRootDelegationAllowed();
+                requireCurrentLaunchArtifact(options.build, options.extensionPath, p.action);
+              },
+            });
           } else
             started = await options.legacyTerminal.launch(ctx, {
               ...invocation,

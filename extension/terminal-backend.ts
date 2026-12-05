@@ -33,7 +33,7 @@ export type ExitVerifiedExecution = TerminalIdentity & {
 };
 
 export interface FreshTerminalOwner extends TerminalExecution<
-  PreparedAgentInvocation & { session: TerminalSessionIdentity },
+  PreparedAgentInvocation & { session: TerminalSessionIdentity; assertAuthorized(): void },
   ExitVerifiedExecution
 > {
   readonly sessionId: string;

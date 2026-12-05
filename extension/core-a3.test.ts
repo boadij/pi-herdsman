@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  statSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -15,7 +16,7 @@ import {
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { createConnection, createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -198,6 +199,8 @@ test(
     let statusId = id;
     let writes = 0;
     let loseLaunchReply = false;
+    let normalLaunch = false;
+    let authorized = false;
     let launched: typeof terminal | undefined;
     const rpc = createServer((socket) => {
       const methods: string[] = [];
@@ -239,7 +242,30 @@ test(
             assert.equal(request.params.on, undefined);
             assert.equal(request.params.cwd, cwd);
             assert.equal(request.params.keep, true);
-            assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
+            assert.equal(
+              { HOME: "/core-default-home", ...request.params.env }.HOME,
+              normalLaunch ? realpathSync(userInfo().homedir) : home,
+            );
+            if (normalLaunch) {
+              assert.ok(
+                authorized,
+                "the pinned connection must dispatch within the authority check",
+              );
+              assert.equal(request.params.env.PI_CODING_AGENT_DIR, profile);
+              assert.equal(request.params.env.PATH, process.env.PATH);
+              assert.equal(request.params.env.PROFILE_ONLY_SECRET, undefined);
+              assert.deepEqual(
+                JSON.parse(request.params.env.PI_HERDSMAN_CORE_A3_RESERVATION).owner.process.argv,
+                [],
+              );
+              assert.ok(request.params.argv.includes("--no-extensions"));
+              assert.deepEqual(request.params.argv.slice(-4), [
+                "--provider",
+                "profile-provider",
+                "--model",
+                "profile-model",
+              ]);
+            }
             assert.deepEqual(
               request.params.labels,
               terminal.labels["herdr.space"]
@@ -249,7 +275,11 @@ test(
                   }
                 : undefined,
             );
-            assert.deepEqual(request.params.argv.slice(0, 3), [helper, "clean-pi-agent", exe]);
+            assert.deepEqual(request.params.argv.slice(0, 3), [
+              helperFile ?? helper,
+              "clean-pi-agent",
+              exe,
+            ]);
             launchedExecution = { ...execution, argv: request.params.argv.slice(2) };
             launched = { ...terminal, address: "t3", pid: ownerPid + 1, argv: request.params.argv };
             result = launched;
@@ -290,6 +320,7 @@ test(
         foreground.pid = ownerPid;
         helperFile = join(lane, "helper");
         writeFileSync(helperFile, "immutable helper");
+        const checkout = statSync(cwd, { bigint: true });
         const ordinary = {
           ...binding,
           process: { ...binding.process, argv },
@@ -297,7 +328,13 @@ test(
           installed: {
             pi: exe,
             core: exe,
-            helperSha256: createHash("sha256").update(readFileSync(helperFile)).digest("hex"),
+            profile,
+            proof:
+              createHash("sha256").update(readFileSync(helperFile)).digest("hex") +
+              ":" +
+              checkout.dev +
+              ":" +
+              checkout.ino,
           },
         };
         delete process.env.PI_HERDSMAN_CORE_A3;
@@ -316,6 +353,60 @@ test(
           await verifyOrdinaryCoreA3Session(ordinary, ctx, false);
           await assert.rejects(verifyOrdinaryCoreA3Session(ordinary, ctx, true));
           writeFileSync(sessionFile, JSON.stringify(header) + "\n", { mode: 0o600 });
+          const targetManager = SessionManager.create(cwd, sessions);
+          const reserved = {
+            id: targetManager.getSessionId(),
+            path: targetManager.getSessionFile()!,
+          };
+          writeFileSync(reserved.path, JSON.stringify(targetManager.getHeader()) + "\n", {
+            mode: 0o600,
+          });
+          normalLaunch = true;
+          process.env.HOME = realpathSync(userInfo().homedir);
+          process.env.PATH = "/usr/bin:/bin";
+          process.env.PROFILE_ONLY_SECRET = "synthetic-not-for-core";
+          const launch = (dispatchIfAuthorized: (dispatch: () => void) => void) =>
+            launchCoreA3(
+              ordinary,
+              reserved,
+              "run",
+              "/extension",
+              ["--provider", "profile-provider", "--model", "profile-model"],
+              [],
+              undefined,
+              { ctx, cwd, dispatchIfAuthorized },
+            );
+          await assert.rejects(
+            launch(() => {
+              throw new Error("authority changed");
+            }),
+            /authority changed/,
+          );
+          assert.equal(writes, 0);
+          observedTty++;
+          await assert.rejects(
+            launch(() => assert.fail("authority reached after terminal changed")),
+            /controlling device/,
+          );
+          observedTty--;
+          assert.equal(writes, 0);
+          await assert.rejects(
+            launch((dispatch) => {
+              writeFileSync(helperFile!, "replacement during authorization");
+              dispatch();
+            }),
+            /native Core observer changed/,
+          );
+          assert.equal(writes, 0);
+          writeFileSync(helperFile, "immutable helper");
+          const launchedBinding = await launch((dispatch) => {
+            authorized = true;
+            dispatch();
+          });
+          assert.equal(launchedBinding.process.address, "t3");
+          assert.equal(writes, 1);
+          writes = 0;
+          launched = undefined;
           writeFileSync(helperFile, "replacement helper");
           await assert.rejects(
             verifyOrdinaryCoreA3Session(ordinary, ctx, true),
@@ -323,6 +414,11 @@ test(
           );
           assert.equal(writes, 0);
         } finally {
+          normalLaunch = false;
+          process.env.HOME = home;
+          if (ambient.PATH === undefined) delete process.env.PATH;
+          else process.env.PATH = ambient.PATH;
+          delete process.env.PROFILE_ONLY_SECRET;
           helperFile = undefined;
           terminal.pid = process.pid;
           Object.assign(process.env, {
