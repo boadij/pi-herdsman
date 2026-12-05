@@ -559,6 +559,7 @@ type LeadRuntimeOptions = {
 };
 
 type LeadHerdRunHost = {
+  localOnly?: boolean;
   activeRole(): "lead" | "manager" | "chief";
   isVerifiedActiveLead(): boolean;
   isManagedLead(): boolean;
@@ -2163,6 +2164,16 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const ordinaryTerminal = options.ordinaryTerminal;
   let releaseTerminalAdmission: (() => void) | undefined;
+  const assertOrdinaryTerminal = (ctx: ExtensionContext) => {
+    if (
+      !releaseTerminalAdmission ||
+      sessionKind?.kind !== "ordinary" ||
+      ctx.sessionManager.getSessionId() !== sessionKind.sessionId ||
+      leadExecutionPending ||
+      verifiedActiveRootRole("lead") !== "lead"
+    )
+      throw new Error("This action requires a verified ordinary Lead");
+  };
   const revokeTerminalAdmission = () => {
     const release = releaseTerminalAdmission;
     releaseTerminalAdmission = undefined;
@@ -2780,7 +2791,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     _mode: "inactive" | "active" | "suspended",
     generation: number,
   ): Promise<void> => {
-    if (!controller.sessionActive()) return Promise.resolve();
+    if (ordinaryTerminal || !controller.sessionActive()) return Promise.resolve();
     const sessionId = ctx.sessionManager.getSessionId();
     const sessionGeneration = leadRuntime.sessionGeneration;
     const failureKey = `${sessionId}:${sessionGeneration}:${generation}`;
@@ -3906,7 +3917,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         ...(await controller.observeFreshAgentStatus(ctx)),
         ...options.statusSnapshotHost.ownToolsSnapshot(),
         breadcrumb: [{ text: "lead" }],
-        execution: { kind: "ordinary", mode: "flexible" },
+        herdRunStartedAt: herdRunRuntime?.startedAt(),
+        execution: leadExecution && { kind: "ordinary", mode: leadExecution.mode },
       };
     }
     if (combinedStatusContext !== ctx) return loadStatusSnapshot(ctx, signal, false);
@@ -4053,6 +4065,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ): ReturnType<LeadProjectHost["stopProjectLead"]> => projectRuntime.stop(...args),
   });
   herdRunRuntime = createLeadHerdRunRuntime({
+    localOnly: ordinaryTerminal !== undefined,
     pi,
     entryName: options.herdRunEntryName,
     activeRole: () => activeLeadRole(leadRuntime),
@@ -4085,15 +4098,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const commandRuntime = createLeadCommandRuntime({
     ...options.commandHost,
-    ...(ordinaryTerminal && {
-      nativeLayout: (ctx: ExtensionContext) => {
-        if (
-          !releaseTerminalAdmission ||
-          ctx.sessionManager.getSessionId() !== sessionKind?.sessionId
-        )
-          throw new Error("This menu requires a verified ordinary Lead");
-      },
-    }),
+    ...(ordinaryTerminal && { nativeLayout: assertOrdinaryTerminal }),
     refreshManagedLeadAssignment,
     getRemovalPreauthorization: (ctx: ExtensionContext) =>
       projectRuntime.getRemovalPreauthorization(ctx),
@@ -4104,6 +4109,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       ...args: Parameters<typeof projectRuntime.setRepositoryMergeOverride>
     ) => projectRuntime.setRepositoryMergeOverride(...args),
     collectOwnedSessionUsage: (ctx) => {
+      if (ordinaryTerminal) {
+        assertOrdinaryTerminal(ctx);
+        const stats = options.commandHost.collectOwnedSessionUsage(ctx);
+        return { ...stats, complete: stats.complete && !controller.hasPendingStarts() };
+      }
       const managerActive = activeLeadRole(leadRuntime) === "manager" && !leadRuntime.roleSuspended;
       if (!managerActive) return options.commandHost.collectOwnedSessionUsage(ctx);
       const lease = leadRuntime.managerLease;
@@ -4143,7 +4153,17 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         ? leadRuntime.controllerRole === "manager"
         : leadRuntime.chiefMode === "active"),
     switchRole: async (ctx, target) => {
-      if (ordinaryTerminal) throw new Error("Role changes are unavailable in this terminal");
+      if (ordinaryTerminal) {
+        if (target.role !== "lead")
+          throw new Error("Role changes are unavailable in this terminal");
+        ctx.signal?.throwIfAborted();
+        assertOrdinaryTerminal(ctx);
+        if (!ctx.isIdle()) throw new Error("Pi is busy; retry Lead mode selection when idle");
+        const profile = prepareLead(ctx, target.mode);
+        applyLead(ctx, profile);
+        ctx.ui.notify("Lead execution: " + profile.mode);
+        return;
+      }
       try {
         const result = await roleTransitions.switchRole(ctx, target);
         if (result) ctx.ui.notify(result);
@@ -4152,6 +4172,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }
     },
     refreshRole: async (ctx, role) => {
+      if (ordinaryTerminal) throw new Error("Role changes are unavailable in this terminal");
       ctx.ui.notify(await roleTransitions.switchRole(ctx, { role }, true));
     },
     runHerdr: options.commandHost.runHerdr,
@@ -4646,8 +4667,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const mode = assignment
       ? "orchestrate"
       : (saved?.mode ?? options.commandHost.readConfig().defaultLeadExecution);
-    if (ordinaryTerminal && mode !== "flexible")
-      throw new Error("This terminal supports the Flexible Lead profile only");
     leadToolState.setLeadTools(baseline);
     if (!saved && sessionKind?.kind === "ordinary") persistLeadExecution(mode, baseline);
     if (sessionKind?.kind === "managed") {
@@ -5489,7 +5508,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         }
         ctx.ui.notify(
           options.controllerServices.freshTerminal?.owner()
-            ? "Core ordinary Flexible Lead binding verified."
+            ? "Core ordinary Lead binding verified."
             : "Ordinary Core Pi binding verified (admission only; delegation unavailable).",
           "info",
         );
@@ -8254,6 +8273,7 @@ export function createLeadHerdRunRuntime(host: LeadHerdRunHost) {
     createdAt = Date.now(),
     target?: "project" | "chief",
   ): Promise<boolean> => {
+    if (host.localOnly) return false;
     const role = host.activeRole();
     if (kind === "execution_failure" && !reportId) return false;
     if (target === "project") {
@@ -8721,6 +8741,12 @@ export function createLeadHerdRunRuntime(host: LeadHerdRunHost) {
         }
       }
       leadSettled = true;
+      if (host.localOnly) {
+        if (herdOwnsHandoff && aborted) lastSettledRun = { aborted: true, outcome: "cancelled" };
+        await maybeFinish(ctx);
+        if (!herdOwnsHandoff) leadReportId = undefined;
+        return;
+      }
       if (!successful && !aborted && turnStartedAt !== undefined) {
         const reportCreatedAt = Date.now();
         const partial = current?.responseText?.slice(0, 1000);

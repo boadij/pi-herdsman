@@ -11,7 +11,10 @@ pi -ne -e .
 The development build requires Rust and pins an immutable bundle and native
 helper. Keep that generation while the Lead or its Agents may still use it.
 Ordinary admission uses the current Pi profile and requires a fresh, persistent
-Pi session. The normal shared Lead menu and status widget are available.
+Pi session. Flexible and Orchestrator use the same profiles, default setting,
+and `/lead`, `/lead-flexible`, and `/lead-orchestrate` commands as legacy Herdr.
+Switching mode changes the Lead's instructions and tool policy, not its role
+or session identity. The shared menus use Pi's selection keybindings.
 Portable packaging and legacy Herdr do not require Rust.
 
 Core uses native App layout. The verified Core/App pair has no supported API to
@@ -19,9 +22,23 @@ place an existing verified terminal in an exact destination; tab, subtree and
 split placement are unavailable under Core. Refusal leaves placement settings
 unchanged and does not dispatch an Agent. Legacy placement is unchanged.
 
-Core supports ordinary Lead delegation with natural exit verified before result
-delivery. It does not support Manager, Chief, assigned Leads, recovery, forced
-termination, or destructive terminal cleanup. Settlement evidence is retained.
+The Herdsman menu exposes Agent definitions, the two ordinary Lead profiles,
+and applicable session, interface, and delegation settings. Agent model and
+thinking overrides use the shared allowlist and are rechecked before dispatch.
+Core only launches Agents in the Lead's directory; cross-directory delegation
+is unavailable. The ordinary Lead can use Pi skills and the shared skill loader.
+
+The widget and `list_agents` show observed Agent status without focusing
+terminals. `read_agent_transcript` reads bounded Pi transcript evidence for
+an exact, live, directly owned Agent; it does not capture terminal output.
+`/herdsman-stats` counts recorded usage from this Lead and from child sessions
+whose ownership and persisted Pi identity agree. It is not a process-wide or
+provider billing total; unavailable owned session records make coverage incomplete.
+
+Core tracks herd runs locally and verifies natural exit before result delivery.
+Core does not expose Manager, Chief, assigned Leads, peer coordination, live
+Agent controls, recovery, forced termination, or destructive terminal cleanup.
+Settlement evidence is retained.
 Core execution does not require the App, but keep the owning Pi session active
 until its Agents settle. Exiting that session can leave Agents unresolved:
 reopening it does not restore Core execution bindings.

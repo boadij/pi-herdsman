@@ -14444,7 +14444,7 @@ async function runCoreAppSmoke(args) {
         relay(async (call) => {
           if (!(await ready(call))) return { done: false };
           const screen = await call("terminal.read", { ...terminal, lines: 30 });
-          return { done: screen.text.includes("Core ordinary Flexible Lead binding verified.") };
+          return { done: screen.text.includes("Core ordinary Lead binding verified.") };
         }),
       { timeoutMs: 20_000, stallMs: 20_000 },
     );
@@ -14459,7 +14459,7 @@ async function runCoreAppSmoke(args) {
       });
     phase = "scenario";
     const finished = [];
-    for (const scenario of coreAppCases) {
+    for (const [index, scenario] of coreAppCases.entries()) {
       markStage(ctx, "core-app-prompt-dispatch");
       await send(scenario.prompt);
       await waitForEvidence(
@@ -14476,9 +14476,24 @@ async function runCoreAppSmoke(args) {
           const children = await Promise.all(
             scenario.labels.map((label) => coreAppChildEvidence(ctx, relay, session, label)),
           );
+          const herd = sessionEntries(session.contents).filter(
+            (entry) => entry.type === "custom" && entry.customType === "pi-herdsman-herd-run",
+          );
+          requireSmokeEvidence(
+            !herd.some(({ data }) => data?.phase === "report_pending"),
+            "Ordinary Core tracked a supervisory report",
+          );
+          const runs = herd.filter(({ data }) => data?.phase === "finished");
           const ready =
             children.every(Boolean) &&
-            !!assistantResultForSession(session, scenario.prompt, "CORE_APP_LEAD_COMPLETED");
+            !!assistantResultForSession(session, scenario.prompt, "CORE_APP_LEAD_COMPLETED") &&
+            runs.length === index + 1 &&
+            herd.some(
+              ({ data }) =>
+                data?.phase === "started" &&
+                data.sessionId === rootId &&
+                data.reportId === runs.at(-1)?.data?.reportId,
+            );
           if (!ready)
             return {
               done: false,

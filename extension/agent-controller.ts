@@ -5746,22 +5746,40 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
     const scope = options.scope;
-    const snapshot = await snapshots(context, signal);
-    const visible = visibleAgentSnapshots(snapshot, scope, context.sessionManager.getSessionId());
+    const core = options.freshTerminal
+      ? await controller.observeFreshAgentStatus(context)
+      : undefined;
+    const snapshot = core ? undefined : await snapshots(context, signal);
+    const visible = snapshot
+      ? visibleAgentSnapshots(snapshot, scope, context.sessionManager.getSessionId())
+      : [];
     const unknown =
       scope?.kind === "root"
-        ? snapshot.stateIssues.map(({ diagnostic }) => ({
+        ? (snapshot?.stateIssues ?? []).map(({ diagnostic }) => ({
             state: "unknown",
             available_tools: [],
             managed: true,
             diagnostic,
           }))
         : [];
-    const unresolved = unknown.length > 0;
-    const view: ManagedAgentSnapshotView = { ...snapshot, visible };
-    const agents = visible.map((item) =>
-      listRecord(view, item, context.sessionManager.getSessionId(), scope, unresolved),
-    );
+    const agents = snapshot
+      ? visible.map((item) =>
+          listRecord(
+            { ...snapshot, visible },
+            item,
+            context.sessionManager.getSessionId(),
+            scope,
+            unknown.length > 0,
+          ),
+        )
+      : core!.agents.map(({ label, definition, state, parentLabel }) => ({
+          agent: label,
+          agent_definition: definition,
+          state,
+          parent_label: parentLabel,
+          available_tools: [],
+          managed: true,
+        }));
     const definitions = scope
       ? visibleAgentCapabilities(
           await options.agentDefinitions(context),
@@ -5773,6 +5791,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     return {
       ok: true,
       agents: [...agents, ...unknown],
+      ...(core?.unavailable ? { warning: "Some Agent status could not be verified" } : {}),
       agent_definitions: definitions,
       ...(models === undefined ? {} : { agent_models: models }),
     };
@@ -5863,6 +5882,23 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     agentLabel: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
+    if (options.freshTerminal) {
+      const runtime = runtimes.get(agentLabel);
+      if (!active || !runtime || runtime.ownerSessionId !== context.sessionManager.getSessionId())
+        fail("target_not_found", "No directly owned Core Agent matched", "transcript");
+      const child = await verifyFreshAssignment(runtime, context);
+      await child.verifyLive(signal);
+      const state = readAgentState(runtime.mailboxPath);
+      if (
+        !active ||
+        runtimes.get(agentLabel) !== runtime ||
+        !state ||
+        !sameIdentity(state, recordDependencies.runtimeIdentityState(runtime)) ||
+        !persistedTranscriptReady(state)
+      )
+        fail("agent_busy", "Exact Core Agent transcript unavailable", "transcript");
+      return readVerifiedTranscript(state, runtime.agentDefinition);
+    }
     const scope = options.scope;
     const view = {
       ...(await snapshots(context, signal)),
@@ -5909,6 +5945,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         nextAction: "Use read_agent_transcript only when it is listed in available_tools.",
       });
     }
+    return readVerifiedTranscript(state, candidate.agentDefinition);
+  };
+  const readVerifiedTranscript = (state: ManagedAgentState, definition: string) => {
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const result = options.readTranscript(state);
     let current: ManagedAgentState | undefined;
@@ -5932,7 +5971,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       ok: true,
       action: "transcript",
       agent: state.agentLabel,
-      presentation_agent_definition: candidate.agentDefinition,
+      presentation_agent_definition: definition,
       session_id: state.piSessionId,
       transcript: result.transcript,
       transcript_truncated: result.truncated,
@@ -7314,6 +7353,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         });
         execution.settled = true;
         options.onChanged();
+        options.onWorkChanged(context);
       }
       return true;
     }
@@ -9066,21 +9106,20 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               "Working directory is inside a Manager-assigned checkout",
               "delegate",
             );
+          const recheckModelPolicy = () => {
+            if (!overrides) return;
+            const current = validateAgentModelOverridePolicy(ctx, overrides);
+            if (
+              current &&
+              (current.provider !== assignmentModel?.provider || current.id !== assignmentModel.id)
+            )
+              fail(
+                "invalid_request",
+                "Requested model changed during preparation; retry delegation",
+                "delegate",
+              );
+          };
           const assertLaunchAuthorized = (launchCwd: string) => {
-            const recheckModelPolicy = () => {
-              if (!overrides) return;
-              const current = validateAgentModelOverridePolicy(ctx, overrides);
-              if (
-                current &&
-                (current.provider !== assignmentModel?.provider ||
-                  current.id !== assignmentModel.id)
-              )
-                fail(
-                  "invalid_request",
-                  "Requested model changed during preparation; retry delegation",
-                  "delegate",
-                );
-            };
             const legacy = checkLaunchAuthority(launchCwd);
             if (!legacy.size) {
               recheckModelPolicy();
@@ -9163,6 +9202,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 )
                   fail("invalid_request", "Launch authority changed during preparation", p.action);
                 assertRootDelegationAllowed();
+                recheckModelPolicy();
                 requireCurrentLaunchArtifact(options.build, options.extensionPath, p.action);
               },
             });
@@ -10110,7 +10150,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       renderResult: (result: any, options: any, theme: any, context: any) =>
         renderCoordinationResult("agent", "list", result, options, theme, context),
     };
-    if (!options.freshTerminal)
+    if (!options.freshTerminal || controllerScope.kind === "root")
       pi.registerTool({
         ...agentTool,
         execute: (
@@ -10147,14 +10187,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     const readDelegateGates = () => {
       const config = readConfig();
       return {
-        cwd: controllerScope.kind === "root" && config.allowAgentCwdOverride,
-        model: config.allowAgentModelOverrides,
+        cwd:
+          !options.freshTerminal && controllerScope.kind === "root" && config.allowAgentCwdOverride,
+        model:
+          (!options.freshTerminal || controllerScope.kind === "root") &&
+          config.allowAgentModelOverrides,
       };
     };
-    if (options.freshTerminal) {
-      registerDelegate(false, false);
-      return;
-    }
     let advertisedGates = readDelegateGates();
     registerDelegate(advertisedGates.cwd, advertisedGates.model);
 
@@ -10171,6 +10210,31 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       }
       advertisedGates = gates;
     };
+    const registerTranscript = () =>
+      pi.registerTool({
+        ...agentTool,
+        name: "read_agent_transcript",
+        label: "read agent transcript",
+        description: "Read bounded persisted Pi conversation/tool evidence for an eligible Agent.",
+        parameters: agentTargetParameters,
+        promptSnippet: undefined,
+        promptGuidelines: undefined,
+        execute: (
+          id: string,
+          p: any,
+          signal: AbortSignal | undefined,
+          update: unknown,
+          ctx: ExtensionContext,
+        ) => agentTool.execute(id, { ...p, action: "transcript" }, signal, update, ctx),
+        renderCall: (a: unknown, t: any, c: any) =>
+          renderCoordinationCall("agent", "transcript", a, t, c),
+        renderResult: (r: any, o: any, t: any, c: any) =>
+          renderCoordinationResult("agent", "transcript", r, o, t, c),
+      });
+    if (options.freshTerminal) {
+      if (controllerScope.kind === "root") registerTranscript();
+      return;
+    }
     pi.registerTool({
       ...agentTool,
       name: "resume_agent",
@@ -10292,26 +10356,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       renderResult: (r: any, o: any, t: any, c: any) =>
         renderCoordinationResult("agent", "inspect", r, o, t, c),
     });
-    pi.registerTool({
-      ...agentTool,
-      name: "read_agent_transcript",
-      label: "read agent transcript",
-      description: "Read bounded persisted Pi conversation/tool evidence for an eligible Agent.",
-      parameters: agentTargetParameters,
-      promptSnippet: undefined,
-      promptGuidelines: undefined,
-      execute: (
-        id: string,
-        p: any,
-        signal: AbortSignal | undefined,
-        update: unknown,
-        ctx: ExtensionContext,
-      ) => agentTool.execute(id, { action: "transcript", ...p }, signal, update, ctx),
-      renderCall: (a: unknown, t: any, c: any) =>
-        renderCoordinationCall("agent", "transcript", a, t, c),
-      renderResult: (r: any, o: any, t: any, c: any) =>
-        renderCoordinationResult("agent", "transcript", r, o, t, c),
-    });
+    registerTranscript();
   };
   const resetAssignmentGuidance = (): void => {
     assignGuidanceSent = false;
@@ -10358,10 +10403,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             "Run this action from the lead controller or an authorized delegation-enabled agent controller",
         },
       );
+    if (options.freshTerminal && scope.kind === "root") {
+      if (params.action === "list") return listAction(ctx, signal);
+      if (params.action === "transcript") return transcriptAction(ctx, params.agent, signal);
+    }
     if (
       options.freshTerminal &&
       (params.action !== "delegate" ||
-        ["cwd", "model", "thinking", "retain"].some((key) => Object.hasOwn(params, key)))
+        (scope.kind === "root" ? ["cwd", "retain"] : ["cwd", "retain", "model", "thinking"]).some(
+          (key) => Object.hasOwn(params, key),
+        ))
     )
       fail("invalid_request", "Operation not supported by Core", "controller");
     if (options.freshTerminal) {
@@ -11299,7 +11350,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     }
     healthScanOnSettlement?.(context);
   });
-  return {
+  const controller = {
     listAgentStates,
     observeManagedAgents: observe,
     projectManagedAgentSnapshots: project,
@@ -11447,12 +11498,26 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     hasPendingStart: (label: string) => pendingStarts.has(label),
     hasPendingStarts: () => pendingStarts.size > 0,
     canFinalizeOwnedHerd(context: ExtensionContext, ownerSessionId: string) {
-      if (!recoveryComplete || pendingStarts.size) return false;
+      if (pendingStarts.size) return false;
+      if (options.freshTerminal) {
+        if (!active || options.freshTerminal.owner()?.sessionId !== ownerSessionId) return false;
+        for (const runtime of runtimes.values()) {
+          if (runtime.ownerSessionId === ownerSessionId && !runtime.exitExecution?.settled)
+            return false;
+        }
+      } else if (!recoveryComplete) return false;
       try {
         const inventory = scanAgentStates();
         return (
           inventory.issues.length === 0 &&
-          !inventory.states.some(({ state }) => state.ownerSessionId === ownerSessionId)
+          !inventory.states.some(({ state }) => {
+            if (state.ownerSessionId !== ownerSessionId) return false;
+            const runtime = options.freshTerminal && runtimes.get(state.agentLabel);
+            return (
+              !runtime?.exitExecution?.settled ||
+              !sameIdentity(state, recordDependencies.runtimeIdentityState(runtime))
+            );
+          })
         );
       } catch (error) {
         options.appendError(context, "pi_herdsman_recovery_error", error);
@@ -11629,6 +11694,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       ready = value;
     },
   } as const;
+  return controller;
 }
 
 type UsageTotals = {
@@ -11751,9 +11817,26 @@ export function collectSessionUsage(
     }
   }
   const walk = (ownerId: string, ownerEntries: readonly SessionEntry[]): void => {
-    for (const child of ownedChildren(ownerEntries, ownerId, true, () => {
+    const children = ownedChildren(ownerEntries, ownerId, true, () => {
       complete = false;
-    })) {
+    });
+    const byId = new Map<string, (typeof children)[number][]>();
+    for (const child of children) {
+      const matches = byId.get(child.id) ?? [];
+      matches.push(child);
+      byId.set(child.id, matches);
+    }
+    for (const matches of byId.values()) {
+      const child = matches[0]!;
+      if (
+        matches.some(
+          ({ path, label, definition }) =>
+            path !== child.path || label !== child.label || definition !== child.definition,
+        )
+      ) {
+        complete = false;
+        continue;
+      }
       if (visited.has(child.id)) continue;
       let manager: SessionManager | undefined;
       try {

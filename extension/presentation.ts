@@ -3015,6 +3015,7 @@ export function formatToolModelResult(action: string, v: Record<string, unknown>
     const fallbackAgents = agents.filter((agent) => !rendered.has(agent));
     return [
       `Agents: ${agents.length}`,
+      ...(typeof v.warning === "string" ? [v.warning] : []),
       "",
       ...renderedAgents,
       ...(fallbackAgents.length

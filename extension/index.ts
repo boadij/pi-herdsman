@@ -1607,7 +1607,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   if (controllerScope) {
     let projectRuntime: NonNullable<ReturnType<typeof registerLeadRuntime>["projectRuntime"]>;
     const queueLeadPresentation = (ctx: ExtensionContext, name = pi.getSessionName()): void => {
-      if (controllerScope.kind !== "root" || !roleTransitions.leadPresentationAllowed()) return;
+      if (coreLead || controllerScope.kind !== "root" || !roleTransitions.leadPresentationAllowed())
+        return;
       const paneId = process.env.HERDR_PANE_ID;
       if (!paneId) return;
       const percent = ctx.getContextUsage()?.percent;
@@ -1790,7 +1791,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       },
       definitionRoster: () => startupDefinitionRoster,
       modelCatalog: (ctx: ExtensionContext) => {
-        if (coreLead || !pi.getActiveTools().includes("delegate_agent")) return undefined;
+        if (!pi.getActiveTools().includes("delegate_agent")) return undefined;
         const config = readConfig();
         if (!config.allowAgentModelOverrides) return undefined;
 
@@ -2062,17 +2063,15 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       formatSessionUsage,
     };
     if (controllerScope.kind === "root") {
-      if (!coreLead) {
-        registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
-          leadCommandRuntime.openExecutionMenu(ctx),
-        );
-        registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
-          leadCommandRuntime.setLeadMode("flexible", ctx),
-        );
-        registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
-          leadCommandRuntime.setLeadMode("orchestrate", ctx),
-        );
-      }
+      registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
+        leadCommandRuntime.openExecutionMenu(ctx),
+      );
+      registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
+        leadCommandRuntime.setLeadMode("flexible", ctx),
+      );
+      registerNoArgs("lead-orchestrate", "Switch to or refresh Orchestrator Lead", (ctx) =>
+        leadCommandRuntime.setLeadMode("orchestrate", ctx),
+      );
       registerNoArgs(
         "herdsman",
         "Open Pi Herdsman",
@@ -2085,19 +2084,19 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         showHerdsmanVersion,
         true,
       );
+      registerNoArgs(
+        "herdsman-stats",
+        "Show session usage and costs",
+        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.showSessionStats(ctx)),
+        true,
+      );
+      registerNoArgs(
+        "herdsman-definitions",
+        "Open agent and coordinator definitions",
+        (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
+        true,
+      );
       if (!coreLead) {
-        registerNoArgs(
-          "herdsman-stats",
-          "Show session usage and costs",
-          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.showSessionStats(ctx)),
-          true,
-        );
-        registerNoArgs(
-          "herdsman-definitions",
-          "Open agent and coordinator definitions",
-          (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
-          true,
-        );
         registerNoArgs(
           "herdsman-stop",
           "Emergency stop current execution hierarchy",
@@ -2735,7 +2734,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         leadToolState,
         ordinaryTerminal,
         ownedToolNames,
-        leadCoordinationToolNames: coreLead ? ["delegate_agent"] : LEAD_COORDINATION_TOOLS,
+        leadCoordinationToolNames: coreLead
+          ? ["delegate_agent", "list_agents", "read_agent_transcript"]
+          : LEAD_COORDINATION_TOOLS,
         supervisorToolNames: SUPERVISOR_TOOLS,
         onLeadRuntimeReady: (runtime: LeadRuntimeState, tools: typeof leadToolState) => {
           leadRuntime = runtime;
@@ -2867,7 +2868,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       projectRuntime = leadRuntimes.projectRuntime!;
       leadHerdRunRuntime = leadRuntimes.herdRunRuntime!;
       leadRuntimes.controller!.registerTools(
-        !coreLead && controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
+        controllerScope.kind === "root" ? leadHerdRunRuntime.begin : undefined,
       );
       if (controllerScope.kind === "root" && !coreLead) {
         for (const destination of ["manager", "chief"] as const) {
@@ -2966,7 +2967,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   }
   if (processRole !== "managed-agent") {
     registerUpgradeNotice(pi, HERDSMAN_BUILD);
-    if (!coreLead) registerSkillLoader(pi, () => activeRole() === "chief");
+    registerSkillLoader(
+      pi,
+      () => activeRole() === "chief",
+      coreLead ? (sessionId) => coreOwner?.sessionId === sessionId : undefined,
+    );
     return;
   }
   pi.registerTool({

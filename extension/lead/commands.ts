@@ -13,6 +13,8 @@ import {
 } from "../config.ts";
 import {
   discoverGlobalAgentDefinition,
+  FLEXIBLE_LEAD_DEFINITION_NAME,
+  ORCHESTRATOR_LEAD_DEFINITION_NAME,
   notifyDefinitionWarning,
   discoverRoleDefinitions,
   expandDefinitionBodyFragments,
@@ -567,6 +569,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       ctx: ExtensionCommandContext,
       initialSection?: "agents" | "roles",
     ): Promise<void> {
+      host.nativeLayout?.(ctx);
       let selectedSection = "agents";
       const selectedDefinitions: Record<string, string | undefined> = {};
       const loadDefinitions = async (
@@ -605,10 +608,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               },
               {
                 value: "roles",
-                label: "Coordinator profiles",
-                help:
-                  "Profiles for existing Lead, Manager, and Chief roles; " +
-                  "these do not grant authority.",
+                label: host.nativeLayout ? "Ordinary Lead profiles" : "Coordinator profiles",
+                help: host.nativeLayout
+                  ? "Inspect the Flexible and Orchestrator profiles. Profiles do not grant authority."
+                  : "Profiles for existing Lead, Manager, and Chief roles; these do not grant authority.",
               },
             ],
             selectedSection,
@@ -618,9 +621,18 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         selectedSection = section;
         definitionList: while (true) {
           const warnings: string[] = [];
-          const availableDefinitions = await loadDefinitions(section, true, (message) =>
+          const definitions = await loadDefinitions(section, true, (message) =>
             warnings.push(message),
           );
+          const availableDefinitions =
+            host.nativeLayout && section === "roles"
+              ? definitions.filter(
+                  ({ category, name }) =>
+                    category === "lead" &&
+                    (name === FLEXIBLE_LEAD_DEFINITION_NAME ||
+                      name === ORCHESTRATOR_LEAD_DEFINITION_NAME),
+                )
+              : definitions;
           if (!availableDefinitions.length && !warnings.length) {
             ctx.ui.notify(
               `No ${section === "agents" ? "Agent definitions" : "Coordinator profiles"} are available.`,
@@ -1262,6 +1274,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     async showSessionStats(ctx: ExtensionCommandContext): Promise<void> {
+      host.nativeLayout?.(ctx);
       const managerActive = host.roleActive("manager");
       const stats = host.collectOwnedSessionUsage(ctx);
       ctx.ui.notify(
@@ -1327,6 +1340,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       if (role === "lead" && host.isLead()) await host.maybeFinishHerdRun(ctx);
     },
     async openExecutionMenu(ctx: ExtensionCommandContext): Promise<void> {
+      host.nativeLayout?.(ctx);
       const execution = host.leadExecutionPresentation();
       if (execution.managed) {
         await host.selectMenu(ctx, "Managed orchestration", [
@@ -1375,22 +1389,12 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     openSettingsMenu(ctx: ExtensionCommandContext): Promise<void> {
-      if (host.nativeLayout) {
-        host.nativeLayout(ctx);
-        return openLeadSettingsMenu(
-          ctx,
-          host.selectMenu,
-          (category) =>
-            editLeadDisplaySetting(
-              ctx,
-              host,
-              category === "interface" ? "statusWidgetMaxRows" : "maxAgentDepth",
-            ),
-          ["interface", "delegation"],
-        );
-      }
-      return openLeadSettingsMenu(ctx, host.selectMenu, (category) =>
-        this.openSettingsCategory(ctx, category),
+      host.nativeLayout?.(ctx);
+      return openLeadSettingsMenu(
+        ctx,
+        host.selectMenu,
+        (category) => this.openSettingsCategory(ctx, category),
+        host.nativeLayout ? ["sessions", "interface", "delegation"] : undefined,
       );
     },
     async openSettingsCategory(ctx: ExtensionCommandContext, category: string): Promise<void> {
@@ -1448,6 +1452,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           const enabled = overridden ? project.overrides[key] : config[key];
           return `${enabled ? "On" : "Off"} · ${overridden ? "Project" : "Global"}`;
         };
+        const available = (value: string) =>
+          !host.nativeLayout || (value !== "agent-layout" && value !== "cwd-override");
         const selected = await host.selectMenu(
           ctx,
           category === "sessions"
@@ -1467,7 +1473,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               category: "interface",
               label: "Agent terminal layout",
               description:
-                category === "interface"
+                category === "interface" && !host.nativeLayout
                   ? layoutLabels[(await host.placementSettings(ctx)).effective]
                   : undefined,
               help: "Choose how directly delegated Agents appear in the terminal. Nested Agents still split within their owner's tab.",
@@ -1589,11 +1595,11 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               help: "Allow communication with peers on other machines when peer communication is on.",
             },
           ]
-            .filter((item) => item.category === category)
+            .filter((item) => item.category === category && available(item.value))
             .map(({ category: _category, ...item }) => item),
           selectedSetting,
         );
-        if (!selected) return;
+        if (!selected || !available(selected)) return;
         selectedSetting = selected;
         if (selected === "agent-layout") {
           await this.openPlacementMenu(ctx);
@@ -2072,7 +2078,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           "Agents & definitions",
           [
             { value: "agent-definitions", label: "Agent definitions" },
-            { value: "coordinator-profiles", label: "Coordinator profiles" },
+            {
+              value: "coordinator-profiles",
+              label: host.nativeLayout ? "Ordinary Lead profiles" : "Coordinator profiles",
+            },
           ],
           selectedSection,
         );
@@ -2083,16 +2092,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
-      if (host.nativeLayout) {
-        host.nativeLayout(ctx);
-        return openHerdsmanMenu(ctx, host, { settings: () => this.openSettingsMenu(ctx) });
-      }
+      host.nativeLayout?.(ctx);
       return openHerdsmanMenu(ctx, host, {
         execution: () => this.openExecutionMenu(ctx),
         agents: () => this.openAgentsMenu(ctx),
-        "stop-hierarchy": () => this.confirmAndStopHierarchy(ctx),
-        manager: () => this.openRoleMenu("manager", ctx),
-        chief: () => this.openRoleMenu("chief", ctx),
+        ...(!host.nativeLayout && {
+          "stop-hierarchy": () => this.confirmAndStopHierarchy(ctx),
+          manager: () => this.openRoleMenu("manager", ctx),
+          chief: () => this.openRoleMenu("chief", ctx),
+        }),
         settings: () => this.openSettingsMenu(ctx),
         stats: () => this.showSessionStats(ctx),
       });

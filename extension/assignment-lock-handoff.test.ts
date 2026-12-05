@@ -205,6 +205,10 @@ function setCoreEnvironment(t: import("node:test").TestContext) {
 
 test("ordinary Core admission holds the exact session lock and projects fresh delegation", async (t) => {
   setCoreEnvironment(t);
+  const { readConfig, updateConfig } = await import("./config.ts");
+  const originalMode = readConfig().defaultLeadExecution;
+  updateConfig("defaultLeadExecution", "orchestrate");
+  t.after(() => updateConfig("defaultLeadExecution", originalMode));
   const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
   const path = join(support.testTmpRoot, "ordinary-core.jsonl");
   const id = ctx.sessionManager.getSessionId();
@@ -223,10 +227,16 @@ test("ordinary Core admission holds the exact session lock and projects fresh de
   support.registerExtension!(lead.pi as never);
   try {
     await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
-    assert.match(notices.at(-1)!, /ordinary Flexible Lead binding verified/);
+    assert.match(notices.at(-1)!, /ordinary Lead binding verified/);
     assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
     assert.ok(!support.realFs.existsSync(path));
     assert.deepEqual(lead.pi.getActiveTools(), ["delegate_agent"]);
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+    assert.match(
+      event.systemPromptOptions.sections.pi_herdsman_lead_execution!,
+      /Run independent assignments in parallel/,
+    );
   } finally {
     await lead.events.get("session_shutdown")![0]!({}, ctx);
   }
@@ -390,7 +400,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
   const before = locks();
   try {
     await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
-    assert.match(notices.at(-1)!, /ordinary Flexible Lead binding verified/);
+    assert.match(notices.at(-1)!, /ordinary Lead binding verified/);
     assert.equal(support.realFs.existsSync(lock), true);
     assert.deepEqual(locks(), before);
     const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
@@ -399,7 +409,7 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
     assert.ok(event.systemPromptOptions.sections.pi_herdsman_lead_execution);
     assert.deepEqual(
       lead.tools.map((tool) => tool.name),
-      ["delegate_agent"],
+      ["list_agents", "delegate_agent", "read_agent_transcript", "load_skill"],
     );
   } finally {
     await lead.events.get("session_shutdown")![0]!({}, ctx);
@@ -409,12 +419,14 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
 
 test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {
   setCoreEnvironment(t);
-  const context = support.fakeContext();
+  const entries: unknown[] = [];
+  const context = support.fakeContext(entries);
   const ctx = { ...context, cwd: support.testTmpRoot, mode: "rpc" as const, hasUI: true };
   const sessionPath = join(support.testTmpRoot, "menu-lead.jsonl");
   coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
   const { readConfig, updateConfig } = await import("./config.ts");
   const originalDepth = readConfig().maxAgentDepth;
+  const originalOverrides = readConfig().allowAgentModelOverrides;
   const notices: string[] = [];
   ctx.ui.notify = (message) => notices.push(message);
   const lead = support.fakePi({
@@ -427,6 +439,7 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     await lead.events.get("session_shutdown")![0]!({}, ctx);
     coreSession = undefined;
     updateConfig("maxAgentDepth", originalDepth);
+    updateConfig("allowAgentModelOverrides", originalOverrides);
   });
   await lead.commandOptions.get("herdsman").handler("", ctx);
   assert.match(notices.at(-1)!, /requires a verified ordinary Lead/);
@@ -442,30 +455,172 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
   assert.ok(notices.some((notice) => notice.includes("binding verified")));
   assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(sessionPath)));
   assert.deepEqual(lead.pi.getActiveTools(), ["read", "delegate_agent"]);
-  assert.deepEqual(lead.commands, ["herdsman", "herdsman-version", "herdsman-placement"]);
+  assert.deepEqual(lead.commands, [
+    "lead",
+    "lead-flexible",
+    "lead-orchestrate",
+    "herdsman",
+    "herdsman-version",
+    "herdsman-stats",
+    "herdsman-definitions",
+    "herdsman-placement",
+  ]);
+  await lead.commandOptions.get("lead-orchestrate").handler("", { ...ctx, isIdle: () => false });
+  assert.match(notices.at(-1)!, /Pi is busy/);
+  await lead.commandOptions.get("lead-orchestrate").handler("", ctx);
+  assert.match(notices.at(-1)!, /Lead execution: orchestrate/);
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+  assert.match(
+    event.systemPromptOptions.sections.pi_herdsman_lead_execution!,
+    /Run independent assignments in parallel/,
+  );
+  const keyboardCtx = { ...ctx, mode: "tui" as const, ui: { ...ctx.ui } };
+  keyboardCtx.ui.custom = async (factory: any) =>
+    new Promise((resolve) => {
+      const component = factory(
+        { requestRender() {} },
+        ctx.ui.theme,
+        { matches: (data: string, key: string) => data === key },
+        resolve,
+      );
+      component.handleInput("tui.select.up");
+      component.handleInput("tui.select.confirm");
+    });
+  await lead.commandOptions.get("lead").handler("", keyboardCtx);
+  assert.match(notices.at(-1)!, /Lead execution: flexible/);
+  const transcript = lead.tools.find(({ name }) => name === "read_agent_transcript")!;
+  const unavailable = await transcript.execute(
+    "read",
+    { agent: "not-owned" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(unavailable.details.error.category, "target_not_found");
+  updateConfig("allowAgentModelOverrides", true);
+  for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+  const delegate = lead.tools.filter(({ name }) => name === "delegate_agent").at(-1)!;
+  assert.ok(delegate.parameters.properties.model);
+  assert.equal(delegate.parameters.properties.cwd, undefined);
+  const list = lead.tools.find(({ name }) => name === "list_agents")!;
+  assert.deepEqual((await list.execute("list", {}, undefined, undefined, ctx)).details.agents, []);
+  await lead.commandOptions.get("herdsman-stats").handler("", ctx);
+  assert.match(notices.at(-1)!, /Managed agents · 0 sessions/);
+  const childPath = join(support.testTmpRoot, "usage-scout.jsonl");
+  support.realFs.writeFileSync(childPath, "");
+  const child = {
+    id: support.PARENT_SESSION_ID,
+    path: childPath,
+    entries: [
+      {
+        type: "custom",
+        customType: "pi-herdsman-agent-definition",
+        data: {
+          sessionId: support.PARENT_SESSION_ID,
+          definition: "scout",
+          label: "usage-scout",
+        },
+      },
+      {
+        type: "usage",
+        provider: "test",
+        model: "usage",
+        usage: {
+          input: 123,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: { total: 0.125 },
+        },
+      },
+    ],
+  };
+  support.nativeSessions.set(childPath, child);
+  t.after(() => {
+    support.nativeSessions.delete(childPath);
+    support.realFs.unlinkSync(childPath);
+  });
+  const receipt = {
+    version: 1,
+    action: "delegate",
+    owner_session_id: ctx.sessionManager.getSessionId(),
+    session_id: child.id,
+    session_path: childPath,
+    request_id: support.REQUEST_ID,
+    agent: "usage-scout",
+    definition: "scout",
+  };
+  const entry = {
+    type: "custom",
+    customType: "pi-herdsman-agent-accepted-assignment",
+    data: receipt,
+  };
+  entries.push({ ...entry, data: { ...receipt, session_id: support.CHILD_SESSION_ID } });
+  await lead.commandOptions.get("herdsman-stats").handler("", ctx);
+  assert.match(notices.at(-1)!, /Managed agents · 0 sessions/);
+  assert.match(notices.at(-1)!, /Coverage incomplete/);
+  entries.splice(0, entries.length, entry);
+  await lead.commandOptions.get("herdsman-stats").handler("", ctx);
+  assert.match(notices.at(-1)!, /Managed agents · 1 session/);
+  assert.ok(notices.at(-1)!.includes("test/usage  123  $0.125"));
   const screens: string[] = [];
   ctx.ui.select = async (title, items) => {
     screens.push(title);
     if (screens.length === 1) {
-      assert.deepEqual(items, ["Settings"]);
+      assert.deepEqual(
+        items.map((item) => item.split("  ")[0]),
+        ["Lead mode", "Agents & definitions", "Settings", "Usage & costs"],
+      );
       return "Settings";
     }
     if (screens.length === 2) {
-      assert.deepEqual(items, ["Interface", "Delegation options"]);
+      assert.deepEqual(items, ["Sessions & agents", "Interface", "Delegation options"]);
       return "Delegation options";
     }
-    if (screens.length === 3) return items.find((item) => item.startsWith("4 levels"));
+    if (screens.length === 3) {
+      assert.equal(
+        items.some((item) => item.includes("other directories")),
+        false,
+      );
+      return items.find((item) => item.startsWith("Agent nesting limit"));
+    }
+    if (screens.length === 4) return items.find((item) => item.startsWith("4 levels"));
     return undefined;
   };
   await lead.commandOptions.get("herdsman").handler("", ctx);
-  assert.deepEqual(screens.slice(1, 3), ["Settings", "Agent nesting limit"]);
+  assert.deepEqual(screens.slice(1, 4), ["Settings", "Delegation options", "Agent nesting limit"]);
   assert.equal(readConfig().maxAgentDepth, 4);
+  let definitionScreens = 0;
+  ctx.ui.select = async (_title, items) => {
+    if (++definitionScreens === 1) return "Ordinary Lead profiles";
+    if (definitionScreens === 2) {
+      assert.deepEqual(
+        items.map((item) => item.split("  ")[0]),
+        ["flexible-lead (lead)", "orchestrator-lead (lead)"],
+      );
+    }
+    return undefined;
+  };
+  await lead.commandOptions.get("herdsman-definitions").handler("", ctx);
+  assert.equal(definitionScreens, 3);
   const placement = readConfig().spawnPlacement;
   for (const requested of ["", "tab", "subtree", "split"]) {
     await lead.commandOptions.get("herdsman-placement").handler(requested, ctx);
     assert.match(notices.at(-1)!, /Exact agent terminal placement is unavailable/);
     assert.equal(readConfig().spawnPlacement, placement);
   }
+  for (const handler of lead.events.get("agent_start")!) await handler({}, ctx);
+  for (const handler of lead.events.get("agent_before_settle")!) {
+    await handler({ outcome: "error" }, ctx);
+  }
+  for (const handler of lead.events.get("agent_settled")!) await handler({ aborted: false }, ctx);
+  assert.equal(
+    lead.entries.some(
+      (entry) => (entry as { data?: { phase?: string } }).data?.phase === "report_pending",
+    ),
+    false,
+  );
   assert.equal(lead.calls.length, 0);
 });
 
