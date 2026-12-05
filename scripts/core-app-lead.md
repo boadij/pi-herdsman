@@ -28,8 +28,9 @@ On the supported macOS App/Core pair, a local development build can verify a fre
 
 ```sh
 npm run build
-sh scripts/build-core-a3-observer.sh
 pi -ne -e .
 ```
 
-The native observer preparation is a local development step, not part of the npm build. The startup notice confirms exact native Core, foreground Pi process, and fresh session admission. Pi uses its normal profile and creates the session file only when it normally would. This checkpoint does not grant ordinary Core sessions Agent delegation, recovery, or Coordinator authority. The isolated launcher above keeps its existing behavior.
+From a macOS Core terminal, the development build prepares the locked native observer alongside a new bundle in a private concrete generation. Later builds change the development entry point without replacing an earlier generation. Package preparation remains portable and does not include that helper.
+
+The startup notice confirms exact native Core, foreground Pi process, and fresh session admission. Pi uses its normal profile and creates the session file only when it normally would. An admitted ordinary Lead can delegate when the current session, project trust, checkout authority and managed launch checks pass. Recovery and Coordinator authority are unavailable. The isolated launcher above keeps its existing behavior.

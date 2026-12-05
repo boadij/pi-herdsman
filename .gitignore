@@ -6,6 +6,7 @@ node_modules
 .backlog/
 dist/
 .core-lead/
+.core-build/
 *.tgz
 .env*
 .npmrc

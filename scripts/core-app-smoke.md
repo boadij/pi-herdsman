@@ -4,14 +4,14 @@
 
 ## Stage offline
 
-From the dedicated implementation worktree, use the installed dependencies and a verified local `REV` for the scratch checkout. Use an ordinary non-root account. These commands do not connect to App/Core or launch Pi. Use the already-installed Rust and cached `libc` described in [the Lead launcher build instructions](core-app-lead.md). `npm run build` replaces `dist`, so build the observer afterward.
+From the dedicated implementation worktree, use the installed dependencies and a verified local `REV` for the scratch checkout. Use an ordinary non-root account. These commands do not connect to App/Core or launch Pi. Use the already-installed Rust and cached `libc` described in [the Lead launcher build instructions](core-app-lead.md). Use the portable distribution build for this isolated probe, then build its observer.
 
 ```sh
 set -eu
 umask 077
 BUILD=$(pwd -P)
 REV=$(git rev-parse --verify HEAD^{commit})
-npm run build
+npm run prepack
 RUST_BIN="$HOME/.rustup/toolchains/1.96.1-aarch64-apple-darwin/bin"
 CARGO="$RUST_BIN/cargo" RUSTC="$RUST_BIN/rustc" sh scripts/build-core-a3-observer.sh
 LANE=$(mktemp -d "$(cd "${TMPDIR:-/tmp}" && pwd -P)/herdsman-core-smoke.XXXXXXXX")

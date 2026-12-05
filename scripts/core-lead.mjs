@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { version as esbuildVersion } from "esbuild";
+import { build, version as esbuildVersion } from "esbuild";
 import { buildDistribution } from "./build.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -91,6 +91,15 @@ export async function prepareCoreLead() {
     execFileSync("sh", ["scripts/build-core-a3-observer.sh", directory], {
       cwd: root,
       stdio: "inherit",
+    });
+    await build({
+      absWorkingDir: root,
+      entryPoints: ["bin/core-app-lead.ts"],
+      outfile: join(directory, "core-app-lead.js"),
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
     });
     if (inputFingerprint() !== fingerprint || !complete(directory))
       throw new Error("Core Lead build incomplete or inputs changed during preparation");

@@ -14,6 +14,3 @@ MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}" "${CARGO:-cargo}" b
 built="$tmp/release/core-a3-observer-macos"
 chmod 755 "$built"
 mv -f "$built" "$out"
-# Local-only operator entry; not built by npm prepack.
-node_modules/.bin/esbuild bin/core-app-lead.ts --bundle --platform=node --format=esm --target=node22 \
-    --outfile="$dist/core-app-lead.js"

@@ -1,7 +1,8 @@
 import { build } from "esbuild";
 import { nodeTarget } from "./node-target.mjs";
-import { cpSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const sourceRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -36,6 +37,37 @@ export async function buildDistribution(root, dist) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dist = resolve(sourceRoot, "dist");
-  rmSync(dist, { recursive: true, force: true });
-  await buildDistribution(sourceRoot, dist);
+  // Package preparation and validation must keep the portable, self-contained distribution.
+  const coreDevelopment =
+    process.env.npm_lifecycle_event === "build" &&
+    process.platform === "darwin" &&
+    process.env.HERDR_ENV !== "1" &&
+    process.env.HC_TERMINAL_ID &&
+    process.env.HC_TERMINAL_SOCKET;
+  if (coreDevelopment) {
+    const cache = resolve(sourceRoot, ".core-build");
+    mkdirSync(cache, { recursive: true, mode: 0o700 });
+    if (!lstatSync(cache).isDirectory()) throw new Error("Core build cache must not be a symlink");
+    const generation = mkdtempSync(resolve(cache, "normal-"));
+    await buildDistribution(sourceRoot, generation);
+    execFileSync("sh", ["scripts/build-core-a3-observer.sh", generation], {
+      cwd: sourceRoot,
+      stdio: "inherit",
+    });
+    // Pi resolves the entry to the concrete generation; later builds touch only dist.
+    rmSync(dist, { recursive: true, force: true });
+    mkdirSync(dist);
+    for (const entry of [
+      "index.js",
+      "index.js.map",
+      "peer-bridge.js",
+      "peer-bridge.js.map",
+      "agents",
+      "coordinators",
+    ])
+      symlinkSync(relative(dist, resolve(generation, entry)), resolve(dist, entry));
+  } else {
+    rmSync(dist, { recursive: true, force: true });
+    await buildDistribution(sourceRoot, dist);
+  }
 }

@@ -6,13 +6,14 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
@@ -45,13 +46,15 @@ test(
     const env = {
       ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
       CARGO: cargo,
+      HC_TERMINAL_ID: "",
+      HC_TERMINAL_SOCKET: "",
       GIT_CONFIG_GLOBAL: join(root, "unused-global-config"),
       GIT_CONFIG_NOSYSTEM: "1",
     };
-    const run = (file, args) =>
+    const run = (file, args, environment = env) =>
       execFileSync(file, args, {
         cwd: root,
-        env,
+        env: environment,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       }).trim();
@@ -81,7 +84,35 @@ test(
     run("npm", ["run", "build"]);
     assert.equal(prepare(), second);
     assert.equal(existsSync(join(root, "dist", "core-app-lead.js")), false);
-    const distIndex = statSync(join(root, "dist", "index.js")).ino;
+    let distIndex = statSync(join(root, "dist", "index.js")).ino;
+    if (process.platform === "darwin") {
+      const coreEnv = {
+        ...env,
+        HERDR_ENV: "",
+        HC_TERMINAL_ID: "t1",
+        HC_TERMINAL_SOCKET: "/fixture.sock",
+      };
+      const entry = join(root, "dist", "index.js");
+      run("npm", ["run", "build"], coreEnv);
+      const normal = realpathSync(entry);
+      assert.notEqual(normal, join(realpathSync(root), "dist", "index.js"));
+      const normalDirectory = dirname(normal);
+      assert.equal(dirname(normalDirectory), join(realpathSync(root), ".core-build"));
+      const observer = join(normalDirectory, "core-a3-observer-macos");
+      assert.equal(readFileSync(observer, "utf8"), "fixture");
+      assert.equal(existsSync(join(normalDirectory, "core-app-lead.js")), false);
+      const original = statSync(normal).ino;
+      run("npm", ["run", "build"], coreEnv);
+      assert.notEqual(realpathSync(entry), normal);
+      assert.equal(statSync(normal).ino, original);
+      assert.equal(readFileSync(observer, "utf8"), "fixture");
+      assert.equal(prepare(), second);
+      run("npm", ["run", "prepack"], coreEnv);
+      assert.equal(realpathSync(entry), join(realpathSync(root), "dist", "index.js"));
+      assert.equal(existsSync(join(root, "dist", "core-a3-observer-macos")), false);
+      assert.equal(statSync(normal).ino, original);
+      distIndex = statSync(entry).ino;
+    }
     rmSync(join(second, "core-a3-observer-macos"));
     const repaired = prepare();
     assert.notEqual(repaired, second);
