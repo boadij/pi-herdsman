@@ -20,7 +20,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
-import { matchesProjectMessageContent } from "./smoke-faux.mjs";
+import { coreAppCases, matchesProjectMessageContent } from "./smoke-faux.mjs";
+import {
+  coreAppExecutables,
+  coreAppRelay,
+  startCoreAppProvider,
+  startCoreAppServer,
+  verifyCoreAppLead,
+} from "./core-app-smoke.mjs";
 import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
   correlatedOwnedAgentQuestion,
@@ -120,11 +127,6 @@ export function parseSmokeArgs(args) {
     },
   });
   const scenario = parseScenario(positionals);
-  if (scenario === "core-app") {
-    throw new Error(
-      "core-app setup refused before launch: disposable macOS isolation and the App/Core terminal contract are unverified (see scripts/core-app-smoke.md)",
-    );
-  }
   const simulated = values.simulated ?? false;
   if (simulated && values.model !== undefined)
     throw new Error("--simulated cannot be combined with --model");
@@ -14250,8 +14252,353 @@ export async function retainScenarioFailureEvidence(ctx, evidence, save = preser
   }
 }
 
+async function coreAppChildEvidence(ctx, relay, owner, label) {
+  const entries = sessionEntries(owner.contents);
+  assertNoFailedAgentDelegation(owner.contents, label);
+  const edge = coreDelegationEdge(entries, label);
+  requireSmokeEvidence(edge.delegation !== "ambiguous", "Duplicate Core App delegation: " + label);
+  const receipts = correlatedAgentReceipts(entries, edge.identity, owner.id);
+  requireSmokeEvidence(receipts.length <= 1, "Duplicated Core App result: " + label);
+  const receipt = receipts[0]?.details;
+  if (!receipt) return null;
+  requireSmokeEvidence(
+    receipt.status === "completed" && receipt.agentLabel === label,
+    "Unexpected Core App result: " + label,
+  );
+  const settlement = entries.filter(
+    (entry) =>
+      entry.customType === "pi_herdsman_core_a3_settled" &&
+      entry.data?.runId === receipt.runId &&
+      entry.data?.requestId === receipt.requestId &&
+      entry.data?.address === receipt.paneId,
+  );
+  if (!settlement.length) return null;
+  const session = await exactIsolatedSession(ctx, receipt.piSessionId);
+  const childEntries = session && sessionEntries(session.contents);
+  requireSmokeEvidence(
+    settlement.length === 1 &&
+      session?.path === receipt.piSessionFile &&
+      entries.filter(
+        (entry) =>
+          entry.customType === "pi-herdsman-agent-accepted-assignment" &&
+          entry.data?.owner_session_id === owner.id &&
+          entry.data?.session_id === receipt.piSessionId &&
+          entry.data?.session_path === session.path &&
+          entry.data?.request_id === receipt.requestId &&
+          entry.data?.agent === label &&
+          entry.data?.definition === receipt.agentDefinition,
+      ).length === 1,
+    "Core child assignment did not correlate to the verified settlement: " + label,
+  );
+  requireSmokeEvidence(
+    typeof receipt.paneId === "string" && /^t[0-9a-z]+$/.test(receipt.paneId),
+    "Invalid Core settlement address",
+  );
+  const terminal = await relay((call) => call("terminal.get", { terminal: receipt.paneId }));
+  const sessionArg = terminal.argv?.indexOf("--session") ?? -1;
+  requireSmokeEvidence(
+    terminal.address === receipt.paneId &&
+      terminal.state === "finished" &&
+      terminal.exit_code === 0 &&
+      terminal.signal === null &&
+      terminal.cwd === childEntries[0]?.cwd &&
+      Number.isSafeInteger(terminal.created_ms) &&
+      Number.isSafeInteger(terminal.finished_ms) &&
+      terminal.created_ms < terminal.finished_ms &&
+      sessionArg >= 0 &&
+      terminal.argv[sessionArg + 1] === session.path,
+    "Core child native exit evidence did not match the settled assignment: " + label,
+  );
+  return {
+    label,
+    address: terminal.address,
+    sessionId: session.id,
+    ownerId: owner.id,
+    requestId: receipt.requestId,
+    runId: receipt.runId,
+    createdMs: terminal.created_ms,
+    finishedMs: terminal.finished_ms,
+  };
+}
+
+async function runCoreAppSmoke(args) {
+  const ctx = { scenario: args.scenario, simulated: args.simulated };
+  const timing = { timeoutMs: 90_000, stallMs: 60_000 };
+  let provider;
+  let coreServer;
+  let phase = "setup";
+  markStage(ctx, "core-app-preflight");
+  try {
+    const model = await selectSmokeModel(args);
+    if (!args.simulated)
+      throw new Error(
+        "Core live smoke refused: managed Pi has no verified read-only access to the configured model credentials",
+      );
+    const { core, pi, home } = await coreAppExecutables();
+    const paths = (ctx.paths = await createIsolation());
+    const cwd = join(paths.root, "work");
+    const agents = join(paths.piAgent, "agents");
+    await Promise.all([mkdir(cwd), mkdir(agents)]);
+    const leadModel = model + "-lead";
+    const agentModel = model + "-agent";
+    const label = "smoke-core-app-agent";
+    const parentModel = model + "-parent";
+    provider = await startCoreAppProvider(
+      [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
+    );
+    await writeFile(
+      join(paths.piAgent, "models.json"),
+      JSON.stringify({ providers: { "smoke-faux": provider.config } }),
+      { flag: "wx" },
+    );
+    await writeFile(
+      join(agents, label + ".md"),
+      "---\nname: " +
+        label +
+        "\ndescription: Isolated deterministic smoke leaf\nmodel: " +
+        agentModel +
+        "\ntools: []\nagents: []\nnoExtensions: true\n---\n",
+      { flag: "wx" },
+    );
+    await writeFile(
+      join(agents, "smoke-core-app-parent.md"),
+      "---\nname: smoke-core-app-parent\ndescription: Isolated deterministic smoke parent\nmodel: " +
+        parentModel +
+        "\nnoTools: true\ntools: [+agent]\nagents: [" +
+        label +
+        "]\nnoExtensions: true\n---\n",
+      { flag: "wx" },
+    );
+    const revision = (await run("git", ["rev-parse", "HEAD"], { cwd: repoRoot })).stdout.trim();
+    await writeFile(join(paths.root, "revision"), revision + "\n", { flag: "wx" });
+    coreServer = await startCoreAppServer(paths, core, home);
+    await waitForEvidence(ctx, "core-app-server", coreServer.ready, {
+      timeoutMs: 10_000,
+      stallMs: 10_000,
+    });
+    // These build-only indicators select the ordinary immutable Core artifact. They grant no Pi authority.
+    await run("npm", ["run", "build"], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        HERDR_ENV: "",
+        HC_TERMINAL_ID: "smoke-build",
+        HC_TERMINAL_SOCKET: coreServer.endpoint,
+      },
+    });
+    const extension = await realpath(join(repoRoot, "dist", "index.js"));
+    requireSmokeEvidence(
+      isSessionDescendant(join(repoRoot, ".core-build"), extension),
+      "Core smoke needs the ordinary immutable build",
+    );
+    const helper = join(dirname(extension), "core-a3-observer-macos");
+    const relay = await coreAppRelay(helper, core, coreServer);
+    const rootId = randomUUID();
+    const launch = {
+      name: "smoke-lead",
+      cwd,
+      argv: [
+        pi,
+        "--agent-dir",
+        paths.piAgent,
+        "--session-dir",
+        paths.piSessions,
+        "--session-id",
+        rootId,
+        "--no-extensions",
+        "--extension",
+        extension,
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--model",
+        leadModel + ":off",
+        "--no-tools",
+        "--tools",
+        "+delegate_agent",
+      ],
+      no_parent: true,
+      no_notify: true,
+      keep: false,
+      rm: false,
+      wait: false,
+      env: { PI_OFFLINE: "1", LANG: "en_US.UTF-8" },
+    };
+    markStage(ctx, "core-app-lead-dispatch");
+    const target = await relay(async (call) => {
+      const terminal = await call("terminal.run", launch);
+      verifyCoreAppLead(terminal, launch, undefined, false);
+      return { address: terminal.address, pid: terminal.pid, created_ms: terminal.created_ms };
+    });
+    await writeFile(join(paths.root, "lead.json"), JSON.stringify({ ...target, rootId }), {
+      flag: "wx",
+    });
+    const terminal = { terminal: target.address };
+    const ready = async (call) =>
+      verifyCoreAppLead(await call("terminal.get", terminal), launch, target);
+    await waitForEvidence(
+      ctx,
+      "core-app-admission",
+      () =>
+        relay(async (call) => {
+          if (!(await ready(call))) return { done: false };
+          const screen = await call("terminal.read", { ...terminal, lines: 30 });
+          return { done: screen.text.includes("Core ordinary Flexible Lead binding verified.") };
+        }),
+      { timeoutMs: 20_000, stallMs: 20_000 },
+    );
+    const send = async (prompt) =>
+      relay(async (call) => {
+        requireSmokeEvidence(await ready(call), "Lead identity changed before input");
+        const result = await call("terminal.send", { ...terminal, text: prompt });
+        requireSmokeEvidence(
+          Number.isSafeInteger(result?.turn) && result.turn >= 0,
+          "Core input dispatch receipt invalid; refusing to retry",
+        );
+      });
+    phase = "scenario";
+    const finished = [];
+    for (const scenario of coreAppCases) {
+      markStage(ctx, "core-app-prompt-dispatch");
+      await send(scenario.prompt);
+      await waitForEvidence(
+        ctx,
+        "core-app-" + scenario.prompt.split(" ").at(-1),
+        async () => {
+          provider.verify();
+          const session = await exactIsolatedSession(ctx, rootId);
+          if (!session) return { done: false };
+          requireSmokeEvidence(
+            sessionEntries(session.contents)[0]?.cwd === cwd,
+            "Lead session cwd mismatch",
+          );
+          const children = await Promise.all(
+            scenario.labels.map((label) => coreAppChildEvidence(ctx, relay, session, label)),
+          );
+          const ready =
+            children.every(Boolean) &&
+            !!assistantResultForSession(session, scenario.prompt, "CORE_APP_LEAD_COMPLETED");
+          if (!ready)
+            return {
+              done: false,
+              progress: {
+                bytes: session.contents.length,
+                children: children.filter(Boolean).length,
+              },
+            };
+          if (scenario.parallel) {
+            const [a, b] = children;
+            requireSmokeEvidence(
+              Math.max(a.createdMs, b.createdMs) < Math.min(a.finishedMs, b.finishedMs),
+              "Parallel native executions did not overlap",
+            );
+          }
+          if (scenario.nested) {
+            const [parent] = children;
+            const parentSession = await exactIsolatedSession(ctx, parent.sessionId);
+            const leaf = await coreAppChildEvidence(
+              ctx,
+              relay,
+              parentSession,
+              "smoke-core-app-leaf",
+            );
+            requireSmokeEvidence(
+              leaf && leaf.finishedMs <= parent.finishedMs,
+              "Nested leaf did not settle to its parent before parent exit",
+            );
+            requireSmokeEvidence(
+              !sessionEntries(session.contents).some(
+                (entry) =>
+                  entry.customType === "pi-herdsman-agent-result" &&
+                  entry.details?.requestId === leaf.requestId,
+              ),
+              "Nested leaf result leaked to the root",
+            );
+            children.push(leaf);
+          }
+          finished.push(...children);
+          return { done: true };
+        },
+        timing,
+      );
+    }
+    for (const field of ["sessionId", "requestId", "runId", "address"])
+      requireSmokeEvidence(
+        new Set(finished.map((item) => item[field])).size === 6,
+        "Core smoke child identity was reused: " + field,
+      );
+    requireSmokeEvidence(
+      provider.requests.size === 3,
+      "Missing real Pi provider requests for all simulated roles",
+    );
+    const provenance = {
+      revision,
+      pi: "1.8.0",
+      core: "0.1.23",
+      rootId,
+      rootTerminal: target.address,
+      children: finished,
+      requests: Object.fromEntries(provider.requests),
+    };
+    await writeFile(join(paths.root, "scenario.json"), JSON.stringify(provenance, null, 2) + "\n", {
+      flag: "wx",
+    });
+    phase = "cleanup";
+    markStage(ctx, "core-app-lead-quit");
+    await send("/quit");
+    await waitForEvidence(
+      ctx,
+      "core-app-lead-exit",
+      () =>
+        relay(async (call) => {
+          const current = await call("terminal.get", terminal);
+          verifyCoreAppLead(current, launch, target, false);
+          if (current.state !== "finished") return { done: false };
+          requireSmokeEvidence(
+            current.exit_code === 0 && current.signal === null,
+            "Isolated Lead did not exit naturally",
+          );
+          return { done: true };
+        }),
+      { timeoutMs: 15000, stallMs: 15000 },
+    );
+    markStage(ctx, "core-app-server-stop");
+    await relay((call) => call("server.stop"));
+    await waitForEvidence(
+      ctx,
+      "core-app-server-exit",
+      async () => ({ done: coreServer.child.exitCode === 0 }),
+      { timeoutMs: 10000, stallMs: 10000 },
+    );
+    await writeFile(
+      join(paths.root, "cleanup.json"),
+      JSON.stringify({ leadExitCode: 0, coreExitCode: 0 }) + "\n",
+      { flag: "wx" },
+    );
+    console.log(
+      "smoke core-app: PASS (simulated basic, repeated, parallel, nested; isolated native Core/Pi, not GUI acceptance)",
+    );
+  } catch (error) {
+    const outcome = phase === "cleanup" ? "CLEANUP_FAIL" : classifySmokeFailure(phase, error);
+    const diagnostic = "smoke core-app: " + outcome + "\n" + formatSmokeFailure(error, ctx.stage);
+    console.error(diagnostic);
+    process.exitCode = 1;
+    if (ctx.paths)
+      await writeFile(join(ctx.paths.root, "failure.txt"), diagnostic + "\n", { flag: "wx" }).catch(
+        reportFailureEvidenceWriteError,
+      );
+  } finally {
+    provider?.close();
+    // If dispatch or settlement was ambiguous, do not stop the terminal or its server.
+    coreServer?.child.unref();
+    if (ctx.paths) console.log("private Core smoke evidence retained at " + ctx.paths.root);
+  }
+}
+
 async function main() {
   const args = parseSmokeArgs(process.argv.slice(2));
+  if (args.scenario === "core-app") return runCoreAppSmoke(args);
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
   const scenario = args.scenario;
   let preflightEvidence;

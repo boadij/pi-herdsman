@@ -4,18 +4,61 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import install, { decide } from "./smoke-faux.mjs";
+import { coreAppCompletion, verifyCoreAppLead } from "./core-app-smoke.mjs";
 import { parseSmokeArgs } from "./smoke.mjs";
 
 const user = (content) => ({ role: "user", content });
 const lead = (...messages) => decide("core-app-lead", { messages });
 const agent = (...messages) => decide("core-app-agent", { messages });
 
-test("Core App is an explicit opt-in that refuses before smoke setup", () => {
+test("Core App is an explicit opt-in", () => {
   assert.equal(parseSmokeArgs([]).scenario, "core");
   assert.equal(parseSmokeArgs(["core", "--simulated"]).scenario, "core");
   for (const flags of [[], ["--simulated"]]) {
-    assert.throws(() => parseSmokeArgs(["core-app", ...flags]), /setup refused before launch/u);
+    assert.equal(parseSmokeArgs(["core-app", ...flags]).scenario, "core-app");
   }
+});
+
+test("Core App wire adapter preserves call IDs and fails closed on unknown tools", () => {
+  const model = "core-app-lead";
+  const request = { model, messages: [user("CORE_APP_SMOKE delegate")] };
+  assert.throws(() => coreAppCompletion(request, [model]), /unavailable tool/u);
+  const tools = [{ function: { name: "delegate_agent" } }];
+  const { delta, finish } = coreAppCompletion({ ...request, tools }, [model]);
+  const [call] = delta.tool_calls;
+  assert.equal(finish, "tool_calls");
+  assert.equal(call.function.name, "delegate_agent");
+  assert.equal(JSON.parse(call.function.arguments).label, "smoke-core-app-agent");
+  request.messages.push(delta, { role: "tool", content: "accepted", tool_call_id: call.id });
+  assert.equal(coreAppCompletion(request, [model]).finish, "stop");
+  request.messages.at(-1).tool_call_id = "other";
+  assert.throws(() => coreAppCompletion(request, [model]), /Uncorrelated tool result/u);
+});
+
+test("Core App lead verification refuses a changed terminal generation", () => {
+  const launch = { name: "smoke-lead", cwd: "/isolated", argv: ["/pi"] };
+  const target = { address: "t1", pid: 10, created_ms: 20 };
+  const terminal = {
+    ...launch,
+    ...target,
+    parent: null,
+    rm: false,
+    state: "live",
+    foreground: { pid: 10, cwd: launch.cwd },
+  };
+  assert.equal(verifyCoreAppLead(terminal, launch, target), true);
+  assert.throws(
+    () => verifyCoreAppLead({ ...terminal, created_ms: 21 }, launch, target),
+    /identity not proven/u,
+  );
+  assert.equal(
+    verifyCoreAppLead(
+      { ...terminal, foreground: { ...terminal.foreground, pid: 11 } },
+      launch,
+      target,
+    ),
+    false,
+  );
 });
 
 test("Core App script delegates once, waits, and requires a correlated result", () => {

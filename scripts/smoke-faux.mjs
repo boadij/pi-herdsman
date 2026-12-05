@@ -852,38 +852,88 @@ function agentCrashRecoveryDecision(model, context) {
   throw new Error(`Unexpected recovery model: ${model}`);
 }
 
-export function decide(model, context) {
-  const messages = context.messages;
-  const prompt = text(lastUser(messages));
-  if (model === "core-app-lead" || model === "core-app-agent") {
-    const task = "CORE_APP_SMOKE: Return exactly CORE_APP_AGENT_COMPLETED.";
-    if (model === "core-app-agent") {
-      if (prompt !== task) throw new Error("Core App Agent did not receive the exact smoke task");
-      return fauxAssistantMessage("CORE_APP_AGENT_COMPLETED");
-    }
-    const label = "smoke-core-app-agent";
-    const delegated = correlatedCall(messages, "delegate_agent", label);
-    if (delegated?.result.details?.ok === false) throw new Error("Core App delegation refused");
-    const handoff = deliveredAgentResult(messages, "delegate_agent", label);
-    if (handoff) {
-      if (!semanticResultRef(handoff) || !/^CORE_APP_AGENT_COMPLETED$/mu.test(handoff))
-        throw new Error("Core App Lead did not receive the expected Agent result");
-      return fauxAssistantMessage("CORE_APP_LEAD_COMPLETED");
-    }
-    if (delegated) return waitForResult("Waiting for the single Core App Agent result.");
+export const coreAppCases = [
+  { prompt: "CORE_APP_SMOKE delegate", labels: ["smoke-core-app-agent"] },
+  { prompt: "CORE_APP_SMOKE repeat", labels: ["smoke-core-app-repeat"] },
+  {
+    prompt: "CORE_APP_SMOKE parallel",
+    labels: ["smoke-core-app-left", "smoke-core-app-right"],
+    parallel: true,
+  },
+  { prompt: "CORE_APP_SMOKE nested", labels: ["smoke-core-app-parent"], nested: true },
+];
+export const coreAppLeafTask = "CORE_APP_SMOKE: Return exactly CORE_APP_AGENT_COMPLETED.";
+export const coreAppParallelTask =
+  "CORE_APP_SMOKE parallel: Return exactly CORE_APP_AGENT_COMPLETED.";
+const coreAppParentTask = "CORE_APP_SMOKE: Delegate the nested leaf and wait for its result.";
+
+function coreAppDecision(model, messages, prompt) {
+  if (model === "core-app-agent") {
+    const nestedTask =
+      prompt.startsWith(
+        "Task:\n" +
+          coreAppLeafTask +
+          "\n\nThe owner work assignment supplied as evidence is context only;",
+      ) && prompt.includes("\n" + coreAppParentTask + "\n</file>");
+    if (![coreAppLeafTask, coreAppParallelTask].includes(prompt) && !nestedTask)
+      throw new Error("Core App Agent did not receive the exact smoke task");
+    return fauxAssistantMessage("CORE_APP_AGENT_COMPLETED");
+  }
+  const parent = model === "core-app-parent";
+  const start = messages.findLastIndex(
+    (message) =>
+      message.role === "user" &&
+      (parent
+        ? text(message) === coreAppParentTask
+        : coreAppCases.some((item) => item.prompt === text(message))),
+  );
+  if (start < 0) throw new Error("Unexpected Core App Lead prompt");
+  const turn = messages.slice(start);
+  const { labels, nested, parallel } = parent
+    ? { labels: ["smoke-core-app-leaf"] }
+    : coreAppCases.find((item) => item.prompt === text(turn[0]));
+  let done = true;
+  for (const label of labels) {
+    const delegated = correlatedCall(turn, "delegate_agent", label);
     if (
-      messages.some(
+      delegated?.result.details?.ok === false ||
+      text(delegated?.result).startsWith("Agent delegate failed.")
+    )
+      throw new Error("Core App delegation refused");
+    const handoff = deliveredAgentResult(turn, "delegate_agent", label);
+    if (handoff && (!semanticResultRef(handoff) || !/^CORE_APP_AGENT_COMPLETED$/mu.test(handoff)))
+      throw new Error("Core App Lead did not receive the expected Agent result");
+    done &&= !!handoff;
+    if (delegated) continue;
+    if (
+      turn.some(
         (message) =>
           message.role === "assistant" &&
           message.content?.some(
-            (part) => part.type === "toolCall" && part.name === "delegate_agent",
+            (part) =>
+              part.type === "toolCall" &&
+              part.name === "delegate_agent" &&
+              part.arguments?.label === label,
           ),
       )
     )
       throw new Error("Uncorrelated Core App delegation; refusing to retry");
-    if (prompt !== "CORE_APP_SMOKE delegate") throw new Error("Unexpected Core App Lead prompt");
-    return call("delegate_agent", { definition: label, label, task });
+    return call("delegate_agent", {
+      definition: nested ? "smoke-core-app-parent" : "smoke-core-app-agent",
+      label,
+      task: nested ? coreAppParentTask : parallel ? coreAppParallelTask : coreAppLeafTask,
+    });
   }
+  return done
+    ? fauxAssistantMessage(parent ? "CORE_APP_AGENT_COMPLETED" : "CORE_APP_LEAD_COMPLETED")
+    : waitForResult("Waiting for the Core App Agent result.");
+}
+
+export function decide(model, context) {
+  const messages = context.messages;
+  const prompt = text(lastUser(messages));
+  if (["core-app-lead", "core-app-agent", "core-app-parent"].includes(model))
+    return coreAppDecision(model, messages, prompt);
   if (
     model === "chief-manager" &&
     typeof context.sessionId === "string" &&
