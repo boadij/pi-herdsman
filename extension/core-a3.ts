@@ -829,13 +829,7 @@ export async function launchCoreA3(
     verifyOrdinaryContext(ordinary, authority.ctx);
   }
   const config = settings(owner);
-  if (config.normal) {
-    check(authority?.ctx.isProjectTrusted(), "trusted launch authority required");
-    check(
-      !args.some((arg, index) => arg === "--extension" && args[index + 1] !== "builtin:codemode"),
-      "additional extensions are unsupported in the normal Core profile",
-    );
-  }
+  if (config.normal) check(authority?.ctx.isProjectTrusted(), "trusted launch authority required");
   const home = process.env.HOME;
   check(home && isAbsolute(home), "missing absolute owner HOME");
   check(
@@ -862,6 +856,7 @@ export async function launchCoreA3(
     "--extension",
     extension,
     "--no-mcp",
+    // Pi still loads explicit extensions from the prepared definition args.
     ...(config.normal && !args.includes("--no-extensions") ? ["--no-extensions"] : []),
     ...args,
   ];

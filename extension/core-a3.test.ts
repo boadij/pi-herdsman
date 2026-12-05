@@ -186,7 +186,7 @@ test(
     const ctx = {
       cwd,
       sessionManager,
-      isProjectTrusted: () => true,
+      isProjectTrusted: () => projectTrusted,
     } as unknown as ExtensionContext;
     const terminal = {
       address: "t1",
@@ -208,6 +208,15 @@ test(
     let writes = 0;
     let loseLaunchReply = false;
     let normalLaunch = false;
+    let projectTrusted = true;
+    const explicitExtensions = [
+      "--extension",
+      "builtin:codemode",
+      "--extension",
+      "/local/inspector",
+      "--extension",
+      "npm:example-provider",
+    ];
     let authorized = false;
     let launched: typeof terminal | undefined;
     const rpc = createServer((socket) => {
@@ -266,8 +275,9 @@ test(
                 JSON.parse(request.params.env.PI_HERDSMAN_CORE_A3_RESERVATION).owner.process.argv,
                 [],
               );
-              assert.ok(request.params.argv.includes("--no-extensions"));
-              assert.deepEqual(request.params.argv.slice(-4), [
+              assert.deepEqual(request.params.argv.slice(-11), [
+                "--no-extensions",
+                ...explicitExtensions,
                 "--provider",
                 "profile-provider",
                 "--model",
@@ -379,11 +389,18 @@ test(
               reserved,
               "run",
               "/extension",
-              ["--provider", "profile-provider", "--model", "profile-model"],
+              [...explicitExtensions, "--provider", "profile-provider", "--model", "profile-model"],
               [],
               undefined,
               { ctx, cwd, dispatchIfAuthorized },
             );
+          projectTrusted = false;
+          await assert.rejects(
+            launch(() => assert.fail("untrusted launch reached dispatch authorization")),
+            /admitted Pi session or native environment changed/,
+          );
+          projectTrusted = true;
+          assert.equal(writes, 0);
           await assert.rejects(
             launch(() => {
               throw new Error("authority changed");
@@ -415,7 +432,13 @@ test(
             cwd,
             extensionPath: "/extension",
             build,
-            agentArgs: ["--provider", "profile-provider", "--model", "profile-model"],
+            agentArgs: [
+              ...explicitExtensions,
+              "--provider",
+              "profile-provider",
+              "--model",
+              "profile-model",
+            ],
             env: [],
             session: reserved,
             assertAuthorized() {
@@ -456,6 +479,12 @@ test(
               }),
             /mismatched managed startup/,
           );
+          const childArgv = launchedExecution!.argv;
+          launchedExecution!.argv = childArgv.map((arg) =>
+            arg === "npm:example-provider" ? "npm:other-provider" : arg,
+          );
+          await assert.rejects(childExecution.verifyLive(), /argv.*cwd mismatch/);
+          launchedExecution!.argv = childArgv;
           await childExecution.verifyLive();
           assert.equal(await childExecution.settled(), false);
           launchedUid++;
