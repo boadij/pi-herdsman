@@ -132,7 +132,7 @@ import {
   acquireCoordinatorAdmission,
   coordinatorAdmissionClaimIsCurrent,
   ProcessLockOccupiedError,
-  readProcessLockStatus,
+  readOptionalProcessLockStatus,
   readManagerLockStatus,
   type ProcessLockClaim,
 } from "./lock.ts";
@@ -11493,7 +11493,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    return readProcessLockStatus(path);
+    return readOptionalProcessLockStatus(path);
   };
   const preflightManager = (scope: PreparedManager["scope"]): void => {
     const runtime = host.supervisionRuntime();

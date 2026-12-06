@@ -1273,11 +1273,13 @@ test("stale recovery cannot remove a replacement owner", () => {
     replacement?.release();
   }
 });
-test("empty startup claim directories fail closed", () => {
+test("empty startup claim directories are recovered as retired generations", () => {
   const path = mkdtempSync(join(tmpdir(), "pi-herdsman-mailbox-test-"));
   resetAgentMailbox(path);
   mkdirSync(join(path, ".starting"));
-  assert.throws(() => claimAgentMailbox(path), /Unable to verify/);
+  const release = claimAgentMailbox(path);
+  assert.throws(() => claimAgentMailbox(path), MailboxClaimOccupiedError);
+  release();
 });
 test("mailbox cleanup preserves the owning startup claim until release", () => {
   const path = mkdtempSync(join(tmpdir(), "pi-herdsman-mailbox-test-"));
