@@ -11,6 +11,7 @@
         "@earendil-works/pi-coding-agent",
         "@earendil-works/pi-tui"
       ],
+      "matchDepTypes": ["peerDependencies"],
       "enabled": false
     },
     {
@@ -21,7 +22,74 @@
     {
       "matchManagers": ["npm"],
       "matchUpdateTypes": ["minor", "patch"],
-      "groupName": "npm non-major updates"
+      "groupName": "npm non-major updates",
+      "matchPackageNames": [
+        "!@earendil-works/pi-ai",
+        "!@earendil-works/pi-coding-agent",
+        "!@earendil-works/pi-tui"
+      ]
+    },
+    {
+      "matchManagers": ["npm", "custom.regex"],
+      "matchPackageNames": [
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "@earendil-works/pi-tui"
+      ],
+      "matchDepTypes": ["devDependencies", "runtime"],
+      "groupName": "Pi runtime and SDK",
+      "groupSlug": "pi-runtime",
+      "separateMajorMinor": false,
+      "ignoreUnstable": true,
+      "automerge": false
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDepNames": ["herdrdev/herdr"],
+      "ignoreUnstable": true,
+      "automerge": false,
+      "prBodyNotes": [
+        "This proposal changes the Herdr version only. Update all four SHA-256 pins from the corresponding named release assets on a maintainer-owned adoption branch before merging. CI verifies the complete set."
+      ]
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDepTypes": ["bundledExtensions"],
+      "ignoreUnstable": true,
+      "automerge": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^package\\.json$/"],
+      "matchStrings": [
+        "\"runtime\"\\s*:\\s*\\{\\s*\"pi\"\\s*:\\s*\"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "depNameTemplate": "Pi runtime",
+      "packageNameTemplate": "@earendil-works/pi-coding-agent",
+      "datasourceTemplate": "npm",
+      "depTypeTemplate": "runtime"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^package\\.json$/"],
+      "matchStrings": [
+        "\"herdr\"\\s*:\\s*\\{\\s*\"version\"\\s*:\\s*\"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "depNameTemplate": "herdrdev/herdr",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^docker\\/bundled-extensions\\.cjs$/"],
+      "matchStrings": [
+        "name:\\s*\"(?<depName>[^\"\\s]+)\"\\s*,\\s*version:\\s*\"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "datasourceTemplate": "npm",
+      "depTypeTemplate": "bundledExtensions"
     }
   ]
 }

@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const optionalPackages = [
-  { name: "pi-web-access", version: "0.47.0", extension: "./dist", file: "dist/index.js" },
+  { name: "pi-web-access", version: "0.48.0", extension: "./dist", file: "dist/index.js" },
   {
     name: "pi-file",
     version: "0.1.2",
@@ -14,7 +14,7 @@ const optionalPackages = [
   },
   {
     name: "pi-bots",
-    version: "0.3.0",
+    version: "0.6.1",
     extension: "./extensions/index.ts",
     file: "extensions/index.ts",
   },

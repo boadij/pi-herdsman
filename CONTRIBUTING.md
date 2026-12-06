@@ -85,6 +85,21 @@ docs: clarify container setup
 test: cover interrupted delegation
 ```
 
+### Runtime dependency updates
+
+Renovate proposes separate updates for Pi, Herdr, and each container-bundled
+extension. Keep the three Pi SDK development pins, published runtime baseline,
+and lockfile aligned; the installer tests enforce this invariant.
+
+Herdr proposals update the version only. On a maintainer-owned adoption branch,
+update all four SHA-256 pins using the corresponding named release assets from
+`gh api repos/herdrdev/herdr/releases/tags/v<VERSION>`. CI verifies the entire
+checksum set; binary download verification remains mandatory.
+
+Review upstream changes and run relevant compatibility acceptance before
+merging runtime updates. Keep the Node minimum support policy deliberate and
+leave peer dependency ranges unchanged. Do not merge a partially updated runtime.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages.
