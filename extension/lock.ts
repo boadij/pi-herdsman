@@ -69,11 +69,11 @@ export function coordinatorAdmissionClaimIsCurrent(
   agentDir?: string,
   socket?: string,
 ): boolean {
-  const current = readProcessLockStatus(
+  const current = readOptionalProcessLockStatus(
     coordinatorAdmissionLockPath(agentDir, socket),
     "Coordinator admission",
   );
-  return current.live && current.claim.pid === claim.pid && current.claim.id === claim.id;
+  return !!current?.live && current.claim.pid === claim.pid && current.claim.id === claim.id;
 }
 
 export function claimAssignmentLock(mailbox: string): () => void {
@@ -123,6 +123,8 @@ type LockOwner = ProcessLockClaim & {
 
 type ProcessLockOptions = {
   afterStaleOwnerRemoved?: () => void;
+  /** Test seam: runs after the stale owner entry is unlinked, before the empty directory is removed. */
+  afterStaleOwnerRetired?: () => void;
   name?: string;
   occupiedMessage?: string;
   verifyIntegrity?: boolean;
@@ -250,8 +252,21 @@ function lockOwnerEntry(
   path: string,
   verifyIntegrity: boolean,
 ): { owner: string; metadata: string[] } {
+  return observeLockOwner(path, verifyIntegrity, false)!;
+}
+
+/**
+ * Observe the single owner entry. With allowEmpty, an integrity-valid empty
+ * directory (a retired generation awaiting removal) yields undefined.
+ */
+function observeLockOwner(
+  path: string,
+  verifyIntegrity: boolean,
+  allowEmpty: boolean,
+): { owner: string; metadata: string[] } | undefined {
   if (verifyIntegrity) assertProcessLockIntegrity(path, true);
   const entries = fs.readdirSync(path, { withFileTypes: true });
+  if (allowEmpty && entries.length === 0) return undefined;
   const owners = entries.filter((entry) => !isIncidentalMetadata(entry));
   if (owners.length !== 1 || !owners[0]!.isFile()) throw new Error("Invalid process lock owner");
   return {
@@ -300,59 +315,6 @@ function publishClaim(parent: string, claimDir: string, owner: string, payload: 
   }
 }
 
-function quarantinesOf(claimDir: string): string[] {
-  const prefix = `.${basename(claimDir)}.`;
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(dirname(claimDir));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  return entries
-    .filter((entry) => entry.startsWith(prefix) && entry.endsWith(".stale"))
-    .map((entry) => join(dirname(claimDir), entry));
-}
-
-function displacedLiveClaimExists(claimDir: string, verifyIntegrity: boolean): boolean {
-  for (const quarantine of quarantinesOf(claimDir)) {
-    try {
-      // A quarantine already emptied by a concurrent cleanup holds no claim.
-      const entries = fs.readdirSync(quarantine, { withFileTypes: true });
-      if (entries.every(isIncidentalMetadata)) continue;
-      const { owner } = lockOwnerEntry(quarantine, verifyIntegrity);
-      if (processOwnerExists(readProcessLockOwner(quarantine, owner, verifyIntegrity))) return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-  }
-  return false;
-}
-
-/** Remove this exact claim from a quarantine; never touches another claim. */
-function clearDisplacedClaim(
-  claimDir: string,
-  ownerPath: string,
-  claim: ProcessLockClaim,
-  verifyIntegrity: boolean,
-): void {
-  for (const quarantine of quarantinesOf(claimDir)) {
-    try {
-      const { owner, metadata } = lockOwnerEntry(quarantine, verifyIntegrity);
-      if (owner !== basename(ownerPath)) continue;
-      const found = readProcessLockOwner(quarantine, owner, verifyIntegrity);
-      if (found.pid !== claim.pid || found.id !== claim.id) continue;
-      unlinkMetadata(quarantine, metadata);
-      fs.unlinkSync(join(quarantine, owner));
-      fs.rmdirSync(quarantine);
-      return;
-    } catch {
-      // Not this lease's quarantine, or already cleaned concurrently.
-    }
-  }
-}
-
 export function readLiveProcessLock(path: string, name = "process lock"): ProcessLockClaim {
   const { claim, live } = readProcessLockStatus(path, name);
   if (!live) throw new Error(`Unable to verify ${name}`);
@@ -379,10 +341,29 @@ export function readProcessLockStatus(
   }
 }
 
+/**
+ * Observe an optional lock. An absent or integrity-valid empty directory holds
+ * no owner (an empty directory is a retired generation, see acquireProcessLock)
+ * and yields undefined; any other unverifiable state still throws.
+ */
+export function readOptionalProcessLockStatus(
+  path: string,
+  name = "process lock",
+  verifyIntegrity = false,
+): { claim: ProcessLockClaim; live: boolean } | undefined {
+  if (!fs.lstatSync(path, { throwIfNoEntry: false })) return undefined;
+  try {
+    if (!observeLockOwner(path, verifyIntegrity, true)) return undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`Unable to verify ${name}`, { cause: error });
+  }
+  return readProcessLockStatus(path, name, verifyIntegrity);
+}
+
 /** Observe an optional lock beneath an already validated Manager authority path. */
 export function readManagerLockStatus(path: string, name = "Manager supervision lease") {
-  if (!fs.lstatSync(path, { throwIfNoEntry: false })) return undefined;
-  return readProcessLockStatus(path, name, true);
+  return readOptionalProcessLockStatus(path, name, true);
 }
 
 export function acquireProcessLock(
@@ -405,10 +386,16 @@ export function acquireProcessLock(
   const owner = `${claim.pid}-${claim.id}`;
   const payload = JSON.stringify(lockOwner);
   const ownerPath = join(claimDir, owner);
+  const lease: ProcessLockLease = {
+    claim,
+    release: () => releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity),
+  };
 
-  // An empty canonical directory is ambiguous and must not be replaced.
+  // Any other unreadable, unsafe, or multi-owner state is ambiguous and must
+  // not be replaced. An integrity-valid empty directory is a retired generation
+  // and is replaceable; the integrity check runs here, before any publication.
   try {
-    lockOwnerEntry(claimDir, verifyIntegrity);
+    observeLockOwner(claimDir, verifyIntegrity, true);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
       throw new Error(verifyMessage, { cause: error });
@@ -421,14 +408,21 @@ export function acquireProcessLock(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM") throw error;
-    let observedOwner: string;
+    let observation: ReturnType<typeof observeLockOwner>;
     try {
-      ({ owner: observedOwner } = lockOwnerEntry(claimDir, verifyIntegrity));
+      observation = observeLockOwner(claimDir, verifyIntegrity, true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         throw new ProcessLockOccupiedError(occupiedMessage);
       throw new Error(verifyMessage, { cause: error });
     }
+    if (!observation) {
+      // Retired generation: only an empty directory is removed, never a claim.
+      removeEmptyClaimDir(claimDir);
+      publishAfterRecovery(parent, claimDir, owner, payload, occupiedMessage);
+      return lease;
+    }
+    const { owner: observedOwner, metadata } = observation;
     let staleOwner: LockOwner;
     try {
       staleOwner = readProcessLockOwner(claimDir, observedOwner, verifyIntegrity);
@@ -436,8 +430,12 @@ export function acquireProcessLock(
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         let currentOwner: string;
         try {
-          ({ owner: currentOwner } = lockOwnerEntry(claimDir, verifyIntegrity));
+          const current = observeLockOwner(claimDir, verifyIntegrity, true);
+          // Retired by a concurrent recovery; that is contention.
+          if (!current) throw new ProcessLockOccupiedError(occupiedMessage);
+          currentOwner = current.owner;
         } catch (checkError) {
+          if (checkError instanceof ProcessLockOccupiedError) throw checkError;
           if ((checkError as NodeJS.ErrnoException).code === "ENOENT")
             throw new ProcessLockOccupiedError(occupiedMessage);
           throw new Error(verifyMessage, { cause: checkError });
@@ -461,94 +459,68 @@ export function acquireProcessLock(
       if (error instanceof ProcessLockOccupiedError) throw error;
       throw new Error(verifyMessage, { cause: error });
     }
-    // Move the complete, verified stale claim out of the canonical name in one
-    // operation. Never unlink the owner while leaving an empty canonical
-    // directory behind.
-    const quarantine = join(parent, `.${basename(claimDir)}.${randomUUID()}.stale`);
+    // Retire exactly the verified generation. Its owner entry name is unique
+    // to that generation, so this cannot remove a replacement; a replaced or
+    // already retired generation is contention. The directory is never moved.
     try {
-      const { owner: currentOwner } = lockOwnerEntry(claimDir, verifyIntegrity);
-      if (currentOwner !== observedOwner) throw new ProcessLockOccupiedError(occupiedMessage);
-      const currentClaim = readProcessLockOwner(claimDir, observedOwner, verifyIntegrity);
-      if (JSON.stringify(currentClaim) !== JSON.stringify(staleOwner))
-        throw new ProcessLockOccupiedError(occupiedMessage);
-    } catch (error) {
-      if (error instanceof ProcessLockOccupiedError) throw error;
-      // The claim was retired after it was observed; that is contention.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT")
-        throw new ProcessLockOccupiedError(occupiedMessage);
-      throw new Error(verifyMessage, { cause: error });
-    }
-    try {
-      fs.renameSync(claimDir, quarantine);
+      unlinkMetadata(claimDir, metadata);
+      fs.unlinkSync(join(claimDir, observedOwner));
     } catch (removeError) {
-      const code = (removeError as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST")
+      if ((removeError as NodeJS.ErrnoException).code === "ENOENT")
         throw new ProcessLockOccupiedError(occupiedMessage);
       throw new Error(recoverMessage, { cause: removeError });
     }
-
-    // A concurrent claimant may have won the canonical name while it was
-    // absent. Never clean up a quarantined directory unless it is still the
-    // exact stale claim that was verified above.
-    let quarantinedOwner: string;
-    let metadata: string[];
+    // The empty directory left here is a recoverable tombstone.
+    options.afterStaleOwnerRetired?.();
     try {
-      ({ owner: quarantinedOwner, metadata } = lockOwnerEntry(quarantine, verifyIntegrity));
-    } catch (error) {
-      throw new Error(recoverMessage, { cause: error });
-    }
-    // A live claimant may have replaced the stale claim between the check and
-    // the move. Put it back so its lock is not lost; if the canonical name was
-    // already retaken, the quarantined claim stays aside for inspection.
-    const restoreQuarantine = (): never => {
-      try {
-        fs.renameSync(quarantine, claimDir);
-      } catch {
-        // Canonical name was retaken; leave the quarantined claim untouched.
-      }
-      throw new ProcessLockOccupiedError(occupiedMessage);
-    };
-    if (quarantinedOwner !== observedOwner) restoreQuarantine();
-    try {
-      const quarantinedClaim = readProcessLockOwner(quarantine, observedOwner, verifyIntegrity);
-      if (JSON.stringify(quarantinedClaim) !== JSON.stringify(staleOwner)) restoreQuarantine();
-    } catch (error) {
-      if (error instanceof ProcessLockOccupiedError) throw error;
-      throw new Error(verifyMessage, { cause: error });
-    }
-    options.afterStaleOwnerRemoved?.();
-    try {
-      unlinkMetadata(quarantine, metadata);
-      fs.unlinkSync(join(quarantine, observedOwner));
-      fs.rmdirSync(quarantine);
+      removeEmptyClaimDir(claimDir);
     } catch (cleanupError) {
       throw new Error(recoverMessage, { cause: cleanupError });
     }
-    try {
-      publishClaim(parent, claimDir, owner, payload);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM")
-        throw new ProcessLockOccupiedError(occupiedMessage);
-      throw error;
-    }
+    options.afterStaleOwnerRemoved?.();
+    publishAfterRecovery(parent, claimDir, owner, payload, occupiedMessage);
   }
-  const release = () => releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity);
-  // Stale recovery may have moved a live claim aside (see the restore above)
-  // and the canonical name may have been vacant meanwhile. While such a
-  // displaced claim is live it stays authoritative, so yield to it.
-  let displaced: boolean;
+  return lease;
+}
+
+/**
+ * Remove an empty claim directory. rmdir succeeds only on an empty directory,
+ * so a populated (live) generation is never affected. Failures that mean
+ * someone else changed or still uses the directory are left to the caller's
+ * conditional publication, which reports contention.
+ */
+function removeEmptyClaimDir(claimDir: string): void {
   try {
-    displaced = displacedLiveClaimExists(claimDir, verifyIntegrity);
+    fs.rmdirSync(claimDir);
   } catch (error) {
-    release();
-    throw new Error(verifyMessage, { cause: error });
+    const code = (error as NodeJS.ErrnoException).code;
+    if (
+      code !== "ENOENT" &&
+      code !== "ENOTEMPTY" &&
+      code !== "EEXIST" &&
+      code !== "EPERM" &&
+      code !== "EBUSY" &&
+      code !== "EACCES"
+    )
+      throw error;
   }
-  if (displaced) {
-    release();
-    throw new ProcessLockOccupiedError(occupiedMessage);
+}
+
+function publishAfterRecovery(
+  parent: string,
+  claimDir: string,
+  owner: string,
+  payload: string,
+  occupiedMessage: string,
+): void {
+  try {
+    publishClaim(parent, claimDir, owner, payload);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM")
+      throw new ProcessLockOccupiedError(occupiedMessage);
+    throw error;
   }
-  return { claim, release };
 }
 
 export function claimProcessLock(path: string, options: ProcessLockOptions = {}): () => void {
@@ -566,10 +538,7 @@ function releaseProcessLock(
   try {
     ({ owner } = lockOwnerEntry(claimDir, verifyIntegrity));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      clearDisplacedClaim(claimDir, ownerPath, claim, verifyIntegrity);
-      return;
-    }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     if (error instanceof UnsafeProcessLockError)
       throw new Error(`Unable to verify ${name} ownership`, { cause: error });
     // A lease whose owner has already disappeared or been replaced must not
@@ -583,10 +552,7 @@ function releaseProcessLock(
   }
   if (owner !== basename(ownerPath)) {
     try {
-      if (ownerMissing(ownerPath)) {
-        clearDisplacedClaim(claimDir, ownerPath, claim, verifyIntegrity);
-        return;
-      }
+      if (ownerMissing(ownerPath)) return;
     } catch (error) {
       throw new Error(`Unable to verify ${name} ownership`, { cause: error });
     }
