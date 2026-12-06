@@ -3595,10 +3595,11 @@ test("notify_owner durably queues nonblocking notices without blocking assignmen
     release();
   }
   realFs.mkdirSync(lockPath);
+  realFs.writeFileSync(join(lockPath, "unrecognized"), "");
   try {
     await assert.rejects(publish(), /Unable to verify managed assignment/);
   } finally {
-    realFs.rmdirSync(lockPath);
+    realFs.rmSync(lockPath, { recursive: true, force: true });
   }
 
   const filePath = join(testTmpRoot, "notify-owner-evidence.md");

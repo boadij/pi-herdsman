@@ -3329,15 +3329,16 @@ test("Chief release does not remove a valid replacement retaining the lease ID",
   }
 });
 
-test("Chief lease fails closed on an empty canonical claim directory", () => {
+test("Chief lease recovers an empty canonical claim directory", () => {
   const previousSocket = process.env.HERDR_SOCKET_PATH;
   process.env.HERDR_SOCKET_PATH = socket();
   try {
     const runtime = supervisionRuntime();
     mkdirSync(runtime.root, { recursive: true });
     mkdirSync(runtime.lock, 0o700);
-    assert.throws(() => claimChiefLease(chiefIdentity()), /Unable to verify/);
-    assert.equal(readdirSync(runtime.lock).length, 0);
+    const lease = claimChiefLease(chiefIdentity());
+    assert.equal(readdirSync(runtime.lock).length, 1);
+    lease.release();
     rmSync(runtime.lock, { recursive: true, force: true });
   } finally {
     if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
