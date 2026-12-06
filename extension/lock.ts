@@ -300,6 +300,25 @@ function publishClaim(parent: string, claimDir: string, owner: string, payload: 
   }
 }
 
+function displacedLiveClaimExists(
+  parent: string,
+  claimDir: string,
+  verifyIntegrity: boolean,
+): boolean {
+  const prefix = `.${basename(claimDir)}.`;
+  for (const entry of fs.readdirSync(parent)) {
+    if (!entry.startsWith(prefix) || !entry.endsWith(".stale")) continue;
+    const quarantine = join(parent, entry);
+    try {
+      const { owner } = lockOwnerEntry(quarantine, verifyIntegrity);
+      if (processOwnerExists(readProcessLockOwner(quarantine, owner, verifyIntegrity))) return true;
+    } catch {
+      // A partially cleaned or unreadable quarantine is not a live claim.
+    }
+  }
+  return false;
+}
+
 export function readLiveProcessLock(path: string, name = "process lock"): ProcessLockClaim {
   const { claim, live } = readProcessLockStatus(path, name);
   if (!live) throw new Error(`Unable to verify ${name}`);
@@ -480,10 +499,15 @@ export function acquireProcessLock(
       throw error;
     }
   }
-  return {
-    claim,
-    release: () => releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity),
-  };
+  const release = () => releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity);
+  // Stale recovery may have moved a live claim aside (see the restore above)
+  // and the canonical name may have been vacant meanwhile. While such a
+  // displaced claim is live it stays authoritative, so yield to it.
+  if (displacedLiveClaimExists(parent, claimDir, verifyIntegrity)) {
+    release();
+    throw new ProcessLockOccupiedError(occupiedMessage);
+  }
+  return { claim, release };
 }
 
 export function claimProcessLock(path: string, options: ProcessLockOptions = {}): () => void {

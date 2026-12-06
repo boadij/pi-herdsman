@@ -657,3 +657,56 @@ test("live holder that wins the canonical name before quarantine is restored", (
     rmSync(dirname(path), { recursive: true, force: true });
   }
 });
+
+for (const restoreFails of [false, true]) {
+  test(`no third acquisition succeeds while a displaced live claim is quarantined (restore ${restoreFails ? "interrupted" : "attempted"})`, (t) => {
+    const path = temporaryPath();
+    const id = randomUUID();
+    const originalRename = fs.renameSync;
+    let live: ReturnType<typeof acquireProcessLock> | undefined;
+    let third: ReturnType<typeof acquireProcessLock> | undefined;
+    let thirdError: unknown;
+    let quarantined = false;
+    try {
+      mkdirSync(path, 0o700);
+      writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+      t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+        if (source === path && !quarantined) {
+          quarantined = true;
+          // A live holder replaces the stale claim after it was judged stale.
+          rmSync(path, { recursive: true, force: true });
+          live = acquireProcessLock(path);
+          originalRename(source, destination);
+          // A third process arrives while the live claim is displaced.
+          try {
+            third = acquireProcessLock(path);
+          } catch (error) {
+            thirdError = error;
+          }
+          return;
+        }
+        if (restoreFails && destination === path && source.endsWith(".stale"))
+          throw new Error("simulated crash before restore");
+        return originalRename(source, destination);
+      });
+      syncBuiltinESMExports();
+
+      throws(
+        () => acquireProcessLock(path),
+        (error: unknown) =>
+          restoreFails ? error instanceof Error : error instanceof ProcessLockOccupiedError,
+      );
+      equal(quarantined, true);
+      equal(third, undefined, "a third process acquired while the live claim was displaced");
+      equal(thirdError instanceof ProcessLockOccupiedError, true);
+      if (!restoreFails) deepEqual(readLiveProcessLock(path), live!.claim);
+      else assertOccupied(path);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      third?.release();
+      live?.release();
+      rmSync(dirname(path), { recursive: true, force: true });
+    }
+  });
+}
