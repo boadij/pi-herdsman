@@ -300,23 +300,57 @@ function publishClaim(parent: string, claimDir: string, owner: string, payload: 
   }
 }
 
-function displacedLiveClaimExists(
-  parent: string,
-  claimDir: string,
-  verifyIntegrity: boolean,
-): boolean {
+function quarantinesOf(claimDir: string): string[] {
   const prefix = `.${basename(claimDir)}.`;
-  for (const entry of fs.readdirSync(parent)) {
-    if (!entry.startsWith(prefix) || !entry.endsWith(".stale")) continue;
-    const quarantine = join(parent, entry);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dirname(claimDir));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return entries
+    .filter((entry) => entry.startsWith(prefix) && entry.endsWith(".stale"))
+    .map((entry) => join(dirname(claimDir), entry));
+}
+
+function displacedLiveClaimExists(claimDir: string, verifyIntegrity: boolean): boolean {
+  for (const quarantine of quarantinesOf(claimDir)) {
     try {
+      // A quarantine already emptied by a concurrent cleanup holds no claim.
+      const entries = fs.readdirSync(quarantine, { withFileTypes: true });
+      if (entries.every(isIncidentalMetadata)) continue;
       const { owner } = lockOwnerEntry(quarantine, verifyIntegrity);
       if (processOwnerExists(readProcessLockOwner(quarantine, owner, verifyIntegrity))) return true;
-    } catch {
-      // A partially cleaned or unreadable quarantine is not a live claim.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
   }
   return false;
+}
+
+/** Remove this exact claim from a quarantine; never touches another claim. */
+function clearDisplacedClaim(
+  claimDir: string,
+  ownerPath: string,
+  claim: ProcessLockClaim,
+  verifyIntegrity: boolean,
+): void {
+  for (const quarantine of quarantinesOf(claimDir)) {
+    try {
+      const { owner, metadata } = lockOwnerEntry(quarantine, verifyIntegrity);
+      if (owner !== basename(ownerPath)) continue;
+      const found = readProcessLockOwner(quarantine, owner, verifyIntegrity);
+      if (found.pid !== claim.pid || found.id !== claim.id) continue;
+      unlinkMetadata(quarantine, metadata);
+      fs.unlinkSync(join(quarantine, owner));
+      fs.rmdirSync(quarantine);
+      return;
+    } catch {
+      // Not this lease's quarantine, or already cleaned concurrently.
+    }
+  }
 }
 
 export function readLiveProcessLock(path: string, name = "process lock"): ProcessLockClaim {
@@ -503,7 +537,14 @@ export function acquireProcessLock(
   // Stale recovery may have moved a live claim aside (see the restore above)
   // and the canonical name may have been vacant meanwhile. While such a
   // displaced claim is live it stays authoritative, so yield to it.
-  if (displacedLiveClaimExists(parent, claimDir, verifyIntegrity)) {
+  let displaced: boolean;
+  try {
+    displaced = displacedLiveClaimExists(claimDir, verifyIntegrity);
+  } catch (error) {
+    release();
+    throw new Error(verifyMessage, { cause: error });
+  }
+  if (displaced) {
     release();
     throw new ProcessLockOccupiedError(occupiedMessage);
   }
@@ -525,7 +566,10 @@ function releaseProcessLock(
   try {
     ({ owner } = lockOwnerEntry(claimDir, verifyIntegrity));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      clearDisplacedClaim(claimDir, ownerPath, claim, verifyIntegrity);
+      return;
+    }
     if (error instanceof UnsafeProcessLockError)
       throw new Error(`Unable to verify ${name} ownership`, { cause: error });
     // A lease whose owner has already disappeared or been replaced must not
@@ -539,7 +583,10 @@ function releaseProcessLock(
   }
   if (owner !== basename(ownerPath)) {
     try {
-      if (ownerMissing(ownerPath)) return;
+      if (ownerMissing(ownerPath)) {
+        clearDisplacedClaim(claimDir, ownerPath, claim, verifyIntegrity);
+        return;
+      }
     } catch (error) {
       throw new Error(`Unable to verify ${name} ownership`, { cause: error });
     }

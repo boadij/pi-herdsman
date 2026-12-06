@@ -700,7 +700,17 @@ for (const restoreFails of [false, true]) {
       equal(third, undefined, "a third process acquired while the live claim was displaced");
       equal(thirdError instanceof ProcessLockOccupiedError, true);
       if (!restoreFails) deepEqual(readLiveProcessLock(path), live!.claim);
-      else assertOccupied(path);
+      else {
+        assertOccupied(path);
+        // The displaced holder's own release clears its quarantine.
+        live!.release();
+        live = undefined;
+        deepEqual(
+          readdirSync(dirname(path)).filter((entry) => entry.endsWith(".stale")),
+          [],
+        );
+        third = acquireProcessLock(path);
+      }
     } finally {
       t.mock.restoreAll();
       syncBuiltinESMExports();
@@ -710,3 +720,30 @@ for (const restoreFails of [false, true]) {
     }
   });
 }
+
+test("acquisition fails closed on an unreadable quarantine and ignores a dead one", () => {
+  const path = temporaryPath();
+  const parent = dirname(path);
+  const id = randomUUID();
+  try {
+    const dead = join(parent, `.lock.${randomUUID()}.stale`);
+    mkdirSync(dead, 0o700);
+    writeFileSync(join(dead, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    acquireProcessLock(path).release();
+
+    const malformed = join(parent, `.lock.${randomUUID()}.stale`);
+    mkdirSync(malformed, 0o700);
+    writeFileSync(join(malformed, "garbage"), "not json");
+    throws(() => acquireProcessLock(path), /Unable to verify process lock/);
+    throws(() => readdirSync(path), { code: "ENOENT" });
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("release after the lock's parent directory was removed is harmless", () => {
+  const path = temporaryPath();
+  const lease = acquireProcessLock(path);
+  rmSync(dirname(path), { recursive: true, force: true });
+  lease.release();
+});
