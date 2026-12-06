@@ -7,6 +7,7 @@ import {
   sessionActivationLockPath,
 } from "./lock.ts";
 import {
+  assertCoreAgentGenerationCurrent,
   assertCoreLaunchSupported,
   coreSessionDirectory,
   coreSettled,
@@ -66,7 +67,50 @@ function verifiedExecution(binding: CoreBinding, owner = binding): ExitVerifiedE
 export function coreTerminalOwner(
   binding: CoreBinding | OrdinaryCoreBinding,
   withSessionAuthority?: (dispatch: () => void) => void,
+  restoredOrdinary = false,
 ): FreshTerminalOwner {
+  const recover = async (
+    expected: "live" | "exited",
+    workspaceId: string,
+    identity: Parameters<NonNullable<FreshTerminalOwner["recoverSettled"]>>[1],
+    startup: Parameters<NonNullable<FreshTerminalOwner["recoverSettled"]>>[2],
+    signal?: AbortSignal,
+  ): Promise<ExitVerifiedExecution> => {
+    if (
+      workspaceId !== coreWorkspace(binding.server.id, binding.session.id) ||
+      identity.cwd !== binding.process.cwd
+    )
+      throw new Error("Core recovery workspace or checkout does not match the owner");
+    const observe = (signal?: AbortSignal) =>
+      observeCoreAgent(
+        binding,
+        { address: identity.paneId, cwd: identity.cwd, session: identity.session },
+        startup.execution,
+        signal,
+      );
+    if ((await observe(signal)) !== expected)
+      throw new Error(
+        "Core recovery requires verified " +
+          (expected === "live" ? "live Agent" : "clean Agent exit"),
+      );
+    return {
+      ...identity,
+      verifyStartup(current) {
+        if (!isDeepStrictEqual(current, startup))
+          throw new Error("Core recovery startup outcome changed");
+      },
+      async verifyLive(signal) {
+        if (expected !== "live" || (await observe(signal)) !== "live")
+          throw new Error("Recovered Core Agent is not verified live");
+      },
+      ...(expected === "live" && {
+        assertLiveGeneration: () => assertCoreAgentGenerationCurrent(binding, startup.execution),
+      }),
+      async settled(signal) {
+        return (await observe(signal)) === "exited";
+      },
+    };
+  };
   return {
     sessionId: binding.session.id,
     async verify(ctx) {
@@ -102,35 +146,14 @@ export function coreTerminalOwner(
       );
     },
     ...("terminal" in binding && {
-      async recoverSettled(workspaceId, identity, startup, signal) {
-        if (
-          workspaceId !== coreWorkspace(binding.server.id, binding.session.id) ||
-          identity.cwd !== binding.process.cwd
-        )
-          throw new Error("Core recovery workspace or checkout does not match the owner");
-        const observe = (proof: unknown, signal?: AbortSignal) =>
-          observeCoreAgent(
-            binding,
-            { address: identity.paneId, cwd: identity.cwd, session: identity.session },
-            proof,
-            signal,
-          );
-        if ((await observe(startup.execution, signal)) !== "exited")
-          throw new Error("Core recovery requires verified clean Agent exit");
-        return {
-          ...identity,
-          verifyStartup(current) {
-            if (!isDeepStrictEqual(current, startup))
-              throw new Error("Core recovery startup outcome changed");
+      recoverSettled: (...args) => recover("exited", ...args),
+      ...(restoredOrdinary &&
+        withSessionAuthority && {
+          liveRecovery: {
+            recover: (...args) => recover("live", ...args),
+            withAuthority: withSessionAuthority,
           },
-          async verifyLive() {
-            throw new Error("Recovered Core Agent is no longer live");
-          },
-          async settled(signal) {
-            return (await observe(startup.execution, signal)) === "exited";
-          },
-        };
-      },
+        }),
     }),
     observe({ paneId, cwd, session }, startup, signal) {
       return observeCoreAgent(

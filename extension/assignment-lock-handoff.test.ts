@@ -986,7 +986,7 @@ test("ordinary Core restore adopts and consumes only its exact retained reservat
   });
   const run = async (runId: string) => {
     process.env[key] = JSON.stringify({ kind: "ordinary-restore", owner, session, runId });
-    const fake = support.fakePi();
+    const fake = support.fakePi({ allTools: () => fake.tools });
     const ctx = support.fakeContext([
       {
         type: "custom",
@@ -1008,6 +1008,10 @@ test("ordinary Core restore adopts and consumes only its exact retained reservat
   );
   coreSession = session;
   const { fake, ctx } = await run(attempt.launchId);
+  assert.ok(fake.tools.some(({ name }) => name === "steer_agent"));
+  assert.ok(fake.pi.getActiveTools().includes("steer_agent"));
+  for (const name of ["interrupt_agent", "reply_agent", "resume_agent"])
+    assert.ok(!fake.tools.some((tool) => tool.name === name));
   assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, id), {
     ...attempt,
     phase: "claimed",
@@ -1161,6 +1165,172 @@ test("Core recovery redelivers an exact settled result once across owners with a
     assert.deepEqual(errors, []);
     assert.equal(deliveries, 1);
   }
+});
+
+test("restored Core steering rechecks exact authority and assignment at publication", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
+  const ctx = support.fakeContext();
+  const ownerSessionId = ctx.sessionManager.getSessionId();
+  const build = support.HERDSMAN_BUILD;
+  const activeRequestId = support.REQUEST_ID;
+  const session = {
+    id: support.CHILD_SESSION_ID,
+    path: join(support.testTmpRoot, "live-core.jsonl"),
+  };
+  const launch = {
+    version: 5 as const,
+    build,
+    ownerSessionId,
+    runId: session.id,
+    workspaceId: realCore.coreWorkspace(coreId, ownerSessionId),
+    agentLabel: "core-live",
+    paneId: "t36",
+  };
+  const mailbox = realMailbox.agentMailboxPath(launch.workspaceId, launch.agentLabel);
+  const duplicate = realMailbox.agentMailboxPath(launch.workspaceId, "duplicate");
+  const state = {
+    ...launch,
+    rootSessionId: ownerSessionId,
+    piSessionId: session.id,
+    piSessionFile: session.path,
+    cwd: ctx.cwd,
+    agentDefinition: "scout",
+    activeRequestId,
+    updatedAt: Date.now(),
+    lastAck: { requestId: activeRequestId, accepted: true, acknowledgedAt: Date.now() },
+  };
+  const startup = { ...launch, status: "ready" as const, execution: { generation: 1 } };
+  const fake = support.fakePi();
+  let observation = "live";
+  let beforePublication = () => {};
+  let generationCurrent = true;
+  let dispatch = true;
+  let publicationUncertain = false;
+  let publicationCount = 0;
+  let authorityHeld = false;
+  const errors: unknown[] = [];
+  const assertLive = async () => assert.equal(observation, "live", "unverified native execution");
+  const owner = {
+    sessionId: ownerSessionId,
+    async verify() {},
+    async recoverSettled() {
+      assert.fail("active assignment must not use settled recovery");
+    },
+    liveRecovery: {
+      async recover(workspace: string, target: object, proof: object) {
+        assert.equal(workspace, launch.workspaceId);
+        assert.deepEqual(target, { paneId: launch.paneId, cwd: state.cwd, session });
+        assert.deepEqual(proof, startup);
+        await assertLive();
+        return {
+          ...target,
+          verifyLive: assertLive,
+          assertLiveGeneration: () =>
+            assert.ok(generationCurrent, "Core server or Agent generation changed"),
+          verifyStartup: (current: object) => assert.deepEqual(current, startup),
+          async settled() {
+            return false;
+          },
+        };
+      },
+      withAuthority(publish: () => void) {
+        beforePublication();
+        if (!dispatch) return;
+        authorityHeld = true;
+        try {
+          publish();
+        } finally {
+          authorityHeld = false;
+        }
+      },
+    },
+  };
+  const controller = createAgentController(
+    fake.pi as never,
+    {
+      build,
+      scope: { kind: "root" },
+      registerRecipientFanIn: false,
+      freshTerminal: { restoredOrdinary: true, owner: () => owner },
+      onChanged() {},
+      onWorkChanged() {},
+      appendError: (_ctx: unknown, _kind: string, error: unknown) => errors.push(error),
+      afterRequestPublishedForTest(path: string, request: RequestRecord) {
+        assert.equal(path, mailbox);
+        assert.equal(request.kind, "steer");
+        assert.equal(authorityHeld, true);
+        assert.ok(realLock.readLiveProcessLock(realLock.assignmentLockPath(mailbox)));
+        publicationCount++;
+        if (publicationUncertain) throw new Error("post-write failure");
+        realMailbox.writeAgentState(mailbox, {
+          ...state,
+          steeringAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+        });
+      },
+    } as unknown as AgentControllerOptions,
+  );
+  t.after(() => {
+    controller.shutdown();
+    for (const path of [mailbox, duplicate])
+      support.realFs.rmSync(path, { recursive: true, force: true });
+  });
+  realMailbox.writeAgentState(mailbox, state);
+  realMailbox.writeAgentStartupOutcome(mailbox, startup);
+  controller.registerTools();
+  const tool = fake.tools.find(({ name }) => name === "steer_agent");
+  assert.ok(tool);
+  const steer = () =>
+    tool.execute(
+      "steer",
+      { agent: launch.agentLabel, message: "Updated direction" },
+      undefined,
+      undefined,
+      ctx,
+    );
+  const recover = () => controller.recoverRuntimes(ctx, new AbortController().signal);
+  for (const refusal of ["clean exit", "loss", "unknown", "changed server"]) {
+    observation = refusal;
+    await recover();
+    assert.equal(controller.runtimeForLabel(launch.agentLabel), undefined);
+  }
+  assert.equal(errors.length, 4);
+  observation = "live";
+  await recover();
+  assert.equal(controller.runtimeForLabel(launch.agentLabel)?.recoveredLive, true);
+  for (const race of [
+    () => realMailbox.writeAgentState(mailbox, { ...state, activeRequestId: session.id }),
+    () => realMailbox.writeAgentState(duplicate, { ...state, agentLabel: "duplicate" }),
+    () =>
+      realMailbox.writeAgentStartupOutcome(mailbox, { ...startup, execution: { generation: 2 } }),
+    () => {
+      dispatch = false;
+    },
+    () => {
+      generationCurrent = false;
+    },
+  ]) {
+    beforePublication = race;
+    assert.equal((await steer()).details.ok, false);
+    assert.equal(publicationCount, 0);
+    realMailbox.writeAgentState(mailbox, state);
+    realMailbox.writeAgentStartupOutcome(mailbox, startup);
+    support.realFs.rmSync(duplicate, { recursive: true, force: true });
+    dispatch = true;
+    generationCurrent = true;
+  }
+  beforePublication = () => {};
+  const accepted = (await steer()).details;
+  assert.equal(accepted.ok, true);
+  assert.equal(realMailbox.readAgentState(mailbox)?.steeringAck?.requestId, accepted.request_id);
+  assert.deepEqual(realMailbox.readAgentState(mailbox)?.lastAck, state.lastAck);
+  assert.equal(publicationCount, 1);
+  publicationUncertain = true;
+  const uncertain = (await steer()).details;
+  assert.equal(uncertain.ok, false);
+  assert.match(JSON.stringify(uncertain), /publication is indeterminate/);
+  assert.ok(realMailbox.readUnacknowledgedRequest(mailbox, realMailbox.readAgentState(mailbox)));
+  assert.equal((await steer()).details.ok, false);
+  assert.equal(publicationCount, 2);
 });
 
 test("Core result delivery reports retry exhaustion without releasing ownership or evidence", async (t) => {

@@ -1184,6 +1184,17 @@ function assertCleanCoreExit(t: any, p: Pick<Process, "pid" | "birth">): void {
 // generation, not a second copy of native argv. Never use this for control.
 type CoreAgentTarget = { address: string; cwd: string; session: Session; coordinator?: true };
 
+// Use only after exact live observation, at a synchronous publication boundary.
+export function assertCoreAgentGenerationCurrent(owner: CoreBinding, observed: unknown): void {
+  const proof = observed as CoreSessionProof;
+  check(equal(proof.server, owner.server), "Core Agent server changed");
+  checkServerProcess(owner.server);
+  check(
+    ownedProcess(proof.process.pid, "instance").birth === proof.process.birth,
+    "Core Agent generation changed before publication",
+  );
+}
+
 export async function observeCoreAgent(
   owner: CoreBinding,
   target: CoreAgentTarget,

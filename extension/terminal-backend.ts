@@ -29,6 +29,7 @@ export type TerminalIdentity = {
 export type ExitVerifiedExecution = TerminalIdentity & {
   verifyStartup(startup: ManagedAgentReadyOutcome): void;
   verifyLive(signal?: AbortSignal): Promise<void>;
+  assertLiveGeneration?(): void;
   settled(signal?: AbortSignal): Promise<boolean>;
 };
 
@@ -39,6 +40,10 @@ export interface FreshTerminalOwner extends TerminalExecution<
   readonly sessionId: string;
   verify(ctx: ExtensionContext): Promise<void>;
   sessionDirectory(): string;
+  liveRecovery?: {
+    recover: NonNullable<FreshTerminalOwner["recoverSettled"]>;
+    withAuthority(publish: () => void): void;
+  };
   recoverSettled?(
     workspaceId: string,
     identity: TerminalIdentity,
@@ -53,6 +58,7 @@ export interface FreshTerminalOwner extends TerminalExecution<
 }
 
 export type FreshTerminal = {
+  restoredOrdinary?: boolean;
   owner(): FreshTerminalOwner | undefined;
   assertLaunchSupported(): void;
 };

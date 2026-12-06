@@ -61,6 +61,8 @@ export interface ManagedAgentState {
     message?: string;
     acknowledgedAt: number;
   };
+  // Core settles against the original task acknowledgement even after steering.
+  steeringAck?: ManagedAgentState["lastAck"];
   updatedAt: number;
 }
 type ManagedAgentLaunchIdentity = Pick<
@@ -564,6 +566,7 @@ function validate(
           "completedRequestId",
           "resultError",
           "lastAck",
+          "steeringAck",
           "pendingInterrupt",
           "updatedAt",
         ]
@@ -806,8 +809,13 @@ function validate(
       )
         throw new Error("Invalid pending interrupt");
     }
-    if (v.lastAck !== undefined) {
-      const ack = v.lastAck as Record<string, unknown>;
+    if (v.steeringAck !== undefined && !isFreshTerminalScope(v.workspaceId as string))
+      throw new Error("Steering acknowledgement requires Core scope");
+    for (const value of [v.lastAck, v.steeringAck]) {
+      if (value === undefined) continue;
+      if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new Error("Invalid acknowledgement");
+      const ack = value as Record<string, unknown>;
       const ackKeys = ["requestId", "accepted", "code", "message", "acknowledgedAt"];
       if (
         Object.keys(ack).some((key) => !ackKeys.includes(key)) ||
@@ -1200,6 +1208,7 @@ export function readUnacknowledgedRequest(
     | "agentLabel"
     | "paneId"
     | "lastAck"
+    | "steeringAck"
     | "pendingInterrupt"
   >,
 ): RequestRecord | undefined {
@@ -1228,7 +1237,11 @@ export function readUnacknowledgedRequest(
       if (request.kind !== "interrupt") throw new Error("Retained request is not an interrupt");
       continue;
     }
-    if (state?.lastAck?.requestId === request.requestId) continue;
+    if (
+      state?.lastAck?.requestId === request.requestId ||
+      (request.kind === "steer" && state?.steeringAck?.requestId === request.requestId)
+    )
+      continue;
     if (pending) throw new Error("Multiple unacknowledged requests found");
     pending = request;
   }
@@ -1236,16 +1249,7 @@ export function readUnacknowledgedRequest(
 }
 export function unacknowledgedRequestExists(
   path: string,
-  state?: Pick<
-    ManagedAgentState,
-    | "runId"
-    | "ownerSessionId"
-    | "workspaceId"
-    | "agentLabel"
-    | "paneId"
-    | "lastAck"
-    | "pendingInterrupt"
-  >,
+  state?: Parameters<typeof readUnacknowledgedRequest>[1],
 ): boolean {
   try {
     return readUnacknowledgedRequest(path, state) !== undefined;

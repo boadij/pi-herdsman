@@ -73,7 +73,7 @@ release their respective authority without stopping the remaining sessions or
 removing the assignment or linked checkout.
 
 Core does not expose Chief workspace placement, ordinary Lead startup from
-Chief, Coordinator recovery, peer coordination, live Agent controls, forced
+Chief, other Coordinator recovery, peer coordination, Agent interruption, forced
 termination, or destructive worktree or terminal cleanup. An unverified
 Manager launch retains its reservation and blocks another Chief launch for
 that repository. A start request for that checkout can return “already running”
@@ -109,8 +109,14 @@ reopening the session or deleting its reservation.
 
 Restore can deliver verified results from directly owned Agents that exited
 cleanly on that Core generation; saved result receipts suppress duplicates.
-It does not recover live or unverified Agents. Keep the owner active until
-its Agents settle when possible. Use the same Herdsman build for cooperating
+It can also rebind an exact, still-running directly owned Agent on that same
+Core generation without reopening the Agent's session. When `list_agents` lists
+`steer_agent` for that Agent, the restored Lead can send a cooperative correction.
+A matching mailbox acknowledgement means Pi accepted the steering, not that
+the new direction has completed. An unconfirmed steering request is not safe
+to retry. Restore does not rebind lost or unverified Agents or enable
+interruption, replies, or continuation. Keep the owner active until its Agents
+settle when possible. Use the same Herdsman build for cooperating
 processes sharing these locks. Mixed builds and Pi processes opened outside
 Herdsman are not protected by this admission protocol.
 

@@ -1937,10 +1937,16 @@ export function registerManagedAgentInputHandlers(
     if (!options.initialized() || !state) return { action: "handled" };
     if (
       options.singleAssignment &&
-      (request.kind !== "task" || state.activeRequestId || state.completedRequestId)
+      (request.kind === "task"
+        ? !!(state.activeRequestId || state.completedRequestId)
+        : request.kind !== "steer" || !state.activeRequestId || !!state.completedRequestId)
     )
       return { action: "handled" };
-    if (state.lastAck?.requestId === id || state.pendingInterrupt?.requestId === id)
+    if (
+      state.lastAck?.requestId === id ||
+      state.steeringAck?.requestId === id ||
+      state.pendingInterrupt?.requestId === id
+    )
       return { action: "handled" };
     if (
       request.runId !== state.runId ||
@@ -3655,6 +3661,8 @@ export function createManagedAgentRequestState(
 ) {
   let requestPumpErrorReported = false;
   let acknowledgementErrorReported = false;
+  const acknowledgementField = (state: ManagedAgentState) =>
+    isFreshTerminalScope(state.workspaceId) && state.activeRequestId ? "steeringAck" : "lastAck";
   const acknowledge = (
     requestId: string,
     accepted: boolean,
@@ -3670,7 +3678,7 @@ export function createManagedAgentRequestState(
       requestPresent = true;
       return {
         ...current,
-        lastAck: {
+        [acknowledgementField(current)]: {
           requestId,
           accepted,
           ...(code ? { code } : {}),
@@ -3705,7 +3713,7 @@ export function createManagedAgentRequestState(
       if (!existsSync(join(mailbox, `request-${requestId}.json`))) return;
       const next = {
         ...current,
-        lastAck: {
+        [acknowledgementField(current)]: {
           requestId,
           accepted,
           ...(code ? { code } : {}),

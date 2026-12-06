@@ -1414,12 +1414,15 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                 });
               };
             coreOwner = {
-              ...coreTerminalOwner(binding, (dispatch) =>
-                withUnassignedSession(id, () => {
-                  assertActivation();
-                  // Keep assignment authority, but let the prepared invocation check the current role.
-                  dispatch();
-                }),
+              ...coreTerminalOwner(
+                binding,
+                (dispatch) =>
+                  withUnassignedSession(id, () => {
+                    assertActivation();
+                    // Keep assignment authority, but let the prepared invocation check the current role.
+                    dispatch();
+                  }),
+                !!coreRestore,
               ),
               workspaceId: coreWorkspace(binding.server.id, binding.session.id),
             };
@@ -3230,7 +3233,12 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         },
         ownedToolNames,
         leadCoordinationToolNames: coreLead
-          ? ["delegate_agent", "list_agents", "read_agent_transcript"]
+          ? [
+              "delegate_agent",
+              "list_agents",
+              "read_agent_transcript",
+              ...(coreRestore ? ["steer_agent"] : []),
+            ]
           : LEAD_COORDINATION_TOOLS,
         supervisorToolNames: SUPERVISOR_TOOLS,
         onLeadRuntimeReady: (runtime: LeadRuntimeState, tools: typeof leadToolState) => {
@@ -3242,6 +3250,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           rootAgentAdmissionBlocked: hierarchyShutdown.blocksRootAgents,
           ...(coreLead && {
             freshTerminal: {
+              restoredOrdinary: !!coreRestore,
               owner: () => coreOwner,
               assertLaunchSupported: assertCoreLaunchSupported,
             },

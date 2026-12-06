@@ -3517,6 +3517,8 @@ export function validateAssignmentRequest(params: Params): void {
 
 export type Runtime = {
   exitExecution?: { binding: ExitVerifiedExecution; settlementDeadline?: number; settled?: true };
+  recoveredLive?: true;
+  steeringUncertain?: string;
   label: string;
   herdrAgent?: string;
   workspaceId: string;
@@ -5182,6 +5184,101 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       controlState: agent.state,
     };
   };
+  const assertUniqueCoreMailbox = (runtime: Runtime, inventory = scanAgentStates()) => {
+    const matches = inventory.states.filter(
+      ({ state }) =>
+        (state.ownerSessionId === runtime.ownerSessionId && state.agentLabel === runtime.label) ||
+        state.piSessionId === runtime.piSessionId ||
+        state.piSessionFile === runtime.piSessionFile ||
+        (state.workspaceId === runtime.workspaceId &&
+          (state.paneId === runtime.paneId || state.runId === runtime.runId)),
+    );
+    if (
+      inventory.issues.length ||
+      matches.length !== 1 ||
+      matches[0]?.path !== runtime.mailboxPath ||
+      runtime.mailboxPath !== agentMailboxPath(runtime.workspaceId, runtime.label)
+    )
+      fail("target_ambiguous", "Core Agent mailbox identity is not unique", "integration");
+    return matches[0]!.state;
+  };
+  const assertSteeringAssignment = (
+    runtime: Runtime,
+    current: ManagedAgentState,
+    requestId?: string,
+  ) => {
+    if (
+      !requestId ||
+      current.activeRequestId !== requestId ||
+      current.resultError ||
+      current.lastAck?.requestId !== requestId ||
+      !current.lastAck.accepted ||
+      current.pendingAskId ||
+      current.pendingInterrupt ||
+      pendingResultExists(runtime.mailboxPath, current.activeRequestId) ||
+      pendingResultExists(runtime.mailboxPath, current.completedRequestId) ||
+      readUnacknowledgedRequest(runtime.mailboxPath, current)
+    )
+      fail("agent_busy", "Core Agent assignment is not accepting steering", "steer");
+  };
+  const verifyCoreSteeringTarget = async (
+    context: ExtensionContext,
+    label: string,
+    signal?: AbortSignal,
+  ) => {
+    const owner = options.freshTerminal?.owner();
+    const runtime = runtimes.get(label);
+    const generation = options.rootDelegationGeneration?.();
+    if (generation && (generation.role !== "lead" || generation.sessionKind !== "ordinary"))
+      fail("target_not_found", "Core steering requires an ordinary Lead", "steer");
+    if (
+      !active ||
+      !owner?.liveRecovery ||
+      !runtime?.recoveredLive ||
+      runtime.ownerSessionId !== context.sessionManager.getSessionId() ||
+      options.rootAgentAdmissionBlocked?.()
+    )
+      fail("target_not_found", "No exact recovered live Core Agent is available", "steer");
+    const child = await verifyFreshAssignment(runtime, context);
+    await child.verifyLive(signal);
+    const assertCurrent = () => {
+      signal?.throwIfAborted();
+      if (
+        !active ||
+        sessionAbortController?.signal.aborted ||
+        (generation &&
+          !sameRootDelegationGeneration(generation, options.rootDelegationGeneration?.())) ||
+        options.freshTerminal?.owner() !== owner ||
+        runtimes.get(label) !== runtime ||
+        runtime.ownerSessionId !== context.sessionManager.getSessionId() ||
+        options.rootAgentAdmissionBlocked?.()
+      )
+        fail("target_not_found", "Core steering authority changed", "steer");
+      if (runtime.steeringUncertain)
+        fail(
+          "agent_busy",
+          "Steering outcome is indeterminate for request " + runtime.steeringUncertain,
+          "steer",
+        );
+      const current = assertUniqueCoreMailbox(runtime);
+      if (
+        !sameIdentity(current, recordDependencies.runtimeIdentityState(runtime)) ||
+        current.piSessionFile !== runtime.piSessionFile ||
+        current.cwd !== runtime.cwd ||
+        current.agentDefinition !== runtime.agentDefinition ||
+        !current.build ||
+        !sameRuntimeBuild(current.build, options.build)
+      )
+        fail("target_not_found", "Core Agent mailbox identity changed", "steer");
+      const startup = readAgentStartupOutcome(runtime.mailboxPath);
+      if (startup?.status !== "ready")
+        fail("target_not_found", "Core Agent startup evidence is unavailable", "steer");
+      child.verifyStartup(startup);
+      assertSteeringAssignment(runtime, current, runtime.activeRequestId);
+    };
+    assertCurrent();
+    return { runtime, child, assertCurrent, authority: owner.liveRecovery };
+  };
   const submit = async (
     runtime: Runtime,
     kind: "task" | "steer" | "interrupt" | "reply",
@@ -5306,9 +5403,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             nextAction: "Resolve the exact pending control request before sending another.",
           });
       }
-      if (current.lastAck && current.lastAck.requestId !== current.pendingInterrupt?.requestId) {
+      const previousAck =
+        options.freshTerminal && kind === "steer" ? current.steeringAck : current.lastAck;
+      if (previousAck && previousAck.requestId !== current.pendingInterrupt?.requestId) {
         try {
-          removeRequest(runtime.mailboxPath, current.lastAck.requestId);
+          removeRequest(runtime.mailboxPath, previousAck.requestId);
           if (runtime.cleanupError?.startsWith("Acknowledged request could not be removed:"))
             runtime.cleanupError = undefined;
         } catch (error) {
@@ -5326,14 +5425,47 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         requestWritten = true;
         options.afterRequestPublishedForTest?.(runtime.mailboxPath, request);
       };
-      if (options.freshTerminal) {
-        const child = await verifyFreshAssignment(runtime, context);
-        await child.verifyLive(signal);
+      if (options.freshTerminal && kind === "steer") {
+        const target = await verifyCoreSteeringTarget(context, runtime.label, signal);
+        target.authority.withAuthority(() => {
+          target.assertCurrent();
+          if (
+            target.runtime !== runtime ||
+            runtime.activeRequestId !== submitOptions.controlAssignmentRequestId
+          )
+            fail("agent_busy", "Core Agent assignment changed", operation);
+          if (!target.child.assertLiveGeneration)
+            fail(
+              "target_not_found",
+              "Core Agent generation cannot be checked at publication",
+              operation,
+            );
+          target.child.assertLiveGeneration();
+          runtime.steeringUncertain = requestId;
+          publish();
+        });
+        if (!requestWritten)
+          fail(
+            "internal_failure",
+            "Core steering was not published under current authority",
+            operation,
+          );
+      } else {
+        if (options.freshTerminal) {
+          const child = await verifyFreshAssignment(runtime, context);
+          await child.verifyLive(signal);
+        }
+        // Native verification is asynchronous; the authority-locked write must stay synchronous.
+        await submitOptions.beforeWrite?.(publish);
+        if (!requestWritten) publish();
       }
-      // Native verification is asynchronous; the authority-locked write must stay synchronous.
-      await submitOptions.beforeWrite?.(publish);
-      if (!requestWritten) publish();
     } catch (error) {
+      if (runtime.steeringUncertain === requestId)
+        fail(
+          "internal_failure",
+          "Steering publication is indeterminate for request " + requestId,
+          operation,
+        );
       if (String(error).toLowerCase().includes("too large"))
         fail("invalid_request", "Request exceeds the mailbox size limit", operation);
       if (error instanceof OperationError) throw error;
@@ -5345,6 +5477,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       kind === "interrupt" &&
       state.pendingInterrupt?.requestId === requestId &&
       state.pendingInterrupt.assignmentRequestId === submitOptions.controlAssignmentRequestId;
+    const acknowledgement = (state: ManagedAgentState) =>
+      options.freshTerminal && kind === "steer" ? state.steeringAck : state.lastAck;
     let acknowledgementObserved = false;
     options.onChanged();
     try {
@@ -5352,10 +5486,17 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       try {
         state = await waitForState(
           runtime.mailboxPath,
-          (candidate) => candidate.lastAck?.requestId === requestId || acceptedInterrupt(candidate),
+          (candidate) =>
+            acknowledgement(candidate)?.requestId === requestId || acceptedInterrupt(candidate),
           { timeoutMs: 5000, signal },
         );
       } catch (error) {
+        if (options.freshTerminal && kind === "steer")
+          fail(
+            "internal_failure",
+            "Steering outcome is indeterminate for request " + requestId,
+            operation,
+          );
         if (kind === "interrupt") {
           let current: ManagedAgentState | undefined;
           try {
@@ -5437,11 +5578,19 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           }
         } else throw error;
       }
-      if (state.lastAck?.requestId !== requestId && !acceptedInterrupt(state))
+      if (acknowledgement(state)?.requestId !== requestId && !acceptedInterrupt(state))
         fail("internal_failure", "Agent acknowledgement identity did not match", operation);
-      if (kind === "interrupt")
-        requireCompatibleBuild(options.build, state.build, operation, `Agent ${state.agentLabel}`);
-      const ack = state.lastAck?.requestId === requestId ? state.lastAck : undefined;
+      if (kind === "interrupt" || (options.freshTerminal && kind === "steer"))
+        requireCompatibleBuild(options.build, state.build, operation, "Agent " + state.agentLabel);
+      if (
+        options.freshTerminal &&
+        kind === "steer" &&
+        (state.activeRequestId ?? state.completedRequestId) !==
+          submitOptions.controlAssignmentRequestId
+      )
+        fail("internal_failure", "Steering acknowledgement assignment did not match", operation);
+      const observedAck = acknowledgement(state);
+      const ack = observedAck?.requestId === requestId ? observedAck : undefined;
       if (
         !sameIdentity(state, {
           version: state.version,
@@ -5464,6 +5613,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         fail("target_not_found", error.message, operation);
       }
       acknowledgementObserved = true;
+      if (runtime.steeringUncertain === requestId) runtime.steeringUncertain = undefined;
       if (ack && !ack.accepted && !acceptedInterrupt(state)) {
         const category =
           ack.code === "busy" || ack.code === "idle"
@@ -5518,7 +5668,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                   cwd: runtime.cwd,
                   updatedAt: current.updatedAt,
                 }) &&
-                current.lastAck?.requestId === requestId &&
+                acknowledgement(current)?.requestId === requestId &&
                 current.pendingInterrupt?.requestId !== requestId
               ) {
                 removeRequest(runtime.mailboxPath, requestId);
@@ -5546,7 +5696,15 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     params: Extract<Params, { action: "steer" | "interrupt" | "reply" | "inspect" }>,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
-    const resolved = await resolveRuntime(context, params.agent, params.action, signal);
+    const resolved =
+      options.freshTerminal && params.action === "steer"
+        ? await verifyCoreSteeringTarget(context, params.agent, signal).then(({ runtime }) => ({
+            runtime,
+            agent: { steerable: true },
+            assignmentRequestId: runtime.activeRequestId,
+            controlState: "working" as const,
+          }))
+        : await resolveRuntime(context, params.agent, params.action, signal);
     const { runtime, agent, assignmentRequestId, controlState } = resolved;
     if (params.action === "inspect") {
       const snapshot = await inspectHerdrAgent(
@@ -5676,7 +5834,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         fail("target_not_found", "Agent identity changed before reply", "reply");
     }
     const limits = readConfig();
-    const manager = await options.managerEvidence?.(context, params.files ?? []);
+    const manager = options.freshTerminal
+      ? undefined
+      : await options.managerEvidence?.(context, params.files ?? []);
     const input = prepareMessageInput(
       params.message,
       resolveMessageFiles(context, params.files, operation, manager?.retained, manager?.roots),
@@ -5801,6 +5961,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               try {
                 await verifyCoreTranscriptTarget(context, label, signal);
                 availableTools.push("read_agent_transcript");
+                if (pi.getActiveTools().includes("steer_agent")) {
+                  await verifyCoreSteeringTarget(context, label, signal);
+                  availableTools.push("steer_agent");
+                }
               } catch {
                 // An ineligible row remains visible without a transcript action.
               }
@@ -6786,17 +6950,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         }
         if (core) {
           const startup = readAgentStartupOutcome(path);
+          const live = !!state.activeRequestId;
+          const recover = live ? terminal?.liveRecovery?.recover : terminal?.recoverSettled;
           if (
-            !terminal?.recoverSettled ||
-            terminal.sessionId !== owner ||
+            !recover ||
+            terminal?.sessionId !== owner ||
             state.rootSessionId !== owner ||
             !state.piSessionFile ||
             !state.piSessionId ||
             !state.agentDefinition ||
-            state.activeRequestId ||
-            !state.completedRequestId ||
             !state.lastAck?.accepted ||
-            state.lastAck.requestId !== state.completedRequestId ||
+            (live ? !!state.completedRequestId : !state.completedRequestId) ||
+            state.lastAck.requestId !== (state.activeRequestId ?? state.completedRequestId) ||
             startup?.status !== "ready" ||
             !sameAgentLaunch(startup, state)
           )
@@ -6807,8 +6972,15 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             "integration",
             "Core managed startup",
           );
+          if (live) {
+            requireCompatibleBuild(options.build, state.build, "integration", "Core Agent state");
+            assertUniqueCoreMailbox(runtime, {
+              states: snapshot.mailboxes,
+              issues: snapshot.stateIssues,
+            });
+          }
           runtime.exitExecution = {
-            binding: await terminal.recoverSettled(
+            binding: await recover(
               state.workspaceId,
               {
                 paneId: state.paneId,
@@ -6819,6 +6991,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               signal,
             ),
           };
+          if (live) {
+            const current = assertUniqueCoreMailbox(runtime);
+            if (
+              !sameIdentity(current, state) ||
+              current.activeRequestId !== state.activeRequestId ||
+              current.completedRequestId ||
+              !isDeepStrictEqual(readAgentStartupOutcome(path), startup) ||
+              options.freshTerminal?.owner() !== terminal
+            )
+              throw new Error("Core live Agent identity changed during recovery");
+            runtime.recoveredLive = true;
+          }
         } else if (match?.presence.kind === "live") {
           validateIdentity(runtime, state, match.presence.agent);
           await validateIntegration(runtime, context, { signal });
@@ -6826,10 +7010,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         } else validateIdentity(runtime, state);
         if (signal.aborted) return;
         runtimes.set(runtime.label, runtime);
-        watchOwnerMessages(runtime, context, signal);
+        if (!runtime.recoveredLive) watchOwnerMessages(runtime, context, signal);
         if (runtime.activeRequestId) {
           watchResult(runtime, context, signal);
-          watchAsk(runtime, context, signal);
+          if (!runtime.recoveredLive) watchAsk(runtime, context, signal);
           continue;
         }
         if (!runtime.completedRequestId) continue;
@@ -10304,8 +10488,32 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         renderResult: (r: any, o: any, t: any, c: any) =>
           renderCoordinationResult("agent", "transcript", r, o, t, c),
       });
+    const registerSteer = () =>
+      pi.registerTool({
+        ...agentTool,
+        name: "steer_agent",
+        label: "steer agent",
+        description: "Cooperatively change a live direct Agent's current assignment.",
+        parameters: agentMessageParameters,
+        promptSnippet: undefined,
+        promptGuidelines: [FILE_HANDOFF_GUIDANCE],
+        execute: (
+          id: string,
+          params: any,
+          signal: AbortSignal | undefined,
+          update: unknown,
+          ctx: ExtensionContext,
+        ) => agentTool.execute(id, { action: "steer", ...params }, signal, update, ctx),
+        renderCall: (a: unknown, t: any, c: any) =>
+          renderCoordinationCall("agent", "steer", a, t, c),
+        renderResult: (r: any, o: any, t: any, c: any) =>
+          renderCoordinationResult("agent", "steer", r, o, t, c),
+      });
     if (options.freshTerminal) {
-      if (controllerScope.kind === "root") registerTranscript();
+      if (controllerScope.kind === "root") {
+        registerTranscript();
+        if (options.freshTerminal.restoredOrdinary) registerSteer();
+      }
       return;
     }
     pi.registerTool({
@@ -10330,25 +10538,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       renderResult: (r: any, o: any, t: any, c: any) =>
         renderCoordinationResult("agent", "continue", r, o, t, c),
     });
-    pi.registerTool({
-      ...agentTool,
-      name: "steer_agent",
-      label: "steer agent",
-      description: "Cooperatively change a live direct Agent's current assignment.",
-      parameters: agentMessageParameters,
-      promptSnippet: undefined,
-      promptGuidelines: [FILE_HANDOFF_GUIDANCE],
-      execute: (
-        id: string,
-        params: any,
-        signal: AbortSignal | undefined,
-        update: unknown,
-        ctx: ExtensionContext,
-      ) => agentTool.execute(id, { action: "steer", ...params }, signal, update, ctx),
-      renderCall: (a: unknown, t: any, c: any) => renderCoordinationCall("agent", "steer", a, t, c),
-      renderResult: (r: any, o: any, t: any, c: any) =>
-        renderCoordinationResult("agent", "steer", r, o, t, c),
-    });
+    registerSteer();
     pi.registerTool({
       ...agentTool,
       name: "interrupt_agent",
@@ -10479,6 +10669,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     if (options.freshTerminal && scope.kind === "root") {
       if (params.action === "list") return listAction(ctx, signal);
       if (params.action === "transcript") return transcriptAction(ctx, params.agent, signal);
+      if (params.action === "steer" && options.freshTerminal.owner()?.liveRecovery)
+        return controlAction(ctx, params, signal);
     }
     if (
       options.freshTerminal &&
