@@ -556,6 +556,39 @@ test("stale recovery reports a concurrent claimant as occupied", () => {
   }
 });
 
+for (const [stage, afterListing] of [
+  ["before listing", false],
+  ["after listing", true],
+] as const) {
+  test(`stale recovery treats owner retirement ${stage} re-verification as contention`, (t) => {
+    const path = temporaryPath();
+    const id = randomUUID();
+    const originalReaddir = fs.readdirSync;
+    let listings = 0;
+    t.mock.method(fs, "readdirSync", (...args: Parameters<typeof fs.readdirSync>) => {
+      if (args[0] !== path || ++listings !== 3) return originalReaddir(...args);
+      if (!afterListing) rmSync(path, { recursive: true, force: true });
+      const entries = originalReaddir(...args);
+      if (afterListing) rmSync(path, { recursive: true, force: true });
+      return entries;
+    });
+    syncBuiltinESMExports();
+    try {
+      mkdirSync(path, 0o700);
+      writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+      throws(
+        () => claimProcessLock(path),
+        (error: unknown) => error instanceof ProcessLockOccupiedError,
+      );
+      equal(listings, 3);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      rmSync(dirname(path), { recursive: true, force: true });
+    }
+  });
+}
+
 test("stale recovery rejects malformed evidence without touching it", () => {
   const path = temporaryPath();
   const owner = "2147483647-stale";

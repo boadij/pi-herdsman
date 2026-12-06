@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.58.3](https://github.com/boadij/pi-herdsman/compare/v0.58.2...v0.58.3) (2026-12-05)
+
+
+### Other Changes
+
+* **deps:** track runtime and bundled extension updates ([#1287](https://github.com/boadij/pi-herdsman/issues/1287)) ([2e8562e](https://github.com/boadij/pi-herdsman/commit/2e8562e15c055ea55b6ccb2e4b9097dbdaaa5231))
+* **deps:** update dependency pi-bots to v0.6.1 ([#1289](https://github.com/boadij/pi-herdsman/issues/1289)) ([8a6bec6](https://github.com/boadij/pi-herdsman/commit/8a6bec6234181ef56e890df474e2f23eba8aae55))
+* **deps:** update dependency pi-web-access to v0.48.0 ([#1290](https://github.com/boadij/pi-herdsman/issues/1290)) ([0ee6c0d](https://github.com/boadij/pi-herdsman/commit/0ee6c0d313a04bc185da3f2c02e9a4cc06d4018e))
+
 ## [0.58.2](https://github.com/boadij/pi-herdsman/compare/v0.58.1...v0.58.2) (2026-12-04)
 
 
