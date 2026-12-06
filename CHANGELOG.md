@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.58.4](https://github.com/boadij/pi-herdsman/compare/v0.58.3...v0.58.4) (2026-12-06)
+
+
+### Other Changes
+
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.4 ([#1292](https://github.com/boadij/pi-herdsman/issues/1292)) ([24da015](https://github.com/boadij/pi-herdsman/commit/24da015c830954aef23e95a08361987716104fce))
+
 ## [0.58.3](https://github.com/boadij/pi-herdsman/compare/v0.58.2...v0.58.3) (2026-12-05)
 
 
