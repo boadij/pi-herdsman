@@ -624,3 +624,36 @@ function assertOccupied(path: string): void {
     },
   );
 }
+
+test("live holder that wins the canonical name before quarantine is restored", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const originalRename = fs.renameSync;
+  let live: ReturnType<typeof acquireProcessLock> | undefined;
+  let raced = false;
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+      if (source === path && !raced) {
+        raced = true;
+        // A live holder replaces the stale claim after it was judged stale.
+        rmSync(path, { recursive: true, force: true });
+        live = acquireProcessLock(path);
+      }
+      return originalRename(source, destination);
+    });
+    syncBuiltinESMExports();
+
+    assertOccupied(path);
+    equal(raced, true);
+    deepEqual(readLiveProcessLock(path), live!.claim);
+    // No third process may acquire while the live holder still holds it.
+    assertOccupied(path);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    live?.release();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});

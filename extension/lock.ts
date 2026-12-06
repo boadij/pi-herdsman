@@ -444,11 +444,21 @@ export function acquireProcessLock(
     } catch (error) {
       throw new Error(recoverMessage, { cause: error });
     }
-    if (quarantinedOwner !== observedOwner) throw new ProcessLockOccupiedError(occupiedMessage);
+    // A live claimant may have replaced the stale claim between the check and
+    // the move. Put it back so its lock is not lost; if the canonical name was
+    // already retaken, the quarantined claim stays aside for inspection.
+    const restoreQuarantine = (): never => {
+      try {
+        fs.renameSync(quarantine, claimDir);
+      } catch {
+        // Canonical name was retaken; leave the quarantined claim untouched.
+      }
+      throw new ProcessLockOccupiedError(occupiedMessage);
+    };
+    if (quarantinedOwner !== observedOwner) restoreQuarantine();
     try {
       const quarantinedClaim = readProcessLockOwner(quarantine, observedOwner, verifyIntegrity);
-      if (JSON.stringify(quarantinedClaim) !== JSON.stringify(staleOwner))
-        throw new ProcessLockOccupiedError(occupiedMessage);
+      if (JSON.stringify(quarantinedClaim) !== JSON.stringify(staleOwner)) restoreQuarantine();
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError) throw error;
       throw new Error(verifyMessage, { cause: error });
