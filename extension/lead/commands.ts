@@ -1,5 +1,9 @@
 import { formatShutdownOutcome, type createHierarchyShutdown } from "./shutdown.ts";
-import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
 import { formatRuntimeBuild, type RuntimeBuild } from "../compatibility.ts";
 import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
@@ -41,6 +45,7 @@ import {
 
 type LeadCommandHost = {
   nativeLayout?(ctx: ExtensionContext): void;
+  coreManager?: boolean;
   hierarchyShutdown: ReturnType<typeof createHierarchyShutdown>;
   collectOwnedSessionUsage(
     ctx: ExtensionContext,
@@ -292,7 +297,9 @@ type HerdsmanMenuSection =
 export async function openHerdsmanMenu(
   ctx: ExtensionCommandContext,
   host: Pick<LeadCommandHost, "selectMenu" | "build"> &
-    Partial<Pick<LeadCommandHost, "leadExecutionPresentation" | "isLead" | "roleActive">>,
+    Partial<
+      Pick<LeadCommandHost, "leadExecutionPresentation" | "isLead" | "roleActive" | "coreManager">
+    >,
   actions: Partial<Record<HerdsmanMenuSection, () => Promise<void>>>,
 ): Promise<void> {
   let selectedSection = "execution";
@@ -327,16 +334,28 @@ export async function openHerdsmanMenu(
       },
       {
         value: "manager",
-        label: "Project management",
-        description: host.roleActive?.("manager") ? "Active" : "Inactive",
-        help: "Coordinate independent project work across Git branches.",
+        label: host.coreManager ? "Manager" : "Project management",
+        description: host.coreManager
+          ? host.roleActive?.("manager")
+            ? "Active · message_chief only"
+            : "Inactive · available for this verified Core Lead"
+          : host.roleActive?.("manager")
+            ? "Active"
+            : "Inactive",
+        help: host.coreManager
+          ? "Activate or leave Manager mode. Core Manager supports message_chief only; project placement, recovery, and forced termination are unavailable."
+          : "Coordinate independent project work across Git branches.",
       },
-      {
-        value: "chief",
-        label: "Chief coordination",
-        description: host.roleActive?.("chief") ? "Active" : "Inactive",
-        help: "Supervise Managers and unassigned Leads across Herdsman.",
-      },
+      ...(!host.coreManager
+        ? [
+            {
+              value: "chief",
+              label: "Chief coordination",
+              description: host.roleActive?.("chief") ? "Active" : "Inactive",
+              help: "Supervise Managers and unassigned Leads across Herdsman.",
+            },
+          ]
+        : []),
       {
         value: "settings",
         label: "Settings",
@@ -2101,6 +2120,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           manager: () => this.openRoleMenu("manager", ctx),
           chief: () => this.openRoleMenu("chief", ctx),
         }),
+        ...(host.coreManager && { manager: () => this.openRoleMenu("manager", ctx) }),
         settings: () => this.openSettingsMenu(ctx),
         stats: () => this.showSessionStats(ctx),
       });
@@ -2116,11 +2136,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           title,
           active
             ? [
-                {
-                  value: "overview",
-                  label: role === "manager" ? "Project overview" : "Overview",
-                },
-                ...(role === "manager"
+                ...(!host.coreManager || role !== "manager"
+                  ? [
+                      {
+                        value: "overview",
+                        label: role === "manager" ? "Project overview" : "Overview",
+                      },
+                    ]
+                  : []),
+                ...(role === "manager" && !host.coreManager
                   ? [
                       {
                         value: "pending-removals",
@@ -2128,11 +2152,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       },
                     ]
                   : []),
-                {
-                  value: "refresh",
-                  label: role === "manager" ? "Refresh Manager profile" : "Refresh profile",
-                  help: "Apply definition changes after the current turn becomes idle.",
-                },
+                ...(!host.coreManager || role !== "manager"
+                  ? [
+                      {
+                        value: "refresh",
+                        label: role === "manager" ? "Refresh Manager profile" : "Refresh profile",
+                        help: "Apply definition changes after the current turn becomes idle.",
+                      },
+                    ]
+                  : []),
                 { value: "leave", label: `Leave ${name} mode` },
               ]
             : [
@@ -2161,7 +2189,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     ): Promise<void> {
       try {
         if (action === "open" && host.roleActive(role)) {
-          await host.openSupervisionOverview(ctx);
+          if (host.coreManager && role === "manager")
+            ctx.ui.notify("Manager mode active · available tool: message_chief.", "info");
+          else await host.openSupervisionOverview(ctx);
           return;
         }
         if (action !== "open" && !host.roleActive(role))
@@ -2201,4 +2231,28 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
   };
+}
+
+export function registerCoreManagerCommands(
+  pi: Pick<ExtensionAPI, "registerCommand">,
+  runtime: Pick<ReturnType<typeof createLeadCommandRuntime>, "runRoleCommand">,
+): void {
+  const registerNoArgs = (
+    name: string,
+    description: string,
+    action: (ctx: ExtensionCommandContext) => Promise<void>,
+  ) =>
+    pi.registerCommand(name, {
+      description,
+      handler: async (rawArgs, ctx) => {
+        if (rawArgs.trim()) ctx.ui.notify(`Usage: /${name}`, "error");
+        else await action(ctx);
+      },
+    });
+  registerNoArgs("manager", "Activate Manager or show native Manager status", (ctx) =>
+    runtime.runRoleCommand("manager", "open", ctx),
+  );
+  registerNoArgs("manager-leave", "Leave native Manager mode", (ctx) =>
+    runtime.runRoleCommand("manager", "leave", ctx),
+  );
 }

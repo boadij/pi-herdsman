@@ -50,6 +50,7 @@ import {
   type CoordinatorStartAttempt,
   verifyAssignedLeadDefinition,
   writeCoordinatorStartAttempt,
+  requireHerdrManagerPlacement,
 } from "../supervision.ts";
 import { coordinatorSessionDirectory, reserveCoordinatorSession } from "../coordinator-session.ts";
 import {
@@ -550,7 +551,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const lease = host.managerLease();
     if (!manager || !lease || !host.sameManagerDescriptor(manager, lease.descriptor))
       throw new Error("Manager lease is no longer active");
-    const scope = await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, signal);
+    const scope = await host.worktreeGroupScope(
+      host.pi,
+      ctx,
+      requireHerdrManagerPlacement(manager).workspaceId,
+      signal,
+    );
     const assignments = host.findProjectAssignmentBySession(
       host.supervisionRuntime(),
       manager.repoKey,
@@ -714,16 +720,26 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const lease = host.managerLease();
     if (!manager || !lease || !host.sameManagerDescriptor(manager, lease.descriptor))
       throw new Error("Manager lease is no longer active");
-    const group = await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, signal);
+    const group = await host.worktreeGroupScope(
+      host.pi,
+      ctx,
+      requireHerdrManagerPlacement(manager).workspaceId,
+      signal,
+    );
     if (group.repoKey !== manager.repoKey)
       throw new Error("Manager worktree group is not authoritative");
-    const localScope = await localRepositoryScope(host.pi, ctx, manager.workspaceId, signal);
+    const localScope = await localRepositoryScope(
+      host.pi,
+      ctx,
+      requireHerdrManagerPlacement(manager).workspaceId,
+      signal,
+    );
     if (!localScope.isPrimary || localScope.repoKey !== manager.repoKey)
       throw new Error("Manager checkout is not the verified primary checkout");
     const topology = await host.runHerdr(
       host.pi,
       ctx,
-      ["worktree", "list", "--workspace", manager.workspaceId],
+      ["worktree", "list", "--workspace", requireHerdrManagerPlacement(manager).workspaceId],
       { signal },
     );
     if (
@@ -775,7 +791,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const checkoutPath = resolve(worktree.path);
     if (sameDirectory(checkoutPath, topology.source.source_checkout_path))
       throw new Error("The Manager's primary checkout cannot be removed");
-    if (worktree.open_workspace_id === manager.workspaceId)
+    if (worktree.open_workspace_id === requireHerdrManagerPlacement(manager).workspaceId)
       throw new Error("The Manager's primary workspace cannot be removed");
     if (saved.status === "verified") {
       const fresh = readAssignmentSessionCheckout(assignment);
@@ -1267,7 +1283,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                       "worktree",
                       "open",
                       "--workspace",
-                      current.manager.workspaceId,
+                      requireHerdrManagerPlacement(current.manager).workspaceId,
                       "--path",
                       current.checkoutPath,
                       "--no-focus",
@@ -1277,7 +1293,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   workspaceId = opened?.workspace?.workspace_id;
                   if (
                     !workspaceId ||
-                    workspaceId === current.manager.workspaceId ||
+                    workspaceId === requireHerdrManagerPlacement(current.manager).workspaceId ||
                     !sameDirectory(opened?.worktree?.path ?? "", current.checkoutPath)
                   )
                     throw new Error(
@@ -1382,7 +1398,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         await host.reconcileProjectAssignments(
           ctx,
           candidate.manager.repoKey,
-          candidate.manager.workspaceId,
+          requireHerdrManagerPlacement(candidate.manager).workspaceId,
           candidate.sourceCheckoutPath,
           true,
           branch,
@@ -1508,7 +1524,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const localScope = await localRepositoryScope(
       host.pi,
       ctx,
-      initialManager.workspaceId,
+      requireHerdrManagerPlacement(initialManager).workspaceId,
       operationSignal,
     );
     if (!localScope.isPrimary || localScope.repoKey !== initialManager.repoKey)
@@ -1516,7 +1532,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const initialTopology = await host.runHerdr(
       host.pi,
       ctx,
-      ["worktree", "list", "--workspace", initialManager.workspaceId],
+      ["worktree", "list", "--workspace", requireHerdrManagerPlacement(initialManager).workspaceId],
       { signal: operationSignal },
     );
     if (
@@ -1528,7 +1544,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     await host.reconcileProjectAssignments(
       ctx,
       initialManager.repoKey,
-      initialManager.workspaceId,
+      requireHerdrManagerPlacement(initialManager).workspaceId,
       initialTopology.source.source_checkout_path,
       false,
       branch,
@@ -1566,7 +1582,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const group = await host.worktreeGroupScope(
         host.pi,
         ctx,
-        manager.workspaceId,
+        requireHerdrManagerPlacement(manager).workspaceId,
         operationSignal,
       );
       if (group.repoKey !== manager.repoKey)
@@ -1574,7 +1590,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const localScope = await localRepositoryScope(
         host.pi,
         ctx,
-        manager.workspaceId,
+        requireHerdrManagerPlacement(manager).workspaceId,
         operationSignal,
       );
       if (!localScope.isPrimary || localScope.repoKey !== manager.repoKey)
@@ -1582,7 +1598,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const topology = await host.runHerdr(
         host.pi,
         ctx,
-        ["worktree", "list", "--workspace", manager.workspaceId],
+        ["worktree", "list", "--workspace", requireHerdrManagerPlacement(manager).workspaceId],
         { signal: operationSignal },
       );
       if (
@@ -2338,7 +2354,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const localScope = await localRepositoryScope(
         host.pi,
         ctx,
-        manager.workspaceId,
+        requireHerdrManagerPlacement(manager).workspaceId,
         operationSignal,
       );
       if (!localScope.isPrimary || localScope.repoKey !== manager.repoKey)
@@ -2346,7 +2362,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       const topology = await host.runHerdr(
         host.pi,
         ctx,
-        ["worktree", "list", "--workspace", manager.workspaceId],
+        ["worktree", "list", "--workspace", requireHerdrManagerPlacement(manager).workspaceId],
         { signal: operationSignal },
       );
       if (
@@ -2443,7 +2459,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       await host.reconcileProjectAssignments(
         ctx,
         manager.repoKey,
-        manager.workspaceId,
+        requireHerdrManagerPlacement(manager).workspaceId,
         targetPath,
         false,
         branch,
@@ -2551,12 +2567,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     await clean(candidate.checkoutPath);
     const targetOccupants = await host.herdrSessionSnapshot(host.pi, ctx, operationSignal);
     const managerOccupants = targetOccupants.agents.filter(
-      (agent) => agent.workspace_id === candidate.manager.workspaceId && host.isPiAgent(agent),
+      (agent) =>
+        agent.workspace_id === requireHerdrManagerPlacement(candidate.manager).workspaceId &&
+        host.isPiAgent(agent),
     );
     const isCurrentManager = (agent: (typeof managerOccupants)[number]) =>
-      agent.workspace_id === candidate.manager.workspaceId &&
-      agent.pane_id === candidate.manager.paneId &&
-      agent.tab_id === candidate.manager.tabId &&
+      agent.workspace_id === requireHerdrManagerPlacement(candidate.manager).workspaceId &&
+      agent.pane_id === requireHerdrManagerPlacement(candidate.manager).paneId &&
+      agent.tab_id === requireHerdrManagerPlacement(candidate.manager).tabId &&
       host.herdrSessionId(agent) === candidate.manager.piSessionId;
     if (
       managerOccupants.filter(isCurrentManager).length !== 1 ||
@@ -2817,7 +2835,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 );
                 const currentTargetOccupants = targetOccupantsNow.agents.filter(
                   (agent) =>
-                    agent.workspace_id === current.manager.workspaceId && host.isPiAgent(agent),
+                    agent.workspace_id ===
+                      requireHerdrManagerPlacement(current.manager).workspaceId &&
+                    host.isPiAgent(agent),
                 );
                 if (
                   currentTargetOccupants.filter(isCurrentManager).length !== 1 ||
@@ -3177,10 +3197,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       !sameManagerDescriptor(manager, leadRuntime.managerLease.descriptor)
     )
       throw new Error("Manager lease is no longer active");
-    const localScope = await localRepositoryScope(pi, ctx, manager.workspaceId, signal);
+    const localScope = await localRepositoryScope(
+      pi,
+      ctx,
+      requireHerdrManagerPlacement(manager).workspaceId,
+      signal,
+    );
     if (!localScope.isPrimary || localScope.repoKey !== manager.repoKey)
       throw new Error("Manager checkout is not the verified primary checkout");
-    const primaryWorkspaceId = manager.workspaceId;
+    const primaryWorkspaceId = requireHerdrManagerPlacement(manager).workspaceId;
     const runtime = supervisionRuntime();
     const verifyManagerAuthority = (before: string) => {
       const currentLease = host.managerLease();
@@ -3765,7 +3790,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     }
     const promptPaths: string[] = [];
     try {
-      const currentScope = await localRepositoryScope(pi, ctx, manager.workspaceId, signal);
+      const currentScope = await localRepositoryScope(
+        pi,
+        ctx,
+        requireHerdrManagerPlacement(manager).workspaceId,
+        signal,
+      );
       const current = await currentManager(ctx);
       if (
         !currentScope.isPrimary ||
@@ -5669,7 +5699,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       throw new Error("Manager lease is no longer active");
     const managerAuthority = manager;
     const managerLeaseId = lease.descriptor.leaseId;
-    const scope = await host.worktreeGroupScope(host.pi, ctx, manager.workspaceId, ctx.signal);
+    const scope = await host.worktreeGroupScope(
+      host.pi,
+      ctx,
+      requireHerdrManagerPlacement(manager).workspaceId,
+      ctx.signal,
+    );
     if (scope.repoKey !== manager.repoKey)
       throw new Error("Manager workspace authority could not be verified");
     const assignment = host.readProjectAssignment(
@@ -5715,7 +5750,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         const currentScope = await host.worktreeGroupScope(
           host.pi,
           ctx,
-          currentManager.workspaceId,
+          requireHerdrManagerPlacement(currentManager).workspaceId,
           ctx.signal,
         );
         if (currentScope.repoKey !== assignment.repoKey)
@@ -5843,7 +5878,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 !liveManager ||
                 !host.sameManagerDescriptor(liveManager, managerAuthority) ||
                 liveManager.repoKey !== assignment.repoKey ||
-                liveManager.workspaceId !== managerAuthority.workspaceId
+                requireHerdrManagerPlacement(liveManager).workspaceId !==
+                  requireHerdrManagerPlacement(managerAuthority).workspaceId
               )
                 throw new Error("Manager authority changed before required evidence was updated");
             },

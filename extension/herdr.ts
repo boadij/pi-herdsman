@@ -11,7 +11,7 @@ import {
   statSync,
 } from "node:fs";
 import { createConnection, type Socket } from "node:net";
-import { isAbsolute, join, resolve, toNamespacedPath } from "node:path";
+import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
@@ -679,6 +679,16 @@ export async function gitRepositoryScope(
   ]);
   const isPrimary = sameDirectory(gitDir, commonDir);
   return { checkoutPath, canonicalRepoKey: commonDir, isPrimary };
+}
+
+export async function gitManagerRepositoryScope(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  const scope = await gitRepositoryScope(pi, cwd, signal);
+  if (!scope.isPrimary) throw new Error("Manager activation requires the primary checkout");
+  return { ...scope, repoKey: scope.canonicalRepoKey, repoName: basename(scope.checkoutPath) };
 }
 
 export async function localRepositoryScope(

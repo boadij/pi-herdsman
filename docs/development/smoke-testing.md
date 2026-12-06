@@ -102,7 +102,13 @@ compatibility checks, build, isolation, Herdr setup, and cleanup. They are
 integration checks, not replacements for real-model acceptance.
 
 [`core-app --simulated`](../../scripts/core-app-smoke.md) runs ordinary Pi in a
-private native Core server on supported macOS installations. It covers basic,
+private native Core server on supported macOS installations. `core-manager --simulated`
+uses real Pi 1.8.0 in documented RPC mode inside the private Core terminal and
+a fresh primary repository. It verifies registered extension commands, exact
+Core/session admission, one `/manager` transition, shared descriptor and tool
+status, and one normal `/manager-leave` release. This tests RPC command
+invocation, not TUI interaction; separate command/menu tests cover that
+projection. Ambiguous runs retain the lane. The Core App scenario covers basic,
 repeated, overlapping and nested delegation without App or the normal Pi
 profile. Real-model mode refuses before launch until the harness can use
 credentials without risking writes to the normal profile.

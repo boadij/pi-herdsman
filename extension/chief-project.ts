@@ -86,6 +86,7 @@ import {
   readCoordinatorStartAttempt,
   matchesStartupAttestation,
   sameManagerDescriptor,
+  requireHerdrManagerPlacement,
   verifyManagerCoordinationAuthority,
   writeCoordinatorStartAttempt,
   type ChiefDescriptor,
@@ -481,10 +482,11 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     terminalId?: string,
   ) {
     const { signal } = ctx;
+    const placement = requireHerdrManagerPlacement(descriptor);
     const scope = await localRepositoryScope(
       pi,
       { ...ctx, cwd: repository.checkoutPath },
-      descriptor.workspaceId,
+      placement.workspaceId,
       signal,
     );
     if (
@@ -500,9 +502,9 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       host.build,
       requireCompatibleBuild,
     );
-    if (!(await host.remoteIdentity(ctx, descriptor)))
+    if (!(await host.remoteIdentity(ctx, placement)))
       throw new Error("Manager Herdr placement or session identity could not be verified");
-    await verifyPaneProcess(ctx, repository, descriptor, descriptor.claim.pid, terminalId);
+    await verifyPaneProcess(ctx, repository, placement, placement.claim.pid, terminalId);
     await host.assertChief(ctx);
     const current = readManagerDescriptorStatus(runtime, repository.canonicalRepoKey);
     if (!current?.live || !sameManagerDescriptor(current.descriptor, descriptor))
@@ -512,7 +514,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
   async function verifyPaneProcess(
     ctx: ExtensionContext,
     repository: Repository,
-    placement: Pick<ManagerDescriptor, "paneId" | "tabId" | "workspaceId">,
+    placement: { paneId: string; tabId: string; workspaceId: string },
     pid: number,
     terminalId?: string,
   ) {
@@ -587,13 +589,14 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     admission?: ProcessLockClaim,
   ): Promise<boolean> {
     const { session } = guard;
+    const placement = requireHerdrManagerPlacement(descriptor);
     if (
       descriptor.piSessionId !== session.id ||
       !descriptor.piSessionFile ||
       !sameObservedSessionPath(descriptor.piSessionFile, session.path) ||
-      descriptor.workspaceId !== guard.workspaceId ||
-      descriptor.tabId !== guard.tabId ||
-      descriptor.paneId !== guard.paneId
+      placement.workspaceId !== guard.workspaceId ||
+      placement.tabId !== guard.tabId ||
+      placement.paneId !== guard.paneId
     )
       throw new Error("Manager lease does not match the requested Pi session and pane");
     const currentRecovery = () =>
@@ -1291,10 +1294,16 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       const status = readManagerDescriptorStatus(host.runtime(), repository.canonicalRepoKey);
       if (status?.live) {
         try {
-          const group = await worktreeGroupScope(pi, ctx, status.descriptor.workspaceId, signal);
+          const group = await worktreeGroupScope(
+            pi,
+            ctx,
+            requireHerdrManagerPlacement(status.descriptor).workspaceId,
+            signal,
+          );
+          const managerPlacement = requireHerdrManagerPlacement(status.descriptor);
           activeManager =
             group.workspaceIds.includes(workspaceId) &&
-            !!(await host.remoteIdentity(ctx, status.descriptor));
+            !!(await host.remoteIdentity(ctx, managerPlacement));
         } catch (error) {
           if (message)
             throw new Error(

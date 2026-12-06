@@ -1,5 +1,10 @@
 import { readPeerPolicy } from "../config.ts";
-import { listManagerDescriptors, readSessionKind, sameManagerDescriptor } from "../supervision.ts";
+import {
+  isHerdrManagerDescriptor,
+  listManagerDescriptors,
+  readSessionKind,
+  sameManagerDescriptor,
+} from "../supervision.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   captureSenderEnvironment,
@@ -208,7 +213,7 @@ export function readRootOwners(
   }
   try {
     const candidates = listManagerDescriptors(runtime).filter(
-      (candidate) => candidate.workspaceId === workspaceId,
+      (candidate) => isHerdrManagerDescriptor(candidate) && candidate.workspaceId === workspaceId,
     );
     if (candidates.length === 1) {
       const candidate = candidates[0]!;
@@ -218,6 +223,7 @@ export function readRootOwners(
   } catch {
     /* Unavailable authority remains unknown. */
   }
+  if (manager && "nativeIdentity" in manager) manager = undefined;
   const ownerSessionIds = new Set(
     mailboxes.flatMap(({ state }) =>
       state.workspaceId === workspaceId ? [state.ownerSessionId] : [],

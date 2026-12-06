@@ -27,3 +27,24 @@ existing `auth.json` symlink fallback is not read-only: Pi may refresh persisted
 OAuth credentials during inference. A passing simulated run does not establish
 real-model, normal-profile, or Herdr App GUI acceptance. The legacy `core`
 scenario still tests Herdr, not native Core.
+
+## Native Core Manager smoke
+
+On the same supported macOS setup, run:
+
+```sh
+npm run smoke -- core-manager --simulated
+```
+
+This scenario creates a unique primary test repository, verifies its exact
+Manager status through the shared read-only authority reader, then launches real
+Pi 1.8.0 in documented RPC mode inside the private Core terminal. It verifies
+`get_commands` registers both extension commands and correlates the exact RPC
+session and native Core admission before invoking `/manager` once with `prompt`.
+Prompt acceptance is not activation: shared status must show the exact live
+descriptor, including Core/session/process binding, and the Manager status
+projection must expose only `message_chief`. The same exact session invokes
+`/manager-leave` once, after which shared status must confirm release. This
+exercises RPC-mode extension command invocation, not TUI interaction; command/menu
+projection remains covered separately. Ambiguous runs retain the lane and do not
+retry, leave, or clean up.

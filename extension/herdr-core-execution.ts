@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import {
   assertCoreLaunchSupported,
   coreSessionDirectory,
@@ -56,6 +57,7 @@ export function coreTerminalOwner(
           {
             ctx,
             cwd: input.cwd,
+            sessionDir: dirname(input.session.path),
             dispatchIfAuthorized(dispatch) {
               const authorized = () => {
                 input.assertAuthorized();

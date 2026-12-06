@@ -13,6 +13,7 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
 import { devNull, tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import {
@@ -46,10 +47,13 @@ import {
   listCoordinationMessagePaths,
   managerDescriptorPath,
   claimManagerLease,
+  requireHerdrManagerPlacement,
   removeChiefMessage,
   readChiefMessage,
   readProjectAssignment,
   readManagerDescriptor,
+  readManagerDescriptorStatus,
+  sameManagerDescriptor,
   readManagerRecoveryReference,
   readCoordinatorStartAttempt,
   writeCoordinatorStartAttempt,
@@ -187,7 +191,7 @@ test("Manager Required evidence route removes persisted evidence and cancellatio
     runtimeStorage,
   );
   t.after(() => managerLease.release());
-  const manager = managerLease.descriptor;
+  const manager = requireHerdrManagerPlacement(managerLease.descriptor);
   const projectRuntime = createLeadProjectRuntime({
     leadRuntime: { roleSuspended: false } as any,
     activeRole: () => "manager",
@@ -5546,7 +5550,10 @@ async function checkManagerAutoStart(
       JSON.stringify(pi.entries.filter((entry: any) => String(entry.customType).includes("error"))),
     );
     assert.equal(
-      readManagerDescriptor(supervisionRuntime(), repoKey)?.workspaceId,
+      (() => {
+        const descriptor = readManagerDescriptor(supervisionRuntime(), repoKey);
+        return descriptor && "workspaceId" in descriptor ? descriptor.workspaceId : undefined;
+      })(),
       expectManager ? WORKSPACE : undefined,
     );
     assert.equal(
@@ -7162,6 +7169,200 @@ test("Manager auto-start suspends and invalidates Lead when identity cleanup rel
     delete process.env.HERDR_TAB_ID;
     delete process.env.HERDR_PANE_ID;
     setLeadEnvironment();
+  }
+});
+
+test("Core /manager handler acquires and releases a real isolated Manager lease", async (t) => {
+  const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
+  const { createLeadCommandRuntime, registerCoreManagerCommands } =
+    await import("./lead/commands.ts");
+  const root = mkdtempSync(join(tmpdir(), "core-manager-transition-"));
+  const home = join(root, "home");
+  mkdirSync(home, { mode: 0o700 });
+  t.mock.method(os, "userInfo", () => ({
+    username: "herdsman-test",
+    uid: process.getuid?.() ?? 0,
+    gid: process.getgid?.() ?? 0,
+    shell: "/bin/sh",
+    homedir: home,
+  }));
+  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const oldSocket = process.env.HERDR_SOCKET_PATH;
+  const checkout = join(root, "repo");
+  mkdirSync(checkout);
+  assert.equal(spawnSync("git", ["init", "--quiet", checkout]).status, 0);
+  process.env.PI_CODING_AGENT_DIR = join(root, "profile");
+  delete process.env.HERDR_SOCKET_PATH;
+  const sessionId = randomUUID();
+  const sessionFile = join(root, "session.jsonl");
+  const entries: any[] = [{ type: "session", id: sessionId, cwd: checkout }];
+  writeFileSync(sessionFile, JSON.stringify(entries[0]) + "\n");
+  const binding = {
+    server: {
+      endpoint: join(root, "core.sock"),
+      id: "a".repeat(32),
+      socket: "core-socket",
+      pid: process.pid,
+      birth: "core-server-birth",
+      peer: "core-peer",
+    },
+    process: {
+      address: "core-process-address",
+      created: Date.now(),
+      pid: process.pid,
+      birth: "core-process-birth",
+      argv: ["pi"],
+      cwd: checkout,
+    },
+    session: { id: sessionId, path: sessionFile },
+  };
+  const identity = {
+    backend: "core" as const,
+    endpoint: binding.server.endpoint,
+    serverId: binding.server.id,
+  };
+  const runtime = supervisionRuntime(identity);
+  const { gitManagerRepositoryScope } = await import("./herdr.ts");
+  const gitPi = {
+    exec: async (command: string, args: string[], options: { cwd: string }) => {
+      const result = spawnSync(command, args, { cwd: options.cwd, encoding: "utf8" });
+      return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+    },
+  };
+  const scope = () => gitManagerRepositoryScope(gitPi as any, checkout);
+  let branch: any[] = [];
+  const ctx: any = fakeContext();
+  ctx.cwd = checkout;
+  ctx.sessionManager.getSessionId = () => sessionId;
+  ctx.sessionManager.getSessionFile = () => sessionFile;
+  ctx.sessionManager.getBranch = () => branch;
+  ctx.sessionManager.getEntries = () => entries;
+  ctx.waitForIdle = async () => {};
+  ctx.isIdle = () => true;
+  const roleEntry = (role: string) => ({
+    type: "custom",
+    customType: "pi-herdsman-role",
+    data: { sessionId, role, leadTools: ["read"] },
+  });
+  const host: any = {
+    processRole: "lead",
+    controllerScope: { kind: "root" },
+    identity: { workspaceId: randomUUID() },
+    explicitSessionCurrent: () => true,
+    pi: fakePi().pi,
+    build: HERDSMAN_BUILD,
+    managerIdentity: () => ({ backend: "core", binding }),
+    managerScope: scope,
+    acquireRoleAdmission: (selected: any) => {
+      assert.deepEqual(selected, {
+        backend: "core",
+        endpoint: identity.endpoint,
+        serverId: identity.serverId,
+      });
+      return { release: () => {} };
+    },
+    supervisionRuntime: (selected?: any) => supervisionRuntime(selected),
+    sessionLeadRoleState: readLeadRoleState,
+    activationGuard: () => {},
+    prepareSupervisoryProfile: () => ({}),
+    prepareLead: () => ({ definition: { name: "lead" } }),
+    applyLead: () => {},
+    claimManagerLease,
+    persistRole: (role: string) => {
+      branch = [...branch, roleEntry(role)];
+      writeFileSync(
+        sessionFile,
+        [...entries, ...branch].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+      );
+    },
+    persistCoordinatorState: () => true,
+    persistLeadCoordination: () => true,
+    publishLeadRole: async () => {},
+    clearSupervisionUI: () => {},
+    clearNormalUI: () => {},
+    startSupervisionUI: () => {},
+    startNormalUI: () => {},
+    markLeadCoordinationUnhealthy: () => {},
+    readManagerDescriptorStatus,
+    sameManagerDescriptor,
+    assertCurrentLeadCoordination: () => {},
+    getLeadTools: () => ["read"],
+    normalizeLeadTools: (tools: string[]) => tools,
+    normalizeBaseTools: (tools: string[]) => tools,
+    captureInheritedTools: () => {},
+    setLeadTools: () => {},
+    commitSupervisoryProfile: () => {},
+    reconcileRoleTools: () => {},
+    advancePeerPresenceGeneration: () => {},
+    removeCoordinatorPresence: () => {},
+    coordinationHealthy: () => true,
+    scheduleCoordinatorPresence: async () => {},
+    appendDurableError: (_pi: unknown, _ctx: unknown, _kind: string, error: Error) => {
+      throw error;
+    },
+  };
+  const transitions = createLeadRoleTransitions(
+    {
+      controllerRole: "lead",
+      roleSuspended: false,
+      chiefMode: "inactive",
+      chiefModeGeneration: 0,
+      managerModeGeneration: 0,
+      sessionGeneration: 0,
+    } as any,
+    host,
+  );
+  const notices: string[] = [];
+  ctx.ui.notify = (message: string) => notices.push(message);
+  let underlyingError: unknown;
+  const commandRuntime = createLeadCommandRuntime({
+    coreManager: true,
+    roleActive: (role: string) => role === "manager" && transitions.activeManager(),
+    switchRole: async (commandContext: any, target: any) => {
+      try {
+        const result = await transitions.switchRole(commandContext, target);
+        if (result) commandContext.ui.notify(result);
+      } catch (error) {
+        underlyingError = error;
+        throw error;
+      }
+    },
+  } as any);
+  const registered = new Map<string, any>();
+  registerCoreManagerCommands(
+    { registerCommand: (name: string, options: unknown) => registered.set(name, options) } as any,
+    commandRuntime,
+  );
+  try {
+    assert.equal(process.env.HERDR_SOCKET_PATH, undefined);
+    await registered.get("manager").handler("", ctx);
+    assert.ifError(underlyingError);
+    assert.equal(transitions.activeManager(), true);
+    assert.ok(notices.includes("Manager mode active."));
+    const canonicalRepoKey = (await scope()).canonicalRepoKey;
+    assert.deepEqual(readManagerRecoveryReference(runtime, canonicalRepoKey), {
+      version: 1,
+      canonicalRepoKey,
+      piSessionId: sessionId,
+      piSessionFile: sessionFile,
+    });
+    const status = readManagerDescriptorStatus(runtime, canonicalRepoKey);
+    assert.equal(status?.live, true);
+    assert.equal(status?.descriptor.piSessionId, sessionId);
+    assert.deepEqual(status?.descriptor.build, HERDSMAN_BUILD);
+    assert.deepEqual(status?.descriptor.nativeIdentity, { backend: "core", binding });
+    await registered.get("manager-leave").handler("", ctx);
+    assert.ifError(underlyingError);
+    assert.equal(transitions.activeManager(), false);
+    assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
+    assert.equal(readManagerRecoveryReference(runtime, canonicalRepoKey), undefined);
+    assert.ok(notices.some((notice) => notice.startsWith("Lead execution:")));
+  } finally {
+    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+    if (oldSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = oldSocket;
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

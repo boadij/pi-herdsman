@@ -20,6 +20,7 @@ import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 const PI = "PI_HERDSMAN_CORE_PI";
 const RESERVATION = "PI_HERDSMAN_CORE_RESERVATION";
 const PROFILE_PROOF = "PI_HERDSMAN_CORE_PROFILE_PROOF";
+const CHECKOUT_PROOF = "PI_HERDSMAN_CORE_CHECKOUT_PROOF";
 
 export function detectTerminalEnvironment(env = process.env) {
   const legacy = env.HERDR_ENV === "1";
@@ -67,9 +68,10 @@ function settings(owner?: CoreBinding): CoreLaunchConfig {
   const profile = e.PI_CODING_AGENT_DIR;
   const sessionDir = e.PI_CODING_AGENT_SESSION_DIR;
   const proof = e[PROFILE_PROOF];
+  const checkout = e[CHECKOUT_PROOF];
   check(detectTerminalEnvironment() === "core" && endpoint, "missing native endpoint/address");
   check(
-    e[RESERVATION] && proof && profile && profile === getAgentDir() && sessionDir,
+    e[RESERVATION] && proof && checkout && profile && profile === getAgentDir() && sessionDir,
     "missing exact managed profile or reservation",
   );
   const home = realpathSync(userInfo().homedir);
@@ -80,6 +82,7 @@ function settings(owner?: CoreBinding): CoreLaunchConfig {
     join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
     uid,
   );
+  check(checkoutProof(process.cwd()) === checkout, "managed target checkout changed");
   return normalSettings(endpoint, { pi, core, profile, proof }, sessionDir, process.cwd());
 }
 
@@ -204,7 +207,7 @@ export type CoreBinding = { server: Server; process: Process; session: Session }
 type OrdinaryTerminal = { tty: number; launchPid: number; launchBirth: string };
 export type OrdinaryCoreBinding = CoreBinding & {
   terminal: OrdinaryTerminal;
-  installed: { core: string; pi: string; profile: string; proof: string };
+  installed: { core: string; pi: string; profile: string; proof: string; checkout: string };
 };
 function isOrdinaryCoreOwner(owner: CoreBinding): owner is OrdinaryCoreBinding {
   return "terminal" in owner && "installed" in owner;
@@ -291,18 +294,21 @@ function observeOrdinaryTerminal(t: { pid: number }, pid: number, birth: string)
   return { tty: current.tty, launchPid: t.pid, launchBirth: launch.birth };
 }
 
-function profileProof(cwd: string) {
-  const checkout = lstatSync(cwd, { bigint: true });
-  check(checkout.isDirectory() && realpathSync.native(cwd) === cwd, "noncanonical checkout");
+function profileProof(_cwd: string) {
   const helper = trustedHelper();
   check(helper, "native Core observer unavailable");
-  const sha = createHash("sha256").update(readFileSync(helper)).digest("hex");
-  return sha + ":" + checkout.dev + ":" + checkout.ino;
+  return createHash("sha256").update(readFileSync(helper)).digest("hex");
+}
+
+function checkoutProof(cwd: string) {
+  const checkout = lstatSync(cwd, { bigint: true });
+  check(checkout.isDirectory() && realpathSync.native(cwd) === cwd, "noncanonical checkout");
+  return String(checkout.dev) + ":" + String(checkout.ino);
 }
 
 function normalSettings(
   endpoint: string,
-  installed: OrdinaryCoreBinding["installed"],
+  installed: { core: string; pi: string; profile: string; proof: string },
   sessionDir: string,
   cwd: string,
 ): CoreLaunchConfig {
@@ -328,7 +334,7 @@ function normalSettings(
   }
   validateSocketDirectory(endpoint);
   const helper = trustedHelper();
-  check(helper && profileProof(cwd) === proof, "admitted checkout or native Core observer changed");
+  check(helper && profileProof(cwd) === proof, "trusted native Core observer changed");
   return {
     endpoint,
     core,
@@ -367,7 +373,13 @@ export async function observeOrdinaryCoreSession(
     join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
     uid,
   );
-  const installed = { core, pi, profile: getAgentDir(), proof: profileProof(ctx.cwd) };
+  const installed = {
+    core,
+    pi,
+    profile: getAgentDir(),
+    proof: profileProof(ctx.cwd),
+    checkout: checkoutProof(ctx.cwd),
+  };
   const session = ordinaryCoreSession(ctx);
   const { birth, execution } = ownedProcess(process.pid, "execution");
   check(execution?.exe === pi && execution.cwd === ctx.cwd, "current Pi executable/cwd mismatch");
@@ -385,7 +397,9 @@ export async function observeOrdinaryCoreSession(
     const terminal = observeOrdinaryTerminal(t, process.pid, birth);
     checkServerProcess(server);
     check(
-      profileProof(ctx.cwd) === installed.proof && equal(ordinaryCoreSession(ctx), session),
+      profileProof(ctx.cwd) === installed.proof &&
+        checkoutProof(ctx.cwd) === installed.checkout &&
+        equal(ordinaryCoreSession(ctx), session),
       "current Pi execution changed",
     );
     return {
@@ -424,7 +438,7 @@ function verifyOrdinaryContext(owner: OrdinaryCoreBinding, ctx: ExtensionContext
     "admitted Pi session or native environment changed",
   );
   check(
-    profileProof(p.cwd) === installed.proof,
+    profileProof(p.cwd) === installed.proof && checkoutProof(p.cwd) === installed.checkout,
     "admitted checkout or native Core observer changed",
   );
 }
@@ -636,6 +650,7 @@ export async function launchCore(
   authority: {
     ctx: ExtensionContext;
     cwd: string;
+    sessionDir: string;
     dispatchIfAuthorized(dispatch: () => void): void;
   },
 ): Promise<CoreBinding> {
@@ -644,7 +659,19 @@ export async function launchCore(
   if (ordinary) {
     verifyOrdinaryContext(ordinary, authority.ctx);
   }
-  const config = settings(owner);
+  const ownerConfig = settings(owner);
+  const targetCheckout = checkoutProof(authority.cwd);
+  const config = normalSettings(
+    owner.server.endpoint,
+    ordinary?.installed ?? {
+      core: ownerConfig.core,
+      pi: ownerConfig.pi,
+      profile: ownerConfig.profile,
+      proof: ownerConfig.proof,
+    },
+    authority.sessionDir,
+    authority.cwd,
+  );
   check(authority.ctx.isProjectTrusted(), "trusted launch authority required");
   const home = process.env.HOME;
   check(home && isAbsolute(home), "missing absolute owner HOME");
@@ -653,9 +680,9 @@ export async function launchCore(
       (ordinary || equal(owner.server, admittedServer)) &&
       owner.process.pid === process.pid &&
       owner.process.address === coreTerminalAddress() &&
-      authority.cwd === owner.process.cwd &&
-      dirname(owner.session.path) === config.sessionDir &&
-      dirname(session.path) === config.sessionDir &&
+      dirname(owner.session.path) === ownerConfig.sessionDir &&
+      dirname(session.path) === authority.sessionDir &&
+      realpathSync(authority.cwd) === authority.cwd &&
       session.path !== owner.session.path &&
       session.id !== owner.session.id,
     "missing peer or exact launch sessions",
@@ -702,7 +729,7 @@ export async function launchCore(
         : owner;
       const params = {
         argv,
-        cwd: p.cwd,
+        cwd: authority.cwd,
         name,
         no_parent: true,
         no_notify: true,
@@ -723,6 +750,7 @@ export async function launchCore(
             runId,
           } satisfies Reservation),
           [PROFILE_PROOF]: config.proof,
+          [CHECKOUT_PROOF]: targetCheckout,
           PATH: config.path,
           PI_CODING_AGENT_DIR: config.profile,
           PI_CODING_AGENT_SESSION_DIR: config.sessionDir,
@@ -738,11 +766,12 @@ export async function launchCore(
         if (ordinary) verifyOrdinaryContext(ordinary, authority.ctx);
         else
           check(
-            profileProof(p.cwd) === config.proof,
+            profileProof(p.cwd) === ownerConfig.proof && checkoutProof(authority.cwd) === targetCheckout,
             "admitted checkout or native Core observer changed",
           );
         sessionHeader(owner.session, p.cwd);
-        sessionHeader(session, p.cwd);
+        check(dirname(session.path) === authority.sessionDir, "target session directory mismatch");
+        sessionHeader(session, authority.cwd);
         checkServerProcess(server);
         dispatched = true;
         reply = launch(params);
@@ -756,9 +785,9 @@ export async function launchCore(
         typeof t?.address === "string" && /^t[0-9a-z]+$/.test(t.address) && t.address !== p.address,
         "missing/ambiguous launch address",
       );
-      sameTerminal(t, t.address, p.cwd, argv);
+      sameTerminal(t, t.address, authority.cwd, argv);
       const found = await call("terminal.get", { terminal: t.address });
-      sameTerminal(found, t.address, p.cwd, argv);
+      sameTerminal(found, t.address, authority.cwd, argv);
       check(
         found.created_ms === t.created_ms && (t.pid === null || t.pid === found.pid),
         "launch generation changed",

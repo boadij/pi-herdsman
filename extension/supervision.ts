@@ -21,6 +21,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { CoreBinding } from "./herdr-core.ts";
 import {
   acquireProcessLock,
   coordinatorAdmissionClaimIsCurrent,
@@ -1569,9 +1570,37 @@ function canonicalProfileDirectory(path = resolve(nodeOnlyAgentDir())): string {
   }
 }
 
-export function supervisionRuntime(socket = socketPath()): SupervisionRuntime {
-  if (!socket) throw new Error("HERDR_SOCKET_PATH is required");
-  const runtimeHash = createHash("sha256").update(socket).digest("hex");
+export type SupervisionRuntimeIdentity =
+  | { backend: "herdr"; socket: string }
+  | { backend: "core"; endpoint: string; serverId: string };
+
+export function supervisionRuntime(
+  selected: string | SupervisionRuntimeIdentity = socketPath()!,
+): SupervisionRuntime {
+  if (
+    (typeof selected === "string" && !selected) ||
+    (typeof selected !== "string" &&
+      (!selected ||
+        (selected.backend === "core" &&
+          (Object.keys(selected).sort().join() !== "backend,endpoint,serverId" ||
+            !isAbsolute(selected.endpoint) ||
+            !/^[a-f0-9]{32}$/.test(selected.serverId))) ||
+        (selected.backend === "herdr" &&
+          (Object.keys(selected).sort().join() !== "backend,socket" || !selected.socket)) ||
+        (selected.backend !== "core" && selected.backend !== "herdr")))
+  )
+    throw new Error("A verified terminal runtime identity is required");
+  const runtimeHash =
+    typeof selected === "string"
+      ? createHash("sha256").update(selected).digest("hex")
+      : selected.backend === "herdr"
+        ? createHash("sha256").update(selected.socket).digest("hex")
+        : createHash("sha256")
+            .update("core\0")
+            .update(selected.endpoint)
+            .update("\0")
+            .update(selected.serverId)
+            .digest("hex");
   const runtimeRoot = join(herdsmanDataRoot(), "runtime");
   const root = join(runtimeRoot, "supervision-v2", runtimeHash);
   const profile = canonicalProfileDirectory();
@@ -2174,32 +2203,61 @@ export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
   };
 }
 
-export type ManagerDescriptor = {
+type ManagerDescriptorBase = {
   version: 1;
   build?: RuntimeBuild;
   leaseId: string;
   claim: ProcessLockClaim;
   piSessionId: string;
   piSessionFile?: string;
-  paneId: string;
-  tabId: string;
-  workspaceId: string;
   socketKey: string;
   profileKey: string;
   repoKey: string;
   canonicalRepoKey: string;
   createdAt: number;
 };
-export type ManagerIdentity = Pick<
-  ManagerDescriptor,
-  | "piSessionId"
-  | "piSessionFile"
-  | "paneId"
-  | "tabId"
-  | "workspaceId"
-  | "repoKey"
-  | "canonicalRepoKey"
-> & { build: RuntimeBuild; createdAt?: number };
+/** Missing nativeIdentity is the unchanged, valid Herdr descriptor format. */
+export type ManagerDescriptor =
+  | (ManagerDescriptorBase & {
+      nativeIdentity?: never;
+      paneId: string;
+      tabId: string;
+      workspaceId: string;
+    })
+  | (ManagerDescriptorBase & { nativeIdentity: { backend: "core"; binding: CoreBinding } });
+export type ManagerIdentity =
+  | (Pick<
+      ManagerDescriptorBase,
+      "piSessionId" | "piSessionFile" | "repoKey" | "canonicalRepoKey"
+    > & {
+      build: RuntimeBuild;
+      createdAt?: number;
+      paneId: string;
+      tabId: string;
+      workspaceId: string;
+    })
+  | (Pick<
+      ManagerDescriptorBase,
+      "piSessionId" | "piSessionFile" | "repoKey" | "canonicalRepoKey"
+    > & {
+      build: RuntimeBuild;
+      createdAt?: number;
+      nativeIdentity: { backend: "core"; binding: CoreBinding };
+    });
+
+export function isHerdrManagerDescriptor(
+  descriptor: ManagerDescriptor,
+): descriptor is Extract<ManagerDescriptor, { paneId: string }> {
+  return !("nativeIdentity" in descriptor);
+}
+
+export function requireHerdrManagerPlacement(
+  descriptor: ManagerDescriptor,
+): Extract<ManagerDescriptor, { paneId: string }> {
+  if (!isHerdrManagerDescriptor(descriptor))
+    throw new Error("Verified Herdr Manager placement is unavailable");
+  return descriptor;
+}
 export type ManagerLease = {
   descriptor: ManagerDescriptor;
   runtime: SupervisionRuntime;
@@ -3002,23 +3060,62 @@ export function settleCoordinatorStartAttempt(
   return settleCoordinatorStartupRecord(runtime, expected);
 }
 
+function validCoreBinding(value: unknown): value is CoreBinding {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const binding = value as Record<string, unknown>;
+  if (Object.keys(binding).sort().join() !== "process,server,session") return false;
+  const server = binding.server as Record<string, unknown> | null;
+  const process = binding.process as Record<string, unknown> | null;
+  const session = binding.session as Record<string, unknown> | null;
+  return (
+    !!server &&
+    !!process &&
+    !!session &&
+    Object.keys(server).sort().join() === "birth,endpoint,id,peer,pid,socket" &&
+    typeof server.endpoint === "string" &&
+    isAbsolute(server.endpoint) &&
+    typeof server.id === "string" &&
+    /^[a-f0-9]{32}$/.test(server.id) &&
+    validNativeIdentity(server.socket) &&
+    Number.isSafeInteger(server.pid) &&
+    (server.pid as number) > 0 &&
+    validNativeIdentity(server.birth) &&
+    validNativeIdentity(server.peer) &&
+    Object.keys(process).sort().join() === "address,argv,birth,created,cwd,pid" &&
+    validNativeIdentity(process.address) &&
+    Number.isSafeInteger(process.created) &&
+    (process.created as number) >= 0 &&
+    Number.isSafeInteger(process.pid) &&
+    (process.pid as number) > 0 &&
+    validNativeIdentity(process.birth) &&
+    Array.isArray(process.argv) &&
+    process.argv.every((arg) => typeof arg === "string") &&
+    typeof process.cwd === "string" &&
+    isAbsolute(process.cwd) &&
+    Object.keys(session).sort().join() === "id,path" &&
+    validSession(session.id) &&
+    typeof session.path === "string" &&
+    isAbsolute(session.path)
+  );
+}
+
 function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  const keys = [
+  const common = [
     "version",
     "leaseId",
     "claim",
     "piSessionId",
-    "paneId",
-    "tabId",
-    "workspaceId",
     "repoKey",
     "canonicalRepoKey",
     "socketKey",
     "profileKey",
     "createdAt",
   ];
+  const legacy = ["paneId", "tabId", "workspaceId"];
+  const core = Object.hasOwn(r, "nativeIdentity");
+  const keys = [...common, ...(core ? ["nativeIdentity"] : legacy)];
   return (
     Object.keys(r).every(
       (key) => keys.includes(key) || key === "piSessionFile" || key === "build",
@@ -3031,9 +3128,18 @@ function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
     validSession(r.piSessionId) &&
     (r.piSessionFile === undefined ||
       (typeof r.piSessionFile === "string" && r.piSessionFile.length > 0)) &&
-    validNativeIdentity(r.paneId) &&
-    validNativeIdentity(r.tabId) &&
-    validNativeIdentity(r.workspaceId) &&
+    (core
+      ? !!r.nativeIdentity &&
+        typeof r.nativeIdentity === "object" &&
+        !Array.isArray(r.nativeIdentity) &&
+        Object.keys(r.nativeIdentity).sort().join() === "backend,binding" &&
+        (r.nativeIdentity as Record<string, unknown>).backend === "core" &&
+        validCoreBinding((r.nativeIdentity as Record<string, unknown>).binding) &&
+        (r.nativeIdentity as { binding: CoreBinding }).binding.session.id === r.piSessionId &&
+        (r.nativeIdentity as { binding: CoreBinding }).binding.session.path === r.piSessionFile
+      : validNativeIdentity(r.paneId) &&
+        validNativeIdentity(r.tabId) &&
+        validNativeIdentity(r.workspaceId)) &&
     validNativeIdentity(r.repoKey) &&
     validCanonicalRepoKey(r.canonicalRepoKey) &&
     validNativeIdentity(r.socketKey) &&
@@ -3056,9 +3162,13 @@ export function sameManagerDescriptor(
     actual.claim.id === expected.claim.id &&
     actual.piSessionId === expected.piSessionId &&
     actual.piSessionFile === expected.piSessionFile &&
-    actual.paneId === expected.paneId &&
-    actual.tabId === expected.tabId &&
-    actual.workspaceId === expected.workspaceId &&
+    ("nativeIdentity" in actual
+      ? "nativeIdentity" in expected &&
+        isDeepStrictEqual(actual.nativeIdentity, expected.nativeIdentity)
+      : !("nativeIdentity" in expected) &&
+        actual.paneId === expected.paneId &&
+        actual.tabId === expected.tabId &&
+        actual.workspaceId === expected.workspaceId) &&
     actual.socketKey === expected.socketKey &&
     actual.profileKey === expected.profileKey &&
     actual.repoKey === expected.repoKey &&
@@ -3225,9 +3335,14 @@ export function claimManagerLease(
     !validSession(identity.piSessionId) ||
     (identity.piSessionFile !== undefined &&
       (typeof identity.piSessionFile !== "string" || !identity.piSessionFile)) ||
-    !validNativeIdentity(identity.paneId) ||
-    !validNativeIdentity(identity.tabId) ||
-    !validNativeIdentity(identity.workspaceId) ||
+    ("nativeIdentity" in identity
+      ? identity.nativeIdentity.backend !== "core" ||
+        !validCoreBinding(identity.nativeIdentity.binding) ||
+        identity.nativeIdentity.binding.session.id !== identity.piSessionId ||
+        identity.nativeIdentity.binding.session.path !== identity.piSessionFile
+      : !validNativeIdentity(identity.paneId) ||
+        !validNativeIdentity(identity.tabId) ||
+        !validNativeIdentity(identity.workspaceId)) ||
     !validNativeIdentity(identity.repoKey) ||
     !validCanonicalRepoKey(identity.canonicalRepoKey) ||
     (identity.createdAt !== undefined &&
@@ -3246,9 +3361,9 @@ export function claimManagerLease(
     claim: lease.claim,
     piSessionId: identity.piSessionId,
     ...(identity.piSessionFile !== undefined ? { piSessionFile: identity.piSessionFile } : {}),
-    paneId: identity.paneId,
-    tabId: identity.tabId,
-    workspaceId: identity.workspaceId,
+    ...("nativeIdentity" in identity
+      ? { nativeIdentity: identity.nativeIdentity }
+      : { paneId: identity.paneId, tabId: identity.tabId, workspaceId: identity.workspaceId }),
     socketKey: basename(runtime.root),
     profileKey: runtime.managerProfileKey,
     repoKey: identity.repoKey,

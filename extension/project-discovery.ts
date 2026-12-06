@@ -22,6 +22,7 @@ import {
   readManagerDescriptorStatus,
   readManagerRecoveryReference,
   sameManagerDescriptor,
+  requireHerdrManagerPlacement,
   type ManagerDescriptor,
   type ManagerRecoveryReference,
   type SupervisionRuntime,
@@ -368,7 +369,8 @@ export async function discoverEnvironment(
           !checkout ||
           !project.workspaces.some(
             (workspace) =>
-              workspace.workspaceId === status.descriptor.workspaceId &&
+              workspace.workspaceId ===
+                requireHerdrManagerPlacement(status.descriptor).workspaceId &&
               workspace.checkoutPath === checkout &&
               workspace.isPrimary,
           )

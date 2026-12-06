@@ -464,6 +464,8 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     "herdsman-stats",
     "herdsman-definitions",
     "herdsman-placement",
+    "manager",
+    "manager-leave",
   ]);
   await lead.commandOptions.get("lead-orchestrate").handler("", { ...ctx, isIdle: () => false });
   assert.match(notices.at(-1)!, /Pi is busy/);
@@ -570,7 +572,13 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     if (screens.length === 1) {
       assert.deepEqual(
         items.map((item) => item.split("  ")[0]),
-        ["Lead mode", "Agents & definitions", "Settings", "Usage & costs"],
+        ["Lead mode", "Agents & definitions", "Manager", "Settings", "Usage & costs"],
+      );
+      assert.equal(
+        items.some((item) =>
+          /chief|placement|recovery|stop|remove|termination|destructive/i.test(item),
+        ),
+        false,
       );
       return "Settings";
     }

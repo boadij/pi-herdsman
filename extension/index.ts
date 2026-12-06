@@ -5,10 +5,13 @@ import {
   coreTerminalAddress,
   detectTerminalEnvironment,
   observeOrdinaryCoreSession,
+  verifyOrdinaryCoreSession,
   coreWorkspace,
+  type OrdinaryCoreBinding,
 } from "./herdr-core.ts";
 import { coreTerminalOwner, coreManagedAdmission } from "./herdr-core-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
+import { registerCoreManagerCommands } from "./lead/commands.ts";
 import type {
   BuildSystemPromptOptions,
   ExtensionAPI,
@@ -59,6 +62,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { scanAgentStates } from "./mailbox.ts";
+import { gitManagerRepositoryScope } from "./herdr.ts";
 import type { OwnerMessageRecord } from "./mailbox.ts";
 import {
   prepareMessageInput,
@@ -158,7 +162,7 @@ import {
   quarantineChiefMessage,
   chiefMessageQuarantined,
   listChiefMessagePaths,
-  supervisionRuntime,
+  supervisionRuntime as createSupervisionRuntime,
   readChiefDescriptor,
   writeChiefMessage,
   writeCoordinationMessage,
@@ -300,6 +304,7 @@ const STAFF_TOOLS = [
   "read_staff_transcript",
   "message_staff",
 ] as const;
+const CORE_MANAGER_TOOLS = ["message_chief"] as const;
 const MANAGER_TOOLS = [
   "message_chief",
   ...PEER_TOOLS,
@@ -1195,7 +1200,18 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     },
   };
   const coreLead = processRole === "lead" && terminalEnvironment === "core";
+  let coreBinding: OrdinaryCoreBinding | undefined;
   let coreOwner: (ReturnType<typeof coreTerminalOwner> & { workspaceId: string }) | undefined;
+  const supervisionRuntime = () => {
+    if (!coreLead) return createSupervisionRuntime();
+    if (!coreOwner || !coreBinding)
+      throw new Error("Core supervision requires verified native session admission");
+    return createSupervisionRuntime({
+      backend: "core",
+      endpoint: coreBinding.server.endpoint,
+      serverId: coreBinding.server.id,
+    });
+  };
   const ordinaryTerminal = coreLead
     ? {
         async admit(ctx: ExtensionContext, signal: AbortSignal) {
@@ -1226,6 +1242,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           };
           try {
             withUnassignedSession(id, assertOrdinarySession);
+            coreBinding = binding;
             coreOwner = {
               ...coreTerminalOwner(binding, (dispatch) =>
                 withUnassignedSession(id, () => {
@@ -1237,10 +1254,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                   if (
                     !live ||
                     claim.pid !== activation.claim.pid ||
-                    claim.id !== activation.claim.id
+                    claim.id !== activation.claim.id ||
+                    ctx.sessionManager.getSessionId() !== id
                   )
-                    throw new Error("Ordinary Core Lead lost its session admission");
-                  assertOrdinarySession();
+                    throw new Error("Core execution lost its exact session admission");
+                  // Keep assignment authority, but let the prepared invocation check the current role.
                   dispatch();
                 }),
               ),
@@ -1248,6 +1266,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             };
             return () => {
               coreOwner = undefined;
+              coreBinding = undefined;
               activation.release();
             };
           } catch (error) {
@@ -1557,7 +1576,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     readManagerDescriptorStatus,
     sameManagerDescriptor,
     chiefTools: CHIEF_TOOLS,
-    managerTools: MANAGER_TOOLS,
+    managerTools: coreLead ? CORE_MANAGER_TOOLS : MANAGER_TOOLS,
     invalidateLeadCoordinationState,
     enterChief,
     resetSupervisionSnapshot,
@@ -1773,7 +1792,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       currentManagerAllowedTools: (ctx: ExtensionContext) =>
         leadRuntimes.currentManagerAllowedTools(ctx),
       reconcileRoleTools: () => leadRuntimes.roleTransitions.reconcileRoleTools(),
-      managerTools: MANAGER_TOOLS,
+      managerTools: coreLead ? CORE_MANAGER_TOOLS : MANAGER_TOOLS,
       isActiveManager: () => activeRole() === "manager" && !leadRuntime.roleSuspended,
       isActiveLead: () => activeRole() === "lead",
       prepareLeadSupervisorStateMessage: async (ctx: ExtensionContext) =>
@@ -2732,7 +2751,27 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       leadRuntimes = registerLeadRuntime(pi, {
         leadRuntime,
         leadToolState,
-        ordinaryTerminal,
+        ordinaryTerminal: ordinaryTerminal && {
+          ...ordinaryTerminal,
+          async managerScope(ctx) {
+            if (!coreBinding)
+              throw new Error("Core Manager requires exact native session admission");
+            await verifyOrdinaryCoreSession(coreBinding, ctx, true);
+            return gitManagerRepositoryScope(pi, ctx.cwd, ctx.signal);
+          },
+          managerIdentity() {
+            if (!coreBinding)
+              throw new Error("Core Manager requires exact native session admission");
+            return {
+              backend: "core",
+              binding: {
+                server: coreBinding.server,
+                process: coreBinding.process,
+                session: coreBinding.session,
+              },
+            };
+          },
+        },
         ownedToolNames,
         leadCoordinationToolNames: coreLead
           ? ["delegate_agent", "list_agents", "read_agent_transcript"]
@@ -2864,6 +2903,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       pi.on("session_shutdown", hierarchyShutdown.releasePendingAdmission);
       roleTransitions = leadRuntimes.roleTransitions;
       leadCommandRuntime = leadRuntimes.commandRuntime;
+      if (controllerScope.kind === "root" && coreLead)
+        registerCoreManagerCommands(pi, leadCommandRuntime);
       leadStatusRuntime = leadRuntimes.statusRuntime;
       projectRuntime = leadRuntimes.projectRuntime!;
       leadHerdRunRuntime = leadRuntimes.herdRunRuntime!;

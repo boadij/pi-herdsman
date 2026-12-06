@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
@@ -183,12 +183,8 @@ test(
     terminalArgv[0] = helperFile;
     writeFileSync(helperFile, "immutable helper");
     const checkout = statSync(cwd, { bigint: true });
-    const profileProof =
-      createHash("sha256").update(readFileSync(helperFile)).digest("hex") +
-      ":" +
-      checkout.dev +
-      ":" +
-      checkout.ino;
+    const profileProof = createHash("sha256").update(readFileSync(helperFile)).digest("hex");
+    const checkoutProof = String(checkout.dev) + ":" + String(checkout.ino);
     const id = "a".repeat(32);
     const ambient = { ...process.env };
     const sessionManager = SessionManager.create(cwd, sessions);
@@ -220,6 +216,8 @@ test(
     let writes = 0;
     let loseLaunchReply = false;
     let ordinaryLaunch = false;
+    let launchCwd = cwd;
+    let targetSessions = sessions;
     let projectTrusted = true;
     const explicitExtensions = [
       "--extension",
@@ -231,12 +229,16 @@ test(
     ];
     let authorized = false;
     let launched: typeof terminal | undefined;
+    const rpcSockets = new Set<Socket>();
     const rpc = createServer((socket) => {
+      rpcSockets.add(socket);
+      socket.once("close", () => rpcSockets.delete(socket));
       const methods: string[] = [];
       let buffer = "";
       socket.setEncoding("utf8");
       socket.on("data", (data: string) => {
-        buffer += data;
+        try {
+          buffer += data;
         if (!buffer.endsWith("\n")) return;
         const request = JSON.parse(buffer);
         buffer = "";
@@ -269,7 +271,7 @@ test(
               return;
             }
             assert.equal(request.params.on, undefined);
-            assert.equal(request.params.cwd, cwd);
+            assert.equal(request.params.cwd, launchCwd);
             assert.equal(request.params.keep, true);
             assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
             if (ordinaryLaunch) {
@@ -277,7 +279,15 @@ test(
                 authorized,
                 "the pinned connection must dispatch within the authority check",
               );
+              assert.equal(request.params.cwd, launchCwd);
               assert.equal(request.params.env.PI_CODING_AGENT_DIR, profile);
+              assert.equal(request.params.env.PI_CODING_AGENT_SESSION_DIR, targetSessions);
+              assert.equal(request.params.env.PI_HERDSMAN_CORE_PROFILE_PROOF, profileProof);
+              assert.notEqual(request.params.env.PI_HERDSMAN_CORE_CHECKOUT_PROOF, checkoutProof);
+              assert.deepEqual(
+                JSON.parse(request.params.env.PI_HERDSMAN_CORE_RESERVATION).owner.process.cwd,
+                cwd,
+              );
               assert.equal(request.params.env.PATH, process.env.PATH);
               assert.equal(request.params.env.PROFILE_ONLY_SECRET, undefined);
               assert.deepEqual(
@@ -307,15 +317,18 @@ test(
               "clean-pi-agent",
               exe,
             ]);
-            launchedExecution = { ...execution, argv: request.params.argv.slice(2) };
-            launched = { ...terminal, address: "t3", pid: ownerPid + 1, argv: request.params.argv };
+            launchedExecution = { ...execution, argv: request.params.argv.slice(2), cwd: request.params.cwd };
+            launched = { ...terminal, address: "t3", pid: ownerPid + 1, argv: request.params.argv, cwd: request.params.cwd };
             result = launched;
             break;
           default:
             assert.fail("unexpected Core RPC: " + request.method);
         }
-        const reply = JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n";
-        socket.write(reply);
+          const reply = JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n";
+          socket.write(reply);
+        } catch (error) {
+          socket.destroy(error as Error);
+        }
       });
     });
     try {
@@ -327,6 +340,7 @@ test(
       Object.assign(process.env, {
         PI_HERDSMAN_CORE_RESERVATION: "{}",
         PI_HERDSMAN_CORE_PROFILE_PROOF: profileProof,
+        PI_HERDSMAN_CORE_CHECKOUT_PROOF: checkoutProof,
         PI_HERDSMAN_CORE_PI: exe,
         HC_TERMINAL_ID: terminal.address,
         HC_TERMINAL_SOCKET: endpoint,
@@ -356,12 +370,15 @@ test(
             core: exe,
             profile,
             proof: profileProof,
+            checkout: checkoutProof,
           },
         };
         delete process.env.PI_HERDSMAN_CORE_RESERVATION;
         delete process.env.PI_HERDSMAN_CORE_PROFILE_PROOF;
+        delete process.env.PI_HERDSMAN_CORE_CHECKOUT_PROOF;
         delete process.env.PI_HERDSMAN_CORE_PI;
         try {
+          assert.throws(() => ordinaryCoreSession({ ...ctx, mode: "tui" }), /does not restore/);
           await verifyOrdinaryCoreSession(ordinary, ctx, true);
           observedTty++;
           await assert.rejects(
@@ -373,11 +390,16 @@ test(
           await verifyOrdinaryCoreSession(ordinary, ctx, false);
           await assert.rejects(verifyOrdinaryCoreSession(ordinary, ctx, true));
           writeFileSync(sessionFile, JSON.stringify(header) + "\n", { mode: 0o600 });
-          const targetManager = SessionManager.create(cwd, sessions);
+          const targetCwd = join(lane, "target-checkout");
+          targetSessions = join(lane, "target-sessions");
+          mkdirSync(targetCwd, { mode: 0o700 });
+          mkdirSync(targetSessions, { mode: 0o700 });
+          const targetManager = SessionManager.create(targetCwd, targetSessions);
           const reserved = {
             id: targetManager.getSessionId(),
             path: targetManager.getSessionFile()!,
           };
+          launchCwd = targetCwd;
           writeFileSync(reserved.path, JSON.stringify(targetManager.getHeader()) + "\n", {
             mode: 0o600,
           });
@@ -385,7 +407,10 @@ test(
           process.env.HOME = realpathSync(userInfo().homedir);
           process.env.PATH = "/usr/bin:/bin";
           process.env.PROFILE_ONLY_SECRET = "synthetic-not-for-core";
-          const launch = (dispatchIfAuthorized: (dispatch: () => void) => void) =>
+          const launch = (
+            dispatchIfAuthorized: (dispatch: () => void) => void,
+            sessionDir = targetSessions,
+          ) =>
             launchCore(
               ordinary,
               reserved,
@@ -394,7 +419,7 @@ test(
               [...explicitExtensions, "--provider", "profile-provider", "--model", "profile-model"],
               [],
               undefined,
-              { ctx, cwd, dispatchIfAuthorized },
+              { ctx, cwd: launchCwd, sessionDir, dispatchIfAuthorized },
             );
           projectTrusted = false;
           await assert.rejects(
@@ -402,6 +427,22 @@ test(
             /admitted Pi session or native environment changed/,
           );
           projectTrusted = true;
+          assert.equal(writes, 0);
+          const noncanonicalSessions = join(lane, "target-sessions-alias");
+          symlinkSync(targetSessions, noncanonicalSessions);
+          await assert.rejects(
+            launch(() => assert.fail("noncanonical session directory reached dispatch"), noncanonicalSessions),
+            /untrusted Pi profile, session directory or temporary directory/,
+          );
+          assert.equal(writes, 0, "noncanonical session directory must not launch");
+          assert.equal(launched, undefined, "noncanonical session directory must not create a target process");
+          writeFileSync(reserved.path, JSON.stringify({ ...targetManager.getHeader(), cwd }) + "\n");
+          await assert.rejects(launch((dispatch) => dispatch()), /session header mismatch/);
+          writeFileSync(reserved.path, JSON.stringify(targetManager.getHeader()) + "\n");
+          await assert.rejects(
+            launch((dispatch) => dispatch(), sessions),
+            /missing peer or exact launch sessions/,
+          );
           assert.equal(writes, 0);
           await assert.rejects(
             launch(() => {
@@ -426,12 +467,18 @@ test(
           );
           assert.equal(writes, 0);
           writeFileSync(helperFile, "immutable helper");
-          const owner = coreTerminalOwner(ordinary);
+          const dispatchOrder: string[] = [];
+          const exactSessionAdmitted = { value: true };
+          const owner = coreTerminalOwner(ordinary, (dispatch) => {
+            dispatchOrder.push("session");
+            if (!exactSessionAdmitted.value) throw new Error("exact session admission changed");
+            dispatch();
+          });
           const build = { version: "0.0.0", sha256: "a".repeat(64) };
-          const childExecution = await owner.launch(ctx, {
+          const invocation = {
             label: "scout",
             runId: "run",
-            cwd,
+            cwd: targetCwd,
             extensionPath: "/extension",
             build,
             agentArgs: [
@@ -444,11 +491,30 @@ test(
             env: [],
             session: reserved,
             assertAuthorized() {
+              dispatchOrder.push("role");
+              if (!roleAuthorized) throw new Error("current role authority denied dispatch");
               authorized = true;
             },
-          });
+          };
+          let roleAuthorized = false;
+          exactSessionAdmitted.value = false;
+          await assert.rejects(owner.launch(ctx, invocation), /exact session admission changed/);
+          assert.deepEqual(dispatchOrder, ["session"]);
+          assert.equal(writes, 0, "lost exact session admission must not launch");
+          dispatchOrder.length = 0;
+          exactSessionAdmitted.value = true;
+          await assert.rejects(
+            owner.launch(ctx, invocation),
+            /current role authority denied dispatch/,
+          );
+          assert.deepEqual(dispatchOrder, ["session", "role"]);
+          assert.equal(writes, 0, "unauthorized ordinary role must not launch");
+          dispatchOrder.length = 0;
+          roleAuthorized = true;
+          const childExecution = await owner.launch(ctx, invocation);
           assert.equal(childExecution.paneId, "t3");
           assert.deepEqual(childExecution.session, reserved);
+          assert.deepEqual(dispatchOrder, ["session", "role"]);
           assert.equal(writes, 1);
           const proof = {
             server: ordinary.server,
@@ -458,7 +524,7 @@ test(
               created: launched!.created_ms,
               pid: ownerPid + 1,
               birth: "launched-instance",
-              cwd,
+              cwd: targetCwd,
             },
           };
           const startup = {
@@ -515,6 +581,7 @@ test(
           Object.assign(process.env, {
             PI_HERDSMAN_CORE_RESERVATION: "{}",
             PI_HERDSMAN_CORE_PROFILE_PROOF: profileProof,
+            PI_HERDSMAN_CORE_CHECKOUT_PROOF: checkoutProof,
             PI_HERDSMAN_CORE_PI: exe,
           });
         }
@@ -636,10 +703,13 @@ test(
       const childSession = SessionManager.create(cwd, sessions);
       const target = { path: childSession.getSessionFile()!, id: childSession.getSessionId() };
       writeFileSync(target.path, JSON.stringify(childSession.getHeader()) + "\n", { mode: 0o600 });
+      launchCwd = cwd;
+      targetSessions = sessions;
       const launch = () =>
         launchCore(binding, target, "run", "/extension", [], [], undefined, {
           ctx,
           cwd,
+          sessionDir: sessions,
           dispatchIfAuthorized: (dispatch) => dispatch(),
         });
       if (darwin) {
@@ -712,6 +782,7 @@ test(
     } finally {
       for (const key of Object.keys(process.env)) if (!(key in ambient)) delete process.env[key];
       Object.assign(process.env, ambient);
+      for (const socket of rpcSockets) socket.destroy();
       await new Promise<void>((resolve) => rpc.close(() => resolve()));
       rmSync(lane, { recursive: true, force: true });
     }

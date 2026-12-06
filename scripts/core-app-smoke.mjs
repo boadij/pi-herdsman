@@ -14,6 +14,22 @@ import { coreAppParallelTask, decide } from "./smoke-faux.mjs";
 // Only the Core smoke fixture uses this wire adapter; Pi still runs its real provider client.
 export function coreAppCompletion({ model, messages, tools }, models) {
   if (!models.includes(model) || !Array.isArray(messages)) throw new Error("Unexpected request");
+  const lastMessage = messages.at(-1);
+  const lastUserText =
+    typeof lastMessage?.content === "string"
+      ? lastMessage.content
+      : Array.isArray(lastMessage?.content)
+        ? lastMessage.content
+            .filter((part) => part?.type === "text")
+            .map((part) => part.text)
+            .join("")
+        : undefined;
+  if (
+    model.endsWith("-lead") &&
+    lastMessage?.role === "user" &&
+    lastUserText === "CORE_MANAGER_READINESS_TURN"
+  )
+    return { delta: { role: "assistant", content: "READY" }, finish: "stop" };
   const names = new Map();
   const answer = decide(model, {
     messages: messages.flatMap(({ role, content, tool_calls, tool_call_id }) => {
@@ -58,6 +74,28 @@ export function coreAppCompletion({ model, messages, tools }, models) {
   return { delta, finish: calls.length ? "tool_calls" : "stop" };
 }
 
+const CORE_APP_HANDLER_STAGES = new Set([
+  "request-read",
+  "body-parse",
+  "request-validation",
+  "fixture-completion",
+  "response-construction",
+  "response-write",
+]);
+
+export function isCoreAppHandlerStage(stage) {
+  return CORE_APP_HANDLER_STAGES.has(stage);
+}
+
+export function coreAppFailureReason(error) {
+  const message = typeof error?.message === "string" ? error.message : "";
+  if (message.startsWith("Unexpected request") || message === "Unexpected message role")
+    return "request-validation-refused";
+  if (message.startsWith("Uncorrelated tool result")) return "request-correlation-refused";
+  if (message === "Provider request too large") return "request-size-refused";
+  return "fixture-handler-error";
+}
+
 export async function startCoreAppProvider(models) {
   const token = randomUUID();
   let failure;
@@ -67,6 +105,7 @@ export async function startCoreAppProvider(models) {
       response.writeHead(404).end();
       return;
     }
+    let handlerStage = "request-read";
     try {
       const chunks = [];
       let size = 0;
@@ -75,7 +114,9 @@ export async function startCoreAppProvider(models) {
         if (size > 1024 * 1024) throw new Error("Provider request too large");
         chunks.push(chunk);
       }
+      handlerStage = "body-parse";
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      handlerStage = "fixture-completion";
       const { delta, finish } = coreAppCompletion(body, models);
       requests.set(body.model, (requests.get(body.model) ?? 0) + 1);
       // shortcut: fixed dwell, use a bounded rendezvous if launches exceed this on supported hosts.
@@ -84,24 +125,37 @@ export async function startCoreAppProvider(models) {
         JSON.stringify(body.messages.at(-1)).includes(coreAppParallelTask)
       )
         await delay(8000);
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      for (const choice of [
+      handlerStage = "response-construction";
+      const responseChunks = [
         { delta, finish_reason: null },
         { delta: {}, finish_reason: finish },
-      ])
-        response.write(
+      ].map(
+        (choice) =>
           "data: " +
-            JSON.stringify({
-              id: "smoke",
-              object: "chat.completion.chunk",
-              model: body.model,
-              choices: [{ index: 0, ...choice }],
-            }) +
-            "\n\n",
-        );
+          JSON.stringify({
+            id: "smoke",
+            object: "chat.completion.chunk",
+            model: body.model,
+            choices: [{ index: 0, ...choice }],
+          }) +
+          "\n\n",
+      );
+      handlerStage = "response-write";
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      for (const chunk of responseChunks) response.write(chunk);
       response.end("data: [DONE]\n\n");
     } catch (error) {
-      failure ??= error;
+      const reason = coreAppFailureReason(error);
+      const stage =
+        reason === "request-size-refused"
+          ? "request-read"
+          : reason === "request-validation-refused" || reason === "request-correlation-refused"
+            ? "request-validation"
+            : handlerStage;
+      failure ??= {
+        error,
+        handlerStage: isCoreAppHandlerStage(stage) ? stage : "fixture-completion",
+      };
       response.writeHead(400).end();
     }
   });
@@ -116,8 +170,14 @@ export async function startCoreAppProvider(models) {
     },
     requests,
     verify() {
-      if (failure)
-        throw new Error("Loopback provider refused the smoke request", { cause: failure });
+      if (failure) {
+        const refusal = new Error("Loopback provider refused the smoke request", {
+          cause: failure.error,
+        });
+        refusal.reason = coreAppFailureReason(failure.error);
+        refusal.handlerStage = failure.handlerStage;
+        throw refusal;
+      }
     },
     close() {
       server.close();
@@ -201,11 +261,11 @@ export async function startCoreAppServer(paths, core, home) {
 export async function coreAppRelay(helper, core, { endpoint, child }) {
   await trustedExecutable(helper);
   let binding;
-  return async (use) => {
+  const relay = async (use) => {
     const relay = spawn(helper, ["relay", endpoint, core], {
       env: {},
       stdio: ["pipe", "pipe", "ignore"],
-      timeout: 5000,
+      timeout: 15000,
     });
     const reader = createInterface({ input: relay.stdout });
     const lines = reader[Symbol.asyncIterator]();
@@ -235,10 +295,21 @@ export async function coreAppRelay(helper, core, { endpoint, child }) {
         hello.generation !== 1 ||
         hello.version !== CORE_VERSION ||
         status.version !== CORE_VERSION ||
-        (binding && (binding.peer !== peer || binding.id !== id))
+        (binding &&
+          (binding.peer !== peer ||
+            binding.id !== id ||
+            binding.generation !== hello.generation ||
+            binding.version !== hello.version ||
+            binding.endpoint !== endpoint))
       )
         throw new Error("Isolated Core identity changed or was not proven");
-      binding ??= { peer, id };
+      binding ??= {
+        peer,
+        id,
+        generation: hello.generation,
+        version: hello.version,
+        endpoint,
+      };
       return await use(call);
     } finally {
       reader.close();
@@ -246,6 +317,110 @@ export async function coreAppRelay(helper, core, { endpoint, child }) {
       relay.kill();
     }
   };
+  relay.identity = () =>
+    binding && {
+      coreId: binding.id,
+      generation: binding.generation,
+      version: binding.version,
+      endpoint: binding.endpoint,
+    };
+  return relay;
+}
+
+export function verifyCoreAppIdentity(identity) {
+  if (
+    typeof identity?.coreId !== "string" ||
+    !/^[a-f0-9]{32}$/.test(identity.coreId) ||
+    !Number.isSafeInteger(identity.generation) ||
+    typeof identity.version !== "string" ||
+    !identity.version ||
+    typeof identity.endpoint !== "string" ||
+    !identity.endpoint
+  )
+    throw new Error("Isolated Core runtime identity not proven");
+  return identity;
+}
+
+export function coreRpcExtensionError(text) {
+  const source = String(text);
+  for (let start = source.indexOf("{"); start >= 0; start = source.indexOf("{", start + 1)) {
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let at = start; at < source.length; at++) {
+      const char = source[at];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char.charCodeAt(0) === 92) escaped = true;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') quoted = true;
+      else if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) {
+        try {
+          const record = JSON.parse(source.slice(start, at + 1));
+          if (
+            record.type === "extension_ui_request" &&
+            record.method === "notify" &&
+            record.notifyType === "error" &&
+            typeof record.message === "string"
+          )
+            return {
+              category: "pi-extension-notification-error",
+              message: sanitizeCoreAppErrorMessage(record.message),
+            };
+        } catch {
+          break;
+        }
+        break;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function sanitizeCoreAppErrorMessage(value) {
+  let message = String(value);
+  const path = /(~[\\/]|[A-Za-z]:[\\/]|\/)/u.exec(message);
+  if (path)
+    message =
+      message.slice(0, path.index) +
+      (path[1].startsWith("~") ? "<home-relative-path>" : "<absolute-path>");
+  return message
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/giu, "<uuid>")
+    .replace(/\b(?:Bearer\s+)?[A-Za-z0-9_-]{20,}\b/gu, "<token>")
+    .slice(0, 240);
+}
+
+export function coreRpcResponse(text, id) {
+  const source = String(text);
+  for (let start = source.indexOf("{"); start >= 0; start = source.indexOf("{", start + 1)) {
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let at = start; at < source.length; at++) {
+      const char = source[at];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char.charCodeAt(0) === 92) escaped = true;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') quoted = true;
+      else if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) {
+        try {
+          const response = JSON.parse(source.slice(start, at + 1));
+          if (response.id === id && response.type === "response") return response;
+        } catch {
+          break;
+        }
+        break;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function sanitizeCoreAppPublicText(value, endpoint) {
+  return String(value).replaceAll(endpoint, "<core-endpoint>");
 }
 
 export function verifyCoreAppLead(terminal, launch, target, requireForeground = true) {

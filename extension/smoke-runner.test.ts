@@ -6014,9 +6014,41 @@ test("successful manager recovery projects opt-in Lead diagnostics without chang
 });
 
 test("smoke failure report separates stage from error details", () => {
-  assert.equal(
-    formatSmokeFailure(new TypeError("leave wait timed out"), "manager-leave-output-wait"),
-    "stage: manager-leave-output-wait\nerror: TypeError: leave wait timed out",
+  const privateMessage = "PRIVATE /Users/private-user/secret-repo sk_test_sensitive-message";
+  const error = new TypeError(privateMessage);
+  const privatePath = "/Users/private-user/secret-repo/scripts/smoke.mjs";
+  const privateUuid = "123e4567-e89b-12d3-a456-426614174000";
+  const privateToken = "sk_test_1234567890abcdefghijklmnop";
+  error.stack = [
+    `TypeError: ${privateMessage}`,
+    `    at observe (${privatePath}:14770:31)`,
+    `    at correlate (${privateUuid})`,
+    `    at request (Bearer ${privateToken})`,
+    "    at windows (C:\\Users\\private-user\\secret-repo\\worker.js:3:7)",
+    ...Array.from({ length: 9 }, (_, index) => `    at frame${index} (frame.js:${index + 1}:1)`),
+    "    at ignored (ignored.js:1:1)",
+  ].join("\n");
+  const report = formatSmokeFailure(error, "manager-leave-output-wait");
+  const [stage, details, ...frames] = report.split("\n");
+  assert.equal(stage, "stage: manager-leave-output-wait");
+  assert.equal(details, "error: TypeError");
+  assert.doesNotMatch(report, /PRIVATE|secret-repo|sk_test_sensitive-message/u);
+  assert.equal(frames.length, 12);
+  const [pathFrame, uuidFrame, tokenFrame, windowsFrame] = frames;
+  const lastFrame = frames.at(-1);
+  assert.ok(pathFrame);
+  assert.ok(uuidFrame);
+  assert.ok(tokenFrame);
+  assert.ok(windowsFrame);
+  assert.ok(lastFrame);
+  assert.equal(pathFrame, "at observe");
+  assert.equal(uuidFrame, "at correlate");
+  assert.equal(tokenFrame, "at request");
+  assert.equal(windowsFrame, "at windows");
+  assert.equal(lastFrame, "at frame7");
+  assert.doesNotMatch(
+    report,
+    /private-user|secret-repo|123e4567-e89b-12d3-a456-426614174000|sk_test_1234567890abcdefghijklmnop|ignored\.js/u,
   );
   const stalled = Object.assign(new Error("control: no meaningful progress"), {
     code: "SMOKE_STALLED",
@@ -6030,7 +6062,7 @@ test("smoke failure report separates stage from error details", () => {
   });
   assert.match(
     formatSmokeFailure(stalled, "fallback"),
-    /kind: STALLED[\s\S]*last evidence: \{"pane":"p1"\}/,
+    /kind: STALLED[\s\S]*last evidence: \{"pane":"<redacted>"\}/,
   );
   const timeout = Object.assign(new Error("hard deadline"), {
     code: "SMOKE_TIMEOUT",
