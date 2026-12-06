@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { sameDirectory } from "./herdr.ts";
 
 export function parseGitWorktreeInventory(output: string):
   | {
@@ -235,7 +236,7 @@ export async function provisionGitWorktree(
 
   try {
     const after = await readGitWorktreeInventory(pi, inventoryOptions);
-    const checkout = after?.find((entry) => entry.path === destination);
+    const checkout = after?.find((entry) => sameDirectory(entry.path, destination));
     const observedCommon = realpathSync.native(
       await gitOutput(
         pi,

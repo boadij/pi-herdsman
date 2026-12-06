@@ -1,16 +1,28 @@
+import type { ProjectAssignment } from "./supervision.ts";
+import { isDeepStrictEqual } from "node:util";
 import { reconcileCoordinatorStartup } from "./coordinator-startup.ts";
 import {
   assertCoreLaunchSupported,
   hasCoreManagedLaunch,
+  hasCoreCoordinatorReservation,
   coreTerminalAddress,
   detectTerminalEnvironment,
   observeOrdinaryCoreSession,
+  observeManagedCoreSession,
+  verifyCoreCoordinator,
+  type CoreBinding,
   verifyOrdinaryCoreSession,
   coreWorkspace,
   coreStartupProof,
+  verifyCoreStartup,
+  observeCoreAgent,
   type OrdinaryCoreBinding,
 } from "./herdr-core.ts";
-import { coreTerminalOwner, coreManagedAdmission } from "./herdr-core-execution.ts";
+import {
+  coreTerminalOwner,
+  coreManagedAdmission,
+  launchCoreAssignedLead,
+} from "./herdr-core-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
   BuildSystemPromptOptions,
@@ -62,7 +74,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { scanAgentStates } from "./mailbox.ts";
-import { gitManagerRepositoryScope } from "./herdr.ts";
+import { gitManagerRepositoryScope, gitRepositoryScope } from "./herdr.ts";
 import type { OwnerMessageRecord } from "./mailbox.ts";
 import {
   prepareMessageInput,
@@ -304,6 +316,7 @@ const STAFF_TOOLS = [
   "read_staff_transcript",
   "message_staff",
 ] as const;
+const CORE_MANAGER_TOOLS = ["list_staff", "delegate_work"] as const;
 const MANAGER_TOOLS = [
   "message_chief",
   ...PEER_TOOLS,
@@ -431,7 +444,7 @@ function claimAssignmentLock(
 
 function hasCoreManagedAgentMarkers(env = process.env): boolean {
   return (
-    hasCoreManagedLaunch(env) ||
+    (hasCoreManagedLaunch(env) && !hasCoreCoordinatorReservation(env)) ||
     [
       "PI_HERDSMAN_RUN_ID",
       "PI_HERDSMAN_OWNER_SESSION_ID",
@@ -858,14 +871,40 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       if (assignments.has(id)) throw new Error("This Pi session has a Manager assignment");
       operation();
     });
+  const verifyAssignedCoreOwner = (owner: CoreBinding, dispatch?: () => void) => {
+    const runtime = createSupervisionRuntime({
+      backend: "core",
+      endpoint: owner.server.endpoint,
+      serverId: owner.server.id,
+    });
+    const state = readLeadCoordinationState(runtime, owner.session.id);
+    if (!state?.build || !sameRuntimeBuild(state.build, HERDSMAN_BUILD) || state.role !== "lead")
+      throw new Error("Assigned Lead readiness is unavailable");
+    verifyCoreStartup(owner, state.startupAttestation?.coreExecution);
+    withProjectAssignmentAuthority((assignments) => {
+      const matches = assignments.get(owner.session.id) ?? [];
+      if (
+        matches.length !== 1 ||
+        matches[0]!.socketHash !== basename(runtime.root) ||
+        matches[0]!.assignment.piSessionFile !== owner.session.path ||
+        matches[0]!.assignment.checkoutPath !== owner.process.cwd
+      )
+        throw new Error("Exact assigned Lead ownership is unavailable");
+      dispatch?.();
+    });
+  };
   const terminalAdmission =
-    terminalEnvironment === "core" ? coreManagedAdmission(withUnassignedSession) : undefined;
+    terminalEnvironment === "core"
+      ? coreManagedAdmission(withUnassignedSession, verifyAssignedCoreOwner)
+      : undefined;
   const managedPaneId = terminalAdmission ? coreTerminalAddress() : undefined;
   const agentEnvError =
     managed &&
-    (invalidTerminal
-      ? "invalid terminal environment"
-      : managedAgentEnvironmentError(managedPaneId, !!terminalAdmission));
+    (hasCoreCoordinatorReservation()
+      ? "Coordinator reservation conflicts with Agent markers"
+      : invalidTerminal
+        ? "invalid terminal environment"
+        : managedAgentEnvironmentError(managedPaneId, !!terminalAdmission));
   if (agentEnvError) {
     pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
       pi.setActiveTools([]);
@@ -1199,11 +1238,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     },
   };
   const coreLead = processRole === "lead" && terminalEnvironment === "core";
-  let coreBinding: OrdinaryCoreBinding | undefined;
+  const coreAssignedLead = coreLead && hasCoreCoordinatorReservation();
+  let coreBinding: CoreBinding | undefined;
+  let assertCoreActivation: (() => void) | undefined;
   let coreOwner: (ReturnType<typeof coreTerminalOwner> & { workspaceId: string }) | undefined;
   const supervisionRuntime = () => {
     if (!coreLead) return createSupervisionRuntime();
-    if (!coreOwner || !coreBinding)
+    if (!coreBinding)
       throw new Error("Core supervision requires verified native session admission");
     return createSupervisionRuntime({
       backend: "core",
@@ -1213,7 +1254,38 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   };
   const ordinaryTerminal = coreLead
     ? {
+        assignedLead: coreAssignedLead,
         async admit(ctx: ExtensionContext, signal: AbortSignal) {
+          if (coreAssignedLead) {
+            const binding = await observeManagedCoreSession(ctx);
+            signal.throwIfAborted();
+            const activation = acquireSessionActivationLock(binding.session.path, true);
+            coreBinding = binding;
+            coreOwner = {
+              ...coreTerminalOwner(binding, (dispatch) =>
+                verifyAssignedCoreOwner(binding, () => {
+                  const { live, claim } = readProcessLockStatus(
+                    sessionActivationLockPath(binding.session.path),
+                    "session activation",
+                    true,
+                  );
+                  if (
+                    !live ||
+                    !isDeepStrictEqual(claim, activation.claim) ||
+                    ctx.sessionManager.getSessionId() !== binding.session.id
+                  )
+                    throw new Error("Assigned Lead lost exact session admission");
+                  dispatch();
+                }),
+              ),
+              workspaceId: coreWorkspace(binding.server.id, binding.session.id),
+            };
+            return () => {
+              coreOwner = undefined;
+              coreBinding = undefined;
+              activation.release();
+            };
+          }
           const binding = await observeOrdinaryCoreSession(ctx);
           signal.throwIfAborted();
           const activationPath = sessionActivationLockPath(binding.session.path);
@@ -1242,21 +1314,25 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           try {
             withUnassignedSession(id, assertOrdinarySession);
             coreBinding = binding;
+            const assertActivation = () => {
+              const { live, claim } = readProcessLockStatus(
+                activationPath,
+                "session activation",
+                true,
+              );
+              if (
+                !live ||
+                claim.pid !== activation.claim.pid ||
+                claim.id !== activation.claim.id ||
+                ctx.sessionManager.getSessionId() !== id
+              )
+                throw new Error("Core execution lost its exact session admission");
+            };
+            assertCoreActivation = assertActivation;
             coreOwner = {
               ...coreTerminalOwner(binding, (dispatch) =>
                 withUnassignedSession(id, () => {
-                  const { live, claim } = readProcessLockStatus(
-                    activationPath,
-                    "session activation",
-                    true,
-                  );
-                  if (
-                    !live ||
-                    claim.pid !== activation.claim.pid ||
-                    claim.id !== activation.claim.id ||
-                    ctx.sessionManager.getSessionId() !== id
-                  )
-                    throw new Error("Core execution lost its exact session admission");
+                  assertActivation();
                   // Keep assignment authority, but let the prepared invocation check the current role.
                   dispatch();
                 }),
@@ -1264,6 +1340,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               workspaceId: coreWorkspace(binding.server.id, binding.session.id),
             };
             return () => {
+              assertCoreActivation = undefined;
               coreOwner = undefined;
               coreBinding = undefined;
               activation.release();
@@ -1518,7 +1595,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     )
       return `## Herdsman role\nNo active Herdsman role is verified for this Pi session.`;
     if (role === "manager" && coreLead)
-      return "## Manager role\nYou are the verified Manager for this Pi session. Project supervision tools are not available in Herdr Core.";
+      return "## Manager role\nYou are the verified Manager for this repository. Use delegate_work for fresh linked-worktree assignments and list_staff to inspect their status. Recovery, destructive worktree operations and legacy layout actions are unavailable.";
     if (role === "manager")
       return `${MANAGER_ROLE_CONTRACT}\n\n${leadRuntimes.supervisoryProfileBody(ctx, "manager")}`;
     const kind = leadRuntimes.sessionKindForPrompt(ctx);
@@ -1577,7 +1654,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     readManagerDescriptorStatus,
     sameManagerDescriptor,
     chiefTools: CHIEF_TOOLS,
-    managerTools: coreLead ? [] : MANAGER_TOOLS,
+    managerTools: coreLead ? CORE_MANAGER_TOOLS : MANAGER_TOOLS,
     invalidateLeadCoordinationState,
     enterChief,
     resetSupervisionSnapshot,
@@ -1793,7 +1870,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       currentManagerAllowedTools: (ctx: ExtensionContext) =>
         leadRuntimes.currentManagerAllowedTools(ctx),
       reconcileRoleTools: () => leadRuntimes.roleTransitions.reconcileRoleTools(),
-      managerTools: coreLead ? [] : MANAGER_TOOLS,
+      managerTools: coreLead ? CORE_MANAGER_TOOLS : MANAGER_TOOLS,
       isActiveManager: () => activeRole() === "manager" && !leadRuntime.roleSuspended,
       isActiveLead: () => activeRole() === "lead",
       prepareLeadSupervisorStateMessage: async (ctx: ExtensionContext) =>
@@ -1941,7 +2018,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         }),
       async verifyStartupReady(ctx, attempt, target) {
         // A saved session can be reopened in the same pane by another Pi generation.
-        if (process.platform !== "linux" || !target.presenceClaimId) return false;
+        if (attempt.core || process.platform !== "linux" || !target.presenceClaimId) return false;
         const peers = peerRuntime();
         const matchingPresence = () => {
           const presence = readPeerLeadRecord(peers, attempt.sessionId);
@@ -2143,7 +2220,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         },
       });
     }
-    if (controllerScope.kind === "root" && (coreLead || process.env.HERDR_PANE_ID)) {
+    if (
+      controllerScope.kind === "root" &&
+      !coreAssignedLead &&
+      (coreLead || process.env.HERDR_PANE_ID)
+    ) {
       for (const role of ["manager", "chief"] as const) {
         if (coreLead && role === "chief") continue;
         const label = role === "manager" ? "Manager" : "Chief";
@@ -2158,6 +2239,65 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           leadCommandRuntime.runRoleCommand(role, "leave", ctx),
         );
       }
+    }
+    const staffTool = {
+      name: "message_staff",
+      label: "message staff",
+      defaultActive: false,
+      exposure: "direct" as const,
+      promptSnippet: "Supervise direct reports; Managers may delegate new linked-worktree Leads",
+      executionMode: "sequential" as const,
+      parameters: staffMessageParameters,
+      execute: (...args: Parameters<typeof projectRuntime.executeStaff>) =>
+        projectRuntime.executeStaff(...args),
+      renderCall: (args: unknown, theme: any, context: any) =>
+        renderCoordinationCall("staff", "message", args, theme, context),
+      renderResult: (result: any, options: any, theme: any, context: any) =>
+        renderCoordinationResult("staff", "message", result, options, theme, context),
+    };
+    if (controllerScope.kind === "root" && !coreAssignedLead) {
+      pi.registerTool({
+        ...staffTool,
+        name: "list_staff",
+        label: "list staff",
+        description:
+          "Fetch current direct-report supervision state when a fresh roster or diagnosis is needed; not for progress polling.",
+        parameters: emptyParameters,
+        promptSnippet: undefined,
+        execute: (
+          id: string,
+          _p: unknown,
+          signal: AbortSignal | undefined,
+          update: unknown,
+          ctx: ExtensionContext,
+        ) => staffTool.execute(id, { action: "list" }, signal, update, ctx),
+        renderCall: (a: unknown, t: any, c: any) =>
+          renderCoordinationCall("staff", "list", a, t, c),
+        renderResult: (r: any, o: any, t: any, c: any) =>
+          renderCoordinationResult("staff", "list", r, o, t, c),
+      });
+      pi.registerTool({
+        ...staffTool,
+        name: "delegate_work",
+        label: "delegate work",
+        description: coreLead
+          ? "Start a fresh assignment in a new linked Git worktree."
+          : "Start a new work assignment, reusing an unoccupied Herdr worktree when available. The initial task and supplied files become required assignment evidence; use resume_work for existing work.",
+        parameters: staffDelegateParameters,
+        promptSnippet: undefined,
+        promptGuidelines: [FILE_HANDOFF_GUIDANCE],
+        execute: (
+          id: string,
+          p: any,
+          signal: AbortSignal | undefined,
+          update: unknown,
+          ctx: ExtensionContext,
+        ) => staffTool.execute(id, { action: "delegate", ...p }, signal, update, ctx),
+        renderCall: (a: unknown, t: any, c: any) =>
+          renderCoordinationCall("staff", "delegate", a, t, c),
+        renderResult: (r: any, o: any, t: any, c: any) =>
+          renderCoordinationResult("staff", "delegate", r, o, t, c),
+      });
     }
     if (controllerScope.kind === "root" && !coreLead) {
       const completeAssignedBranches = (prefix: string) => {
@@ -2434,42 +2574,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           });
         },
       });
-      const staffTool = {
-        name: "message_staff",
-        label: "message staff",
-        defaultActive: false,
-        exposure: "direct" as const,
-        promptSnippet: "Supervise direct reports; Managers may delegate new linked-worktree Leads",
-        executionMode: "sequential" as const,
-        parameters: staffMessageParameters,
-        execute: (...args: Parameters<typeof projectRuntime.executeStaff>) =>
-          projectRuntime.executeStaff(...args),
-        renderCall: (args: unknown, theme: any, context: any) =>
-          renderCoordinationCall("staff", "message", args, theme, context),
-        renderResult: (result: any, options: any, theme: any, context: any) =>
-          renderCoordinationResult("staff", "message", result, options, theme, context),
-      };
       {
-        pi.registerTool({
-          ...staffTool,
-          name: "list_staff",
-          label: "list staff",
-          description:
-            "Fetch current direct-report supervision state when a fresh roster or diagnosis is needed; not for progress polling.",
-          parameters: emptyParameters,
-          promptSnippet: undefined,
-          execute: (
-            id: string,
-            _p: unknown,
-            signal: AbortSignal | undefined,
-            update: unknown,
-            ctx: ExtensionContext,
-          ) => staffTool.execute(id, { action: "list" }, signal, update, ctx),
-          renderCall: (a: unknown, t: any, c: any) =>
-            renderCoordinationCall("staff", "list", a, t, c),
-          renderResult: (r: any, o: any, t: any, c: any) =>
-            renderCoordinationResult("staff", "list", r, o, t, c),
-        });
         pi.registerTool({
           ...staffTool,
           name: "inspect_staff",
@@ -2530,27 +2635,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             renderCoordinationCall("staff", "message", a, t, c),
           renderResult: (r: any, o: any, t: any, c: any) =>
             renderCoordinationResult("staff", "message", r, o, t, c),
-        });
-        pi.registerTool({
-          ...staffTool,
-          name: "delegate_work",
-          label: "delegate work",
-          description:
-            "Start a new work assignment, reusing an unoccupied Herdr worktree when available. The initial task and supplied files become required assignment evidence; use resume_work for existing work.",
-          parameters: staffDelegateParameters,
-          promptSnippet: undefined,
-          promptGuidelines: [FILE_HANDOFF_GUIDANCE],
-          execute: (
-            id: string,
-            p: any,
-            signal: AbortSignal | undefined,
-            update: unknown,
-            ctx: ExtensionContext,
-          ) => staffTool.execute(id, { action: "delegate", ...p }, signal, update, ctx),
-          renderCall: (a: unknown, t: any, c: any) =>
-            renderCoordinationCall("staff", "delegate", a, t, c),
-          renderResult: (r: any, o: any, t: any, c: any) =>
-            renderCoordinationResult("staff", "delegate", r, o, t, c),
         });
         pi.registerTool({
           ...staffTool,
@@ -2759,10 +2843,47 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         ordinaryTerminal: ordinaryTerminal && {
           ...ordinaryTerminal,
           async managerScope(ctx) {
-            if (!coreBinding)
-              throw new Error("Core Manager requires exact native session admission");
-            await verifyOrdinaryCoreSession(coreBinding, ctx, true);
+            if (!coreBinding || !("terminal" in coreBinding))
+              throw new Error("Core Manager requires exact ordinary native session admission");
+            await verifyOrdinaryCoreSession(coreBinding as OrdinaryCoreBinding, ctx, true);
             return gitManagerRepositoryScope(pi, ctx.cwd, ctx.signal);
+          },
+          async verifyAssignedStartup(ctx, attempt) {
+            const expected = attempt.core;
+            if (!coreAssignedLead || !coreBinding || !expected || !attempt.canonicalRepoKey)
+              throw new Error("Core assigned Lead startup lacks exact native intent");
+            const proof = await verifyCoreCoordinator(ctx, attempt.launchId, expected.owner);
+            const repo = await gitRepositoryScope(pi, ctx.cwd, ctx.signal);
+            const branch = await pi.exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+              cwd: ctx.cwd,
+              signal: ctx.signal,
+              timeout: 10_000,
+            });
+            const manager = readManagerDescriptor(supervisionRuntime(), attempt.canonicalRepoKey);
+            if (
+              !manager ||
+              manager.leaseId !== expected.leaseId ||
+              manager.repoKey !== attempt.assignmentRepoKey ||
+              manager.nativeIdentity?.backend !== "core" ||
+              !isDeepStrictEqual(manager.nativeIdentity.binding, expected.owner) ||
+              !isDeepStrictEqual(coreStartupProof(coreBinding), proof) ||
+              (expected.execution && !isDeepStrictEqual(expected.execution, proof)) ||
+              proof.session.id !== attempt.sessionId ||
+              proof.session.path !== attempt.sessionFile ||
+              proof.process.cwd !== attempt.checkoutPath ||
+              repo.checkoutPath !== attempt.checkoutPath ||
+              repo.isPrimary ||
+              repo.canonicalRepoKey !== attempt.canonicalRepoKey ||
+              branch.code !== 0 ||
+              branch.killed ||
+              branch.truncated ||
+              branch.stderr?.trim() ||
+              String(branch.stdout ?? "").trim() !== attempt.branch
+            )
+              throw new Error(
+                "Core assigned Lead startup cannot verify Manager, checkout or session",
+              );
+            return proof;
           },
           managerIdentity() {
             if (!coreBinding)
@@ -2850,7 +2971,62 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           importResultBindings,
         },
         build: HERDSMAN_BUILD,
-        projectHost,
+        projectHost: {
+          ...projectHost,
+          ...(coreLead &&
+            !coreAssignedLead && {
+              async observeCoreAssignedLead(assignment: ProjectAssignment, signal?: AbortSignal) {
+                const owner = coreBinding;
+                if (!owner || !assignment.checkoutPath || !assignment.piSessionFile) return false;
+                const state = readLeadCoordinationState(supervisionRuntime(), assignment.id);
+                const proof = state?.startupAttestation?.coreExecution;
+                if (
+                  !proof ||
+                  !state?.build ||
+                  state.role !== "lead" ||
+                  !sameRuntimeBuild(state.build, HERDSMAN_BUILD)
+                )
+                  return false;
+                return (
+                  (await observeCoreAgent(
+                    owner,
+                    {
+                      address: proof.process.address,
+                      cwd: assignment.checkoutPath,
+                      session: { id: assignment.id, path: assignment.piSessionFile },
+                      coordinator: true,
+                    },
+                    proof,
+                    signal,
+                  )) === "live"
+                );
+              },
+              launchCoreAssignedLead: (
+                ...args: Parameters<typeof launchCoreAssignedLead> extends [any, ...infer Rest]
+                  ? Rest
+                  : never
+              ) => {
+                const [ctx, runtime, intent, input] = args;
+                if (!coreBinding || !("terminal" in coreBinding) || !assertCoreActivation)
+                  throw new Error("Core Manager has no verified native execution");
+                const assertActivation = assertCoreActivation;
+                return launchCoreAssignedLead(
+                  coreBinding as OrdinaryCoreBinding,
+                  ctx,
+                  runtime,
+                  intent,
+                  {
+                    ...input,
+                    withAuthority: (operation) =>
+                      input.withAuthority(() => {
+                        assertActivation();
+                        return operation();
+                      }),
+                  },
+                );
+              },
+            }),
+        },
         commandHost: leadCommandHost,
         supervisionHost,
         herdRunEntryName: HERD_RUN_ENTRY,

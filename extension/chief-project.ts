@@ -537,7 +537,10 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
   async function verifyStartupGeneration(
     ctx: ExtensionContext,
     state: LeadCoordinationState,
-    placement: Pick<CoordinatorStartAttempt, "sessionFile" | "workspaceId" | "tabId" | "paneId">,
+    placement: Pick<
+      Extract<CoordinatorStartAttempt, { workspaceId: string }>,
+      "sessionFile" | "workspaceId" | "tabId" | "paneId"
+    >,
     role: "manager" | "lead",
     options: { managerPid?: number; admission?: ProcessLockClaim } = {},
   ): Promise<boolean> {
@@ -926,6 +929,8 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             prior.sessionId !== requestedSessionId
           )
             continue;
+          if (prior.version === 2 && prior.core)
+            throw new Error("Conflicting Core startup evidence must be verified by its owner");
           await verifyPrimaryWorkspace();
           const absent = () =>
             coordinatorLaunchPaneAbsent(
@@ -1352,6 +1357,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       expectedConfiguration?: string,
       admission?: ProcessLockClaim,
     ) => {
+      if (attempt.core) return false;
       const state = readLeadCoordinationState(runtime, attempt.sessionId);
       if (
         !matchesStartupAttestation(state, attempt, host.build) ||

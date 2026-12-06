@@ -10,6 +10,7 @@ import {
   provisionGitWorktree,
   readGitWorktreeInventory,
 } from "./git-worktree.ts";
+import { sameDirectory } from "./herdr.ts";
 
 test("Git worktree porcelain inventory rejects incomplete or ambiguous records", () => {
   const hash = "a".repeat(40);
@@ -151,7 +152,10 @@ test("native Git provisioning creates and verifies a linked checkout with safe a
         timeout: options?.timeout,
       });
       return {
-        stdout: result.stdout,
+        stdout:
+          args[0] === "worktree" && args[1] === "list"
+            ? result.stdout.replace(`worktree ${destination}\0`, `worktree ${destination}/.\0`)
+            : result.stdout,
         stderr: result.stderr,
         code: result.status ?? 1,
         killed: !!result.error,
@@ -179,14 +183,16 @@ test("native Git provisioning creates and verifies a linked checkout with safe a
     calls.some((args) => args[0] === "worktree" && args[1] === "add" && args.includes(destination)),
   );
   assert.equal(existsSync(join(primary, "sentinel")), false);
-  assert.ok(
-    (
-      await readGitWorktreeInventory(pi, { cwd: primary, timeout: 10_000, maxBuffer: 64 * 1024 })
-    )?.some(
-      (entry) =>
-        entry.path === destination && entry.branch === result.branch && entry.head === base,
-    ),
-  );
+  const inventory = await readGitWorktreeInventory(pi, {
+    cwd: primary,
+    timeout: 10_000,
+    maxBuffer: 64 * 1024,
+  });
+  const checkout = inventory?.find((entry) => entry.branch === result.branch);
+  assert.ok(checkout);
+  assert.notEqual(checkout.path, destination);
+  assert.ok(sameDirectory(checkout.path, destination));
+  assert.equal(checkout.head, base);
 });
 
 test("Git provisioning rejects a linked checkout as primary before creating the destination", async (t) => {

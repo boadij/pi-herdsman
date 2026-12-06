@@ -734,6 +734,34 @@ test(
         });
         assert.deepEqual(verifiedOwner, reservation.owner);
         assert.deepEqual(admitted.session, binding.session);
+        let assignedOwner: unknown;
+        await verifyCoreChild(
+          ctx,
+          "nested-run",
+          ownerId,
+          coreWorkspace(id, ownerId),
+          ownerId,
+          () => assert.fail("Assigned Lead is not a managed Agent"),
+          (owner) => {
+            assignedOwner = owner;
+          },
+        );
+        assert.deepEqual(assignedOwner, reservation.owner);
+        await assert.rejects(
+          verifyCoreChild(
+            ctx,
+            "nested-run",
+            ownerId,
+            coreWorkspace(id, ownerId),
+            ownerId,
+            undefined,
+            () => {
+              throw new Error("Assigned Lead readiness was lost");
+            },
+          ),
+          /readiness was lost/,
+        );
+
         ownerTerminal.argv = terminalArgv;
         terminal.argv = terminalArgv;
         process.env.PI_HERDSMAN_CORE_RESERVATION = "{}";

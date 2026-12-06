@@ -208,7 +208,7 @@ import {
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
 import { ensureManagerGitRepository } from "./manager-git.ts";
 
@@ -437,6 +437,11 @@ type SupervisoryProfile = {
 
 type LeadRuntimeOptions = {
   ordinaryTerminal?: {
+    assignedLead?: boolean;
+    verifyAssignedStartup?(
+      ctx: ExtensionContext,
+      attempt: CoordinatorStartAttempt,
+    ): Promise<import("./herdr-core.ts").CoreSessionProof>;
     admit(ctx: ExtensionContext, signal: AbortSignal): Promise<() => void>;
     managerScope?(
       ctx: ExtensionContext,
@@ -642,6 +647,11 @@ type LeadInboxBaseHost = {
 };
 
 type LeadInboxHost = LeadInboxBaseHost & {
+  coreProjectInbox?: boolean;
+  coreAssignedProject?(
+    ctx: ExtensionContext,
+    record: ChiefMessageRecord,
+  ): Promise<ProjectAssignment | undefined>;
   projectAssignmentInstruction(assignment: Pick<ProjectAssignment, "text">): string;
   leadRuntime: LeadRuntimeState;
   leadInstanceId(): string;
@@ -1600,7 +1610,7 @@ export function createLeadSessionStartRuntime(host: {
       if (explicit) explicit.stage = "delivery";
       if (isRoot() && process.env.HERDR_SOCKET_PATH && host.roleTransitions.canStartChiefInbox())
         host.leadInboxRuntime.start(ctx);
-      else if (explicit)
+      else if (explicit && !explicit.attempt?.core)
         throw new CoordinatorStartupError("Coordinator inbox could not be initialized");
       if (isRoot() && process.env.HERDR_PANE_ID && host.roleTransitions.chiefModeInactive())
         present(() => host.queueLeadPresentation(ctx));
@@ -1690,7 +1700,7 @@ export function createLeadSessionStartRuntime(host: {
         }
       }
       if (sessionSignal.aborted) return;
-      await host.leadInboxRuntime.cleanupManagedPeerInbox?.(ctx);
+      if (!explicit?.attempt?.core) await host.leadInboxRuntime.cleanupManagedPeerInbox?.(ctx);
       if (sessionSignal.aborted) return;
       if (!explicit && isRoot() && host.roleTransitions.chiefModeInactive())
         await host.publishLeadRole(ctx, "inactive", host.roleTransitions.currentRoleGeneration());
@@ -1719,7 +1729,7 @@ export function createLeadSessionStartRuntime(host: {
         return;
       }
       if (sessionSignal.aborted) return;
-      if (!host.ordinaryOnly) {
+      if (!host.ordinaryOnly && !explicit?.attempt?.core) {
         await host.controller.recoverRuntimes(ctx, sessionSignal);
         if (sessionSignal.aborted) return;
         if (isRoot() && !explicit) host.herdRun.finishIfIdle(ctx);
@@ -2741,6 +2751,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
 
     combinedStatusContext = ctx;
     if (ordinaryTerminal) {
+      if (activeLeadRole(leadRuntime) === "manager") inboxRuntime.start(ctx);
       statusRuntime.start(ctx);
       return;
     }
@@ -3246,7 +3257,25 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       persistLeadExecution(mode, baseline);
     },
   });
+  let coreAssignedIntent: ClaimedCoordinatorStartup | undefined;
   const inboxServices = {
+    ...(ordinaryTerminal && { coreProjectInbox: true }),
+    coreAssignedProject: async (ctx: ExtensionContext, record: ChiefMessageRecord) => {
+      const attempt = coreAssignedIntent;
+      if (
+        !attempt?.core ||
+        !ordinaryTerminal?.verifyAssignedStartup ||
+        record.fromSessionId !== attempt.core.owner.session.id ||
+        record.leaseId !== attempt.core.leaseId ||
+        record.id !== attempt.sessionId ||
+        record.leadSessionId !== attempt.sessionId ||
+        record.toSessionId !== attempt.sessionId ||
+        record.branch !== attempt.branch
+      )
+        return undefined;
+      await ordinaryTerminal.verifyAssignedStartup(ctx, attempt);
+      return currentProjectAssignment(ctx);
+    },
     ...options.inboxHost,
     executionDeliveryBlocked: () =>
       executionDeliveryBlocked() || !!options.inboxHost.executionDeliveryBlocked?.(),
@@ -4098,7 +4127,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ): ReturnType<LeadProjectHost["stopProjectLead"]> => projectRuntime.stop(...args),
   });
   herdRunRuntime = createLeadHerdRunRuntime({
-    localOnly: ordinaryTerminal !== undefined,
+    localOnly: ordinaryTerminal !== undefined && !ordinaryTerminal.assignedLead,
     pi,
     entryName: options.herdRunEntryName,
     activeRole: () => activeLeadRole(leadRuntime),
@@ -4224,7 +4253,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     // Keep the runtime unavailable until assignment evidence agrees with identity.
     sessionKind = undefined;
     assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
-    if (ordinaryTerminal) {
+    if (ordinaryTerminal && !ordinaryTerminal.assignedLead) {
       assertFreshOrdinaryLeadIdentity(ctx);
       if (!freshSession || explicit)
         throw new Error("This terminal supports fresh ordinary Lead sessions only");
@@ -4239,7 +4268,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       ctx.sessionManager.getEntries(),
       sessionId,
     );
-    if (ordinaryTerminal && (identity || binding || assignments.has(sessionId)))
+    if (
+      ordinaryTerminal &&
+      !ordinaryTerminal.assignedLead &&
+      (identity || binding || assignments.has(sessionId))
+    )
       throw new Error("Lead identity changed during ordinary terminal admission");
     const matches = assignments.get(sessionId) ?? [];
     const attempt = explicit?.attempt;
@@ -4251,14 +4284,19 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (matches.length > 1) throw new Error("Multiple project assignments match the Lead session");
     if (
       matches.length === 1 &&
-      (!socket || matches[0]!.socketHash !== createHash("sha256").update(socket).digest("hex"))
+      matches[0]!.socketHash !==
+        (ordinaryTerminal?.assignedLead
+          ? basename(roleHost.supervisionRuntime().root)
+          : socket && createHash("sha256").update(socket).digest("hex"))
     )
       throw new Error("Project assignment session identity conflicts with current process");
     let assignment: ProjectAssignment | undefined;
     if (matches.length || identity?.kind === "managed") {
-      let scope: WorktreeGroupScope | undefined;
+      let scope: Pick<WorktreeGroupScope, "repoKey"> | undefined;
       try {
-        scope = await roleTransitions.currentWorktreeScope(ctx);
+        scope = ordinaryTerminal?.assignedLead
+          ? await assignedCheckoutScope(ctx)
+          : await roleTransitions.currentWorktreeScope(ctx);
         if (cancelled()) return;
       } catch (error) {
         if (cancelled()) return;
@@ -4359,6 +4397,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (resolved.kind === "managed")
       options.sessionStartOptions.afterManagedSessionIdentityInitialized?.();
   };
+  const assignedCheckoutScope = async (ctx: ExtensionContext) => {
+    const repo = await gitRepositoryScope(pi, ctx.cwd, ctx.signal);
+    if (repo.isPrimary || !sameDirectory(repo.checkoutPath, ctx.cwd))
+      throw new Error("Assigned Lead is outside its linked checkout");
+    return { repoKey: repo.canonicalRepoKey };
+  };
   const currentProjectAssignment = async (
     ctx: ExtensionContext,
   ): Promise<ProjectAssignment | undefined> => {
@@ -4385,7 +4429,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         publish("retired");
         return undefined;
       }
-      const scope = await roleTransitions.currentWorktreeScope(ctx);
+      const scope = ordinaryTerminal?.assignedLead
+        ? await assignedCheckoutScope(ctx)
+        : await roleTransitions.currentWorktreeScope(ctx);
       if (sessionKind !== identity || ctx.sessionManager.getSessionId() !== identity.sessionId)
         throw new Error("Session changed while resolving assignment");
       const assignment = scope
@@ -4437,7 +4483,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       if (pendingRetirement) {
         // The retirement commit is durable; verify checkout absence again before presenting it.
         const workspaceId =
-          (validScope ? scope.primaryWorkspaceId : undefined) ?? process.env.HERDR_WORKSPACE_ID;
+          (validScope && "primaryWorkspaceId" in scope ? scope.primaryWorkspaceId : undefined) ??
+          process.env.HERDR_WORKSPACE_ID;
         if (workspaceId) {
           const topology = await roleHost.runHerdr(
             pi,
@@ -4631,6 +4678,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     return {
       ...verifyStartupModel(ctx, profile.definition, actual, expectedModel),
       launchId: attempt.launchId,
+      ...(attempt.core?.execution && { coreExecution: attempt.core.execution }),
     };
   };
   const prepareLeadExecution = async (
@@ -5063,7 +5111,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let ownStartup: { attestation: LeadStartupAttestation; signal: AbortSignal } | undefined;
   const sessionStart = createLeadSessionStartRuntime({
     ...options.sessionStartOptions,
-    ordinaryOnly: ordinaryTerminal !== undefined,
+    ordinaryOnly: ordinaryTerminal !== undefined && !ordinaryTerminal.assignedLead,
     rootDelegationPolicy,
     isRoot: () => options.roleTransitionHost.processRole === "lead",
     initialStatusBreadcrumb: () => [{ text: activeRootRoleForPresentation() ?? "controller" }],
@@ -5102,8 +5150,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       // child with current role authority may finish after the launcher times out.
       const current = readCoordinatorStartAttempt(roleHost.supervisionRuntime(), attempt.sessionId);
       if (
-        current?.phase !== "claimed" ||
-        current.launchId !== attempt.launchId ||
+        !isDeepStrictEqual(current, attempt) ||
         leadRuntime.leadContext !== ctx ||
         leadRuntime.instanceId !== attestation.generation ||
         leadRuntime.roleSuspended ||
@@ -5120,6 +5167,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         throw new CoordinatorStartupError("Coordinator readiness publication failed");
       ownStartup = { attestation, signal };
       coordinatorStartupDeliveryBlocked = false;
+      if (attempt.core) {
+        coreAssignedIntent = attempt;
+        inboxRuntime.start(ctx);
+      }
     },
     quarantineNativeAgentRestore: (ctx: ExtensionContext) => {
       quarantinedSessionId = ctx.sessionManager.getSessionId();
@@ -5133,6 +5184,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     activeTools: () => (leadExecutionPending ? startupTools : pi.getActiveTools()),
     clearLeadExecution: (ctx: ExtensionContext) => {
       ownStartup = undefined;
+      coreAssignedIntent = undefined;
       coordinationRuntime.clearStartupAttestation();
       if (!quarantinedSessionId || quarantinedSessionId === ctx.sessionManager.getSessionId())
         startupTools = pi.getActiveTools();
@@ -5274,7 +5326,14 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const verifyCoordinatorPlacement = async (
     ctx: ExtensionContext,
     attempt: CoordinatorStartAttempt,
-  ): Promise<void> => {
+  ): Promise<import("./herdr-core.ts").CoreSessionProof | void> => {
+    if (attempt.core) {
+      if (!ordinaryTerminal?.assignedLead || !ordinaryTerminal.verifyAssignedStartup)
+        throw new Error("Core Coordinator verification is unavailable");
+      return await ordinaryTerminal.verifyAssignedStartup(ctx, attempt);
+    }
+    if (ordinaryTerminal?.assignedLead)
+      throw new Error("Core Coordinator cannot claim legacy placement");
     const file = ctx.sessionManager.getSessionFile();
     const header = file ? readPiSessionHeaderIdentity(file) : undefined;
     if (
@@ -5437,14 +5496,20 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       !ctx.signal?.aborted &&
       ctx.sessionManager.getSessionId() === sessionId;
     const rawLaunch = event?.reason === "startup" ? pi.getFlag(COORDINATOR_LAUNCH_FLAG) : undefined;
-    if (ordinaryTerminal && (rawLaunch !== undefined || event?.reason !== "startup")) {
+    if (
+      ordinaryTerminal &&
+      (event?.reason !== "startup" || (rawLaunch !== undefined) !== !!ordinaryTerminal.assignedLead)
+    ) {
+      coordinatorStartupDeliveryBlocked = true;
       controller.abortSession();
       revokeTerminalAdmission();
       pi.setActiveTools([]);
       ctx.ui.notify(
-        rawLaunch !== undefined
-          ? "This terminal does not support supervised Coordinator startup"
-          : "This terminal supports fresh ordinary Lead startup only",
+        ordinaryTerminal.assignedLead
+          ? "Core Assigned Lead requires an explicit Coordinator launch."
+          : rawLaunch !== undefined
+            ? "This terminal does not support supervised Coordinator startup"
+            : "This terminal supports fresh ordinary Lead startup only",
         "error",
       );
       return;
@@ -5465,6 +5530,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     }
     const reconcileNative = retained !== undefined || unreadable;
     coordinatorStartupDeliveryBlocked = verifyExplicit || reconcileNative;
+    let nativeExecution: import("./herdr-core.ts").CoreSessionProof | void;
     const explicit: ExplicitCoordinatorStartup | undefined = verifyExplicit
       ? {
           localBuild: roleHost.build,
@@ -5477,14 +5543,30 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
               throw new CoordinatorStartupError(
                 "Coordinator startup authorization does not match this launch",
               );
-            await verifyCoordinatorPlacement(ctx, attempt);
+            nativeExecution = await verifyCoordinatorPlacement(ctx, attempt);
             return { attempt, envelope };
           },
-          claim: (attempt) => claimCoordinatorStartAttempt(roleHost.supervisionRuntime(), attempt),
+          claim: (attempt) =>
+            claimCoordinatorStartAttempt(
+              roleHost.supervisionRuntime(),
+              attempt,
+              nativeExecution ?? undefined,
+            ),
         }
       : undefined;
     const completeStartup = async () => {
       try {
+        if (ordinaryTerminal?.assignedLead) {
+          const release = await ordinaryTerminal.admit(
+            ctx,
+            ctx.signal ?? new AbortController().signal,
+          );
+          if (!isCurrent()) {
+            release();
+            return;
+          }
+          releaseTerminalAdmission = release;
+        }
         if (unreadable)
           throw new Error(
             "Native Coordinator restoration cannot read the exact session's retained startup evidence. Inspect it before retrying.",
@@ -5504,7 +5586,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             : undefined,
         );
       } catch (error) {
-        if (ordinaryTerminal) {
+        if (ordinaryTerminal && !ordinaryTerminal.assignedLead) {
           controller.abortSession();
           revokeTerminalAdmission();
           statusRuntime.clear();
@@ -5532,11 +5614,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         }
         if (!isCurrent() || explicit?.signal?.aborted) return;
         options.sessionStartOptions.appendRoleError(ctx, error);
-        if (reconcileNative) controller.abortSession();
+        if (reconcileNative || ordinaryTerminal?.assignedLead) controller.abortSession();
         coordinationRuntime.markLeadCoordinationUnhealthy(ctx);
         inboxRuntime.advanceGeneration();
         inboxRuntime.clearTimer();
         roleTransitions.suspendMalformedRole(ctx);
+        if (ordinaryTerminal?.assignedLead) {
+          revokeTerminalAdmission();
+          pi.setActiveTools([]);
+        }
         notifyStartupBlocked(ctx, error);
         return;
       }
@@ -5546,6 +5632,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           revokeTerminalAdmission();
           return;
         }
+        if (ordinaryTerminal.assignedLead) return;
         ctx.ui.notify(
           options.controllerServices.freshTerminal?.owner()
             ? "Core ordinary Lead binding verified."
@@ -9200,6 +9287,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
     if (record.toSessionId !== sessionId) return false;
     if (!record.build || !sameRuntimeBuild(record.build, HERDSMAN_BUILD)) return false;
     if (record.kind === "project_assignment") {
+      if (host.coreProjectInbox) return !!(await host.coreAssignedProject?.(ctx, record));
       const workspaceId = process.env.HERDR_WORKSPACE_ID;
       if (!workspaceId || record.toSessionId !== sessionId || record.leadSessionId !== sessionId)
         return projectAssignmentAuthorized(false, "target_or_workspace_mismatch");
@@ -9546,9 +9634,9 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
     runInboxDrain = undefined;
     const generation = ++chiefInboxGeneration;
     const socket = process.env.HERDR_SOCKET_PATH;
-    if (!socket) return;
+    if (!socket && !host.coreProjectInbox) return;
     const runtime = supervisionRuntime(socket);
-    const peerInboxRuntime = peerRuntime();
+    const peerInboxRuntime = host.coreProjectInbox ? runtime : peerRuntime();
     const isCurrent = (): boolean =>
       generation === chiefInboxGeneration && !chiefInboxAbortController?.signal.aborted;
     if (chiefInboxTimer) clearTimeout(chiefInboxTimer);
@@ -9630,6 +9718,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
         },
         deliveryMode: async (record: ChiefMessageRecord) => {
+          if (host.coreProjectInbox && record.kind !== "project_assignment") return undefined;
           const attempted = submittedAt.get(record.id);
           if (attempted !== undefined && !messageDelivered(ctx, record)) {
             const elapsed = Date.now() - attempted;
@@ -9696,6 +9785,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           try {
             if (
               verifyLease &&
+              !host.coreProjectInbox &&
               !(
                 record.kind === "manager_message" &&
                 (activeRole() === "lead" || activeRole() === "chief")
@@ -9744,14 +9834,15 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
             let resultBindings = record.resultBindings;
             if (record.kind === "project_assignment") {
               const workspaceId = process.env.HERDR_WORKSPACE_ID;
-              if (!workspaceId || !record.branch)
-                throw new Error("Project assignment changed before delivery");
-              const scope = await worktreeGroupScope(pi, ctx, workspaceId, ctx.signal);
-              const assignment = readProjectAssignment(
-                supervisionRuntime(),
-                scope.repoKey,
-                record.branch,
-              );
+              const assignment = host.coreProjectInbox
+                ? await host.coreAssignedProject?.(ctx, record)
+                : workspaceId && record.branch
+                  ? readProjectAssignment(
+                      supervisionRuntime(),
+                      (await worktreeGroupScope(pi, ctx, workspaceId, ctx.signal)).repoKey,
+                      record.branch,
+                    )
+                  : undefined;
               if (
                 !assignment ||
                 assignment.id !== ctx.sessionManager.getSessionId() ||
@@ -10035,6 +10126,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       if (held || host.executionDeliveryBlocked?.()) return complete(0);
       if (!phase && ctx.isIdle()) host.beginProjectMessageStartup?.(ctx);
       if (
+        !host.coreProjectInbox &&
         !phase &&
         (leadRuntime.chiefMode === "active" || activeRole() === "manager") &&
         ctx.isIdle() &&
@@ -10078,9 +10170,9 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           reason: peerPresent ? "pass" : "missing",
         });
       }
-      const peer = await drainCoordinationInbox(
-        inboxOptions(active, peerInboxRuntime, phase, budget),
-      );
+      const peer = host.coreProjectInbox
+        ? 0
+        : await drainCoordinationInbox(inboxOptions(active, peerInboxRuntime, phase, budget));
       const project = await drainProjectMessages(ctx, phase ?? "idle", budget);
       return complete(phase ? (budget?.count ?? 0) : chief + peer + project);
     };
@@ -10099,6 +10191,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           .then(() => {
             if (!isCurrent()) return;
             if (
+              !host.coreProjectInbox &&
               (activeRole() === "manager" || activeRole() === "lead") &&
               Date.now() >= nextRemoteReconciliation &&
               !remoteReconciliationInFlight
@@ -12583,10 +12676,11 @@ Current role: ${actual}.`,
       !coordinatorAdmissionIsCurrent(intent.admission) ||
       !intent.assignmentRepoKey ||
       !intent.branch ||
-      !intent.tabId ||
-      intent.workspaceId !== host.identity.workspaceId ||
-      intent.paneId !== host.identity.paneId ||
-      intent.tabId !== host.identity.tabId ||
+      (!intent.core &&
+        (!intent.tabId ||
+          intent.workspaceId !== host.identity.workspaceId ||
+          intent.paneId !== host.identity.paneId ||
+          intent.tabId !== host.identity.tabId)) ||
       !sameDirectory(intent.checkoutPath, ctx.cwd) ||
       !host.isManagedSession?.()
     )
@@ -12594,6 +12688,19 @@ Current role: ${actual}.`,
         "Assigned Lead startup intent does not match the admitted session and placement",
       );
     const runtime = host.supervisionRuntime();
+    if (intent.core) {
+      const manager =
+        intent.canonicalRepoKey && host.readManagerDescriptor(runtime, intent.canonicalRepoKey);
+      if (
+        !manager ||
+        manager.leaseId !== intent.core.leaseId ||
+        manager.repoKey !== intent.assignmentRepoKey ||
+        manager.nativeIdentity?.backend !== "core" ||
+        !isDeepStrictEqual(manager.nativeIdentity.binding, intent.core.owner)
+      )
+        throw new Error("Core Manager authority changed before assigned Lead claim");
+      host.requireCompatibleBuild(host.build, manager.build, "supervision", "Core Manager");
+    }
     const assignments = host.findProjectAssignmentBySession(
       runtime,
       intent.assignmentRepoKey,

@@ -1,4 +1,4 @@
-import { readGitWorktreeInventory } from "../git-worktree.ts";
+import { provisionGitWorktree, readGitWorktreeInventory } from "../git-worktree.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { StopOwnedAgentsResult } from "../agent-controller.ts";
 export type CoordinatorStopTarget = {
@@ -45,6 +45,7 @@ import {
   readCoordinatorStartAttempt,
   matchesStartupAttestation,
   listCoordinatorStartupRecords,
+  listProjectAssignments,
   readCoordinatorStartupRecord,
   type CoordinatorStartupRecord,
   type CoordinatorStartAttempt,
@@ -63,6 +64,7 @@ import { OperationError } from "../errors.ts";
 import {
   canonicalCwd,
   localRepositoryScope,
+  gitManagerRepositoryScope,
   herdrAgentAlias,
   verifiedHerdrAgent,
   matchesExpectedSession,
@@ -93,6 +95,7 @@ import {
 } from "../config.ts";
 import { persistRequiredTextFiles } from "../core.ts";
 import {
+  herdsmanDataRoot,
   persistRequiredEvidenceSnapshot,
   readRequiredEvidenceSnapshot,
   type RequiredEvidence,
@@ -116,8 +119,8 @@ import { inheritedStartupModelExpectation, modelToken } from "../agent-model-ove
 import type { MessageFileInput } from "../core.ts";
 import type { ManagedAgentState } from "../mailbox.ts";
 import { randomUUID } from "node:crypto";
-import { realpathSync, statSync, unlinkSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export type ManagerEvidence = (
   ctx: ExtensionContext,
@@ -184,6 +187,14 @@ export type LeadProjectHost = {
   managerLease(): ManagerLease | undefined;
   sameManagerDescriptor(left: ManagerDescriptor, right: ManagerDescriptor): boolean;
   worktreeGroupScope: typeof import("../herdr.ts").worktreeGroupScope;
+  observeCoreAssignedLead?(assignment: ProjectAssignment, signal?: AbortSignal): Promise<boolean>;
+  launchCoreAssignedLead?: (
+    ...args: Parameters<
+      typeof import("../herdr-core-execution.ts").launchCoreAssignedLead
+    > extends [any, ...infer Rest]
+      ? Rest
+      : never
+  ) => ReturnType<typeof import("../herdr-core-execution.ts").launchCoreAssignedLead>;
   localRepositoryScope?: typeof localRepositoryScope;
   listAgents(ctx: ExtensionContext): Promise<{ agents: HerdrRecord[] }>;
   reconcileProjectAssignments(
@@ -2071,6 +2082,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         files?: string[];
         retain?: boolean;
       };
+  const coreAdmissionRuntime = (manager?: ManagerDescriptor) => {
+    const server = manager?.nativeIdentity?.binding.server;
+    return server && { backend: "core" as const, endpoint: server.endpoint, serverId: server.id };
+  };
   const activateProjectLead = async (
     params:
       | {
@@ -2092,7 +2107,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ) => {
-    const admission = acquireCoordinatorAdmission();
+    const admission = acquireCoordinatorAdmission(
+      undefined,
+      coreAdmissionRuntime(host.managerLease()?.descriptor),
+    );
     try {
       return await activateProjectLeadUnderAdmission(params, ctx, signal, admission.claim);
     } finally {
@@ -3183,8 +3201,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     signal?: AbortSignal,
     admissionClaim?: ProcessLockClaim,
   ) => {
-    if (!admissionClaim || !coordinatorAdmissionClaimIsCurrent(admissionClaim))
-      throw new Error("Coordinator admission claim is not current");
     let resumeMessageId: string | undefined;
     let resumeMessageQueued = false;
     let resumeMessageQueueAttempted = false;
@@ -3197,15 +3213,24 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       !sameManagerDescriptor(manager, leadRuntime.managerLease.descriptor)
     )
       throw new Error("Manager lease is no longer active");
-    const localScope = await localRepositoryScope(
-      pi,
-      ctx,
-      requireHerdrManagerPlacement(manager).workspaceId,
-      signal,
-    );
-    if (!localScope.isPrimary || localScope.repoKey !== manager.repoKey)
+    const core = manager.nativeIdentity;
+    const native = coreAdmissionRuntime(manager);
+    if (!admissionClaim || !coordinatorAdmissionClaimIsCurrent(admissionClaim, undefined, native))
+      throw new Error("Coordinator admission claim is not current");
+    if (core && (operation.action !== "delegate" || !host.launchCoreAssignedLead))
+      throw new Error("Core supports fresh project delegation only");
+    const primaryWorkspaceId = core ? undefined : requireHerdrManagerPlacement(manager).workspaceId;
+    const primaryScope = () =>
+      core
+        ? gitManagerRepositoryScope(pi, ctx.cwd, signal)
+        : localRepositoryScope(pi, ctx, primaryWorkspaceId!, signal);
+    const localScope = await primaryScope();
+    if (
+      !localScope.isPrimary ||
+      localScope.repoKey !== manager.repoKey ||
+      (core && localScope.canonicalRepoKey !== manager.canonicalRepoKey)
+    )
       throw new Error("Manager checkout is not the verified primary checkout");
-    const primaryWorkspaceId = requireHerdrManagerPlacement(manager).workspaceId;
     const runtime = supervisionRuntime();
     const verifyManagerAuthority = (before: string) => {
       const currentLease = host.managerLease();
@@ -3224,13 +3249,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     };
     const branch = operation.branch;
     const agentDir = resolve(getAgentDir());
-    const topology = await runHerdr(
-      pi,
-      ctx,
-      ["worktree", "list", "--cwd", localScope.checkoutPath],
-      { signal },
-    );
-    if (topology?.source?.repo_key !== manager.repoKey || !Array.isArray(topology?.worktrees))
+    const topology = core
+      ? { worktrees: [] }
+      : await runHerdr(pi, ctx, ["worktree", "list", "--cwd", localScope.checkoutPath], { signal });
+    if (
+      !core &&
+      (topology?.source?.repo_key !== manager.repoKey || !Array.isArray(topology?.worktrees))
+    )
       throw new Error("Herdr worktree topology is not authoritative during project activation");
     const existing = readProjectAssignment(runtime, manager.repoKey, branch);
     const assertRequestedDefinition = (assignment: ProjectAssignment | undefined) => {
@@ -3240,12 +3265,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         throw new Error(`Assigned Lead uses definition ${saved}`);
     };
     assertRequestedDefinition(existing);
-    const reconcile = operation.action === "resume" || !!existing;
+    const reconcile = !core && (operation.action === "resume" || !!existing);
     if (reconcile) {
       await host.reconcileProjectAssignments(
         ctx,
         manager.repoKey,
-        primaryWorkspaceId,
+        primaryWorkspaceId!,
         typeof topology.source.source_checkout_path === "string"
           ? topology.source.source_checkout_path
           : "",
@@ -3712,7 +3737,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         branchWorktrees[0].open_workspace_id;
     if (!retainedAtOpenWorkspace)
       requireCurrentLaunchArtifact(HERDSMAN_BUILD, HERDSMAN_EXTENSION_PATH, operationName);
-    if (operation.action === "delegate" && branchWorktrees.length === 0)
+    if (!core && operation.action === "delegate" && branchWorktrees.length === 0)
       requireHerdrPiIntegration(agentDir);
     let assignment: ProjectAssignment;
     const evidenceScope =
@@ -3789,13 +3814,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       };
     }
     const promptPaths: string[] = [];
+    let coreCheckout: string | undefined;
+    let coreStartupUnsettled = false;
     try {
-      const currentScope = await localRepositoryScope(
-        pi,
-        ctx,
-        requireHerdrManagerPlacement(manager).workspaceId,
-        signal,
-      );
+      const currentScope = await primaryScope();
       const current = await currentManager(ctx);
       if (
         !currentScope.isPrimary ||
@@ -3825,7 +3847,36 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           : topology.worktrees.filter((worktree: any) => worktree?.branch === assignment.branch);
       if (matchingWorktrees.length > 1)
         throw new Error(`Multiple Herdr worktrees match assignment branch ${assignment.branch}`);
-      if (matchingWorktrees.length === 1) {
+      if (core && operation.action === "delegate") {
+        const inventory = listCoordinatorStartupRecords(runtime);
+        if (
+          inventory.problems.length ||
+          inventory.records.some(
+            (record) => record.assignmentRepoKey === manager.repoKey && record.branch === branch,
+          )
+        )
+          throw new Error("Unresolved Coordinator startup blocks Core assignment");
+        const dataRoot = herdsmanDataRoot();
+        const root = join(dataRoot, "worktrees");
+        mkdirSync(root, { recursive: true, mode: 0o700 });
+        const directory = lstatSync(root);
+        if (
+          !directory.isDirectory() ||
+          (directory.mode & 0o077) !== 0 ||
+          directory.uid !== process.getuid?.()
+        )
+          throw new Error("Core project worktree root must be a private owned directory");
+        const destination = join(realpathSync.native(root), assignment.id);
+        cwd = coreCheckout = (
+          await provisionGitWorktree(pi, {
+            primaryCheckout: localScope.checkoutPath,
+            destination,
+            branch,
+            base: operation.base ?? "HEAD",
+            signal,
+          })
+        ).checkoutPath;
+      } else if (matchingWorktrees.length === 1) {
         const worktree = matchingWorktrees[0];
         cwd = worktree?.path;
         if (typeof cwd !== "string" || !cwd)
@@ -3971,17 +4022,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             "Herdr created a worktree on a different branch than the persisted assignment",
           );
       }
-      if (
-        typeof workspaceId !== "string" ||
-        !workspaceId ||
-        typeof initialPaneId !== "string" ||
-        !initialPaneId ||
-        typeof initialTabId !== "string" ||
-        !initialTabId ||
-        typeof cwd !== "string" ||
-        !cwd
-      )
-        throw new Error("Herdr did not return exact worktree identities");
+      if (!cwd || (!core && (!workspaceId || !initialPaneId || !initialTabId)))
+        throw new Error("Integration did not return exact worktree identities");
       const assertAssignedGitCheckout = async (checkout: string) => {
         const [common, branchResult] = await Promise.all([
           pi.exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
@@ -4012,9 +4054,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         await assertAssignedGitCheckout(cwd);
         if (
           !isAbsolute(cwd!) ||
-          workspaceId === primaryWorkspaceId ||
-          !sameDirectory(topology.source.source_checkout_path, localScope.checkoutPath) ||
-          sameDirectory(cwd!, topology.source.source_checkout_path) ||
+          sameDirectory(cwd!, localScope.checkoutPath) ||
+          (!core &&
+            (workspaceId === primaryWorkspaceId ||
+              !sameDirectory(topology.source.source_checkout_path, localScope.checkoutPath))) ||
           (matchingWorktrees.length === 1 && !sameDirectory(cwd!, matchingWorktrees[0]!.path))
         )
           throw new Error("Herdr checkout is not the verified linked project worktree");
@@ -4070,6 +4113,136 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           },
           signal,
         );
+      }
+      const prepareLaunch = (
+        definition: ReturnType<typeof resolveDefinition>,
+        projectTrusted: boolean,
+      ) => {
+        const body = expandAgentBodyFiles(definition.body, [], operationName);
+        const effectiveDefinition = body === definition.body ? definition : { ...definition, body };
+        if (body) promptPaths.push(...writePrivatePromptSnapshots([body]));
+        const configured = configuredModel(effectiveDefinition.frontmatter);
+        const inheritedModel = operation.action === "delegate" ? ctx.model : undefined;
+        const modelDecision = resolveChildModel({
+          configured,
+          inherited: inheritedModel
+            ? {
+                provider: inheritedModel.provider,
+                token: modelToken(inheritedModel),
+              }
+            : undefined,
+        });
+        const expectedStartupModel =
+          !configured && inheritedModel
+            ? inheritedStartupModelExpectation(ctx.modelRegistry, inheritedModel)
+            : undefined;
+        const launchArgs = agentLaunchArgs(effectiveDefinition, {
+          ...(body ? { bodyPromptPath: promptPaths.at(-1)! } : {}),
+          cwd: cwd!,
+          requiredTools: host.leadCoordinationTools,
+          approveProject: projectTrusted,
+          ...(operation.action === "delegate" ? { inheritedThinking: pi.getThinkingLevel() } : {}),
+          modelDecision,
+        });
+        return { launchArgs, expectedStartupModel };
+      };
+      const queueAssignment = async (authorize?: (publish: () => void) => void) => {
+        const senderEnvironment = await captureSenderEnvironment(host.pi, ctx);
+        const publish = () =>
+          writeChiefMessage(
+            {
+              version: 2,
+              build: HERDSMAN_BUILD,
+              id: assignment.id,
+              leaseId: manager.leaseId,
+              kind: "project_assignment",
+              fromSessionId: manager.piSessionId,
+              toSessionId: assignment.id,
+              leadSessionId: assignment.id,
+              branch: assignment.branch,
+              text: "Project assignment ready.",
+              ...(senderEnvironment ? { senderEnvironment } : {}),
+              createdAt: Date.now(),
+            },
+            runtime,
+          );
+        if (authorize) authorize(publish);
+        else publish();
+      };
+      if (core) {
+        const projectTrusted = effectiveProjectTrusted!;
+        const { launchArgs, expectedStartupModel } = prepareLaunch(
+          selectedDefinition!,
+          projectTrusted,
+        );
+        const launchId = randomUUID();
+        await assertAssignedGitCheckout(cwd);
+        const withAuthority = <T>(perform: () => T) =>
+          withProjectAssignmentAuthority(() => {
+            signal?.throwIfAborted();
+            verifyManagerAuthority("Core Coordinator dispatch, settlement or handoff");
+            if (
+              !isDeepStrictEqual(
+                readProjectAssignment(runtime, manager.repoKey, branch),
+                assignment,
+              )
+            )
+              throw new Error(
+                "Project assignment changed before Core Coordinator dispatch, settlement or handoff",
+              );
+            return perform();
+          });
+        coreStartupUnsettled = true;
+        const ready = await host.launchCoreAssignedLead!(
+          ctx,
+          runtime,
+          {
+            version: 2,
+            role: "assigned-lead",
+            phase: "pending",
+            launchId,
+            sessionId: assignment.id,
+            sessionFile: assignment.piSessionFile!,
+            definition: name,
+            checkoutPath: assignment.checkoutPath!,
+            branch,
+            canonicalRepoKey: manager.canonicalRepoKey,
+            assignmentRepoKey: manager.repoKey,
+            core: { owner: core.binding, leaseId: manager.leaseId },
+            admission: admissionClaim,
+            createdAt: Date.now(),
+          },
+          {
+            agentArgs: launchArgs,
+            extensionPath: HERDSMAN_EXTENSION_PATH,
+            signal,
+            launch: {
+              launchId,
+              projectTrusted,
+              build: HERDSMAN_BUILD,
+              ...(expectedStartupModel ? { expectedModel: expectedStartupModel } : {}),
+            },
+            withAuthority,
+          },
+        );
+        const deadline = Date.now() + 30_000;
+        while (Date.now() < deadline) {
+          if (await ready()) {
+            coreStartupUnsettled = false;
+            await queueAssignment(withAuthority);
+            const details = {
+              ok: true,
+              action: "delegate",
+              session: assignment.id,
+              branch,
+              checkout: cwd,
+              status: "ready",
+            };
+            return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
+          }
+          await delay(250, undefined, { signal });
+        }
+        throw new Error("Core Lead startup is unresolved; do not retry");
       }
       let lead: any;
       // The worktree may have been reopened. Reconcile the attempt at its
@@ -4410,7 +4583,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         const processInfo = await runHerdr(
           pi,
           ctx,
-          ["pane", "process-info", "--pane", initialPaneId],
+          ["pane", "process-info", "--pane", initialPaneId!],
           { signal },
         );
         const foreground = processInfo?.process_info?.foreground_processes;
@@ -4470,35 +4643,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
               await assertUnoccupied(branchWorktrees[0].open_workspace_id);
             await queueResumeHandoff(true);
           }
-          const body = expandAgentBodyFiles(definition.body, [], operationName);
-          const effectiveDefinition =
-            body === definition.body ? definition : { ...definition, body };
-          if (body) promptPaths.push(...writePrivatePromptSnapshots([body]));
-          const configured = configuredModel(effectiveDefinition.frontmatter);
-          const inheritedModel = operation.action === "delegate" ? ctx.model : undefined;
-          const modelDecision = resolveChildModel({
-            configured,
-            inherited: inheritedModel
-              ? {
-                  provider: inheritedModel.provider,
-                  token: modelToken(inheritedModel),
-                }
-              : undefined,
-          });
-          const expectedStartupModel =
-            !configured && inheritedModel
-              ? inheritedStartupModelExpectation(ctx.modelRegistry, inheritedModel)
-              : undefined;
-          const launchArgs = agentLaunchArgs(effectiveDefinition, {
-            ...(body ? { bodyPromptPath: promptPaths.at(-1)! } : {}),
-            cwd: cwd!,
-            requiredTools: host.leadCoordinationTools,
-            approveProject: projectTrusted,
-            ...(operation.action === "delegate"
-              ? { inheritedThinking: pi.getThinkingLevel() }
-              : {}),
-            modelDecision,
-          });
+          const { launchArgs, expectedStartupModel } = prepareLaunch(definition, projectTrusted);
           // Keep the initial tab: Herdr cannot conditionally close it while
           // proving atomically that no user process has taken ownership.
           const launchId = randomUUID();
@@ -4669,7 +4814,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           }
         }
         try {
-          const process = await runHerdr(pi, ctx, ["pane", "process-info", "--pane", paneId], {
+          const process = await runHerdr(pi, ctx, ["pane", "process-info", "--pane", paneId!], {
             signal,
           });
           const foreground = process?.process_info?.foreground_processes;
@@ -4701,14 +4846,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     : "Lead coordination state was present but not a valid Lead identity";
         let processInfo = "unavailable";
         try {
-          const process = await runHerdr(pi, ctx, ["pane", "process-info", "--pane", paneId], {
+          const process = await runHerdr(pi, ctx, ["pane", "process-info", "--pane", paneId!], {
             signal,
           });
           processInfo = JSON.stringify(process?.process_info).slice(0, 1024);
         } catch {
           processInfo = "unavailable";
         }
-        const pane = await captureStartupDiagnostic(pi, ctx, paneId, Date.now() + 2_000, signal);
+        const pane = await captureStartupDiagnostic(pi, ctx, paneId!, Date.now() + 2_000, signal);
         const diagnostic = JSON.stringify({
           readiness,
           paneId,
@@ -4773,23 +4918,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         operationName,
         `Lead ${assignment.id}`,
       );
-      if (operation.action !== "resume") {
-        const senderEnvironment = await captureSenderEnvironment(host.pi, ctx);
-        writeChiefMessage({
-          version: 2,
-          build: HERDSMAN_BUILD,
-          id: assignment.id,
-          leaseId: manager.leaseId,
-          kind: "project_assignment",
-          fromSessionId: manager.piSessionId,
-          toSessionId: leadSessionId,
-          leadSessionId,
-          branch: assignment.branch,
-          text: "Project assignment ready.",
-          ...(senderEnvironment ? { senderEnvironment } : {}),
-          createdAt: Date.now(),
-        });
-      }
+      if (operation.action !== "resume") await queueAssignment();
       let rediscovered: any;
       while (Date.now() < deadline) {
         const exact = (await liveLead(ctx, assignment.id, undefined, "activation")).filter(
@@ -4875,6 +5004,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         },
       };
     } catch (error) {
+      if (coreCheckout)
+        throw new Error(
+          "Core project activation failed; checkout retained at " +
+            coreCheckout +
+            ": " +
+            String(error),
+          { cause: error },
+        );
       appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
       const launchError =
         error instanceof OperationError && error.detail.category === "incompatible_build"
@@ -4946,8 +5083,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         };
       throw error;
     } finally {
-      for (const promptPath of promptPaths)
-        if (statSync(promptPath, { throwIfNoEntry: false })) unlinkSync(promptPath);
+      if (!coreStartupUnsettled)
+        for (const promptPath of promptPaths)
+          if (statSync(promptPath, { throwIfNoEntry: false })) unlinkSync(promptPath);
     }
   };
   const executeStaff = async (
@@ -4967,7 +5105,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       action !== "merge"
     )
       return executeStaffUnderAdmission(_id, raw, signal, _update, ctx);
-    const admission = acquireCoordinatorAdmission();
+    const role = activeRole();
+    if (action === "merge" && role !== "manager")
+      throw new Error("Only Managers can integrate project branches");
+    const admission = acquireCoordinatorAdmission(
+      undefined,
+      role === "manager" ? coreAdmissionRuntime(host.managerLease()?.descriptor) : undefined,
+    );
     try {
       return await executeStaffUnderAdmission(_id, raw, signal, _update, ctx, admission.claim);
     } finally {
@@ -4989,6 +5133,35 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!authority || leadRuntime.roleSuspended)
       throw new Error("Supervisor lease is no longer active");
     const params = raw as StaffOperation;
+    if ("nativeIdentity" in authority && authority.nativeIdentity?.backend === "core") {
+      if (params.action !== "list" && params.action !== "delegate")
+        throw new Error("Core Manager supports only fresh delegation and read-only project status");
+      if (params.action === "list") {
+        const runtime = supervisionRuntime();
+        const work = [];
+        for (const assignment of listProjectAssignments(runtime, authority.repoKey)) {
+          signal?.throwIfAborted();
+          const startup = readCoordinatorStartupRecord(runtime, assignment.id);
+          const live =
+            !startup &&
+            (await host.observeCoreAssignedLead?.(assignment, signal).catch(() => false));
+          const current = readProjectAssignment(runtime, assignment.repoKey, assignment.branch);
+          if (!isDeepStrictEqual(current, assignment)) continue;
+          work.push({
+            branch: assignment.branch,
+            session: assignment.id,
+            status: live ? "active" : "unknown",
+            ...(startup && { startup: startup.version === 2 ? startup.phase : "retained" }),
+          });
+        }
+        const current = await currentManager(ctx);
+        if (!current || !sameManagerDescriptor(current, authority))
+          throw new Error("Manager authority changed");
+        const details = { ok: true, action: "list", work };
+        return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
+      }
+    }
+
     const resolveActiveAssignedBranch = async (branch: string) => {
       const manager = await currentManager(ctx);
       const assignment =

@@ -35,10 +35,28 @@ an exact, live, directly owned Agent; it does not capture terminal output.
 whose ownership and persisted Pi identity agree. It is not a process-wide or
 provider billing total; unavailable owned session records make coverage incomplete.
 
-Core tracks herd runs locally and verifies natural exit before result delivery.
-Core does not expose Manager, Chief, assigned Leads, peer coordination, live
-Agent controls, recovery, forced termination, or destructive terminal cleanup.
-Settlement evidence is retained.
+Core tracks herd runs locally and verifies natural Agent exit before result
+delivery. Settlement evidence is retained.
+
+From a verified ordinary Core Lead in a repository's primary Git checkout,
+use `/manager` to activate Manager mode and `/manager-leave` to leave it.
+Core does not provide `/manager-refresh` or the legacy project overview.
+The Manager's project tools are limited to:
+
+- `delegate_work` for a fresh assignment. It creates a linked Git worktree
+  and records the assignment before starting its Managed Lead. If startup
+  cannot be verified, Core retains the worktree and startup evidence and
+  blocks redispatch.
+- `list_staff` for read-only assignment status. It reports an assigned Lead
+  as active only when its native identity is verified; otherwise it reports
+  unknown.
+
+Assigned Leads delegate Agents in their own checkout and use the shared
+project-message path to report results to the Manager. The full native
+Manager → Lead → Agent → Manager flow has not been verified end to end.
+Core does not expose Chief, peer coordination, live Agent controls, recovery,
+forced termination, or destructive worktree or terminal cleanup.
+
 Core execution does not require the App, but keep the owning Pi session active
 until its Agents settle. Exiting that session can leave Agents unresolved:
 reopening it does not restore Core execution bindings.

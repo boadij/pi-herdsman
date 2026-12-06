@@ -274,7 +274,7 @@ export function createHierarchyShutdown(host: Host) {
           keys.every(
             (key) => key !== scope.repoKey && key !== identity.manager?.canonicalRepoKey,
           ) &&
-          !scope.workspaceIds.includes(record.workspaceId) &&
+          (!record.workspaceId || !scope.workspaceIds.includes(record.workspaceId)) &&
           !candidates.some(({ session }) => session === record.sessionId)
         );
       };

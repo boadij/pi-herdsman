@@ -2388,27 +2388,33 @@ export type CoordinatorStartAttempt = Readonly<
     role: "manager" | "lead" | "assigned-lead";
     canonicalRepoKey?: string;
     checkoutPath: string;
-    workspaceId: string;
-    paneId: string;
     createdAt: number;
     leadMode?: "flexible" | "orchestrate";
     definition?: string;
     recoverySessionFile?: string;
     assignmentRepoKey?: string;
     branch?: string;
-    tabId: string;
     admission: ProcessLockClaim;
     launchId: string;
     sessionFile: string;
-    terminalId: string;
   } & (
-    | { phase: "pending" }
-    | { phase: "claimed" }
+    | { core?: never; workspaceId: string; paneId: string; tabId: string; terminalId: string }
     | {
-        phase: "failed";
-        failure: CoordinatorStartupFailure;
+        core: { owner: CoreSessionProof; leaseId: string; execution?: CoreSessionProof };
+        workspaceId?: never;
+        paneId?: never;
+        tabId?: never;
+        terminalId?: never;
       }
-  )
+  ) &
+    (
+      | { phase: "pending" }
+      | { phase: "claimed" }
+      | {
+          phase: "failed";
+          failure: CoordinatorStartupFailure;
+        }
+    )
 >;
 
 /** Version 1 startup evidence cannot authorize a launch. */
@@ -2811,14 +2817,25 @@ function validHistoricalCoordinatorStartIntent(
 
 function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStartAttempt {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const { version, launchId, sessionFile, terminalId, phase, failure, ...identity } =
+  const { version, launchId, sessionFile, terminalId, core, phase, failure, ...identity } =
     value as Record<string, unknown>;
   return (
     version === 2 &&
     validLaunchId(launchId) &&
     launchId !== identity.sessionId &&
     validCanonicalRepoKey(sessionFile) &&
-    validNativeIdentity(terminalId) &&
+    (core === undefined
+      ? validNativeIdentity(terminalId) &&
+        validNativeIdentity(identity.workspaceId) &&
+        validNativeIdentity(identity.paneId) &&
+        validNativeIdentity(identity.tabId)
+      : terminalId === undefined &&
+        identity.workspaceId === undefined &&
+        identity.paneId === undefined &&
+        identity.tabId === undefined &&
+        identity.role === "assigned-lead" &&
+        isDefinitionName(identity.definition) &&
+        validCoreCoordinatorIdentity(core, phase, identity, sessionFile)) &&
     ((phase === "failed" && validCoordinatorStartupFailure(failure)) ||
       ((phase === "pending" || phase === "claimed") && !Object.hasOwn(value, "failure"))) &&
     Object.keys(identity).every((key) =>
@@ -2849,9 +2866,6 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
     (identity.role === "assigned-lead" ||
       (identity.assignmentRepoKey === undefined && identity.branch === undefined)) &&
     validCanonicalRepoKey(identity.checkoutPath) &&
-    validNativeIdentity(identity.workspaceId) &&
-    validNativeIdentity(identity.paneId) &&
-    validNativeIdentity(identity.tabId) &&
     (identity.leadMode === undefined ||
       identity.leadMode === "flexible" ||
       identity.leadMode === "orchestrate") &&
@@ -2862,6 +2876,34 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
     isProcessLockClaim(identity.admission) &&
     (identity.recoverySessionFile === undefined ||
       (identity.role === "manager" && identity.recoverySessionFile === sessionFile))
+  );
+}
+
+function validCoreCoordinatorIdentity(
+  value: unknown,
+  phase: unknown,
+  identity: Record<string, unknown>,
+  sessionFile: unknown,
+): boolean {
+  if (!value || typeof value !== "object") return false;
+  const { owner, leaseId, execution } = value as Record<string, unknown>;
+  return (
+    Object.keys(value).every((key) => ["owner", "leaseId", "execution"].includes(key)) &&
+    validCoreSessionProof(owner) &&
+    validNativeIdentity(leaseId) &&
+    owner.session.id !== identity.sessionId &&
+    owner.session.path !== sessionFile &&
+    isProcessLockClaim(identity.admission) &&
+    owner.process.pid === identity.admission.pid &&
+    (execution === undefined
+      ? phase !== "claimed"
+      : phase !== "pending" &&
+        validCoreSessionProof(execution) &&
+        isDeepStrictEqual(execution.server, owner.server) &&
+        execution.session.id === identity.sessionId &&
+        execution.session.path === sessionFile &&
+        execution.process.cwd === identity.checkoutPath &&
+        execution.process.address !== owner.process.address)
   );
 }
 
@@ -2957,7 +2999,16 @@ function coordinatorStartAttemptIsFresh(attempt: CoordinatorStartAttempt): boole
 
 function coordinatorStartAdmissionIsCurrent(attempt: CoordinatorStartAttempt): boolean {
   try {
-    return coordinatorAdmissionClaimIsCurrent(attempt.admission);
+    const server = attempt.core?.owner.server;
+    return coordinatorAdmissionClaimIsCurrent(
+      attempt.admission,
+      undefined,
+      server && {
+        backend: "core",
+        endpoint: server.endpoint,
+        serverId: server.id,
+      },
+    );
   } catch (error) {
     if (
       error instanceof Error &&
@@ -3003,6 +3054,7 @@ export function writeCoordinatorStartAttempt(
 export function claimCoordinatorStartAttempt(
   runtime: SupervisionRuntime,
   expected: PendingCoordinatorStartAttempt,
+  execution?: CoreSessionProof,
 ): ClaimedCoordinatorStartAttempt {
   const path = coordinatorStartAttemptPath(runtime, expected.sessionId);
   return withManagerLifecycleLock(path, () => {
@@ -3012,7 +3064,12 @@ export function claimCoordinatorStartAttempt(
     // Observe (do not acquire) the launcher-held admission lock.
     if (!coordinatorStartAttemptIsFresh(current) || !coordinatorStartAdmissionIsCurrent(current))
       throw new Error("Coordinator startup attempt no longer has current admission");
-    const claimed = { ...current, phase: "claimed" as const };
+    const claimed =
+      current.core && execution
+        ? { ...current, core: { ...current.core, execution }, phase: "claimed" as const }
+        : { ...current, phase: "claimed" as const };
+    if ((!current.core && execution) || !validCoordinatorStartAttempt(claimed))
+      throw new Error("Coordinator startup claim lacks matching native execution evidence");
     publishManagerLifecycleRecord(path, claimed);
     return claimed;
   });
@@ -4379,6 +4436,7 @@ export type LeadStartupAttestation = {
   result: "verified" | "definition_override" | "no_saved_model";
   launchConfiguration?: string;
   launchId?: string;
+  coreExecution?: CoreSessionProof;
 };
 
 export type CoordinatorState = {
@@ -4812,10 +4870,16 @@ function validLeadState(value: unknown): value is CoordinatorState {
           "result",
           "launchConfiguration",
           "launchId",
+          "coreExecution",
         ].includes(key),
       ) &&
       ((attestation as LeadStartupAttestation).launchId === undefined ||
         validLaunchId((attestation as LeadStartupAttestation).launchId)) &&
+      ((attestation as LeadStartupAttestation).coreExecution === undefined ||
+        (r.role === "lead" &&
+          validLaunchId((attestation as LeadStartupAttestation).launchId) &&
+          validCoreSessionProof((attestation as LeadStartupAttestation).coreExecution) &&
+          (attestation as LeadStartupAttestation).coreExecution!.session.id === r.piSessionId)) &&
       (attestation as any).kind === "model_restore" &&
       (attestation as any).assignmentId === r.piSessionId &&
       (attestation as any).generation === r.instanceId &&

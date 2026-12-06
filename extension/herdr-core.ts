@@ -36,6 +36,14 @@ export function hasCoreManagedLaunch(env = process.env): boolean {
   return Object.keys(env).some((key) => key.startsWith("PI_HERDSMAN_CORE_"));
 }
 
+export function hasCoreCoordinatorReservation(env = process.env): boolean {
+  try {
+    return JSON.parse(env[RESERVATION] ?? "null")?.kind === "assigned-lead";
+  } catch {
+    return false;
+  }
+}
+
 export function coreTerminalAddress(env = process.env): string | undefined {
   const address = env.HC_TERMINAL_ID;
   return address && /^t[0-9a-z]+$/.test(address) ? address : undefined;
@@ -213,7 +221,7 @@ function isOrdinaryCoreOwner(owner: CoreBinding): owner is OrdinaryCoreBinding {
   return "terminal" in owner && "installed" in owner;
 }
 
-type Reservation = { session: Session; owner: CoreBinding; runId: string };
+type Reservation = { session: Session; owner: CoreBinding; runId: string; kind?: "assigned-lead" };
 
 function sessionHeader(session: Session, cwd: string) {
   check(
@@ -584,13 +592,15 @@ export async function verifyCoreChild(
   workspace: string,
   rootSessionId: string | undefined,
   verifyManagedOwner?: (owner: CoreBinding) => void,
+  verifyAssignedOwner?: (owner: CoreBinding) => void,
 ) {
   const value = process.env[RESERVATION];
   check(value, "missing launch reservation");
   const reserved = JSON.parse(value) as Reservation;
   const current = await observeManagedCoreSession(ctx, reserved.owner.server);
   check(
-    reserved.runId === runId &&
+    reserved.kind === undefined &&
+      reserved.runId === runId &&
       reserved.owner.session.id === ownerId &&
       equal(reserved.session, current.session) &&
       equal(reserved.owner.server, current.server) &&
@@ -604,7 +614,17 @@ export async function verifyCoreChild(
   const config = settings();
   if (rootSessionId === ownerId) {
     const owner = reserved.owner;
-    check(isOrdinaryCoreOwner(owner), "owner is not an ordinary Lead");
+    if (!isOrdinaryCoreOwner(owner)) {
+      check(
+        verifyAssignedOwner &&
+          owner.process.cwd === ctx.cwd &&
+          dirname(owner.session.path) === config.sessionDir,
+        "assigned owner checkout mismatch",
+      );
+      await verifyCoreLive(owner, ctx.signal);
+      verifyAssignedOwner(owner);
+      return current;
+    }
     check(
       owner.installed.proof === config.proof &&
         owner.installed.core === config.core &&
@@ -632,6 +652,37 @@ export async function verifyCoreChild(
   return current;
 }
 
+export async function verifyCoreCoordinator(
+  ctx: ExtensionContext,
+  launchId: string,
+  ownerProof: CoreSessionProof,
+): Promise<CoreSessionProof> {
+  check(hasCoreCoordinatorReservation(), "missing Coordinator reservation");
+  const reserved = JSON.parse(process.env[RESERVATION]!) as Reservation;
+  const owner = reserved.owner;
+  check(isOrdinaryCoreOwner(owner), "Coordinator launcher is not a Core Manager root");
+  verifyCoreStartup(owner, ownerProof);
+  const current = await observeManagedCoreSession(ctx, ownerProof.server);
+  const config = settings();
+  check(
+    reserved.runId === launchId &&
+      equal(current.session, reserved.session) &&
+      current.process.address !== owner.process.address &&
+      owner.installed.core === config.core &&
+      owner.installed.pi === config.pi &&
+      owner.installed.profile === config.profile &&
+      owner.installed.proof === config.proof,
+    "Coordinator reservation or launcher installation mismatch",
+  );
+  verifyOrdinaryTerminal(
+    owner,
+    await terminal(config, ownerProof.server, owner.process.address, ctx.signal),
+    false,
+  );
+  sessionHeader(owner.session, owner.process.cwd);
+  return coreStartupProof(current);
+}
+
 export function assertCoreLaunchSupported(): void {
   check(
     process.platform === "darwin" && darwinProcessSupported(),
@@ -651,6 +702,7 @@ export async function launchCore(
     ctx: ExtensionContext;
     cwd: string;
     sessionDir: string;
+    assignedLead?: true;
     dispatchIfAuthorized(dispatch: () => void): void;
   },
 ): Promise<CoreBinding> {
@@ -748,6 +800,7 @@ export async function launchCore(
             session,
             owner: reservationOwner,
             runId,
+            ...(authority.assignedLead && { kind: "assigned-lead" as const }),
           } satisfies Reservation),
           [PROFILE_PROOF]: config.proof,
           [CHECKOUT_PROOF]: targetCheckout,
@@ -822,10 +875,10 @@ export type CoreSessionProof = Omit<CoreBinding, "process"> & { process: Omit<Pr
 export function coreStartupProof(binding: CoreBinding): CoreSessionProof {
   const { address, birth, created, cwd, pid } = binding.process;
   return {
-    ...(Object.hasOwn(binding, "server") ? { server: binding.server } : {}),
+    server: binding.server,
     session: binding.session,
     process: { address, birth, created, cwd, pid },
-  } as CoreSessionProof;
+  };
 }
 
 export function verifyCoreStartup(expected: CoreBinding, observed: unknown): void {
@@ -874,12 +927,13 @@ function assertCleanCoreExit(t: any, p: Pick<Process, "pid" | "birth">): void {
 // generation, not a second copy of native argv. Never use this for control.
 export async function observeCoreAgent(
   owner: CoreBinding,
-  target: { address: string; cwd: string; session: Session },
+  target: { address: string; cwd: string; session: Session; coordinator?: true },
   observed: unknown,
   signal?: AbortSignal,
 ): Promise<"live" | "exited"> {
   const config = settings(owner);
   const { address, cwd, session } = target;
+  const sessionDir = target.coordinator ? dirname(session.path) : config.sessionDir;
   const proof = observed as ReturnType<typeof coreStartupProof> | undefined;
   const p = proof?.process;
   check(
@@ -893,7 +947,7 @@ export async function observeCoreAgent(
       p.pid > 0 &&
       typeof p.birth === "string" &&
       !!p.birth &&
-      dirname(session.path) === config.sessionDir,
+      dirname(session.path) === sessionDir,
     "incompatible Agent observation proof",
   );
   const t = await terminal(config, owner.server, address, signal);
@@ -907,7 +961,7 @@ export async function observeCoreAgent(
         "--agent-dir",
         config.profile,
         "--session-dir",
-        config.sessionDir,
+        sessionDir,
         "--session",
         session.path,
       ]),
