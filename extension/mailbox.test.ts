@@ -13,6 +13,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -1573,4 +1575,53 @@ test("bootstrap sidecar round-trips atomically, rejects duplicates, and resets",
   );
   resetAgentMailbox(path);
   assert.equal(readAgentBootstrap(path), undefined);
+});
+
+test("mailbox records are fsynced before and after their rename is published", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "herdsman-mailbox-fsync-"));
+  const events: string[] = [];
+  const fdPaths = new Map<number, string>();
+  const originalOpen = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const fd = originalOpen(...args);
+    fdPaths.set(fd, String(args[0]));
+    return fd;
+  });
+  const originalFsync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    const target = fdPaths.get(fd) ?? "";
+    events.push(target === directory ? "fsync-directory" : "fsync-file");
+    originalFsync(fd);
+  });
+  const originalRename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+    events.push("rename");
+    originalRename(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    writeOwnerMessage(directory, {
+      version: 5,
+      messageId: "44444444-4444-4444-8444-444444444444",
+      requestId: state.runId,
+      runId: state.runId,
+      ownerSessionId: state.ownerSessionId,
+      workspaceId: state.workspaceId,
+      agentLabel: state.agentLabel,
+      paneId: state.paneId,
+      piSessionId: state.piSessionId,
+      text: "Notice",
+      createdAt: 10,
+    });
+    assert.deepEqual(
+      events,
+      process.platform === "win32"
+        ? ["fsync-file", "rename"]
+        : ["fsync-file", "rename", "fsync-directory"],
+    );
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

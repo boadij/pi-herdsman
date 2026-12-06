@@ -3,6 +3,7 @@ import {
   closeSync,
   chmodSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -977,9 +978,22 @@ function atomic(
     const bytes = Buffer.from(JSON.stringify(value), "utf8");
     let offset = 0;
     while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
+    fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
     renameSync(temporary, path);
+    if (process.platform !== "win32") {
+      const directoryFd = openSync(dirname(path), "r");
+      try {
+        fsyncSync(directoryFd);
+      } finally {
+        try {
+          closeSync(directoryFd);
+        } catch {
+          // Cleanup must not replace the persistence outcome.
+        }
+      }
+    }
   } finally {
     if (fd !== undefined) closeSync(fd);
     if (existsSync(temporary)) unlinkSync(temporary);
