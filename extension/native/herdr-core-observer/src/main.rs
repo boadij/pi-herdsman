@@ -1,3 +1,4 @@
+mod activation;
 mod darwin;
 
 use darwin::{absolute_c_path, cwd, executable, instance, peer, process_args, uid};
@@ -215,6 +216,10 @@ fn clean_pi(pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
 fn run() -> Option<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        [mode, lock, id, pi, args @ ..] if mode == "restore-pi-lead" => {
+            activation::publish(Path::new(lock), id.to_str()?).ok()?;
+            clean_pi(pi, args)
+        }
         [mode, pi, args @ ..] if mode == "clean-pi-agent" => clean_pi(pi, args),
         [mode, path, core] if mode == "relay" => relay(path, core),
         [value, mode] if mode == "instance" || mode == "execution" || mode == "terminal" => {

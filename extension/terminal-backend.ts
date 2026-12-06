@@ -39,6 +39,12 @@ export interface FreshTerminalOwner extends TerminalExecution<
   readonly sessionId: string;
   verify(ctx: ExtensionContext): Promise<void>;
   sessionDirectory(): string;
+  recoverSettled?(
+    workspaceId: string,
+    identity: TerminalIdentity,
+    startup: ManagedAgentReadyOutcome,
+    signal?: AbortSignal,
+  ): Promise<ExitVerifiedExecution>;
   observe(
     identity: TerminalIdentity,
     startup: ManagedAgentReadyOutcome,

@@ -1,5 +1,6 @@
 // Opt-in Core execution and exact native binding.
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
@@ -15,6 +16,7 @@ import {
   withCoreRelay,
 } from "./herdr-core-process.ts";
 import { freshTerminalRootSessionId } from "./mailbox.ts";
+import { sessionActivationLockPath } from "./lock.ts";
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 
 const PI = "PI_HERDSMAN_CORE_PI";
@@ -36,10 +38,21 @@ export function hasCoreManagedLaunch(env = process.env): boolean {
   return Object.keys(env).some((key) => key.startsWith("PI_HERDSMAN_CORE_"));
 }
 
-export function coreCoordinatorReservationRole(env = process.env): Reservation["kind"] {
+export function coreCoordinatorReservationRole(
+  env = process.env,
+): "assigned-lead" | "manager" | undefined {
   try {
     const kind = JSON.parse(env[RESERVATION] ?? "null")?.kind;
     return kind === "assigned-lead" || kind === "manager" ? kind : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function ordinaryCoreRestoreReservation(env = process.env) {
+  try {
+    const value = JSON.parse(env[RESERVATION] ?? "null") as Reservation | null;
+    return value?.kind === "ordinary-restore" ? value : undefined;
   } catch {
     return undefined;
   }
@@ -220,6 +233,7 @@ export type CoreBinding = { server: Server; process: Process; session: Session }
 type OrdinaryTerminal = { tty: number; launchPid: number; launchBirth: string };
 export type OrdinaryCoreBinding = CoreBinding & {
   terminal: OrdinaryTerminal;
+  restoreId?: string;
   installed: { core: string; pi: string; profile: string; proof: string; checkout: string };
 };
 function isOrdinaryCoreOwner(owner: CoreBinding): owner is OrdinaryCoreBinding {
@@ -230,7 +244,7 @@ type Reservation = {
   session: Session;
   owner: CoreBinding;
   runId: string;
-  kind?: "assigned-lead" | "manager";
+  kind?: "assigned-lead" | "manager" | "ordinary-restore";
 };
 
 function sessionHeader(session: Session, cwd: string) {
@@ -368,6 +382,7 @@ function normalSettings(
 
 export async function observeOrdinaryCoreSession(
   ctx: ExtensionContext,
+  restore?: NonNullable<ReturnType<typeof ordinaryCoreRestoreReservation>>,
 ): Promise<OrdinaryCoreBinding> {
   const uid = process.getuid?.();
   check(
@@ -375,7 +390,8 @@ export async function observeOrdinaryCoreSession(
     "native Core observer unavailable",
   );
   check(
-    detectTerminalEnvironment() === "core" && !hasCoreManagedLaunch(),
+    detectTerminalEnvironment() === "core" &&
+      (restore ? equal(ordinaryCoreRestoreReservation(), restore) : !hasCoreManagedLaunch()),
     "not an ordinary Core environment",
   );
   const address = coreTerminalAddress()!;
@@ -398,43 +414,64 @@ export async function observeOrdinaryCoreSession(
     proof: profileProof(ctx.cwd),
     checkout: checkoutProof(ctx.cwd),
   };
-  const session = ordinaryCoreSession(ctx);
+  const exactSession = () => {
+    if (!restore) return ordinaryCoreSession(ctx);
+    check(ctx.mode === "tui", "interactive restore required");
+    const session = nativeSession(ctx, settings());
+    check(equal(session, restore.session), "ordinary restore session mismatch");
+    return session;
+  };
+  const session = exactSession();
   const { birth, execution } = ownedProcess(process.pid, "execution");
   check(execution?.exe === pi && execution.cwd === ctx.cwd, "current Pi executable/cwd mismatch");
-  return await withServer({ endpoint, core }, ctx.signal, undefined, async (server, call) => {
-    const t = await call("terminal.get", { terminal: address });
-    // The released foreground PID denotes the process group leader, not the original shell.
-    check(
-      t?.address === address &&
-        t.state === "live" &&
-        Number.isSafeInteger(t.created_ms) &&
-        t.created_ms > 0 &&
-        t.foreground?.pid === process.pid,
-      "current Pi is not the exact Core foreground leader",
-    );
-    const terminal = observeOrdinaryTerminal(t, process.pid, birth);
-    checkServerProcess(server);
-    check(
-      profileProof(ctx.cwd) === installed.proof &&
-        checkoutProof(ctx.cwd) === installed.checkout &&
-        equal(ordinaryCoreSession(ctx), session),
-      "current Pi execution changed",
-    );
-    return {
-      server,
-      session,
-      terminal,
-      installed,
-      process: {
-        address,
-        created: t.created_ms,
-        pid: process.pid,
-        birth,
-        argv: execution.argv,
-        cwd: execution.cwd,
-      },
-    };
-  });
+  return await withServer(
+    { endpoint, core },
+    ctx.signal,
+    restore?.owner.server,
+    async (server, call) => {
+      const t = await call("terminal.get", { terminal: address });
+      // The released foreground PID denotes the process group leader, not the original shell.
+      check(
+        t?.address === address &&
+          t.state === "live" &&
+          Number.isSafeInteger(t.created_ms) &&
+          t.created_ms > 0 &&
+          t.foreground?.pid === process.pid,
+        "current Pi is not the exact Core foreground leader",
+      );
+      if (restore) {
+        sameTerminal(t, address, ctx.cwd);
+        check(
+          restoreInvocation(t.argv, settings(), session, restore.runId) &&
+            liveProcess(t, settings(), true).pid === process.pid,
+          "ordinary restore invocation mismatch",
+        );
+      }
+      const terminal = observeOrdinaryTerminal(t, process.pid, birth);
+      checkServerProcess(server);
+      check(
+        profileProof(ctx.cwd) === installed.proof &&
+          checkoutProof(ctx.cwd) === installed.checkout &&
+          equal(exactSession(), session),
+        "current Pi execution changed",
+      );
+      return {
+        server,
+        session,
+        terminal,
+        ...(restore && { restoreId: restore.runId }),
+        installed,
+        process: {
+          address,
+          created: t.created_ms,
+          pid: process.pid,
+          birth,
+          argv: execution.argv,
+          cwd: execution.cwd,
+        },
+      };
+    },
+  );
 }
 
 function verifyOrdinaryContext(owner: OrdinaryCoreBinding, ctx: ExtensionContext) {
@@ -450,7 +487,10 @@ function verifyOrdinaryContext(owner: OrdinaryCoreBinding, ctx: ExtensionContext
       ctx.sessionManager.getHeader()?.cwd === p.cwd &&
       installed.profile === getAgentDir() &&
       detectTerminalEnvironment() === "core" &&
-      !hasCoreManagedLaunch() &&
+      (owner.restoreId
+        ? ordinaryCoreRestoreReservation()?.runId === owner.restoreId &&
+          equal(ordinaryCoreRestoreReservation()?.session, session)
+        : !hasCoreManagedLaunch()) &&
       coreTerminalAddress() === p.address &&
       process.env.HC_TERMINAL_SOCKET === server.endpoint,
     "admitted Pi session or native environment changed",
@@ -485,12 +525,13 @@ export async function verifyOrdinaryCoreSession(
   owner: OrdinaryCoreBinding,
   ctx: ExtensionContext,
   persisted: boolean,
+  signal = ctx.signal,
 ): Promise<void> {
   verifyOrdinaryContext(owner, ctx);
   const { installed, process: p, server, session } = owner;
   await withServer(
     { endpoint: server.endpoint, core: installed.core },
-    ctx.signal,
+    signal,
     server,
     async (connected, call) => {
       verifyOrdinaryTerminal(owner, await call("terminal.get", { terminal: p.address }), true);
@@ -514,13 +555,32 @@ function sameTerminal(t: any, address: string, cwd: string, argv?: string[]) {
   );
 }
 
-function liveProcess(t: any, config: ReturnType<typeof settings>): Process {
+function restoreInvocation(argv: unknown, config: CoreLaunchConfig, session: Session, id: string) {
+  return (
+    Array.isArray(argv) &&
+    equal(argv.slice(0, 11), [
+      config.helper,
+      "restore-pi-lead",
+      sessionActivationLockPath(session.path),
+      id,
+      config.pi,
+      "--agent-dir",
+      config.profile,
+      "--session-dir",
+      config.sessionDir,
+      "--session",
+      session.path,
+    ])
+  );
+}
+
+function liveProcess(t: any, config: CoreLaunchConfig, restore = false): Process {
   check(t.state === "live" && Array.isArray(t.argv), "not a live Pi terminal");
   check(
-    t.argv[0] === config.helper && t.argv[1] === "clean-pi-agent",
+    t.argv[0] === config.helper && t.argv[1] === (restore ? "restore-pi-lead" : "clean-pi-agent"),
     "not the trusted clean Pi invocation",
   );
-  const argv = t.argv.slice(2);
+  const argv = t.argv.slice(restore ? 4 : 2);
   check(argv[0] === config.pi, "not the pinned Pi invocation");
   const pid = t.pid as number;
   const { birth, execution } = ownedProcess(pid, "execution");
@@ -668,6 +728,23 @@ export async function verifyCoreCoordinatorOwner(
 ): Promise<Pick<Reservation, "runId" | "session">> {
   check(hasCoreCoordinatorReservation(), "missing Coordinator reservation");
   const reserved = JSON.parse(process.env[RESERVATION]!) as Reservation;
+  return verifyReservedCoreLauncher(ctx, reserved, ownerProof);
+}
+
+export async function verifyOrdinaryRestoreLauncher(
+  ctx: ExtensionContext,
+  owner: CoreSessionProof,
+) {
+  const reserved = ordinaryCoreRestoreReservation();
+  check(reserved && isOrdinaryCoreOwner(reserved.owner), "missing ordinary restore launcher");
+  await verifyReservedCoreLauncher(ctx, reserved, owner);
+}
+
+async function verifyReservedCoreLauncher(
+  ctx: ExtensionContext,
+  reserved: Reservation,
+  ownerProof: CoreSessionProof,
+) {
   const owner = reserved.owner;
   verifyCoreStartup(owner, ownerProof);
   if (!isOrdinaryCoreOwner(owner)) {
@@ -727,7 +804,8 @@ export async function launchCore(
     ctx: ExtensionContext;
     cwd: string;
     sessionDir: string;
-    coordinatorRole?: Reservation["kind"];
+    coordinatorRole?: "assigned-lead" | "manager";
+    ordinaryRestore?: CoreSessionProof;
     dispatchIfAuthorized(dispatch: () => void): void;
   },
 ): Promise<CoreBinding> {
@@ -766,7 +844,9 @@ export async function launchCore(
   );
   const argv = [
     config.helper,
-    "clean-pi-agent",
+    ...(authority.ordinaryRestore
+      ? ["restore-pi-lead", sessionActivationLockPath(session.path), runId]
+      : ["clean-pi-agent"]),
     config.pi,
     "--agent-dir",
     config.profile,
@@ -799,6 +879,18 @@ export async function launchCore(
         sameTerminal(current, p.address, p.cwd, p.argv);
         check(equal(liveProcess(current, config), p), "live process generation mismatch");
       }
+      if (authority.ordinaryRestore) {
+        check(
+          ordinary &&
+            !authority.coordinatorRole &&
+            equal(authority.ordinaryRestore.server, server) &&
+            equal(authority.ordinaryRestore.session, session) &&
+            authority.ordinaryRestore.process.cwd === authority.cwd &&
+            authority.ordinaryRestore.process.address !== p.address,
+          "ordinary restore authority mismatch",
+        );
+        await verifyPriorOrdinaryExit(call, authority.ordinaryRestore);
+      }
       const space = current.labels?.["herdr.space"];
       const name = "agent-" + runId.slice(0, 20);
       const reservationOwner = ordinary
@@ -825,7 +917,9 @@ export async function launchCore(
             session,
             owner: reservationOwner,
             runId,
-            ...(authority.coordinatorRole && { kind: authority.coordinatorRole }),
+            ...(authority.ordinaryRestore
+              ? { kind: "ordinary-restore" as const }
+              : authority.coordinatorRole && { kind: authority.coordinatorRole }),
           } satisfies Reservation),
           [PROFILE_PROOF]: config.proof,
           [CHECKOUT_PROOF]: targetCheckout,
@@ -868,7 +962,38 @@ export async function launchCore(
         "launch generation changed",
       );
       checkServerProcess(server);
-      return { server, process: liveProcess(found, config), session };
+      if (!authority.ordinaryRestore)
+        return { server, process: liveProcess(found, config), session };
+      // Core can acknowledge terminal.run while the bootstrap is still publishing the claim.
+      // Observe the same generation through exec; never submit another launch.
+      const birth = ownedProcess(found.pid, "instance").birth;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        signal?.throwIfAborted();
+        const sample = ownedProcess(found.pid, "execution");
+        check(sample.birth === birth, "ordinary restore process generation changed before exec");
+        if (sample.execution?.exe === config.pi) {
+          const child = liveProcess(found, config, true);
+          check(child.birth === birth, "ordinary restore process changed across exec");
+          checkServerProcess(server);
+          return { server, process: child, session };
+        }
+        check(
+          sample.execution?.exe === config.helper &&
+            sample.execution.cwd === authority.cwd &&
+            equal(sample.execution.argv, argv),
+          "unexpected ordinary restore bootstrap execution",
+        );
+        await delay(25, undefined, { signal });
+        const current = await call("terminal.get", { terminal: found.address });
+        sameTerminal(current, found.address, authority.cwd, argv);
+        check(
+          current.state === "live" &&
+            current.pid === found.pid &&
+            current.created_ms === found.created_ms,
+          "ordinary restore terminal changed before exec",
+        );
+      }
+      throw new Error("Ordinary restore exec unverified");
     });
   } catch (error) {
     if (!dispatched) throw error;
@@ -902,11 +1027,42 @@ export async function verifyCoreLive(
   const config = settings(owner);
   const p = binding.process;
   const t = await boundCoreTerminal(config, binding.server, p, signal, p.argv);
-  check(equal(liveProcess(t, config), p), "live process generation mismatch");
+  check(
+    equal(liveProcess(t, config, p.argv[1] === "restore-pi-lead"), p),
+    "live process generation mismatch",
+  );
   sessionHeader(binding.session, p.cwd);
 }
 
 export type CoreSessionProof = Omit<CoreBinding, "process"> & { process: Omit<Process, "argv"> };
+
+export async function verifyOrdinaryCoreRestoreExecution(
+  owner: OrdinaryCoreBinding,
+  proof: CoreSessionProof,
+  launchId: string,
+  extension: string,
+  signal: AbortSignal,
+) {
+  const config = settings(owner);
+  check(equal(proof.server, owner.server), "ordinary restore readiness server changed");
+  const t = await boundCoreTerminal(config, owner.server, proof.process, signal);
+  check(
+    restoreInvocation(t.argv, config, proof.session, launchId) &&
+      equal(t.argv.slice(11), [
+        "--extension",
+        extension,
+        "--no-mcp",
+        "--no-extensions",
+        "--approve",
+      ]),
+    "ordinary restore readiness invocation mismatch",
+  );
+  verifyCoreStartup(
+    { server: owner.server, session: proof.session, process: liveProcess(t, config, true) },
+    proof,
+  );
+  sessionHeader(proof.session, proof.process.cwd);
+}
 
 export async function verifyCoreForeground(
   owner: CoreBinding,
@@ -989,6 +1145,35 @@ function coreExitObservation(
   )
     return "unknown";
   return clean ? "clean_exit" : "lost";
+}
+
+async function verifyPriorOrdinaryExit(call: ReadRpc, prior: CoreSessionProof) {
+  const p = prior.process;
+  const t = await call("terminal.get", { terminal: p.address });
+  sameTerminal(t, p.address, p.cwd);
+  check(
+    t.created_ms === p.created && t.pid === p.pid && t.keep === false,
+    "prior ordinary terminal generation changed",
+  );
+  assertCleanCoreExit(t, p);
+}
+
+export async function verifyOrdinaryRestorePrior(
+  binding: OrdinaryCoreBinding,
+  prior: CoreSessionProof,
+  signal?: AbortSignal,
+) {
+  check(
+    equal(binding.server, prior.server) &&
+      equal(binding.session, prior.session) &&
+      prior.process.cwd === binding.process.cwd &&
+      prior.process.address !== binding.process.address,
+    "ordinary restore prior generation mismatch",
+  );
+  await withServer(settings(binding), signal, binding.server, async (server, call) => {
+    await verifyPriorOrdinaryExit(call, prior);
+    checkServerProcess(server);
+  });
 }
 
 function assertCleanCoreExit(t: any, p: Pick<Process, "pid" | "birth">): void {

@@ -2441,7 +2441,12 @@ export type CoordinatorStartAttempt = Readonly<
   } & (
     | { core?: never; workspaceId: string; paneId: string; tabId: string; terminalId: string }
     | {
-        core: { owner: CoreSessionProof; leaseId: string; execution?: CoreSessionProof };
+        core: {
+          owner: CoreSessionProof;
+          leaseId: string;
+          execution?: CoreSessionProof;
+          ordinaryRestore?: CoreSessionProof;
+        };
         workspaceId?: never;
         paneId?: never;
         tabId?: never;
@@ -2874,9 +2879,13 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
         identity.workspaceId === undefined &&
         identity.paneId === undefined &&
         identity.tabId === undefined &&
-        (identity.role === "assigned-lead" || identity.role === "manager") &&
+        (identity.role === "lead"
+          ? (core as { ordinaryRestore?: unknown }).ordinaryRestore !== undefined &&
+            identity.definition === undefined &&
+            identity.leadMode === undefined
+          : (core as { ordinaryRestore?: unknown }).ordinaryRestore === undefined &&
+            isDefinitionName(identity.definition)) &&
         identity.recoverySessionFile === undefined &&
-        isDefinitionName(identity.definition) &&
         validCoreCoordinatorIdentity(core, phase, identity, sessionFile)) &&
     ((phase === "failed" && validCoordinatorStartupFailure(failure)) ||
       ((phase === "pending" || phase === "claimed") && !Object.hasOwn(value, "failure"))) &&
@@ -2928,15 +2937,25 @@ function validCoreCoordinatorIdentity(
   sessionFile: unknown,
 ): boolean {
   if (!value || typeof value !== "object") return false;
-  const { owner, leaseId, execution } = value as Record<string, unknown>;
+  const { owner, leaseId, execution, ordinaryRestore } = value as Record<string, unknown>;
   return (
-    Object.keys(value).every((key) => ["owner", "leaseId", "execution"].includes(key)) &&
+    Object.keys(value).every((key) =>
+      ["owner", "leaseId", "execution", "ordinaryRestore"].includes(key),
+    ) &&
     validCoreSessionProof(owner) &&
     validNativeIdentity(leaseId) &&
+    (ordinaryRestore === undefined ||
+      (validCoreSessionProof(ordinaryRestore) &&
+        isDeepStrictEqual(ordinaryRestore.server, owner.server) &&
+        ordinaryRestore.session.id === identity.sessionId &&
+        ordinaryRestore.session.path === sessionFile &&
+        ordinaryRestore.process.cwd === identity.checkoutPath &&
+        ordinaryRestore.process.address !== owner.process.address)) &&
     owner.session.id !== identity.sessionId &&
     owner.session.path !== sessionFile &&
     isProcessLockClaim(identity.admission) &&
     owner.process.pid === identity.admission.pid &&
+    (ordinaryRestore === undefined || leaseId === identity.admission.id) &&
     (execution === undefined
       ? phase !== "claimed"
       : phase !== "pending" &&
@@ -2945,7 +2964,8 @@ function validCoreCoordinatorIdentity(
         execution.session.id === identity.sessionId &&
         execution.session.path === sessionFile &&
         execution.process.cwd === identity.checkoutPath &&
-        execution.process.address !== owner.process.address)
+        execution.process.address !== owner.process.address &&
+        (!ordinaryRestore || execution.process.address !== ordinaryRestore.process.address))
   );
 }
 
@@ -3160,6 +3180,23 @@ export function settleCoordinatorStartAttempt(
 }
 
 // Existing argv-bearing records can still reserve authority; only the narrow proof may be written.
+export const ORDINARY_CORE_EXECUTION_ENTRY = "pi-herdsman-ordinary-core-execution";
+
+export function readOrdinaryCoreExecution(
+  entries: readonly unknown[],
+  sessionId: string,
+): CoreSessionProof | undefined {
+  let proof: CoreSessionProof | undefined;
+  for (const candidate of entries as readonly any[]) {
+    if (candidate?.type !== "custom" || candidate.customType !== ORDINARY_CORE_EXECUTION_ENTRY)
+      continue;
+    if (!validCoreSessionProof(candidate.data) || candidate.data.session.id !== sessionId)
+      throw new Error("Invalid saved ordinary Core execution proof");
+    proof = candidate.data;
+  }
+  return proof;
+}
+
 function validCoreSessionProof(value: unknown, readExisting = false): value is CoreSessionProof {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const binding = value as Record<string, unknown>;

@@ -10,8 +10,9 @@ pi -ne -e .
 
 The development build requires Rust and pins an immutable bundle and native
 helper. Keep that generation while the Lead or its Agents may still use it.
-Ordinary admission uses the current Pi profile and requires a fresh, persistent
-Pi session. Flexible and Orchestrator use the same profiles, default setting,
+Normal ordinary admission uses the current Pi profile and starts a fresh,
+persistent Pi session. Explicit restore is described below. Flexible and
+Orchestrator use the same profiles, default setting,
 and `/lead`, `/lead-flexible`, and `/lead-orchestrate` commands as legacy Herdr.
 Switching mode changes the Lead's instructions and tool policy, not its role
 or session identity. The shared menus use Pi's selection keybindings.
@@ -80,9 +81,38 @@ if the original Chief authority verifies the claimed startup, live Manager,
 and exact repository reservation. Pending, failed, and unverifiable attempts
 stay reserved. This does not reopen a Pi session.
 
-Core execution does not require the App, but keep the owning Pi session active
-until its Agents settle. Exiting that session can leave Agents unresolved:
-reopening it does not restore Core execution bindings.
+### Restore a stopped ordinary Lead
+
+From an idle, admitted ordinary Core Lead with a saved session, use
+the command below with the target's exact canonical session-file path:
+
+```text
+/lead-restore <absolute saved session path>
+```
+
+The target must be an unassigned ordinary Lead in the same Pi profile, trusted
+checkout, and unchanged Core server generation. Its history must contain
+ordinary Core execution evidence, and Core must still prove that exact prior
+generation exited cleanly and is absent. Existing activation claims block
+restore. Older histories without this evidence, assigned Leads, Managers,
+Chiefs, and Agents are not eligible. Merely reopening a Pi session does not
+restore execution bindings.
+
+Before submission, command cancellation prevents launch. After submission,
+Herdsman keeps launcher admission during a bounded readiness check, even if the
+command is cancelled. Unconfirmed attempts stay reserved and are not
+relaunched. If the replacement claimed readiness, the same still-running
+launcher can issue the same command to verify and settle it without another
+launch. A pending attempt that did not claim readiness before launcher
+admission ended cannot be resumed by this command; inspect it rather than
+reopening the session or deleting its reservation.
+
+Restore can deliver verified results from directly owned Agents that exited
+cleanly on that Core generation; saved result receipts suppress duplicates.
+It does not recover live or unverified Agents. Keep the owner active until
+its Agents settle when possible. Use the same Herdsman build for cooperating
+processes sharing these locks. Mixed builds and Pi processes opened outside
+Herdsman are not protected by this admission protocol.
 
 Managed Core Agents load explicitly configured extensions but disable ambient
 extension discovery and MCP. External managed bootstrap participants are not

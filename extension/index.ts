@@ -5,6 +5,9 @@ import {
   assertCoreLaunchSupported,
   hasCoreManagedLaunch,
   hasCoreCoordinatorReservation,
+  ordinaryCoreRestoreReservation,
+  verifyOrdinaryRestorePrior,
+  verifyOrdinaryRestoreLauncher,
   coreCoordinatorReservationRole,
   verifyCoreLive,
   verifyCoreForeground,
@@ -25,6 +28,9 @@ import {
   coreTerminalOwner,
   coreManagedAdmission,
   launchCoreCoordinator,
+  launchOrdinaryCoreRestore,
+  readOrdinaryCoreRestoreTarget,
+  settleOrdinaryCoreRestoreReady,
   settleCoreCoordinatorReady,
 } from "./herdr-core-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
@@ -168,6 +174,7 @@ import {
   sessionActivationLockPath,
   readProcessLockStatus,
   acquireSessionActivationLock,
+  adoptSessionActivationLock,
   claimAssignmentLock as claimManagedAssignmentLock,
   ProcessLockOccupiedError,
   tryClaimAssignmentLock,
@@ -199,6 +206,10 @@ import {
   readManagerDescriptorStatus,
   listManagerDescriptors,
   listCoordinatorStartupRecords,
+  getPendingCoordinatorStartAttempt,
+  readCoordinatorStartAttempt,
+  ORDINARY_CORE_EXECUTION_ENTRY,
+  claimCoordinatorStartAttempt,
   hasAccountManagerSession,
   verifyManagerCoordinationAuthority,
   type ManagerDescriptor,
@@ -458,7 +469,9 @@ function claimAssignmentLock(
 
 function hasCoreManagedAgentMarkers(env = process.env): boolean {
   return (
-    (hasCoreManagedLaunch(env) && !hasCoreCoordinatorReservation(env)) ||
+    (hasCoreManagedLaunch(env) &&
+      !hasCoreCoordinatorReservation(env) &&
+      !ordinaryCoreRestoreReservation(env)) ||
     [
       "PI_HERDSMAN_RUN_ID",
       "PI_HERDSMAN_OWNER_SESSION_ID",
@@ -914,7 +927,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   const managedPaneId = terminalAdmission ? coreTerminalAddress() : undefined;
   const agentEnvError =
     managed &&
-    (hasCoreCoordinatorReservation()
+    (hasCoreCoordinatorReservation() || ordinaryCoreRestoreReservation()
       ? "Coordinator reservation conflicts with Agent markers"
       : invalidTerminal
         ? "invalid terminal environment"
@@ -1253,6 +1266,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   };
   const coreLead = processRole === "lead" && terminalEnvironment === "core";
   const coreCoordinatorRole = coreLead ? coreCoordinatorReservationRole() : undefined;
+  const coreRestore = coreLead ? ordinaryCoreRestoreReservation() : undefined;
+  let completeCoreRestore: ((ctx: ExtensionContext) => Promise<void>) | undefined;
   const coreAssignedLead = coreCoordinatorRole === "assigned-lead";
   const managerTools = !coreLead
     ? MANAGER_TOOLS
@@ -1272,9 +1287,30 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       serverId: coreBinding.server.id,
     });
   };
+  const assertOrdinaryCoreTarget = (id: string, path: string) => {
+    const unsettled = listUnsettledManagerLaunches();
+    if (
+      !unsettled.complete ||
+      unsettled.sessions.includes(id) ||
+      hasAccountManagerSession(id, path)
+    )
+      throw new Error("Ordinary Core admission cannot verify a non-Manager session");
+    const mailboxes = scanAgentStates();
+    if (
+      mailboxes.issues.length ||
+      mailboxes.states.some(({ state }) => state.piSessionId === id || state.piSessionFile === path)
+    )
+      throw new Error("Ordinary Core admission cannot verify an unassigned non-Agent session");
+  };
   const ordinaryTerminal = coreLead
     ? {
         assignedLead: coreAssignedLead,
+        ordinaryRestore:
+          coreRestore &&
+          ((ctx: ExtensionContext) => {
+            if (!completeCoreRestore) throw new Error("Ordinary restore has no active admission");
+            return completeCoreRestore(ctx);
+          }),
         coordinatorRole: coreCoordinatorRole,
         async admit(ctx: ExtensionContext, signal: AbortSignal) {
           if (coreCoordinatorRole) {
@@ -1313,33 +1349,44 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               activation.release();
             };
           }
-          const binding = await observeOrdinaryCoreSession(ctx);
+          const binding = await observeOrdinaryCoreSession(ctx, coreRestore);
           signal.throwIfAborted();
-          const activationPath = sessionActivationLockPath(binding.session.path);
-          const activation = acquireSessionActivationLock(binding.session.path, true);
           const { id, path } = binding.session;
-          const assertOrdinarySession = () => {
-            const unsettled = listUnsettledManagerLaunches();
+          const activationPath = sessionActivationLockPath(path);
+          const runtime =
+            coreRestore &&
+            createSupervisionRuntime({
+              backend: "core",
+              endpoint: binding.server.endpoint,
+              serverId: binding.server.id,
+            });
+          const pending = runtime && getPendingCoordinatorStartAttempt(runtime, id);
+          if (coreRestore) {
             if (
-              ctx.sessionManager.getSessionId() !== id ||
-              !unsettled.complete ||
-              unsettled.sessions.includes(id) ||
-              hasAccountManagerSession(id, path)
+              !pending ||
+              pending.role !== "lead" ||
+              !pending.core?.ordinaryRestore ||
+              pending.launchId !== coreRestore.runId ||
+              pending.sessionFile !== path ||
+              pending.checkoutPath !== ctx.cwd
             )
-              throw new Error("Ordinary Core admission cannot verify a non-Manager session");
-            const mailboxes = scanAgentStates();
-            if (
-              mailboxes.issues.length ||
-              mailboxes.states.some(
-                ({ state }) => state.piSessionId === id || state.piSessionFile === path,
-              )
-            )
-              throw new Error(
-                "Ordinary Core admission cannot verify an unassigned non-Manager session",
-              );
-          };
+              throw new Error("Missing exact pending ordinary restore");
+            await verifyOrdinaryRestoreLauncher(ctx, pending.core.owner);
+            await verifyOrdinaryRestorePrior(binding, pending.core.ordinaryRestore, signal);
+            signal.throwIfAborted();
+          }
+          const activation = coreRestore
+            ? adoptSessionActivationLock(path, coreRestore.runId)
+            : acquireSessionActivationLock(path, true);
+          const recordExecution = () =>
+            pi.appendEntry(ORDINARY_CORE_EXECUTION_ENTRY, coreStartupProof(binding));
           try {
-            withUnassignedSession(id, assertOrdinarySession);
+            withUnassignedSession(id, () => {
+              if (ctx.sessionManager.getSessionId() !== id)
+                throw new Error("Ordinary Core session changed during admission");
+              assertOrdinaryCoreTarget(id, path);
+              if (!coreRestore) recordExecution();
+            });
             coreBinding = binding;
             const assertActivation = () => {
               const { live, claim } = readProcessLockStatus(
@@ -1356,6 +1403,16 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                 throw new Error("Core execution lost its exact session admission");
             };
             assertCoreActivation = assertActivation;
+            if (runtime && pending)
+              completeCoreRestore = async (current) => {
+                await verifyOrdinaryCoreSession(binding, current, true);
+                withUnassignedSession(id, () => {
+                  assertOrdinaryCoreTarget(id, path);
+                  assertActivation();
+                  recordExecution();
+                  claimCoordinatorStartAttempt(runtime, pending, coreStartupProof(binding));
+                });
+              };
             coreOwner = {
               ...coreTerminalOwner(binding, (dispatch) =>
                 withUnassignedSession(id, () => {
@@ -1367,6 +1424,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               workspaceId: coreWorkspace(binding.server.id, binding.session.id),
             };
             return () => {
+              completeCoreRestore = undefined;
               assertCoreActivation = undefined;
               coreOwner = undefined;
               coreBinding = undefined;
@@ -2258,6 +2316,112 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       registerNoArgs("lead", "Select or switch to Lead execution profile", (ctx) =>
         leadCommandRuntime.openExecutionMenu(ctx),
       );
+      if (coreLead && !coreCoordinatorRole) {
+        pi.registerCommand("lead-restore", {
+          description: "Restore one stopped ordinary Core Lead by exact saved session path",
+          handler: async (rawArgs, ctx) => {
+            if (!ctx.hasUI) return;
+            const path = rawArgs.trim();
+            if (!path) {
+              ctx.ui.notify("Usage: /lead-restore <absolute saved session path>", "error");
+              return;
+            }
+            await runHerdsmanAction(ctx, async () => {
+              const owner = coreBinding;
+              const activation = assertCoreActivation;
+              const assertLauncher = () => {
+                if (
+                  !owner ||
+                  coreBinding !== owner ||
+                  !activation ||
+                  assertCoreActivation !== activation ||
+                  activeRole() !== "lead" ||
+                  leadRuntime.roleSuspended ||
+                  !ctx.isIdle()
+                )
+                  throw new Error("Restore requires an idle, admitted ordinary Core Lead");
+                activation();
+              };
+              assertLauncher();
+              if (!owner || !("terminal" in owner))
+                throw new Error("Missing ordinary Core binding");
+              const binding = owner as OrdinaryCoreBinding;
+              await verifyOrdinaryCoreSession(binding, ctx, true);
+              const prior = readOrdinaryCoreRestoreTarget(binding, path);
+              const native = {
+                backend: "core" as const,
+                endpoint: owner.server.endpoint,
+                serverId: owner.server.id,
+              };
+              const runtime = createSupervisionRuntime(native);
+              const admission = acquireCoordinatorAdmission(undefined, native);
+              try {
+                ctx.signal?.throwIfAborted();
+                const withAuthority = <T>(operation: () => T) =>
+                  withProjectAssignmentAuthority((assignments) => {
+                    assertLauncher();
+                    if (assignments.has(owner.session.id) || assignments.has(prior.session.id))
+                      throw new Error("Restore cannot use a Manager-assigned session");
+                    assertOrdinaryCoreTarget(prior.session.id, path);
+                    return operation();
+                  });
+                const retained = readCoordinatorStartAttempt(runtime, prior.session.id);
+                if (retained && (retained.phase !== "claimed" || retained.sessionFile !== path))
+                  throw new Error(
+                    "Ordinary restore remains unresolved without exact claimed readiness; no launch was submitted",
+                  );
+                const expected =
+                  retained ??
+                  ({
+                    version: 2,
+                    phase: "pending",
+                    role: "lead",
+                    launchId: randomUUID(),
+                    sessionId: prior.session.id,
+                    sessionFile: path,
+                    checkoutPath: ctx.cwd,
+                    createdAt: Date.now(),
+                    admission: admission.claim,
+                    core: {
+                      owner: coreStartupProof(owner),
+                      leaseId: admission.claim.id,
+                      ordinaryRestore: prior,
+                    },
+                  } as const);
+                const input = { extensionPath: HERDSMAN_EXTENSION_PATH, withAuthority };
+                const child =
+                  expected.phase === "pending"
+                    ? await launchOrdinaryCoreRestore(binding, ctx, runtime, expected, {
+                        ...input,
+                        signal: AbortSignal.timeout(15000),
+                      })
+                    : undefined;
+                // A submitted restore outlives command cancellation, but not this bounded readiness wait.
+                const signal = AbortSignal.timeout(15000);
+                try {
+                  while (
+                    !(await settleOrdinaryCoreRestoreReady(binding, ctx, runtime, expected, {
+                      ...input,
+                      admission: admission.claim,
+                      child,
+                      signal,
+                    }))
+                  )
+                    await delay(100, undefined, { signal });
+                } catch (error) {
+                  throw new Error(
+                    "Ordinary restore readiness unconfirmed; attempt retained. The same launcher can verify a claimed restore without relaunching: " +
+                      String(error),
+                  );
+                }
+                ctx.ui.notify("Ordinary Core Lead restored.", "info");
+              } finally {
+                admission.release();
+              }
+            });
+          },
+        });
+      }
       registerNoArgs("lead-flexible", "Switch to or refresh Flexible Lead", (ctx) =>
         leadCommandRuntime.setLeadMode("flexible", ctx),
       );

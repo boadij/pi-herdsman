@@ -1,14 +1,23 @@
-import { dirname } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+  coordinatorAdmissionClaimIsCurrent,
+  type ProcessLockClaim,
+  readProcessLockStatus,
+  sessionActivationLockPath,
+} from "./lock.ts";
 import {
   assertCoreLaunchSupported,
   coreSessionDirectory,
   coreSettled,
   coreStartupProof,
+  coreWorkspace,
   launchCore,
   observeCoreAgent,
   observeManagedCoreSession,
   verifyCoreChild,
   verifyCoreLive,
+  verifyOrdinaryCoreRestoreExecution,
   verifyCoreOwner,
   verifyOrdinaryCoreSession,
   verifyCoreStartup,
@@ -16,11 +25,15 @@ import {
   type OrdinaryCoreBinding,
 } from "./herdr-core.ts";
 import type { RuntimeBuild } from "./compatibility.ts";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { parseSessionEntries, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import { COORDINATOR_LAUNCH_FLAG, coordinatorLaunchArgs } from "./coordinator-startup.ts";
 import {
   getPendingCoordinatorStartAttempt,
+  readSessionKind,
+  readOrdinaryCoreExecution,
+  readCoordinatorDefinitionBinding,
+  sessionLeadRoleState,
   matchesStartupAttestation,
   readCoordinatorStartAttempt,
   readLeadCoordinationState,
@@ -29,6 +42,8 @@ import {
   type CoordinatorStartAttempt,
   type SupervisionRuntime,
 } from "./supervision.ts";
+import { readPiSessionHeaderIdentity } from "./herdr.ts";
+import { sessionAgentIdentity } from "./agent-controller.ts";
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import type {
   ExitVerifiedExecution,
@@ -86,6 +101,37 @@ export function coreTerminalOwner(
         binding,
       );
     },
+    ...("terminal" in binding && {
+      async recoverSettled(workspaceId, identity, startup, signal) {
+        if (
+          workspaceId !== coreWorkspace(binding.server.id, binding.session.id) ||
+          identity.cwd !== binding.process.cwd
+        )
+          throw new Error("Core recovery workspace or checkout does not match the owner");
+        const observe = (proof: unknown, signal?: AbortSignal) =>
+          observeCoreAgent(
+            binding,
+            { address: identity.paneId, cwd: identity.cwd, session: identity.session },
+            proof,
+            signal,
+          );
+        if ((await observe(startup.execution, signal)) !== "exited")
+          throw new Error("Core recovery requires verified clean Agent exit");
+        return {
+          ...identity,
+          verifyStartup(current) {
+            if (!isDeepStrictEqual(current, startup))
+              throw new Error("Core recovery startup outcome changed");
+          },
+          async verifyLive() {
+            throw new Error("Recovered Core Agent is no longer live");
+          },
+          async settled(signal) {
+            return (await observe(startup.execution, signal)) === "exited";
+          },
+        };
+      },
+    }),
     observe({ paneId, cwd, session }, startup, signal) {
       return observeCoreAgent(
         binding,
@@ -124,6 +170,170 @@ export function coreManagedAdmission(
       };
     },
   };
+}
+
+export function readOrdinaryCoreRestoreTarget(owner: OrdinaryCoreBinding, path: string) {
+  if (
+    !isAbsolute(path) ||
+    normalize(path) !== path ||
+    dirname(path) !== coreSessionDirectory(owner) ||
+    path === owner.session.path ||
+    !lstatSync(path).isFile() ||
+    realpathSync(path) !== path
+  )
+    throw new Error("Select one exact saved session file in this Core profile");
+  const header = readPiSessionHeaderIdentity(path);
+  if (!header || header.cwd !== owner.process.cwd || header.id === owner.session.id)
+    throw new Error("Saved session does not match this Core checkout");
+  const entries = parseSessionEntries(readFileSync(path, "utf8"));
+  const prior = readOrdinaryCoreExecution(entries, header.id);
+  if (
+    !prior ||
+    prior.session.path !== path ||
+    prior.process.cwd !== header.cwd ||
+    !isDeepStrictEqual(prior.server, owner.server) ||
+    readSessionKind(entries, header.id)?.kind !== "ordinary" ||
+    readCoordinatorDefinitionBinding(entries, header.id) ||
+    sessionLeadRoleState(entries, header.id) ||
+    sessionAgentIdentity(entries, header.id)
+  )
+    throw new Error("Saved session lacks eligible ordinary Lead evidence on this Core server");
+  return prior;
+}
+// The caller retains the live Coordinator admission and exact target authority
+// through settlement. This is not a generic saved-session launcher.
+export async function launchOrdinaryCoreRestore(
+  owner: OrdinaryCoreBinding,
+  ctx: ExtensionContext,
+  runtime: SupervisionRuntime,
+  intent: Extract<CoordinatorStartAttempt, { phase: "pending" }>,
+  input: {
+    extensionPath: string;
+    signal?: AbortSignal;
+    withAuthority<T>(operation: () => T): T;
+  },
+) {
+  const prior = intent.core?.ordinaryRestore;
+  if (
+    intent.role !== "lead" ||
+    !prior ||
+    intent.checkoutPath !== owner.process.cwd ||
+    dirname(intent.sessionFile) !== coreSessionDirectory(owner)
+  )
+    throw new Error(
+      "Ordinary Core restore requires an exact saved session in the same checkout and profile",
+    );
+  verifyCoreStartup(owner, intent.core?.owner);
+  const lockPath = sessionActivationLockPath(intent.sessionFile);
+  ctx.signal?.throwIfAborted();
+  input.withAuthority(() => writeCoordinatorStartAttempt(runtime, intent));
+  return await launchCore(
+    owner,
+    prior.session,
+    intent.launchId,
+    input.extensionPath,
+    ["--approve"],
+    [],
+    input.signal,
+    {
+      ctx,
+      cwd: intent.checkoutPath,
+      sessionDir: dirname(intent.sessionFile),
+      ordinaryRestore: prior,
+      dispatchIfAuthorized(dispatch) {
+        input.withAuthority(() => {
+          if (
+            !isDeepStrictEqual(
+              getPendingCoordinatorStartAttempt(runtime, intent.sessionId),
+              intent,
+            ) ||
+            lstatSync(lockPath, { throwIfNoEntry: false })
+          )
+            throw new Error(
+              "Ordinary restore lost pending intent or found an occupied activation path",
+            );
+          if (!isDeepStrictEqual(readOrdinaryCoreRestoreTarget(owner, intent.sessionFile), prior))
+            throw new Error("Saved ordinary Core execution changed before dispatch");
+          ctx.signal?.throwIfAborted();
+          dispatch();
+        });
+      },
+    },
+  ).catch((error: unknown) => {
+    if (error instanceof TerminalLaunchUnverified) return undefined;
+    settleCoordinatorStartupRecord(runtime, intent);
+    throw error;
+  });
+}
+
+// A fresh admission can settle a claimed launch of this exact still-live owner,
+// but it never replaces the admission required for the child's pending claim.
+export async function settleOrdinaryCoreRestoreReady(
+  owner: OrdinaryCoreBinding,
+  ctx: ExtensionContext,
+  runtime: SupervisionRuntime,
+  expected: CoordinatorStartAttempt,
+  input: {
+    admission: ProcessLockClaim;
+    extensionPath: string;
+    signal: AbortSignal;
+    child?: CoreBinding;
+    withAuthority<T>(operation: () => T): T;
+  },
+): Promise<boolean> {
+  input.signal.throwIfAborted();
+  if (
+    expected.role !== "lead" ||
+    !expected.core?.ordinaryRestore ||
+    expected.checkoutPath !== owner.process.cwd ||
+    dirname(expected.sessionFile) !== coreSessionDirectory(owner)
+  )
+    throw new Error("Not an exact ordinary Core restore attempt");
+  verifyCoreStartup(owner, expected.core.owner);
+  const current = readCoordinatorStartAttempt(runtime, expected.sessionId);
+  if (current?.phase === "pending" && isDeepStrictEqual(current, expected)) return false;
+  const execution = current?.core?.execution;
+  if (current?.phase !== "claimed" || !execution)
+    throw new Error("Ordinary restore readiness is unresolved");
+  const { execution: _, ...core } = current.core!;
+  if (
+    !isDeepStrictEqual(
+      expected.phase === "pending" ? { ...current, phase: "pending", core } : current,
+      expected,
+    )
+  )
+    throw new Error("Ordinary restore readiness does not match the retained intent");
+  if (input.child) verifyCoreStartup(input.child, execution);
+  await verifyOrdinaryCoreRestoreExecution(
+    owner,
+    execution,
+    current.launchId,
+    input.extensionPath,
+    input.signal,
+  );
+  await verifyOrdinaryCoreSession(owner, ctx, true, input.signal);
+  return input.withAuthority(() => {
+    input.signal.throwIfAborted();
+    const { server } = owner;
+    if (
+      !coordinatorAdmissionClaimIsCurrent(input.admission, undefined, {
+        backend: "core",
+        endpoint: server.endpoint,
+        serverId: server.id,
+      })
+    )
+      throw new Error("Ordinary restore authority expired before settlement");
+    const { live, claim } = readProcessLockStatus(
+      sessionActivationLockPath(current.sessionFile),
+      "session activation",
+      true,
+    );
+    if (!live || claim.pid !== execution.process.pid || claim.id !== current.launchId)
+      throw new Error("Ordinary restore readiness lost the pre-open activation claim");
+    if (!settleCoordinatorStartupRecord(runtime, current))
+      throw new Error("Ordinary restore readiness changed before settlement");
+    return true;
+  });
 }
 
 /** The supervising Coordinator supplies authority and owns the readiness deadline. */

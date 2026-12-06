@@ -152,7 +152,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
 - `extension/terminal-backend.ts`: Prepared Agent invocation and execution verification contracts.
-- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution, managed admission, and supervised Coordinator launch and exact retained readiness settlement.
+- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution, managed admission, supervised Coordinator launch, and exact readiness settlement for supervised launches and ordinary Lead restore.
 - `extension/herdr-core.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
 - `extension/herdr-core-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
 - `extension/native/herdr-core-observer/`: Rust macOS helper for process identity, clean Pi exec, and same-connection RPC relay with native peer verification.

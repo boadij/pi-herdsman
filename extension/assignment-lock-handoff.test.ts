@@ -86,6 +86,7 @@ let coreUncertain:
   | undefined;
 let coordinatorLaunch: typeof realCore.launchCore | undefined;
 let assignedObservation: CoreBinding | undefined;
+let restoreObservation: import("./herdr-core.ts").OrdinaryCoreBinding | undefined;
 let expectedManagerProof: ReturnType<typeof realCore.coreStartupProof> | undefined;
 let coreManagerLive = true;
 mock.module("./herdr-core.ts", {
@@ -193,7 +194,39 @@ mock.module("./herdr-core.ts", {
       assert.ok(assignedObservation);
       return realCore.coreStartupProof(assignedObservation);
     },
-    async observeOrdinaryCoreSession() {
+    async verifyOrdinaryCoreRestoreExecution(
+      ...[, proof, launchId, , signal]: Parameters<
+        typeof realCore.verifyOrdinaryCoreRestoreExecution
+      >
+    ) {
+      signal.throwIfAborted();
+      assert.deepEqual(proof, realCore.coreStartupProof(restoreObservation!));
+      assert.equal(
+        realLock.readProcessLockStatus(realLock.sessionActivationLockPath(proof.session.path)).claim
+          .id,
+        launchId,
+      );
+    },
+    async verifyOrdinaryRestoreLauncher(
+      _ctx: unknown,
+      owner: ReturnType<typeof realCore.coreStartupProof>,
+    ) {
+      assert.equal(owner.process.address, "t2");
+    },
+    async verifyOrdinaryRestorePrior(
+      ...[binding, prior]: Parameters<typeof realCore.verifyOrdinaryRestorePrior>
+    ) {
+      assert.equal(binding, restoreObservation);
+      assert.equal(prior.process.address, "t6");
+    },
+    async observeOrdinaryCoreSession(
+      ...[, restore]: Parameters<typeof realCore.observeOrdinaryCoreSession>
+    ) {
+      if (restore) {
+        assert.ok(restoreObservation);
+        assert.deepEqual(restore.session, restoreObservation.session);
+        return restoreObservation;
+      }
       assert.ok(coreSession, "unexpected ordinary Core observation");
       return {
         terminal: {},
@@ -521,6 +554,7 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
   assert.deepEqual(lead.pi.getActiveTools(), ["read", "delegate_agent"]);
   assert.deepEqual(lead.commands, [
     "lead",
+    "lead-restore",
     "lead-flexible",
     "lead-orchestrate",
     "herdsman",
@@ -533,6 +567,12 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     "chief",
     "chief-leave",
   ]);
+  await lead.commandOptions.get("lead-restore").handler("", ctx);
+  assert.ok(notices.at(-1)?.includes("Usage: /lead-restore"));
+  await lead.commandOptions
+    .get("lead-restore")
+    .handler("/saved.jsonl", { ...ctx, isIdle: () => false });
+  assert.match(notices.at(-1)!, /requires an idle, admitted ordinary Core Lead/);
   await lead.commandOptions.get("lead-orchestrate").handler("", { ...ctx, isIdle: () => false });
   assert.match(notices.at(-1)!, /Pi is busy/);
   await lead.commandOptions.get("lead-orchestrate").handler("", ctx);
@@ -696,6 +736,431 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     false,
   );
   assert.equal(lead.calls.length, 0);
+});
+
+test("ordinary Core restore refuses stale activation and distinguishes cancellation across dispatch", async (t) => {
+  const {
+    launchOrdinaryCoreRestore,
+    readOrdinaryCoreRestoreTarget,
+    settleOrdinaryCoreRestoreReady,
+  } = await import("./herdr-core-execution.ts");
+  const storage = await import("./supervision.ts");
+  const cwd = support.realFs.realpathSync(
+    support.realFs.mkdtempSync(join(support.testTmpRoot, "restore-stale-")),
+  );
+  const server = {
+    endpoint: join(cwd, "core.sock"),
+    id: coreId,
+    socket: "core-socket",
+    pid: 1,
+    birth: "core-birth",
+    peer: "1:1",
+  };
+  const native = { backend: "core" as const, endpoint: server.endpoint, serverId: server.id };
+  const runtime = storage.supervisionRuntime(native);
+  const admission = realLock.acquireCoordinatorAdmission(undefined, native);
+  const owner = {
+    server,
+    session: { id: "restore-launcher", path: join(cwd, "launcher.jsonl") },
+    process: {
+      address: "t1",
+      created: 1,
+      pid: process.pid,
+      birth: "launcher-birth",
+      argv: [],
+      cwd,
+    },
+    terminal: { tty: 1, launchPid: process.pid, launchBirth: "launcher-birth" },
+    installed: {
+      core: "/core",
+      pi: "/pi",
+      profile: "/profile",
+      proof: "profile",
+      checkout: "repo",
+    },
+  };
+  const session = { id: "saved-lead", path: join(cwd, "saved.jsonl") };
+  const prior = realCore.coreStartupProof({
+    ...owner,
+    session,
+    process: { ...owner.process, address: "t2", created: 2 },
+  });
+  const lock = realLock.sessionActivationLockPath(session.path);
+  const stale = { pid: 2147483647, id: "bb9a8b48-512f-4f4e-88cd-0aab6c5a1993" };
+  const stalePath = join(lock, stale.pid + "-" + stale.id);
+  t.after(() => {
+    coordinatorLaunch = undefined;
+    coreUncertain = undefined;
+    admission.release();
+    support.realFs.rmSync(runtime.root, { recursive: true, force: true });
+    support.realFs.rmSync(lock, { recursive: true, force: true });
+    support.realFs.rmSync(cwd, { recursive: true, force: true });
+  });
+  support.realFs.writeFileSync(
+    session.path,
+    [
+      { type: "session", version: 3, id: session.id, cwd },
+      {
+        type: "custom",
+        customType: "pi-herdsman-session-kind",
+        data: { version: 1, sessionId: session.id, kind: "ordinary" },
+      },
+      { type: "custom", customType: storage.ORDINARY_CORE_EXECUTION_ENTRY, data: prior },
+    ]
+      .map((value) => JSON.stringify(value))
+      .join(String.fromCharCode(10)),
+  );
+  support.realFs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+  support.realFs.writeFileSync(stalePath, JSON.stringify(stale), { flag: "wx", mode: 0o600 });
+  coreUncertain = { sessionDir: cwd, attempts: 0, retained: [] };
+  coordinatorLaunch = async (_owner, _target, _id, _extension, _args, _env, _signal, authority) => {
+    authority.dispatchIfAuthorized(() => assert.fail("a stale claim must prevent dispatch"));
+    throw new Error("Expected dispatch refusal");
+  };
+  assert.deepEqual(readOrdinaryCoreRestoreTarget(owner, session.path), prior);
+  const intent = {
+    version: 2,
+    phase: "pending",
+    role: "lead",
+    launchId: "adcd7ad9-3cf6-4003-b28a-b69dd22eda73",
+    sessionId: session.id,
+    sessionFile: session.path,
+    checkoutPath: cwd,
+    createdAt: Date.now(),
+    admission: admission.claim,
+    core: {
+      owner: realCore.coreStartupProof(owner),
+      leaseId: admission.claim.id,
+      ordinaryRestore: prior,
+    },
+  } as const;
+  const input = {
+    extensionPath: "/fixture.ts",
+    withAuthority: <T>(operation: () => T) => operation(),
+  };
+  await assert.rejects(
+    launchOrdinaryCoreRestore(owner, support.fakeContext(), runtime, intent, input),
+    /occupied activation path/,
+  );
+  assert.equal(support.realFs.readFileSync(stalePath, "utf8"), JSON.stringify(stale));
+  assert.equal(storage.readCoordinatorStartAttempt(runtime, session.id), undefined);
+  support.realFs.unlinkSync(stalePath);
+  support.realFs.rmdirSync(lock);
+
+  const before = new AbortController();
+  coordinatorLaunch = async (_owner, _target, _id, _extension, _args, _env, _signal, authority) => {
+    before.abort(new Error("cancel before submission"));
+    authority.dispatchIfAuthorized(() => assert.fail("cancelled restore must not dispatch"));
+    throw new Error("Expected cancellation");
+  };
+  await assert.rejects(
+    launchOrdinaryCoreRestore(
+      owner,
+      { ...support.fakeContext(), signal: before.signal },
+      runtime,
+      intent,
+      input,
+    ),
+    /cancel before submission/,
+  );
+  assert.equal(storage.readCoordinatorStartAttempt(runtime, session.id), undefined);
+
+  const after = new AbortController();
+  const readiness = new AbortController();
+  let submissions = 0;
+  coordinatorLaunch = async (_owner, _target, _id, _extension, _args, _env, _signal, authority) => {
+    authority.dispatchIfAuthorized(() => {
+      submissions++;
+    });
+    after.abort(new Error("cancel after submission"));
+    throw new TerminalLaunchUnverified("reply deadline after submission");
+  };
+  const context = { ...support.fakeContext(), signal: after.signal };
+  assert.equal(await launchOrdinaryCoreRestore(owner, context, runtime, intent, input), undefined);
+  const ready = () =>
+    settleOrdinaryCoreRestoreReady(owner, context, runtime, intent, {
+      ...input,
+      signal: readiness.signal,
+      admission: admission.claim,
+    });
+  assert.equal(await ready(), false);
+  assert.deepEqual(storage.getPendingCoordinatorStartAttempt(runtime, session.id), intent);
+  readiness.abort(new Error("readiness deadline"));
+  await assert.rejects(ready(), /readiness deadline/);
+  admission.release();
+  assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, session.id), intent);
+  const fresh = realLock.acquireCoordinatorAdmission(undefined, native);
+  try {
+    assert.equal(storage.getPendingCoordinatorStartAttempt(runtime, session.id), undefined);
+    assert.throws(
+      () => storage.claimCoordinatorStartAttempt(runtime, intent),
+      /no longer has current admission/,
+    );
+    assert.equal(submissions, 1);
+  } finally {
+    fresh.release();
+  }
+});
+
+test("ordinary Core restore adopts and consumes only its exact retained reservation", async (t) => {
+  setCoreEnvironment(t);
+  const storage = await import("./supervision.ts");
+  const cwd = support.testTmpRoot;
+  const id = support.fakeContext().sessionManager.getSessionId();
+  const path = join(cwd, "restored-ordinary.jsonl");
+  const server = {
+    endpoint: process.env.HC_TERMINAL_SOCKET!,
+    id: coreId,
+    socket: "core-socket",
+    pid: 1,
+    birth: "core-birth",
+    peer: "1:1",
+  };
+  const native = { backend: "core" as const, endpoint: server.endpoint, serverId: server.id };
+  const runtime = storage.supervisionRuntime(native);
+  const authorization = realLock.acquireCoordinatorAdmission(undefined, native);
+  const activation = realLock.acquireSessionActivationLock(path, true);
+  const session = { id, path };
+  const current = {
+    address: "t1",
+    birth: "replacement-birth",
+    cwd,
+    pid: process.pid,
+    created: 3,
+    argv: [],
+  };
+  restoreObservation = {
+    server,
+    process: current,
+    session,
+    terminal: { tty: 1, launchPid: process.pid, launchBirth: current.birth },
+    installed: {
+      core: "/core",
+      pi: "/pi",
+      profile: "/profile",
+      proof: "profile",
+      checkout: "repo",
+    },
+  };
+  const owner = {
+    server,
+    process: { ...current, address: "t2", created: 1 },
+    session: {
+      id: "restore-launcher",
+      path: join(cwd, "restore-launcher.jsonl"),
+    },
+  };
+  const prior = {
+    server,
+    process: { ...current, address: "t6", created: 2, pid: 42, birth: "prior-birth" },
+    session,
+  };
+  const attempt = {
+    version: 2,
+    role: "lead",
+    phase: "pending",
+    launchId: activation.claim.id,
+    sessionId: id,
+    sessionFile: path,
+    checkoutPath: cwd,
+    createdAt: Date.now(),
+    admission: authorization.claim,
+    core: {
+      owner: realCore.coreStartupProof(owner),
+      leaseId: authorization.claim.id,
+      ordinaryRestore: realCore.coreStartupProof(prior),
+    },
+  } as const;
+  storage.writeCoordinatorStartAttempt(runtime, attempt);
+  t.mock.method(process, "cwd", () => cwd);
+  const key = "PI_HERDSMAN_CORE_RESERVATION";
+  const saved = process.env[key];
+  t.after(() => {
+    if (saved === undefined) delete process.env[key];
+    else process.env[key] = saved;
+    restoreObservation = undefined;
+    coreSession = undefined;
+    activation.release();
+    authorization.release();
+    support.realFs.rmSync(runtime.root, { recursive: true, force: true });
+  });
+  const run = async (runId: string) => {
+    process.env[key] = JSON.stringify({ kind: "ordinary-restore", owner, session, runId });
+    const fake = support.fakePi();
+    const ctx = support.fakeContext([
+      {
+        type: "custom",
+        customType: "pi-herdsman-session-kind",
+        data: { version: 1, sessionId: id, kind: "ordinary" },
+      },
+    ]);
+    Object.assign(ctx, { cwd });
+    Object.assign(ctx.sessionManager, { getSessionFile: () => path, getSessionId: () => id });
+    support.registerExtension!(fake.pi as never);
+    await fake.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    return { fake, ctx };
+  };
+  await run(authorization.claim.id);
+  assert.deepEqual(storage.getPendingCoordinatorStartAttempt(runtime, id), attempt);
+  assert.deepEqual(
+    realLock.readProcessLockStatus(realLock.sessionActivationLockPath(path)).claim,
+    activation.claim,
+  );
+  coreSession = session;
+  const { fake, ctx } = await run(attempt.launchId);
+  assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, id), {
+    ...attempt,
+    phase: "claimed",
+    core: { ...attempt.core, execution: realCore.coreStartupProof(restoreObservation) },
+  });
+  await run(attempt.launchId);
+  assert.equal(storage.getPendingCoordinatorStartAttempt(runtime, id), undefined);
+  const claimed = storage.readCoordinatorStartAttempt(runtime, id)!;
+  const { settleOrdinaryCoreRestoreReady } = await import("./herdr-core-execution.ts");
+  authorization.release();
+  const reconciliation = realLock.acquireCoordinatorAdmission(undefined, native);
+  t.after(() => reconciliation.release());
+  coreSession = owner.session;
+  coreUncertain = { sessionDir: cwd, attempts: 0, retained: [] };
+  t.after(() => {
+    coreUncertain = undefined;
+  });
+  const input = {
+    extensionPath: "/fixture.ts",
+    signal: new AbortController().signal,
+    withAuthority: <T>(operation: () => T) => operation(),
+    admission: reconciliation.claim,
+  };
+  const launcher = { ...restoreObservation, ...owner };
+  await assert.rejects(
+    settleOrdinaryCoreRestoreReady(
+      { ...launcher, process: { ...launcher.process, birth: "wrong" } },
+      ctx,
+      runtime,
+      claimed,
+      input,
+    ),
+    /mismatched managed startup binding/,
+  );
+  await assert.rejects(
+    settleOrdinaryCoreRestoreReady(launcher, ctx, runtime, claimed, {
+      ...input,
+      admission: authorization.claim,
+    }),
+    /authority expired/,
+  );
+  await assert.rejects(
+    settleOrdinaryCoreRestoreReady(launcher, ctx, runtime, claimed, {
+      ...input,
+      withAuthority: () => {
+        throw new Error("assignment changed");
+      },
+    }),
+    /assignment changed/,
+  );
+  assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, id), claimed);
+  assert.equal(await settleOrdinaryCoreRestoreReady(launcher, ctx, runtime, claimed, input), true);
+  assert.equal(storage.readCoordinatorStartAttempt(runtime, id), undefined);
+  await fake.events.get("session_shutdown")![0]!({}, ctx);
+});
+
+test("Core recovery redelivers an exact settled result once across owners with a matching receipt", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
+  const entries: unknown[] = [];
+  const ctx = support.fakeContext(entries);
+  const ownerSessionId = ctx.sessionManager.getSessionId();
+  const build = support.HERDSMAN_BUILD;
+  const requestId = support.REQUEST_ID;
+  const id = support.CHILD_SESSION_ID;
+  const path = join(support.testTmpRoot, id + ".jsonl");
+  const identity = {
+    version: 5 as const,
+    ownerSessionId,
+    runId: id,
+    agentLabel: "core-recovered",
+    workspaceId: realCore.coreWorkspace(coreId, ownerSessionId),
+    paneId: "t36",
+  };
+  const mailbox = realMailbox.agentMailboxPath(identity.workspaceId, identity.agentLabel);
+  t.after(() => support.realFs.rmSync(mailbox, { recursive: true, force: true }));
+  const startup = { ...identity, build, status: "ready" as const, execution: {} };
+  const rootSessionId = ownerSessionId;
+  realMailbox.writeAgentState(mailbox, {
+    ...identity,
+    build,
+    rootSessionId,
+    cwd: ctx.cwd,
+    piSessionId: id,
+    piSessionFile: path,
+    agentDefinition: "scout",
+    completedRequestId: requestId,
+    updatedAt: Date.now(),
+    lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+  });
+  realMailbox.writeAgentStartupOutcome(mailbox, startup);
+  realMailbox.writeResult(mailbox, {
+    ...identity,
+    rootSessionId,
+    requestId,
+    status: "completed",
+    text: "recovered",
+    completedAt: Date.now(),
+  });
+  let deliveries = 0;
+  const errors: unknown[] = [];
+  for (let generation = 0; generation < 2; generation++) {
+    const controller = createAgentController(
+      support.fakePi().pi as never,
+      {
+        build,
+        scope: { kind: "root" },
+        registerRecipientFanIn: false,
+        freshTerminal: {
+          owner: () => ({
+            sessionId: ownerSessionId,
+            async verify() {},
+            async recoverSettled(workspace: string, target: object, observed: object) {
+              assert.equal(workspace, identity.workspaceId);
+              assert.deepEqual(observed, startup);
+              assert.deepEqual(target, {
+                paneId: identity.paneId,
+                cwd: ctx.cwd,
+                session: { id, path },
+              });
+              return {
+                ...target,
+                verifyStartup() {},
+                async settled() {
+                  return true;
+                },
+              };
+            },
+          }),
+        },
+        sessionRetired: () => false,
+        onChanged() {},
+        onWorkChanged() {},
+        appendError: (_ctx: unknown, _kind: string, error: unknown) => errors.push(error),
+        sendResultMessage: (
+          _ctx: unknown,
+          _runtime: unknown,
+          _result: unknown,
+          _content: string,
+          details: object,
+        ) => {
+          deliveries++;
+          entries.push({ customType: "pi-herdsman-agent-result", details });
+        },
+      } as unknown as AgentControllerOptions,
+    );
+    try {
+      await controller.recoverRuntimes(ctx, new AbortController().signal);
+    } finally {
+      controller.shutdown();
+    }
+    assert.deepEqual(errors, []);
+    assert.equal(deliveries, 1);
+  }
 });
 
 test("Core result delivery reports retry exhaustion without releasing ownership or evidence", async (t) => {

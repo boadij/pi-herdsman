@@ -140,6 +140,27 @@ export function acquireSessionActivationLock(
   });
 }
 
+export function adoptSessionActivationLock(
+  canonicalSessionPath: string,
+  id: string,
+): ProcessLockLease {
+  const path = sessionActivationLockPath(canonicalSessionPath);
+  const { claim, live } = readProcessLockStatus(path, "session activation", true);
+  if (!live || claim.pid !== process.pid || claim.id !== id)
+    throw new Error("Ordinary restore activation claim does not match this process");
+  return {
+    claim,
+    release: () =>
+      releaseProcessLock(
+        path,
+        join(path, claim.pid + "-" + claim.id),
+        claim,
+        "session activation",
+        true,
+      ),
+  };
+}
+
 export function claimSessionActivationLock(canonicalSessionPath: string): () => void {
   return acquireSessionActivationLock(canonicalSessionPath).release;
 }

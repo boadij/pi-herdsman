@@ -441,6 +441,7 @@ type LeadRuntimeOptions = {
   ordinaryTerminal?: {
     assignedLead?: boolean;
     coordinatorRole?: "manager" | "assigned-lead";
+    ordinaryRestore?(ctx: ExtensionContext): Promise<void>;
     verifyCoreChief?: LeadTransitionHost["verifyCoreChief"];
     verifyAssignedStartup?(
       ctx: ExtensionContext,
@@ -1276,6 +1277,7 @@ type ExplicitCoordinatorStartup = {
 
 export function createLeadSessionStartRuntime(host: {
   ordinaryOnly?: boolean;
+  ordinaryRestore?(ctx: ExtensionContext): Promise<void>;
   prepareLeadExecution(
     ctx: ExtensionContext,
     signal: AbortSignal,
@@ -1735,6 +1737,12 @@ export function createLeadSessionStartRuntime(host: {
         return;
       }
       if (sessionSignal.aborted) return;
+      if (host.ordinaryRestore) {
+        if (!startupExecutionApplied)
+          throw new Error("Ordinary restore startup execution is unavailable");
+        await host.ordinaryRestore(ctx);
+        if (!sessionSignal.aborted) await host.controller.recoverRuntimes(ctx, sessionSignal);
+      }
       if (!host.ordinaryOnly && !explicit?.attempt?.core) {
         await host.controller.recoverRuntimes(ctx, sessionSignal);
         if (sessionSignal.aborted) return;
@@ -4263,8 +4271,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     sessionKind = undefined;
     assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
     if (ordinaryTerminal && !ordinaryTerminal.coordinatorRole && !ordinaryTerminal.assignedLead) {
-      assertFreshOrdinaryLeadIdentity(ctx);
-      if (!freshSession || explicit)
+      if (!ordinaryTerminal.ordinaryRestore) assertFreshOrdinaryLeadIdentity(ctx);
+      if ((!freshSession && !ordinaryTerminal.ordinaryRestore) || explicit)
         throw new Error("This terminal supports fresh ordinary Lead sessions only");
       const release = await ordinaryTerminal.admit(ctx, signal);
       if (cancelled()) {
@@ -4280,7 +4288,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (
       ordinaryTerminal &&
       !ordinaryTerminal.assignedLead &&
-      (identity || binding || assignments.has(sessionId))
+      ((ordinaryTerminal.ordinaryRestore
+        ? identity?.kind !== "ordinary"
+        : identity !== undefined) ||
+        binding ||
+        assignments.has(sessionId))
     )
       throw new Error("Lead identity changed during ordinary terminal admission");
     const matches = assignments.get(sessionId) ?? [];
@@ -5124,6 +5136,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       ordinaryTerminal !== undefined &&
       !ordinaryTerminal.coordinatorRole &&
       !ordinaryTerminal.assignedLead,
+    ordinaryRestore:
+      ordinaryTerminal?.ordinaryRestore &&
+      (async (ctx) => {
+        await ordinaryTerminal.ordinaryRestore!(ctx);
+        if (!ctx.signal?.aborted) coordinatorStartupDeliveryBlocked = false;
+      }),
     rootDelegationPolicy,
     isRoot: () => options.roleTransitionHost.processRole === "lead",
     initialStatusBreadcrumb: () => [{ text: activeRootRoleForPresentation() ?? "controller" }],
@@ -5548,7 +5566,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }
     }
     const reconcileNative = retained !== undefined || unreadable;
-    coordinatorStartupDeliveryBlocked = verifyExplicit || reconcileNative;
+    coordinatorStartupDeliveryBlocked =
+      verifyExplicit || reconcileNative || !!ordinaryTerminal?.ordinaryRestore;
     let nativeExecution: import("./herdr-core.ts").CoreSessionProof | void;
     const explicit: ExplicitCoordinatorStartup | undefined = verifyExplicit
       ? {

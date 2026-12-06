@@ -6707,9 +6707,15 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     recoveryComplete = false;
     if (signal.aborted) return;
     for (const label of runtimes.keys()) invalidateRuntime(label);
-    let snapshot: ManagedAgentSnapshotCollection;
+    const terminal = options.freshTerminal?.owner();
+    let snapshot: Pick<ManagedAgentSnapshotCollection, "mailboxes" | "stateIssues" | "agents">;
     try {
-      snapshot = await snapshots(context, signal);
+      if (options.freshTerminal) {
+        if (!terminal) throw new Error("Core recovery requires verified owner admission");
+        await terminal.verify(context);
+        const { states, issues } = scanAgentStates();
+        snapshot = { mailboxes: states, stateIssues: issues, agents: [] };
+      } else snapshot = await snapshots(context, signal);
       if (signal.aborted) return;
     } catch (error) {
       if (signal.aborted) return;
@@ -6725,8 +6731,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     )) {
       if (signal.aborted) return;
       try {
-        if (isFreshTerminalScope(state.workspaceId))
-          throw new Error("Legacy Herdr cannot recover this execution");
+        const core = isFreshTerminalScope(state.workspaceId);
+        if (core && !terminal) throw new Error("Legacy Herdr cannot recover this execution");
+        if (terminal && (!core || !terminal.recoverSettled))
+          throw new Error("Agent recovery backend does not match the exact owner");
+        if (
+          core &&
+          snapshot.mailboxes.filter(
+            ({ state: candidate }) =>
+              candidate.ownerSessionId === owner && candidate.agentLabel === state.agentLabel,
+          ).length !== 1
+        )
+          throw new Error("Agent recovery identity is ambiguous");
         const match = snapshot.agents.find(
           (candidate) =>
             candidate.state.workspaceId === state.workspaceId &&
@@ -6736,11 +6752,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             candidate.state.piSessionId === state.piSessionId &&
             sameSessionPath(candidate.state.piSessionFile, state.piSessionFile),
         );
-        if (!match)
+        if (!core && !match)
           throw new Error(
             `Direct agent ${state.agentLabel} could not be recovered as an exact managed agent`,
           );
-        const presentation = parsePresentationTokens(match.listed.tokens);
+        const presentation = parsePresentationTokens(match?.listed.tokens);
         const runtime: Runtime = {
           label: state.agentLabel,
           herdrAgent: herdrAgentAlias(state.workspaceId, state.agentLabel, state.runId),
@@ -6758,9 +6774,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           task: presentation.task,
           startedAt: presentation.startedAt,
           contextPercent: presentation.contextPercent,
-          model: presentation.model ?? match.listed.model ?? null,
-          thinking: presentation.thinking ?? match.listed.thinking ?? null,
-          agentDefinition: match.agentDefinition,
+          model: presentation.model ?? match?.listed.model ?? null,
+          thinking: presentation.thinking ?? match?.listed.thinking ?? null,
+          agentDefinition: match?.agentDefinition ?? state.agentDefinition ?? "unknown",
         };
         const persistedResultRequestId = runtime.activeRequestId ?? runtime.completedRequestId;
         if (persistedResultRequestId) {
@@ -6768,7 +6784,42 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           runtime.resultReadFailureKey = failureKey;
           runtime.resultReadError = resultReadFailures.get(failureKey);
         }
-        if (match.presence.kind === "live") {
+        if (core) {
+          const startup = readAgentStartupOutcome(path);
+          if (
+            !terminal?.recoverSettled ||
+            terminal.sessionId !== owner ||
+            state.rootSessionId !== owner ||
+            !state.piSessionFile ||
+            !state.piSessionId ||
+            !state.agentDefinition ||
+            state.activeRequestId ||
+            !state.completedRequestId ||
+            !state.lastAck?.accepted ||
+            state.lastAck.requestId !== state.completedRequestId ||
+            startup?.status !== "ready" ||
+            !sameAgentLaunch(startup, state)
+          )
+            throw new Error("Incomplete exact Core Agent recovery evidence");
+          requireCompatibleBuild(
+            options.build,
+            startup.build,
+            "integration",
+            "Core managed startup",
+          );
+          runtime.exitExecution = {
+            binding: await terminal.recoverSettled(
+              state.workspaceId,
+              {
+                paneId: state.paneId,
+                cwd: state.cwd,
+                session: { id: state.piSessionId, path: state.piSessionFile },
+              },
+              startup,
+              signal,
+            ),
+          };
+        } else if (match?.presence.kind === "live") {
           validateIdentity(runtime, state, match.presence.agent);
           await validateIntegration(runtime, context, { signal });
           if (signal.aborted) return;
