@@ -130,6 +130,7 @@ import {
   worktreeGroupScopeFromTopology,
   runHerdr,
 } from "./herdr.ts";
+import { verifyCoreCoordinatorOwner } from "./herdr-core.ts";
 import {
   acquireCoordinatorAdmission,
   coordinatorAdmissionClaimIsCurrent,
@@ -10893,8 +10894,11 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         ? descriptor
         : undefined;
     }
-    if (!(await host.remoteChiefAgent(ctx, requireHerdrManagerPlacement(descriptor))))
+    if (descriptor.nativeIdentity?.backend === "core") {
+      await verifyCoreCoordinatorOwner(ctx, descriptor.nativeIdentity.binding);
+    } else if (!(await host.remoteChiefAgent(ctx, requireHerdrManagerPlacement(descriptor)))) {
       throw new Error("Manager authority exists but live discovery is inconclusive");
+    }
     return descriptor;
   };
   const chiefLeaseMayExist = (): boolean => {

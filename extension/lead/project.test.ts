@@ -3112,6 +3112,7 @@ test(
     let handedOff = false;
     let live = true;
     let loseReply = false;
+    let failHandoff = false;
     let checkoutPath: string | undefined;
     let branch = "project/core-assignment";
     type Host = Parameters<typeof createLeadProjectRuntime>[0];
@@ -3167,6 +3168,7 @@ test(
       writeChiefMessage: (record: { toSessionId: string; branch: string }) => {
         assert.equal(record.branch, branch);
         assert.equal(record.toSessionId, readProjectAssignment(runtime, repoKey, branch)?.id);
+        if (failHandoff) throw new Error("handoff publication failed");
         handedOff = true;
       },
       launchCoreAssignedLead,
@@ -3197,15 +3199,36 @@ test(
       () => project.executeStaff("stop", { action: "stop", branch }, undefined, undefined, ctx),
       /only fresh delegation/,
     );
+    branch = "project/incomplete-handoff";
+    failHandoff = true;
+    handedOff = false;
+    const incomplete = await start();
+    const assigned = readProjectAssignment(runtime, repoKey, branch)!;
+    assert.deepEqual(incomplete.details, {
+      ok: false,
+      action: "delegate",
+      status: "handoff_incomplete",
+      session: assigned.id,
+      branch,
+      checkout: assigned.checkoutPath,
+    });
+    const [notice] = incomplete.content;
+    assert.equal(notice?.type, "text");
+    assert.match(notice.text, /Startup verified.*handoff publication failed/);
+    assert.equal(SessionManager.open(assigned.piSessionFile!).getSessionId(), assigned.id);
+    assert.equal(git(["branch", "--show-current"], assigned.checkoutPath).stdout.trim(), branch);
+    assert.equal(readCoordinatorStartAttempt(runtime, assigned.id), undefined);
+    assert.equal(handedOff, false);
+    await assert.rejects(start, /Work already exists/);
+    assert.equal(dispatches, 2);
     branch = "project/ambiguous";
     loseReply = true;
-    handedOff = false;
     await assert.rejects(start, /checkout retained.*lost native launch response/);
     const retained = readProjectAssignment(runtime, repoKey, branch)!;
     assert.equal(readCoordinatorStartAttempt(runtime, retained.id)?.phase, "pending");
     assert.equal(git(["branch", "--show-current"], retained.checkoutPath).stdout.trim(), branch);
     assert.equal(handedOff, false);
     await assert.rejects(start, /Work already exists/);
-    assert.equal(dispatches, 2);
+    assert.equal(dispatches, 3);
   },
 );

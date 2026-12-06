@@ -10,6 +10,7 @@ const realLock = await import("./lock.ts");
 const realMailbox = await import("./mailbox.ts");
 const assignmentClaims = new Map<string, { id: string; released: boolean }[]>();
 let assignmentMailbox: string | undefined;
+let projectPublicationLocks: string[] = [];
 
 const trackClaim = (mailbox: string, release: () => void): (() => void) => {
   const id = realLock.readLiveProcessLock(
@@ -63,6 +64,8 @@ mock.module("./mailbox.ts", {
           claims[0]!.id,
           "publication must hold the exact lock claim acquired for submission",
         );
+        for (const path of projectPublicationLocks)
+          realLock.readLiveProcessLock(path, "project publication lock");
       }
       realMailbox.writeRequest(mailbox, request);
     },
@@ -83,6 +86,8 @@ let coreUncertain:
   | undefined;
 let coordinatorLaunch: typeof realCore.launchCore | undefined;
 let assignedObservation: CoreBinding | undefined;
+let expectedManagerProof: ReturnType<typeof realCore.coreStartupProof> | undefined;
+let coreManagerLive = true;
 mock.module("./herdr-core.ts", {
   namedExports: {
     ...realCore,
@@ -103,8 +108,10 @@ mock.module("./herdr-core.ts", {
       _signal?: AbortSignal,
       authority?: Parameters<typeof realCore.launchCore>[7],
     ) {
-      if (coordinatorLaunch && authority?.assignedLead)
+      if (coordinatorLaunch) {
+        assert.ok(authority);
         return coordinatorLaunch(_owner, reservation, runId, _ext, args, env, _signal, authority);
+      }
       assert.ok(coreUncertain);
       const buildFlag = args.indexOf("--herdsman-expected-build");
       assert.notEqual(buildFlag, -1);
@@ -174,6 +181,13 @@ mock.module("./herdr-core.ts", {
     async observeManagedCoreSession() {
       assert.ok(assignedObservation, "unexpected Coordinator observation");
       return assignedObservation;
+    },
+    async verifyCoreCoordinatorOwner(
+      _ctx: unknown,
+      proof: ReturnType<typeof realCore.coreStartupProof>,
+    ) {
+      assert.deepEqual(proof, expectedManagerProof);
+      if (!coreManagerLive) throw new Error("Manager native identity changed");
     },
     async verifyCoreCoordinator() {
       assert.ok(assignedObservation);
@@ -1391,7 +1405,7 @@ test("Core Coordinator dispatch accepts an early exact claim, but retains an amb
   }
 });
 
-test("explicit Core Assigned Lead claims and publishes shared readiness without legacy placement", async (t) => {
+test("Core Assigned Lead publishes readiness and guards Agent assignment without legacy placement", async (t) => {
   setCoreEnvironment(t);
   process.env.PI_HERDSMAN_CORE_RESERVATION = JSON.stringify({ kind: "assigned-lead" });
   const storage = await import("./supervision.ts");
@@ -1440,6 +1454,13 @@ test("explicit Core Assigned Lead claims and publishes shared readiness without 
   t.after(() => {
     delete process.env.PI_HERDSMAN_CORE_RESERVATION;
     assignedObservation = undefined;
+    expectedManagerProof = undefined;
+    coreManagerLive = true;
+    coordinatorLaunch = undefined;
+    coreUncertain = undefined;
+    if (assignmentMailbox) assignmentClaims.delete(assignmentMailbox);
+    assignmentMailbox = undefined;
+    projectPublicationLocks = [];
     lease.release();
     admission.release();
     support.realFs.rmSync(runtime.root, { recursive: true, force: true });
@@ -1507,32 +1528,18 @@ test("explicit Core Assigned Lead claims and publishes shared readiness without 
     build: support.HERDSMAN_BUILD,
     projectTrusted: true,
   })[0]!;
-  let receive!: (message: unknown) => void;
-  const received = new Promise<unknown>((resolve) => {
-    receive = resolve;
+  expectedManagerProof = realCore.coreStartupProof(owner);
+  storage.writeLeadCoordinationState(runtime, {
+    version: 1,
+    role: "manager",
+    instanceId: "344c208c-11c3-401b-9ec8-8a8ffae1c9a0",
+    piSessionId: owner.session.id,
+    build: support.HERDSMAN_BUILD,
+    updatedAt: Date.now(),
   });
-  storage.writeChiefMessage(
-    {
-      version: 2,
-      build: support.HERDSMAN_BUILD,
-      kind: "project_assignment",
-      id: sessionId,
-      fromSessionId: owner.session.id,
-      toSessionId: sessionId,
-      leadSessionId: sessionId,
-      leaseId: lease.descriptor.leaseId,
-      branch: "project",
-      createdAt: Date.now(),
-      text: "Project assignment ready.",
-    },
-    runtime,
-  );
   const lead = support.fakePi({
-    sendMessage: (message) => {
-      if ((message as { customType?: string }).customType === "pi-herdsman-project_assignment")
-        receive(message);
-    },
     entries,
+    allTools: [{ name: "codemode" }, { name: "delegate_agent" }],
     flagValues: new Map([[COORDINATOR_LAUNCH_FLAG, launchArg.slice(launchArg.indexOf("=") + 1)]]),
     exec: async (command, args) => {
       assert.equal(command, "git");
@@ -1570,8 +1577,45 @@ test("explicit Core Assigned Lead claims and publishes shared readiness without 
       storage.readSessionKind(ctx.sessionManager.getEntries(), sessionId)?.kind,
       "managed",
     );
-    const handoff = await received;
-    assert.match((handoff as { content: string }).content, /Run the project/);
+    storage.writeChiefMessage(
+      {
+        version: 2,
+        build: support.HERDSMAN_BUILD,
+        kind: "project_assignment",
+        id: sessionId,
+        fromSessionId: owner.session.id,
+        toSessionId: sessionId,
+        leadSessionId: sessionId,
+        leaseId: lease.descriptor.leaseId,
+        branch: "project",
+        createdAt: Date.now(),
+        text: "Project assignment ready.",
+      },
+      runtime,
+    );
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+    const handoff = (lead.sent as { customType?: string; content: string }[]).find(
+      (message) => message.customType === "pi-herdsman-project_assignment",
+    );
+    assert.match(handoff?.content ?? "", /Run the project/);
+    const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
+    const { requireCompatibleBuild } = await import("./compatibility.ts");
+    const transitions = createLeadRoleTransitions(
+      {} as never,
+      {
+        supervisionRuntime: () => runtime,
+        readLeadCoordinationState: storage.readLeadCoordinationState,
+        build: support.HERDSMAN_BUILD,
+        requireCompatibleBuild,
+        remoteChiefAgent: () =>
+          assert.fail("Core Manager verification must not use legacy placement"),
+      } as never,
+    );
+    const currentManager = () => transitions.currentManager(ctx, { repoKey: common });
+    assert.deepEqual(await currentManager(), lease.descriptor);
+    coreManagerLive = false;
+    await assert.rejects(currentManager, /Manager native identity changed/);
     for (const handler of lead.events.get("agent_start") ?? []) await handler({}, ctx);
     for (const handler of lead.events.get("turn_end") ?? [])
       await handler(
@@ -1596,6 +1640,99 @@ test("explicit Core Assigned Lead claims and publishes shared readiness without 
       storage.readProjectMessage(runtime, common, "project", report.id).text,
       "Project result",
     );
+    coreManagerLive = true;
+    coreUncertain = { sessionDir: checkout, attempts: 0, retained: [] };
+    projectPublicationLocks = [
+      storage.projectAssignmentAuthorityLockPath(),
+      storage.projectAssignmentPath(runtime, common, "project") + ".lock",
+    ];
+    let stopConsumer: ReturnType<typeof support.consumeMailboxRequest> | undefined;
+    t.after(async () => {
+      await stopConsumer?.();
+    });
+    let refusedMailbox = "";
+    coordinatorLaunch = async (parent, session, runId, _ext, _args, env, _signal, authority) => {
+      assert.deepEqual(parent, assignedObservation);
+      const value = (key: string) =>
+        env
+          .filter((entry) => entry.startsWith(key + "="))
+          .at(-1)!
+          .slice(key.length + 1);
+      const agentLabel = value("PI_HERDSMAN_LABEL");
+      const mailbox = value("PI_HERDSMAN_MAILBOX");
+      const child: CoreBinding = {
+        server,
+        session,
+        process: {
+          ...parent.process,
+          address: agentLabel === "guarded" ? "t3" : "t4",
+          created: 3,
+          birth: "agent",
+        },
+      };
+      authority.dispatchIfAuthorized(() => {});
+      const identity = {
+        version: 5 as const,
+        build: support.HERDSMAN_BUILD,
+        runId,
+        ownerSessionId: sessionId,
+        workspaceId: value("PI_HERDSMAN_WORKSPACE_ID"),
+        agentLabel,
+        paneId: child.process.address,
+      };
+      const state = {
+        ...identity,
+        cwd: checkout,
+        rootSessionId: sessionId,
+        piSessionId: session.id,
+        piSessionFile: session.path,
+        updatedAt: Date.now(),
+      };
+      realMailbox.writeAgentState(mailbox, state);
+      realMailbox.writeAgentStartupOutcome(mailbox, {
+        ...identity,
+        status: "ready",
+        execution: realCore.coreStartupProof(child),
+      });
+      if (agentLabel === "guarded") {
+        assignmentClaims.delete(mailbox);
+        assignmentMailbox = mailbox;
+        stopConsumer = support.consumeMailboxRequest(mailbox, (request) => {
+          realMailbox.writeAgentState(mailbox, {
+            ...state,
+            activeRequestId: request.requestId,
+            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+          });
+        });
+      } else {
+        refusedMailbox = mailbox;
+        storage.removeProjectAssignment(runtime, common, "project");
+      }
+      return child;
+    };
+    const delegate = lead.tools.find(({ name }) => name === "delegate_agent")!;
+    const run = (label: string) =>
+      delegate.execute(
+        label,
+        { definition: "agent", label, task: "Test only." },
+        undefined,
+        undefined,
+        ctx,
+      );
+    const accepted = await run("guarded");
+    assert.equal(accepted.details.ok, true, JSON.stringify(accepted.details));
+    const refused = await run("changed");
+    assert.match(
+      refused.details.error.message,
+      /preserving lane evidence.*(?:assignment changed|current exact assignment)/i,
+    );
+    assert.equal(refused.details.error.rollbackOccurred, false);
+    assert.equal(refused.details.error.retryAttempted, false);
+    assert.ok(refusedMailbox);
+    assert.equal(realMailbox.readUnacknowledgedRequest(refusedMailbox), undefined);
+    assert.equal(realMailbox.readAgentStartupOutcome(refusedMailbox)?.status, "ready");
+    const retainedSession = realMailbox.readAgentState(refusedMailbox)?.piSessionFile;
+    assert.ok(retainedSession && support.realFs.existsSync(retainedSession));
   } finally {
     for (const shutdown of lead.events.get("session_shutdown") ?? []) await shutdown({}, ctx);
   }

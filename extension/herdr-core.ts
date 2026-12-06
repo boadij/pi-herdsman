@@ -652,27 +652,22 @@ export async function verifyCoreChild(
   return current;
 }
 
-export async function verifyCoreCoordinator(
+export async function verifyCoreCoordinatorOwner(
   ctx: ExtensionContext,
-  launchId: string,
   ownerProof: CoreSessionProof,
-): Promise<CoreSessionProof> {
+): Promise<Pick<Reservation, "runId" | "session">> {
   check(hasCoreCoordinatorReservation(), "missing Coordinator reservation");
   const reserved = JSON.parse(process.env[RESERVATION]!) as Reservation;
   const owner = reserved.owner;
   check(isOrdinaryCoreOwner(owner), "Coordinator launcher is not a Core Manager root");
   verifyCoreStartup(owner, ownerProof);
-  const current = await observeManagedCoreSession(ctx, ownerProof.server);
   const config = settings();
   check(
-    reserved.runId === launchId &&
-      equal(current.session, reserved.session) &&
-      current.process.address !== owner.process.address &&
-      owner.installed.core === config.core &&
+    owner.installed.core === config.core &&
       owner.installed.pi === config.pi &&
       owner.installed.profile === config.profile &&
       owner.installed.proof === config.proof,
-    "Coordinator reservation or launcher installation mismatch",
+    "Coordinator launcher installation mismatch",
   );
   verifyOrdinaryTerminal(
     owner,
@@ -680,6 +675,22 @@ export async function verifyCoreCoordinator(
     false,
   );
   sessionHeader(owner.session, owner.process.cwd);
+  return { runId: reserved.runId, session: reserved.session };
+}
+
+export async function verifyCoreCoordinator(
+  ctx: ExtensionContext,
+  launchId: string,
+  ownerProof: CoreSessionProof,
+): Promise<CoreSessionProof> {
+  const reserved = await verifyCoreCoordinatorOwner(ctx, ownerProof);
+  const current = await observeManagedCoreSession(ctx, ownerProof.server);
+  check(
+    reserved.runId === launchId &&
+      equal(current.session, reserved.session) &&
+      current.process.address !== ownerProof.process.address,
+    "Coordinator reservation mismatch",
+  );
   return coreStartupProof(current);
 }
 

@@ -4229,7 +4229,26 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         while (Date.now() < deadline) {
           if (await ready()) {
             coreStartupUnsettled = false;
-            await queueAssignment(withAuthority);
+            try {
+              await queueAssignment(withAuthority);
+            } catch (error) {
+              return {
+                content: [
+                  {
+                    type: "text" as const,
+                    text: `Startup verified for Lead ${assignment.id}, but assignment handoff could not be confirmed. Assignment and checkout retained; do not retry delegation. ${error instanceof Error ? error.message : String(error)}`,
+                  },
+                ],
+                details: {
+                  ok: false,
+                  action: "delegate",
+                  session: assignment.id,
+                  branch,
+                  checkout: cwd,
+                  status: "handoff_incomplete",
+                },
+              };
+            }
             const details = {
               ok: true,
               action: "delegate",

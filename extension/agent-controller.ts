@@ -5321,22 +5321,18 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       let requestWritten = false;
       const publish = () => {
         if (requestWritten) fail("internal_failure", "Request was already published", operation);
+        if (options.freshTerminal) signal?.throwIfAborted();
         writeRequest(runtime.mailboxPath, request);
         requestWritten = true;
         options.afterRequestPublishedForTest?.(runtime.mailboxPath, request);
       };
       if (options.freshTerminal) {
-        await submitOptions.beforeWrite?.(() => {
-          throw new Error("External publication guards are unsupported for Core");
-        });
         const child = await verifyFreshAssignment(runtime, context);
         await child.verifyLive(signal);
-        signal?.throwIfAborted();
-        publish();
-      } else {
-        await submitOptions.beforeWrite?.(publish);
-        if (!requestWritten) publish();
       }
+      // Native verification is asynchronous; the authority-locked write must stay synchronous.
+      await submitOptions.beforeWrite?.(publish);
+      if (!requestWritten) publish();
     } catch (error) {
       if (String(error).toLowerCase().includes("too large"))
         fail("invalid_request", "Request exceeds the mailbox size limit", operation);
