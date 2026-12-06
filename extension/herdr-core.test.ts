@@ -8,6 +8,7 @@ import {
   readFileSync,
   statSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -239,91 +240,101 @@ test(
       socket.on("data", (data: string) => {
         try {
           buffer += data;
-        if (!buffer.endsWith("\n")) return;
-        const request = JSON.parse(buffer);
-        buffer = "";
-        methods.push(request.method);
-        assert.equal(request.jsonrpc, "2.0");
-        assert.equal(request.id, methods.length);
-        let result;
-        switch (request.method) {
-          case "hello":
-            assert.deepEqual(request.params, { generation: 1 });
-            result = { generation: 1, version: "0.1.23", core: { id } };
-            break;
-          case "server.status":
-            assert.deepEqual(request.params, {});
-            result = { version: "0.1.23", pid: serverPid, core: { id: statusId } };
-            break;
-          case "terminal.get":
-            if (request.params.terminal === "t2") result = ownerTerminal;
-            else if (launched && request.params.terminal === launched.address) result = launched;
-            else {
-              assert.deepEqual(request.params, { terminal: "t1" });
-              result = terminal;
-            }
-            break;
-          case "terminal.run":
-            assert.deepEqual(methods, ["hello", "server.status", "terminal.get", "terminal.run"]);
-            writes++;
-            if (loseLaunchReply) {
-              socket.destroy();
-              return;
-            }
-            assert.equal(request.params.on, undefined);
-            assert.equal(request.params.cwd, launchCwd);
-            assert.equal(request.params.keep, true);
-            assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
-            if (ordinaryLaunch) {
-              assert.ok(
-                authorized,
-                "the pinned connection must dispatch within the authority check",
-              );
+          if (!buffer.endsWith("\n")) return;
+          const request = JSON.parse(buffer);
+          buffer = "";
+          methods.push(request.method);
+          assert.equal(request.jsonrpc, "2.0");
+          assert.equal(request.id, methods.length);
+          let result;
+          switch (request.method) {
+            case "hello":
+              assert.deepEqual(request.params, { generation: 1 });
+              result = { generation: 1, version: "0.1.23", core: { id } };
+              break;
+            case "server.status":
+              assert.deepEqual(request.params, {});
+              result = { version: "0.1.23", pid: serverPid, core: { id: statusId } };
+              break;
+            case "terminal.get":
+              if (request.params.terminal === "t2") result = ownerTerminal;
+              else if (launched && request.params.terminal === launched.address) result = launched;
+              else {
+                assert.deepEqual(request.params, { terminal: "t1" });
+                result = terminal;
+              }
+              break;
+            case "terminal.run":
+              assert.deepEqual(methods, ["hello", "server.status", "terminal.get", "terminal.run"]);
+              writes++;
+              if (loseLaunchReply) {
+                socket.destroy();
+                return;
+              }
+              assert.equal(request.params.on, undefined);
               assert.equal(request.params.cwd, launchCwd);
-              assert.equal(request.params.env.PI_CODING_AGENT_DIR, profile);
-              assert.equal(request.params.env.PI_CODING_AGENT_SESSION_DIR, targetSessions);
-              assert.equal(request.params.env.PI_HERDSMAN_CORE_PROFILE_PROOF, profileProof);
-              assert.notEqual(request.params.env.PI_HERDSMAN_CORE_CHECKOUT_PROOF, checkoutProof);
+              assert.equal(request.params.keep, true);
+              assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
+              if (ordinaryLaunch) {
+                assert.ok(
+                  authorized,
+                  "the pinned connection must dispatch within the authority check",
+                );
+                assert.equal(request.params.cwd, launchCwd);
+                assert.equal(request.params.env.PI_CODING_AGENT_DIR, profile);
+                assert.equal(request.params.env.PI_CODING_AGENT_SESSION_DIR, targetSessions);
+                assert.equal(request.params.env.PI_HERDSMAN_CORE_PROFILE_PROOF, profileProof);
+                assert.notEqual(request.params.env.PI_HERDSMAN_CORE_CHECKOUT_PROOF, checkoutProof);
+                assert.deepEqual(
+                  JSON.parse(request.params.env.PI_HERDSMAN_CORE_RESERVATION).owner.process.cwd,
+                  cwd,
+                );
+                assert.equal(request.params.env.PATH, process.env.PATH);
+                assert.equal(request.params.env.PROFILE_ONLY_SECRET, undefined);
+                assert.deepEqual(
+                  JSON.parse(request.params.env.PI_HERDSMAN_CORE_RESERVATION).owner.process.argv,
+                  [],
+                );
+                assert.deepEqual(request.params.argv.slice(-11), [
+                  "--no-extensions",
+                  ...explicitExtensions,
+                  "--provider",
+                  "profile-provider",
+                  "--model",
+                  "profile-model",
+                ]);
+              }
               assert.deepEqual(
-                JSON.parse(request.params.env.PI_HERDSMAN_CORE_RESERVATION).owner.process.cwd,
-                cwd,
+                request.params.labels,
+                terminal.labels["herdr.space"]
+                  ? {
+                      "herdr.space": "scratch",
+                      "herdr.tab": "agent-run",
+                    }
+                  : undefined,
               );
-              assert.equal(request.params.env.PATH, process.env.PATH);
-              assert.equal(request.params.env.PROFILE_ONLY_SECRET, undefined);
-              assert.deepEqual(
-                JSON.parse(request.params.env.PI_HERDSMAN_CORE_RESERVATION).owner.process.argv,
-                [],
-              );
-              assert.deepEqual(request.params.argv.slice(-11), [
-                "--no-extensions",
-                ...explicitExtensions,
-                "--provider",
-                "profile-provider",
-                "--model",
-                "profile-model",
+              assert.deepEqual(request.params.argv.slice(0, 3), [
+                helperFile ?? helper,
+                "clean-pi-agent",
+                exe,
               ]);
-            }
-            assert.deepEqual(
-              request.params.labels,
-              terminal.labels["herdr.space"]
-                ? {
-                    "herdr.space": "scratch",
-                    "herdr.tab": "agent-run",
-                  }
-                : undefined,
-            );
-            assert.deepEqual(request.params.argv.slice(0, 3), [
-              helperFile ?? helper,
-              "clean-pi-agent",
-              exe,
-            ]);
-            launchedExecution = { ...execution, argv: request.params.argv.slice(2), cwd: request.params.cwd };
-            launched = { ...terminal, address: "t3", pid: ownerPid + 1, argv: request.params.argv, cwd: request.params.cwd };
-            result = launched;
-            break;
-          default:
-            assert.fail("unexpected Core RPC: " + request.method);
-        }
+              launchedExecution = {
+                ...execution,
+                argv: request.params.argv.slice(2),
+                cwd: request.params.cwd,
+              };
+              launched = {
+                ...terminal,
+                address: "t3",
+                pid: ownerPid + 1,
+                argv: request.params.argv,
+                cwd: request.params.cwd,
+              };
+              result = launched;
+              break;
+            default:
+              assert.fail("unexpected Core RPC: " + request.method);
+          }
           const reply = JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n";
           socket.write(reply);
         } catch (error) {
@@ -431,13 +442,26 @@ test(
           const noncanonicalSessions = join(lane, "target-sessions-alias");
           symlinkSync(targetSessions, noncanonicalSessions);
           await assert.rejects(
-            launch(() => assert.fail("noncanonical session directory reached dispatch"), noncanonicalSessions),
+            launch(
+              () => assert.fail("noncanonical session directory reached dispatch"),
+              noncanonicalSessions,
+            ),
             /untrusted Pi profile, session directory or temporary directory/,
           );
           assert.equal(writes, 0, "noncanonical session directory must not launch");
-          assert.equal(launched, undefined, "noncanonical session directory must not create a target process");
-          writeFileSync(reserved.path, JSON.stringify({ ...targetManager.getHeader(), cwd }) + "\n");
-          await assert.rejects(launch((dispatch) => dispatch()), /session header mismatch/);
+          assert.equal(
+            launched,
+            undefined,
+            "noncanonical session directory must not create a target process",
+          );
+          writeFileSync(
+            reserved.path,
+            JSON.stringify({ ...targetManager.getHeader(), cwd }) + "\n",
+          );
+          await assert.rejects(
+            launch((dispatch) => dispatch()),
+            /session header mismatch/,
+          );
           writeFileSync(reserved.path, JSON.stringify(targetManager.getHeader()) + "\n");
           await assert.rejects(
             launch((dispatch) => dispatch(), sessions),
@@ -467,6 +491,25 @@ test(
           );
           assert.equal(writes, 0);
           writeFileSync(helperFile, "immutable helper");
+          const replacedCheckout = targetCwd + "-original";
+          let renamed = false;
+          try {
+            await assert.rejects(
+              launch((dispatch) => {
+                renameSync(targetCwd, replacedCheckout);
+                renamed = true;
+                mkdirSync(targetCwd, { mode: 0o700 });
+                dispatch();
+              }),
+              /target checkout changed/,
+            );
+            assert.equal(writes, 0);
+          } finally {
+            if (renamed) {
+              rmSync(targetCwd, { recursive: true, force: true });
+              renameSync(replacedCheckout, targetCwd);
+            }
+          }
           const dispatchOrder: string[] = [];
           const exactSessionAdmitted = { value: true };
           const owner = coreTerminalOwner(ordinary, (dispatch) => {

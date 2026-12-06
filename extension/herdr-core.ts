@@ -764,11 +764,8 @@ export async function launchCore(
         check(!dispatched, "launch already dispatched");
         signal?.throwIfAborted();
         if (ordinary) verifyOrdinaryContext(ordinary, authority.ctx);
-        else
-          check(
-            profileProof(p.cwd) === ownerConfig.proof && checkoutProof(authority.cwd) === targetCheckout,
-            "admitted checkout or native Core observer changed",
-          );
+        else check(profileProof(p.cwd) === ownerConfig.proof, "native Core observer changed");
+        check(checkoutProof(authority.cwd) === targetCheckout, "target checkout changed");
         sessionHeader(owner.session, p.cwd);
         check(dirname(session.path) === authority.sessionDir, "target session directory mismatch");
         sessionHeader(session, authority.cwd);
@@ -819,9 +816,10 @@ export async function verifyCoreLive(
   sessionHeader(binding.session, p.cwd);
 }
 
-// argv is verified independently on both sides. Don't duplicate it in the
-// bounded startup envelope, which already carries the assignment identity.
-export function coreStartupProof(binding: CoreBinding) {
+export type CoreSessionProof = Omit<CoreBinding, "process"> & { process: Omit<Process, "argv"> };
+
+// Live admission verifies argv independently; durable session proof does not carry it.
+export function coreStartupProof(binding: CoreBinding): CoreSessionProof {
   const { argv: _argv, ...process } = binding.process;
   return { ...binding, process };
 }

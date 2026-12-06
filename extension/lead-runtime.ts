@@ -300,7 +300,7 @@ type LeadTransitionHost = {
   ): Promise<
     Awaited<ReturnType<typeof gitRepositoryScope>> & { repoKey: string; repoName: string }
   >;
-  managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreBinding };
+  managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreSessionProof };
   acquireRoleAdmission?(runtime?: {
     backend: "core";
     endpoint: string;
@@ -443,7 +443,7 @@ type LeadRuntimeOptions = {
     ): Promise<
       Awaited<ReturnType<typeof gitRepositoryScope>> & { repoKey: string; repoName: string }
     >;
-    managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreBinding };
+    managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreSessionProof };
   };
   leadRuntime?: LeadRuntimeState;
   leadToolState?: ReturnType<typeof createLeadToolState>;
@@ -2740,6 +2740,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
 
     combinedStatusContext = ctx;
+    if (ordinaryTerminal) {
+      statusRuntime.start(ctx);
+      return;
+    }
     supervisionUiRuntime.startPeriodic(ctx);
     try {
       supervisionUiRuntime.registerWidget(
@@ -3937,13 +3941,18 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   };
   const observeStatus = async (ctx: ExtensionContext): Promise<StatusSnapshot> => {
     const signal = controller.sessionSignal();
-    if (ordinaryTerminal && activeLeadRole(leadRuntime) !== "manager") {
+    if (ordinaryTerminal) {
+      const snapshot = await controller.observeFreshAgentStatus(ctx);
+      const role = activeRootRoleForPresentation() ?? "controller";
       return {
-        ...(await controller.observeFreshAgentStatus(ctx)),
+        ...snapshot,
         ...options.statusSnapshotHost.ownToolsSnapshot(),
-        breadcrumb: [{ text: "lead" }],
+        breadcrumb: [{ text: role }],
         herdRunStartedAt: herdRunRuntime?.startedAt(),
-        execution: leadExecution && { kind: "ordinary", mode: leadExecution.mode },
+        execution:
+          role === "lead" && leadExecution
+            ? { kind: "ordinary", mode: leadExecution.mode }
+            : undefined,
       };
     }
     if (combinedStatusContext !== ctx) return loadStatusSnapshot(ctx, signal, false);

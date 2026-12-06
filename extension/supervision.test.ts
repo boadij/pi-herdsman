@@ -3489,7 +3489,6 @@ test("Manager leases preserve legacy descriptors and validate Core native identi
       created: 1,
       pid: 456,
       birth: "process-birth",
-      argv: ["pi"],
       cwd: tmpdir(),
     },
     session: { id: id(), path: join(tmpdir(), "session.jsonl") },
@@ -3520,6 +3519,14 @@ test("Manager leases preserve legacy descriptors and validate Core native identi
     () => claimManagerLease({ ...identity, piSessionId: id() }, runtime),
     /Invalid Manager identity/,
   );
+  const argvBearingIdentity = {
+    ...identity,
+    nativeIdentity: {
+      ...identity.nativeIdentity,
+      binding: { ...binding, process: { ...binding.process, argv: ["pi"] } },
+    },
+  };
+  assert.throws(() => claimManagerLease(argvBearingIdentity, runtime), /Invalid Manager identity/);
   const lease = claimManagerLease(identity, runtime);
   try {
     assert.deepEqual(lease.descriptor.nativeIdentity, { backend: "core", binding });
@@ -3543,6 +3550,11 @@ test("Manager leases preserve legacy descriptors and validate Core native identi
     const original = readFileSync(path, "utf8");
     try {
       const descriptor = JSON.parse(original);
+      assert.equal(Object.hasOwn(descriptor.nativeIdentity.binding.process, "argv"), false);
+      descriptor.nativeIdentity.binding.process.argv = ["pi", "synthetic private argument"];
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live, true);
+      assert.equal(hasAccountManagerSession(identity.piSessionId, identity.piSessionFile), true);
       descriptor.nativeIdentity.binding.process.pid = 0;
       writeFileSync(path, JSON.stringify(descriptor));
       assert.throws(

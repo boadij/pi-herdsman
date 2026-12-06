@@ -371,78 +371,186 @@ export async function observeCoreManagerActivation({ verifyProvider, readStatus,
 
 const SMOKE_DIAGNOSTIC_LIMIT = 8192;
 const SMOKE_SAFE_CODES = new Set([
-  "request-validation-refused", "request-correlation-refused", "request-size-refused", "pane_not_found",
-  "fixture-handler-error", "observation error", "waiting-for-result", "useful-evidence",
-  "absent", "error", "success", "completed", "failed", "pending", "unknown", "none",
+  "request-validation-refused",
+  "request-correlation-refused",
+  "request-size-refused",
+  "pane_not_found",
+  "fixture-handler-error",
+  "observation error",
+  "waiting-for-result",
+  "useful-evidence",
+  "absent",
+  "error",
+  "success",
+  "completed",
+  "failed",
+  "pending",
+  "unknown",
+  "none",
 ]);
 const SMOKE_STAGE_LABELS = new Set([
-  "active-stop-agent-ready", "active-stop-cleanup", "active-stop-closure-proof",
-  "active-stop-confirmation", "active-stop-continuation", "active-stop-no-replay-before-continuation",
-  "active-stop-pane-removed", "active-stop-root-ready", "agent-terminal-failure-result",
-  "agent-terminal-failure-retired", "agent-terminal-failure-root-agent",
-  "assignment-absence-reconciliation", "candidate-start", "chief-manager-activation",
-  "chief-manager-delegate-first", "chief-tree-branch", "chief-tree-branch-load",
-  "chief-tree-branch-tree-snapshot", "chief-tree-follow-up", "chief-tree-selection",
-  "chief-tree-selection-move", "chief-tree-startup", "continuation-execution-settings",
-  "continuation-first-cleanup", "continuation-first-generation", "continuation-first-result",
-  "continuation-follow-up", "continuation-remove-overrides", "continuation-second-generation",
-  "core-app-admission", "core-app-delegate", "core-app-lead-dispatch",
-  "core-app-lead-exit", "core-app-lead-quit",
-  "core-app-preflight", "core-app-provider", "preflight-build", "isolation",
-  "core-app-prompt-dispatch", "core-app-server", "core-app-server-exit",
-  "core-app-server-stop", "core-delegation", "core-manager-activation",
-  "core-manager-lead-identity", "core-manager-ordinary-lead-admission",
-  "core-manager-readonly-preflight", "core-manager-ready-turn", "core-manager-release",
-  "core-manager-status-tools", "crash-recovery-accepted-generations",
-  "crash-recovery-final-result", "crash-recovery-initial-owner-ready",
-  "crash-recovery-new-generation", "crash-recovery-outcome", "crash-recovery-owner-reopened",
-  "crash-recovery-parent-steer-result", "crash-recovery-ready",
-  "crash-recovery-restored-controller-list", "crash-recovery-server-stopped",
-  "crash-recovery-stop-receipt-persisted", "deep-chain-delegation", "descendant-cleanup",
-  "executor-loss-verification", "fresh-delegation", "fresh-session-identity", "graceful-close",
-  "graceful-close-validation", "graceful-resume", "graceful-resume-placement",
-  "graceful-resume-validation", "initial-assignment-validation", "initial-topology-validation",
-  "lead-context-seed", "lead-ready-handshake", "manager-away-before-project-message",
-  "manager-bootstrap-active", "manager-bootstrap-command", "manager-bootstrap-confirmation-visible",
-  "manager-bootstrap-correlated-child", "manager-bootstrap-first-delegation",
-  "manager-bootstrap-fresh-herdr-topology", "manager-bootstrap-fresh-session",
-  "manager-bootstrap-herdr-identity", "manager-handoff-assignment", "manager-handoff-consumed",
-  "manager-handoff-delivered", "manager-handoff-manager-absent", "manager-handoff-reentered",
-  "manager-handoff-retained", "manager-handoff-root-agent", "manager-handoff-native-setup",
-  "manager-handoff-native-shell-discovery", "manager-leave-command-submission",
-  "manager-leave-output-wait", "manager-merge-assignment", "manager-merge-complete",
-  "manager-merge-lead-source", "manager-merge-root-agent", "manager-mode-active-wait",
-  "manager-mode-command", "manager-removal-approval-pending", "manager-removal-approval-request",
-  "manager-removal-approval-safety-refusal", "manager-removal-approval-ui",
-  "manager-removal-assignment-retired", "manager-removal-cancel", "manager-removal-cancelled",
-  "manager-removal-clean-confirmation-dialog", "manager-removal-clean-pending-approval",
-  "manager-removal-clean-pending-request", "manager-removal-clean-pending-result",
-  "manager-removal-confirmation-dialog", "manager-removal-guarded-executor",
-  "manager-removal-pending-request", "manager-removal-pending-result",
-  "manager-removal-preauthorization", "manager-removal-preauthorization-required",
-  "manager-removal-reload", "manager-removal-reload-restored-session", "manager-turnover-leave",
-  "manager-turnover-reenter", "missing-worktree", "nested-herdr-ready", "post-leave-validation",
-  "project-message-delivery", "resume-manager-turnover-leave", "resume-manager-turnover-reenter",
-  "retired-assignment-resume-rejected", "supervisor-agent-chief-tool-snapshot",
-  "supervisor-agent-lead-before-snapshot", "supervisor-agent-lead-tool-snapshot",
-  "supervisor-agent-result-delivery", "supervisor-agent-startup", "terminal-failure-assignment",
-  "terminal-failure-delegation", "terminal-failure-manager-start", "terminal-failure-report",
-  "terminal-failure-root-session", "terminal-failure-settlement-and-report",
+  "active-stop-agent-ready",
+  "active-stop-cleanup",
+  "active-stop-closure-proof",
+  "active-stop-confirmation",
+  "active-stop-continuation",
+  "active-stop-no-replay-before-continuation",
+  "active-stop-pane-removed",
+  "active-stop-root-ready",
+  "agent-terminal-failure-result",
+  "agent-terminal-failure-retired",
+  "agent-terminal-failure-root-agent",
+  "assignment-absence-reconciliation",
+  "candidate-start",
+  "chief-manager-activation",
+  "chief-manager-delegate-first",
+  "chief-tree-branch",
+  "chief-tree-branch-load",
+  "chief-tree-branch-tree-snapshot",
+  "chief-tree-follow-up",
+  "chief-tree-selection",
+  "chief-tree-selection-move",
+  "chief-tree-startup",
+  "continuation-execution-settings",
+  "continuation-first-cleanup",
+  "continuation-first-generation",
+  "continuation-first-result",
+  "continuation-follow-up",
+  "continuation-remove-overrides",
+  "continuation-second-generation",
+  "core-app-admission",
+  "core-app-delegate",
+  "core-app-lead-dispatch",
+  "core-app-lead-exit",
+  "core-app-lead-quit",
+  "core-app-preflight",
+  "core-app-provider",
+  "preflight-build",
+  "isolation",
+  "core-app-prompt-dispatch",
+  "core-app-server",
+  "core-app-server-exit",
+  "core-app-server-stop",
+  "core-delegation",
+  "core-manager-activation",
+  "core-manager-lead-identity",
+  "core-manager-ordinary-lead-admission",
+  "core-manager-readonly-preflight",
+  "core-manager-ready-turn",
+  "core-manager-release",
+  "crash-recovery-accepted-generations",
+  "crash-recovery-final-result",
+  "crash-recovery-initial-owner-ready",
+  "crash-recovery-new-generation",
+  "crash-recovery-outcome",
+  "crash-recovery-owner-reopened",
+  "crash-recovery-parent-steer-result",
+  "crash-recovery-ready",
+  "crash-recovery-restored-controller-list",
+  "crash-recovery-server-stopped",
+  "crash-recovery-stop-receipt-persisted",
+  "deep-chain-delegation",
+  "descendant-cleanup",
+  "executor-loss-verification",
+  "fresh-delegation",
+  "fresh-session-identity",
+  "graceful-close",
+  "graceful-close-validation",
+  "graceful-resume",
+  "graceful-resume-placement",
+  "graceful-resume-validation",
+  "initial-assignment-validation",
+  "initial-topology-validation",
+  "lead-context-seed",
+  "lead-ready-handshake",
+  "manager-away-before-project-message",
+  "manager-bootstrap-active",
+  "manager-bootstrap-command",
+  "manager-bootstrap-confirmation-visible",
+  "manager-bootstrap-correlated-child",
+  "manager-bootstrap-first-delegation",
+  "manager-bootstrap-fresh-herdr-topology",
+  "manager-bootstrap-fresh-session",
+  "manager-bootstrap-herdr-identity",
+  "manager-handoff-assignment",
+  "manager-handoff-consumed",
+  "manager-handoff-delivered",
+  "manager-handoff-manager-absent",
+  "manager-handoff-reentered",
+  "manager-handoff-retained",
+  "manager-handoff-root-agent",
+  "manager-handoff-native-setup",
+  "manager-handoff-native-shell-discovery",
+  "manager-leave-command-submission",
+  "manager-leave-output-wait",
+  "manager-merge-assignment",
+  "manager-merge-complete",
+  "manager-merge-lead-source",
+  "manager-merge-root-agent",
+  "manager-mode-active-wait",
+  "manager-mode-command",
+  "manager-removal-approval-pending",
+  "manager-removal-approval-request",
+  "manager-removal-approval-safety-refusal",
+  "manager-removal-approval-ui",
+  "manager-removal-assignment-retired",
+  "manager-removal-cancel",
+  "manager-removal-cancelled",
+  "manager-removal-clean-confirmation-dialog",
+  "manager-removal-clean-pending-approval",
+  "manager-removal-clean-pending-request",
+  "manager-removal-clean-pending-result",
+  "manager-removal-confirmation-dialog",
+  "manager-removal-guarded-executor",
+  "manager-removal-pending-request",
+  "manager-removal-pending-result",
+  "manager-removal-preauthorization",
+  "manager-removal-preauthorization-required",
+  "manager-removal-reload",
+  "manager-removal-reload-restored-session",
+  "manager-turnover-leave",
+  "manager-turnover-reenter",
+  "missing-worktree",
+  "nested-herdr-ready",
+  "post-leave-validation",
+  "project-message-delivery",
+  "resume-manager-turnover-leave",
+  "resume-manager-turnover-reenter",
+  "retired-assignment-resume-rejected",
+  "supervisor-agent-chief-tool-snapshot",
+  "supervisor-agent-lead-before-snapshot",
+  "supervisor-agent-lead-tool-snapshot",
+  "supervisor-agent-result-delivery",
+  "supervisor-agent-startup",
+  "terminal-failure-assignment",
+  "terminal-failure-delegation",
+  "terminal-failure-manager-start",
+  "terminal-failure-report",
+  "terminal-failure-root-session",
+  "terminal-failure-settlement-and-report",
   ...scenarioNames,
 ]);
 const SMOKE_ERROR_NAMES = new Set([
-  "Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError",
-  "EvalError", "AggregateError",
+  "Error",
+  "TypeError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
 ]);
 const SMOKE_SAFE_ERROR_CODES = new Set(["SMOKE_STALLED", "SMOKE_TIMEOUT", "pane_not_found"]);
 
 function smokeDiagnosticValue(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "<omitted>";
-  return Object.fromEntries(Object.entries(value)
-    .filter(([field, item]) =>
-      ["reason", "phase", "resultState", "status"].includes(field) &&
-      typeof item === "string" && SMOKE_SAFE_CODES.has(item))
-    .map(([field, item]) => [field, item]));
+  const safe = {};
+  if (Object.hasOwn(value, "pane")) safe.pane = "<redacted>";
+  for (const field of ["reason", "phase", "resultState", "status"]) {
+    if (Object.hasOwn(value, field) && SMOKE_SAFE_CODES.has(value[field]))
+      safe[field] = value[field];
+  }
+  return safe;
 }
 
 function smokeErrorLabel(value, fallback) {
@@ -473,15 +581,26 @@ export function formatSmokeFailure(error, stage) {
     const reason = SMOKE_SAFE_CODES.has(error.reason) ? `\nreason: ${error.reason}` : "";
     const common = `${cause}\nstage: ${safeStage}${handlerStage}\nkind: ${error.code === "SMOKE_STALLED" ? "STALLED" : "TIMEOUT"}${reason}\nelapsed: ${Number.isFinite(smoke.elapsedMs) ? Math.max(0, smoke.elapsedMs) : "unknown"}ms\ninactive: ${Number.isFinite(smoke.inactiveMs) ? Math.max(0, smoke.inactiveMs) : "unknown"}ms`;
     if (smoke.stage === "manager-bootstrap-correlated-child")
-      return `${common}\nmanager bootstrap delegation: ${JSON.stringify(managerBootstrapDelegationProjection(smoke.lastProgress))}`.slice(0, SMOKE_DIAGNOSTIC_LIMIT);
-    return `${common}\nlast progress: ${JSON.stringify(smokeDiagnosticValue(smoke.lastProgress ?? null))}\nlast evidence: ${JSON.stringify(smokeDiagnosticValue(smoke.lastEvidence ?? null))}\nlast observation error: ${smoke.lastObservationError == null ? "none" : "<redacted>"}`.slice(0, SMOKE_DIAGNOSTIC_LIMIT);
+      return `${common}\nmanager bootstrap delegation: ${JSON.stringify(managerBootstrapDelegationProjection(smoke.lastProgress))}`.slice(
+        0,
+        SMOKE_DIAGNOSTIC_LIMIT,
+      );
+    return `${common}\nlast progress: ${JSON.stringify(smokeDiagnosticValue(smoke.lastProgress ?? null))}\nlast evidence: ${JSON.stringify(smokeDiagnosticValue(smoke.lastEvidence ?? null))}\nlast observation error: ${smoke.lastObservationError == null ? "none" : "<redacted>"}`.slice(
+      0,
+      SMOKE_DIAGNOSTIC_LIMIT,
+    );
   }
-  const stack = typeof error?.stack === "string"
-    ? error.stack.split("\n").slice(1, 13).map((line) => {
-        const match = line.match(/\bat ([A-Za-z_$][\w.$-]{0,79})/u);
-        return match ? `at ${match[1]}` : "at <omitted>";
-      }).join("\n")
-    : "";
+  const stack =
+    typeof error?.stack === "string"
+      ? error.stack
+          .split("\n")
+          .slice(1, 13)
+          .map((line) => {
+            const match = line.match(/\bat ([A-Za-z_$][\w.$-]{0,79})/u);
+            return match ? `at ${match[1]}` : "at <omitted>";
+          })
+          .join("\n")
+      : "";
   const diagnostic = `stage: ${safeStage}${handlerStage}\nerror: ${cause}${error?.reason ? `\nreason: ${SMOKE_SAFE_CODES.has(error.reason) ? error.reason : "unclassified"}` : ""}${stack ? "\n" + stack : ""}`;
   return diagnostic.slice(0, SMOKE_DIAGNOSTIC_LIMIT);
 }
@@ -649,9 +768,7 @@ export function coreManagerScreenIndicators(text) {
         : null,
     commandFeedback: [
       ...(screen.includes("Manager mode active.") ? ["manager-activated"] : []),
-      ...(screen.includes("Manager mode active · available tool: message_chief.")
-        ? ["manager-already-active"]
-        : []),
+      ...(screen.includes("Manager mode is already active.") ? ["manager-already-active"] : []),
       ...(screen.includes("Manager unavailable:") ? ["manager-unavailable"] : []),
       ...(screen.includes("This project already has an active Manager")
         ? ["manager-conflict"]
@@ -664,8 +781,7 @@ export function coreManagerScreenIndicators(text) {
       ...(hasError ? ["transition-error"] : []),
     ],
     managerActive:
-      screen.includes("Manager mode active.") ||
-      screen.includes("Manager mode active · available tool: message_chief."),
+      screen.includes("Manager mode active.") || screen.includes("Manager mode is already active."),
   };
 }
 
@@ -882,36 +998,6 @@ export default function (pi) {
   });
   pi.on("session_tree", () => record("tree"));
 }`;
-}
-
-export function coreManagerProbeSource(resultPath) {
-  assert.ok(
-    typeof resultPath === "string" && isAbsolute(resultPath),
-    "Core Manager probe result path must be absolute",
-  );
-  return [
-    'import { appendFileSync } from "node:fs";',
-    `const resultPath = ${JSON.stringify(resultPath)};`,
-    "export default function (pi) {",
-    '  pi.registerCommand("smoke-manager-tools", {',
-    '    description: "Record active tools for isolated Core Manager smoke",',
-    "    handler: async () => {",
-    '      appendFileSync(resultPath, JSON.stringify({ label: "manager-active", tools: [...pi.getActiveTools()].sort() }) + "\\n");',
-    "    },",
-    "  });",
-    "}",
-  ].join("\n");
-}
-
-export function coreManagerStatusTools(snapshot) {
-  if (!snapshot) return undefined;
-  assert.equal(snapshot.label, "manager-active", "unexpected Core Manager tool probe label");
-  assert.ok(
-    Array.isArray(snapshot.tools) && snapshot.tools.every((tool) => typeof tool === "string"),
-  );
-  return snapshot.tools
-    .filter((tool) => tool === "message_manager" || tool === "message_chief")
-    .sort();
 }
 
 export function parseToolSnapshots(contents) {
@@ -14300,12 +14386,17 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
     mode: ctx.simulated ? "simulated" : "live",
     outcome,
     stage: ctx.stage ?? "setup",
-    errorCode:
-      SMOKE_SAFE_ERROR_CODES.has(failure?.error?.code)
-        ? failure.error.code
-        : failure?.error?.code === undefined ? undefined : "unclassified",
+    errorCode: SMOKE_SAFE_ERROR_CODES.has(failure?.error?.code)
+      ? failure.error.code
+      : failure?.error?.code === undefined
+        ? undefined
+        : "unclassified",
     ...(typeof failure?.error?.reason === "string"
-      ? { errorReason: SMOKE_SAFE_CODES.has(failure.error.reason) ? failure.error.reason : "unclassified" }
+      ? {
+          errorReason: SMOKE_SAFE_CODES.has(failure.error.reason)
+            ? failure.error.reason
+            : "unclassified",
+        }
       : {}),
     ...(isCoreAppHandlerStage(failure?.error?.handlerStage)
       ? { errorHandlerStage: failure.error.handlerStage }
@@ -14826,12 +14917,6 @@ async function runCoreAppSmoke(args) {
       );
     }
     const rootId = randomUUID();
-    const managerToolProbeExtension = join(paths.piAgent, "extensions", "core-manager-tools.mjs");
-    const managerToolProbeResult = join(paths.root, "core-manager-tools.jsonl");
-    if (isManagerScenario)
-      await writeFile(managerToolProbeExtension, coreManagerProbeSource(managerToolProbeResult), {
-        flag: "wx",
-      });
     const launch = {
       name: "smoke-lead",
       cwd,
@@ -14846,7 +14931,6 @@ async function runCoreAppSmoke(args) {
         "--no-extensions",
         "--extension",
         extension,
-        ...(isManagerScenario ? ["--extension", managerToolProbeExtension] : []),
         "--no-skills",
         "--no-prompt-templates",
         "--no-context-files",
@@ -15117,40 +15201,6 @@ async function runCoreAppSmoke(args) {
         },
         timing,
       );
-      if (rpcManagerScenario) {
-        const probeReceipt = await rpc(terminal, ready, {
-          type: "prompt",
-          message: "/smoke-manager-tools",
-        });
-        requireSmokeEvidence(
-          probeReceipt.success && probeReceipt.data?.disposition === "handled",
-          "Pi RPC did not handle the active-tool probe command",
-        );
-      } else await sendCommand(terminal, ready, "/smoke-manager-tools");
-      await waitForEvidence(
-        ctx,
-        "core-manager-status-tools",
-        async () => {
-          let contents;
-          try {
-            contents = await readFile(managerToolProbeResult, "utf8");
-          } catch (error) {
-            if (error.code === "ENOENT") return { done: false };
-            throw error;
-          }
-          const snapshot = JSON.parse(contents.trim());
-          const statusTools = coreManagerStatusTools(snapshot);
-          requireSmokeEvidence(statusTools, "Core Manager active-tool probe returned no evidence");
-          requireSmokeEvidence(
-            JSON.stringify(statusTools) === JSON.stringify(["message_chief"]),
-            "Unexpected active Core supervisor tools: " + statusTools.join(", "),
-          );
-          ctx.managerScenario.statusTools = statusTools;
-          return { done: true, evidence: statusTools };
-        },
-        timing,
-      );
-
       let releaseCommandReceipt;
       if (rpcManagerScenario) {
         releaseCommandReceipt = await rpc(terminal, ready, {
@@ -15200,7 +15250,6 @@ async function runCoreAppSmoke(args) {
             commandReceipt: ctx.managerScenario.commandReceipt,
             activation: "verified-live",
             transitionObservations: ctx.managerScenario.activationObservations,
-            statusTools: ctx.managerScenario.statusTools,
             releaseCommandReceipt,
             release: "exact-owned-lease-absent-after-manager-leave",
           },
@@ -15212,7 +15261,7 @@ async function runCoreAppSmoke(args) {
       console.log(
         rpcManagerScenario
           ? "smoke core-manager: PASS (RPC diagnostic; lane retained; not TUI interaction)"
-          : "smoke core-manager-tui: PASS (interactive Pi TUI Manager activation, tool status, normal release; lane retained)",
+          : "smoke core-manager-tui: PASS (interactive Pi TUI Manager activation, exact lease status, normal release; lane retained)",
       );
       return;
     }
@@ -15319,7 +15368,6 @@ async function runCoreAppSmoke(args) {
               repo: managerScopeKey,
               leaseId: managerLease.leaseId,
               activatedAndReleased: true,
-              statusTools: ctx.managerScenario.statusTools,
             },
           }
         : { children: finished }),

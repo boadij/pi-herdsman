@@ -16,7 +16,6 @@ import {
 } from "./core-app-smoke.mjs";
 import {
   coreManagerScreenIndicators,
-  coreManagerStatusTools,
   parseCoreManagerErrorLine,
   formatSmokeFailure,
   coreManagerSmokePassSummary,
@@ -60,7 +59,6 @@ test("Core Manager descriptor identity matches the persisted Core binding shape"
             address: expected.process.address,
             created: expected.process.created,
             birth: "process-birth",
-            argv: [],
             cwd: "/private/repo",
           },
         },
@@ -98,18 +96,29 @@ test("Core Manager descriptor identity matches the persisted Core binding shape"
 });
 
 test("Smoke diagnostics redact error, cause, stack, and every stalled progress surface", () => {
-  const secret = "prompt C:\\Users\\alice\\secret.txt /Users/alice/private/claim http://127.0.0.1:8123/secret 123e4567-e89b-12d3-a456-426614174000 abcdefghijklmnopqrstuvwxyz123456";
+  const secret =
+    "prompt C:\\Users\\alice\\secret.txt /Users/alice/private/claim http://127.0.0.1:8123/secret 123e4567-e89b-12d3-a456-426614174000 abcdefghijklmnopqrstuvwxyz123456";
   const error = new Error(secret, { cause: new TypeError(secret) });
   error.code = "SMOKE_STALLED";
   error.stack = `Error: ${secret}\n    at usefulStage (C:\\Users\\alice\\repo\\smoke.mjs:4:2)\n    at ignored (http://127.0.0.1:8123/private)`;
   error.smoke = {
-    stage: "core-app-delegate", elapsedMs: 1200, inactiveMs: 400,
+    stage: "core-app-delegate",
+    elapsedMs: 1200,
+    inactiveMs: 400,
     lastProgress: { phase: "waiting-for-result", sessionId: "private-session", text: secret },
     lastEvidence: { endpoint: "http://127.0.0.1:8123/private", reason: "useful-evidence" },
     lastObservationError: secret,
   };
   const diagnostic = formatSmokeFailure(error, "ignored-stage");
-  for (const privatePart of ["Users\\alice", "/Users/alice", "127.0.0.1", "secret.txt", "123e4567", "abcdefghijklmnopqrstuvwxyz", "private-session"])
+  for (const privatePart of [
+    "Users\\alice",
+    "/Users/alice",
+    "127.0.0.1",
+    "secret.txt",
+    "123e4567",
+    "abcdefghijklmnopqrstuvwxyz",
+    "private-session",
+  ])
     assert.equal(diagnostic.includes(privatePart), false, privatePart);
   assert.match(diagnostic, /stage: core-app-delegate/u);
   assert.match(diagnostic, /waiting-for-result/u);
@@ -135,8 +144,14 @@ test("Core Manager PASS summary does not claim unattempted conflict coverage", (
 
 test("Loopback refusal exposes a bounded reason while sanitizing its nested cause", () => {
   assert.equal(coreAppFailureReason(new Error("Unexpected request")), "request-validation-refused");
-  assert.equal(coreAppFailureReason(new Error("Uncorrelated tool result: mismatch")), "request-correlation-refused");
-  assert.equal(coreAppFailureReason(new Error("Provider request too large")), "request-size-refused");
+  assert.equal(
+    coreAppFailureReason(new Error("Uncorrelated tool result: mismatch")),
+    "request-correlation-refused",
+  );
+  assert.equal(
+    coreAppFailureReason(new Error("Provider request too large")),
+    "request-size-refused",
+  );
   assert.equal(coreAppFailureReason(new Error("network unavailable")), "fixture-handler-error");
   for (const [message, reason] of [
     ["Uncorrelated tool result: mismatch", "request-correlation-refused"],
@@ -144,15 +159,22 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
   ]) {
     const distinguishable = new Error("Loopback provider refused the smoke request");
     distinguishable.reason = coreAppFailureReason(new Error(message));
-    assert.ok(formatSmokeFailure(distinguishable, "core-app-provider").includes(`reason: ${reason}`));
+    assert.ok(
+      formatSmokeFailure(distinguishable, "core-app-provider").includes(`reason: ${reason}`),
+    );
   }
   const refusal = new Error("Loopback provider refused the smoke request", {
-    cause: new Error("Unexpected request in /Users/alice/private C:\\Users\\alice\\prompt.txt token abcdefghijklmnopqrstuvwxyz123456"),
+    cause: new Error(
+      "Unexpected request in /Users/alice/private C:\\Users\\alice\\prompt.txt token abcdefghijklmnopqrstuvwxyz123456",
+    ),
   });
   refusal.reason = coreAppFailureReason(refusal.cause);
   const diagnostic = formatSmokeFailure(refusal, "core-app-provider");
   assert.match(diagnostic, /reason: request-validation-refused/u);
-  assert.doesNotMatch(diagnostic, /Unexpected request|Users\\alice|private|prompt.txt|abcdefghijklmnopqrstuvwxyz/u);
+  assert.doesNotMatch(
+    diagnostic,
+    /Unexpected request|Users\\alice|private|prompt.txt|abcdefghijklmnopqrstuvwxyz/u,
+  );
   const report = sanitizedFailureEvidence(
     { scenario: "core-app", simulated: true, stage: "core-app-provider" },
     { error: refusal },
@@ -171,7 +193,11 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
   const oversizedContent = "PRIVATE_OVERSIZED_CONTENT".repeat(Math.ceil((1024 * 1024 + 1) / 25));
   for (const [body, reason, handlerStage] of [
     ["{", "fixture-handler-error", "body-parse"],
-    [JSON.stringify({ model: "unknown", messages: [] }), "request-validation-refused", "request-validation"],
+    [
+      JSON.stringify({ model: "unknown", messages: [] }),
+      "request-validation-refused",
+      "request-validation",
+    ],
     [oversizedContent, "request-size-refused", "request-read"],
   ]) {
     const provider = await startCoreAppProvider(["known"]);
@@ -182,17 +208,22 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
       body,
     });
     assert.equal(response.status, 400);
-    assert.throws(() => provider.verify(), (error) => {
-      const diagnostic = formatSmokeFailure(error, "core-app-provider");
-      assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));
-      assert.match(diagnostic, new RegExp(`reason: ${reason}`, "u"));
-      assert.ok(diagnostic.length <= 8192);
-      assert.equal(diagnostic.includes("PRIVATE_OVERSIZED_CONTENT"), false);
-      return true;
-    });
+    assert.throws(
+      () => provider.verify(),
+      (error) => {
+        const diagnostic = formatSmokeFailure(error, "core-app-provider");
+        assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));
+        assert.match(diagnostic, new RegExp(`reason: ${reason}`, "u"));
+        assert.ok(diagnostic.length <= 8192);
+        assert.equal(diagnostic.includes("PRIVATE_OVERSIZED_CONTENT"), false);
+        return true;
+      },
+    );
   }
 
-  const synthetic = new Error("PRIVATE_PROMPT /Users/alice/private/request.json token abcdefghijklmnopqrstuvwxyz123456");
+  const synthetic = new Error(
+    "PRIVATE_PROMPT /Users/alice/private/request.json token abcdefghijklmnopqrstuvwxyz123456",
+  );
   const refusal = new Error("Loopback provider refused the smoke request", { cause: synthetic });
   refusal.reason = "fixture-handler-error";
   refusal.handlerStage = "response-write";
@@ -210,10 +241,18 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
     ).errorHandlerStage,
     "response-write",
   );
-  for (const secret of ["PRIVATE_PROMPT", "Users/alice", "request.json", "abcdefghijklmnopqrstuvwxyz123456"])
+  for (const secret of [
+    "PRIVATE_PROMPT",
+    "Users/alice",
+    "request.json",
+    "abcdefghijklmnopqrstuvwxyz123456",
+  ])
     assert.equal(diagnostic.includes(secret), false, secret);
   refusal.handlerStage = "PRIVATE_PROMPT";
-  assert.doesNotMatch(formatSmokeFailure(refusal, "core-app-provider"), /handler stage: PRIVATE_PROMPT/u);
+  assert.doesNotMatch(
+    formatSmokeFailure(refusal, "core-app-provider"),
+    /handler stage: PRIVATE_PROMPT/u,
+  );
 });
 
 test("Smoke diagnostics redact unknown text and enforce a total output budget", () => {
@@ -221,12 +260,22 @@ test("Smoke diagnostics redact unknown text and enforce a total output budget", 
   error.code = "SMOKE_STALLED";
   error.reason = "request-validation-refused";
   error.smoke = {
-    stage: "core-app-delegate", elapsedMs: 1, inactiveMs: 1,
+    stage: "core-app-delegate",
+    elapsedMs: 1,
+    inactiveMs: 1,
     lastProgress: {
-      phase: "waiting-for-result", prompt: "PRIVATE_PROMPT", workspace: "wksp_PRIVATE",
-      pid: 123456, "session-123456": "metadata", a: "/tmp", b: "~/secret",
+      phase: "waiting-for-result",
+      prompt: "PRIVATE_PROMPT",
+      workspace: "wksp_PRIVATE",
+      pid: 123456,
+      "session-123456": "metadata",
+      a: "/tmp",
+      b: "~/secret",
     },
-    lastEvidence: { reason: "useful-evidence", nested: { cause: { message: "PRIVATE_PROMPT /tmp ~/secret" } } },
+    lastEvidence: {
+      reason: "useful-evidence",
+      nested: { cause: { message: "PRIVATE_PROMPT /tmp ~/secret" } },
+    },
     lastObservationError: "PRIVATE_PROMPT",
   };
   const diagnostic = formatSmokeFailure(error, "ignored");
@@ -237,9 +286,14 @@ test("Smoke diagnostics redact unknown text and enforce a total output budget", 
   assert.match(diagnostic, /phase.*waiting-for-result/u);
   assert.doesNotMatch(diagnostic, /123456|session-/u);
 
-  error.smoke.lastProgress = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [
-    `branch${i}`, Object.fromEntries(Array.from({ length: 30 }, (_, j) => [`field${j}`, "PRIVATE_PROMPT".repeat(50)])),
-  ]));
+  error.smoke.lastProgress = Object.fromEntries(
+    Array.from({ length: 100 }, (_, i) => [
+      `branch${i}`,
+      Object.fromEntries(
+        Array.from({ length: 30 }, (_, j) => [`field${j}`, "PRIVATE_PROMPT".repeat(50)]),
+      ),
+    ]),
+  );
   error.smoke.lastEvidence = error.smoke.lastProgress;
   const dense = formatSmokeFailure(error, "ignored");
   assert.ok(dense.length <= 8192);
@@ -274,7 +328,10 @@ test("Core Manager screen errors redact paths with spaces through the end of the
     assert.ok(line);
     assert.ok(line.startsWith("Error: ManagerError: failed for " + placeholder));
     for (const diagnostic of [line, indicators.message, indicators.surfacedLine]) {
-      assert.doesNotMatch(diagnostic, /Private User|private folder|file\.txt|private-path-suffix|following-private-text/u);
+      assert.doesNotMatch(
+        diagnostic,
+        /Private User|private folder|file\.txt|private-path-suffix|following-private-text/u,
+      );
       assert.ok(diagnostic.includes(placeholder));
     }
   }
@@ -364,29 +421,14 @@ test("Core Manager activation accepts the initial notification, not already-acti
   assert.deepEqual(initial.commandFeedback, ["manager-activated"]);
   assert.equal(initial.commandFeedback.includes("manager-activated"), true);
 
-  const alreadyActive = coreManagerScreenIndicators(
-    "Manager mode active · available tool: message_chief.",
-  );
+  const alreadyActive = coreManagerScreenIndicators("Manager mode is already active.");
   assert.deepEqual(alreadyActive.commandFeedback, ["manager-already-active"]);
   assert.equal(alreadyActive.commandFeedback.includes("manager-activated"), false);
 });
 
-test("Core Manager statusTools come only from the successful Pi active-tool probe", () => {
-  assert.deepEqual(
-    coreManagerStatusTools({
-      label: "manager-active",
-      tools: ["delegate_agent", "message_chief"],
-    }),
-    ["message_chief"],
-  );
-  assert.equal(coreManagerStatusTools(undefined), undefined);
-});
-
 test("Core Manager diagnostics retain only bounded indicator labels", () => {
   assert.deepEqual(
-    coreManagerScreenIndicators(
-      "Manager mode active · available tool: message_chief. HERDR_SOCKET_PATH is required",
-    ),
+    coreManagerScreenIndicators("Manager mode is already active. HERDR_SOCKET_PATH is required"),
     {
       commandFeedback: ["manager-already-active"],
       transitionError: {
@@ -504,10 +546,26 @@ test("RPC extension error extraction accepts only notify/error and sanitizes its
     },
   );
   for (const [path, placeholder, secrets] of [
-    ["~/Private User/private folder/file.txt", "<home-relative-path>", ["Private User", "file.txt"]],
-    ["~\\Private User\\private folder\\file.txt", "<home-relative-path>", ["Private User", "file.txt"]],
-    ["/private/Private User/private folder/file.txt", "<absolute-path>", ["Private User", "file.txt"]],
-    ["C:\\Users\\Private User\\private folder\\file.txt", "<absolute-path>", ["Private User", "file.txt"]],
+    [
+      "~/Private User/private folder/file.txt",
+      "<home-relative-path>",
+      ["Private User", "file.txt"],
+    ],
+    [
+      "~\\Private User\\private folder\\file.txt",
+      "<home-relative-path>",
+      ["Private User", "file.txt"],
+    ],
+    [
+      "/private/Private User/private folder/file.txt",
+      "<absolute-path>",
+      ["Private User", "file.txt"],
+    ],
+    [
+      "C:\\Users\\Private User\\private folder\\file.txt",
+      "<absolute-path>",
+      ["Private User", "file.txt"],
+    ],
   ]) {
     const privateSuffix = " private-suffix-after-path";
     const diagnostic = coreRpcExtensionError(

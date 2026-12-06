@@ -7,11 +7,11 @@ import {
   observeOrdinaryCoreSession,
   verifyOrdinaryCoreSession,
   coreWorkspace,
+  coreStartupProof,
   type OrdinaryCoreBinding,
 } from "./herdr-core.ts";
 import { coreTerminalOwner, coreManagedAdmission } from "./herdr-core-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
-import { registerCoreManagerCommands } from "./lead/commands.ts";
 import type {
   BuildSystemPromptOptions,
   ExtensionAPI,
@@ -304,7 +304,6 @@ const STAFF_TOOLS = [
   "read_staff_transcript",
   "message_staff",
 ] as const;
-const CORE_MANAGER_TOOLS = ["message_chief"] as const;
 const MANAGER_TOOLS = [
   "message_chief",
   ...PEER_TOOLS,
@@ -1518,6 +1517,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       (role === "manager" && !leadRuntime.managerLease)
     )
       return `## Herdsman role\nNo active Herdsman role is verified for this Pi session.`;
+    if (role === "manager" && coreLead)
+      return "## Manager role\nYou are the verified Manager for this Pi session. Project supervision tools are not available in Herdr Core.";
     if (role === "manager")
       return `${MANAGER_ROLE_CONTRACT}\n\n${leadRuntimes.supervisoryProfileBody(ctx, "manager")}`;
     const kind = leadRuntimes.sessionKindForPrompt(ctx);
@@ -1576,7 +1577,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     readManagerDescriptorStatus,
     sameManagerDescriptor,
     chiefTools: CHIEF_TOOLS,
-    managerTools: coreLead ? CORE_MANAGER_TOOLS : MANAGER_TOOLS,
+    managerTools: coreLead ? [] : MANAGER_TOOLS,
     invalidateLeadCoordinationState,
     enterChief,
     resetSupervisionSnapshot,
@@ -1792,7 +1793,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       currentManagerAllowedTools: (ctx: ExtensionContext) =>
         leadRuntimes.currentManagerAllowedTools(ctx),
       reconcileRoleTools: () => leadRuntimes.roleTransitions.reconcileRoleTools(),
-      managerTools: coreLead ? CORE_MANAGER_TOOLS : MANAGER_TOOLS,
+      managerTools: coreLead ? [] : MANAGER_TOOLS,
       isActiveManager: () => activeRole() === "manager" && !leadRuntime.roleSuspended,
       isActiveLead: () => activeRole() === "lead",
       prepareLeadSupervisorStateMessage: async (ctx: ExtensionContext) =>
@@ -2142,6 +2143,22 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         },
       });
     }
+    if (controllerScope.kind === "root" && (coreLead || process.env.HERDR_PANE_ID)) {
+      for (const role of ["manager", "chief"] as const) {
+        if (coreLead && role === "chief") continue;
+        const label = role === "manager" ? "Manager" : "Chief";
+        registerNoArgs(role, `Switch to ${label} or open overview`, (ctx) =>
+          leadCommandRuntime.runRoleCommand(role, "open", ctx),
+        );
+        if (!coreLead)
+          registerNoArgs(`${role}-refresh`, `Refresh active ${label} profile`, (ctx) =>
+            leadCommandRuntime.runRoleCommand(role, "refresh", ctx),
+          );
+        registerNoArgs(`${role}-leave`, `Leave ${label} mode`, (ctx) =>
+          leadCommandRuntime.runRoleCommand(role, "leave", ctx),
+        );
+      }
+    }
     if (controllerScope.kind === "root" && !coreLead) {
       const completeAssignedBranches = (prefix: string) => {
         const lease = leadRuntime.managerLease;
@@ -2157,18 +2174,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         }
       };
       if (process.env.HERDR_PANE_ID) {
-        for (const role of ["manager", "chief"] as const) {
-          const label = role === "manager" ? "Manager" : "Chief";
-          registerNoArgs(role, `Switch to ${label} or open overview`, (ctx) =>
-            leadCommandRuntime.runRoleCommand(role, "open", ctx),
-          );
-          registerNoArgs(`${role}-refresh`, `Refresh active ${label} profile`, (ctx) =>
-            leadCommandRuntime.runRoleCommand(role, "refresh", ctx),
-          );
-          registerNoArgs(`${role}-leave`, `Leave ${label} mode`, (ctx) =>
-            leadCommandRuntime.runRoleCommand(role, "leave", ctx),
-          );
-        }
         pi.registerCommand("manager-remove", {
           description: "Review pending removal requests or remove assigned worktree",
           getArgumentCompletions: completeAssignedBranches,
@@ -2764,11 +2769,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               throw new Error("Core Manager requires exact native session admission");
             return {
               backend: "core",
-              binding: {
-                server: coreBinding.server,
-                process: coreBinding.process,
-                session: coreBinding.session,
-              },
+              binding: coreStartupProof(coreBinding),
             };
           },
         },
@@ -2903,8 +2904,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       pi.on("session_shutdown", hierarchyShutdown.releasePendingAdmission);
       roleTransitions = leadRuntimes.roleTransitions;
       leadCommandRuntime = leadRuntimes.commandRuntime;
-      if (controllerScope.kind === "root" && coreLead)
-        registerCoreManagerCommands(pi, leadCommandRuntime);
       leadStatusRuntime = leadRuntimes.statusRuntime;
       projectRuntime = leadRuntimes.projectRuntime!;
       leadHerdRunRuntime = leadRuntimes.herdRunRuntime!;

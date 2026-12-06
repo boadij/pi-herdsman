@@ -1,9 +1,5 @@
 import { formatShutdownOutcome, type createHierarchyShutdown } from "./shutdown.ts";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
 import { formatRuntimeBuild, type RuntimeBuild } from "../compatibility.ts";
 import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
@@ -2190,7 +2186,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       try {
         if (action === "open" && host.roleActive(role)) {
           if (host.coreManager && role === "manager")
-            ctx.ui.notify("Manager mode active · available tool: message_chief.", "info");
+            ctx.ui.notify("Manager mode is already active.", "info");
           else await host.openSupervisionOverview(ctx);
           return;
         }
@@ -2231,28 +2227,4 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
   };
-}
-
-export function registerCoreManagerCommands(
-  pi: Pick<ExtensionAPI, "registerCommand">,
-  runtime: Pick<ReturnType<typeof createLeadCommandRuntime>, "runRoleCommand">,
-): void {
-  const registerNoArgs = (
-    name: string,
-    description: string,
-    action: (ctx: ExtensionCommandContext) => Promise<void>,
-  ) =>
-    pi.registerCommand(name, {
-      description,
-      handler: async (rawArgs, ctx) => {
-        if (rawArgs.trim()) ctx.ui.notify(`Usage: /${name}`, "error");
-        else await action(ctx);
-      },
-    });
-  registerNoArgs("manager", "Activate Manager or show native Manager status", (ctx) =>
-    runtime.runRoleCommand("manager", "open", ctx),
-  );
-  registerNoArgs("manager-leave", "Leave native Manager mode", (ctx) =>
-    runtime.runRoleCommand("manager", "leave", ctx),
-  );
 }

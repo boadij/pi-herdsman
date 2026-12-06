@@ -1,10 +1,11 @@
 import { deepEqual, equal, throws } from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -13,7 +14,7 @@ import {
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   acquireCoordinatorAdmission,
@@ -25,6 +26,7 @@ import {
   readLiveProcessLock,
   readProcessLockStatus,
 } from "./lock.ts";
+import { herdsmanTempRoot } from "./storage.ts";
 
 const metadataNames = [".DS_Store", "desktop.ini", "Thumbs.db", ".directory"];
 
@@ -123,9 +125,11 @@ test("Coordinator admission is profile/socket scoped, bounded, and verifies its 
   const lease = acquireCoordinatorAdmission(profile, socket);
   try {
     equal(coordinatorAdmissionClaimIsCurrent(lease.claim, profile, socket), true);
+    const legacyScope = JSON.stringify([realpathSync.native(profile), resolve(socket)]);
+    const legacyHash = createHash("sha256").update(legacyScope).digest("hex");
     equal(
       coordinatorAdmissionLockPath(profile, socket),
-      coordinatorAdmissionLockPath(profile, socket),
+      join(herdsmanTempRoot(), "locks", `coordinator-admission-${legacyHash}`),
     );
     equal(
       coordinatorAdmissionLockPath(profile, socket) ===
@@ -177,6 +181,7 @@ test("Coordinator admission namespaces verified Core identities independently of
   delete process.env.HERDR_SOCKET_PATH;
   try {
     const pathA = coordinatorAdmissionLockPath(profile, coreA);
+    equal(pathA === coordinatorAdmissionLockPath(profile, coreA.endpoint), false);
     throws(() => coordinatorAdmissionLockPath(profile), /HERDR_SOCKET_PATH is required/);
     equal(pathA === coordinatorAdmissionLockPath(profile, coreB), false);
     equal(pathA === coordinatorAdmissionLockPath(profile, endpointB), false);

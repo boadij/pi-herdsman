@@ -7172,10 +7172,9 @@ test("Manager auto-start suspends and invalidates Lead when identity cleanup rel
   }
 });
 
-test("Core /manager handler acquires and releases a real isolated Manager lease", async (t) => {
+test("Core Manager role commands acquire and release a real isolated Manager lease", async (t) => {
   const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
-  const { createLeadCommandRuntime, registerCoreManagerCommands } =
-    await import("./lead/commands.ts");
+  const { createLeadCommandRuntime } = await import("./lead/commands.ts");
   const root = mkdtempSync(join(tmpdir(), "core-manager-transition-"));
   const home = join(root, "home");
   mkdirSync(home, { mode: 0o700 });
@@ -7211,7 +7210,6 @@ test("Core /manager handler acquires and releases a real isolated Manager lease"
       created: Date.now(),
       pid: process.pid,
       birth: "core-process-birth",
-      argv: ["pi"],
       cwd: checkout,
     },
     session: { id: sessionId, path: sessionFile },
@@ -7328,14 +7326,9 @@ test("Core /manager handler acquires and releases a real isolated Manager lease"
       }
     },
   } as any);
-  const registered = new Map<string, any>();
-  registerCoreManagerCommands(
-    { registerCommand: (name: string, options: unknown) => registered.set(name, options) } as any,
-    commandRuntime,
-  );
   try {
     assert.equal(process.env.HERDR_SOCKET_PATH, undefined);
-    await registered.get("manager").handler("", ctx);
+    await commandRuntime.runRoleCommand("manager", "open", ctx);
     assert.ifError(underlyingError);
     assert.equal(transitions.activeManager(), true);
     assert.ok(notices.includes("Manager mode active."));
@@ -7351,7 +7344,7 @@ test("Core /manager handler acquires and releases a real isolated Manager lease"
     assert.equal(status?.descriptor.piSessionId, sessionId);
     assert.deepEqual(status?.descriptor.build, HERDSMAN_BUILD);
     assert.deepEqual(status?.descriptor.nativeIdentity, { backend: "core", binding });
-    await registered.get("manager-leave").handler("", ctx);
+    await commandRuntime.runRoleCommand("manager", "leave", ctx);
     assert.ifError(underlyingError);
     assert.equal(transitions.activeManager(), false);
     assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);

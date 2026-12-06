@@ -174,6 +174,7 @@ fn clean_pi(pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
         "PI_SUBAGENT_PARENT_SESSION",
         "PI_HERDSMAN_CORE_RESERVATION",
         "PI_HERDSMAN_CORE_PROFILE_PROOF",
+        "PI_HERDSMAN_CORE_CHECKOUT_PROOF",
         "PI_HERDSMAN_MAILBOX",
         "PI_HERDSMAN_RUN_ID",
         "PI_HERDSMAN_OWNER_SESSION_ID",

@@ -42,8 +42,7 @@ Pi 1.8.0 in documented RPC mode inside the private Core terminal. It verifies
 `get_commands` registers both extension commands and correlates the exact RPC
 session and native Core admission before invoking `/manager` once with `prompt`.
 Prompt acceptance is not activation: shared status must show the exact live
-descriptor, including Core/session/process binding, and the Manager status
-projection must expose only `message_chief`. The same exact session invokes
+descriptor, including Core/session/process binding. The same exact session invokes
 `/manager-leave` once, after which shared status must confirm release. This
 exercises RPC-mode extension command invocation, not TUI interaction; command/menu
 projection remains covered separately. Ambiguous runs retain the lane and do not

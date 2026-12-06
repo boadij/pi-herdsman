@@ -21,7 +21,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { CoreBinding } from "./herdr-core.ts";
+import type { CoreSessionProof } from "./herdr-core.ts";
 import {
   acquireProcessLock,
   coordinatorAdmissionClaimIsCurrent,
@@ -2224,7 +2224,7 @@ export type ManagerDescriptor =
       tabId: string;
       workspaceId: string;
     })
-  | (ManagerDescriptorBase & { nativeIdentity: { backend: "core"; binding: CoreBinding } });
+  | (ManagerDescriptorBase & { nativeIdentity: { backend: "core"; binding: CoreSessionProof } });
 export type ManagerIdentity =
   | (Pick<
       ManagerDescriptorBase,
@@ -2242,7 +2242,7 @@ export type ManagerIdentity =
     > & {
       build: RuntimeBuild;
       createdAt?: number;
-      nativeIdentity: { backend: "core"; binding: CoreBinding };
+      nativeIdentity: { backend: "core"; binding: CoreSessionProof };
     });
 
 export function isHerdrManagerDescriptor(
@@ -3060,7 +3060,8 @@ export function settleCoordinatorStartAttempt(
   return settleCoordinatorStartupRecord(runtime, expected);
 }
 
-function validCoreBinding(value: unknown): value is CoreBinding {
+// Existing argv-bearing records can still reserve authority; only the narrow proof may be written.
+function validCoreSessionProof(value: unknown, readExisting = false): value is CoreSessionProof {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const binding = value as Record<string, unknown>;
   if (Object.keys(binding).sort().join() !== "process,server,session") return false;
@@ -3081,15 +3082,17 @@ function validCoreBinding(value: unknown): value is CoreBinding {
     (server.pid as number) > 0 &&
     validNativeIdentity(server.birth) &&
     validNativeIdentity(server.peer) &&
-    Object.keys(process).sort().join() === "address,argv,birth,created,cwd,pid" &&
+    (Object.keys(process).sort().join() === "address,birth,created,cwd,pid" ||
+      (readExisting &&
+        Object.keys(process).sort().join() === "address,argv,birth,created,cwd,pid" &&
+        Array.isArray(process.argv) &&
+        process.argv.every((arg) => typeof arg === "string"))) &&
     validNativeIdentity(process.address) &&
     Number.isSafeInteger(process.created) &&
     (process.created as number) >= 0 &&
     Number.isSafeInteger(process.pid) &&
     (process.pid as number) > 0 &&
     validNativeIdentity(process.birth) &&
-    Array.isArray(process.argv) &&
-    process.argv.every((arg) => typeof arg === "string") &&
     typeof process.cwd === "string" &&
     isAbsolute(process.cwd) &&
     Object.keys(session).sort().join() === "id,path" &&
@@ -3134,9 +3137,9 @@ function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
         !Array.isArray(r.nativeIdentity) &&
         Object.keys(r.nativeIdentity).sort().join() === "backend,binding" &&
         (r.nativeIdentity as Record<string, unknown>).backend === "core" &&
-        validCoreBinding((r.nativeIdentity as Record<string, unknown>).binding) &&
-        (r.nativeIdentity as { binding: CoreBinding }).binding.session.id === r.piSessionId &&
-        (r.nativeIdentity as { binding: CoreBinding }).binding.session.path === r.piSessionFile
+        validCoreSessionProof((r.nativeIdentity as Record<string, unknown>).binding, true) &&
+        (r.nativeIdentity as { binding: CoreSessionProof }).binding.session.id === r.piSessionId &&
+        (r.nativeIdentity as { binding: CoreSessionProof }).binding.session.path === r.piSessionFile
       : validNativeIdentity(r.paneId) &&
         validNativeIdentity(r.tabId) &&
         validNativeIdentity(r.workspaceId)) &&
@@ -3337,7 +3340,7 @@ export function claimManagerLease(
       (typeof identity.piSessionFile !== "string" || !identity.piSessionFile)) ||
     ("nativeIdentity" in identity
       ? identity.nativeIdentity.backend !== "core" ||
-        !validCoreBinding(identity.nativeIdentity.binding) ||
+        !validCoreSessionProof(identity.nativeIdentity.binding) ||
         identity.nativeIdentity.binding.session.id !== identity.piSessionId ||
         identity.nativeIdentity.binding.session.path !== identity.piSessionFile
       : !validNativeIdentity(identity.paneId) ||

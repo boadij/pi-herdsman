@@ -41,7 +41,7 @@ export function coordinatorAdmissionLockPath(
 ): string {
   let runtimeKey: string;
   if (typeof runtime === "string" && runtime.trim() && !runtime.includes("\0")) {
-    runtimeKey = JSON.stringify(["herdr", resolve(runtime)]);
+    runtimeKey = resolve(runtime);
   } else if (runtime === undefined || typeof runtime === "string") {
     throw new Error("HERDR_SOCKET_PATH is required for Coordinator admission");
   } else if (
