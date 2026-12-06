@@ -15,6 +15,7 @@ import {
   type CoreBinding,
   type OrdinaryCoreBinding,
 } from "./herdr-core.ts";
+import type { RuntimeBuild } from "./compatibility.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import { COORDINATOR_LAUNCH_FLAG, coordinatorLaunchArgs } from "./coordinator-startup.ts";
@@ -193,26 +194,87 @@ export async function launchCoreCoordinator(
       throw new Error("Core Coordinator startup intent changed");
     if (claimed.phase === "failed") throw new Error(claimed.failure.message);
     if (claimed.phase !== "claimed" || !claimed.core?.execution) return false;
-    const { execution, ...claimedOwner } = claimed.core;
+    const { execution: _, ...claimedOwner } = claimed.core;
     if (!isDeepStrictEqual({ ...claimed, phase: "pending", core: claimedOwner }, intent))
       throw new Error("Core Coordinator claim does not match the dispatched intent");
-    verifyCoreStartup(child, execution);
-    const state = readLeadCoordinationState(runtime, intent.sessionId);
-    if (!matchesStartupAttestation(state, claimed, input.launch.build)) return false;
-    verifyCoreStartup(child, state?.startupAttestation?.coreExecution);
-    await verifyCoreLive(child, input.signal, owner);
-    if ("terminal" in owner)
-      await verifyOrdinaryCoreSession(owner as OrdinaryCoreBinding, ctx, true);
-    else await verifyCoreLive(owner, input.signal);
-    return input.withAuthority(() => {
-      if (
-        !isDeepStrictEqual(readLeadCoordinationState(runtime, intent.sessionId), state) ||
-        (input.verifyReady && !input.verifyReady(execution))
-      )
-        return false;
-      if (!settleCoordinatorStartupRecord(runtime, claimed))
-        throw new Error("Core Coordinator startup changed before settlement");
-      return true;
-    });
+    return settleCoreCoordinatorReady(
+      owner,
+      ctx,
+      runtime,
+      claimed,
+      {
+        ...input,
+        build: input.launch.build,
+        launchConfiguration:
+          "configuration" in input.launch ? input.launch.configuration : undefined,
+      },
+      child,
+    );
   };
+}
+
+type CoreReadyOptions = {
+  build: RuntimeBuild;
+  signal?: AbortSignal;
+  launchConfiguration?: string;
+  withAuthority<T>(operation: () => T): T;
+  verifyReady?(execution: ReturnType<typeof coreStartupProof>): boolean;
+};
+
+// Readiness only. The caller must hold admission and the role-specific authority
+// (including the repository guard for Managers). No absence path or redispatch.
+export async function settleCoreCoordinatorReady(
+  owner: CoreBinding,
+  ctx: ExtensionContext,
+  runtime: SupervisionRuntime,
+  claimed: Extract<CoordinatorStartAttempt, { phase: "claimed" }>,
+  input: CoreReadyOptions,
+  child?: CoreBinding,
+): Promise<boolean> {
+  input.signal?.throwIfAborted();
+  const execution = claimed.core?.execution;
+  if (!execution || (claimed.role !== "manager" && claimed.role !== "assigned-lead")) return false;
+  if (claimed.role === "manager" && !input.verifyReady)
+    throw new Error("Core Manager startup requires repository guard verification");
+  if (!isDeepStrictEqual(readCoordinatorStartAttempt(runtime, claimed.sessionId), claimed))
+    throw new Error("Core Coordinator startup changed before verification");
+  verifyCoreStartup(owner, claimed.core?.owner);
+  if (child) verifyCoreStartup(child, execution);
+  const state = readLeadCoordinationState(runtime, claimed.sessionId);
+  if (!matchesStartupAttestation(state, claimed, input.build)) return false;
+  if (!isDeepStrictEqual(state?.startupAttestation?.coreExecution, execution))
+    throw new Error("Core Coordinator readiness has mismatched execution proof");
+  if (
+    input.launchConfiguration !== undefined &&
+    state?.startupAttestation?.launchConfiguration !== input.launchConfiguration
+  )
+    return false;
+  if (child) await verifyCoreLive(child, input.signal, owner);
+  else if (
+    (await observeCoreAgent(
+      owner,
+      {
+        address: execution.process.address,
+        cwd: claimed.checkoutPath,
+        session: { id: claimed.sessionId, path: claimed.sessionFile },
+        coordinator: true,
+      },
+      execution,
+      input.signal,
+    )) !== "live"
+  )
+    return false;
+  if ("terminal" in owner) await verifyOrdinaryCoreSession(owner as OrdinaryCoreBinding, ctx, true);
+  else await verifyCoreLive(owner, input.signal);
+  return input.withAuthority(() => {
+    input.signal?.throwIfAborted();
+    if (
+      !isDeepStrictEqual(readLeadCoordinationState(runtime, claimed.sessionId), state) ||
+      (input.verifyReady && !input.verifyReady(execution))
+    )
+      return false;
+    if (!settleCoordinatorStartupRecord(runtime, claimed))
+      throw new Error("Core Coordinator startup changed before settlement");
+    return true;
+  });
 }

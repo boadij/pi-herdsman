@@ -116,6 +116,7 @@ const {
   detectTerminalEnvironment,
   launchCore,
   observeCoreAgent,
+  observeCoreAgentExecution,
   observeManagedCoreSession,
   ordinaryCoreSession,
   verifyCoreChild,
@@ -283,7 +284,7 @@ test(
               break;
             case "terminal.get":
               if (request.params.terminal === "t2") result = ownerTerminal;
-              else if (launched && request.params.terminal === launched.address) result = launched;
+              else if (request.params.terminal === "t3") result = launched ?? null;
               else {
                 assert.deepEqual(request.params, { terminal: "t1" });
                 result = terminal;
@@ -291,6 +292,7 @@ test(
               break;
             case "terminal.run":
               assert.deepEqual(methods, ["hello", "server.status", "terminal.get", "terminal.run"]);
+              assert.equal(request.params.keep, false);
               writes++;
               if (loseLaunchReply) {
                 socket.destroy();
@@ -298,7 +300,6 @@ test(
               }
               assert.equal(request.params.on, undefined);
               assert.equal(request.params.cwd, launchCwd);
-              assert.equal(request.params.keep, true);
               assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
               if (ordinaryLaunch) {
                 assert.ok(
@@ -352,6 +353,7 @@ test(
                 ...terminal,
                 address: "t3",
                 pid: ownerPid + 1,
+                keep: request.params.keep,
                 argv: request.params.argv,
                 cwd: request.params.cwd,
               };
@@ -836,7 +838,9 @@ test(
           observeCoreAgent(binding, observation, childProof),
           /generation mismatch/,
         );
+        assert.equal(await observeCoreAgentExecution(binding, observation, childProof), "unknown");
         launched!.created_ms--;
+        assert.equal(await observeCoreAgentExecution(binding, observation, childProof), "live");
         launched!.state = "finished";
         await assert.rejects(
           observeCoreAgent(binding, observation, childProof),
@@ -844,6 +848,32 @@ test(
         );
         launchedGone = true;
         assert.equal(await observeCoreAgent(binding, observation, childProof), "exited");
+        assert.equal(
+          await observeCoreAgentExecution(binding, observation, childProof),
+          "clean_exit",
+        );
+        Object.assign(launched!, { exit_code: null, signal: 9 });
+        for (const [keep, pid, gone, expected] of [
+          [false, childBinding.process.pid, false, "unknown"],
+          [true, childBinding.process.pid, true, "unknown"],
+          [undefined, childBinding.process.pid, true, "unknown"],
+          [false, childBinding.process.pid + 1, true, "unknown"],
+          [false, childBinding.process.pid, true, "lost"],
+        ] as const) {
+          Object.assign(launched!, { keep, pid });
+          launchedGone = gone;
+          assert.equal(await observeCoreAgentExecution(binding, observation, childProof), expected);
+        }
+        await assert.rejects(
+          observeCoreAgent(binding, observation, childProof),
+          /clean process exit unproven/,
+        );
+        await assert.rejects(
+          coreSettled(childBinding, undefined, binding),
+          /clean process exit unproven/,
+        );
+        launched = undefined;
+        assert.equal(await observeCoreAgentExecution(binding, observation, childProof), "unknown");
         loseLaunchReply = true;
         await assert.rejects(
           launch(),

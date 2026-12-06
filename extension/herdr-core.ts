@@ -810,7 +810,7 @@ export async function launchCore(
         name,
         no_parent: true,
         no_notify: true,
-        keep: true,
+        keep: false,
         rm: false,
         wait: false,
         // Optional App display hints, not a placement guarantee or identity claim.
@@ -881,6 +881,19 @@ export async function launchCore(
   }
 }
 
+async function boundCoreTerminal(
+  config: CoreLaunchConfig,
+  server: Server,
+  p: Omit<Process, "argv">,
+  signal?: AbortSignal,
+  argv?: string[],
+) {
+  const t = await terminal(config, server, p.address, signal);
+  sameTerminal(t, p.address, p.cwd, argv);
+  check(t.created_ms === p.created, "live process generation mismatch");
+  return t;
+}
+
 export async function verifyCoreLive(
   binding: CoreBinding,
   signal?: AbortSignal,
@@ -888,8 +901,7 @@ export async function verifyCoreLive(
 ): Promise<void> {
   const config = settings(owner);
   const p = binding.process;
-  const t = await terminal(config, binding.server, p.address, signal);
-  sameTerminal(t, p.address, p.cwd, p.argv);
+  const t = await boundCoreTerminal(config, binding.server, p, signal, p.argv);
   check(equal(liveProcess(t, config), p), "live process generation mismatch");
   sessionHeader(binding.session, p.cwd);
 }
@@ -949,9 +961,7 @@ export async function coreSettled(
 ): Promise<boolean> {
   const config = settings(owner);
   const p = binding.process;
-  const t = await terminal(config, binding.server, p.address, signal);
-  sameTerminal(t, p.address, p.cwd, p.argv);
-  check(t.created_ms === p.created, "settlement generation mismatch");
+  const t = await boundCoreTerminal(config, binding.server, p, signal, p.argv);
   if (t.state === "live") {
     check(equal(liveProcess(t, config), p), "settlement process changed");
     return false;
@@ -960,27 +970,68 @@ export async function coreSettled(
   return true;
 }
 
-function assertCleanCoreExit(t: any, p: Pick<Process, "pid" | "birth">): void {
-  check(
-    t.state === "finished" && t.exit_code === 0 && t.signal === null && t.reason === "exited",
-    "clean process exit unproven",
-  );
+type CoreExecutionObservation = "live" | "clean_exit" | "lost" | "unknown";
+
+function coreExitObservation(
+  t: any,
+  p: Pick<Process, "pid" | "birth">,
+): Exclude<CoreExecutionObservation, "live"> {
+  if (t.state !== "finished" || t.reason !== "exited") return "unknown";
+  const clean = t.exit_code === 0 && t.signal === null;
+  const abnormal =
+    (Number.isSafeInteger(t.exit_code) && t.exit_code > 0 && t.signal === null) ||
+    (t.exit_code === null && Number.isSafeInteger(t.signal) && t.signal > 0);
+  if (!clean && !(abnormal && t.pid === p.pid && t.keep === false)) return "unknown";
   const current = observeCoreProcess(p.pid, "instance");
-  check(
-    current.kind === "gone" ||
-      (current.kind === "present" && current.birth && current.birth !== p.birth),
-    "clean process exit unproven",
-  );
+  if (
+    current.kind !== "gone" &&
+    !(current.kind === "present" && current.birth && current.birth !== p.birth)
+  )
+    return "unknown";
+  return clean ? "clean_exit" : "lost";
+}
+
+function assertCleanCoreExit(t: any, p: Pick<Process, "pid" | "birth">): void {
+  check(coreExitObservation(t, p) === "clean_exit", "clean process exit unproven");
 }
 
 // Read-only descendant observation. The ready envelope contains the launch
 // generation, not a second copy of native argv. Never use this for control.
+type CoreAgentTarget = { address: string; cwd: string; session: Session; coordinator?: true };
+
 export async function observeCoreAgent(
   owner: CoreBinding,
-  target: { address: string; cwd: string; session: Session; coordinator?: true },
+  target: CoreAgentTarget,
   observed: unknown,
   signal?: AbortSignal,
 ): Promise<"live" | "exited"> {
+  const outcome = await exactCoreAgentObservation(owner, target, observed, signal);
+  if (outcome === "live") return "live";
+  check(outcome === "clean_exit", "clean process exit unproven");
+  return "exited";
+}
+
+// Native evidence only: loss is not settlement or authorization to reopen the session.
+export async function observeCoreAgentExecution(
+  owner: CoreBinding,
+  target: CoreAgentTarget,
+  observed: unknown,
+  signal?: AbortSignal,
+): Promise<CoreExecutionObservation> {
+  try {
+    return await exactCoreAgentObservation(owner, target, observed, signal);
+  } catch {
+    signal?.throwIfAborted();
+    return "unknown";
+  }
+}
+
+async function exactCoreAgentObservation(
+  owner: CoreBinding,
+  target: CoreAgentTarget,
+  observed: unknown,
+  signal?: AbortSignal,
+): Promise<CoreExecutionObservation> {
   const config = settings(owner);
   const { address, cwd, session } = target;
   const sessionDir = target.coordinator ? dirname(session.path) : config.sessionDir;
@@ -1000,9 +1051,7 @@ export async function observeCoreAgent(
       dirname(session.path) === sessionDir,
     "incompatible Agent observation proof",
   );
-  const t = await terminal(config, owner.server, address, signal);
-  sameTerminal(t, address, cwd);
-  check(t.created_ms === p.created, "Agent observation generation mismatch");
+  const t = await boundCoreTerminal(config, owner.server, p, signal);
   check(
     t.argv?.[0] === config.helper &&
       t.argv?.[1] === "clean-pi-agent" &&
@@ -1023,6 +1072,5 @@ export async function observeCoreAgent(
     verifyCoreStartup({ server: owner.server, process, session }, observed);
     return "live";
   }
-  assertCleanCoreExit(t, p);
-  return "exited";
+  return coreExitObservation(t, p);
 }

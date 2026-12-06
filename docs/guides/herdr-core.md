@@ -35,8 +35,15 @@ an exact, live, directly owned Agent; it does not capture terminal output.
 whose ownership and persisted Pi identity agree. It is not a process-wide or
 provider billing total; unavailable owned session records make coverage incomplete.
 
-Core tracks herd runs locally and verifies natural Agent exit before result
-delivery. Settlement evidence is retained.
+Core tracks herd runs locally and requires verified clean Agent exit before
+result delivery. Managed launches set `keep: false` and retain terminal evidence;
+ordinary user-created terminals keep their own settings.
+
+| Observation on Core 0.1.23                                                                                                                                    | What it establishes                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A managed Agent kept the same terminal generation and Pi process after its owner quit, then saved its result and exited cleanly.                              | The Agent can finish independently. This does not deliver a result to the departed owner.                                                                                                                                                |
+| Both a clean exit and a signal termination reported `exited`.                                                                                                 | The reason alone is not proof of success; check the exit code, signal, and native process generation. An exact abnormal exit with the original process absent and `keep: false` is loss, not settlement.                                 |
+| A planned restart preserved running Pi processes but replaced the server generation. A stop/start restored a kept fixture at the same address as a new shell. | Neither the Core ID nor the terminal address proves execution identity. A missing terminal, RPC failure, or changed server pin leaves the old execution unverified. A kept terminal is not proof that automatic restoration is disabled. |
 
 From a verified ordinary Core Lead in a repository's primary Git checkout,
 use `/manager` to activate Manager mode and `/manager-leave` to leave it.
@@ -46,7 +53,9 @@ The Manager's project tools are limited to:
 - `delegate_work` for a fresh assignment. It creates a linked Git worktree
   and records the assignment before starting its Managed Lead. If startup
   cannot be verified, Core retains the worktree and startup evidence and
-  blocks redispatch.
+  blocks redispatch. A request for that same branch can confirm retained
+  readiness under the original verified Manager authority. It does not
+  launch a Lead or send the assignment again.
 - `list_staff` for read-only assignment status. It reports an assigned Lead
   as active only when its native identity is verified; otherwise it reports
   unknown.
@@ -66,7 +75,10 @@ Core does not expose Chief workspace placement, ordinary Lead startup from
 Chief, Coordinator recovery, peer coordination, live Agent controls, forced
 termination, or destructive worktree or terminal cleanup. An unverified
 Manager launch retains its reservation and blocks another Chief launch for
-that repository.
+that repository. A start request for that checkout can return “already running”
+if the original Chief authority verifies the claimed startup, live Manager,
+and exact repository reservation. Pending, failed, and unverifiable attempts
+stay reserved. This does not reopen a Pi session.
 
 Core execution does not require the App, but keep the owning Pi session active
 until its Agents settle. Exiting that session can leave Agents unresolved:

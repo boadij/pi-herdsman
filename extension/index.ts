@@ -25,6 +25,7 @@ import {
   coreTerminalOwner,
   coreManagedAdmission,
   launchCoreCoordinator,
+  settleCoreCoordinatorReady,
 } from "./herdr-core-execution.ts";
 import { createHierarchyShutdown } from "./lead/shutdown.ts";
 import type {
@@ -3169,6 +3170,19 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                     signal,
                   )) === "live"
                 );
+              },
+              settleCoreAssignedLead(ctx, runtime, claimed, input) {
+                if (!coreBinding || !assertCoreActivation)
+                  throw new Error("Core Manager has no verified native execution");
+                const assertActivation = assertCoreActivation;
+                return settleCoreCoordinatorReady(coreBinding, ctx, runtime, claimed, {
+                  ...input,
+                  withAuthority: (operation) =>
+                    input.withAuthority(() => {
+                      assertActivation();
+                      return operation();
+                    }),
+                });
               },
               launchCoreAssignedLead: (
                 ...args: Parameters<typeof launchCoreCoordinator> extends [any, ...infer Rest]

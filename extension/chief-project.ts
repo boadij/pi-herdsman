@@ -59,7 +59,7 @@ import {
   startHerdrManagerInPane,
   type HerdrManagerPaneSelection,
 } from "./herdr.ts";
-import { launchCoreCoordinator } from "./herdr-core-execution.ts";
+import { launchCoreCoordinator, settleCoreCoordinatorReady } from "./herdr-core-execution.ts";
 import { coreStartupProof, type OrdinaryCoreBinding } from "./herdr-core.ts";
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import { ensureManagerGitRepository } from "./manager-git.ts";
@@ -142,6 +142,7 @@ type LaunchGuard = {
 function matchesManagerGuard(attempt: CoordinatorStartAttempt, guard: LaunchGuard): boolean {
   return (
     attempt.role === "manager" &&
+    !!attempt.core === !!guard.core &&
     attempt.launchId === guard.launchId &&
     attempt.sessionId === guard.session.id &&
     sameObservedSessionPath(attempt.sessionFile, guard.session.path) &&
@@ -880,10 +881,61 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       let launchMayHaveStarted = false;
       try {
         const guardPath = `${managerDescriptorPath(canonicalRepoKey)}.unsettled`;
+        const withCoreAuthority = <T>(leaseId: string, perform: () => T) => {
+          verifyAdmission();
+          if (!host.assertCoreActivation || host.chiefLeaseId?.() !== leaseId)
+            throw new Error("Core Chief lease changed");
+          host.assertCoreActivation();
+          return perform();
+        };
+        const coreManagerReady = (
+          guard: LaunchGuard,
+          execution: ReturnType<typeof coreStartupProof>,
+        ) => {
+          const status = readManagerDescriptorStatus(runtime, canonicalRepoKey);
+          const descriptor = status?.descriptor;
+          const recovery = readManagerRecoveryReference(runtime, canonicalRepoKey);
+          return (
+            isDeepStrictEqual(readLaunchGuard(guardPath), guard) &&
+            !!status?.live &&
+            !!descriptor?.nativeIdentity &&
+            descriptor.claim.pid === execution.process.pid &&
+            isDeepStrictEqual(descriptor.nativeIdentity.binding, execution) &&
+            !!recovery &&
+            matchesSession(recovery, guard.session) &&
+            readSavedRole(guard.session, repositoryPath) === "manager"
+          );
+        };
         await host.assertChief(ctx);
         try {
           const guard = readLaunchGuard(guardPath);
           if (guard) {
+            if (core && guard.core && guard.chiefRoot === runtime.root) {
+              const prior = readCoordinatorStartupRecord(runtime, guard.session.id);
+              if (
+                prior?.version === 2 &&
+                prior.phase === "claimed" &&
+                prior.core &&
+                matchesManagerGuardRecord(prior, guard, repository) &&
+                host.chiefLeaseId?.() === prior.core.leaseId &&
+                (definitionName === undefined || definitionName === prior.definition)
+              ) {
+                await verifyPrimaryWorkspace();
+                const leaseId = prior.core.leaseId;
+                if (
+                  await settleCoreCoordinatorReady(core, ctx, runtime, prior, {
+                    build: host.build,
+                    launchConfiguration: guard.launchConfiguration,
+                    signal,
+                    withAuthority: (perform) => withCoreAuthority(leaseId, perform),
+                    verifyReady: (execution) => coreManagerReady(guard, execution),
+                  })
+                ) {
+                  clearLaunchGuard(guardPath);
+                  return { status: "already_running", repository: repositoryPath };
+                }
+              }
+            }
             if (guard.core || core)
               return partial(
                 repositoryPath,
@@ -1140,11 +1192,14 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           const leaseId = host.chiefLeaseId?.();
           if (!leaseId || !host.assertCoreActivation)
             throw new Error("Core Chief authority is unavailable");
-          const withAuthority = <T>(perform: () => T) => {
-            verifyAdmission();
-            host.assertCoreActivation!();
-            if (host.chiefLeaseId?.() !== leaseId) throw new Error("Core Chief lease changed");
-            return perform();
+          const guard: LaunchGuard = {
+            version: 1,
+            chiefRoot: runtime.root,
+            action: "start",
+            session: target,
+            core: true,
+            launchId,
+            launchConfiguration,
           };
           stage = "launch";
           try {
@@ -1170,7 +1225,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
                 extensionPath: host.extensionPath,
                 agentArgs: launchArgs,
                 signal,
-                withAuthority,
+                withAuthority: (perform) => withCoreAuthority(leaseId, perform),
                 launch: { launchId, build: host.build, configuration: launchConfiguration },
                 beforeDispatch() {
                   if (
@@ -1179,31 +1234,11 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
                     readLaunchGuard(guardPath)
                   )
                     throw new Error("Manager authority or startup evidence appeared before launch");
-                  writeLaunchGuard(guardPath, {
-                    version: 1,
-                    chiefRoot: runtime.root,
-                    action: "start",
-                    session: target,
-                    core: true,
-                    launchId,
-                  });
+                  writeLaunchGuard(guardPath, guard);
                   launchMayHaveStarted = true;
                   syncLaunchGuardDirectory(guardPath);
                 },
-                verifyReady(execution) {
-                  const status = readManagerDescriptorStatus(runtime, canonicalRepoKey);
-                  const descriptor = status?.descriptor;
-                  const recovery = readManagerRecoveryReference(runtime, canonicalRepoKey);
-                  return (
-                    !!status?.live &&
-                    !!descriptor?.nativeIdentity &&
-                    descriptor.claim.pid === execution.process.pid &&
-                    isDeepStrictEqual(descriptor.nativeIdentity.binding, execution) &&
-                    !!recovery &&
-                    matchesSession(recovery, target) &&
-                    readSavedRole(target, repositoryPath) === "manager"
-                  );
-                },
+                verifyReady: (execution) => coreManagerReady(guard, execution),
               },
             );
             stage = "readiness";

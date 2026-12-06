@@ -3184,12 +3184,23 @@ test(
         undefined,
         ctx,
       );
+    const assertDuplicateRefused = async (expectedDispatches: number) => {
+      const assignment = readProjectAssignment(runtime, repoKey, branch)!;
+      assert.ok(assignment);
+      const startup = readCoordinatorStartAttempt(runtime, assignment.id);
+      await assert.rejects(start, {
+        message:
+          "Core assignment already exists; startup or handoff was not reconciled. No Lead was launched.",
+      });
+      assert.equal(dispatches, expectedDispatches);
+      assert.deepEqual(readProjectAssignment(runtime, repoKey, branch), assignment);
+      assert.deepEqual(readCoordinatorStartAttempt(runtime, assignment.id), startup);
+    };
     const output = await start();
     assert.equal(output.details.status, "ready");
     assert.equal(output.details.checkout, checkoutPath);
     assert.equal(handedOff, true);
-    await assert.rejects(start, /Work already exists/);
-    assert.equal(dispatches, 1);
+    await assertDuplicateRefused(1);
     const status = () =>
       project.executeStaff("status", { action: "list" }, undefined, undefined, ctx);
     assert.equal((await status()).details.work[0].status, "active");
@@ -3219,8 +3230,7 @@ test(
     assert.equal(git(["branch", "--show-current"], assigned.checkoutPath).stdout.trim(), branch);
     assert.equal(readCoordinatorStartAttempt(runtime, assigned.id), undefined);
     assert.equal(handedOff, false);
-    await assert.rejects(start, /Work already exists/);
-    assert.equal(dispatches, 2);
+    await assertDuplicateRefused(2);
     branch = "project/ambiguous";
     loseReply = true;
     await assert.rejects(start, /checkout retained.*lost native launch response/);
@@ -3228,7 +3238,6 @@ test(
     assert.equal(readCoordinatorStartAttempt(runtime, retained.id)?.phase, "pending");
     assert.equal(git(["branch", "--show-current"], retained.checkoutPath).stdout.trim(), branch);
     assert.equal(handedOff, false);
-    await assert.rejects(start, /Work already exists/);
-    assert.equal(dispatches, 3);
+    await assertDuplicateRefused(3);
   },
 );

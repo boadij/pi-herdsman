@@ -1256,7 +1256,8 @@ test("startup hands one held assignment-lock claim through task publication", as
 });
 
 test("Core Coordinator dispatch accepts an early exact claim, but retains an ambiguous launch", async (t) => {
-  const { launchCoreCoordinator } = await import("./herdr-core-execution.ts");
+  const { launchCoreCoordinator, settleCoreCoordinatorReady } =
+    await import("./herdr-core-execution.ts");
   const storage = await import("./supervision.ts");
   for (const outcome of ["exact", "response-first", "wrong-child", "lost-response"] as const) {
     await t.test(outcome, async (t) => {
@@ -1273,6 +1274,7 @@ test("Core Coordinator dispatch accepts an early exact claim, but retains an amb
       const admission = realLock.acquireCoordinatorAdmission(undefined, native);
       t.after(() => {
         coordinatorLaunch = undefined;
+        nativeStatus = undefined;
         admission.release();
         support.realFs.rmSync(runtime.root, { recursive: true, force: true });
       });
@@ -1409,10 +1411,213 @@ test("Core Coordinator dispatch accepts an early exact claim, but retains an amb
           "claimed",
         );
         await assert.rejects(start, /already exists/);
+        const retained = storage.readCoordinatorStartAttempt(runtime, attempt.sessionId);
+        assert.ok(retained?.phase === "claimed");
+        let authorized = false;
+        const reconcile = () =>
+          settleCoreCoordinatorReady(owner, support.fakeContext(), runtime, retained, {
+            build: support.HERDSMAN_BUILD,
+            withAuthority(perform) {
+              if (!authorized) throw new Error("authority changed");
+              return perform();
+            },
+          });
+        if (outcome === "wrong-child") {
+          await assert.rejects(reconcile, /mismatched execution proof/);
+        } else {
+          await assert.rejects(reconcile, /native status unavailable/);
+          nativeStatus = new Map([["t2", "exited"]]);
+          assert.equal(await reconcile(), false);
+          nativeStatus = new Map([["t2", "live"]]);
+          await assert.rejects(reconcile, /authority changed/);
+        }
+        assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, attempt.sessionId), retained);
+        if (outcome === "lost-response") {
+          authorized = true;
+          assert.equal(await reconcile(), true);
+          assert.equal(storage.readCoordinatorStartAttempt(runtime, attempt.sessionId), undefined);
+          await assert.rejects(reconcile, /changed before verification/);
+        }
       }
       assert.equal(dispatches, 1);
     });
   }
+});
+
+test("Chief reconciles only the ready Core Manager named by the repository guard", async (t) => {
+  setCoreEnvironment(t);
+  const storage = await import("./supervision.ts");
+  const { createChiefProjectRuntime } = await import("./chief-project.ts");
+  const fs = support.realFs;
+  const checkout = fs.realpathSync.native(fs.mkdtempSync(join(support.testTmpRoot, "core-guard-")));
+  const common = join(checkout, ".git");
+  fs.mkdirSync(common);
+  const server = {
+    endpoint: process.env.HC_TERMINAL_SOCKET!,
+    id: coreId,
+    socket: "core-socket",
+    pid: 1,
+    birth: "core-birth",
+    peer: "1:1",
+  };
+  const native = { backend: "core" as const, endpoint: server.endpoint, serverId: server.id };
+  const runtime = storage.supervisionRuntime(native);
+  const owner: import("./herdr-core.ts").OrdinaryCoreBinding = {
+    server,
+    session: { id: "chief-session", path: join(checkout, "chief.jsonl") },
+    process: {
+      argv: [],
+      address: "t1",
+      birth: "chief",
+      pid: process.pid,
+      created: 1,
+      cwd: checkout,
+    },
+    terminal: { tty: 42, launchPid: process.pid, launchBirth: "chief" },
+    installed: {
+      core: "/core",
+      pi: "/pi",
+      profile: "/profile",
+      proof: "profile",
+      checkout: "repo",
+    },
+  };
+  coordinatorLaunch = async () => assert.fail("retained guard must never redispatch");
+  let chiefLease = "chief-lease";
+  const sessionId = "401a186b-1e71-4b6a-9c2a-a05e98c17122";
+  const sessionFile = join(checkout, "manager.jsonl");
+  const launchId = "896c26c9-c381-47a5-b76e-3c11d0cb6c64";
+  const configuration = "a".repeat(64);
+  fs.writeFileSync(
+    sessionFile,
+    [
+      { type: "session", version: 3, id: sessionId, cwd: checkout },
+      {
+        type: "custom",
+        id: "role",
+        parentId: null,
+        customType: "pi-herdsman-role",
+        data: { sessionId, role: "manager", leadTools: [] },
+      },
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n") + "\n",
+  );
+  const execution = realCore.coreStartupProof({
+    server,
+    session: { id: sessionId, path: sessionFile },
+    process: { ...owner.process, address: "t2", created: 2, birth: "child" },
+  });
+  const lease = storage.claimManagerLease(
+    {
+      build: support.HERDSMAN_BUILD,
+      canonicalRepoKey: common,
+      repoKey: common,
+      piSessionId: sessionId,
+      piSessionFile: sessionFile,
+      nativeIdentity: { backend: "core", binding: execution },
+    },
+    runtime,
+  );
+  t.after(() => {
+    coordinatorLaunch = undefined;
+    nativeStatus = undefined;
+    lease.release();
+  });
+  storage.writeManagerRecoveryReference(runtime, {
+    version: 1,
+    canonicalRepoKey: common,
+    piSessionId: sessionId,
+    piSessionFile: sessionFile,
+  });
+  const admission = realLock.acquireCoordinatorAdmission(undefined, native);
+  const pending = {
+    version: 2,
+    role: "manager",
+    phase: "pending",
+    launchId,
+    sessionId,
+    sessionFile,
+    canonicalRepoKey: common,
+    checkoutPath: checkout,
+    definition: "manager",
+    createdAt: Date.now(),
+    core: { owner: realCore.coreStartupProof(owner), leaseId: chiefLease },
+    admission: admission.claim,
+  } as const;
+  try {
+    storage.writeCoordinatorStartAttempt(runtime, pending);
+    storage.claimCoordinatorStartAttempt(runtime, pending, execution);
+  } finally {
+    admission.release();
+  }
+  const guard = storage.managerDescriptorPath(common) + ".unsettled";
+  fs.writeFileSync(
+    guard,
+    JSON.stringify({
+      version: 1,
+      chiefRoot: runtime.root,
+      action: "start",
+      core: true,
+      session: execution.session,
+      launchId,
+      launchConfiguration: configuration,
+    }),
+    { mode: 0o600 },
+  );
+  const { pi } = support.fakePi({
+    exec: async (command, args) => {
+      assert.equal(command, "git");
+      return {
+        code: 0,
+        stdout: args.includes("--show-toplevel") ? checkout : common,
+        stderr: "",
+        killed: false,
+      };
+    },
+  });
+  const chief = createChiefProjectRuntime(pi as never, {
+    runtime: () => runtime,
+    build: support.HERDSMAN_BUILD,
+    extensionPath: "/not-needed",
+    assertChief: async () => {},
+    remoteIdentity: async () => assert.fail("unexpected legacy discovery"),
+    coreOwner: () => owner,
+    assertCoreActivation: () => {},
+    chiefLeaseId: () => chiefLease,
+  });
+  const reconcile = () =>
+    chief.startCoordinator({ role: "manager", checkout }, support.fakeContext());
+  const retained = storage.readCoordinatorStartAttempt(runtime, sessionId);
+  assert.equal((await reconcile()).status, "partial_failure");
+  assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, sessionId), retained);
+  assert.ok(fs.existsSync(guard));
+  const instanceId = "344c208c-11c3-401b-9ec8-8a8ffae1c9a0";
+  storage.writeLeadCoordinationState(runtime, {
+    version: 1,
+    role: "manager",
+    instanceId,
+    piSessionId: sessionId,
+    updatedAt: Date.now(),
+    build: support.HERDSMAN_BUILD,
+    startupAttestation: {
+      kind: "model_restore",
+      assignmentId: sessionId,
+      generation: instanceId,
+      result: "verified",
+      launchId,
+      launchConfiguration: configuration,
+      coreExecution: execution,
+    },
+  });
+  nativeStatus = new Map([["t2", "live"]]);
+  chiefLease = "different-chief";
+  assert.equal((await reconcile()).status, "partial_failure");
+  assert.ok(fs.existsSync(guard));
+  chiefLease = pending.core.leaseId;
+  assert.deepEqual(await reconcile(), { status: "already_running", repository: checkout });
+  assert.equal(storage.readCoordinatorStartAttempt(runtime, sessionId), undefined);
+  assert.equal(fs.existsSync(guard), false);
 });
 
 test("Core Assigned Lead publishes readiness and guards Agent assignment without legacy placement", async (t) => {

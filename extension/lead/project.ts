@@ -65,6 +65,7 @@ import {
   canonicalCwd,
   localRepositoryScope,
   gitManagerRepositoryScope,
+  gitRepositoryScope,
   herdrAgentAlias,
   verifiedHerdrAgent,
   matchesExpectedSession,
@@ -188,6 +189,13 @@ export type LeadProjectHost = {
   sameManagerDescriptor(left: ManagerDescriptor, right: ManagerDescriptor): boolean;
   worktreeGroupScope: typeof import("../herdr.ts").worktreeGroupScope;
   observeCoreAssignedLead?(assignment: ProjectAssignment, signal?: AbortSignal): Promise<boolean>;
+  settleCoreAssignedLead?: (
+    ...args: Parameters<
+      typeof import("../herdr-core-execution.ts").settleCoreCoordinatorReady
+    > extends [any, ...infer Rest]
+      ? Rest
+      : never
+  ) => Promise<boolean>;
   launchCoreAssignedLead?: (
     ...args: Parameters<typeof import("../herdr-core-execution.ts").launchCoreCoordinator> extends [
       any,
@@ -3284,8 +3292,99 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       : existing;
     if (currentAssignment && currentAssignment.repoKey !== manager.repoKey)
       throw new Error("Project assignment belongs to another repository");
-    if (operation.action === "delegate" && currentAssignment)
+    const assertAssignedGitCheckout = async (checkout: string) => {
+      const [common, branchResult] = await Promise.all([
+        pi.exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+          cwd: checkout,
+          signal,
+          timeout: 10_000,
+        }),
+        pi.exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+          cwd: checkout,
+          signal,
+          timeout: 10_000,
+        }),
+      ]);
+      if (
+        common.code !== 0 ||
+        common.killed ||
+        common.stderr?.trim() ||
+        branchResult.code !== 0 ||
+        branchResult.killed ||
+        branchResult.stderr?.trim() ||
+        !isAbsolute(String(common.stdout ?? "").trim()) ||
+        !sameDirectory(String(common.stdout).trim(), manager.repoKey) ||
+        String(branchResult.stdout ?? "").trim() !== branch
+      )
+        throw new Error("Herdr checkout does not match the assigned repository and branch");
+    };
+    const withCoreAssignmentAuthority = <T>(assignment: ProjectAssignment, perform: () => T) =>
+      withProjectAssignmentAuthority(() => {
+        signal?.throwIfAborted();
+        if (!coordinatorAdmissionClaimIsCurrent(admissionClaim, undefined, native))
+          throw new Error("Coordinator admission changed");
+        verifyManagerAuthority("Core Coordinator dispatch, settlement or handoff");
+        if (!isDeepStrictEqual(readProjectAssignment(runtime, manager.repoKey, branch), assignment))
+          throw new Error(
+            "Project assignment changed before Core Coordinator settlement or handoff",
+          );
+        return perform();
+      });
+    if (operation.action === "delegate" && currentAssignment) {
+      if (core) {
+        const assignment = currentAssignment;
+        const retained = readCoordinatorStartupRecord(runtime, assignment.id);
+        if (
+          host.settleCoreAssignedLead &&
+          retained?.version === 2 &&
+          retained.phase === "claimed" &&
+          retained.role === "assigned-lead" &&
+          retained.core?.leaseId === manager.leaseId &&
+          retained.canonicalRepoKey === manager.canonicalRepoKey &&
+          retained.assignmentRepoKey === assignment.repoKey &&
+          retained.branch === assignment.branch &&
+          retained.checkoutPath === assignment.checkoutPath &&
+          retained.sessionFile === assignment.piSessionFile &&
+          retained.definition === (assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME) &&
+          (operation.definition === undefined || operation.definition === retained.definition)
+        ) {
+          const scope = await gitRepositoryScope(pi, retained.checkoutPath, signal);
+          if (
+            scope.isPrimary ||
+            scope.checkoutPath !== retained.checkoutPath ||
+            scope.canonicalRepoKey !== manager.canonicalRepoKey
+          )
+            throw new Error("Retained Lead checkout is not the exact linked Git checkout");
+          await assertAssignedGitCheckout(retained.checkoutPath);
+          const ready = await host.settleCoreAssignedLead(ctx, runtime, retained, {
+            build: HERDSMAN_BUILD,
+            signal,
+            withAuthority: (perform) => withCoreAssignmentAuthority(assignment, perform),
+          });
+          if (ready)
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: "Retained Lead startup verified. Assignment handoff is unconfirmed; no task was sent and no Lead was launched.",
+                },
+              ],
+              details: {
+                ok: false,
+                action: "delegate",
+                session: assignment.id,
+                branch,
+                checkout: retained.checkoutPath,
+                status: "handoff_incomplete",
+              },
+            };
+        }
+        throw new Error(
+          "Core assignment already exists; startup or handoff was not reconciled. No Lead was launched.",
+        );
+      }
       throw new Error(`Work already exists on ${branch}; resume it with resume_work.`);
+    }
     if (operation.action === "resume" && !currentAssignment)
       throw new Error(
         `No existing work was found on ${branch}; start it with delegate_work and a task.`,
@@ -4025,32 +4124,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       }
       if (!cwd || (!core && (!workspaceId || !initialPaneId || !initialTabId)))
         throw new Error("Integration did not return exact worktree identities");
-      const assertAssignedGitCheckout = async (checkout: string) => {
-        const [common, branchResult] = await Promise.all([
-          pi.exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-            cwd: checkout,
-            signal,
-            timeout: 10_000,
-          }),
-          pi.exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
-            cwd: checkout,
-            signal,
-            timeout: 10_000,
-          }),
-        ]);
-        if (
-          common.code !== 0 ||
-          common.killed ||
-          common.stderr?.trim() ||
-          branchResult.code !== 0 ||
-          branchResult.killed ||
-          branchResult.stderr?.trim() ||
-          !isAbsolute(String(common.stdout ?? "").trim()) ||
-          !sameDirectory(String(common.stdout).trim(), manager.repoKey) ||
-          String(branchResult.stdout ?? "").trim() !== assignment.branch
-        )
-          throw new Error("Herdr checkout does not match the assigned repository and branch");
-      };
       if (operation.action === "delegate") {
         await assertAssignedGitCheckout(cwd);
         if (
@@ -4179,20 +4252,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         const launchId = randomUUID();
         await assertAssignedGitCheckout(cwd);
         const withAuthority = <T>(perform: () => T) =>
-          withProjectAssignmentAuthority(() => {
-            signal?.throwIfAborted();
-            verifyManagerAuthority("Core Coordinator dispatch, settlement or handoff");
-            if (
-              !isDeepStrictEqual(
-                readProjectAssignment(runtime, manager.repoKey, branch),
-                assignment,
-              )
-            )
-              throw new Error(
-                "Project assignment changed before Core Coordinator dispatch, settlement or handoff",
-              );
-            return perform();
-          });
+          withCoreAssignmentAuthority(assignment, perform);
         coreStartupUnsettled = true;
         const ready = await host.launchCoreAssignedLead!(
           ctx,
