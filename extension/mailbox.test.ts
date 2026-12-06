@@ -61,6 +61,7 @@ import {
   type ResultRecord,
 } from "./mailbox.ts";
 import { chooseLabel } from "./core.ts";
+import { herdsmanDataRoot } from "./storage.ts";
 import { acquireProcessLock } from "./lock.ts";
 
 function assertPosixMode(path: string, expected: number): void {
@@ -1579,6 +1580,11 @@ test("bootstrap sidecar round-trips atomically, rejects duplicates, and resets",
 
 test("mailbox records are fsynced before and after their rename is published", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "herdsman-mailbox-fsync-"));
+  // Warm the per-process directory sync so only the steady-state sequence is observed.
+  writeOwnerMessage(directory, {
+    ...ownerNotice(),
+    messageId: "77777777-7777-4777-8777-777777777777",
+  });
   const events: string[] = [];
   const fdPaths = new Map<number, string>();
   const originalOpen = fs.openSync;
@@ -1709,5 +1715,63 @@ test("a directory fsync failure after the rename leaves a complete record and a 
     t.mock.restoreAll();
     syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("agent mailbox startup persists the whole new directory chain before any record", (t) => {
+  const mailbox = agentMailboxPath("w-durable", `startup-${randomUUID()}`);
+  const mailboxRoot = dirname(mailbox);
+  const dataRoot = herdsmanDataRoot();
+  const { fdPaths, synced } = fsyncRecorder(t);
+  const originalFsync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    synced.push(fdPaths.get(fd) ?? "");
+    originalFsync(fd);
+  });
+  syncBuiltinESMExports();
+  let release: (() => void) | undefined;
+  try {
+    release = claimAgentMailbox(mailbox);
+    if (process.platform !== "win32")
+      for (const directory of [mailboxRoot, dirname(mailboxRoot), dataRoot, dirname(dataRoot)])
+        assert.ok(synced.includes(directory), `startup must sync ${directory}`);
+    synced.length = 0;
+    writeAgentState(mailbox, state);
+    // Steady state: only the temporary file and the mailbox directory itself.
+    assert.equal(synced.length, process.platform === "win32" ? 1 : 2);
+  } finally {
+    release?.();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(mailbox, { recursive: true, force: true });
+  }
+});
+
+test("a failed parent sync is retried even though the directories now exist", (t) => {
+  if (process.platform === "win32") return;
+  const mailbox = agentMailboxPath("w-durable", `retry-${randomUUID()}`);
+  const root = dirname(mailbox);
+  const { fdPaths, synced } = fsyncRecorder(t);
+  const originalFsync = fs.fsyncSync;
+  let failParentSync = true;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    const target = fdPaths.get(fd) ?? "";
+    synced.push(target);
+    if (failParentSync && target === root) throw new Error("parent fsync failed");
+    originalFsync(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => writeOwnerMessage(mailbox, ownerNotice()), /parent fsync failed/);
+    assert.deepEqual(readOwnerMessages(mailbox), []);
+    failParentSync = false;
+    synced.length = 0;
+    writeOwnerMessage(mailbox, ownerNotice());
+    assert.ok(synced.includes(root), "retry must sync the parent that previously failed");
+    assert.deepEqual(readOwnerMessages(mailbox), [ownerNotice()]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(mailbox, { recursive: true, force: true });
   }
 });

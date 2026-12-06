@@ -16,7 +16,7 @@ import {
   type FSWatcher,
   writeSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { isRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 import {
@@ -408,7 +408,7 @@ export function listAgentStateIssues(): ManagedAgentStateIssue[] {
   return scanAgentStates().issues;
 }
 function ensure(path: string): void {
-  mkdirSync(path, { recursive: true, mode: 0o700 });
+  makeDirectoryDurable(path);
   chmodSync(path, 0o700);
 }
 function validate(
@@ -975,6 +975,27 @@ function syncDirectory(directory: string): void {
     }
   }
 }
+// Directories whose entries, up to the anchor, were synced successfully by this process.
+const durableDirectories = new Set<string>();
+/**
+ * Create `directory` and persist the entries of every directory that may have been created
+ * (each ancestor up to the Herdsman agent directory, or just the newly created chain outside it).
+ * A failed sync throws without recording the directory, so a retry syncs again even though the
+ * directories now exist. A directory this call actually created is always synced.
+ */
+function makeDirectoryDurable(directory: string): void {
+  const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (created === undefined && durableDirectories.has(directory)) return;
+  const dataRoot = herdsmanDataRoot();
+  const anchor = directory.startsWith(`${dataRoot}${sep}`)
+    ? dirname(dataRoot)
+    : dirname(created ?? directory);
+  for (let current = dirname(directory); ; current = dirname(current)) {
+    syncDirectory(current);
+    if (current === anchor || dirname(current) === current) break;
+  }
+  durableDirectories.add(directory);
+}
 function atomic(
   path: string,
   value: unknown,
@@ -982,15 +1003,7 @@ function atomic(
   createDirectory = true,
 ): void {
   validate(value, kind);
-  const created = createDirectory
-    ? mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    : undefined;
-  // Persist each newly created directory entry before publishing beneath it.
-  if (created)
-    for (let directory = dirname(path); ; directory = dirname(directory)) {
-      syncDirectory(dirname(directory));
-      if (directory === created || dirname(directory) === directory) break;
-    }
+  if (createDirectory) makeDirectoryDurable(dirname(path));
   chmodSync(dirname(path), 0o700);
   const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
   let fd: number | undefined;
