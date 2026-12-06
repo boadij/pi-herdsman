@@ -2920,7 +2920,6 @@ export function registerManagedAgentRuntime(
     options.statusRuntime.configure({
       getLocalActivity: (ctx) => getLocalActivity(ctx),
       pendingStartEntries: () => controller.pendingStartEntries(),
-      hasPendingStart: (label) => controller.hasPendingStart(label),
       clearPendingStart: (label, expected) => controller.clearPendingStart(label, expected),
       runtimeForLabel: (label) => controller.runtimeForLabel(label),
       ownToolsSnapshot,

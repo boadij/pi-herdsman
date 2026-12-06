@@ -220,7 +220,6 @@ test("Agent status observer publishes freshness and invalidates old refreshes", 
             resolveSnapshot = resolve;
           }),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -270,7 +269,6 @@ test("Agent status observer requires TUI mode and UI availability", async (t) =>
       };
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -313,7 +311,6 @@ test("clearing status before same-session restart prevents Chief fallback", asyn
   runtime.configure({
     loadSnapshot: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -393,7 +390,6 @@ async function descendantStatusRuntime(t: TestContext) {
       return snapshot;
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -531,7 +527,6 @@ test("Agent status observer retains unavailable with pending starts", async (t) 
       throw new Error("unavailable");
     },
     pendingStartEntries: () => [pending],
-    hasPendingStart: () => true,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -595,7 +590,6 @@ test("Agent status reconciles active startup only for the pending request", asyn
       unavailable: false,
     }),
     pendingStartEntries: () => (cleared ? [] : [pending]),
-    hasPendingStart: () => !cleared,
     clearPendingStart: (label, expected) => {
       assert.equal(label, pending.label);
       assert.equal(expected, pending);

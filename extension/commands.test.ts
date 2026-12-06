@@ -21694,7 +21694,6 @@ test("status session preparation drops the previous session snapshot", async (t)
   runtime.configure({
     loadSnapshot: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -21795,7 +21794,6 @@ test("restarting status runtime replaces and unreferences its timer", async (t) 
       unavailable: false,
     }),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -21836,7 +21834,6 @@ test("status Git observation hooks run only for fresh standalone-widget snapshot
       };
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),

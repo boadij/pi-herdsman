@@ -3965,7 +3965,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     getLocalActivity: (ctx) => getLocalActivity(ctx),
     ...options.statusSnapshotHost,
     pendingStartEntries: () => controller.pendingStartEntries(),
-    hasPendingStart: (label: string) => controller.hasPendingStart(label),
     clearPendingStart: (label: string, expected: PendingStart) =>
       controller.clearPendingStart(label, expected),
     loadSnapshot: observeStatus,

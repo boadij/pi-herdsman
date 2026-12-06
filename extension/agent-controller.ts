@@ -416,13 +416,47 @@ export function observeLocalHeaderActivity(
   };
 }
 
+function projectPendingStarts(
+  snapshot: StatusSnapshot,
+  pendingStarts: readonly PendingStart[],
+): StatusSnapshot {
+  if (!pendingStarts.length) return snapshot;
+  const agents = snapshot.agents.map((agent) => {
+    const pending = pendingStarts.find(({ label }) => label === agent.label);
+    if (pending?.unsettledLaunch) return { ...agent, state: "unknown" as const };
+    if (agent.state === "settling" && pending) return { ...agent, state: "starting" as const };
+    if (
+      agent.state !== "unknown" ||
+      !agent.startupTransition ||
+      snapshot.stale ||
+      snapshot.unavailable
+    )
+      return agent;
+    const { runId, activeRequestId } = agent.startupTransition;
+    return pending?.runId === runId &&
+      (activeRequestId === undefined || activeRequestId === pending.requestId)
+      ? { ...agent, state: "starting" as const }
+      : agent;
+  });
+  const pendingAgents = pendingStarts
+    .filter(({ label }) => !snapshot.agents.some((agent) => agent.label === label))
+    .map(({ label, definition, task, startedAt, parentLabel, unsettledLaunch }) => ({
+      label,
+      definition,
+      state: unsettledLaunch ? ("unknown" as const) : ("starting" as const),
+      ...(task !== undefined ? { task } : {}),
+      startedAt,
+      ...(parentLabel ? { parentLabel } : {}),
+    }));
+  return { ...snapshot, agents: [...agents, ...pendingAgents] };
+}
+
 export function createAgentStatusRuntime() {
   let options:
     | {
         loadSnapshot(ctx: ExtensionContext): Promise<StatusSnapshot>;
         preserveUnavailableWithPending?: boolean;
         pendingStartEntries(): readonly PendingStart[];
-        hasPendingStart(label: string): boolean;
         clearPendingStart(label: string, expected: PendingStart): boolean;
         runtimeForLabel(label: string): Runtime | undefined;
         ownToolsSnapshot(): { ownTools?: string[] };
@@ -468,42 +502,11 @@ export function createAgentStatusRuntime() {
   let presentedStatus = lastValidStatus;
   let onStatusChange: (() => void) | undefined;
   const widgetSnapshot = (snapshot: StatusSnapshot, standalone = false): StatusSnapshot => {
-    const pendingStarts = options?.pendingStartEntries() ?? [];
-    if (!pendingStarts.length) return snapshot;
-    const agents = snapshot.agents.map((agent) => {
-      const pending = pendingStarts.find(({ label }) => label === agent.label);
-      if (pending?.unsettledLaunch) return { ...agent, state: "unknown" as const };
-      if (agent.state === "settling" && options!.hasPendingStart(agent.label))
-        return { ...agent, state: "starting" as const };
-      if (
-        agent.state !== "unknown" ||
-        !agent.startupTransition ||
-        snapshot.stale ||
-        snapshot.unavailable
-      )
-        return agent;
-      const { runId, activeRequestId } = agent.startupTransition;
-      return pending?.runId === runId &&
-        (activeRequestId === undefined || activeRequestId === pending.requestId)
-        ? { ...agent, state: "starting" as const }
-        : agent;
-    });
-    const pendingAgents = pendingStarts
-      .filter(({ label }) => !snapshot.agents.some((agent) => agent.label === label))
-      .map(({ label, definition, task, startedAt, parentLabel, unsettledLaunch }) => ({
-        label,
-        definition,
-        state: unsettledLaunch ? ("unknown" as const) : ("starting" as const),
-        ...(task !== undefined ? { task } : {}),
-        startedAt,
-        ...(parentLabel ? { parentLabel } : {}),
-      }));
-    return {
-      ...snapshot,
-      unavailable:
-        snapshot.unavailable && (!standalone || !!options?.preserveUnavailableWithPending),
-      agents: [...agents, ...pendingAgents],
-    };
+    const pending = options?.pendingStartEntries() ?? [];
+    const projected = projectPendingStarts(snapshot, pending);
+    return pending.length && standalone && !options?.preserveUnavailableWithPending
+      ? { ...projected, unavailable: false }
+      : projected;
   };
   const reconcilePendingStarts = (snapshot: StatusSnapshot): void => {
     if (!options) return;
@@ -5741,13 +5744,36 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       ...(operation !== "reply" ? { assignment_request_id: runtime.activeRequestId } : {}),
     };
   };
+  const verifyCoreTranscriptTarget = async (
+    context: ExtensionContext,
+    agentLabel: string,
+    signal?: AbortSignal,
+  ) => {
+    const runtime = runtimes.get(agentLabel);
+    if (!active || !runtime || runtime.ownerSessionId !== context.sessionManager.getSessionId())
+      fail("target_not_found", "No directly owned Core Agent matched", "transcript");
+    const child = await verifyFreshAssignment(runtime, context);
+    await child.verifyLive(signal);
+    const state = readAgentState(runtime.mailboxPath);
+    if (
+      !active ||
+      runtimes.get(agentLabel) !== runtime ||
+      !state ||
+      !sameIdentity(state, recordDependencies.runtimeIdentityState(runtime)) ||
+      !persistedTranscriptReady(state)
+    )
+      fail("agent_busy", "Exact Core Agent transcript unavailable", "transcript");
+    return { state, runtime };
+  };
   const listAction = async (
     context: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
     const scope = options.scope;
     const core = options.freshTerminal
-      ? await controller.observeFreshAgentStatus(context)
+      ? projectPendingStarts(await controller.observeFreshAgentStatus(context), [
+          ...pendingStarts.values(),
+        ])
       : undefined;
     const snapshot = core ? undefined : await snapshots(context, signal);
     const visible = snapshot
@@ -5772,14 +5798,27 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             unknown.length > 0,
           ),
         )
-      : core!.agents.map(({ label, definition, state, parentLabel }) => ({
-          agent: label,
-          agent_definition: definition,
-          state,
-          parent_label: parentLabel,
-          available_tools: [],
-          managed: true,
-        }));
+      : await Promise.all(
+          core!.agents.map(async ({ label, definition, state, parentLabel }) => {
+            const availableTools: string[] = [];
+            if (state !== "unknown" && state !== "done" && !parentLabel && runtimes.has(label)) {
+              try {
+                await verifyCoreTranscriptTarget(context, label, signal);
+                availableTools.push("read_agent_transcript");
+              } catch {
+                // An ineligible row remains visible without a transcript action.
+              }
+            }
+            return {
+              agent: label,
+              agent_definition: definition,
+              state,
+              parent_label: parentLabel,
+              available_tools: availableTools,
+              managed: true,
+            };
+          }),
+        );
     const definitions = scope
       ? visibleAgentCapabilities(
           await options.agentDefinitions(context),
@@ -5883,20 +5922,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
     if (options.freshTerminal) {
-      const runtime = runtimes.get(agentLabel);
-      if (!active || !runtime || runtime.ownerSessionId !== context.sessionManager.getSessionId())
-        fail("target_not_found", "No directly owned Core Agent matched", "transcript");
-      const child = await verifyFreshAssignment(runtime, context);
-      await child.verifyLive(signal);
-      const state = readAgentState(runtime.mailboxPath);
-      if (
-        !active ||
-        runtimes.get(agentLabel) !== runtime ||
-        !state ||
-        !sameIdentity(state, recordDependencies.runtimeIdentityState(runtime)) ||
-        !persistedTranscriptReady(state)
-      )
-        fail("agent_busy", "Exact Core Agent transcript unavailable", "transcript");
+      const { state, runtime } = await verifyCoreTranscriptTarget(context, agentLabel, signal);
       return readVerifiedTranscript(state, runtime.agentDefinition);
     }
     const scope = options.scope;
@@ -11495,7 +11521,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       return { agents, stale: false, unavailable: inventory.issues.length > 0 };
     },
     pendingStartEntries: () => [...pendingStarts.values()],
-    hasPendingStart: (label: string) => pendingStarts.has(label),
     hasPendingStarts: () => pendingStarts.size > 0,
     canFinalizeOwnedHerd(context: ExtensionContext, ownerSessionId: string) {
       if (pendingStarts.size) return false;

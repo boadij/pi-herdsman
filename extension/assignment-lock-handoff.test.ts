@@ -752,7 +752,7 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
   const { coreTerminalOwner } = await import("./herdr-core-execution.ts");
   const { legacyAgentExecution } = await import("./herdr.ts");
-  const owner = coreTerminalOwner(binding);
+  const owner = { ...coreTerminalOwner(binding), async verify() {} };
   const pi = support.fakePi().pi as never;
   const controller = createAgentController(pi, {
     build,
@@ -763,8 +763,9 @@ test("Core status keeps an exact nested completed or unknown child below its wor
     },
     scope: { kind: "root" },
     workspaceId: () => workspaceId,
+    agentDefinitions: async () => [],
     registerRecipientFanIn: false,
-  } as AgentControllerOptions);
+  } as unknown as AgentControllerOptions);
   const widget = new StatusWidget();
   t.after(() => {
     widget.dispose();
@@ -871,6 +872,57 @@ test("Core status keeps an exact nested completed or unknown child below its wor
       ["widget-leaf", "done", "widget-parent"],
     ],
   );
+  const parentPath = paths[0]!;
+  const parent = realMailbox.readAgentState(parentPath)!;
+  let childLive = true;
+  controller.setRuntime({
+    ...parent,
+    label: parent.agentLabel,
+    agentDefinition: "scout",
+    mailboxPath: parentPath,
+    exitExecution: {
+      binding: {
+        paneId: parent.paneId,
+        cwd: parent.cwd,
+        session: { id: parent.piSessionId, path: parentFile },
+        verifyStartup() {},
+        async verifyLive() {
+          if (!childLive) throw new Error("exact execution no longer live");
+        },
+        async settled() {
+          return !childLive;
+        },
+      },
+    },
+  });
+  const list = () => controller.action(ctx as never, { action: "list" });
+  assert.deepEqual((await list()).agents, [
+    {
+      agent: parent.agentLabel,
+      agent_definition: "scout",
+      state: "working",
+      parent_label: undefined,
+      available_tools: ["read_agent_transcript"],
+      managed: true,
+    },
+    {
+      agent: leaf.agentLabel,
+      agent_definition: "scout",
+      state: "done",
+      parent_label: parent.agentLabel,
+      available_tools: [],
+      managed: true,
+    },
+  ]);
+  childLive = false;
+  await assert.rejects(
+    controller.action(ctx as never, { action: "transcript", agent: parent.agentLabel }),
+    /exact execution no longer live/,
+  );
+  assert.deepEqual(
+    ((await list()).agents as { available_tools: string[] }[])[0]?.available_tools,
+    [],
+  );
   widget.setSnapshot(snapshot);
   assert.equal(widget.render(40)[2], "   └─ ○ scout  widget-leaf");
   assert.match(widget.render(16)[2]!, /^   └─ ○ scout/u);
@@ -891,7 +943,6 @@ test("Core pending rows preserve unavailable inventory without changing the lega
       pendingStartEntries: () => [
         { label: "pending", definition: "scout", runId: "run", startedAt: Date.now() },
       ],
-      hasPendingStart: () => true,
       clearPendingStart: () => false,
       runtimeForLabel: () => undefined,
       ownToolsSnapshot: () => ({}),
@@ -1053,6 +1104,19 @@ test("ordinary Core shares a checkout, rechecks exact claims, and fences uncerta
   assert.match(result.details.error.message, /preserving lane evidence.*launch outcome unverified/);
   for (const [index, path] of coreUncertain.retained.entries())
     assert.equal(support.realFs.existsSync(path), true, "retained launch input " + index);
+  const list = lead.tools.find(({ name }) => name === "list_agents")!;
+  const listed = await list.execute("list", {}, undefined, undefined, ctx);
+  assert.deepEqual(
+    listed.details.agents.find(({ agent }: { agent: string }) => agent === "core-uncertain"),
+    {
+      agent: "core-uncertain",
+      agent_definition: "scout",
+      state: "unknown",
+      parent_label: undefined,
+      available_tools: [],
+      managed: true,
+    },
+  );
   const retry = await delegate("core-uncertain-retry");
   assert.match(retry.details.error.message, /unverified launch.*do not retry/);
   assert.equal(coreUncertain.attempts, 2);
