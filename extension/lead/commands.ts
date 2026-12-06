@@ -333,13 +333,13 @@ export async function openHerdsmanMenu(
         label: host.coreManager ? "Manager" : "Project management",
         description: host.coreManager
           ? host.roleActive?.("manager")
-            ? "Active · message_chief only"
+            ? "Active"
             : "Inactive · available for this verified Core Lead"
           : host.roleActive?.("manager")
             ? "Active"
             : "Inactive",
         help: host.coreManager
-          ? "Activate or leave Manager mode. Core Manager supports message_chief only; project placement, recovery, and forced termination are unavailable."
+          ? "Activate or leave Manager mode. Project placement, recovery, and forced termination are unavailable in Core Manager mode."
           : "Coordinate independent project work across Git branches.",
       },
       ...(!host.coreManager

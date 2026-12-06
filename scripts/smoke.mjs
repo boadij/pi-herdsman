@@ -30,8 +30,6 @@ import {
   sanitizeCoreAppPublicText,
   verifyCoreAppIdentity,
   verifyCoreAppLead,
-  coreRpcResponse,
-  coreRpcExtensionError,
 } from "./core-app-smoke.mjs";
 import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
@@ -83,7 +81,6 @@ export function coreManagerDescriptorMatches(status, expected) {
 const scenarioNames = [
   "core",
   "core-app",
-  "core-manager",
   "core-manager-tui",
   "continuation",
   "chief-tree",
@@ -334,7 +331,12 @@ export async function observeCoreManagerActivation({ verifyProvider, readStatus,
   try {
     await verifyProvider();
   } catch {
-    errors.push("provider-verification-failed");
+    return {
+      status,
+      descriptor: "unknown",
+      indicators: null,
+      errors: ["provider-verification-failed"],
+    };
   }
   try {
     status = await readStatus();
@@ -350,7 +352,12 @@ export async function observeCoreManagerActivation({ verifyProvider, readStatus,
       errors.push("manager-status-malformed");
     }
   } catch {
-    errors.push("manager-status-unavailable");
+    return {
+      status,
+      descriptor: "unknown",
+      indicators: null,
+      errors: ["manager-status-unavailable"],
+    };
   }
   try {
     const screen = await readScreen();
@@ -360,7 +367,6 @@ export async function observeCoreManagerActivation({ verifyProvider, readStatus,
     errors.push("terminal-read-failed");
   }
   const indicators = screenText === undefined ? null : coreManagerScreenIndicators(screenText);
-  if (indicators) indicators.transitionError ??= coreRpcExtensionError(screenText) ?? null;
   return {
     status,
     descriptor: errors.length ? "unknown" : status?.live ? "live" : status ? "not-live" : "absent",
@@ -603,10 +609,6 @@ export function formatSmokeFailure(error, stage) {
       : "";
   const diagnostic = `stage: ${safeStage}${handlerStage}\nerror: ${cause}${error?.reason ? `\nreason: ${SMOKE_SAFE_CODES.has(error.reason) ? error.reason : "unclassified"}` : ""}${stack ? "\n" + stack : ""}`;
   return diagnostic.slice(0, SMOKE_DIAGNOSTIC_LIMIT);
-}
-
-export function coreManagerSmokePassSummary() {
-  return "smoke core-manager: PASS (native Core Manager activation, status, and normal release)";
 }
 
 export function managerBootstrapDelegationProjection(progress = {}) {
@@ -14787,9 +14789,7 @@ async function runCoreAppSmoke(args) {
       );
     const { core, pi, home } = await coreAppExecutables();
     const paths = (ctx.paths = await createIsolation());
-    const isManagerScenario =
-      args.scenario === "core-manager" || args.scenario === "core-manager-tui";
-    const rpcManagerScenario = args.scenario === "core-manager";
+    const isManagerScenario = args.scenario === "core-manager-tui";
     const cwd = join(paths.root, isManagerScenario ? "manager-repo" : "work");
     const agents = join(paths.piAgent, "agents");
     await Promise.all([mkdir(cwd), mkdir(agents)]);
@@ -14879,7 +14879,7 @@ async function runCoreAppSmoke(args) {
         pi: "1.8.0",
         core: "0.1.23",
         canonicalRepoKey: managerScopeKey,
-        executionMode: rpcManagerScenario ? "rpc" : "tui",
+        executionMode: "tui",
         authorityBeforeActivation: "not-yet-verified",
       };
       requireSmokeEvidence(
@@ -14937,7 +14937,6 @@ async function runCoreAppSmoke(args) {
         "--no-mcp",
         "--model",
         leadModel + ":off",
-        ...(rpcManagerScenario ? ["--mode", "rpc"] : []),
         "--no-tools",
         "--tools",
         "+delegate_agent",
@@ -14965,7 +14964,7 @@ async function runCoreAppSmoke(args) {
       ctx.managerScenario.outcome = "in-progress";
     }
     const ready = async (call) =>
-      verifyCoreAppLead(await call("terminal.get", terminal), launch, target, !rpcManagerScenario);
+      verifyCoreAppLead(await call("terminal.get", terminal), launch, target, true);
     if (isManagerScenario) {
       await waitForEvidence(
         ctx,
@@ -14973,16 +14972,15 @@ async function runCoreAppSmoke(args) {
         () => relay(async (call) => ({ done: await ready(call) })),
         timing,
       );
-      if (!rpcManagerScenario)
-        await waitForEvidence(
-          ctx,
-          "core-manager-ordinary-lead-admission",
-          async () => {
-            const screen = await relay((call) => call("terminal.read", { ...terminal, lines: 30 }));
-            return { done: screen.text.includes("Core ordinary Lead binding verified.") };
-          },
-          timing,
-        );
+      await waitForEvidence(
+        ctx,
+        "core-manager-ordinary-lead-admission",
+        async () => {
+          const screen = await relay((call) => call("terminal.read", { ...terminal, lines: 30 }));
+          return { done: screen.text.includes("Core ordinary Lead binding verified.") };
+        },
+        timing,
+      );
     } else {
       await waitForEvidence(
         ctx,
@@ -15021,111 +15019,41 @@ async function runCoreAppSmoke(args) {
         );
         return { turn: result.turn };
       });
-    let rpcRequestId = 0;
-    const rpc = async (target, verifyReady, command) => {
-      const id = "core-manager-rpc-" + ++rpcRequestId;
-      await relay(async (call) => {
-        requireSmokeEvidence(await verifyReady(call), "RPC terminal identity changed before input");
-        const result = await call("terminal.send", {
-          terminal: target.terminal,
-          text: JSON.stringify({ id, ...command }),
-        });
-        requireSmokeEvidence(
-          Number.isSafeInteger(result?.turn) && result.turn >= 0,
-          "RPC input dispatch receipt invalid; refusing to retry",
-        );
-      });
-      return await waitForEvidence(
-        ctx,
-        "core-manager-rpc-" + command.type,
-        async () => {
-          const screen = await relay((call) => call("terminal.read", { ...target, lines: 200 }));
-          const response = coreRpcResponse(screen.text, id);
-          return response ? { done: true, value: response } : { done: false };
-        },
-        { timeoutMs: 20_000, stallMs: 20_000 },
-      );
-    };
     phase = "scenario";
     const finished = [];
     if (readManagerStatus) {
-      if (rpcManagerScenario) {
-        const commandsResponse = await rpc(terminal, ready, { type: "get_commands" });
-        requireSmokeEvidence(
-          commandsResponse.success &&
-            commandsResponse.data?.commands?.some(
-              (item) => item.name === "manager" && item.source === "extension",
-            ) &&
-            commandsResponse.data.commands.some(
-              (item) => item.name === "manager-leave" && item.source === "extension",
-            ),
-          "RPC did not discover the registered Core Manager extension commands",
-        );
-        const stateResponse = await rpc(terminal, ready, { type: "get_state" });
-        requireSmokeEvidence(
-          stateResponse.success &&
-            stateResponse.data?.sessionId === rootId &&
-            typeof stateResponse.data.sessionFile === "string" &&
-            stateResponse.data.sessionFile.startsWith(paths.piSessions + "/"),
-          "RPC state did not bind the exact isolated Pi session",
-        );
-        const readinessBarrier = await relay(async (call) => {
-          requireSmokeEvidence(await ready(call), "RPC Lead identity changed during admission");
+      await send("CORE_MANAGER_READINESS_TURN");
+      await waitForEvidence(
+        ctx,
+        "core-manager-ready-turn",
+        async () => {
+          const current = await exactIsolatedSession(ctx, rootId);
           return {
-            coreAdmission: "verified",
-            sessionId: stateResponse.data.sessionId,
-            sessionFile: stateResponse.data.sessionFile,
-            coreId: ctx.coreIdentity.coreId,
-            terminal: target.address,
-            pid: target.pid,
+            done:
+              !!current &&
+              !!assistantResultForSession(current, "CORE_MANAGER_READINESS_TURN", "READY"),
           };
-        });
-        ctx.managerScenario.readinessBarrier = readinessBarrier;
-        ctx.managerScenario.rpcCommands = ["manager", "manager-leave"];
-      } else {
-        await send("CORE_MANAGER_READINESS_TURN");
-        await waitForEvidence(
-          ctx,
-          "core-manager-ready-turn",
-          async () => {
-            const current = await exactIsolatedSession(ctx, rootId);
-            return {
-              done:
-                !!current &&
-                !!assistantResultForSession(current, "CORE_MANAGER_READINESS_TURN", "READY"),
-            };
-          },
-          timing,
-        );
-        const session = await exactIsolatedSession(ctx, rootId);
-        requireSmokeEvidence(session, "TUI Lead session missing after READY turn");
-        ctx.managerScenario.readinessBarrier = {
-          coreAdmission: "verified",
-          sessionId: rootId,
-          sessionFile: session.path,
-          coreId: ctx.coreIdentity.coreId,
-          terminal: target.address,
-          pid: target.pid,
-          readyTurn: "settled",
-        };
-      }
+        },
+        timing,
+      );
+      const session = await exactIsolatedSession(ctx, rootId);
+      requireSmokeEvidence(session, "TUI Lead session missing after READY turn");
+      ctx.managerScenario.readinessBarrier = {
+        coreAdmission: "verified",
+        sessionId: rootId,
+        sessionFile: session.path,
+        coreId: ctx.coreIdentity.coreId,
+        terminal: target.address,
+        pid: target.pid,
+        readyTurn: "settled",
+      };
       ctx.managerScenario.activationDispatched = true;
-      let commandReceipt;
-      if (rpcManagerScenario) {
-        commandReceipt = await rpc(terminal, ready, { type: "prompt", message: "/manager" });
-        requireSmokeEvidence(
-          commandReceipt.success && commandReceipt.data?.disposition === "handled",
-          "Pi RPC did not handle /manager as a registered extension command",
-        );
-        ctx.managerScenario.commandReceipt = { disposition: commandReceipt.data.disposition };
-      } else {
-        const receipt = await sendCommand(terminal, ready, "/manager");
-        ctx.managerScenario.commandReceipt = {
-          dispatch: "terminal.keys",
-          turn: receipt.turn,
-          exactlyOnce: true,
-        };
-      }
+      const receipt = await sendCommand(terminal, ready, "/manager");
+      ctx.managerScenario.commandReceipt = {
+        dispatch: "terminal.keys",
+        turn: receipt.turn,
+        exactlyOnce: true,
+      };
       ctx.managerScenario.activationObservations = [];
       let activationObservationNumber = 0;
       await waitForEvidence(
@@ -15201,27 +15129,12 @@ async function runCoreAppSmoke(args) {
         },
         timing,
       );
-      let releaseCommandReceipt;
-      if (rpcManagerScenario) {
-        releaseCommandReceipt = await rpc(terminal, ready, {
-          type: "prompt",
-          message: "/manager-leave",
-        });
-        requireSmokeEvidence(
-          releaseCommandReceipt.success && releaseCommandReceipt.data?.disposition === "handled",
-          "Pi RPC did not handle /manager-leave as a registered extension command",
-        );
-        ctx.managerScenario.releaseCommandReceipt = {
-          disposition: releaseCommandReceipt.data.disposition,
-        };
-      } else {
-        const receipt = await sendCommand(terminal, ready, "/manager-leave");
-        ctx.managerScenario.releaseCommandReceipt = {
-          dispatch: "terminal.keys",
-          turn: receipt.turn,
-          exactlyOnce: true,
-        };
-      }
+      const releaseReceipt = await sendCommand(terminal, ready, "/manager-leave");
+      ctx.managerScenario.releaseCommandReceipt = {
+        dispatch: "terminal.keys",
+        turn: releaseReceipt.turn,
+        exactlyOnce: true,
+      };
       await waitForEvidence(
         ctx,
         "core-manager-release",
@@ -15244,13 +15157,12 @@ async function runCoreAppSmoke(args) {
             coreIdentity: verifyCoreAppIdentity(ctx.coreIdentity),
             repo: managerScopeKey,
             leaseId: managerLease.leaseId,
-            executionMode: rpcManagerScenario ? "rpc" : "tui",
+            executionMode: "tui",
             readinessBarrier: ctx.managerScenario.readinessBarrier,
-            rpcCommands: ctx.managerScenario.rpcCommands,
             commandReceipt: ctx.managerScenario.commandReceipt,
             activation: "verified-live",
             transitionObservations: ctx.managerScenario.activationObservations,
-            releaseCommandReceipt,
+            releaseCommandReceipt: ctx.managerScenario.releaseCommandReceipt,
             release: "exact-owned-lease-absent-after-manager-leave",
           },
           null,
@@ -15259,13 +15171,11 @@ async function runCoreAppSmoke(args) {
         { flag: "wx" },
       );
       console.log(
-        rpcManagerScenario
-          ? "smoke core-manager: PASS (RPC diagnostic; lane retained; not TUI interaction)"
-          : "smoke core-manager-tui: PASS (interactive Pi TUI Manager activation, exact lease status, normal release; lane retained)",
+        "smoke core-manager-tui: PASS (interactive Pi TUI Manager activation, exact lease status, normal release; lane retained)",
       );
       return;
     }
-    for (const [index, scenario] of (readManagerStatus ? [] : coreAppCases).entries()) {
+    for (const [index, scenario] of coreAppCases.entries()) {
       markStage(ctx, "core-app-prompt-dispatch");
       await send(scenario.prompt);
       await waitForEvidence(
@@ -15344,33 +15254,22 @@ async function runCoreAppSmoke(args) {
         timing,
       );
     }
-    if (!readManagerStatus) {
-      for (const field of ["sessionId", "requestId", "runId", "address"])
-        requireSmokeEvidence(
-          new Set(finished.map((item) => item[field])).size === 6,
-          "Core smoke child identity was reused: " + field,
-        );
+    for (const field of ["sessionId", "requestId", "runId", "address"])
       requireSmokeEvidence(
-        provider.requests.size === 3,
-        "Missing real Pi provider requests for all simulated roles",
+        new Set(finished.map((item) => item[field])).size === 6,
+        "Core smoke child identity was reused: " + field,
       );
-    }
+    requireSmokeEvidence(
+      provider.requests.size === 3,
+      "Missing real Pi provider requests for all simulated roles",
+    );
     const provenance = {
       revision,
       pi: "1.8.0",
       core: "0.1.23",
       rootId,
       rootTerminal: target.address,
-      ...(readManagerStatus ? { coreIdentity: verifyCoreAppIdentity(ctx.coreIdentity) } : {}),
-      ...(readManagerStatus
-        ? {
-            manager: {
-              repo: managerScopeKey,
-              leaseId: managerLease.leaseId,
-              activatedAndReleased: true,
-            },
-          }
-        : { children: finished }),
+      children: finished,
       requests: Object.fromEntries(provider.requests),
     };
     await writeFile(join(paths.root, "scenario.json"), JSON.stringify(provenance, null, 2) + "\n", {
@@ -15378,8 +15277,7 @@ async function runCoreAppSmoke(args) {
     });
     phase = "cleanup";
     markStage(ctx, "core-app-lead-quit");
-    if (readManagerStatus) await sendCommand(terminal, ready, "/quit");
-    else await send("/quit");
+    await send("/quit");
     await waitForEvidence(
       ctx,
       "core-app-lead-exit",
@@ -15410,27 +15308,9 @@ async function runCoreAppSmoke(args) {
       { flag: "wx" },
     );
     console.log(
-      readManagerStatus
-        ? coreManagerSmokePassSummary()
-        : "smoke core-app: PASS (simulated basic, repeated, parallel, nested; isolated native Core/Pi, not GUI acceptance)",
+      "smoke core-app: PASS (simulated basic, repeated, parallel, nested; isolated native Core/Pi, not GUI acceptance)",
     );
   } catch (error) {
-    if (ctx.managerScenario?.activationDispatched) {
-      if (!ctx.coreIdentity || !readManagerStatus) {
-        ctx.managerScenario.postFailureStatus = "unknown-core-identity-missing";
-      } else {
-        try {
-          const status = await readManagerStatus();
-          ctx.managerScenario.postFailureStatus = status?.live
-            ? "live"
-            : status
-              ? "not-live"
-              : "absent";
-        } catch {
-          ctx.managerScenario.postFailureStatus = "unknown-read-failed";
-        }
-      }
-    }
     const outcome = phase === "cleanup" ? "CLEANUP_FAIL" : classifySmokeFailure(phase, error);
     const diagnostic = sanitizeCoreAppPublicText(
       "smoke " + args.scenario + ": " + outcome + "\n" + formatSmokeFailure(error, ctx.stage),
@@ -15472,11 +15352,7 @@ async function runCoreAppSmoke(args) {
 
 async function main() {
   const args = parseSmokeArgs(process.argv.slice(2));
-  if (
-    args.scenario === "core-app" ||
-    args.scenario === "core-manager" ||
-    args.scenario === "core-manager-tui"
-  )
+  if (args.scenario === "core-app" || args.scenario === "core-manager-tui")
     return runCoreAppSmoke(args);
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
   const scenario = args.scenario;

@@ -820,8 +820,12 @@ export type CoreSessionProof = Omit<CoreBinding, "process"> & { process: Omit<Pr
 
 // Live admission verifies argv independently; durable session proof does not carry it.
 export function coreStartupProof(binding: CoreBinding): CoreSessionProof {
-  const { argv: _argv, ...process } = binding.process;
-  return { ...binding, process };
+  const { address, birth, created, cwd, pid } = binding.process;
+  return {
+    ...(Object.hasOwn(binding, "server") ? { server: binding.server } : {}),
+    session: binding.session,
+    process: { address, birth, created, cwd, pid },
+  } as CoreSessionProof;
 }
 
 export function verifyCoreStartup(expected: CoreBinding, observed: unknown): void {

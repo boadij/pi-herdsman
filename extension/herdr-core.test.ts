@@ -22,7 +22,11 @@ import { join } from "node:path";
 import test, { mock } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as nativeProcess from "./herdr-core-process.ts";
-import type { CoreProcessDetail, CoreProcessObservation } from "./herdr-core.ts";
+import type {
+  CoreProcessDetail,
+  CoreProcessObservation,
+  OrdinaryCoreBinding,
+} from "./herdr-core.ts";
 
 const darwin = process.platform === "darwin";
 const supported = darwin && !!process.getuid?.();
@@ -120,6 +124,27 @@ const {
   verifyOrdinaryCoreSession,
 } = await import("./herdr-core.ts");
 const { coreTerminalOwner } = await import("./herdr-core-execution.ts");
+
+test("Core startup proof projects only session identity from an OrdinaryCoreBinding", () => {
+  const server = {
+    endpoint: "/tmp/core.sock",
+    id: "a".repeat(32),
+    socket: "socket-instance",
+    pid: 1,
+    birth: "core-instance",
+    peer: "1:1",
+  };
+  const session = { id: "session", path: "/sessions/session.jsonl" };
+  const process = { address: "t1", birth: "pi-instance", created: 1, cwd: "/work", pid: 2 };
+  const binding: OrdinaryCoreBinding = {
+    server,
+    session,
+    process: { ...process, argv: ["pi"] },
+    terminal: { tty: 42, launchPid: 2, launchBirth: "pi-instance" },
+    installed: { core: "core", pi: "pi", profile: "/profile", proof: "profile", checkout: "repo" },
+  };
+  assert.deepEqual(coreStartupProof(binding), { server, session, process });
+});
 
 test("terminal environment only selects native candidates, never a partial managed launch", () => {
   const core = { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/core.sock" };

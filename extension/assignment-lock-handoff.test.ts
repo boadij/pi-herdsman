@@ -327,7 +327,14 @@ test("Core managed admission verifies again before publishing the ready proof", 
       const entries: unknown[] = [];
       const ctx = support.fakeAgentContext(entries);
       const binding = {
-        process: { argv: ["native-observed"], address: "t2", cwd: ctx.cwd },
+        process: {
+          argv: ["native-observed"],
+          address: "t2",
+          cwd: ctx.cwd,
+          birth: "pi-instance",
+          created: 1,
+          pid: process.pid,
+        },
         session: {
           id: ctx.sessionManager.getSessionId(),
           path: ctx.sessionManager.getSessionFile(),
@@ -359,6 +366,7 @@ test("Core managed admission verifies again before publishing the ready proof", 
       if (allow) {
         assert.equal(outcome?.status, "ready", JSON.stringify(outcome));
         assert.deepEqual(outcome.execution, realCore.coreStartupProof(binding));
+        assert.equal(Object.hasOwn(outcome.execution as object, "server"), false);
         assert.equal(realMailbox.readAgentState(mailbox)?.piSessionId, binding.session.id);
       } else {
         assert.equal(outcome?.status, "failed");

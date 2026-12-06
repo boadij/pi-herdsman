@@ -11,14 +11,11 @@ import {
   sanitizeCoreAppPublicText,
   verifyCoreAppIdentity,
   verifyCoreAppLead,
-  coreRpcResponse,
-  coreRpcExtensionError,
 } from "./core-app-smoke.mjs";
 import {
   coreManagerScreenIndicators,
   parseCoreManagerErrorLine,
   formatSmokeFailure,
-  coreManagerSmokePassSummary,
   sanitizedFailureEvidence,
   observeCoreManagerActivation,
   parseSmokeArgs,
@@ -132,14 +129,6 @@ test("Smoke diagnostics reject private-looking stage identifiers", () => {
     error.smoke = { stage };
     assert.match(formatSmokeFailure(error, stage), /^stage: not recorded\n/u);
   }
-});
-
-test("Core Manager PASS summary does not claim unattempted conflict coverage", () => {
-  assert.equal(
-    coreManagerSmokePassSummary(),
-    "smoke core-manager: PASS (native Core Manager activation, status, and normal release)",
-  );
-  assert.doesNotMatch(coreManagerSmokePassSummary(), /conflict/u);
 });
 
 test("Loopback refusal exposes a bounded reason while sanitizing its nested cause", () => {
@@ -392,21 +381,6 @@ test("Core Manager activation observations preserve missing data as unknown evid
   assert.equal(missingScreen.indicators, null);
   assert.deepEqual(missingScreen.errors, ["terminal-read-missing-text"]);
 
-  const unavailableStatus = await observeCoreManagerActivation({
-    verifyProvider: () => {
-      throw new Error("provider unavailable");
-    },
-    readStatus: async () => {
-      throw new TypeError("Cannot read properties of undefined (reading 'data')");
-    },
-    readScreen: async () => ({ text: "" }),
-  });
-  assert.equal(unavailableStatus.descriptor, "unknown");
-  assert.deepEqual(unavailableStatus.errors, [
-    "provider-verification-failed",
-    "manager-status-unavailable",
-  ]);
-
   const malformedStatus = await observeCoreManagerActivation({
     verifyProvider: () => {},
     readStatus: async () => ({ descriptor: {}, live: "yes" }),
@@ -414,6 +388,31 @@ test("Core Manager activation observations preserve missing data as unknown evid
   });
   assert.equal(malformedStatus.descriptor, "unknown");
   assert.deepEqual(malformedStatus.errors, ["manager-status-malformed"]);
+});
+
+test("Core Manager activation stops observing after a prerequisite throws", async () => {
+  for (const [failure, reason, expected] of [
+    ["provider", "provider-verification-failed", ["provider"]],
+    ["status", "manager-status-unavailable", ["provider", "status"]],
+  ]) {
+    const calls = [];
+    const observe = (step) => {
+      calls.push(step);
+      if (step === failure) throw new Error(reason);
+    };
+    const result = await observeCoreManagerActivation({
+      verifyProvider: () => observe("provider"),
+      readStatus: async () => observe("status"),
+      readScreen: async () => observe("screen"),
+    });
+    assert.deepEqual(calls, expected);
+    assert.deepEqual(result, {
+      status: undefined,
+      descriptor: "unknown",
+      indicators: null,
+      errors: [reason],
+    });
+  }
 });
 
 test("Core Manager activation accepts the initial notification, not already-active feedback", () => {
@@ -492,7 +491,10 @@ test("Core App is an explicit opt-in", () => {
   for (const flags of [[], ["--simulated"]]) {
     assert.equal(parseSmokeArgs(["core-app", ...flags]).scenario, "core-app");
   }
-  assert.equal(parseSmokeArgs(["core-manager", "--simulated"]).scenario, "core-manager");
+  assert.throws(
+    () => parseSmokeArgs(["core-manager", "--simulated"]),
+    /unknown smoke scenario: core-manager/u,
+  );
   assert.equal(parseSmokeArgs(["core-manager-tui", "--simulated"]).scenario, "core-manager-tui");
 });
 
@@ -532,87 +534,6 @@ test("Core App wire adapter preserves call IDs and fails closed on unknown tools
   assert.equal(coreAppCompletion(request, [model]).finish, "stop");
   request.messages.at(-1).tool_call_id = "other";
   assert.throws(() => coreAppCompletion(request, [model]), /Uncorrelated tool result/u);
-});
-
-test("RPC extension error extraction accepts only notify/error and sanitizes its message", () => {
-  const request = (fields) => JSON.stringify({ type: "extension_ui_request", ...fields });
-  const message =
-    "failed /private/repo/data 123e4567-e89b-12d3-a456-426614174000 abcdefghijklmnopqrstuvwx";
-  assert.deepEqual(
-    coreRpcExtensionError("screen\n" + request({ method: "notify", notifyType: "error", message })),
-    {
-      category: "pi-extension-notification-error",
-      message: "failed <absolute-path>",
-    },
-  );
-  for (const [path, placeholder, secrets] of [
-    [
-      "~/Private User/private folder/file.txt",
-      "<home-relative-path>",
-      ["Private User", "file.txt"],
-    ],
-    [
-      "~\\Private User\\private folder\\file.txt",
-      "<home-relative-path>",
-      ["Private User", "file.txt"],
-    ],
-    [
-      "/private/Private User/private folder/file.txt",
-      "<absolute-path>",
-      ["Private User", "file.txt"],
-    ],
-    [
-      "C:\\Users\\Private User\\private folder\\file.txt",
-      "<absolute-path>",
-      ["Private User", "file.txt"],
-    ],
-  ]) {
-    const privateSuffix = " private-suffix-after-path";
-    const diagnostic = coreRpcExtensionError(
-      request({
-        method: "notify",
-        notifyType: "error",
-        message: `safe reason ${path}${privateSuffix}`,
-      }),
-    ).message;
-    assert.equal(diagnostic, `safe reason ${placeholder}`);
-    for (const secret of [...secrets, "private-suffix-after-path"])
-      assert.equal(diagnostic.includes(secret), false, secret);
-  }
-  assert.equal(
-    coreRpcExtensionError(request({ method: "notify", notifyType: "info", message })),
-    undefined,
-  );
-  assert.equal(
-    coreRpcExtensionError(request({ method: "prompt", notifyType: "error", message })),
-    undefined,
-  );
-  assert.equal(
-    coreRpcExtensionError(
-      request({ method: "notify", notifyType: "error", message: { secret: true } }),
-    ),
-    undefined,
-  );
-  assert.equal(
-    coreRpcExtensionError(
-      request({ method: "notify", notifyType: "error", message: "x ".repeat(200) }),
-    ).message.length,
-    240,
-  );
-});
-
-test("RPC response extraction handles wrapped JSON and matches exact request IDs", () => {
-  const response = {
-    type: "response",
-    command: "get_commands",
-    id: "rpc-1",
-    success: true,
-    data: { commands: [{ name: "manager", source: "extension" }] },
-  };
-  const text = "noise\n" + JSON.stringify(response) + "\n";
-  assert.deepEqual(coreRpcResponse(text, "rpc-1"), response);
-  assert.equal(coreRpcResponse(text, "rpc-2"), undefined);
-  assert.equal(coreRpcResponse("{not json}", "rpc-1"), undefined);
 });
 
 test("Core runtime evidence requires exact hello and connected endpoint identity", () => {

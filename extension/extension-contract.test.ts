@@ -1617,7 +1617,8 @@ test("Core Manager menu and command use only the shared role transition", async 
     menus[0]!.items.map(({ value }) => value),
     ["manager"],
   );
-  assert.match(menus[0]!.items[0]!.description, /message_chief only/);
+  assert.equal(menus[0]!.items[0]!.description, "Active");
+  assert.doesNotMatch(menus[0]!.items[0]!.help, /message_chief/);
   assert.match(menus[0]!.items[0]!.help, /recovery.*forced termination.*unavailable/);
   const transitions: unknown[] = [];
   const runtime = createLeadCommandRuntime({

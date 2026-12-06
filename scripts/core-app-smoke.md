@@ -33,17 +33,13 @@ scenario still tests Herdr, not native Core.
 On the same supported macOS setup, run:
 
 ```sh
-npm run smoke -- core-manager --simulated
+npm run smoke -- core-manager-tui --simulated
 ```
 
-This scenario creates a unique primary test repository, verifies its exact
-Manager status through the shared read-only authority reader, then launches real
-Pi 1.8.0 in documented RPC mode inside the private Core terminal. It verifies
-`get_commands` registers both extension commands and correlates the exact RPC
-session and native Core admission before invoking `/manager` once with `prompt`.
-Prompt acceptance is not activation: shared status must show the exact live
-descriptor, including Core/session/process binding. The same exact session invokes
-`/manager-leave` once, after which shared status must confirm release. This
-exercises RPC-mode extension command invocation, not TUI interaction; command/menu
-projection remains covered separately. Ambiguous runs retain the lane and do not
-retry, leave, or clean up.
+This scenario creates a fresh primary repository and verifies it has no Manager
+authority. It checks ordinary Core admission and the exact Pi session with a
+settled READY turn, then sends `/manager` once through the Pi TUI. Activation
+requires both TUI confirmation and a matching live repository, session, and
+Core process descriptor. Only then does it send `/manager-leave` once and
+verify the authority is absent. On failure or ambiguity it retains the private
+lane without further authority queries, input, or terminal/server cleanup.
