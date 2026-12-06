@@ -179,6 +179,12 @@ A fresh worktree may not contain `node_modules`.
 Before running local validation, ensure dependencies are installed in that
 worktree. If `node_modules` is absent, run `npm ci` from that checkout.
 
+On macOS, the native Core observer test also uses Cargo to build locked Rust
+fixtures. Cargo can fetch missing dependencies by default. To use an existing
+cache without network access, set `CARGO_NET_OFFLINE=true` when running the
+tests. Set `CARGO` and `RUSTC` to absolute paths to an installed toolchain to
+bypass toolchain shims.
+
 ### Optional setup for newly created worktrees
 
 The repository includes a `post-checkout` hook that runs `npm ci` synchronously

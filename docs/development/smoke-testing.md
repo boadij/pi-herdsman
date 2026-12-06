@@ -101,6 +101,16 @@ Simulated runs do not require model credentials or inference, but retain runtime
 compatibility checks, build, isolation, Herdr setup, and cleanup. They are
 integration checks, not replacements for real-model acceptance.
 
+[`core-app --simulated`](../../scripts/core-app-smoke.md) runs ordinary Pi in a
+private native Core server on supported macOS installations. The companion
+`core-manager-tui --simulated` scenario checks interactive Manager activation,
+exact live authority, and normal release in a fresh repository. Ambiguous runs
+retain the private lane without further authority queries or terminal input.
+The Core App scenario covers basic,
+repeated, overlapping and nested delegation without App or the normal Pi
+profile. Real-model mode refuses before launch until the harness can use
+credentials without risking writes to the normal profile.
+
 `deep-chain` is a simulated-only scenario for nested delegation beyond the
 default depth. Its isolated user-wide config raises `maxAgentDepth` to 4, and the
 root delegates a chain `smoke-deep-1` through `smoke-deep-4`. It verifies, with

@@ -1,0 +1,68 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ManagedAgentReadyOutcome, ManagedAgentStartupEvidence } from "./mailbox.ts";
+import type { RuntimeBuild } from "./compatibility.ts";
+
+// Pi prepares arguments and environment; the terminal implementation owns dispatch.
+export type PreparedAgentInvocation = {
+  label: string;
+  runId: string;
+  cwd: string;
+  extensionPath: string;
+  build: RuntimeBuild;
+  agentArgs: string[];
+  env: string[];
+  signal?: AbortSignal;
+};
+
+export interface TerminalExecution<Input extends PreparedAgentInvocation, Result> {
+  launch(ctx: ExtensionContext, invocation: Input): Promise<Result>;
+}
+
+export type TerminalSessionIdentity = { id: string; path: string };
+export type TerminalIdentity = {
+  paneId: string;
+  cwd: string;
+  session: TerminalSessionIdentity;
+};
+
+// No native connection, process generation or startup-proof fields cross this boundary.
+export type ExitVerifiedExecution = TerminalIdentity & {
+  verifyStartup(startup: ManagedAgentReadyOutcome): void;
+  verifyLive(signal?: AbortSignal): Promise<void>;
+  settled(signal?: AbortSignal): Promise<boolean>;
+};
+
+export interface FreshTerminalOwner extends TerminalExecution<
+  PreparedAgentInvocation & { session: TerminalSessionIdentity; assertAuthorized(): void },
+  ExitVerifiedExecution
+> {
+  readonly sessionId: string;
+  verify(ctx: ExtensionContext): Promise<void>;
+  sessionDirectory(): string;
+  observe(
+    identity: TerminalIdentity,
+    startup: ManagedAgentReadyOutcome,
+    signal?: AbortSignal,
+  ): Promise<"live" | "exited">;
+}
+
+export type FreshTerminal = {
+  owner(): FreshTerminalOwner | undefined;
+  assertLaunchSupported(): void;
+};
+
+export type ManagedTerminalAdmission = {
+  assertLaunchSupported(): void;
+  verifyChild(
+    ctx: ExtensionContext,
+    identity: {
+      runId: string;
+      ownerSessionId: string;
+      workspaceId: string;
+      rootSessionId?: string;
+    },
+    readOwnerStartup: (owner: TerminalIdentity) => ManagedAgentReadyOutcome,
+  ): Promise<{ owner: FreshTerminalOwner; startupEvidence: ManagedAgentStartupEvidence }>;
+};
+
+export class TerminalLaunchUnverified extends Error {}

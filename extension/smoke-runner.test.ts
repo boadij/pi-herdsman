@@ -6014,9 +6014,41 @@ test("successful manager recovery projects opt-in Lead diagnostics without chang
 });
 
 test("smoke failure report separates stage from error details", () => {
-  assert.equal(
-    formatSmokeFailure(new TypeError("leave wait timed out"), "manager-leave-output-wait"),
-    "stage: manager-leave-output-wait\nerror: TypeError: leave wait timed out",
+  const privateMessage = "PRIVATE /Users/private-user/secret-repo sk_test_sensitive-message";
+  const error = new TypeError(privateMessage);
+  const privatePath = "/Users/private-user/secret-repo/scripts/smoke.mjs";
+  const privateUuid = "123e4567-e89b-12d3-a456-426614174000";
+  const privateToken = "sk_test_1234567890abcdefghijklmnop";
+  error.stack = [
+    `TypeError: ${privateMessage}`,
+    `    at observe (${privatePath}:14770:31)`,
+    `    at correlate (${privateUuid})`,
+    `    at request (Bearer ${privateToken})`,
+    "    at windows (C:\\Users\\private-user\\secret-repo\\worker.js:3:7)",
+    ...Array.from({ length: 9 }, (_, index) => `    at frame${index} (frame.js:${index + 1}:1)`),
+    "    at ignored (ignored.js:1:1)",
+  ].join("\n");
+  const report = formatSmokeFailure(error, "manager-leave-output-wait");
+  const [stage, details, ...frames] = report.split("\n");
+  assert.equal(stage, "stage: manager-leave-output-wait");
+  assert.equal(details, "error: TypeError");
+  assert.doesNotMatch(report, /PRIVATE|secret-repo|sk_test_sensitive-message/u);
+  assert.equal(frames.length, 12);
+  const [pathFrame, uuidFrame, tokenFrame, windowsFrame] = frames;
+  const lastFrame = frames.at(-1);
+  assert.ok(pathFrame);
+  assert.ok(uuidFrame);
+  assert.ok(tokenFrame);
+  assert.ok(windowsFrame);
+  assert.ok(lastFrame);
+  assert.equal(pathFrame, "at observe");
+  assert.equal(uuidFrame, "at correlate");
+  assert.equal(tokenFrame, "at request");
+  assert.equal(windowsFrame, "at windows");
+  assert.equal(lastFrame, "at frame7");
+  assert.doesNotMatch(
+    report,
+    /private-user|secret-repo|123e4567-e89b-12d3-a456-426614174000|sk_test_1234567890abcdefghijklmnop|ignored\.js/u,
   );
   const stalled = Object.assign(new Error("control: no meaningful progress"), {
     code: "SMOKE_STALLED",
@@ -6030,7 +6062,7 @@ test("smoke failure report separates stage from error details", () => {
   });
   assert.match(
     formatSmokeFailure(stalled, "fallback"),
-    /kind: STALLED[\s\S]*last evidence: \{"pane":"p1"\}/,
+    /kind: STALLED[\s\S]*last evidence: \{"pane":"<redacted>"\}/,
   );
   const timeout = Object.assign(new Error("hard deadline"), {
     code: "SMOKE_TIMEOUT",
@@ -6631,18 +6663,28 @@ test("smoke model override wins without reading Git config", async () => {
   );
 });
 
-test("smoke model falls back to effective Git config", async () => {
-  const model = await resolveSmokeModel(
-    undefined,
-    async (file: string, args: string[], options?: { cwd?: string }) => {
+test("smoke model uses repository Git config before the global fallback", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "herdsman-smoke-model-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: join(root, "global.gitconfig"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, env, encoding: "utf8" });
+  const key = "pi-herdsman.smoke-model";
+  git("init", "-q");
+  git("config", "--global", key, "provider/default:medium");
+  git("config", "--local", key, "provider/project:high");
+  const model = () =>
+    resolveSmokeModel(undefined, async (file, args) => {
       assert.equal(file, "git");
-      assert.deepEqual(args, ["config", "--get", "pi-herdsman.smoke-model"]);
-      assert.ok(options);
-      assert.ok(options.cwd);
-      return { stdout: "provider/model:xhigh\n", stderr: "", pid: 1 };
-    },
-  );
-  assert.equal(model, "provider/model:xhigh");
+      return { stdout: git(...args) };
+    });
+  assert.equal(await model(), "provider/project:high");
+  git("config", "--local", "--unset", key);
+  assert.equal(await model(), "provider/default:medium");
 });
 
 test("smoke model requires configuration when no override exists", async () => {
@@ -10606,13 +10648,16 @@ test("time-specific process diagnostics retain only bounded match metadata", asy
 
 test("process evidence requires both exact extension paths and excludes root pane", async () => {
   const result = await inspectPaneProcesses(
-    ["root", "missing-extension", "missing-pane"],
+    ["root", "missing-extension", "missing-argv", "missing-pane"],
     "root",
     async (paneId) => {
       if (paneId === "missing-pane") throw new Error("pane disappeared");
       return {
         process_info: {
-          foreground_processes: [{ pid: 42, cmdline: "pi --extension /candidate/dist/index.js" }],
+          foreground_processes:
+            paneId === "missing-argv"
+              ? [{ pid: 43, name: "node" }]
+              : [{ pid: 42, cmdline: "pi --extension /candidate/dist/index.js" }],
         },
       };
     },
@@ -10624,6 +10669,7 @@ test("process evidence requires both exact extension paths and excludes root pan
     result.records.map(({ paneId, processMatch, error }) => [paneId, processMatch, error]),
     [
       ["missing-extension", false, null],
+      ["missing-argv", false, null],
       ["missing-pane", false, "pane disappeared"],
     ],
   );

@@ -6,6 +6,7 @@ import {
 } from "../coordinator-startup.ts";
 import type { registerLeadRuntime } from "../lead-runtime.ts";
 import type { acquireCoordinatorAdmission } from "../lock.ts";
+import { requireHerdrManagerPlacement } from "../supervision.ts";
 import type {
   IncompatibleStaff,
   CoordinatorStartupInventory,
@@ -188,10 +189,13 @@ export function createHierarchyShutdown(host: Host) {
     if (problems.length) throw new Error(describeStartupInventoryProblems(problems));
     const observeGroup = async () => {
       if (!identity.manager) return undefined;
-      const group = await host.projectGroup(ctx, identity.manager.workspaceId);
+      const group = await host.projectGroup(
+        ctx,
+        requireHerdrManagerPlacement(identity.manager).workspaceId,
+      );
       if (
         group.repoKey !== identity.manager.repoKey ||
-        group.primaryWorkspaceId !== identity.manager.workspaceId
+        group.primaryWorkspaceId !== requireHerdrManagerPlacement(identity.manager).workspaceId
       )
         throw new Error("Manager workspace is not the assigned project");
       return group;
@@ -270,7 +274,7 @@ export function createHierarchyShutdown(host: Host) {
           keys.every(
             (key) => key !== scope.repoKey && key !== identity.manager?.canonicalRepoKey,
           ) &&
-          !scope.workspaceIds.includes(record.workspaceId) &&
+          (!record.workspaceId || !scope.workspaceIds.includes(record.workspaceId)) &&
           !candidates.some(({ session }) => session === record.sessionId)
         );
       };

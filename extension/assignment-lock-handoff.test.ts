@@ -1,11 +1,16 @@
+import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { mock, test } from "node:test";
 import type { RequestRecord } from "./mailbox.ts";
+import type { AgentControllerOptions, Runtime } from "./agent-controller.ts";
+import type { CoreBinding } from "./herdr-core.ts";
 
 const realLock = await import("./lock.ts");
 const realMailbox = await import("./mailbox.ts");
 const assignmentClaims = new Map<string, { id: string; released: boolean }[]>();
 let assignmentMailbox: string | undefined;
+let projectPublicationLocks: string[] = [];
 
 const trackClaim = (mailbox: string, release: () => void): (() => void) => {
   const id = realLock.readLiveProcessLock(
@@ -59,13 +64,1137 @@ mock.module("./mailbox.ts", {
           claims[0]!.id,
           "publication must hold the exact lock claim acquired for submission",
         );
+        for (const path of projectPublicationLocks)
+          realLock.readLiveProcessLock(path, "project publication lock");
       }
       realMailbox.writeRequest(mailbox, request);
     },
   },
 });
 
+const coreId = "a".repeat(32);
+const realCore = await import("./herdr-core.ts");
+let coreSession: { id: string; path: string } | undefined;
+let managedObservation:
+  | ((
+      ...args: Parameters<typeof realCore.verifyCoreChild>
+    ) => ReturnType<typeof realCore.verifyCoreChild>)
+  | undefined;
+let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
+let coreUncertain:
+  | { sessionDir: string; attempts: number; retained: string[]; beforeDispatch?: () => void }
+  | undefined;
+let coordinatorLaunch: typeof realCore.launchCore | undefined;
+let assignedObservation: CoreBinding | undefined;
+let expectedManagerProof: ReturnType<typeof realCore.coreStartupProof> | undefined;
+let coreManagerLive = true;
+mock.module("./herdr-core.ts", {
+  namedExports: {
+    ...realCore,
+    assertCoreLaunchSupported() {
+      if (!coreUncertain) realCore.assertCoreLaunchSupported();
+    },
+    coreSessionDirectory() {
+      assert.ok(coreUncertain);
+      return coreUncertain.sessionDir;
+    },
+    async launchCore(
+      _owner: CoreBinding,
+      reservation: { id: string; path: string },
+      runId: string,
+      _ext: string,
+      args: string[],
+      env: string[],
+      _signal?: AbortSignal,
+      authority?: Parameters<typeof realCore.launchCore>[7],
+    ) {
+      if (coordinatorLaunch) {
+        assert.ok(authority);
+        return coordinatorLaunch(_owner, reservation, runId, _ext, args, env, _signal, authority);
+      }
+      assert.ok(coreUncertain);
+      const buildFlag = args.indexOf("--herdsman-expected-build");
+      assert.notEqual(buildFlag, -1);
+      assert.deepEqual(JSON.parse(args[buildFlag + 1]!), support.HERDSMAN_BUILD);
+      assert.ok(authority, "launch must carry exact owner authorization");
+      coreUncertain.beforeDispatch?.();
+      authority.dispatchIfAuthorized(() => {
+        coreUncertain!.attempts++;
+      });
+      coreUncertain.retained = [
+        reservation.path,
+        ...args.filter(
+          (arg, index) =>
+            (args[index - 1] === "--append-system-prompt" ||
+              args[index - 1] === "--system-prompt") &&
+            support.realFs.existsSync(arg),
+        ),
+      ];
+      assert.ok(coreUncertain.retained.length > 1, "expected launch prompt evidence");
+      const mailboxPath = env
+        .filter((entry) => entry.startsWith("PI_HERDSMAN_MAILBOX="))
+        .at(-1)
+        ?.split("=")
+        .slice(1)
+        .join("=");
+      assert.ok(mailboxPath);
+      const envValue = (key: string) =>
+        env
+          .filter((entry) => entry.startsWith(key + "="))
+          .at(-1)!
+          .slice(key.length + 1);
+      const label = envValue("PI_HERDSMAN_LABEL");
+      if (label === "core-bound") {
+        realMailbox.writeAgentStartupOutcome(mailboxPath, {
+          version: 5,
+          build: support.HERDSMAN_BUILD,
+          status: "failed",
+          stage: "definition",
+          error: "definition failed",
+          agentLabel: label,
+          ownerSessionId: envValue("PI_HERDSMAN_OWNER_SESSION_ID"),
+          workspaceId: envValue("PI_HERDSMAN_WORKSPACE_ID"),
+          runId,
+          paneId: "t2",
+        });
+        return { session: reservation, process: { address: "t2" } };
+      }
+      const mailboxEvidence = mailboxPath + "/synthetic-launch-evidence";
+      support.realFs.writeFileSync(mailboxEvidence, "already-starting child");
+      coreUncertain.retained.push(mailboxEvidence);
+      throw new TerminalLaunchUnverified(
+        "Core launch outcome unverified; preserve reservation and do not retry",
+      );
+    },
+    async verifyCoreLive(...args: Parameters<typeof realCore.verifyCoreLive>) {
+      if (!coordinatorLaunch) return realCore.verifyCoreLive(...args);
+    },
+    async verifyCoreChild(...args: Parameters<typeof realCore.verifyCoreChild>) {
+      assert.ok(managedObservation, "unexpected managed Core observation");
+      return managedObservation(...args);
+    },
+    async observeCoreAgent(_owner: CoreBinding, target: { address: string }) {
+      const state = nativeStatus?.get(target.address);
+      if (!state) throw new Error("native status unavailable");
+      return state;
+    },
+    async observeManagedCoreSession() {
+      assert.ok(assignedObservation, "unexpected Coordinator observation");
+      return assignedObservation;
+    },
+    async verifyCoreCoordinatorOwner(
+      _ctx: unknown,
+      proof: ReturnType<typeof realCore.coreStartupProof>,
+    ) {
+      assert.deepEqual(proof, expectedManagerProof);
+      if (!coreManagerLive) throw new Error("Manager native identity changed");
+    },
+    async verifyCoreCoordinator() {
+      assert.ok(assignedObservation);
+      return realCore.coreStartupProof(assignedObservation);
+    },
+    async observeOrdinaryCoreSession() {
+      assert.ok(coreSession, "unexpected ordinary Core observation");
+      return {
+        terminal: {},
+        session: coreSession,
+        server: { id: coreId },
+        process: { address: "t1" },
+      };
+    },
+    async verifyOrdinaryCoreSession(binding: { session: unknown }) {
+      if (coordinatorLaunch) return;
+      assert.deepEqual(binding.session, coreSession);
+    },
+  },
+});
 const support = await import("./support.ts");
+const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");
+
+function setCoreEnvironment(t: import("node:test").TestContext) {
+  support.setLeadEnvironment();
+  const keys = [
+    ...Object.keys(process.env).filter((key) => key.startsWith("HERDR_")),
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "PI_SUBAGENT_CHILD",
+    "PI_SUBAGENT_PARENT_SESSION",
+  ];
+  const previous = keys.map((key) => process.env[key]);
+  for (const key of keys) delete process.env[key];
+  process.env.HC_TERMINAL_ID = "t1";
+  process.env.HC_TERMINAL_SOCKET = join(support.testTmpRoot, "core.sock");
+  t.after(() =>
+    keys.forEach((key, index) => {
+      const value = previous[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }),
+  );
+}
+
+test("ordinary Core admission holds the exact session lock and projects fresh delegation", async (t) => {
+  setCoreEnvironment(t);
+  const { readConfig, updateConfig } = await import("./config.ts");
+  const originalMode = readConfig().defaultLeadExecution;
+  updateConfig("defaultLeadExecution", "orchestrate");
+  t.after(() => updateConfig("defaultLeadExecution", originalMode));
+  const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
+  const path = join(support.testTmpRoot, "ordinary-core.jsonl");
+  const id = ctx.sessionManager.getSessionId();
+  coreSession = { id, path };
+  t.after(() => {
+    coreSession = undefined;
+  });
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }],
+    exec: async () => assert.fail("unexpected external command"),
+  });
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  support.registerExtension!(lead.pi as never);
+  try {
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.match(notices.at(-1)!, /ordinary Lead binding verified/);
+    assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+    assert.ok(!support.realFs.existsSync(path));
+    assert.deepEqual(lead.pi.getActiveTools(), ["delegate_agent"]);
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+    assert.match(
+      event.systemPromptOptions.sections.pi_herdsman_lead_execution!,
+      /Run independent assignments in parallel/,
+    );
+  } finally {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+  }
+  assert.ok(!support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+});
+
+test("ordinary Core admission refuses saved supervision or an exact assigned session", async (t) => {
+  setCoreEnvironment(t);
+  const storage = await import("./supervision.ts");
+  const runtime = storage.supervisionRuntime(join(support.testTmpRoot, "legacy-assignment.sock"));
+  const base = support.fakeContext();
+  const id = base.sessionManager.getSessionId();
+  const path = join(support.testTmpRoot, "core-authority-refusal.jsonl");
+  coreSession = { id, path };
+  t.after(() => {
+    coreSession = undefined;
+    support.realFs.rmSync(runtime.root, { recursive: true, force: true });
+  });
+  const refuse = async (ctx: typeof base, expected: RegExp) => {
+    const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+    const notices: string[] = [];
+    ctx.ui.notify = (message) => {
+      notices.push(message);
+    };
+    support.registerExtension!(lead.pi as never);
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.match(notices.at(-1)!, expected);
+    assert.equal(support.realFs.existsSync(realLock.sessionActivationLockPath(path)), false);
+    assert.deepEqual(lead.pi.getActiveTools(), []);
+    lead.events.get("session_shutdown")![0]!({}, ctx);
+  };
+  await refuse(
+    support.fakeContext(
+      [],
+      [
+        {
+          type: "custom",
+          customType: "pi-herdsman-role",
+          data: { sessionId: id, role: "chief", leadTools: [] },
+        },
+      ],
+    ),
+    /saved role/,
+  );
+  storage.writeProjectAssignment(runtime, {
+    version: 2,
+    id,
+    repoKey: "assigned-repo",
+    branch: "assigned-branch",
+    text: "exact assignment without checkout provenance",
+  });
+  await refuse(base, /saved role, assigned session/);
+});
+
+test("a partial Core managed launch does not fall back to ordinary admission", async (t) => {
+  setCoreEnvironment(t);
+  process.env.PI_HERDSMAN_CORE_RESERVATION = "";
+  t.after(() => {
+    delete process.env.PI_HERDSMAN_CORE_RESERVATION;
+  });
+  const lead = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  const ctx = support.fakeContext();
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  support.registerExtension!(lead.pi as never);
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.match(notices.at(-1)!, /Managed Agent startup rejected/);
+  assert.deepEqual(lead.tools, []);
+});
+
+test("Core managed admission verifies again before publishing the ready proof", async (t) => {
+  for (const allow of [false, true]) {
+    await t.test(allow ? "exact startup" : "identity lost before ready", async (t) => {
+      setCoreEnvironment(t);
+      support.setAgentEnvironment("core-managed", ["child"]);
+      for (const key of Object.keys(process.env))
+        if (key.startsWith("HERDR_")) delete process.env[key];
+      const workspaceId = realCore.coreWorkspace(coreId, process.env.PI_HERDSMAN_OWNER_SESSION_ID!);
+      const mailbox = realMailbox.agentMailboxPath(workspaceId, "core-managed");
+      const releaseMailbox = realMailbox.claimAgentMailbox(mailbox);
+      process.env.PI_HERDSMAN_WORKSPACE_ID = workspaceId;
+      process.env.PI_HERDSMAN_MAILBOX = mailbox;
+      process.env.PI_HERDSMAN_ROOT_SESSION_ID = process.env.PI_HERDSMAN_OWNER_SESSION_ID;
+      process.env.PI_HERDSMAN_DEPTH = "1";
+      process.env.HC_TERMINAL_ID = "t2";
+      const entries: unknown[] = [];
+      const ctx = support.fakeAgentContext(entries);
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      assert.ok(sessionFile);
+      const binding: CoreBinding = {
+        server: {
+          id: coreId,
+          endpoint: process.env.HC_TERMINAL_SOCKET!,
+          socket: "socket-instance",
+          pid: 1,
+          birth: "core-instance",
+          peer: "1:1",
+        },
+        process: {
+          argv: ["native-observed"],
+          address: "t2",
+          cwd: ctx.cwd,
+          birth: "pi-instance",
+          created: 1,
+          pid: process.pid,
+        },
+        session: {
+          id: ctx.sessionManager.getSessionId(),
+          path: sessionFile,
+        },
+      };
+      let observations = 0;
+      managedObservation = async (context, runId, owner, scope, root) => {
+        assert.equal(context, ctx);
+        assert.equal(runId, process.env.PI_HERDSMAN_RUN_ID);
+        assert.equal(scope, workspaceId);
+        assert.equal(owner, process.env.PI_HERDSMAN_OWNER_SESSION_ID);
+        assert.equal(root, owner);
+        assert.equal(realMailbox.readAgentState(mailbox), undefined);
+        if (++observations === 2 && !allow) throw new Error("managed binding changed");
+        return binding;
+      };
+      const pi = support.fakePi({ entries });
+      t.after(() => {
+        for (const shutdown of pi.events.get("session_shutdown") ?? []) shutdown();
+        managedObservation = undefined;
+        releaseMailbox();
+        realMailbox.removeAgentMailbox(mailbox);
+      });
+      support.registerExtension!(pi.pi as never);
+      for (const start of pi.events.get("session_start") ?? [])
+        await start({ reason: "startup" }, ctx);
+      assert.equal(observations, 2);
+      const outcome = realMailbox.readAgentStartupOutcome(mailbox);
+      if (allow) {
+        assert.equal(outcome?.status, "ready", JSON.stringify(outcome));
+        assert.deepEqual(outcome.execution, realCore.coreStartupProof(binding));
+        assert.deepEqual((outcome.execution as { server: unknown }).server, binding.server);
+        assert.equal(realMailbox.readAgentState(mailbox)?.piSessionId, binding.session.id);
+      } else {
+        assert.equal(outcome?.status, "failed");
+        assert.equal(realMailbox.readAgentState(mailbox), undefined);
+      }
+    });
+  }
+});
+
+test("Core scratch Lead startup takes only the exact session lock and rejects Coordinator intent", async (t) => {
+  setCoreEnvironment(t);
+  t.after(() => {
+    coreSession = undefined;
+  });
+  const sessionPath = join(support.testTmpRoot, "scratch-lead.jsonl");
+  const lock = realLock.sessionActivationLockPath(sessionPath);
+  const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  const exec = async () => assert.fail("unexpected external command");
+  const supervised = support.fakePi({
+    exec,
+    flagValues: new Map([[COORDINATOR_LAUNCH_FLAG, "intent"]]),
+  });
+  support.registerExtension!(supervised.pi as never);
+  await supervised.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.match(notices.at(-1)!, /does not support supervised Coordinator startup/);
+  assert.equal(support.realFs.existsSync(lock), false);
+
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
+  const lead = support.fakePi({ exec, allTools: [{ name: "delegate_agent" }] });
+  support.registerExtension!(lead.pi as never);
+  const locks = () =>
+    support.realFs
+      .readdirSync(support.testTmpRoot, { recursive: true })
+      .filter((entry) => entry.includes("coordinator-admission-"));
+  const before = locks();
+  try {
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.match(notices.at(-1)!, /ordinary Lead binding verified/);
+    assert.equal(support.realFs.existsSync(lock), true);
+    assert.deepEqual(locks(), before);
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+    assert.match(event.systemPromptOptions.sections.agent_definitions!, /"name":"scout"/);
+    assert.ok(event.systemPromptOptions.sections.pi_herdsman_lead_execution);
+    assert.ok(!lead.pi.getActiveTools().includes("delegate_work"));
+    assert.ok(!lead.pi.getActiveTools().includes("start_coordinator"));
+    const start = lead.tools.find((tool) => tool.name === "start_coordinator")!;
+    assert.deepEqual(start.parameters.required, ["role", "checkout"]);
+    assert.equal(start.parameters.properties.role.const, "manager");
+    assert.equal(start.parameters.properties.workspace, undefined);
+    assert.deepEqual(
+      lead.tools.map((tool) => tool.name),
+      [
+        "list_staff",
+        "message_staff",
+        "delegate_work",
+        "start_coordinator",
+        "list_agents",
+        "delegate_agent",
+        "read_agent_transcript",
+        "message_chief",
+        "load_skill",
+      ],
+    );
+  } finally {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+  }
+  assert.equal(support.realFs.existsSync(lock), false);
+});
+
+test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {
+  setCoreEnvironment(t);
+  const entries: unknown[] = [];
+  const context = support.fakeContext(entries);
+  const ctx = { ...context, cwd: support.testTmpRoot, mode: "rpc" as const, hasUI: true };
+  const sessionPath = join(support.testTmpRoot, "menu-lead.jsonl");
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: sessionPath };
+  const { readConfig, updateConfig } = await import("./config.ts");
+  const originalDepth = readConfig().maxAgentDepth;
+  const originalOverrides = readConfig().allowAgentModelOverrides;
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => notices.push(message);
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }, { name: "read" }],
+    activeTools: ["read"],
+    exec: async () => assert.fail("Core presentation must not call legacy Herdr"),
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    coreSession = undefined;
+    updateConfig("maxAgentDepth", originalDepth);
+    updateConfig("allowAgentModelOverrides", originalOverrides);
+  });
+  await lead.commandOptions.get("herdsman").handler("", ctx);
+  assert.match(notices.at(-1)!, /requires a verified ordinary Lead/);
+  ctx.ui.setWidget = (key, content) => {
+    assert.equal(key, "pi-herdsman");
+    assert.equal(typeof content, "function");
+    throw new Error("widget factory unavailable");
+  };
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, { ...ctx, mode: "tui" });
+  assert.ok(
+    notices.some((notice) => /status unavailable.*widget factory unavailable/.test(notice)),
+  );
+  assert.ok(notices.some((notice) => notice.includes("binding verified")));
+  assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(sessionPath)));
+  assert.deepEqual(lead.pi.getActiveTools(), ["read", "delegate_agent"]);
+  assert.deepEqual(lead.commands, [
+    "lead",
+    "lead-flexible",
+    "lead-orchestrate",
+    "herdsman",
+    "herdsman-version",
+    "herdsman-stats",
+    "herdsman-definitions",
+    "herdsman-placement",
+    "manager",
+    "manager-leave",
+    "chief",
+    "chief-leave",
+  ]);
+  await lead.commandOptions.get("lead-orchestrate").handler("", { ...ctx, isIdle: () => false });
+  assert.match(notices.at(-1)!, /Pi is busy/);
+  await lead.commandOptions.get("lead-orchestrate").handler("", ctx);
+  assert.match(notices.at(-1)!, /Lead execution: orchestrate/);
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+  assert.match(
+    event.systemPromptOptions.sections.pi_herdsman_lead_execution!,
+    /Run independent assignments in parallel/,
+  );
+  const keyboardCtx = { ...ctx, mode: "tui" as const, ui: { ...ctx.ui } };
+  keyboardCtx.ui.custom = async (factory: any) =>
+    new Promise((resolve) => {
+      const component = factory(
+        { requestRender() {} },
+        ctx.ui.theme,
+        { matches: (data: string, key: string) => data === key },
+        resolve,
+      );
+      component.handleInput("tui.select.up");
+      component.handleInput("tui.select.confirm");
+    });
+  await lead.commandOptions.get("lead").handler("", keyboardCtx);
+  assert.match(notices.at(-1)!, /Lead execution: flexible/);
+  const transcript = lead.tools.find(({ name }) => name === "read_agent_transcript")!;
+  const unavailable = await transcript.execute(
+    "read",
+    { agent: "not-owned" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(unavailable.details.error.category, "target_not_found");
+  updateConfig("allowAgentModelOverrides", true);
+  for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+  const delegate = lead.tools.filter(({ name }) => name === "delegate_agent").at(-1)!;
+  assert.ok(delegate.parameters.properties.model);
+  assert.equal(delegate.parameters.properties.cwd, undefined);
+  const list = lead.tools.find(({ name }) => name === "list_agents")!;
+  assert.deepEqual((await list.execute("list", {}, undefined, undefined, ctx)).details.agents, []);
+  await lead.commandOptions.get("herdsman-stats").handler("", ctx);
+  assert.match(notices.at(-1)!, /Managed agents · 0 sessions/);
+  const childPath = join(support.testTmpRoot, "usage-scout.jsonl");
+  support.realFs.writeFileSync(childPath, "");
+  const child = {
+    id: support.PARENT_SESSION_ID,
+    path: childPath,
+    entries: [
+      {
+        type: "custom",
+        customType: "pi-herdsman-agent-definition",
+        data: {
+          sessionId: support.PARENT_SESSION_ID,
+          definition: "scout",
+          label: "usage-scout",
+        },
+      },
+      {
+        type: "usage",
+        provider: "test",
+        model: "usage",
+        usage: {
+          input: 123,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: { total: 0.125 },
+        },
+      },
+    ],
+  };
+  support.nativeSessions.set(childPath, child);
+  t.after(() => {
+    support.nativeSessions.delete(childPath);
+    support.realFs.unlinkSync(childPath);
+  });
+  const receipt = {
+    version: 1,
+    action: "delegate",
+    owner_session_id: ctx.sessionManager.getSessionId(),
+    session_id: child.id,
+    session_path: childPath,
+    request_id: support.REQUEST_ID,
+    agent: "usage-scout",
+    definition: "scout",
+  };
+  const entry = {
+    type: "custom",
+    customType: "pi-herdsman-agent-accepted-assignment",
+    data: receipt,
+  };
+  entries.push({ ...entry, data: { ...receipt, session_id: support.CHILD_SESSION_ID } });
+  await lead.commandOptions.get("herdsman-stats").handler("", ctx);
+  assert.match(notices.at(-1)!, /Managed agents · 0 sessions/);
+  assert.match(notices.at(-1)!, /Coverage incomplete/);
+  entries.splice(0, entries.length, entry);
+  await lead.commandOptions.get("herdsman-stats").handler("", ctx);
+  assert.match(notices.at(-1)!, /Managed agents · 1 session/);
+  assert.ok(notices.at(-1)!.includes("test/usage  123  $0.125"));
+  const screens: string[] = [];
+  ctx.ui.select = async (title, items) => {
+    screens.push(title);
+    if (screens.length === 1) {
+      assert.deepEqual(
+        items.map((item) => item.split("  ")[0]),
+        ["Lead mode", "Agents & definitions", "Manager", "Settings", "Usage & costs"],
+      );
+      assert.equal(
+        items.some((item) =>
+          /chief|placement|recovery|stop|remove|termination|destructive/i.test(item),
+        ),
+        false,
+      );
+      return "Settings";
+    }
+    if (screens.length === 2) {
+      assert.deepEqual(items, ["Sessions & agents", "Interface", "Delegation options"]);
+      return "Delegation options";
+    }
+    if (screens.length === 3) {
+      assert.equal(
+        items.some((item) => item.includes("other directories")),
+        false,
+      );
+      return items.find((item) => item.startsWith("Agent nesting limit"));
+    }
+    if (screens.length === 4) return items.find((item) => item.startsWith("4 levels"));
+    return undefined;
+  };
+  await lead.commandOptions.get("herdsman").handler("", ctx);
+  assert.deepEqual(screens.slice(1, 4), ["Settings", "Delegation options", "Agent nesting limit"]);
+  assert.equal(readConfig().maxAgentDepth, 4);
+  let definitionScreens = 0;
+  ctx.ui.select = async (_title, items) => {
+    if (++definitionScreens === 1) return "Ordinary Lead profiles";
+    if (definitionScreens === 2) {
+      assert.deepEqual(
+        items.map((item) => item.split("  ")[0]),
+        ["flexible-lead (lead)", "orchestrator-lead (lead)"],
+      );
+    }
+    return undefined;
+  };
+  await lead.commandOptions.get("herdsman-definitions").handler("", ctx);
+  assert.equal(definitionScreens, 3);
+  const placement = readConfig().spawnPlacement;
+  for (const requested of ["", "tab", "subtree", "split"]) {
+    await lead.commandOptions.get("herdsman-placement").handler(requested, ctx);
+    assert.match(notices.at(-1)!, /Exact agent terminal placement is unavailable/);
+    assert.equal(readConfig().spawnPlacement, placement);
+  }
+  for (const handler of lead.events.get("agent_start")!) await handler({}, ctx);
+  for (const handler of lead.events.get("agent_before_settle")!) {
+    await handler({ outcome: "error" }, ctx);
+  }
+  for (const handler of lead.events.get("agent_settled")!) await handler({ aborted: false }, ctx);
+  assert.equal(
+    lead.entries.some(
+      (entry) => (entry as { data?: { phase?: string } }).data?.phase === "report_pending",
+    ),
+    false,
+  );
+  assert.equal(lead.calls.length, 0);
+});
+
+test("Core result delivery reports retry exhaustion without releasing ownership or evidence", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
+  const context = support.fakeContext();
+  const build = support.HERDSMAN_BUILD;
+  const ownerSessionId = context.sessionManager.getSessionId();
+  const workspaceId = realCore.coreWorkspace(coreId, ownerSessionId);
+  const label = "core-delivery-deadline";
+  const mailboxPath = realMailbox.agentMailboxPath(workspaceId, label);
+  const requestId = support.REQUEST_ID;
+  const piSessionId = support.CHILD_SESSION_ID;
+  const piSessionFile = join(support.testTmpRoot, piSessionId + ".jsonl");
+  const identity = {
+    version: 5 as const,
+    workspaceId,
+    ownerSessionId,
+    runId: piSessionId,
+    agentLabel: label,
+    paneId: "t35",
+  };
+  const state = {
+    ...identity,
+    build,
+    rootSessionId: ownerSessionId,
+    cwd: context.cwd,
+    piSessionId,
+    piSessionFile,
+    activeRequestId: requestId,
+    agentDefinition: "scout",
+    updatedAt: Date.now(),
+    lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+  };
+  const startup = { ...identity, build, status: "ready" as const, execution: {} };
+  const result = {
+    ...identity,
+    rootSessionId: ownerSessionId,
+    requestId,
+    status: "completed" as const,
+    text: "retain the result",
+    completedAt: Date.now(),
+  };
+  let probes = 0;
+  const runtime: Runtime = {
+    ...state,
+    label,
+    mailboxPath,
+    exitExecution: {
+      binding: {
+        paneId: identity.paneId,
+        cwd: context.cwd,
+        async verifyLive() {},
+        session: { id: piSessionId, path: piSessionFile },
+        verifyStartup() {},
+        async settled() {
+          probes++;
+          return false;
+        },
+      },
+    },
+  };
+  const errors: unknown[][] = [];
+  const controller = createAgentController(
+    support.fakePi().pi as never,
+    {
+      build,
+      freshTerminal: { owner: () => ({ sessionId: ownerSessionId, async verify() {} }) },
+      scope: { kind: "root" },
+      registerRecipientFanIn: false,
+      appendError: (_ctx: unknown, kind: string, error: unknown) => {
+        errors.push([kind, error]);
+      },
+      onChanged() {},
+      sendResultMessage: () => assert.fail("delivery must not precede settlement"),
+    } as unknown as AgentControllerOptions,
+  );
+  t.after(() => {
+    controller.shutdown();
+    support.realFs.rmSync(mailboxPath, { recursive: true, force: true });
+  });
+  realMailbox.writeAgentState(mailboxPath, state);
+  realMailbox.writeAgentStartupOutcome(mailboxPath, startup);
+  realMailbox.writeResult(mailboxPath, result);
+  controller.setRuntime(runtime);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+
+  assert.equal(await controller.deliverResult(runtime, context as never, result), false);
+  assert.match(runtime.cleanupError!, /Result delivery failed; retrying:.*not exited naturally/);
+  assert.equal(probes, 1);
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const diagnostic = runtime.cleanupError;
+  assert.match(
+    diagnostic!,
+    /retry deadline reached.*Core settlement unverified.*terminal and mailbox/,
+  );
+  assert.deepEqual(errors, [["pi_herdsman_cleanup_error", diagnostic]]);
+  assert.equal(probes, 2);
+  t.mock.timers.tick(250);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(probes, 2, "exhaustion schedules no further retry");
+  assert.equal(controller.runtimeForLabel(label), runtime);
+  assert.equal(runtime.activeRequestId, requestId);
+  assert.equal(runtime.completedRequestId, undefined);
+  assert.equal(runtime.exitExecution?.settled, undefined);
+  assert.deepEqual(realMailbox.readAgentState(mailboxPath), state);
+  assert.deepEqual(realMailbox.readAgentStartupOutcome(mailboxPath), startup);
+  assert.deepEqual(realMailbox.readResult(mailboxPath, requestId), result);
+});
+
+test("Core status keeps an exact nested completed or unknown child below its working parent", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
+  const { StatusWidget } = await import("./presentation.ts");
+  const ctx = support.fakeContext();
+  const rootSessionId = ctx.sessionManager.getSessionId();
+  const workspaceId = realCore.coreWorkspace(coreId, rootSessionId);
+  const requestId = support.REQUEST_ID;
+  const build = support.HERDSMAN_BUILD;
+  const binding = { session: { id: rootSessionId } } as CoreBinding;
+  nativeStatus = new Map([
+    ["t31", "live"],
+    ["t32", "exited"],
+  ]);
+  const paths: string[] = [];
+  const sessionDir = support.realFs.realpathSync(support.testTmpRoot);
+  const parentFile = join(sessionDir, support.PARENT_SESSION_ID + ".jsonl");
+  const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
+  const { coreTerminalOwner } = await import("./herdr-core-execution.ts");
+  const { legacyAgentExecution } = await import("./herdr.ts");
+  const owner = { ...coreTerminalOwner(binding), async verify() {} };
+  const pi = support.fakePi().pi as never;
+  const controller = createAgentController(pi, {
+    build,
+    legacyTerminal: legacyAgentExecution(pi),
+    freshTerminal: {
+      owner: () => owner,
+      assertLaunchSupported: realCore.assertCoreLaunchSupported,
+    },
+    scope: { kind: "root" },
+    workspaceId: () => workspaceId,
+    agentDefinitions: async () => [],
+    registerRecipientFanIn: false,
+  } as unknown as AgentControllerOptions);
+  const widget = new StatusWidget();
+  t.after(() => {
+    widget.dispose();
+    controller.shutdown();
+    nativeStatus = undefined;
+    for (const path of paths) support.realFs.rmSync(path, { recursive: true });
+    support.realFs.rmSync(parentFile, { force: true });
+  });
+  const states = [
+    {
+      ownerSessionId: rootSessionId,
+      piSessionId: support.PARENT_SESSION_ID,
+      paneId: "t31",
+      agentLabel: "widget-parent",
+      activeRequestId: requestId,
+    },
+    {
+      ownerSessionId: support.PARENT_SESSION_ID,
+      piSessionId: support.CHILD_SESSION_ID,
+      paneId: "t32",
+      agentLabel: "widget-leaf",
+      completedRequestId: requestId,
+    },
+  ];
+  for (const identity of states) {
+    const path = realMailbox.agentMailboxPath(workspaceId, identity.agentLabel);
+    paths.push(path);
+    const now = Date.now();
+    const launch = {
+      workspaceId,
+      build,
+      runId: identity.piSessionId,
+      version: 5 as const,
+      ownerSessionId: identity.ownerSessionId,
+      agentLabel: identity.agentLabel,
+      paneId: identity.paneId,
+    };
+    realMailbox.writeAgentState(path, {
+      ...launch,
+      ...identity,
+      rootSessionId,
+      cwd: ctx.cwd,
+      piSessionFile: join(sessionDir, identity.piSessionId + ".jsonl"),
+      agentDefinition: "scout",
+      updatedAt: now,
+      lastAck: { requestId, accepted: true, acknowledgedAt: now },
+    });
+    realMailbox.writeAgentStartupOutcome(path, { ...launch, status: "ready", execution: {} });
+  }
+  const leaf = states[1]!;
+  const receipt = {
+    type: "custom_message",
+    customType: "pi-herdsman-agent-result",
+    details: {
+      runId: leaf.piSessionId,
+      requestId,
+      ownerSessionId: leaf.ownerSessionId,
+      workspaceId,
+      agentLabel: leaf.agentLabel,
+      paneId: leaf.paneId,
+      cwd: ctx.cwd,
+      piSessionId: leaf.piSessionId,
+      piSessionFile: join(sessionDir, leaf.piSessionId + ".jsonl"),
+      status: "completed",
+    },
+  };
+  const settlement = {
+    type: "custom",
+    customType: "pi_herdsman_core_settled",
+    data: { runId: leaf.piSessionId, requestId, address: leaf.paneId },
+  };
+  for (const [entries, expected] of [
+    [[], "settling"],
+    [[receipt], "settling"],
+    [[settlement], "settling"],
+    [
+      [{ ...receipt, details: { ...receipt.details, ownerSessionId: rootSessionId } }, settlement],
+      "settling",
+    ],
+    [[receipt, { ...settlement, data: { ...settlement.data, address: "t99" } }], "settling"],
+    [[receipt, settlement], "done"],
+  ] as const) {
+    support.realFs.writeFileSync(
+      parentFile,
+      [
+        {
+          type: "session",
+          version: CURRENT_SESSION_VERSION,
+          id: support.PARENT_SESSION_ID,
+          cwd: ctx.cwd,
+        },
+        ...entries,
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n",
+    );
+    assert.equal((await controller.observeFreshAgentStatus(ctx)).agents[1]?.state, expected);
+  }
+  const snapshot = await controller.observeFreshAgentStatus(ctx);
+  assert.deepEqual(
+    snapshot.agents.map(({ label, state, parentLabel }) => [label, state, parentLabel]),
+    [
+      ["widget-parent", "working", undefined],
+      ["widget-leaf", "done", "widget-parent"],
+    ],
+  );
+  const parentPath = paths[0]!;
+  const parent = realMailbox.readAgentState(parentPath)!;
+  let childLive = true;
+  controller.setRuntime({
+    ...parent,
+    label: parent.agentLabel,
+    agentDefinition: "scout",
+    mailboxPath: parentPath,
+    exitExecution: {
+      binding: {
+        paneId: parent.paneId,
+        cwd: parent.cwd,
+        session: { id: parent.piSessionId, path: parentFile },
+        verifyStartup() {},
+        async verifyLive() {
+          if (!childLive) throw new Error("exact execution no longer live");
+        },
+        async settled() {
+          return !childLive;
+        },
+      },
+    },
+  });
+  const list = () => controller.action(ctx as never, { action: "list" });
+  assert.deepEqual((await list()).agents, [
+    {
+      agent: parent.agentLabel,
+      agent_definition: "scout",
+      state: "working",
+      parent_label: undefined,
+      available_tools: ["read_agent_transcript"],
+      managed: true,
+    },
+    {
+      agent: leaf.agentLabel,
+      agent_definition: "scout",
+      state: "done",
+      parent_label: parent.agentLabel,
+      available_tools: [],
+      managed: true,
+    },
+  ]);
+  childLive = false;
+  await assert.rejects(
+    controller.action(ctx as never, { action: "transcript", agent: parent.agentLabel }),
+    /exact execution no longer live/,
+  );
+  assert.deepEqual(
+    ((await list()).agents as { available_tools: string[] }[])[0]?.available_tools,
+    [],
+  );
+  widget.setSnapshot(snapshot);
+  assert.equal(widget.render(40)[2], "   └─ ○ scout  widget-leaf");
+  assert.match(widget.render(16)[2]!, /^   └─ ○ scout/u);
+  nativeStatus = new Map([["t31", "live"]]);
+  const uncertain = await controller.observeFreshAgentStatus(ctx);
+  assert.equal(uncertain.agents[1]?.state, "unknown");
+  assert.equal(uncertain.agents[1]?.parentLabel, "widget-parent");
+});
+
+test("Core pending rows preserve unavailable inventory without changing the legacy widget", async () => {
+  const { createAgentStatusRuntime } = await import("./agent-controller.ts");
+  for (const preserveUnavailableWithPending of [false, true]) {
+    const runtime = createAgentStatusRuntime();
+    const snapshot = { agents: [], stale: false, unavailable: true };
+    runtime.configure({
+      preserveUnavailableWithPending,
+      loadSnapshot: async () => snapshot,
+      pendingStartEntries: () => [
+        { label: "pending", definition: "scout", runId: "run", startedAt: Date.now() },
+      ],
+      clearPendingStart: () => false,
+      runtimeForLabel: () => undefined,
+      ownToolsSnapshot: () => ({}),
+    });
+    const ctx = { ...support.fakeContext(), hasUI: true };
+    let rows: readonly string[] = [];
+    ctx.ui.setWidget = (_key, factory) => {
+      if (typeof factory === "function")
+        rows = factory({ requestRender() {} } as never, ctx.ui.theme).render(60);
+    };
+    try {
+      runtime.setSnapshot(snapshot);
+      runtime.start(ctx);
+      assert.equal(rows[0]?.includes("unavailable"), preserveUnavailableWithPending);
+      assert.match(rows[1]!, /pending/);
+    } finally {
+      runtime.shutdown();
+    }
+  }
+});
+
+test("Core keeps valid Flexible tool restrictions when Agent discovery fails", async (t) => {
+  setCoreEnvironment(t);
+  const cwd = support.realFs.mkdtempSync(join(support.testTmpRoot, "restricted-core-"));
+  const entries: unknown[] = [];
+  const ctx = { ...support.fakeContext(entries), cwd };
+  const path = join(cwd, "lead.jsonl");
+  coreSession = { id: ctx.sessionManager.getSessionId(), path };
+  const profiles = join(cwd, ".pi", "coordinators", "leads");
+  const agents = join(cwd, ".pi", "agents");
+  support.realFs.mkdirSync(profiles, { recursive: true });
+  support.realFs.mkdirSync(agents, { recursive: true });
+  support.realFs.writeFileSync(
+    join(profiles, "flexible-lead.md"),
+    "---\nname: flexible-lead\ntools: [read]\n---\nrestricted Core profile\n",
+  );
+  support.realFs.writeFileSync(join(agents, "invalid.md"), "---\nname: [\n---\n");
+  const lead = support.fakePi({
+    entries,
+    activeTools: ["read", "bash", "delegate_agent"],
+    allTools: ["read", "bash", "delegate_agent"].map((name) => ({ name })),
+    exec: async () => assert.fail("no external command"),
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    coreSession = undefined;
+    support.realFs.rmSync(cwd, { recursive: true });
+  });
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+  assert.deepEqual(lead.pi.getActiveTools(), ["read"]);
+  assert.equal(
+    (
+      (await lead.events.get("tool_call")![0]!({ toolName: "delegate_agent" }, ctx)) as {
+        block: boolean;
+      }
+    ).block,
+    true,
+  );
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+  assert.match(
+    event.systemPromptOptions.sections.pi_herdsman_lead_execution!,
+    /restricted Core profile/,
+  );
+  assert.equal(event.systemPromptOptions.sections.agent_definitions, undefined);
+  assert.ok(
+    entries.some(
+      (entry) => (entry as { customType?: string }).customType === "pi_herdsman_definition_error",
+    ),
+  );
+});
+
+test("Core launch refusal leaves no delegation locks, mailbox, evidence or reserved session", async (t) => {
+  setCoreEnvironment(t);
+  const pi = support.fakePi({ exec: async () => assert.fail("unexpected external command") });
+  support.registerExtension!(pi.pi as never);
+  const delegate = pi.tools.find((tool) => tool.name === "delegate_agent");
+  assert.ok(delegate);
+  const durablePaths = () =>
+    [support.testTmpRoot, support.PI_AGENT_ROOT].map((root) =>
+      support.realFs.readdirSync(root, { recursive: true }).sort(),
+    );
+  const before = durablePaths();
+  const result = await delegate.execute(
+    "core-refusal",
+    { definition: "scout", label: "core-refusal", task: "Read the assignment." },
+    undefined,
+    undefined,
+    support.fakeContext(),
+  );
+  assert.equal(result.details.ok, false);
+  assert.match(result.details.error.message, /native launch transport unavailable/);
+  assert.deepEqual(durablePaths(), before);
+});
+
+test("ordinary Core shares a checkout, rechecks exact claims, and fences uncertain launches", async (t) => {
+  setCoreEnvironment(t);
+  const ctx = { ...support.fakeContext(), cwd: support.testTmpRoot };
+  const sessionDir = support.realFs.mkdtempSync(join(ctx.cwd, "core-uncertain-"));
+  coreSession = { id: ctx.sessionManager.getSessionId(), path: join(sessionDir, "lead.jsonl") };
+  coreUncertain = { sessionDir, attempts: 0, retained: [] };
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }],
+    exec: async () => assert.fail("unexpected external command"),
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    coreUncertain = undefined;
+    coreSession = undefined;
+  });
+  const storage = await import("./supervision.ts");
+  const runtime = storage.supervisionRuntime(join(sessionDir, "dispatch-assignment.sock"));
+  t.after(() => support.realFs.rmSync(runtime.root, { recursive: true, force: true }));
+  for (const checkoutPath of [support.realFs.realpathSync.native(ctx.cwd), undefined]) {
+    storage.writeProjectAssignment(runtime, {
+      version: 2,
+      id: support.PARENT_SESSION_ID,
+      repoKey: checkoutPath ? "same-checkout" : "unavailable-unrelated-repository",
+      branch: "independent",
+      ...(checkoutPath && { checkoutPath }),
+      text: "owned by a different session",
+    });
+  }
+  const lateRuntime = storage.supervisionRuntime(join(sessionDir, "late-assignment.sock"));
+  t.after(() => support.realFs.rmSync(lateRuntime.root, { recursive: true, force: true }));
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  assert.ok(support.realFs.existsSync(realLock.sessionActivationLockPath(coreSession.path)));
+  const tool = lead.tools.find((item) => item.name === "delegate_agent")!;
+  const delegate = (label: string) =>
+    tool.execute(
+      label,
+      { definition: "scout", label, task: "Test only." },
+      undefined,
+      undefined,
+      ctx,
+    );
+  coreUncertain.beforeDispatch = () => {
+    storage.writeProjectAssignment(lateRuntime, {
+      version: 2,
+      id: ctx.sessionManager.getSessionId(),
+      repoKey: "late-assignment",
+      branch: "late",
+      text: "published between preflight and dispatch",
+    });
+  };
+  const refused = await delegate("core-session-claimed");
+  assert.match(refused.details.error.message, /This Pi session has a Manager assignment/);
+  assert.equal(coreUncertain.attempts, 0);
+  coreUncertain.beforeDispatch = undefined;
+  support.realFs.rmSync(lateRuntime.root, { recursive: true });
+  const boundFailure = await delegate("core-bound");
+  assert.match(boundFailure.details.error.message, /initialization failed: definition failed/);
+  assert.match((await delegate("core-bound")).details.error.message, /label already exists/);
+  assert.equal(coreUncertain.attempts, 1);
+  const result = await delegate("core-uncertain");
+  assert.match(result.details.error.message, /preserving lane evidence.*launch outcome unverified/);
+  for (const [index, path] of coreUncertain.retained.entries())
+    assert.equal(support.realFs.existsSync(path), true, "retained launch input " + index);
+  const list = lead.tools.find(({ name }) => name === "list_agents")!;
+  const listed = await list.execute("list", {}, undefined, undefined, ctx);
+  assert.deepEqual(
+    listed.details.agents.find(({ agent }: { agent: string }) => agent === "core-uncertain"),
+    {
+      agent: "core-uncertain",
+      agent_definition: "scout",
+      state: "unknown",
+      parent_label: undefined,
+      available_tools: [],
+      managed: true,
+    },
+  );
+  const retry = await delegate("core-uncertain-retry");
+  assert.match(retry.details.error.message, /unverified launch.*do not retry/);
+  assert.equal(coreUncertain.attempts, 2);
+});
 
 test("startup hands one held assignment-lock claim through task publication", async (t) => {
   support.setLeadEnvironment();
@@ -123,5 +1252,498 @@ test("startup hands one held assignment-lock claim through task publication", as
     support.resetAgentMailbox(startup.mailbox);
     assignmentClaims.delete(startup.mailbox);
     assignmentMailbox = undefined;
+  }
+});
+
+test("Core Coordinator dispatch accepts an early exact claim, but retains an ambiguous launch", async (t) => {
+  const { launchCoreCoordinator } = await import("./herdr-core-execution.ts");
+  const storage = await import("./supervision.ts");
+  for (const outcome of ["exact", "response-first", "wrong-child", "lost-response"] as const) {
+    await t.test(outcome, async (t) => {
+      const server = {
+        endpoint: join(support.testTmpRoot, outcome + ".sock"),
+        id: coreId,
+        socket: "core-socket",
+        pid: 1,
+        birth: "core-birth",
+        peer: "1:1",
+      };
+      const native = { backend: "core" as const, endpoint: server.endpoint, serverId: server.id };
+      const runtime = storage.supervisionRuntime(native);
+      const admission = realLock.acquireCoordinatorAdmission(undefined, native);
+      t.after(() => {
+        coordinatorLaunch = undefined;
+        admission.release();
+        support.realFs.rmSync(runtime.root, { recursive: true, force: true });
+      });
+      const owner: import("./herdr-core.ts").OrdinaryCoreBinding = {
+        server,
+        session: { id: "manager-session", path: join(support.testTmpRoot, "manager.jsonl") },
+        process: {
+          argv: ["native-observed"],
+          address: "t1",
+          birth: "manager-birth",
+          cwd: support.testTmpRoot,
+          pid: process.pid,
+          created: 1,
+        },
+        terminal: { tty: 42, launchPid: process.pid, launchBirth: "manager-birth" },
+        installed: {
+          core: "/core",
+          pi: "/pi",
+          profile: "/profile",
+          proof: "profile",
+          checkout: "repo",
+        },
+      };
+      const attempt = {
+        version: 2,
+        phase: "pending",
+        launchId: "adcd7ad9-3cf6-4003-b28a-b69dd22eda73",
+        sessionId: "lead-session",
+        sessionFile: join(support.testTmpRoot, "lead.jsonl"),
+        checkoutPath: join(support.testTmpRoot, "linked"),
+        canonicalRepoKey: join(support.testTmpRoot, ".git"),
+        assignmentRepoKey: join(support.testTmpRoot, ".git"),
+        role: "assigned-lead",
+        definition: "managed-lead",
+        branch: "project",
+        createdAt: Date.now(),
+        core: { owner: realCore.coreStartupProof(owner), leaseId: "manager-lease" },
+        admission: admission.claim,
+      } as const;
+      let dispatches = 0;
+      let publishLate: (() => void) | undefined;
+      coordinatorLaunch = async (
+        _owner,
+        session,
+        launchId,
+        _extension,
+        args,
+        _env,
+        _signal,
+        authority,
+      ) => {
+        assert.equal(launchId, attempt.launchId);
+        assert.ok(args.some((arg) => arg.startsWith("--" + COORDINATOR_LAUNCH_FLAG + "=")));
+        authority.dispatchIfAuthorized(() => dispatches++);
+        const child = {
+          server,
+          session,
+          process: {
+            ...owner.process,
+            cwd: attempt.checkoutPath,
+            address: "t2",
+            created: 2,
+            pid: process.pid + 1,
+            birth: "child-birth",
+          },
+        };
+        const publish = () => {
+          assert.throws(
+            () => storage.claimCoordinatorStartAttempt(runtime, attempt),
+            /native execution/,
+          );
+          const proof = realCore.coreStartupProof(child);
+          assert.throws(
+            () =>
+              storage.claimCoordinatorStartAttempt(runtime, attempt, {
+                ...proof,
+                server: { ...server, birth: "wrong-server" },
+              }),
+            /native execution/,
+          );
+          storage.claimCoordinatorStartAttempt(
+            runtime,
+            attempt,
+            outcome === "wrong-child"
+              ? { ...proof, process: { ...proof.process, birth: "different-child" } }
+              : proof,
+          );
+          storage.writeLeadCoordinationState(runtime, {
+            version: 1,
+            role: "lead",
+            instanceId: "344c208c-11c3-401b-9ec8-8a8ffae1c9a0",
+            piSessionId: attempt.sessionId,
+            updatedAt: Date.now(),
+            build: support.HERDSMAN_BUILD,
+            startupAttestation: {
+              kind: "model_restore",
+              assignmentId: attempt.sessionId,
+              generation: "344c208c-11c3-401b-9ec8-8a8ffae1c9a0",
+              result: "verified",
+              launchId,
+              coreExecution: proof,
+            },
+          });
+        };
+        if (outcome === "response-first") publishLate = publish;
+        else publish();
+        if (outcome === "lost-response") throw new TerminalLaunchUnverified("lost response");
+        return child;
+      };
+      const start = () =>
+        launchCoreCoordinator(owner, support.fakeContext(), runtime, attempt, {
+          extensionPath: "/extension",
+          agentArgs: [],
+          launch: {
+            launchId: attempt.launchId,
+            build: support.HERDSMAN_BUILD,
+            projectTrusted: true,
+          },
+          withAuthority: (operation) => operation(),
+        });
+      if (outcome === "exact" || outcome === "response-first") {
+        const ready = await start();
+        if (outcome === "response-first") {
+          assert.equal(await ready(), false);
+          assert.ok(publishLate);
+          publishLate();
+        }
+        assert.equal(await ready(), true);
+        assert.equal(storage.readCoordinatorStartAttempt(runtime, attempt.sessionId), undefined);
+      } else {
+        await assert.rejects(async () => (await start())(), /mismatched|lost response/);
+        assert.equal(
+          storage.readCoordinatorStartAttempt(runtime, attempt.sessionId)?.phase,
+          "claimed",
+        );
+        await assert.rejects(start, /already exists/);
+      }
+      assert.equal(dispatches, 1);
+    });
+  }
+});
+
+test("Core Assigned Lead publishes readiness and guards Agent assignment without legacy placement", async (t) => {
+  setCoreEnvironment(t);
+  process.env.PI_HERDSMAN_CORE_RESERVATION = JSON.stringify({ kind: "assigned-lead" });
+  const storage = await import("./supervision.ts");
+  const { coordinatorLaunchArgs } = await import("./coordinator-startup.ts");
+  const checkout = support.realFs.realpathSync.native(
+    support.realFs.mkdtempSync(join(support.testTmpRoot, "assigned-core-")),
+  );
+  const common = join(checkout, "common.git");
+  const gitDir = join(checkout, "linked.git");
+  support.realFs.mkdirSync(common);
+  support.realFs.mkdirSync(gitDir);
+  const server = {
+    endpoint: process.env.HC_TERMINAL_SOCKET!,
+    id: coreId,
+    socket: "core-socket",
+    pid: 1,
+    birth: "core-birth",
+    peer: "1:1",
+  };
+  const native = { backend: "core" as const, endpoint: server.endpoint, serverId: server.id };
+  const runtime = storage.supervisionRuntime(native);
+  const admission = realLock.acquireCoordinatorAdmission(undefined, native);
+  const owner = {
+    server,
+    session: { id: "manager-session", path: join(checkout, "manager.jsonl") },
+    process: {
+      argv: [],
+      address: "t1",
+      birth: "owner",
+      pid: process.pid,
+      created: 1,
+      cwd: checkout,
+    },
+  };
+  const lease = storage.claimManagerLease(
+    {
+      build: support.HERDSMAN_BUILD,
+      canonicalRepoKey: common,
+      repoKey: common,
+      piSessionId: owner.session.id,
+      piSessionFile: owner.session.path,
+      nativeIdentity: { backend: "core", binding: realCore.coreStartupProof(owner) },
+    },
+    runtime,
+  );
+  t.after(() => {
+    delete process.env.PI_HERDSMAN_CORE_RESERVATION;
+    assignedObservation = undefined;
+    expectedManagerProof = undefined;
+    coreManagerLive = true;
+    coordinatorLaunch = undefined;
+    coreUncertain = undefined;
+    if (assignmentMailbox) assignmentClaims.delete(assignmentMailbox);
+    assignmentMailbox = undefined;
+    projectPublicationLocks = [];
+    lease.release();
+    admission.release();
+    support.realFs.rmSync(runtime.root, { recursive: true, force: true });
+    support.realFs.rmSync(checkout, { recursive: true, force: true });
+  });
+  const entries: unknown[] = [];
+  const ctx = { ...support.fakeContext(entries), cwd: checkout, hasUI: true };
+  const sessionId = ctx.sessionManager.getSessionId();
+  const sessionFile = join(checkout, "assigned.jsonl");
+  ctx.sessionManager.getSessionFile = () => sessionFile;
+  support.realFs.writeFileSync(
+    sessionFile,
+    JSON.stringify({ type: "session", id: sessionId, cwd: checkout }) + String.fromCharCode(10),
+  );
+  const definition = "managed-lead";
+  entries.push({
+    type: "custom",
+    customType: storage.COORDINATOR_DEFINITION_ENTRY,
+    data: { version: 1, sessionId, category: "lead", name: definition },
+  });
+  storage.writeProjectAssignment(runtime, {
+    version: 2,
+    id: sessionId,
+    repoKey: common,
+    branch: "project",
+    definition,
+    piSessionFile: sessionFile,
+    checkoutPath: checkout,
+    text: "Run the project",
+  });
+  const launchId = "06226128-7ac5-4e50-9a5c-b3c04b28136a";
+  const pending = {
+    version: 2,
+    phase: "pending",
+    launchId,
+    sessionId,
+    sessionFile,
+    role: "assigned-lead",
+    definition,
+    branch: "project",
+    checkoutPath: checkout,
+    canonicalRepoKey: common,
+    assignmentRepoKey: common,
+    createdAt: Date.now(),
+    admission: admission.claim,
+    core: { owner: realCore.coreStartupProof(owner), leaseId: lease.descriptor.leaseId },
+  } as const;
+  storage.writeCoordinatorStartAttempt(runtime, pending);
+  assignedObservation = {
+    server,
+    session: { id: sessionId, path: sessionFile },
+    process: { ...owner.process, address: "t2", created: 2, birth: "child" },
+  };
+  const missingFlag = support.fakePi({
+    exec: async () => assert.fail("unexpected Git before launch authorization"),
+  });
+  support.registerExtension!(missingFlag.pi as never);
+  for (const start of missingFlag.events.get("session_start") ?? [])
+    await start({ reason: "startup" }, ctx);
+  assert.deepEqual(missingFlag.pi.getActiveTools(), []);
+  assert.equal(storage.readCoordinatorStartAttempt(runtime, sessionId)?.phase, "pending");
+  assert.equal(support.realFs.existsSync(realLock.sessionActivationLockPath(sessionFile)), false);
+  const launchArg = coordinatorLaunchArgs({
+    launchId,
+    build: support.HERDSMAN_BUILD,
+    projectTrusted: true,
+  })[0]!;
+  expectedManagerProof = realCore.coreStartupProof(owner);
+  storage.writeLeadCoordinationState(runtime, {
+    version: 1,
+    role: "manager",
+    instanceId: "344c208c-11c3-401b-9ec8-8a8ffae1c9a0",
+    piSessionId: owner.session.id,
+    build: support.HERDSMAN_BUILD,
+    updatedAt: Date.now(),
+  });
+  const lead = support.fakePi({
+    entries,
+    allTools: [{ name: "codemode" }, { name: "delegate_agent" }],
+    flagValues: new Map([[COORDINATOR_LAUNCH_FLAG, launchArg.slice(launchArg.indexOf("=") + 1)]]),
+    exec: async (command, args) => {
+      assert.equal(command, "git");
+      const stdout = (
+        {
+          "--show-toplevel": checkout,
+          "--git-dir": gitDir,
+          "--git-common-dir": common,
+          HEAD: "project",
+        } as Record<string, string>
+      )[args.at(-1)!];
+      assert.ok(stdout, args.join(" "));
+      return { stdout, stderr: "", code: 0, killed: false };
+    },
+  });
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => {
+    notices.push(message);
+  };
+  support.registerExtension!(lead.pi as never);
+  try {
+    for (const start of lead.events.get("session_start") ?? [])
+      await start({ reason: "startup" }, ctx);
+    for (const resources of lead.events.get("resources_discover") ?? []) await resources({}, ctx);
+    assert.equal(
+      storage.readCoordinatorStartAttempt(runtime, sessionId)?.phase,
+      "claimed",
+      JSON.stringify({ entries, notices }),
+    );
+    assert.equal(
+      storage.readLeadCoordinationState(runtime, sessionId)?.startupAttestation?.launchId,
+      launchId,
+    );
+    assert.equal(
+      storage.readSessionKind(ctx.sessionManager.getEntries(), sessionId)?.kind,
+      "managed",
+    );
+    storage.writeChiefMessage(
+      {
+        version: 2,
+        build: support.HERDSMAN_BUILD,
+        kind: "project_assignment",
+        id: sessionId,
+        fromSessionId: owner.session.id,
+        toSessionId: sessionId,
+        leadSessionId: sessionId,
+        leaseId: lease.descriptor.leaseId,
+        branch: "project",
+        createdAt: Date.now(),
+        text: "Project assignment ready.",
+      },
+      runtime,
+    );
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    for (const handler of lead.events.get("before_agent_start")!) await handler(event, ctx);
+    const handoff = (lead.sent as { customType?: string; content: string }[]).find(
+      (message) => message.customType === "pi-herdsman-project_assignment",
+    );
+    assert.match(handoff?.content ?? "", /Run the project/);
+    const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
+    const { requireCompatibleBuild } = await import("./compatibility.ts");
+    const transitions = createLeadRoleTransitions(
+      {} as never,
+      {
+        supervisionRuntime: () => runtime,
+        readLeadCoordinationState: storage.readLeadCoordinationState,
+        build: support.HERDSMAN_BUILD,
+        requireCompatibleBuild,
+        remoteChiefAgent: () =>
+          assert.fail("Core Manager verification must not use legacy placement"),
+      } as never,
+    );
+    const currentManager = () => transitions.currentManager(ctx, { repoKey: common });
+    assert.deepEqual(await currentManager(), lease.descriptor);
+    coreManagerLive = false;
+    await assert.rejects(currentManager, /Manager native identity changed/);
+    for (const handler of lead.events.get("agent_start") ?? []) await handler({}, ctx);
+    for (const handler of lead.events.get("turn_end") ?? [])
+      await handler(
+        {
+          outcome: "completed",
+          messageEntryId: "completed-response",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Project result" }],
+          },
+        },
+        ctx,
+      );
+    for (const handler of lead.events.get("agent_before_settle") ?? [])
+      await handler({ outcome: "completed" }, ctx);
+    for (const handler of lead.events.get("agent_settled") ?? [])
+      await handler({ aborted: false }, ctx);
+    const [report] = storage.listProjectMessageHeaders(runtime, common, "project");
+    assert.ok(report, JSON.stringify(entries));
+    assert.equal(report.fromSessionId, sessionId);
+    assert.equal(
+      storage.readProjectMessage(runtime, common, "project", report.id).text,
+      "Project result",
+    );
+    coreManagerLive = true;
+    coreUncertain = { sessionDir: checkout, attempts: 0, retained: [] };
+    projectPublicationLocks = [
+      storage.projectAssignmentAuthorityLockPath(),
+      storage.projectAssignmentPath(runtime, common, "project") + ".lock",
+    ];
+    let stopConsumer: ReturnType<typeof support.consumeMailboxRequest> | undefined;
+    t.after(async () => {
+      await stopConsumer?.();
+    });
+    let refusedMailbox = "";
+    coordinatorLaunch = async (parent, session, runId, _ext, _args, env, _signal, authority) => {
+      assert.deepEqual(parent, assignedObservation);
+      const value = (key: string) =>
+        env
+          .filter((entry) => entry.startsWith(key + "="))
+          .at(-1)!
+          .slice(key.length + 1);
+      const agentLabel = value("PI_HERDSMAN_LABEL");
+      const mailbox = value("PI_HERDSMAN_MAILBOX");
+      const child: CoreBinding = {
+        server,
+        session,
+        process: {
+          ...parent.process,
+          address: agentLabel === "guarded" ? "t3" : "t4",
+          created: 3,
+          birth: "agent",
+        },
+      };
+      authority.dispatchIfAuthorized(() => {});
+      const identity = {
+        version: 5 as const,
+        build: support.HERDSMAN_BUILD,
+        runId,
+        ownerSessionId: sessionId,
+        workspaceId: value("PI_HERDSMAN_WORKSPACE_ID"),
+        agentLabel,
+        paneId: child.process.address,
+      };
+      const state = {
+        ...identity,
+        cwd: checkout,
+        rootSessionId: sessionId,
+        piSessionId: session.id,
+        piSessionFile: session.path,
+        updatedAt: Date.now(),
+      };
+      realMailbox.writeAgentState(mailbox, state);
+      realMailbox.writeAgentStartupOutcome(mailbox, {
+        ...identity,
+        status: "ready",
+        execution: realCore.coreStartupProof(child),
+      });
+      if (agentLabel === "guarded") {
+        assignmentClaims.delete(mailbox);
+        assignmentMailbox = mailbox;
+        stopConsumer = support.consumeMailboxRequest(mailbox, (request) => {
+          realMailbox.writeAgentState(mailbox, {
+            ...state,
+            activeRequestId: request.requestId,
+            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+          });
+        });
+      } else {
+        refusedMailbox = mailbox;
+        storage.removeProjectAssignment(runtime, common, "project");
+      }
+      return child;
+    };
+    const delegate = lead.tools.find(({ name }) => name === "delegate_agent")!;
+    const run = (label: string) =>
+      delegate.execute(
+        label,
+        { definition: "agent", label, task: "Test only." },
+        undefined,
+        undefined,
+        ctx,
+      );
+    const accepted = await run("guarded");
+    assert.equal(accepted.details.ok, true, JSON.stringify(accepted.details));
+    const refused = await run("changed");
+    assert.match(
+      refused.details.error.message,
+      /preserving lane evidence.*(?:assignment changed|current exact assignment)/i,
+    );
+    assert.equal(refused.details.error.rollbackOccurred, false);
+    assert.equal(refused.details.error.retryAttempted, false);
+    assert.ok(refusedMailbox);
+    assert.equal(realMailbox.readUnacknowledgedRequest(refusedMailbox), undefined);
+    assert.equal(realMailbox.readAgentStartupOutcome(refusedMailbox)?.status, "ready");
+    const retainedSession = realMailbox.readAgentState(refusedMailbox)?.piSessionFile;
+    assert.ok(retainedSession && support.realFs.existsSync(retainedSession));
+  } finally {
+    for (const shutdown of lead.events.get("session_shutdown") ?? []) await shutdown({}, ctx);
   }
 });

@@ -1,8 +1,9 @@
-import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -106,6 +107,8 @@ const MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED = "MANAGER_HANDOFF_SUPERVISOR_
 
 const modelIds = [
   "core",
+  "core-app-lead",
+  "core-app-agent",
   "continuation",
   "continuation-first",
   "active-stop",
@@ -134,7 +137,7 @@ const modelIds = [
   "federated-peer-source",
 ];
 
-function piPackageFromExecutingCli(entryPoint = process.argv[1]) {
+function piPackageFromExecutingCli(entryPoint = process.argv[1], executable = "pi") {
   if (entryPoint) {
     try {
       let directory = dirname(realpathSync(entryPoint));
@@ -149,7 +152,9 @@ function piPackageFromExecutingCli(entryPoint = process.argv[1]) {
       }
     } catch {}
   }
-  const version = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim().replace(/^v/u, "");
+  const version = execFileSync(executable, ["--version"], { encoding: "utf8", timeout: 5000 })
+    .trim()
+    .replace(/^v/u, "");
   if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(version))
     throw new Error("Could not resolve Pi package metadata from executing CLI");
   return { name: "@earendil-works/pi-coding-agent", version };
@@ -847,9 +852,88 @@ function agentCrashRecoveryDecision(model, context) {
   throw new Error(`Unexpected recovery model: ${model}`);
 }
 
+export const coreAppCases = [
+  { prompt: "CORE_APP_SMOKE delegate", labels: ["smoke-core-app-agent"] },
+  { prompt: "CORE_APP_SMOKE repeat", labels: ["smoke-core-app-repeat"] },
+  {
+    prompt: "CORE_APP_SMOKE parallel",
+    labels: ["smoke-core-app-left", "smoke-core-app-right"],
+    parallel: true,
+  },
+  { prompt: "CORE_APP_SMOKE nested", labels: ["smoke-core-app-parent"], nested: true },
+];
+export const coreAppLeafTask = "CORE_APP_SMOKE: Return exactly CORE_APP_AGENT_COMPLETED.";
+export const coreAppParallelTask =
+  "CORE_APP_SMOKE parallel: Return exactly CORE_APP_AGENT_COMPLETED.";
+const coreAppParentTask = "CORE_APP_SMOKE: Delegate the nested leaf and wait for its result.";
+
+function coreAppDecision(model, messages, prompt) {
+  if (model === "core-app-agent") {
+    const nestedTask =
+      prompt.startsWith(
+        "Task:\n" +
+          coreAppLeafTask +
+          "\n\nThe owner work assignment supplied as evidence is context only;",
+      ) && prompt.includes("\n" + coreAppParentTask + "\n</file>");
+    if (![coreAppLeafTask, coreAppParallelTask].includes(prompt) && !nestedTask)
+      throw new Error("Core App Agent did not receive the exact smoke task");
+    return fauxAssistantMessage("CORE_APP_AGENT_COMPLETED");
+  }
+  const parent = model === "core-app-parent";
+  const start = messages.findLastIndex(
+    (message) =>
+      message.role === "user" &&
+      (parent
+        ? text(message) === coreAppParentTask
+        : coreAppCases.some((item) => item.prompt === text(message))),
+  );
+  if (start < 0) throw new Error("Unexpected Core App Lead prompt");
+  const turn = messages.slice(start);
+  const { labels, nested, parallel } = parent
+    ? { labels: ["smoke-core-app-leaf"] }
+    : coreAppCases.find((item) => item.prompt === text(turn[0]));
+  let done = true;
+  for (const label of labels) {
+    const delegated = correlatedCall(turn, "delegate_agent", label);
+    if (
+      delegated?.result.details?.ok === false ||
+      text(delegated?.result).startsWith("Agent delegate failed.")
+    )
+      throw new Error("Core App delegation refused");
+    const handoff = deliveredAgentResult(turn, "delegate_agent", label);
+    if (handoff && (!semanticResultRef(handoff) || !/^CORE_APP_AGENT_COMPLETED$/mu.test(handoff)))
+      throw new Error("Core App Lead did not receive the expected Agent result");
+    done &&= !!handoff;
+    if (delegated) continue;
+    if (
+      turn.some(
+        (message) =>
+          message.role === "assistant" &&
+          message.content?.some(
+            (part) =>
+              part.type === "toolCall" &&
+              part.name === "delegate_agent" &&
+              part.arguments?.label === label,
+          ),
+      )
+    )
+      throw new Error("Uncorrelated Core App delegation; refusing to retry");
+    return call("delegate_agent", {
+      definition: nested ? "smoke-core-app-parent" : "smoke-core-app-agent",
+      label,
+      task: nested ? coreAppParentTask : parallel ? coreAppParallelTask : coreAppLeafTask,
+    });
+  }
+  return done
+    ? fauxAssistantMessage(parent ? "CORE_APP_AGENT_COMPLETED" : "CORE_APP_LEAD_COMPLETED")
+    : waitForResult("Waiting for the Core App Agent result.");
+}
+
 export function decide(model, context) {
   const messages = context.messages;
   const prompt = text(lastUser(messages));
+  if (["core-app-lead", "core-app-agent", "core-app-parent"].includes(model))
+    return coreAppDecision(model, messages, prompt);
   if (
     model === "chief-manager" &&
     typeof context.sessionId === "string" &&
@@ -1836,7 +1920,12 @@ export default function install(pi) {
     if (!recordedSessions.has(currentSessionId)) {
       let piPackage;
       try {
-        piPackage = piPackageFromExecutingCli();
+        if (model.id === "core-app-lead" || model.id === "core-app-agent") {
+          const executable = process.env.PI_HERDSMAN_CORE_PI;
+          if (!executable || !isAbsolute(executable)) throw new Error("Missing pinned Core App Pi");
+          // The clean Core launcher intentionally does not put Pi on PATH.
+          piPackage = piPackageFromExecutingCli(undefined, executable);
+        } else piPackage = piPackageFromExecutingCli();
       } catch (error) {
         throw new Error("Could not resolve Pi package metadata", {
           cause: error,
@@ -2023,6 +2112,8 @@ export default function install(pi) {
         "continuation-second-observed",
         _options?.signal,
       ).then(() => answer);
+    // Give the observer time to see the smoke leaf before App closes its pane on exit.
+    if (model.id === "core-app-agent") return delay(15_000, answer, { signal: _options?.signal });
     if (model.id === "active-stop") {
       const prompt = text(lastUser(context.messages));
       if (
@@ -2073,12 +2164,16 @@ export default function install(pi) {
         ? "selected"
         : "other";
     const evidenceDir = join(process.env.PI_CODING_AGENT_DIR, "pi-herdsman", "runtime");
+    mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
     appendFileSync(
       join(evidenceDir, "smoke-faux-session-start.jsonl"),
       `${JSON.stringify({
         sessionId,
         pid: process.pid,
         chiefManagerModel,
+        ...(ctx.model?.id === "core-app-lead" || ctx.model?.id === "core-app-agent"
+          ? { sessionFile: ctx.sessionManager.getSessionFile(), model: ctx.model.id }
+          : {}),
         ...(isContinuationModel(ctx.model?.id)
           ? {
               model: ctx.model.provider + "/" + ctx.model.id,

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { herdsmanTempRoot, isIncidentalMetadata, nodeOnlyAgentDir } from "./storage.ts";
 
 export class ProcessLockOccupiedError extends Error {
@@ -28,18 +28,37 @@ export function sessionActivationLockPath(canonicalSessionPath: string): string 
 }
 
 /**
- * Coordinator admission is shared by sessions in one Pi profile and Herdr
- * socket. It is deliberately coarser than repository startup locks.
- * ponytail: serialize Coordinator admission per profile/socket; split by
- * verified repository only if launch contention becomes material.
+ * Coordinator admission is shared by sessions in one Pi profile and verified
+ * terminal runtime. It is deliberately coarser than repository startup locks.
  */
+export type CoordinatorAdmissionRuntime =
+  | { backend: "herdr"; socket: string }
+  | { backend: "core"; endpoint: string; serverId: string };
+
 export function coordinatorAdmissionLockPath(
   agentDir = nodeOnlyAgentDir(),
-  socket = process.env.HERDR_SOCKET_PATH,
+  runtime: string | CoordinatorAdmissionRuntime | undefined = process.env.HERDR_SOCKET_PATH,
 ): string {
-  if (typeof socket !== "string" || !socket.trim() || socket.includes("\0"))
+  let runtimeKey: string;
+  if (typeof runtime === "string" && runtime.trim() && !runtime.includes("\0")) {
+    runtimeKey = resolve(runtime);
+  } else if (runtime === undefined || typeof runtime === "string") {
     throw new Error("HERDR_SOCKET_PATH is required for Coordinator admission");
-  const scope = JSON.stringify([canonicalAdmissionProfile(resolve(agentDir)), resolve(socket)]);
+  } else if (
+    runtime &&
+    typeof runtime === "object" &&
+    Object.keys(runtime).sort().join() === "backend,endpoint,serverId" &&
+    runtime.backend === "core" &&
+    typeof runtime.endpoint === "string" &&
+    isAbsolute(runtime.endpoint) &&
+    typeof runtime.serverId === "string" &&
+    /^[a-f0-9]{32}$/.test(runtime.serverId)
+  ) {
+    runtimeKey = JSON.stringify(["core", resolve(runtime.endpoint), runtime.serverId]);
+  } else {
+    throw new Error("A verified terminal runtime identity is required for Coordinator admission");
+  }
+  const scope = JSON.stringify([canonicalAdmissionProfile(resolve(agentDir)), runtimeKey]);
   return join(
     herdsmanTempRoot(),
     "locks",
@@ -57,8 +76,11 @@ function canonicalAdmissionProfile(path: string): string {
   }
 }
 
-export function acquireCoordinatorAdmission(agentDir?: string, socket?: string): ProcessLockLease {
-  return acquireProcessLock(coordinatorAdmissionLockPath(agentDir, socket), {
+export function acquireCoordinatorAdmission(
+  agentDir?: string,
+  runtime?: string | CoordinatorAdmissionRuntime,
+): ProcessLockLease {
+  return acquireProcessLock(coordinatorAdmissionLockPath(agentDir, runtime), {
     name: "Coordinator admission",
     occupiedMessage: "Coordinator admission is busy; no new execution was admitted",
   });
@@ -67,10 +89,10 @@ export function acquireCoordinatorAdmission(agentDir?: string, socket?: string):
 export function coordinatorAdmissionClaimIsCurrent(
   claim: ProcessLockClaim,
   agentDir?: string,
-  socket?: string,
+  runtime?: string | CoordinatorAdmissionRuntime,
 ): boolean {
   const current = readProcessLockStatus(
-    coordinatorAdmissionLockPath(agentDir, socket),
+    coordinatorAdmissionLockPath(agentDir, runtime),
     "Coordinator admission",
   );
   return current.live && current.claim.pid === claim.pid && current.claim.id === claim.id;
@@ -107,11 +129,19 @@ export async function waitForAssignmentLock(
   }
 }
 
-export function claimSessionActivationLock(canonicalSessionPath: string): () => void {
-  return claimProcessLock(sessionActivationLockPath(canonicalSessionPath), {
+export function acquireSessionActivationLock(
+  canonicalSessionPath: string,
+  verifyIntegrity = false,
+): ProcessLockLease {
+  return acquireProcessLock(sessionActivationLockPath(canonicalSessionPath), {
     name: "session activation",
+    verifyIntegrity,
     occupiedMessage: "The exact Pi session is already being activated",
   });
+}
+
+export function claimSessionActivationLock(canonicalSessionPath: string): () => void {
+  return acquireSessionActivationLock(canonicalSessionPath).release;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -195,7 +225,7 @@ function readProcessLockOwner(path: string, owner: string, verifyIntegrity: bool
   return claim;
 }
 
-function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
+export function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
   const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
   let stat: string;
   try {

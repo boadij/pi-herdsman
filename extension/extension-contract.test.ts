@@ -1596,6 +1596,51 @@ test("flat command handlers reject obsolete syntax and preserve argument complet
   setLeadEnvironment();
 });
 
+test("Core Manager menu and command use only the shared role transition", async () => {
+  const { createLeadCommandRuntime, openHerdsmanMenu } = await import("./lead/commands.ts");
+  const context = fakeContext() as any;
+  const menus: Array<{ title: string; items: readonly any[] }> = [];
+  await openHerdsmanMenu(
+    context,
+    {
+      build: HERDSMAN_BUILD,
+      coreManager: true,
+      roleActive: (role: string) => role === "manager",
+      selectMenu: async (_ctx: any, title: string, items: readonly any[]) => {
+        menus.push({ title, items });
+        return undefined;
+      },
+    },
+    { manager: async () => {} },
+  );
+  assert.deepEqual(
+    menus[0]!.items.map(({ value }) => value),
+    ["manager"],
+  );
+  assert.equal(menus[0]!.items[0]!.description, "Active");
+  assert.doesNotMatch(menus[0]!.items[0]!.help, /message_chief/);
+  assert.match(menus[0]!.items[0]!.help, /recovery.*forced termination.*unavailable/);
+  const transitions: unknown[] = [];
+  const runtime = createLeadCommandRuntime({
+    coreManager: true,
+    roleActive: () => false,
+    switchRole: async (_ctx: any, target: unknown) => transitions.push(target),
+  } as any);
+  context.ui.notify = () => {};
+  await runtime.runRoleCommand("manager", "open", context);
+  assert.deepEqual(transitions, [{ role: "manager" }]);
+  const failed = createLeadCommandRuntime({
+    coreManager: true,
+    roleActive: () => false,
+    switchRole: async () => {
+      throw new Error("Core Manager requires exact native session admission");
+    },
+  } as any);
+  const notices: string[] = [];
+  context.ui.notify = (message: string) => notices.push(message);
+  await failed.runRoleCommand("manager", "open", context);
+  assert.match(notices[0]!, /exact native session admission/);
+});
 test("managed agents receive no peer tool and Chiefs expose only staff actively", async () => {
   const mailbox = setAgentEnvironment("peer-exclusion-agent");
   const managed = fakePi();

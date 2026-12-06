@@ -10,6 +10,7 @@ type WaitObservation = {
 type WaitOptions = { timeoutMs: number; stallMs: number; pollMs?: number };
 type Scenario =
   | "core"
+  | "core-app"
   | "continuation"
   | "chief-tree"
   | "role-switching"

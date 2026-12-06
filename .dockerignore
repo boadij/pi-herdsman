@@ -5,3 +5,4 @@
 .pi-herdsman
 node_modules
 dist
+.core-lead

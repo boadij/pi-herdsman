@@ -130,18 +130,19 @@ verify the relevant source and correct it. Reviewers check affected entries.
 Group routine tests by area rather than enumerating every test file.
 
 - `extension/index.ts`: Pi extension composition, shared registration (including Chief project tools), and runtime selection.
-- `extension/chief-project.ts`: Chief repository preparation, Manager and ordinary Lead startup in existing workspaces, and exact Manager recovery, including unsettled launch reservations.
-- `extension/coordinator-session.ts`: Native exact-session reservation and assigned Lead definition binding before dispatch.
+- `extension/chief-project.ts`: Chief repository preparation, legacy workspace startup and exact Manager recovery, and fresh Core Manager startup in verified primary Git checkouts, including unsettled launch reservations.
+- `extension/pi-session.ts`: Native exact Pi session reservation before dispatch.
+- `extension/coordinator-session.ts`: Coordinator session directory and assigned Lead definition binding before dispatch.
 - `extension/coordinator-startup.ts`: Coordinator invocation flag codec, shared startup evidence reconciliation, exact readiness/absence checks, and authorized settlement.
 - `extension/workspace-lifecycle.ts`: Chief workspace opening, verified reuse, and native renaming.
 - `extension/project-discovery.ts`: Shared read-only Chief environment discovery for the ambient snapshot and explicit tool, including verified checkout associations and Manager status.
 - `extension/manager-recovery.ts`: Shared read-only validation of saved Manager Pi sessions for exact recovery and discovery.
 - `extension/agent-controller.ts`: Shared owner-side Agent delegation, control, recovery, and result lifecycle.
 - `extension/managed-agent-runtime.ts`: Managed-Agent request, result, context, metadata, and nested-delegation runtime.
-- `extension/lead-runtime.ts`: Lead lifecycle, role composition, supervision, project integration wiring, and Manager activation and persisted-role restoration.
+- `extension/lead-runtime.ts`: Shared legacy and Core Lead initialization, profile, and lifecycle; role composition, project integration wiring, and legacy supervisory activation and restoration.
 - `extension/lead/commands.ts`: Lead command menus, settings UI, and command dispatch.
 - `extension/lead/shutdown.ts`: Verified role-relative hierarchy shutdown, admission exclusion, child-first traversal, and settlement reporting.
-- `extension/git-worktree.ts`: Bounded native Git worktree inventory observation and NUL-framed parsing.
+- `extension/git-worktree.ts`: Bounded native Git worktree inventory observation, NUL-framed parsing, and caller-directed linked-worktree provisioning with exact checkout verification.
 - `extension/lead/project.ts`: Managed project work operations, exact child-first Coordinator stop, and Git worktree inspection.
 - `extension/lead/coordination.ts`: Lead coordination, peer messaging, and session discovery.
 - `extension/agent-definitions.ts`: Category-aware definition discovery, layering, validation, edit targets, and launch arguments.
@@ -150,6 +151,12 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinators/`: Bundled Coordinator profiles in `leads/`, `managers/`, and `chief.md`.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
+- `extension/terminal-backend.ts`: Prepared Agent invocation and execution verification contracts.
+- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution, managed admission, and supervised Coordinator launch and readiness.
+- `extension/herdr-core.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
+- `extension/herdr-core-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
+- `extension/native/herdr-core-observer/`: Rust macOS helper for process identity, clean Pi exec, and same-connection RPC relay with native peer verification.
+- `scripts/build.mjs`: Portable package build and private immutable generations for ordinary macOS Core development.
 - `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.

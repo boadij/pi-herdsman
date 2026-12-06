@@ -13,6 +13,8 @@ import {
 } from "../config.ts";
 import {
   discoverGlobalAgentDefinition,
+  FLEXIBLE_LEAD_DEFINITION_NAME,
+  ORCHESTRATOR_LEAD_DEFINITION_NAME,
   notifyDefinitionWarning,
   discoverRoleDefinitions,
   expandDefinitionBodyFragments,
@@ -38,6 +40,8 @@ import {
 } from "../presentation.ts";
 
 type LeadCommandHost = {
+  nativeLayout?(ctx: ExtensionContext): void;
+  coreManager?: boolean;
   hierarchyShutdown: ReturnType<typeof createHierarchyShutdown>;
   collectOwnedSessionUsage(
     ctx: ExtensionContext,
@@ -185,6 +189,216 @@ const countLabel = (count: number, unit: "line" | "level") =>
 const mergeDescription = (policy: ReturnType<typeof effectiveMergePolicy>) =>
   `${!policy.enabled ? "Off" : policy.allowDivergence ? "Conflict-free" : "Fast-forward"} · ${policy.source === "repository" ? "Repository" : "Global"}`;
 
+const markCurrent = <T extends SelectItem>(items: T[], current: string): T[] =>
+  items.map((item) =>
+    item.value === current
+      ? {
+          ...item,
+          description: item.description ? `${item.description} · current` : "current",
+        }
+      : item,
+  );
+
+const displaySettings = {
+  statusWidgetMaxRows: {
+    title: "Status widget lines",
+    unit: "line",
+    defaultValue: DEFAULT_STATUS_WIDGET_MAX_ROWS,
+    values: [3, 5, 8, 12, 20],
+    prompt: "Custom status widget lines (1–100)",
+    invalid: "Enter an integer from 1 through 100",
+  },
+  maxAgentDepth: {
+    title: "Agent nesting limit",
+    unit: "level",
+    defaultValue: DEFAULT_MAX_AGENT_DEPTH,
+    values: [1, 2, 3, 4, 5],
+    prompt: "Custom Agent nesting limit (positive integer)",
+    invalid: "Enter a positive integer",
+  },
+} as const;
+
+type LeadDisplaySetting = keyof typeof displaySettings;
+export async function editLeadDisplaySetting(
+  ctx: ExtensionCommandContext,
+  host: Pick<
+    LeadCommandHost,
+    "readConfig" | "selectMenu" | "input" | "validStatusWidgetMaxRows" | "validMaxAgentDepth"
+  > & {
+    updateConfig(key: LeadDisplaySetting, value: number | undefined): void;
+  },
+  key: LeadDisplaySetting,
+): Promise<void> {
+  const { title, unit, defaultValue, prompt, invalid } = displaySettings[key];
+  const values: readonly number[] = displaySettings[key].values;
+  const validate =
+    key === "statusWidgetMaxRows" ? host.validStatusWidgetMaxRows : host.validMaxAgentDepth;
+  const current = host.readConfig()[key];
+  const selected =
+    current === defaultValue ? "default" : values.includes(current) ? String(current) : "custom";
+  while (!ctx.signal?.aborted) {
+    const choice = await host.selectMenu(
+      ctx,
+      title,
+      markCurrent(
+        [
+          { value: "default", label: `Use default (${defaultValue})` },
+          ...values
+            .filter((value) => value !== defaultValue)
+            .map((value) => ({
+              value: String(value),
+              label: countLabel(value, unit),
+            })),
+          {
+            value: "custom",
+            label: "Custom…",
+            description: selected === "custom" ? countLabel(current, unit) : undefined,
+          },
+        ],
+        selected,
+      ),
+      selected,
+    );
+    if (!choice || ctx.signal?.aborted) return;
+    const input = choice === "custom" ? await host.input(ctx, prompt) : choice;
+    if (input === undefined) continue;
+    if (ctx.signal?.aborted) return;
+    const value = choice === "default" ? undefined : Number(input.trim());
+    if (value !== undefined && (!/^\d+$/u.test(input.trim()) || !validate(value))) {
+      ctx.ui.notify(invalid, "error");
+      continue;
+    }
+    if (value === current) return;
+    try {
+      host.updateConfig(key, value);
+      ctx.ui.notify(
+        `${title}: ${value === undefined ? "default restored" : countLabel(value, unit)}`,
+      );
+      return;
+    } catch (error) {
+      ctx.ui.notify(`Could not update ${title}: ${String(error)}`, "error");
+    }
+  }
+}
+
+type HerdsmanMenuSection =
+  | "execution"
+  | "agents"
+  | "stop-hierarchy"
+  | "manager"
+  | "chief"
+  | "settings"
+  | "stats";
+
+export async function openHerdsmanMenu(
+  ctx: ExtensionCommandContext,
+  host: Pick<LeadCommandHost, "selectMenu" | "build"> &
+    Partial<
+      Pick<LeadCommandHost, "leadExecutionPresentation" | "isLead" | "roleActive" | "coreManager">
+    >,
+  actions: Partial<Record<HerdsmanMenuSection, () => Promise<void>>>,
+): Promise<void> {
+  let selectedSection = "execution";
+  while (true) {
+    const execution = host.leadExecutionPresentation?.();
+    if ((!execution || execution.managed || !host.isLead?.()) && selectedSection === "execution")
+      selectedSection = "agents";
+    const items = [
+      ...(execution && !execution.managed
+        ? [
+            {
+              value: "execution",
+              label: "Lead mode",
+              description:
+                execution.boundProfile ??
+                (execution.nativeOnly ? `${execution.mode} · native tools only` : execution.mode),
+              help: execution.nativeOnly
+                ? "The Flexible Lead profile could not be applied. Native Pi tools remain available, but new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it."
+                : "Select or switch to a Lead execution profile.",
+            },
+          ]
+        : []),
+      {
+        value: "agents",
+        label: "Agents & definitions",
+        help: "Configure Agent definitions and Coordinator profiles.",
+      },
+      {
+        value: "stop-hierarchy",
+        label: "Stop hierarchy…",
+        help: "Emergency stop for the current session's execution hierarchy.",
+      },
+      {
+        value: "manager",
+        label: host.coreManager ? "Manager" : "Project management",
+        description: host.coreManager
+          ? host.roleActive?.("manager")
+            ? "Active"
+            : "Inactive · available for this verified Core Lead"
+          : host.roleActive?.("manager")
+            ? "Active"
+            : "Inactive",
+        help: host.coreManager
+          ? "Activate or leave Manager mode. Project placement, recovery, and forced termination are unavailable in Core Manager mode."
+          : "Coordinate independent project work across Git branches.",
+      },
+      ...(!host.coreManager
+        ? [
+            {
+              value: "chief",
+              label: "Chief coordination",
+              description: host.roleActive?.("chief") ? "Active" : "Inactive",
+              help: "Supervise Managers and unassigned Leads across Herdsman.",
+            },
+          ]
+        : []),
+      {
+        value: "settings",
+        label: "Settings",
+        help: "Change Herdsman preferences.",
+      },
+      {
+        value: "stats",
+        label: "Usage & costs",
+        help: "View token usage and model costs for this session and its managed work.",
+      },
+    ].filter((item) => Object.hasOwn(actions, item.value));
+    const selected = await host.selectMenu(
+      ctx,
+      `Pi Herdsman · ${formatRuntimeBuild(host.build)}`,
+      items,
+      selectedSection,
+    );
+    if (!selected || !items.some((item) => item.value === selected)) return;
+    await actions[selected as HerdsmanMenuSection]?.();
+    if (selected === "stop-hierarchy") return;
+    selectedSection = selected;
+  }
+}
+
+export async function openLeadSettingsMenu(
+  ctx: ExtensionCommandContext,
+  selectMenu: LeadCommandHost["selectMenu"],
+  openCategory: (category: string) => Promise<void>,
+  available?: readonly string[],
+): Promise<void> {
+  const categories = [
+    { value: "sessions", label: "Sessions & agents" },
+    { value: "manager", label: "Manager" },
+    { value: "chief", label: "Chief" },
+    { value: "interface", label: "Interface" },
+    { value: "delegation", label: "Delegation options" },
+    { value: "communication", label: "Communication" },
+  ].filter(({ value }) => !available || available.includes(value));
+  let selectedCategory = categories[0]?.value;
+  while (selectedCategory) {
+    const category = await selectMenu(ctx, "Settings", categories, selectedCategory);
+    if (!category || !categories.some(({ value }) => value === category)) return;
+    selectedCategory = category;
+    await openCategory(category);
+  }
+}
+
 export function createLeadCommandRuntime(host: LeadCommandHost) {
   const confirmMergeGrant = (
     ctx: ExtensionCommandContext,
@@ -198,19 +412,17 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         : "Allow fast-forward integration and automatic cleanup of successfully integrated source worktrees?",
       { signal: ctx.signal },
     );
-  const markCurrent = <T extends SelectItem>(items: T[], current: string): T[] =>
-    items.map((item) =>
-      item.value === current
-        ? {
-            ...item,
-            description: item.description ? `${item.description} · current` : "current",
-          }
-        : item,
-    );
   const modelToken = (model: { provider: string; id: string }): string =>
     `${model.provider}/${model.id}`;
   return {
     async openPlacementMenu(ctx: ExtensionCommandContext): Promise<void> {
+      if (host.nativeLayout) {
+        ctx.ui.notify(
+          "Exact agent terminal placement is unavailable. The App's native layout is used; the placement preference was not changed.",
+          "info",
+        );
+        return;
+      }
       const current = await host.placementSettings(ctx);
       const selected = await host.selectMenu(
         ctx,
@@ -372,6 +584,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       ctx: ExtensionCommandContext,
       initialSection?: "agents" | "roles",
     ): Promise<void> {
+      host.nativeLayout?.(ctx);
       let selectedSection = "agents";
       const selectedDefinitions: Record<string, string | undefined> = {};
       const loadDefinitions = async (
@@ -410,10 +623,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               },
               {
                 value: "roles",
-                label: "Coordinator profiles",
-                help:
-                  "Profiles for existing Lead, Manager, and Chief roles; " +
-                  "these do not grant authority.",
+                label: host.nativeLayout ? "Ordinary Lead profiles" : "Coordinator profiles",
+                help: host.nativeLayout
+                  ? "Inspect the Flexible and Orchestrator profiles. Profiles do not grant authority."
+                  : "Profiles for existing Lead, Manager, and Chief roles; these do not grant authority.",
               },
             ],
             selectedSection,
@@ -423,9 +636,18 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         selectedSection = section;
         definitionList: while (true) {
           const warnings: string[] = [];
-          const availableDefinitions = await loadDefinitions(section, true, (message) =>
+          const definitions = await loadDefinitions(section, true, (message) =>
             warnings.push(message),
           );
+          const availableDefinitions =
+            host.nativeLayout && section === "roles"
+              ? definitions.filter(
+                  ({ category, name }) =>
+                    category === "lead" &&
+                    (name === FLEXIBLE_LEAD_DEFINITION_NAME ||
+                      name === ORCHESTRATOR_LEAD_DEFINITION_NAME),
+                )
+              : definitions;
           if (!availableDefinitions.length && !warnings.length) {
             ctx.ui.notify(
               `No ${section === "agents" ? "Agent definitions" : "Coordinator profiles"} are available.`,
@@ -1067,6 +1289,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     async showSessionStats(ctx: ExtensionCommandContext): Promise<void> {
+      host.nativeLayout?.(ctx);
       const managerActive = host.roleActive("manager");
       const stats = host.collectOwnedSessionUsage(ctx);
       ctx.ui.notify(
@@ -1132,6 +1355,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       if (role === "lead" && host.isLead()) await host.maybeFinishHerdRun(ctx);
     },
     async openExecutionMenu(ctx: ExtensionCommandContext): Promise<void> {
+      host.nativeLayout?.(ctx);
       const execution = host.leadExecutionPresentation();
       if (execution.managed) {
         await host.selectMenu(ctx, "Managed orchestration", [
@@ -1179,26 +1403,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         }
       }
     },
-    async openSettingsMenu(ctx: ExtensionCommandContext): Promise<void> {
-      let selectedCategory = "sessions";
-      while (true) {
-        const category = await host.selectMenu(
-          ctx,
-          "Settings",
-          [
-            { value: "sessions", label: "Sessions & agents" },
-            { value: "manager", label: "Manager" },
-            { value: "chief", label: "Chief" },
-            { value: "interface", label: "Interface" },
-            { value: "delegation", label: "Delegation options" },
-            { value: "communication", label: "Communication" },
-          ],
-          selectedCategory,
-        );
-        if (!category) return;
-        selectedCategory = category;
-        await this.openSettingsCategory(ctx, category);
-      }
+    openSettingsMenu(ctx: ExtensionCommandContext): Promise<void> {
+      host.nativeLayout?.(ctx);
+      return openLeadSettingsMenu(
+        ctx,
+        host.selectMenu,
+        (category) => this.openSettingsCategory(ctx, category),
+        host.nativeLayout ? ["sessions", "interface", "delegation"] : undefined,
+      );
     },
     async openSettingsCategory(ctx: ExtensionCommandContext, category: string): Promise<void> {
       let selectedSetting =
@@ -1255,6 +1467,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           const enabled = overridden ? project.overrides[key] : config[key];
           return `${enabled ? "On" : "Off"} · ${overridden ? "Project" : "Global"}`;
         };
+        const available = (value: string) =>
+          !host.nativeLayout || (value !== "agent-layout" && value !== "cwd-override");
         const selected = await host.selectMenu(
           ctx,
           category === "sessions"
@@ -1274,7 +1488,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               category: "interface",
               label: "Agent terminal layout",
               description:
-                category === "interface"
+                category === "interface" && !host.nativeLayout
                   ? layoutLabels[(await host.placementSettings(ctx)).effective]
                   : undefined,
               help: "Choose how directly delegated Agents appear in the terminal. Nested Agents still split within their owner's tab.",
@@ -1396,11 +1610,11 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               help: "Allow communication with peers on other machines when peer communication is on.",
             },
           ]
-            .filter((item) => item.category === category)
+            .filter((item) => item.category === category && available(item.value))
             .map(({ category: _category, ...item }) => item),
           selectedSetting,
         );
-        if (!selected) return;
+        if (!selected || !available(selected)) return;
         selectedSetting = selected;
         if (selected === "agent-layout") {
           await this.openPlacementMenu(ctx);
@@ -1558,123 +1772,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             );
           }
         } else if (selected === "status-widget-rows") {
-          while (true) {
-            const currentChoice =
-              config.statusWidgetMaxRows === DEFAULT_STATUS_WIDGET_MAX_ROWS
-                ? "default"
-                : [3, 5, 8, 12, 20].includes(config.statusWidgetMaxRows)
-                  ? String(config.statusWidgetMaxRows)
-                  : "custom";
-            const choice = await host.selectMenu(
-              ctx,
-              "Status widget lines",
-              markCurrent(
-                [
-                  {
-                    value: "default",
-                    label: `Use default (${DEFAULT_STATUS_WIDGET_MAX_ROWS})`,
-                  },
-                  ...[3, 5, 8, 12, 20]
-                    .filter((rows) => rows !== DEFAULT_STATUS_WIDGET_MAX_ROWS)
-                    .map((rows) => ({
-                      value: String(rows),
-                      label: countLabel(rows, "line"),
-                    })),
-                  {
-                    value: "custom",
-                    label: "Custom…",
-                    description:
-                      currentChoice === "custom"
-                        ? countLabel(config.statusWidgetMaxRows, "line")
-                        : undefined,
-                  },
-                ],
-                currentChoice,
-              ),
-              currentChoice,
-            );
-            if (!choice) break;
-            let value: number | undefined;
-            if (choice === "default") value = undefined;
-            else if (choice === "custom") {
-              const input = await host.input(ctx, "Custom status widget lines (1–100)");
-              if (input === undefined) continue;
-              value = Number(input.trim());
-              if (!/^\d+$/u.test(input.trim()) || !host.validStatusWidgetMaxRows(value)) {
-                ctx.ui.notify("Enter an integer from 1 through 100", "error");
-                continue;
-              }
-            } else value = Number(choice);
-            if (value !== undefined && value === config.statusWidgetMaxRows) break;
-            try {
-              host.updateConfig("statusWidgetMaxRows", value);
-              ctx.ui.notify(
-                `Status widget lines: ${value === undefined ? "default restored" : countLabel(value, "line")}`,
-              );
-              break;
-            } catch (error) {
-              ctx.ui.notify(`Could not update Status widget lines: ${String(error)}`, "error");
-            }
-          }
+          await editLeadDisplaySetting(ctx, host, "statusWidgetMaxRows");
         } else if (selected === "max-agent-depth") {
-          while (true) {
-            const currentChoice =
-              config.maxAgentDepth === DEFAULT_MAX_AGENT_DEPTH
-                ? "default"
-                : [1, 2, 3, 4, 5].includes(config.maxAgentDepth)
-                  ? String(config.maxAgentDepth)
-                  : "custom";
-            const choice = await host.selectMenu(
-              ctx,
-              "Agent nesting limit",
-              markCurrent(
-                [
-                  {
-                    value: "default",
-                    label: `Use default (${DEFAULT_MAX_AGENT_DEPTH})`,
-                  },
-                  ...[1, 2, 3, 4, 5]
-                    .filter((depth) => depth !== DEFAULT_MAX_AGENT_DEPTH)
-                    .map((depth) => ({
-                      value: String(depth),
-                      label: countLabel(depth, "level"),
-                    })),
-                  {
-                    value: "custom",
-                    label: "Custom…",
-                    description:
-                      currentChoice === "custom"
-                        ? countLabel(config.maxAgentDepth, "level")
-                        : undefined,
-                  },
-                ],
-                currentChoice,
-              ),
-              currentChoice,
-            );
-            if (!choice) break;
-            let value: number | undefined;
-            if (choice === "default") value = undefined;
-            else if (choice === "custom") {
-              const input = await host.input(ctx, "Custom Agent nesting limit (positive integer)");
-              if (input === undefined) continue;
-              value = Number(input.trim());
-              if (!/^\d+$/u.test(input.trim()) || !host.validMaxAgentDepth(value)) {
-                ctx.ui.notify("Enter a positive integer", "error");
-                continue;
-              }
-            } else value = Number(choice);
-            if (value !== undefined && value === config.maxAgentDepth) break;
-            try {
-              host.updateConfig("maxAgentDepth", value);
-              ctx.ui.notify(
-                `Agent nesting limit: ${value === undefined ? "default restored" : countLabel(value, "level")}`,
-              );
-              break;
-            } catch (error) {
-              ctx.ui.notify(`Could not update Agent nesting limit: ${String(error)}`, "error");
-            }
-          }
+          await editLeadDisplaySetting(ctx, host, "maxAgentDepth");
         } else if (selected === "message-limits") await this.openMessageLimitsMenu(ctx);
         else if (selected === "default-lead-execution") {
           const mode = await host.selectMenu(
@@ -1993,7 +2093,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           "Agents & definitions",
           [
             { value: "agent-definitions", label: "Agent definitions" },
-            { value: "coordinator-profiles", label: "Coordinator profiles" },
+            {
+              value: "coordinator-profiles",
+              label: host.nativeLayout ? "Ordinary Lead profiles" : "Coordinator profiles",
+            },
           ],
           selectedSection,
         );
@@ -2003,79 +2106,20 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         else if (selected === "coordinator-profiles") await this.openDefinitionsMenu(ctx, "roles");
       }
     },
-    async openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
-      let selectedSection = "execution";
-      while (true) {
-        const execution = host.leadExecutionPresentation();
-        const showLeadMode = !execution.managed;
-        const leadActive = host.isLead();
-        if ((!showLeadMode || !leadActive) && selectedSection === "execution")
-          selectedSection = "agents";
-        const selected = await host.selectMenu(
-          ctx,
-          `Pi Herdsman · ${formatRuntimeBuild(host.build)}`,
-          [
-            ...(showLeadMode
-              ? [
-                  {
-                    value: "execution",
-                    label: "Lead mode",
-                    description:
-                      execution.boundProfile ??
-                      (execution.nativeOnly
-                        ? `${execution.mode} · native tools only`
-                        : execution.mode),
-                    help: execution.nativeOnly
-                      ? "The Flexible Lead profile could not be applied. Native Pi tools remain available, but new Agent delegation is unavailable. Repair the profile and run /lead-flexible to reapply it."
-                      : "Select or switch to a Lead execution profile.",
-                  },
-                ]
-              : []),
-            {
-              value: "agents",
-              label: "Agents & definitions",
-              help: "Configure Agent definitions and Coordinator profiles.",
-            },
-            {
-              value: "stop-hierarchy",
-              label: "Stop hierarchy…",
-              help: "Emergency stop for the current session's execution hierarchy.",
-            },
-            {
-              value: "manager",
-              label: "Project management",
-              description: host.roleActive("manager") ? "Active" : "Inactive",
-              help: "Coordinate independent project work across Git branches.",
-            },
-            {
-              value: "chief",
-              label: "Chief coordination",
-              description: host.roleActive("chief") ? "Active" : "Inactive",
-              help: "Supervise Managers and unassigned Leads across Herdsman.",
-            },
-            {
-              value: "settings",
-              label: "Settings",
-              help: "Change Herdsman preferences.",
-            },
-            {
-              value: "stats",
-              label: "Usage & costs",
-              help: "View token usage and model costs for this session and its managed work.",
-            },
-          ],
-          selectedSection,
-        );
-        if (!selected) return;
-        if (selected === "stop-hierarchy") return this.confirmAndStopHierarchy(ctx);
-        selectedSection = selected;
-        if (selected === "execution") await this.openExecutionMenu(ctx);
-        else if (selected === "agents") await this.openAgentsMenu(ctx);
-        else if (selected === "manager") await this.openRoleMenu("manager", ctx);
-        else if (selected === "stats") await this.showSessionStats(ctx);
-        else if (selected === "settings") await this.openSettingsMenu(ctx);
-        else if (selected === "chief") await this.openRoleMenu("chief", ctx);
-      }
+    openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
+      host.nativeLayout?.(ctx);
+      return openHerdsmanMenu(ctx, host, {
+        execution: () => this.openExecutionMenu(ctx),
+        agents: () => this.openAgentsMenu(ctx),
+        ...(!host.nativeLayout && {
+          "stop-hierarchy": () => this.confirmAndStopHierarchy(ctx),
+          manager: () => this.openRoleMenu("manager", ctx),
+          chief: () => this.openRoleMenu("chief", ctx),
+        }),
+        ...(host.coreManager && { manager: () => this.openRoleMenu("manager", ctx) }),
+        settings: () => this.openSettingsMenu(ctx),
+        stats: () => this.showSessionStats(ctx),
+      });
     },
     async openRoleMenu(role: "manager" | "chief", ctx: ExtensionCommandContext): Promise<void> {
       const name = role === "manager" ? "Manager" : "Chief";
@@ -2088,11 +2132,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           title,
           active
             ? [
-                {
-                  value: "overview",
-                  label: role === "manager" ? "Project overview" : "Overview",
-                },
-                ...(role === "manager"
+                ...(!host.coreManager || role !== "manager"
+                  ? [
+                      {
+                        value: "overview",
+                        label: role === "manager" ? "Project overview" : "Overview",
+                      },
+                    ]
+                  : []),
+                ...(role === "manager" && !host.coreManager
                   ? [
                       {
                         value: "pending-removals",
@@ -2100,11 +2148,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       },
                     ]
                   : []),
-                {
-                  value: "refresh",
-                  label: role === "manager" ? "Refresh Manager profile" : "Refresh profile",
-                  help: "Apply definition changes after the current turn becomes idle.",
-                },
+                ...(!host.coreManager || role !== "manager"
+                  ? [
+                      {
+                        value: "refresh",
+                        label: role === "manager" ? "Refresh Manager profile" : "Refresh profile",
+                        help: "Apply definition changes after the current turn becomes idle.",
+                      },
+                    ]
+                  : []),
                 { value: "leave", label: `Leave ${name} mode` },
               ]
             : [
@@ -2133,7 +2185,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     ): Promise<void> {
       try {
         if (action === "open" && host.roleActive(role)) {
-          await host.openSupervisionOverview(ctx);
+          if (host.coreManager) ctx.ui.notify(name + " mode is already active.", "info");
+          else await host.openSupervisionOverview(ctx);
           return;
         }
         if (action !== "open" && !host.roleActive(role))
@@ -2158,6 +2211,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     async setPlacement(placement: SpawnPlacement, ctx: ExtensionCommandContext): Promise<void> {
+      if (host.nativeLayout) return this.openPlacementMenu(ctx);
       host.updateConfig("spawnPlacement", placement);
       const verified = await host.placementSettings(ctx);
       if (verified.effective !== placement)

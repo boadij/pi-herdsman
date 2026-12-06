@@ -167,6 +167,65 @@ test("startup outcome is strict, transient, and independently awaited", async ()
     rmSync(directory, { recursive: true, force: true });
   }
 });
+test("startup readers refuse mismatched terminal evidence without changing the wire format", (t) => {
+  const path = mkdtempSync(join(tmpdir(), "herdsman-terminal-scope-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const freshScope = "core-" + "a".repeat(32) + "-" + state.ownerSessionId;
+  const ready = {
+    version: 5 as const,
+    build: state.build!,
+    runId: state.runId,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: freshScope,
+    paneId: "t2",
+    agentLabel: state.agentLabel,
+    status: "ready" as const,
+    execution: { opaque: true },
+  };
+  writeAgentStartupOutcome(path, ready);
+  assert.deepEqual(readAgentStartupOutcome(path), ready);
+  for (const invalid of [
+    { ...ready, workspaceId: state.workspaceId },
+    { ...ready, execution: undefined },
+    { ...ready, execution: null },
+  ]) {
+    writeFileSync(join(path, "startup.json"), JSON.stringify(invalid), { mode: 0o600 });
+    assert.throws(() => readAgentStartupOutcome(path), /Invalid startup outcome/);
+  }
+  writeFileSync(
+    join(path, "startup.json"),
+    JSON.stringify({ ...ready, workspaceId: "core-invalid-server-t1" }),
+  );
+  assert.throws(() => readAgentStartupOutcome(path), /Invalid fresh terminal root scope/);
+  writeFileSync(
+    join(path, "startup.json"),
+    JSON.stringify({ ...ready, execution: undefined, core: {} }),
+  );
+  assert.throws(() => readAgentStartupOutcome(path), /Unknown mailbox field/);
+  const freshState = {
+    ...state,
+    workspaceId: freshScope,
+    rootSessionId: state.ownerSessionId,
+    paneId: "t2",
+  };
+  writeAgentState(path, freshState);
+  writeFileSync(
+    join(path, "state.json"),
+    JSON.stringify({ ...freshState, rootSessionId: state.piSessionId }),
+  );
+  assert.throws(() => readAgentState(path), /Invalid fresh terminal root scope/);
+  writeFileSync(
+    join(path, "state.json"),
+    JSON.stringify({
+      ...freshState,
+      terminalId: "legacy-terminal",
+      launchShellPid: 123,
+    }),
+    { mode: 0o600 },
+  );
+  assert.throws(() => readAgentState(path), /cannot carry legacy launch identity/);
+});
+
 test("V5 markers require canonical UUIDs and never contain task text", () => {
   const id = "44444444-4444-4444-8444-444444444444";
   assert.equal(controlMarker(id), `__PI_HERDSMAN_AGENT_V5__:${id}`);

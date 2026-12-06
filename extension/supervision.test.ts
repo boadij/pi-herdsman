@@ -56,6 +56,7 @@ const {
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
+  hasAccountManagerSession,
   sameChiefDescriptor,
   sameManagerDescriptor,
   writeProjectAssignment,
@@ -142,6 +143,63 @@ import type {
 const socket = () => join(mkdtempSync(join(tmpdir(), "supervision-test-")), "sock");
 const id = () => randomUUID();
 const BUILD = { version: "0.18.0", sha256: "a".repeat(64) } as const;
+
+test("Core supervision requires exact native identity; legacy still requires and hashes its Herdr socket", () => {
+  const previous = process.env.HERDR_SOCKET_PATH;
+  delete process.env.HERDR_SOCKET_PATH;
+  try {
+    const coreIdentity = {
+      backend: "core" as const,
+      endpoint: "/verified/core/socket",
+      serverId: "a".repeat(32),
+    };
+    assert.doesNotThrow(() => supervisionRuntime(coreIdentity));
+    assert.throws(() => supervisionRuntime(), /HERDR_SOCKET_PATH is required/);
+    assert.throws(() =>
+      supervisionRuntime({ backend: "core", endpoint: "", serverId: "a".repeat(32) }),
+    );
+    assert.throws(() =>
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "unverified",
+      }),
+    );
+    assert.throws(() =>
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "a".repeat(32),
+        extra: true,
+      } as any),
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous;
+  }
+  const socket = "/verified/herdr/socket";
+  process.env.HERDR_SOCKET_PATH = socket;
+  try {
+    const legacy = supervisionRuntime();
+    assert.equal(legacy.root, supervisionRuntime(socket).root);
+    assert.equal(legacy.root, supervisionRuntime({ backend: "herdr", socket }).root);
+    assert.notEqual(
+      legacy.root,
+      supervisionRuntime({ backend: "herdr", socket: `${socket}-other` }).root,
+    );
+    assert.notEqual(
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "a".repeat(32),
+      }).root,
+      legacy.root,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous;
+  }
+});
 
 test("sender environment validation and annotation reject malformed metadata and escape controls", () => {
   const environment = {
@@ -1489,6 +1547,52 @@ test("lead coordination state is strict, private, bounded, and atomic", () => {
   );
   writeFileSync(path, JSON.stringify({ ...value, piSessionId: "other" }));
   assert.throws(() => readLeadCoordinationState(runtime, "lead"), /Unable to read/);
+});
+
+test("Core Manager readiness binds native proof to the configured session", () => {
+  const runtime = supervisionRuntime(socket());
+  const sessionId = id();
+  const value = {
+    ...state(sessionId),
+    role: "manager" as const,
+    startupAttestation: {
+      kind: "model_restore" as const,
+      assignmentId: sessionId,
+      generation: "",
+      result: "verified" as const,
+      launchId: id(),
+      launchConfiguration: "a".repeat(64),
+      coreExecution: {
+        server: {
+          endpoint: socket(),
+          id: "a".repeat(32),
+          socket: "file",
+          pid: 1,
+          birth: "birth",
+          peer: "peer",
+        },
+        process: { address: "t1", birth: "birth", created: 1, cwd: tmpdir(), pid: 2 },
+        session: { id: sessionId, path: join(tmpdir(), "session.jsonl") },
+      },
+    },
+  };
+  value.startupAttestation.generation = value.instanceId;
+  writeLeadCoordinationState(runtime, value);
+  assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  const { coreExecution } = value.startupAttestation;
+  for (const invalid of [
+    { ...value.startupAttestation, launchConfiguration: undefined },
+    {
+      ...value.startupAttestation,
+      coreExecution: { ...coreExecution, session: { ...coreExecution.session, id: id() } },
+    },
+  ]) {
+    assert.throws(
+      () => writeLeadCoordinationState(runtime, { ...value, startupAttestation: invalid }),
+      /Invalid lead coordination state/,
+    );
+    assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  }
 });
 
 test("Coordinator startup authorization is one-shot and exact; readiness matches only the claimed launch", (t) => {
@@ -3379,6 +3483,8 @@ test("Manager authority and startup serialize across local sockets; discovery st
   assert.equal(managerDescriptorPath(canonicalRepoKey), path);
   const startup = claimManagerStartupLock(canonicalRepoKey);
   const lease = claimManagerLease(identity, local);
+  assert.deepEqual(readManagerDescriptor(local, canonicalRepoKey), lease.descriptor);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(path, "utf8")), "nativeIdentity"), false);
   const otherStartup = claimManagerStartupLock(otherRepoKey);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherRepoKey }, foreign);
   const recovery = {
@@ -3410,6 +3516,103 @@ test("Manager authority and startup serialize across local sockets; discovery st
     startup.release();
   }
   assert.equal(readManagerDescriptorStatus(foreign, canonicalRepoKey), undefined);
+});
+
+test("Manager leases preserve legacy descriptors and validate Core native identity without Herdr fields", () => {
+  const runtime = supervisionRuntime(socket());
+  const canonicalRepoKey = join(tmpdir(), id());
+  const binding = {
+    server: {
+      endpoint: join(tmpdir(), "core.sock"),
+      id: "a".repeat(32),
+      socket: "1:2",
+      pid: 123,
+      birth: "server-birth",
+      peer: "123:456",
+    },
+    process: {
+      address: "t1",
+      created: 1,
+      pid: 456,
+      birth: "process-birth",
+      cwd: tmpdir(),
+    },
+    session: { id: id(), path: join(tmpdir(), "session.jsonl") },
+  };
+  const identity = {
+    build: BUILD,
+    piSessionId: binding.session.id,
+    piSessionFile: binding.session.path,
+    nativeIdentity: { backend: "core" as const, binding },
+    repoKey: canonicalRepoKey,
+    canonicalRepoKey,
+  };
+  assert.throws(
+    () =>
+      claimManagerLease(
+        {
+          ...identity,
+          nativeIdentity: {
+            backend: "core",
+            binding: { ...binding, process: { ...binding.process, pid: 0 } },
+          },
+        },
+        runtime,
+      ),
+    /Invalid Manager identity/,
+  );
+  assert.throws(
+    () => claimManagerLease({ ...identity, piSessionId: id() }, runtime),
+    /Invalid Manager identity/,
+  );
+  const argvBearingIdentity = {
+    ...identity,
+    nativeIdentity: {
+      ...identity.nativeIdentity,
+      binding: { ...binding, process: { ...binding.process, argv: ["pi"] } },
+    },
+  };
+  assert.throws(() => claimManagerLease(argvBearingIdentity, runtime), /Invalid Manager identity/);
+  const lease = claimManagerLease(identity, runtime);
+  try {
+    assert.deepEqual(lease.descriptor.nativeIdentity, { backend: "core", binding });
+    assert.equal("paneId" in lease.descriptor, false);
+    assert.equal("tabId" in lease.descriptor, false);
+    assert.equal("workspaceId" in lease.descriptor, false);
+    assert.deepEqual(readManagerDescriptor(runtime, canonicalRepoKey), lease.descriptor);
+    assert.ok(sameManagerDescriptor(lease.descriptor, { ...lease.descriptor }));
+    assert.equal(
+      sameManagerDescriptor(lease.descriptor, {
+        ...lease.descriptor,
+        nativeIdentity: {
+          ...lease.descriptor.nativeIdentity,
+          binding: { ...binding, process: { ...binding.process, pid: 999 } },
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(listManagerDescriptors(runtime), [lease.descriptor]);
+    const path = managerDescriptorPath(canonicalRepoKey);
+    const original = readFileSync(path, "utf8");
+    try {
+      const descriptor = JSON.parse(original);
+      assert.equal(Object.hasOwn(descriptor.nativeIdentity.binding.process, "argv"), false);
+      descriptor.nativeIdentity.binding.process.argv = ["pi", "synthetic private argument"];
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live, true);
+      assert.equal(hasAccountManagerSession(identity.piSessionId, identity.piSessionFile), true);
+      descriptor.nativeIdentity.binding.process.pid = 0;
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.throws(
+        () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
+        /Unable to verify Manager descriptor/,
+      );
+    } finally {
+      writeFileSync(path, original);
+    }
+  } finally {
+    lease.release();
+  }
 });
 
 test("Manager authority spans profiles and repository aliases, but discovery and recovery stay profile scoped", async (t) => {
@@ -3489,6 +3692,9 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   );
   assert.throws(() => readManagerDescriptorStatus(second, canonicalRepoKey), /another Pi profile/);
   assert.deepEqual(listManagerDescriptors(second, true), []);
+  assert.equal(hasAccountManagerSession(identity.piSessionId, "/not-the-same-path"), true);
+  assert.equal(hasAccountManagerSession(id(), identity.piSessionFile), true);
+  assert.equal(hasAccountManagerSession(id(), "/not-the-same-path"), false);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherKey }, second);
   t.after(other.release);
   const otherStartup = claimManagerStartupLock(otherKey);
@@ -3851,7 +4057,11 @@ test("Manager leases are exclusive per physical repository and fail closed on st
       claimManagerLease({ ...identity, workspaceId: "third", piSessionId: id() }, runtime),
     );
     assert.deepEqual(
-      new Set(listManagerDescriptors(runtime).map((record) => record.workspaceId)),
+      new Set(
+        listManagerDescriptors(runtime)
+          .filter((record) => "workspaceId" in record)
+          .map((record) => record.workspaceId),
+      ),
       new Set(["root", "other"]),
     );
     assert.deepEqual(readManagerDescriptor(runtime, identity.canonicalRepoKey), first.descriptor);
@@ -3869,7 +4079,9 @@ test("Manager leases are exclusive per physical repository and fail closed on st
       /generation changed/,
     );
     assert.equal(
-      listManagerDescriptors(runtime).some((record) => record.workspaceId === "root"),
+      listManagerDescriptors(runtime).some(
+        (record) => "workspaceId" in record && record.workspaceId === "root",
+      ),
       false,
     );
     assert.throws(() => listManagerDescriptors(runtime, true), /generation changed/);
