@@ -189,12 +189,13 @@ export type LeadProjectHost = {
   worktreeGroupScope: typeof import("../herdr.ts").worktreeGroupScope;
   observeCoreAssignedLead?(assignment: ProjectAssignment, signal?: AbortSignal): Promise<boolean>;
   launchCoreAssignedLead?: (
-    ...args: Parameters<
-      typeof import("../herdr-core-execution.ts").launchCoreAssignedLead
-    > extends [any, ...infer Rest]
+    ...args: Parameters<typeof import("../herdr-core-execution.ts").launchCoreCoordinator> extends [
+      any,
+      ...infer Rest,
+    ]
       ? Rest
       : never
-  ) => ReturnType<typeof import("../herdr-core-execution.ts").launchCoreAssignedLead>;
+  ) => ReturnType<typeof import("../herdr-core-execution.ts").launchCoreCoordinator>;
   localRepositoryScope?: typeof localRepositoryScope;
   listAgents(ctx: ExtensionContext): Promise<{ agents: HerdrRecord[] }>;
   reconcileProjectAssignments(
@@ -5152,7 +5153,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!authority || leadRuntime.roleSuspended)
       throw new Error("Supervisor lease is no longer active");
     const params = raw as StaffOperation;
-    if ("nativeIdentity" in authority && authority.nativeIdentity?.backend === "core") {
+    if ("repoKey" in authority && authority.nativeIdentity?.backend === "core") {
       if (params.action !== "list" && params.action !== "delegate")
         throw new Error("Core Manager supports only fresh delegation and read-only project status");
       if (params.action === "list") {
@@ -5439,13 +5440,17 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 : {}),
               display_name: report.displayName,
               runtime_state: report.runtimeState,
-              agent_counts: report.agentCounts,
+              ...(!report.nativeIdentity && { agent_counts: report.agentCounts }),
               ...(activeRole() === "chief"
                 ? {
                     project: "project" in report ? report.project : "",
-                    lead_counts: "leadCounts" in report ? report.leadCounts : undefined,
-                    leads:
-                      "leads" in report
+                    lead_counts:
+                      !report.nativeIdentity && "leadCounts" in report
+                        ? report.leadCounts
+                        : undefined,
+                    leads: report.nativeIdentity
+                      ? undefined
+                      : "leads" in report
                         ? report.leads.map((lead: any) => ({
                             display_name: lead.display_name,
                             runtime_state: lead.runtime_state,
@@ -5576,6 +5581,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       candidate.workspaceId === expected.workspaceId &&
       candidate.tabId === expected.tabId &&
       candidate.instanceId === expected.instanceId &&
+      candidate.leaseId === expected.leaseId &&
+      isDeepStrictEqual(candidate.nativeIdentity, expected.nativeIdentity) &&
       candidate.expectedSessionPath === expected.expectedSessionPath &&
       (candidate.role !== "lead" ||
         expected.role !== "lead" ||

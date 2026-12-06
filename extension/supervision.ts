@@ -193,9 +193,10 @@ export type ChiefDescriptor = {
   claim: ProcessLockClaim;
   piSessionId: string;
   piSessionFile?: string;
-  paneId: string;
+  paneId?: string;
   tabId?: string;
-  workspaceId: string;
+  workspaceId?: string;
+  nativeIdentity?: { backend: "core"; binding: CoreSessionProof };
   createdAt: number;
 };
 
@@ -2030,8 +2031,16 @@ export function hasCurrentCoordinatorPresence(presence: CoordinatorPresence): bo
 function validDescriptor(value: unknown): value is ChiefDescriptor {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  const keys = ["version", "leaseId", "claim", "piSessionId", "paneId", "workspaceId", "createdAt"];
-  const optional = ["tabId", "piSessionFile", "build"];
+  const core = Object.hasOwn(record, "nativeIdentity");
+  const keys = [
+    "version",
+    "leaseId",
+    "claim",
+    "piSessionId",
+    "createdAt",
+    ...(core ? ["nativeIdentity"] : ["paneId", "workspaceId"]),
+  ];
+  const optional = ["piSessionFile", "build", ...(!core ? ["tabId"] : [])];
   return (
     Object.keys(record).every((key) => keys.includes(key) || optional.includes(key)) &&
     Object.keys(record).length >= keys.length &&
@@ -2048,16 +2057,17 @@ function validDescriptor(value: unknown): value is ChiefDescriptor {
     record.piSessionId.length <= 512 &&
     (record.piSessionFile === undefined ||
       (typeof record.piSessionFile === "string" && record.piSessionFile.length > 0)) &&
-    typeof record.paneId === "string" &&
-    record.paneId.length > 0 &&
-    record.paneId.length <= 512 &&
-    (record.tabId === undefined ||
-      (typeof record.tabId === "string" &&
-        record.tabId.length > 0 &&
-        record.tabId.length <= 512)) &&
-    typeof record.workspaceId === "string" &&
-    record.workspaceId.length > 0 &&
-    record.workspaceId.length <= 512 &&
+    (core
+      ? validChiefCoreIdentity(
+          record.nativeIdentity,
+          record.piSessionId,
+          record.piSessionFile,
+          record.claim.pid,
+          true,
+        )
+      : validNativeIdentity(record.paneId) &&
+        (record.tabId === undefined || validNativeIdentity(record.tabId)) &&
+        validNativeIdentity(record.workspaceId)) &&
     typeof record.createdAt === "number" &&
     Number.isInteger(record.createdAt) &&
     record.createdAt >= 0
@@ -2129,11 +2139,34 @@ export function sameChiefDescriptor(actual: ChiefDescriptor, expected: ChiefDesc
     actual.paneId === expected.paneId &&
     actual.tabId === expected.tabId &&
     actual.workspaceId === expected.workspaceId &&
+    isDeepStrictEqual(actual.nativeIdentity, expected.nativeIdentity) &&
     actual.createdAt === expected.createdAt
   );
 }
 
-export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
+function validChiefCoreIdentity(
+  value: unknown,
+  session: unknown,
+  file: unknown,
+  pid: number,
+  readExisting = false,
+) {
+  const identity = value as ChiefDescriptor["nativeIdentity"];
+  return (
+    !!identity &&
+    Object.keys(identity).sort().join() === "backend,binding" &&
+    identity.backend === "core" &&
+    validCoreSessionProof(identity.binding, readExisting) &&
+    identity.binding.session.id === session &&
+    identity.binding.session.path === file &&
+    identity.binding.process.pid === pid
+  );
+}
+
+export function claimChiefLease(
+  identity: ChiefIdentity,
+  runtime = supervisionRuntime(),
+): ChiefLease {
   if (
     !identity ||
     !isRuntimeBuild(identity.build) ||
@@ -2142,21 +2175,25 @@ export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
     identity.piSessionId.length > 512 ||
     (identity.piSessionFile !== undefined &&
       (typeof identity.piSessionFile !== "string" || !identity.piSessionFile)) ||
-    typeof identity.paneId !== "string" ||
-    !identity.paneId ||
-    identity.paneId.length > 512 ||
-    (identity.tabId !== undefined &&
-      (typeof identity.tabId !== "string" || !identity.tabId || identity.tabId.length > 512)) ||
-    typeof identity.workspaceId !== "string" ||
-    !identity.workspaceId ||
-    identity.workspaceId.length > 512 ||
+    (identity.nativeIdentity
+      ? !validChiefCoreIdentity(
+          identity.nativeIdentity,
+          identity.piSessionId,
+          identity.piSessionFile,
+          process.pid,
+        ) ||
+        identity.paneId !== undefined ||
+        identity.tabId !== undefined ||
+        identity.workspaceId !== undefined
+      : !validNativeIdentity(identity.paneId) ||
+        !validNativeIdentity(identity.workspaceId) ||
+        (identity.tabId !== undefined && !validNativeIdentity(identity.tabId))) ||
     (identity.createdAt !== undefined &&
       (typeof identity.createdAt !== "number" ||
         !Number.isInteger(identity.createdAt) ||
         identity.createdAt < 0))
   )
     throw new Error("Invalid Chief identity");
-  const runtime = supervisionRuntime();
   mkdirSync(runtime.root, { recursive: true, mode: 0o700 });
   chmodSync(runtime.root, 0o700);
   mkdirSync(runtime.inbox, { recursive: true, mode: 0o700 });
@@ -2171,9 +2208,13 @@ export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
     claim: lease.claim,
     piSessionId: identity.piSessionId,
     ...(identity.piSessionFile !== undefined ? { piSessionFile: identity.piSessionFile } : {}),
-    paneId: identity.paneId,
-    ...(identity.tabId ? { tabId: identity.tabId } : {}),
-    workspaceId: identity.workspaceId,
+    ...(identity.nativeIdentity
+      ? { nativeIdentity: identity.nativeIdentity }
+      : {
+          paneId: identity.paneId,
+          ...(identity.tabId ? { tabId: identity.tabId } : {}),
+          workspaceId: identity.workspaceId,
+        }),
     createdAt: identity.createdAt ?? Date.now(),
   };
   try {
@@ -2833,7 +2874,8 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
         identity.workspaceId === undefined &&
         identity.paneId === undefined &&
         identity.tabId === undefined &&
-        identity.role === "assigned-lead" &&
+        (identity.role === "assigned-lead" || identity.role === "manager") &&
+        identity.recoverySessionFile === undefined &&
         isDefinitionName(identity.definition) &&
         validCoreCoordinatorIdentity(core, phase, identity, sessionFile)) &&
     ((phase === "failed" && validCoordinatorStartupFailure(failure)) ||
@@ -4620,9 +4662,11 @@ export type SupervisedManager = {
   instanceId?: string;
   displayName: string;
   project: string;
-  workspaceId: string;
-  paneId: string;
-  tabId: string;
+  workspaceId?: string;
+  paneId?: string;
+  tabId?: string;
+  nativeIdentity?: ManagerDescriptor["nativeIdentity"];
+  leaseId?: string;
   runtimeState: RuntimeState;
   agentCounts: { active: number; blocked: number; total: number };
   leadCounts: { active: number; blocked: number; total: number };
@@ -4876,7 +4920,9 @@ function validLeadState(value: unknown): value is CoordinatorState {
       ((attestation as LeadStartupAttestation).launchId === undefined ||
         validLaunchId((attestation as LeadStartupAttestation).launchId)) &&
       ((attestation as LeadStartupAttestation).coreExecution === undefined ||
-        (r.role === "lead" &&
+        ((r.role === "lead" ||
+          (r.role === "manager" &&
+            typeof (attestation as LeadStartupAttestation).launchConfiguration === "string")) &&
           validLaunchId((attestation as LeadStartupAttestation).launchId) &&
           validCoreSessionProof((attestation as LeadStartupAttestation).coreExecution) &&
           (attestation as LeadStartupAttestation).coreExecution!.session.id === r.piSessionId)) &&

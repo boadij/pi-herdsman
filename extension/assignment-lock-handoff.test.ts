@@ -456,14 +456,22 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
     assert.match(event.systemPromptOptions.sections.agent_definitions!, /"name":"scout"/);
     assert.ok(event.systemPromptOptions.sections.pi_herdsman_lead_execution);
     assert.ok(!lead.pi.getActiveTools().includes("delegate_work"));
+    assert.ok(!lead.pi.getActiveTools().includes("start_coordinator"));
+    const start = lead.tools.find((tool) => tool.name === "start_coordinator")!;
+    assert.deepEqual(start.parameters.required, ["role", "checkout"]);
+    assert.equal(start.parameters.properties.role.const, "manager");
+    assert.equal(start.parameters.properties.workspace, undefined);
     assert.deepEqual(
       lead.tools.map((tool) => tool.name),
       [
         "list_staff",
+        "message_staff",
         "delegate_work",
+        "start_coordinator",
         "list_agents",
         "delegate_agent",
         "read_agent_transcript",
+        "message_chief",
         "load_skill",
       ],
     );
@@ -522,6 +530,8 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     "herdsman-placement",
     "manager",
     "manager-leave",
+    "chief",
+    "chief-leave",
   ]);
   await lead.commandOptions.get("lead-orchestrate").handler("", { ...ctx, isIdle: () => false });
   assert.match(notices.at(-1)!, /Pi is busy/);
@@ -1246,7 +1256,7 @@ test("startup hands one held assignment-lock claim through task publication", as
 });
 
 test("Core Coordinator dispatch accepts an early exact claim, but retains an ambiguous launch", async (t) => {
-  const { launchCoreAssignedLead } = await import("./herdr-core-execution.ts");
+  const { launchCoreCoordinator } = await import("./herdr-core-execution.ts");
   const storage = await import("./supervision.ts");
   for (const outcome of ["exact", "response-first", "wrong-child", "lost-response"] as const) {
     await t.test(outcome, async (t) => {
@@ -1373,7 +1383,7 @@ test("Core Coordinator dispatch accepts an early exact claim, but retains an amb
         return child;
       };
       const start = () =>
-        launchCoreAssignedLead(owner, support.fakeContext(), runtime, attempt, {
+        launchCoreCoordinator(owner, support.fakeContext(), runtime, attempt, {
           extensionPath: "/extension",
           agentArgs: [],
           launch: {

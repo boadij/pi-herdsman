@@ -1549,6 +1549,52 @@ test("lead coordination state is strict, private, bounded, and atomic", () => {
   assert.throws(() => readLeadCoordinationState(runtime, "lead"), /Unable to read/);
 });
 
+test("Core Manager readiness binds native proof to the configured session", () => {
+  const runtime = supervisionRuntime(socket());
+  const sessionId = id();
+  const value = {
+    ...state(sessionId),
+    role: "manager" as const,
+    startupAttestation: {
+      kind: "model_restore" as const,
+      assignmentId: sessionId,
+      generation: "",
+      result: "verified" as const,
+      launchId: id(),
+      launchConfiguration: "a".repeat(64),
+      coreExecution: {
+        server: {
+          endpoint: socket(),
+          id: "a".repeat(32),
+          socket: "file",
+          pid: 1,
+          birth: "birth",
+          peer: "peer",
+        },
+        process: { address: "t1", birth: "birth", created: 1, cwd: tmpdir(), pid: 2 },
+        session: { id: sessionId, path: join(tmpdir(), "session.jsonl") },
+      },
+    },
+  };
+  value.startupAttestation.generation = value.instanceId;
+  writeLeadCoordinationState(runtime, value);
+  assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  const { coreExecution } = value.startupAttestation;
+  for (const invalid of [
+    { ...value.startupAttestation, launchConfiguration: undefined },
+    {
+      ...value.startupAttestation,
+      coreExecution: { ...coreExecution, session: { ...coreExecution.session, id: id() } },
+    },
+  ]) {
+    assert.throws(
+      () => writeLeadCoordinationState(runtime, { ...value, startupAttestation: invalid }),
+      /Invalid lead coordination state/,
+    );
+    assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  }
+});
+
 test("Coordinator startup authorization is one-shot and exact; readiness matches only the claimed launch", (t) => {
   const originalSocket = process.env.HERDR_SOCKET_PATH;
   const socketPath = socket();

@@ -254,8 +254,8 @@ export function readRootOwners(
       continue;
     const matchesPhysicalOwner = (descriptor: {
       piSessionId: string;
-      paneId: string;
-      workspaceId: string;
+      paneId?: string;
+      workspaceId?: string;
       tabId?: string;
     }) =>
       descriptor.piSessionId === ownerSessionId &&

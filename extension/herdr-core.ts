@@ -36,12 +36,17 @@ export function hasCoreManagedLaunch(env = process.env): boolean {
   return Object.keys(env).some((key) => key.startsWith("PI_HERDSMAN_CORE_"));
 }
 
-export function hasCoreCoordinatorReservation(env = process.env): boolean {
+export function coreCoordinatorReservationRole(env = process.env): Reservation["kind"] {
   try {
-    return JSON.parse(env[RESERVATION] ?? "null")?.kind === "assigned-lead";
+    const kind = JSON.parse(env[RESERVATION] ?? "null")?.kind;
+    return kind === "assigned-lead" || kind === "manager" ? kind : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+export function hasCoreCoordinatorReservation(env = process.env): boolean {
+  return coreCoordinatorReservationRole(env) !== undefined;
 }
 
 export function coreTerminalAddress(env = process.env): string | undefined {
@@ -221,7 +226,12 @@ function isOrdinaryCoreOwner(owner: CoreBinding): owner is OrdinaryCoreBinding {
   return "terminal" in owner && "installed" in owner;
 }
 
-type Reservation = { session: Session; owner: CoreBinding; runId: string; kind?: "assigned-lead" };
+type Reservation = {
+  session: Session;
+  owner: CoreBinding;
+  runId: string;
+  kind?: "assigned-lead" | "manager";
+};
 
 function sessionHeader(session: Session, cwd: string) {
   check(
@@ -659,8 +669,12 @@ export async function verifyCoreCoordinatorOwner(
   check(hasCoreCoordinatorReservation(), "missing Coordinator reservation");
   const reserved = JSON.parse(process.env[RESERVATION]!) as Reservation;
   const owner = reserved.owner;
-  check(isOrdinaryCoreOwner(owner), "Coordinator launcher is not a Core Manager root");
   verifyCoreStartup(owner, ownerProof);
+  if (!isOrdinaryCoreOwner(owner)) {
+    check(reserved.kind === "assigned-lead", "Expected an ordinary Core Chief launcher");
+    await verifyCoreLive(owner, ctx.signal);
+    return { runId: reserved.runId, session: reserved.session };
+  }
   const config = settings();
   check(
     owner.installed.core === config.core &&
@@ -713,7 +727,7 @@ export async function launchCore(
     ctx: ExtensionContext;
     cwd: string;
     sessionDir: string;
-    assignedLead?: true;
+    coordinatorRole?: Reservation["kind"];
     dispatchIfAuthorized(dispatch: () => void): void;
   },
 ): Promise<CoreBinding> {
@@ -811,7 +825,7 @@ export async function launchCore(
             session,
             owner: reservationOwner,
             runId,
-            ...(authority.assignedLead && { kind: "assigned-lead" as const }),
+            ...(authority.coordinatorRole && { kind: authority.coordinatorRole }),
           } satisfies Reservation),
           [PROFILE_PROOF]: config.proof,
           [CHECKOUT_PROOF]: targetCheckout,
@@ -881,6 +895,31 @@ export async function verifyCoreLive(
 }
 
 export type CoreSessionProof = Omit<CoreBinding, "process"> & { process: Omit<Process, "argv"> };
+
+export async function verifyCoreForeground(
+  owner: CoreBinding,
+  proof: CoreSessionProof,
+  signal?: AbortSignal,
+): Promise<void> {
+  const config = settings(owner);
+  const { server, process: p, session } = proof;
+  check(equal(server, owner.server), "Core foreground runtime mismatch");
+  const t = await terminal(config, server, p.address, signal);
+  check(
+    t?.address === p.address &&
+      t.state === "live" &&
+      t.created_ms === p.created &&
+      t.foreground?.pid === p.pid,
+    "Core foreground terminal changed",
+  );
+  const { birth, execution } = ownedProcess(p.pid, "execution");
+  check(
+    birth === p.birth && execution?.exe === config.pi && execution.cwd === p.cwd,
+    "Core foreground process changed",
+  );
+  observeOrdinaryTerminal(t, p.pid, birth);
+  sessionHeader(session, p.cwd);
+}
 
 // Live admission verifies argv independently; durable session proof does not carry it.
 export function coreStartupProof(binding: CoreBinding): CoreSessionProof {

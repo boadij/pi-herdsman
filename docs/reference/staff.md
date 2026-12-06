@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [Coordination](../concepts/coordination.md)
 
-Staff tools are available to active Chief and Manager sessions. Both roles can
+Staff tools are available to active Chief and Manager sessions. Under legacy Herdr, both roles can
 use `list_staff`, `inspect_staff`, and `message_staff`; `read_staff_transcript`
 requires valid saved conversation history. An initialized Coordinator can be
 listed, inspected, and messaged by its supervisor before its first prompt.
@@ -36,6 +36,12 @@ eligibility is uncertain. Presentation labels are not targets.
 ## Chief project lifecycle
 
 These sequential tools require current, verified Chief authority when called.
+
+The table below describes legacy Herdr placement. With [experimental Herdr Core](../guides/herdr-core.md),
+Chief can use `start_coordinator` with `role: "manager"`, the exact canonical
+primary Git `checkout` path (trusted in the current Pi profile), and optional
+`definition`. A Core Chief can list and message its verified Core Managers;
+workspace operations, ordinary Lead startup, and Manager recovery are not available.
 
 | Tool                 | Parameters                                                                                  | Behavior                                                                        |
 | -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |

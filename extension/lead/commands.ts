@@ -2185,8 +2185,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     ): Promise<void> {
       try {
         if (action === "open" && host.roleActive(role)) {
-          if (host.coreManager && role === "manager")
-            ctx.ui.notify("Manager mode is already active.", "info");
+          if (host.coreManager) ctx.ui.notify(name + " mode is already active.", "info");
           else await host.openSupervisionOverview(ctx);
           return;
         }

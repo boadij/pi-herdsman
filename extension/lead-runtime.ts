@@ -302,6 +302,7 @@ type LeadTransitionHost = {
     Awaited<ReturnType<typeof gitRepositoryScope>> & { repoKey: string; repoName: string }
   >;
   managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreSessionProof };
+  verifyCoreChief?(ctx: ExtensionContext, descriptor: ChiefDescriptor): Promise<boolean>;
   acquireRoleAdmission?(runtime?: {
     backend: "core";
     endpoint: string;
@@ -439,6 +440,8 @@ type SupervisoryProfile = {
 type LeadRuntimeOptions = {
   ordinaryTerminal?: {
     assignedLead?: boolean;
+    coordinatorRole?: "manager" | "assigned-lead";
+    verifyCoreChief?: LeadTransitionHost["verifyCoreChief"];
     verifyAssignedStartup?(
       ctx: ExtensionContext,
       attempt: CoordinatorStartAttempt,
@@ -615,6 +618,7 @@ type LeadHerdRunHost = {
 };
 
 type LeadInboxBaseHost = {
+  verifyCoreManager?(ctx: ExtensionContext, descriptor: ManagerDescriptor): Promise<boolean>;
   executionDeliveryBlocked?(): boolean;
   supervisionRuntime: typeof import("./supervision.ts").supervisionRuntime;
   peerRuntime: typeof import("./supervision.ts").peerRuntime;
@@ -693,6 +697,7 @@ type LeadInboxHost = LeadInboxBaseHost & {
 };
 
 type LeadSupervisionHost = {
+  verifyCoreManager?(ctx: ExtensionContext, descriptor: ManagerDescriptor): Promise<boolean>;
   readLocalLeadPresence?(sessionId: string): CoordinatorPresence | undefined;
   activeRole(): SessionRole;
   getLocalActivity?(ctx: ExtensionContext): import("./presentation.ts").LocalHeaderActivity;
@@ -1917,7 +1922,9 @@ export function createLeadAgentEventRuntime(host: {
           .catch(() => undefined);
         const environment = discovery
           ? renderChiefEnvironment(discovery)
-          : "## Current environment\n\nObservation: incomplete; environment unavailable. Use list_environment for more detail.";
+          : host.discoverChiefEnvironmentSnapshot
+            ? "## Current environment\n\nObservation: incomplete; environment unavailable. Use list_environment for more detail."
+            : "";
         if (
           !host.isCurrentChief(ctx) ||
           host.isRoleSuspended() ||
@@ -2752,7 +2759,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
 
     combinedStatusContext = ctx;
     if (ordinaryTerminal) {
-      if (activeLeadRole(leadRuntime) === "manager") inboxRuntime.start(ctx);
+      inboxRuntime.start(ctx);
       statusRuntime.start(ctx);
       return;
     }
@@ -3123,8 +3130,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     return tools;
   };
   const activationGuard = (_sessionId: string, role: "Chief" | "Manager"): void => {
-    if (ordinaryTerminal && role !== "Manager")
-      throw new Error("This terminal supports ordinary Lead execution and Manager activation only");
+    if (ordinaryTerminal?.coordinatorRole === "manager" && role === "Chief")
+      throw new Error("A launched Core Manager cannot activate Chief");
     if (!sessionKind || sessionKind.sessionId !== _sessionId || sessionKind.kind === "managed")
       throw new Error("Dedicated Managed Lead sessions cannot activate Manager or Chief.");
     if (!coordinationRuntime.coordinationHealthy())
@@ -3221,6 +3228,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     ...(ordinaryTerminal?.managerScope && {
       managerScope: ordinaryTerminal.managerScope,
       managerIdentity: ordinaryTerminal.managerIdentity,
+      verifyCoreChief: ordinaryTerminal.verifyCoreChief,
     }),
     isQuarantinedSession: () => isQuarantinedSession(),
     explicitSessionCurrent: (ctx) =>
@@ -4254,7 +4262,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     // Keep the runtime unavailable until assignment evidence agrees with identity.
     sessionKind = undefined;
     assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
-    if (ordinaryTerminal && !ordinaryTerminal.assignedLead) {
+    if (ordinaryTerminal && !ordinaryTerminal.coordinatorRole && !ordinaryTerminal.assignedLead) {
       assertFreshOrdinaryLeadIdentity(ctx);
       if (!freshSession || explicit)
         throw new Error("This terminal supports fresh ordinary Lead sessions only");
@@ -5112,7 +5120,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let ownStartup: { attestation: LeadStartupAttestation; signal: AbortSignal } | undefined;
   const sessionStart = createLeadSessionStartRuntime({
     ...options.sessionStartOptions,
-    ordinaryOnly: ordinaryTerminal !== undefined && !ordinaryTerminal.assignedLead,
+    ordinaryOnly:
+      ordinaryTerminal !== undefined &&
+      !ordinaryTerminal.coordinatorRole &&
+      !ordinaryTerminal.assignedLead,
     rootDelegationPolicy,
     isRoot: () => options.roleTransitionHost.processRole === "lead",
     initialStatusBreadcrumb: () => [{ text: activeRootRoleForPresentation() ?? "controller" }],
@@ -5169,7 +5180,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       ownStartup = { attestation, signal };
       coordinatorStartupDeliveryBlocked = false;
       if (attempt.core) {
-        coreAssignedIntent = attempt;
+        if (attempt.role === "assigned-lead") coreAssignedIntent = attempt;
         inboxRuntime.start(ctx);
       }
     },
@@ -5329,11 +5340,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     attempt: CoordinatorStartAttempt,
   ): Promise<import("./herdr-core.ts").CoreSessionProof | void> => {
     if (attempt.core) {
-      if (!ordinaryTerminal?.assignedLead || !ordinaryTerminal.verifyAssignedStartup)
+      if (
+        !ordinaryTerminal?.verifyAssignedStartup ||
+        (ordinaryTerminal.coordinatorRole ??
+          (ordinaryTerminal.assignedLead ? "assigned-lead" : undefined)) !== attempt.role
+      )
         throw new Error("Core Coordinator verification is unavailable");
       return await ordinaryTerminal.verifyAssignedStartup(ctx, attempt);
     }
-    if (ordinaryTerminal?.assignedLead)
+    if (ordinaryTerminal?.coordinatorRole || ordinaryTerminal?.assignedLead)
       throw new Error("Core Coordinator cannot claim legacy placement");
     const file = ctx.sessionManager.getSessionFile();
     const header = file ? readPiSessionHeaderIdentity(file) : undefined;
@@ -5497,17 +5512,20 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       !ctx.signal?.aborted &&
       ctx.sessionManager.getSessionId() === sessionId;
     const rawLaunch = event?.reason === "startup" ? pi.getFlag(COORDINATOR_LAUNCH_FLAG) : undefined;
+    const reservedCoordinator = !!(
+      ordinaryTerminal?.coordinatorRole || ordinaryTerminal?.assignedLead
+    );
     if (
       ordinaryTerminal &&
-      (event?.reason !== "startup" || (rawLaunch !== undefined) !== !!ordinaryTerminal.assignedLead)
+      (event?.reason !== "startup" || (rawLaunch !== undefined) !== reservedCoordinator)
     ) {
       coordinatorStartupDeliveryBlocked = true;
       controller.abortSession();
       revokeTerminalAdmission();
       pi.setActiveTools([]);
       ctx.ui.notify(
-        ordinaryTerminal.assignedLead
-          ? "Core Assigned Lead requires an explicit Coordinator launch."
+        reservedCoordinator
+          ? "Core Coordinator requires an explicit Coordinator launch."
           : rawLaunch !== undefined
             ? "This terminal does not support supervised Coordinator startup"
             : "This terminal supports fresh ordinary Lead startup only",
@@ -5557,7 +5575,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       : undefined;
     const completeStartup = async () => {
       try {
-        if (ordinaryTerminal?.assignedLead) {
+        if (ordinaryTerminal && reservedCoordinator) {
           const release = await ordinaryTerminal.admit(
             ctx,
             ctx.signal ?? new AbortController().signal,
@@ -5587,7 +5605,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
             : undefined,
         );
       } catch (error) {
-        if (ordinaryTerminal && !ordinaryTerminal.assignedLead) {
+        if (ordinaryTerminal && !reservedCoordinator) {
           controller.abortSession();
           revokeTerminalAdmission();
           statusRuntime.clear();
@@ -5818,13 +5836,18 @@ export function createLeadIdentityRuntime(host: LeadIdentityHost) {
     >,
     knownAgents?: HerdrRecord[],
   ): Promise<HerdrRecord | undefined> =>
-    verifiedHerdrAgent(descriptor, {
-      listAgents: async () => knownAgents ?? (await host.listAgents(ctx)).agents,
-      getAgent: async (paneId) => (await host.getAgent(ctx, paneId))?.agent,
-      expectedSession: host.expectedSession,
-      isPiAgent: host.isPiAgent,
-      matchesExpectedSession: host.matchesExpectedSession,
-    });
+    !descriptor.paneId || !descriptor.workspaceId
+      ? undefined
+      : verifiedHerdrAgent(
+          { ...descriptor, paneId: descriptor.paneId, workspaceId: descriptor.workspaceId },
+          {
+            listAgents: async () => knownAgents ?? (await host.listAgents(ctx)).agents,
+            getAgent: async (paneId) => (await host.getAgent(ctx, paneId))?.agent,
+            expectedSession: host.expectedSession,
+            isPiAgent: host.isPiAgent,
+            matchesExpectedSession: host.matchesExpectedSession,
+          },
+        );
   const liveLead = async (
     ctx: ExtensionContext,
     sessionId: string,
@@ -6553,6 +6576,39 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       throw new Error("Staff is available only to an active supervisor");
     const chiefAuthority = await host.currentChiefAuthority(ctx);
     if (!chiefAuthority) throw new Error("Staff is available only to an active supervisor");
+    if (chiefAuthority.nativeIdentity) {
+      const runtime = host.supervisionRuntime();
+      const reports: DirectReport[] = [];
+      for (const descriptor of host.listManagerDescriptors(runtime)) {
+        if (
+          !descriptor.nativeIdentity ||
+          (options?.exactSession && options.exactSession !== descriptor.piSessionId)
+        )
+          continue;
+        if (!(await host.verifyCoreManager?.(ctx, descriptor).catch(() => false))) continue;
+        const state = host.readLeadCoordinationState(runtime, descriptor.piSessionId);
+        if (!state || state.role !== "manager") continue;
+        const proof = descriptor.nativeIdentity.binding;
+        reports.push({
+          role: "manager",
+          session: descriptor.piSessionId,
+          instanceId: state.instanceId,
+          expectedSessionPath: proof.session.path,
+          nativeIdentity: descriptor.nativeIdentity,
+          leaseId: descriptor.leaseId,
+          displayName: basename(proof.process.cwd),
+          project: basename(proof.process.cwd),
+          runtimeState: "unknown",
+          agentCounts: { active: 0, blocked: 0, total: 0 },
+          leadCounts: { active: 0, blocked: 0, total: 0 },
+          leads: [],
+          availableActions: ["message"],
+        });
+      }
+      if ((await host.currentChiefAuthority(ctx))?.leaseId !== chiefAuthority.leaseId)
+        throw new Error("Chief authority changed during staff observation");
+      return reports;
+    }
     const managers = [];
     const inventory =
       suppliedInventory ?? (await host.herdrSessionSnapshot(host.pi, ctx, ctx.signal));
@@ -9429,6 +9485,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         !sameRuntimeBuild(managerState.build, HERDSMAN_BUILD)
       )
         return false;
+      if (manager.nativeIdentity) return !!(await host.verifyCoreManager?.(ctx, manager));
       const placement = requireHerdrManagerPlacement(manager);
       if (!(await remoteChiefAgent(ctx, placement)))
         throw new Error("Manager live identity is temporarily unavailable");
@@ -9719,7 +9776,13 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           appendDurableError(pi, ctx, "pi_herdsman_state_error", error);
         },
         deliveryMode: async (record: ChiefMessageRecord) => {
-          if (host.coreProjectInbox && record.kind !== "project_assignment") return undefined;
+          if (
+            host.coreProjectInbox &&
+            record.kind !== "project_assignment" &&
+            !(activeRole() === "chief" && record.kind === "manager_message") &&
+            !(activeRole() === "manager" && record.kind === "chief_message")
+          )
+            return undefined;
           const attempted = submittedAt.get(record.id);
           if (attempted !== undefined && !messageDelivered(ctx, record)) {
             const elapsed = Date.now() - attempted;
@@ -9786,7 +9849,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           try {
             if (
               verifyLease &&
-              !host.coreProjectInbox &&
+              (!host.coreProjectInbox || record.kind !== "project_assignment") &&
               !(
                 record.kind === "manager_message" &&
                 (activeRole() === "lead" || activeRole() === "chief")
@@ -10951,9 +11014,11 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (
         descriptor.claim.pid !== process.pid ||
         descriptor.piSessionId !== ctx.sessionManager.getSessionId() ||
-        descriptor.paneId !== host.identity.paneId ||
-        descriptor.tabId !== host.identity.tabId ||
-        descriptor.workspaceId !== host.identity.workspaceId
+        (descriptor.nativeIdentity
+          ? !(await host.verifyCoreChief?.(ctx, descriptor))
+          : descriptor.paneId !== host.identity.paneId ||
+            descriptor.tabId !== host.identity.tabId ||
+            descriptor.workspaceId !== host.identity.workspaceId)
       )
         return undefined;
       host.requireCompatibleBuild(
@@ -10976,7 +11041,10 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     }
     try {
       const verified = await verifyRemoteChiefAuthority(descriptor, {
-        remoteIdentity: () => host.remoteChiefAgent(ctx, descriptor),
+        remoteIdentity: async () =>
+          descriptor.nativeIdentity
+            ? host.verifyCoreChief?.(ctx, descriptor)
+            : host.remoteChiefAgent(ctx, descriptor),
         requireCompatibleBuild: host.requireCompatibleBuild,
         build: host.build,
       });
@@ -11465,17 +11533,20 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     state.chiefActivationRollback = false;
     const generation = ++state.chiefModeGeneration;
     const { paneId, workspaceId, tabId } = host.identity;
-    if (!paneId || !tabId || !workspaceId) throw new Error("staff requires a herdr lead identity");
+    const nativeIdentity = host.managerIdentity?.();
+    if (!nativeIdentity && (!paneId || !tabId || !workspaceId))
+      throw new Error("Chief requires a verified terminal identity");
     let lease: ChiefLease;
     try {
-      lease = host.claimChiefLease({
-        build: host.build,
-        piSessionId: sessionId,
-        piSessionFile: ctx.sessionManager.getSessionFile(),
-        paneId,
-        tabId,
-        workspaceId,
-      });
+      lease = host.claimChiefLease(
+        {
+          build: host.build,
+          piSessionId: sessionId,
+          piSessionFile: ctx.sessionManager.getSessionFile(),
+          ...(nativeIdentity ? { nativeIdentity } : { paneId, tabId, workspaceId }),
+        },
+        host.supervisionRuntime(),
+      );
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError) {
         if (resumed) {
@@ -12065,8 +12136,8 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         if (managerScope) preflightManager(managerScope);
         if (target.role === "chief" && source !== "chief") {
           const { paneId, tabId, workspaceId } = host.identity;
-          if (!paneId || !tabId || !workspaceId)
-            throw new Error("Chief requires a Herdr Lead identity");
+          if (!host.managerIdentity?.() && (!paneId || !tabId || !workspaceId))
+            throw new Error("Chief requires a verified terminal identity");
           preflightChief();
         }
       };

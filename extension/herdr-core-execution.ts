@@ -125,9 +125,9 @@ export function coreManagedAdmission(
   };
 }
 
-/** The shared project launcher supplies authority and owns the readiness deadline. */
-export async function launchCoreAssignedLead(
-  owner: OrdinaryCoreBinding,
+/** The supervising Coordinator supplies authority and owns the readiness deadline. */
+export async function launchCoreCoordinator(
+  owner: CoreBinding,
   ctx: ExtensionContext,
   runtime: SupervisionRuntime,
   intent: Extract<CoordinatorStartAttempt, { phase: "pending" }> & {
@@ -139,10 +139,18 @@ export async function launchCoreAssignedLead(
     launch: Parameters<typeof coordinatorLaunchArgs>[0];
     signal?: AbortSignal;
     withAuthority<T>(operation: () => T): T;
+    beforeDispatch?(): void;
+    verifyReady?(execution: ReturnType<typeof coreStartupProof>): boolean;
   },
 ) {
+  if (intent.role !== "manager" && intent.role !== "assigned-lead")
+    throw new Error("Unsupported Core Coordinator launch role");
+  const coordinatorRole = intent.role;
   verifyCoreStartup(owner, intent.core.owner);
-  if (input.launch.launchId !== intent.launchId || !("projectTrusted" in input.launch))
+  if (
+    input.launch.launchId !== intent.launchId ||
+    (coordinatorRole === "assigned-lead") !== "projectTrusted" in input.launch
+  )
     throw new Error("Core launch does not match pending intent");
   const exactFlags = ["--agent-dir", "--session-dir", "--session", "--" + COORDINATOR_LAUNCH_FLAG];
   if (input.agentArgs.some((arg) => exactFlags.includes(arg.split("=", 1)[0]!)))
@@ -160,13 +168,14 @@ export async function launchCoreAssignedLead(
       ctx,
       cwd: intent.checkoutPath,
       sessionDir: dirname(intent.sessionFile),
-      assignedLead: true,
+      coordinatorRole,
       dispatchIfAuthorized(dispatch) {
         input.withAuthority(() => {
           if (
             !isDeepStrictEqual(getPendingCoordinatorStartAttempt(runtime, intent.sessionId), intent)
           )
             throw new Error("Core Coordinator dispatch lost exact pending intent or admission");
+          input.beforeDispatch?.();
           dispatch();
         });
       },
@@ -192,9 +201,14 @@ export async function launchCoreAssignedLead(
     if (!matchesStartupAttestation(state, claimed, input.launch.build)) return false;
     verifyCoreStartup(child, state?.startupAttestation?.coreExecution);
     await verifyCoreLive(child, input.signal, owner);
-    await verifyOrdinaryCoreSession(owner, ctx, true);
+    if ("terminal" in owner)
+      await verifyOrdinaryCoreSession(owner as OrdinaryCoreBinding, ctx, true);
+    else await verifyCoreLive(owner, input.signal);
     return input.withAuthority(() => {
-      if (!isDeepStrictEqual(readLeadCoordinationState(runtime, intent.sessionId), state))
+      if (
+        !isDeepStrictEqual(readLeadCoordinationState(runtime, intent.sessionId), state) ||
+        (input.verifyReady && !input.verifyReady(execution))
+      )
         return false;
       if (!settleCoordinatorStartupRecord(runtime, claimed))
         throw new Error("Core Coordinator startup changed before settlement");

@@ -52,10 +52,21 @@ The Manager's project tools are limited to:
   unknown.
 
 Assigned Leads delegate Agents in their own checkout and use the shared
-project-message path to report results to the Manager. The full native
-Manager → Lead → Agent → Manager flow has not been verified end to end.
-Core does not expose Chief, peer coordination, live Agent controls, recovery,
-forced termination, or destructive worktree or terminal cleanup.
+project-message path to report results to the Manager.
+
+From a verified ordinary Core Lead, use `/chief` to activate Chief. Pass
+`role: "manager"` and the exact canonical, trusted primary Git checkout path
+as `checkout` to `start_coordinator`. Chief can list and message the verified
+Managers launched this way in its Core runtime and Pi profile. Those Managers
+can report back with `message_chief`. `/manager-leave` and `/chief-leave`
+release their respective authority without stopping the remaining sessions or
+removing the assignment or linked checkout.
+
+Core does not expose Chief workspace placement, ordinary Lead startup from
+Chief, Coordinator recovery, peer coordination, live Agent controls, forced
+termination, or destructive worktree or terminal cleanup. An unverified
+Manager launch retains its reservation and blocks another Chief launch for
+that repository.
 
 Core execution does not require the App, but keep the owning Pi session active
 until its Agents settle. Exiting that session can leave Agents unresolved:

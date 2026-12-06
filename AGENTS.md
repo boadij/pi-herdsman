@@ -130,7 +130,7 @@ verify the relevant source and correct it. Reviewers check affected entries.
 Group routine tests by area rather than enumerating every test file.
 
 - `extension/index.ts`: Pi extension composition, shared registration (including Chief project tools), and runtime selection.
-- `extension/chief-project.ts`: Chief repository preparation, Manager and ordinary Lead startup in existing workspaces, and exact Manager recovery, including unsettled launch reservations.
+- `extension/chief-project.ts`: Chief repository preparation, legacy workspace startup and exact Manager recovery, and fresh Core Manager startup in verified primary Git checkouts, including unsettled launch reservations.
 - `extension/pi-session.ts`: Native exact Pi session reservation before dispatch.
 - `extension/coordinator-session.ts`: Coordinator session directory and assigned Lead definition binding before dispatch.
 - `extension/coordinator-startup.ts`: Coordinator invocation flag codec, shared startup evidence reconciliation, exact readiness/absence checks, and authorized settlement.
@@ -152,7 +152,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
 - `extension/terminal-backend.ts`: Prepared Agent invocation and execution verification contracts.
-- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution and managed admission.
+- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution, managed admission, and supervised Coordinator launch and readiness.
 - `extension/herdr-core.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
 - `extension/herdr-core-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
 - `extension/native/herdr-core-observer/`: Rust macOS helper for process identity, clean Pi exec, and same-connection RPC relay with native peer verification.
