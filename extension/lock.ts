@@ -420,6 +420,9 @@ export function acquireProcessLock(
         throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError) throw error;
+      // The claim was retired after it was observed; that is contention.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        throw new ProcessLockOccupiedError(occupiedMessage);
       throw new Error(verifyMessage, { cause: error });
     }
     try {
