@@ -1625,3 +1625,89 @@ test("mailbox records are fsynced before and after their rename is published", (
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+const fsyncRecorder = (t: { mock: { method: any } }) => {
+  const fdPaths = new Map<number, string>();
+  const synced: string[] = [];
+  const originalOpen = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const fd = originalOpen(...args);
+    fdPaths.set(fd, String(args[0]));
+    return fd;
+  });
+  return { fdPaths, synced };
+};
+const ownerNotice = (): OwnerMessageRecord => ({
+  version: 5,
+  messageId: "66666666-6666-4666-8666-666666666666",
+  requestId: state.runId,
+  runId: state.runId,
+  ownerSessionId: state.ownerSessionId,
+  workspaceId: state.workspaceId,
+  agentLabel: state.agentLabel,
+  paneId: state.paneId,
+  piSessionId: state.piSessionId,
+  text: "Notice",
+  createdAt: 10,
+});
+
+test("newly created mailbox directories are persisted in their parents before publication", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-mailbox-dirs-"));
+  const mailbox = join(root, "a", "b");
+  const { fdPaths, synced } = fsyncRecorder(t);
+  const originalFsync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    synced.push(fdPaths.get(fd) ?? "");
+    originalFsync(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    writeOwnerMessage(mailbox, ownerNotice());
+    // Created directories are root/a and root/a/b; their parents are root and root/a.
+    // Both must be synced (in any order) before the temporary file's fsync.
+    const firstFile = synced.findIndex((path) => path.endsWith(".tmp"));
+    assert.deepEqual(
+      synced.slice(0, firstFile).sort(),
+      process.platform === "win32" ? [] : [root, join(root, "a")].sort(),
+    );
+    assert.equal(synced.at(-1), process.platform === "win32" ? synced.at(-1) : mailbox);
+    synced.length = 0;
+    writeOwnerMessage(mailbox, ownerNotice());
+    // Existing directory: only the file and the mailbox directory are synced.
+    assert.equal(synced.length, process.platform === "win32" ? 1 : 2);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a directory fsync failure after the rename leaves a complete record and a retry succeeds", (t) => {
+  if (process.platform === "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "herdsman-mailbox-postrename-"));
+  const mailbox = join(root, "mailbox");
+  mkdirSync(mailbox);
+  const { fdPaths } = fsyncRecorder(t);
+  const originalFsync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    if (fdPaths.get(fd) === mailbox) throw new Error("directory fsync failed");
+    originalFsync(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => writeOwnerMessage(mailbox, ownerNotice()), /directory fsync failed/);
+    assert.deepEqual(readOwnerMessages(mailbox), [ownerNotice()]);
+    assert.deepEqual(
+      readdirSync(mailbox).filter((name) => name.endsWith(".tmp")),
+      [],
+    );
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    writeOwnerMessage(mailbox, ownerNotice());
+    assert.deepEqual(readOwnerMessages(mailbox), [ownerNotice()]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

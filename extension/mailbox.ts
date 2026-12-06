@@ -962,6 +962,19 @@ function validate(
     }
   }
 }
+function syncDirectory(directory: string): void {
+  if (process.platform === "win32") return;
+  const directoryFd = openSync(directory, "r");
+  try {
+    fsyncSync(directoryFd);
+  } finally {
+    try {
+      closeSync(directoryFd);
+    } catch {
+      // Cleanup must not replace the persistence outcome.
+    }
+  }
+}
 function atomic(
   path: string,
   value: unknown,
@@ -969,7 +982,15 @@ function atomic(
   createDirectory = true,
 ): void {
   validate(value, kind);
-  if (createDirectory) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const created = createDirectory
+    ? mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    : undefined;
+  // Persist each newly created directory entry before publishing beneath it.
+  if (created)
+    for (let directory = dirname(path); ; directory = dirname(directory)) {
+      syncDirectory(dirname(directory));
+      if (directory === created || dirname(directory) === directory) break;
+    }
   chmodSync(dirname(path), 0o700);
   const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
   let fd: number | undefined;
@@ -982,18 +1003,7 @@ function atomic(
     closeSync(fd);
     fd = undefined;
     renameSync(temporary, path);
-    if (process.platform !== "win32") {
-      const directoryFd = openSync(dirname(path), "r");
-      try {
-        fsyncSync(directoryFd);
-      } finally {
-        try {
-          closeSync(directoryFd);
-        } catch {
-          // Cleanup must not replace the persistence outcome.
-        }
-      }
-    }
+    syncDirectory(dirname(path));
   } finally {
     if (fd !== undefined) closeSync(fd);
     if (existsSync(temporary)) unlinkSync(temporary);
