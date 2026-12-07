@@ -38,9 +38,7 @@ function blobHash(bytes) {
 function isManagedFile(path) {
   return (
     path === "SKILL.md" ||
-    /^references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/u.test(
-      path,
-    )
+    /^references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/u.test(path)
   );
 }
 
