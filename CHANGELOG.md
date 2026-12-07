@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.58.4](https://github.com/boadij/pi-herdsman/compare/v0.58.3...v0.58.4) (2026-12-07)
+
+
+### Fixes
+
+* **lock:** retire stale lock owners in place ([#1299](https://github.com/boadij/pi-herdsman/issues/1299)) ([b1923a1](https://github.com/boadij/pi-herdsman/commit/b1923a10cc85e642cc179bbf019b06e70262cb11))
+* **lock:** treat owner retirement during stale re-verification as contention ([#1300](https://github.com/boadij/pi-herdsman/issues/1300)) ([94edcb7](https://github.com/boadij/pi-herdsman/commit/94edcb73ed974c25238e023cd57de062a6df7ea2))
+* **mailbox:** fsync mailbox records and their directory before acknowledging ([#1302](https://github.com/boadij/pi-herdsman/issues/1302)) ([88eafb9](https://github.com/boadij/pi-herdsman/commit/88eafb918ae3c24323d899f3cfc9015a2117a31c))
+
+
+### Documentation
+
+* recognize runtime reliability contributions ([#1303](https://github.com/boadij/pi-herdsman/issues/1303)) ([33343a3](https://github.com/boadij/pi-herdsman/commit/33343a3a6602829db42441dbfe2c61bdba7b0741))
+
+
+### Other Changes
+
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.4 ([#1292](https://github.com/boadij/pi-herdsman/issues/1292)) ([24da015](https://github.com/boadij/pi-herdsman/commit/24da015c830954aef23e95a08361987716104fce))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.5 ([#1304](https://github.com/boadij/pi-herdsman/issues/1304)) ([63a667e](https://github.com/boadij/pi-herdsman/commit/63a667e87230eb719bda208e5decdd7cd966ac94))
+* **deps:** update npm non-major updates ([#1305](https://github.com/boadij/pi-herdsman/issues/1305)) ([3c6174e](https://github.com/boadij/pi-herdsman/commit/3c6174ec2570362e6899d9e19a7c36eba9b3248b))
+
 ## [0.58.3](https://github.com/boadij/pi-herdsman/compare/v0.58.2...v0.58.3) (2026-12-05)
 
 
