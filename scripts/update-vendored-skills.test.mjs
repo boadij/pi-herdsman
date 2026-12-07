@@ -172,7 +172,15 @@ test("unchanged bytes at newer upstream commits do not change provenance or down
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const before = contents(root);
   const { request, requests } = upstream();
-  const prepared = await reconcile(root, { request, checkGit: false });
+  const bodyPath = join(root, "review.md");
+  const prepared = await reconcile(root, { request, checkGit: false, prBodyPath: bodyPath });
+  const body = readFileSync(bodyPath, "utf8");
+  const row = body.split("\n").find((line) => line.startsWith("| github-cli |"));
+  assert.ok(row);
+  const [, , previous, checked, proposed] = row.split("|").map((part) => part.trim());
+  assert.equal(proposed, previous);
+  assert.ok(checked.includes(cliCommit));
+  assert.notEqual(checked, proposed);
   assert.deepEqual(
     prepared.map((item) => item.writes.size),
     [0, 0],
@@ -187,7 +195,11 @@ test("unchanged bytes at newer upstream commits do not change provenance or down
 test("reconciles bytes, additions, removals and provenance; repeat is idempotent", async (t) => {
   const root = fixture();
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const cli = new Map([["SKILL.md", Buffer.from("cli revised\n")]]);
+  const cli = new Map([
+    ["SKILL.md", Buffer.from("cli revised\n")],
+    ["references/search.md", Buffer.from("search\n")],
+    ["references/nested/example.md", Buffer.from("nested\n")],
+  ]);
   const stack = new Map([
     ["SKILL.md", Buffer.from("stack revised\n")],
     ["references/keep.md", Buffer.from("keep\n")],
@@ -200,7 +212,9 @@ test("reconciles bytes, additions, removals and provenance; repeat is idempotent
     checkGit: false,
     prBodyPath: bodyPath,
   });
-  assert.deepEqual(readFileSync(join(root, "vendor/github-cli/SKILL.md")), cli.get("SKILL.md"));
+  for (const [path, bytes] of cli) {
+    assert.deepEqual(readFileSync(join(root, "vendor/github-cli", path)), bytes);
+  }
   assert.deepEqual(readFileSync(join(root, "vendor/gh-stack/SKILL.md")), stack.get("SKILL.md"));
   assert.deepEqual(
     readFileSync(join(root, "vendor/gh-stack/references/nested/new.md")),
@@ -221,6 +235,7 @@ test("reconciles bytes, additions, removals and provenance; repeat is idempotent
     new RegExp(`https://github\\.com/cli/cli/compare/${"1".repeat(40)}\\.\\.\\.${cliCommit}`),
   );
   assert.match(body, /gh-stack\/references\/nested\/new\.md: added/u);
+  assert.match(body, /github-cli\/references\/search\.md: added/u);
   const after = contents(root);
   const second = upstream({ cli, stack });
   const prepared = await reconcile(root, {
@@ -239,6 +254,11 @@ test("reconciles bytes, additions, removals and provenance; repeat is idempotent
     second.requests.some((url) => url.includes("/git/blobs/")),
     false,
   );
+  cli.delete("references/search.md");
+  const third = upstream({ cli, stack });
+  const [update] = await reconcile(root, { request: third.request, checkGit: false });
+  assert.deepEqual(update.removed, ["references/search.md"]);
+  assert.equal(existsSync(join(root, "vendor/github-cli/references/search.md")), false);
 });
 
 test("workflow stages the next update when the checkout has no references directory", async (t) => {
@@ -452,7 +472,7 @@ test("rejects executable, unsupported and metadata-overwriting upstream paths", 
   }
 });
 
-test("requires a complete CLI tree containing only an ordinary SKILL.md", async (t) => {
+test("requires a complete CLI tree with only supported ordinary files", async (t) => {
   const cases = [
     ...[
       ["executable", { mode: "100755" }],
@@ -474,8 +494,8 @@ test("requires a complete CLI tree containing only an ordinary SKILL.md", async 
       /Unsupported upstream file: skills\/gh\/README.md/,
     ],
     [
-      "reference directory",
-      ({ tree }) => tree.push({ ...tree[0], path: "skills/gh/references" }),
+      "unsupported directory",
+      ({ tree }) => tree.push({ ...tree[0], path: "skills/gh/scripts" }),
       /Unsupported upstream directory/,
     ],
   ];
@@ -503,7 +523,10 @@ test("allows only managed snapshot and provenance paths for publication", () => 
     ["vendor/gh-stack/references/nested/example.md", true],
     ["vendor/gh-stack/references/nested/my file.md", false],
     ["vendor/gh-stack/references/my folder/example.md", false],
-    ["vendor/github-cli/references/example.md", false],
+    ["vendor/github-cli/references/example.md", true],
+    ["vendor/github-cli/references/nested/example.md", true],
+    ["vendor/github-cli/references/my file.md", false],
+    ["vendor/github-cli/references/run.sh", false],
     ["vendor/github-cli/SKILL.md", true],
     ["vendor/github-cli/source.json", true],
   ]) {
