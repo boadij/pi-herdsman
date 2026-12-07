@@ -21,7 +21,6 @@ const sources = [
     branch: "trunk",
     upstreamPath: "skills/gh",
     destination: "vendor/github-cli",
-    includeReferences: false,
   },
   {
     name: "gh-stack",
@@ -29,7 +28,6 @@ const sources = [
     branch: "main",
     upstreamPath: "skills/gh-stack",
     destination: "vendor/gh-stack",
-    includeReferences: true,
   },
 ];
 
@@ -37,21 +35,19 @@ function blobHash(bytes) {
   return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-function isManagedFile(source, path) {
+function isManagedFile(path) {
   return (
     path === "SKILL.md" ||
-    (source.includeReferences &&
-      /^references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/u.test(
-        path,
-      ))
+    /^references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/u.test(
+      path,
+    )
   );
 }
 
-function isManagedDirectory(source, path) {
+function isManagedDirectory(path) {
   return (
-    source.includeReferences &&
-    (path === "references" ||
-      /^references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/u.test(path))
+    path === "references" ||
+    /^references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/u.test(path)
   );
 }
 
@@ -109,7 +105,7 @@ function safeStat(path) {
 }
 
 function checkedPath(root, source, relativePath, { create = false, removed } = {}) {
-  if (!isManagedFile(source, relativePath)) {
+  if (!isManagedFile(relativePath)) {
     throw new Error(`Unsupported managed path: ${source.name}/${relativePath}`);
   }
   const destination = join(root, source.destination);
@@ -141,14 +137,14 @@ function checkedPath(root, source, relativePath, { create = false, removed } = {
     if (!stat && create && current !== fullPath) mkdirSync(current);
   }
   const stat = safeStat(fullPath);
-  if ((create || removed) && stat?.isDirectory() && isManagedDirectory(source, relativePath)) {
+  if ((create || removed) && stat?.isDirectory() && isManagedDirectory(relativePath)) {
     const directories = [];
     function visit(path, relativePath) {
       for (const name of readdirSync(path)) {
         const child = join(path, name);
         const childRelative = `${relativePath}/${name}`;
         const entry = safeStat(child);
-        if (entry?.isDirectory() && isManagedDirectory(source, childRelative)) {
+        if (entry?.isDirectory() && isManagedDirectory(childRelative)) {
           visit(child, childRelative);
         } else if (!(entry?.isFile() && removed?.has(childRelative))) {
           throw new Error(`Directory blocks managed write: ${source.name}/${childRelative}`);
@@ -207,14 +203,11 @@ function localSnapshot(root, source) {
         continue;
       }
       if (stat.isDirectory()) {
-        if (
-          !source.includeReferences ||
-          (relativePath !== "references" && !relativePath.startsWith("references/"))
-        ) {
+        if (relativePath !== "references" && !relativePath.startsWith("references/")) {
           continue;
         }
         visit(fullPath);
-      } else if (stat.isFile() && isManagedFile(source, relativePath)) {
+      } else if (stat.isFile() && isManagedFile(relativePath)) {
         checkedPath(root, source, relativePath);
         files.set(relativePath, blobHash(readFileSync(fullPath)));
       } else if (relativePath === "SKILL.md" || relativePath.startsWith("references/")) {
@@ -297,7 +290,7 @@ async function enumerateUpstream(source, commit, options) {
     paths.add(entry.path);
     const relativePath = entry.path.slice(rootPath.length);
     if (entry.type === "tree") {
-      if (entry.mode !== "040000" || !isManagedDirectory(source, relativePath)) {
+      if (entry.mode !== "040000" || !isManagedDirectory(relativePath)) {
         throw new Error(`Unsupported upstream directory: ${entry.path}`);
       }
       continue;
@@ -307,7 +300,7 @@ async function enumerateUpstream(source, commit, options) {
       entry.mode !== "100644" ||
       typeof entry.sha !== "string" ||
       !shaPattern.test(entry.sha) ||
-      !isManagedFile(source, relativePath)
+      !isManagedFile(relativePath)
     ) {
       throw new Error(`Unsupported upstream file: ${entry.path}`);
     }
@@ -338,6 +331,7 @@ async function downloadBlob(source, sha, path, options) {
 async function prepare(source, root, options) {
   const local = localSnapshot(root, source);
   const upstreamCommit = await resolveCommit(source, { ...options, root });
+  console.error(`Checking ${source.name} at ${upstreamCommit}`);
   await upstreamLicense(source, upstreamCommit, { ...options, root });
   const upstream = await enumerateUpstream(source, upstreamCommit, {
     ...options,
@@ -430,15 +424,19 @@ export function allowedChange(path) {
     const prefix = `${source.destination}/`;
     if (!path.startsWith(prefix)) return false;
     const relativePath = path.slice(prefix.length);
-    return relativePath === "source.json" || isManagedFile(source, relativePath);
+    return relativePath === "source.json" || isManagedFile(relativePath);
   });
 }
 
 function reviewBody(prepared) {
-  const rows = prepared.map(
-    ({ source, previousCommit, upstreamCommit }) =>
-      `| ${source.name} | [\`${previousCommit}\`](https://github.com/${source.repository}/tree/${previousCommit}/${source.upstreamPath}) | [\`${upstreamCommit}\`](https://github.com/${source.repository}/tree/${upstreamCommit}/${source.upstreamPath}) | [diff](https://github.com/${source.repository}/compare/${previousCommit}...${upstreamCommit}) |`,
-  );
+  const rows = prepared.map((update) => {
+    const { source, previousCommit, upstreamCommit, added, modified, removed } = update;
+    const proposedCommit =
+      added.length || modified.length || removed.length ? upstreamCommit : previousCommit;
+    const link = (commit) =>
+      `[\`${commit}\`](https://github.com/${source.repository}/tree/${commit}/${source.upstreamPath})`;
+    return `| ${source.name} | ${link(previousCommit)} | ${link(upstreamCommit)} | ${link(proposedCommit)} | [diff](https://github.com/${source.repository}/compare/${previousCommit}...${upstreamCommit}) |`;
+  });
   const changes = prepared
     .flatMap((update) => [
       ...update.added.map((path) => `- ${update.source.name}/${path}: added`),
@@ -451,8 +449,8 @@ function reviewBody(prepared) {
     "",
     "Update the official vendored GitHub skills.",
     "",
-    "| Skill | Previous revision | Proposed revision | Comparison |",
-    "|---|---|---|---|",
+    "| Skill | Previous revision | Checked revision | Proposed revision | Comparison |",
+    "|---|---|---|---|---|",
     ...rows,
     "",
     "## Changed files",

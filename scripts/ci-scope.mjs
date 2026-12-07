@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { nodeTarget } from "./node-target.mjs";
+import { allowedChange } from "./update-vendored-skills.mjs";
 
 function classify(paths) {
   let format = false;
@@ -75,22 +76,10 @@ function classify(paths) {
       continue;
     }
 
-    if (path === "vendor/github-cli/SKILL.md" || path === "vendor/github-cli/source.json") {
+    if (allowedChange(path)) {
       format = true;
       tests = true;
-      smoke();
-      continue;
-    }
-
-    if (
-      path === "vendor/gh-stack/SKILL.md" ||
-      path === "vendor/gh-stack/source.json" ||
-      /^vendor\/gh-stack\/references\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/u.test(
-        path,
-      )
-    ) {
-      format = true;
-      tests = true;
+      if (path.startsWith("vendor/github-cli/")) smoke();
       continue;
     }
 
@@ -336,7 +325,12 @@ if (process.argv[2] === "--self-test") {
     peer: true,
   });
 
-  for (const path of ["vendor/github-cli/SKILL.md", "vendor/github-cli/source.json"]) {
+  for (const path of [
+    "vendor/github-cli/SKILL.md",
+    "vendor/github-cli/source.json",
+    "vendor/github-cli/references/search.md",
+    "vendor/github-cli/references/nested/example.md",
+  ]) {
     assert.deepEqual(classify([path]), {
       format: true,
       tests: true,

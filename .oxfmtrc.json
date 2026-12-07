@@ -3,6 +3,7 @@
   "ignorePatterns": [
     "CHANGELOG.md",
     "/vendor/github-cli/SKILL.md",
+    "/vendor/github-cli/references/",
     "/vendor/gh-stack/SKILL.md",
     "/vendor/gh-stack/references/"
   ]
