@@ -182,7 +182,11 @@ function localSnapshot(root, source) {
   } catch {
     throw new Error(`Invalid vendored provenance: ${source.name}/source.json`);
   }
-  if (typeof provenance?.commit !== "string" || !shaPattern.test(provenance.commit)) {
+  if (
+    typeof provenance?.commit !== "string" ||
+    !shaPattern.test(provenance.commit) ||
+    Object.keys(provenance).length !== 1
+  ) {
     throw new Error(
       `Invalid vendored provenance: expected reviewed upstream commit SHA (${source.name})`,
     );
@@ -208,7 +212,11 @@ function localSnapshot(root, source) {
       } else if (stat.isFile() && isManagedFile(relativePath)) {
         checkedPath(root, source, relativePath);
         files.set(relativePath, blobHash(readFileSync(fullPath)));
-      } else if (relativePath === "SKILL.md" || relativePath.startsWith("references/")) {
+      } else if (
+        relativePath === "SKILL.md" ||
+        relativePath === "references" ||
+        relativePath.startsWith("references/")
+      ) {
         throw new Error(`Unsupported local managed path: ${source.name}/${relativePath}`);
       }
     }
@@ -382,10 +390,10 @@ function apply(prepared, root) {
 
 function verifySnapshot(source, actual, upstream) {
   if (actual.files.size !== upstream.size)
-    throw new Error(`Applied snapshot does not match upstream file set: ${source.name}`);
+    throw new Error(`Vendored snapshot does not match upstream file set: ${source.name}`);
   for (const [path, sha] of upstream) {
     if (actual.files.get(path) !== sha)
-      throw new Error(`Applied snapshot does not match upstream blob: ${source.name}/${path}`);
+      throw new Error(`Vendored snapshot does not match upstream blob: ${source.name}/${path}`);
   }
 }
 

@@ -14,7 +14,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { allowedChange, updateVendoredSkills, verifyVendoredSkills } from "./update-vendored-skills.mjs";
+import {
+  allowedChange,
+  updateVendoredSkills,
+  verifyVendoredSkills,
+} from "./update-vendored-skills.mjs";
 
 const cliCommit = "a".repeat(40);
 const stackCommit = "b".repeat(40);

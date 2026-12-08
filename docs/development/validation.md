@@ -256,8 +256,9 @@ workflow. The existing required `CI` check fails when required
 smoke does not succeed. Documentation-only and test-only changes normally skip
 it.
 
-The `Validate` workflow classifies formatting, Node tests, package, container,
-simulated smoke, peer federation, and Windows bootstrap acceptance independently.
+The `Validate` workflow classifies formatting, static quality, Node tests,
+package, container, simulated smoke, peer federation, and Windows bootstrap
+acceptance independently against the candidate merge tree.
 Contributor-only Markdown avoids static quality, package, and runtime checks.
 Vendored snapshot changes verify Git entry modes, recorded upstream commits,
 licenses, and exact snapshot contents in the scope job without installing npm
@@ -268,7 +269,14 @@ release-version-only changes select the bounded release test group, package audi
 and container acceptance (the version is part of the installed seed). Other
 dependency changes retain broad validation. Isolated vendored-updater changes use
 the bounded vendored test group on all supported platforms. These focused groups
-are partial validation, not substitutes for the full local check. Published docs
+are partial validation, not substitutes for the full local check:
+
+```sh
+npm run check -- --focus=vendored
+npm run check -- --focus=release
+```
+
+Published docs
 and skills still require the package audit, including its private-material
 screening; Docker runtime instructions remain container inputs. Non-formatable
 assets skip formatting verification, and installer and release workflow edits select their

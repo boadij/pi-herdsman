@@ -312,6 +312,7 @@ function releaseMetadata({ manifest, lock, release, changelog }) {
   if (
     typeof version !== "string" ||
     !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u.test(version) ||
+    lock.lockfileVersion !== 3 ||
     lock.version !== version ||
     lock.packages?.[""]?.version !== version ||
     release["."] !== version ||
@@ -330,7 +331,15 @@ function releaseOnly(before, after) {
   try {
     const previous = releaseMetadata(before);
     const next = releaseMetadata(after);
-    return previous.version !== next.version && isDeepStrictEqual(previous.rest, next.rest);
+    const from = previous.version.split(".").map(Number);
+    const to = next.version.split(".").map(Number);
+    const difference = to.findIndex((part, index) => part !== from[index]);
+    return (
+      [...from, ...to].every(Number.isSafeInteger) &&
+      difference !== -1 &&
+      to[difference] > from[difference] &&
+      isDeepStrictEqual(previous.rest, next.rest)
+    );
   } catch {
     return false;
   }
@@ -361,13 +370,16 @@ function classifyCandidate(changes, metadata = "none") {
     if (allowedChange(change.path) && !ordinaryChange(change))
       throw new Error("Unsafe vendored snapshot entry: " + change.path);
   const remaining = [
-    ...paths.filter((path) => metadata === "none" || !["package.json", "package-lock.json"].includes(path)),
+    ...paths.filter(
+      (path) => metadata === "none" || !["package.json", "package-lock.json"].includes(path),
+    ),
     ...(changes.every(regularChange) ? [] : ["__unknown__"]),
   ];
   const scope = classify(remaining);
   const testPaths = remaining.filter((path) => classify([path]).tests);
   let testScope = scope.tests ? "full" : "none";
-  if (testPaths.length && testPaths.every((path) => vendoredTests.has(path))) testScope = "vendored";
+  if (testPaths.length && testPaths.every((path) => vendoredTests.has(path)))
+    testScope = "vendored";
   if (metadata !== "none") scope.format = true;
   if (metadata === "release") {
     scope.tests = true;
@@ -380,12 +392,26 @@ function classifyCandidate(changes, metadata = "none") {
     allowedChange(path) ||
     /^(?:AGENTS|CONTRIBUTING|CONTRIBUTORS|CHANGELOG|README)\.md$/u.test(path) ||
     /^(?:docs|skills|\.agents|\.pi\/agents|\.pi\/prompts)\/.*\.md$/u.test(path) ||
-    path === ".oxfmtrc.json";
+    /^\.github\/(?:pull_request_template\.md|ISSUE_TEMPLATE\/[a-zA-Z0-9_-]+\.yml)$/u.test(path) ||
+    /^docs\/.*\.(?:png|jpe?g|webp|svg|gif)$/u.test(path) ||
+    [
+      "LICENSE",
+      ".oxfmtrc.json",
+      "renovate.json",
+      "release-please-config.json",
+      ".release-please-manifest.json",
+    ].includes(path);
   return {
     ...scope,
-    snapshot: paths.some((path) => allowedChange(path) || path === "scripts/update-vendored-skills.mjs"),
+    snapshot: paths.some(
+      (path) =>
+        allowedChange(path) ||
+        /^vendor\/(?:github-cli|gh-stack)\/references(?:\/|$)/u.test(path) ||
+        path === "scripts/update-vendored-skills.mjs",
+    ),
     test_scope: testScope,
-    quality: !changes.every((change) => ordinaryChange(change) && contentOnly(change.path)),
+    quality:
+      scope.tests || !changes.every((change) => ordinaryChange(change) && contentOnly(change.path)),
   };
 }
 
@@ -765,6 +791,9 @@ if (process.argv[2] === "--self-test") {
   assert.equal(classifyCandidate([ordinary("CONTRIBUTORS.md")]).quality, false);
   assert.equal(classifyCandidate([ordinary("extension/index.ts")]).quality, true);
   assert.equal(classifyCandidate([ordinary("unknown.md")]).tests, true);
+  assert.equal(classifyCandidate([ordinary(".pi/agents/unknown/nested.md")]).quality, true);
+  assert.equal(classifyCandidate([ordinary("docs/assets/thumbnail.webp")]).quality, false);
+  assert.equal(classifyCandidate([ordinary("vendor/github-cli/references/unsafe.sh")]).snapshot, true);
   assert.equal(classifyCandidate([ordinary(".pi/agents/ship.md")]).tests, false);
   assert.equal(classifyCandidate([ordinary(".pi/settings.json")]).tests, true);
   const metadata = (version) => {
@@ -801,24 +830,33 @@ if (process.argv[2] === "--self-test") {
     "vendored",
   );
   assert.equal(
-    classifyCandidate([ordinary("scripts/update-vendored-skills.mjs"), ordinary("extension/index.ts")])
-      .test_scope,
+    classifyCandidate([
+      ordinary("scripts/update-vendored-skills.mjs"),
+      ordinary("extension/index.ts"),
+    ]).test_scope,
     "full",
   );
   assert.equal(
-    classifyCandidate([{ path: "scripts/container-smoke.sh", oldMode: "100755", newMode: "100755" }])
-      .tests,
+    classifyCandidate([
+      { path: "scripts/container-smoke.sh", oldMode: "100755", newMode: "100755" },
+    ]).tests,
     false,
   );
   const release = (version) => ({
     manifest: { version, name: "pi-herdsman" },
-    lock: { version, packages: { "": { version } } },
+    lock: { lockfileVersion: 3, version, packages: { "": { version } } },
     release: { ".": version },
     changelog: "# Changelog\n\n## [" + version + "](https://example.invalid)\n",
   });
   assert.equal(releaseOnly(release("1.0.0"), release("1.0.1")), true);
-  assert.equal(releaseOnly(release("1.0.0"), { ...release("1.0.1"), release: { ".": "1.0.0" } }), false);
-  assert.equal(releaseOnly(release("1.0.0"), { ...release("1.0.1"), lock: { version: "1.0.1", packages: { "": { version: "1.0.1" }, new: {} } } }), false);
+  assert.equal(releaseOnly(release("1.0.1"), release("1.0.0")), false);
+  assert.equal(
+    releaseOnly(release("1.0.0"), { ...release("1.0.1"), release: { ".": "1.0.0" } }),
+    false,
+  );
+  const changedRelease = release("1.0.1");
+  changedRelease.lock.packages.new = {};
+  assert.equal(releaseOnly(release("1.0.0"), changedRelease), false);
   assert.equal(classifyCandidate(manifests, "release").test_scope, "release");
   assert.equal(classifyCandidate(manifests, "release").container, "smoke");
   assert.equal(classifyCandidate(manifests, "release").peer, false);
