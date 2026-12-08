@@ -6,3 +6,7 @@
 node_modules
 dist
 .core-lead
+
+extension/**/*.test.ts
+bin/**/*.test.ts
+bin/**/*.test-support.mjs

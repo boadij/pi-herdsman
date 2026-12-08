@@ -25,6 +25,7 @@ test("permits ordinary snapshot additions, replacements and removals", () => {
   const branchTree = new Map([
     [snapshotPath, entry("d")],
     [secondSkillPath, entry("e")],
+    ["vendor/github-cli/references/search.md", entry("f")],
     ["docs/notes.md", entry("c", "100755")],
   ]);
   verifyBranchScope({ mergeBaseTree, branchTree });

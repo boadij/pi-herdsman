@@ -37,11 +37,11 @@ checks pass or an applicable human-authorized exception permits proceeding.
 
 TypeScript typechecking (`npm run typecheck`) and warning-free Oxlint
 (`npm run lint -- --deny-warnings`) are normally required local checks and
-remain required CI checks.
+remain required CI checks when the changed inputs can affect static quality.
 `npm run validate` runs formatting verification, typechecking, warning-free
 linting, tests, build, and package audit. `npm run format` applies formatting;
 `npm run format:check` verifies it without changing files. Both use the locally
-installed Oxfmt version pinned by the lockfile. Repository formatting is configured in `.oxfmtrc.json`. Oxfmt uses a 100-character print width, sorts `package.json` fields without sorting scripts, and leaves import order unchanged. Generated changelogs, vendored upstream material (`vendor/github-cli/SKILL.md`, `vendor/gh-stack/SKILL.md`, and `vendor/gh-stack/references/`) and npm lockfiles remain outside formatter ownership. `npm run check` runs the
+installed Oxfmt version pinned by the lockfile. Repository formatting is configured in `.oxfmtrc.json`. Oxfmt uses a 100-character print width, sorts `package.json` fields without sorting scripts, and leaves import order unchanged. Generated changelogs, vendored upstream material (`vendor/github-cli/SKILL.md`, `vendor/github-cli/references/`, `vendor/gh-stack/SKILL.md`, and `vendor/gh-stack/references/`) and npm lockfiles remain outside formatter ownership. `npm run check` runs the
 bounded behavioral test suite, and `git diff --check` checks Git whitespace.
 
 When reviewing staged work, also run as appropriate:
@@ -262,9 +262,27 @@ workflow. The existing required `CI` check fails when required
 smoke does not succeed. Documentation-only and test-only changes normally skip
 it.
 
-The `Validate` workflow classifies formatting, Node tests, package, container,
-simulated smoke, peer federation, and Windows bootstrap acceptance independently.
-Contributor-only documentation avoids package and runtime checks. Published docs
+The `Validate` workflow classifies formatting, static quality, Node tests,
+package, container, simulated smoke, peer federation, and Windows bootstrap
+acceptance independently against the candidate merge tree.
+Contributor-only Markdown avoids static quality, package, and runtime checks.
+Vendored snapshot changes verify Git entry modes, recorded upstream commits,
+licenses, and exact snapshot contents in the scope job without installing npm
+dependencies or selecting unrelated jobs. Isolated Oxfmt/Oxlint updates select
+formatting and static quality only when the complete manifest and lockfile
+comparison confirms the approved development-tool metadata changes. Synchronized
+release-version-only changes select the bounded release test group, package audit,
+and container acceptance (the version is part of the installed seed). Other
+dependency changes retain broad validation. Isolated vendored-updater changes use
+the bounded vendored test group on all supported platforms. These focused groups
+are partial validation, not substitutes for the full local check:
+
+```sh
+npm run check -- --focus=vendored
+npm run check -- --focus=release
+```
+
+Published docs
 and skills still require the package audit, including its private-material
 screening; Docker runtime instructions remain container inputs. Non-formatable
 assets skip formatting verification, and installer and release workflow edits select their
