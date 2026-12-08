@@ -2085,7 +2085,9 @@ test("Chief reconciles only the ready Core Manager named by the repository guard
   const { createChiefProjectRuntime } = await import("./chief-project.ts");
   const fs = support.realFs;
   const checkout = fs.realpathSync.native(fs.mkdtempSync(join(support.testTmpRoot, "core-guard-")));
-  const home = fs.realpathSync.native(fs.mkdtempSync(join(support.testTmpRoot, "core-guard-home-")));
+  const home = fs.realpathSync.native(
+    fs.mkdtempSync(join(support.testTmpRoot, "core-guard-home-")),
+  );
   const original = join(home, "original");
   const replacement = join(home, "replacement");
   const alias = join(home, ".pi");
