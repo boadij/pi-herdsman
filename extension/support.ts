@@ -247,6 +247,7 @@ mock.module("node:fs", {
       },
     }),
     readdirSync: realFs.readdirSync,
+    readlinkSync: realFs.readlinkSync,
     realpathSync: realFs.realpathSync,
     renameSync: (source: string, destination: string) => {
       if (destination.includes(`${sep}retirements${sep}`)) {

@@ -94,6 +94,7 @@ import {
   removeManagerRecoveryReference,
   writeManagerRecoveryReference,
   managerDescriptorPath,
+  ManagerLeasePublicationError,
 } from "./supervision.ts";
 
 import {
@@ -10247,6 +10248,21 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     }
   };
   let pendingManagerRecovery: ManagerLease | undefined;
+  // Failed publication is not a Manager role. Retain only its exact cleanup operation.
+  let pendingManagerRelease: (() => void) | undefined;
+  const retryPendingManagerRelease = () => {
+    pendingManagerRelease?.();
+    pendingManagerRelease = undefined;
+  };
+  const claimManagerLease: typeof host.claimManagerLease = (identity) => {
+    retryPendingManagerRelease();
+    try {
+      return host.claimManagerLease(identity);
+    } catch (error) {
+      if (error instanceof ManagerLeasePublicationError) pendingManagerRelease = error.retryRelease;
+      throw error;
+    }
+  };
   const publishManagerRecovery = (
     ctx: ExtensionContext,
     lease: ManagerLease,
@@ -11323,7 +11339,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     const previousTools = host.getLeadTools() ?? host.normalizeLeadTools(host.pi.getActiveTools());
     let lease: ManagerLease;
     try {
-      lease = host.claimManagerLease({
+      lease = claimManagerLease({
         build: host.build,
         piSessionId: sessionId,
         piSessionFile: ctx.sessionManager.getSessionFile(),
@@ -11635,7 +11651,8 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       )
         throw new Error("Herdr placement changed before Chief activation");
       const revalidateTarget = () => {
-        if (managerScope) preflightManager(managerScope);
+        // Retry failed publication cleanup only under admission, before reading its lock.
+        if (managerScope && !pendingManagerRelease) preflightManager(managerScope);
         if (target.role === "chief" && source !== "chief") {
           const { paneId, tabId, workspaceId } = host.identity;
           if (!paneId || !tabId || !workspaceId)
@@ -11662,6 +11679,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         return await withRootDelegationExclusion(ctx, async () => {
           checkSource();
           verifyRole(source);
+          if (managerScope) retryPendingManagerRelease();
           revalidateTarget();
           if (!ctx.isIdle()) throw new Error("Pi is no longer idle; retry role selection");
           token.mutating = true;
@@ -12035,7 +12053,7 @@ Current role: ${actual}.`,
             if (recoveryIntent) {
               assertRecoveryIntent();
             }
-            return host.claimManagerLease(descriptor);
+            return claimManagerLease(descriptor);
           },
           coordinationHealthy: host.coordinationHealthy,
           verifyManagerIdentity: (descriptor) => host.remoteChiefAgent(ctx, descriptor),

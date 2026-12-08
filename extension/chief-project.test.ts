@@ -45,6 +45,7 @@ import {
   peerRuntime,
   readCoordinatorDefinitionBinding,
   readManagerDescriptorStatus,
+  readLeadCoordinationState,
   type ManagerLease,
   supervisionRuntime,
   writeLeadCoordinationState,
@@ -289,6 +290,9 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
     "clone origin mismatch",
     "uncertain",
     "uncertain resume",
+    "authority retarget before dispatch",
+    "authority retarget during readiness",
+    "authority retarget after definite refusal",
     "artifact replacement after Manager guard publication",
     "artifact replacement with failed Manager guard cleanup",
     "ordinary Lead late readiness",
@@ -310,7 +314,9 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
     "named",
     "conflicting configuration",
   ] as const) {
-    await t.test(scenario, async (t) => {
+    const retarget = scenario.startsWith("authority retarget");
+    const skip = retarget && process.platform === "win32";
+    await t.test(scenario, { skip }, async (t) => {
       const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chief-project-")));
       const prior = process.env.PI_CODING_AGENT_DIR;
       const agentDir = join(root, "pi");
@@ -348,6 +354,19 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       process.env.HERDR_SOCKET_PATH = join(root, "socket");
       const account = os.userInfo();
       t.mock.method(os, "userInfo", () => ({ ...account, homedir: root }));
+      const alias = join(root, ".pi");
+      const originalAuthority = join(root, "original-pi");
+      const replacementAuthority = join(root, "replacement-pi");
+      const pointAliasAt = (path: string) => {
+        rmSync(alias, { force: true });
+        symlinkSync(path, alias, "dir");
+      };
+      if (retarget) {
+        mkdirSync(originalAuthority, { mode: 0o700 });
+        mkdirSync(replacementAuthority, { mode: 0o700 });
+        pointAliasAt(originalAuthority);
+      }
+      let guardBeforeRetarget: string | undefined;
       const runtime = supervisionRuntime();
       let currentRuntime = runtime;
       const extensionPath = join(root, "extension.ts");
@@ -357,6 +376,7 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       let sourceManager: ManagerLease | undefined;
       let presenceLease: ReturnType<typeof acquireProcessLock> | undefined;
       t.after(() => {
+        if (retarget) pointAliasAt(originalAuthority);
         if (manager && !managerPublished && ["malformed", "foreign"].includes(scenario))
           renameSync(delayedDescriptor, descriptorPath);
         manager?.release();
@@ -698,6 +718,10 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               return response({});
             case "pane wait-output":
               if (scenario === "denied") denyChief = true;
+              if (scenario === "authority retarget before dispatch") {
+                await Promise.resolve();
+                pointAliasAt(replacementAuthority);
+              }
               return response({});
             case "pane get":
               return response({ pane });
@@ -763,10 +787,18 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                   readCoordinatorStartAttempt(runtime, id)?.definition,
                   scenario === "named" ? "custom-manager" : "manager",
                 );
-                if (scenario === "safe refusal" && launches === 1) {
-                  file = undefined;
-                  id = undefined;
-                  denyChief = true;
+                if (
+                  (scenario === "safe refusal" && launches === 1) ||
+                  scenario === "authority retarget after definite refusal"
+                ) {
+                  if (scenario === "safe refusal") {
+                    file = undefined;
+                    id = undefined;
+                    denyChief = true;
+                  } else {
+                    guardBeforeRetarget = readFileSync(guardPath, "utf8");
+                    pointAliasAt(replacementAuthority);
+                  }
                   return {
                     code: 1,
                     stdout: "",
@@ -844,7 +876,14 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assertChief: async () => {
           if (denyChief) throw new Error("Chief authority lost");
         },
-        remoteIdentity: async () => ordinaryAgent ?? manager,
+        remoteIdentity: async () => {
+          if (scenario === "authority retarget during readiness" && !guardBeforeRetarget) {
+            guardBeforeRetarget = readFileSync(guardPath, "utf8");
+            await Promise.resolve();
+            pointAliasAt(replacementAuthority);
+          }
+          return ordinaryAgent ?? manager;
+        },
         runtime: () => currentRuntime,
         build,
         extensionPath,
@@ -1207,6 +1246,50 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         assert.equal(launches, 0);
         assert.ok(!existsSync(guardPath));
         assert.deepEqual(remainingIntents(), []);
+        return;
+      }
+      if (retarget) {
+        const requested = scenario !== "authority retarget before dispatch";
+        assert.equal(first.status, "partial_failure");
+        assert.match(first.reason, /authority.*changed/i);
+        assert.match(first.reason, /startup lock could not be released/);
+        assert.equal(launches, requested ? 1 : 0);
+        assert.equal(existsSync(descriptorPath + ".startup.lock"), true);
+        assert.deepEqual(readdirSync(replacementAuthority), []);
+        assert.equal(remainingIntents().length, 1);
+        if (requested) {
+          assert.ok(guardBeforeRetarget);
+          if (scenario === "authority retarget during readiness") {
+            assert.equal(first.stage, "readiness");
+            // Read-only reconciliation must likewise reject a redirect during verification.
+            pointAliasAt(originalAuthority);
+            const instanceId = readLeadCoordinationState(runtime, id!)!.instanceId;
+            guardBeforeRetarget = undefined;
+            await assert.rejects(
+              chief.reconcileReadyManagerLaunch(
+                ctx,
+                {
+                  sessionId: id!,
+                  workspaceId: workspace.workspace_id,
+                  tabId: pane.tab_id,
+                  paneId: pane.pane_id,
+                  instanceId,
+                },
+                false,
+              ),
+              /authority location changed/,
+            );
+          } else {
+            assert.match(first.reason, /unused Manager launch guard could not be cleared/);
+          }
+          assert.equal(readFileSync(guardPath, "utf8"), guardBeforeRetarget);
+          assert.equal(readCoordinatorStartAttempt(runtime, id!)?.paneId, pane.pane_id);
+        } else {
+          assert.equal(existsSync(guardPath), false);
+          assert.match(first.reason, /unused Manager startup intent could not be removed/);
+        }
+        pointAliasAt(join(root, "missing-pi"));
+        assert.deepEqual(listUnsettledManagerLaunches(runtime), { complete: false, sessions: [] });
         return;
       }
       assert.equal(launches, 1, JSON.stringify(first));

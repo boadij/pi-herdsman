@@ -13,7 +13,7 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { devNull, tmpdir } from "node:os";
+import os, { devNull, tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import {
   CURRENT_SESSION_VERSION,
@@ -6328,6 +6328,77 @@ test("Manager explicit bootstrap cancellation and unexpected Herdr failure do no
       scenario,
     );
   }
+});
+
+test("Manager command retries failed publication cleanup only after its Pi root is restored", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX Pi root alias");
+  const cwd = realFs.mkdtempSync(join(tmpdir(), "manager-publication-"));
+  const home = realFs.realpathSync.native(
+    realFs.mkdtempSync(join(tmpdir(), "manager-publication-home-")),
+  );
+  const original = join(home, "original");
+  const replacement = join(home, "replacement");
+  const link = join(home, ".pi");
+  mkdirSync(original);
+  mkdirSync(replacement);
+  realFs.symlinkSync(original, link);
+  const account = os.userInfo();
+  t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+  const harness = managerBootstrapHarness(cwd);
+  t.after(async () => {
+    await harness.cleanup();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { pi, context, notices } = harness;
+  const command = (name: string) => pi.commandOptions.get(name)!.handler("", context);
+  assert.equal(harness.git(["init"]).status, 0);
+  assert.equal(harness.git(["commit", "--allow-empty", "-m", "initial"]).status, 0);
+  const key = realFs.realpathSync.native(join(cwd, ".git"));
+  const descriptor = managerDescriptorPath(key);
+  await pi.events.get("session_start")![0](undefined, context);
+  const rename = fs.renameSync;
+  const publication = t.mock.method(
+    fs,
+    "renameSync",
+    (source: fs.PathLike, destination: fs.PathLike) => {
+      rename(source, destination);
+      if (destination !== descriptor) return;
+      unlinkSync(link);
+      realFs.symlinkSync(replacement, link);
+      throw new Error("injected descriptor publication failure");
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await command("manager");
+  } finally {
+    publication.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.match(notices.at(-1) ?? "", /injected descriptor publication failure/);
+  const retained = readFileSync(descriptor, "utf8");
+  const originalLock = readProcessLockStatus(descriptor + ".lock");
+  assert.equal(originalLock?.live, true);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await command("manager");
+    assert.match(notices.at(-1) ?? "", /authority directory changed/);
+    assert.equal(readFileSync(descriptor, "utf8"), retained);
+    assert.deepEqual(readProcessLockStatus(descriptor + ".lock"), originalLock);
+    assert.deepEqual(realFs.readdirSync(replacement), []);
+    assert.notEqual(sessionLeadRoleState(pi.entries)?.role, "manager");
+  }
+
+  await command("lead-orchestrate");
+  assert.match(notices.at(-1) ?? "", /Lead execution: orchestrate/);
+
+  unlinkSync(link);
+  realFs.symlinkSync(original, link);
+  await command("manager");
+  assert.equal(sessionLeadRoleState(pi.entries)?.role, "manager", notices.join("; "));
+  const active = readManagerDescriptor(supervisionRuntime(), key);
+  assert.ok(active);
+  assert.notEqual(active.claim.id, originalLock?.claim.id);
 });
 
 test("Manager activation of an existing Git primary does not initialize Git", async (t) => {
