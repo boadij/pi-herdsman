@@ -182,7 +182,11 @@ function localSnapshot(root, source) {
   } catch {
     throw new Error(`Invalid vendored provenance: ${source.name}/source.json`);
   }
-  if (typeof provenance?.commit !== "string" || !shaPattern.test(provenance.commit)) {
+  if (
+    typeof provenance?.commit !== "string" ||
+    !shaPattern.test(provenance.commit) ||
+    Object.keys(provenance).length !== 1
+  ) {
     throw new Error(
       `Invalid vendored provenance: expected reviewed upstream commit SHA (${source.name})`,
     );
@@ -208,7 +212,11 @@ function localSnapshot(root, source) {
       } else if (stat.isFile() && isManagedFile(relativePath)) {
         checkedPath(root, source, relativePath);
         files.set(relativePath, blobHash(readFileSync(fullPath)));
-      } else if (relativePath === "SKILL.md" || relativePath.startsWith("references/")) {
+      } else if (
+        relativePath === "SKILL.md" ||
+        relativePath === "references" ||
+        relativePath.startsWith("references/")
+      ) {
         throw new Error(`Unsupported local managed path: ${source.name}/${relativePath}`);
       }
     }
@@ -380,19 +388,19 @@ function apply(prepared, root) {
   }
 }
 
+function verifySnapshot(source, actual, upstream) {
+  if (actual.files.size !== upstream.size)
+    throw new Error(`Vendored snapshot does not match upstream file set: ${source.name}`);
+  for (const [path, sha] of upstream) {
+    if (actual.files.get(path) !== sha)
+      throw new Error(`Vendored snapshot does not match upstream blob: ${source.name}/${path}`);
+  }
+}
+
 function verify(prepared, root) {
   for (const update of prepared) {
     const actual = localSnapshot(root, update.source);
-    if (actual.files.size !== update.upstream.size) {
-      throw new Error(`Applied snapshot does not match upstream file set: ${update.source.name}`);
-    }
-    for (const [path, sha] of update.upstream) {
-      if (actual.files.get(path) !== sha) {
-        throw new Error(
-          `Applied snapshot does not match upstream blob: ${update.source.name}/${path}`,
-        );
-      }
-    }
+    verifySnapshot(update.source, actual, update.upstream);
     const changed = update.added.length || update.modified.length || update.removed.length;
     const expectedCommit = changed ? update.upstreamCommit : update.previousCommit;
     if (actual.commit !== expectedCommit) {
@@ -504,9 +512,46 @@ export async function updateVendoredSkills({
   return prepared;
 }
 
+export async function verifyVendoredSkills({
+  root = fileURLToPath(new URL("..", import.meta.url)),
+  request = fetch,
+  token,
+  checkGit = true,
+} = {}) {
+  for (const source of sources) {
+    const actual = localSnapshot(root, source);
+    if (checkGit) {
+      const entries = execFileSync("git", ["ls-files", "--stage", "-z", "--", source.destination], {
+        cwd: root,
+        encoding: "utf8",
+      })
+        .split("\0")
+        .filter(Boolean);
+      const required = new Set(
+        ["source.json", "LICENSE", ...actual.files.keys()].map(
+          (path) => source.destination + "/" + path,
+        ),
+      );
+      for (const entry of entries) {
+        const tab = entry.indexOf("\t");
+        const path = entry.slice(tab + 1);
+        if (!required.delete(path)) continue;
+        if (!/^100644 [a-f0-9]{40} 0$/u.test(entry.slice(0, tab)))
+          throw new Error("Unsafe vendored snapshot entry: " + path);
+      }
+      if (required.size) throw new Error("Untracked vendored snapshot entry");
+    }
+    const options = { root, request, token };
+    await upstreamLicense(source, actual.commit, options);
+    verifySnapshot(source, actual, await enumerateUpstream(source, actual.commit, options));
+    console.log(`Verified ${source.name} at ${actual.commit}`);
+  }
+}
+
 if (import.meta.main) {
   try {
-    await updateVendoredSkills({ token: process.env.GH_TOKEN });
+    if (process.argv[2] === "--verify") await verifyVendoredSkills({ token: process.env.GH_TOKEN });
+    else await updateVendoredSkills({ token: process.env.GH_TOKEN });
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

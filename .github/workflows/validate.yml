@@ -15,7 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       format: ${{ steps.scope.outputs.format }}
+      quality: ${{ steps.scope.outputs.quality }}
+      snapshot: ${{ steps.scope.outputs.snapshot }}
       tests: ${{ steps.scope.outputs.tests }}
+      test_scope: ${{ steps.scope.outputs.test_scope }}
       package: ${{ steps.scope.outputs.package }}
       container: ${{ steps.scope.outputs.container }}
       smoke: ${{ steps.scope.outputs.smoke }}
@@ -32,8 +35,6 @@ jobs:
           package-manager-cache: false
       - id: scope
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -41,16 +42,16 @@ jobs:
 
           node scripts/ci-scope.mjs --self-test
 
-          if [ "$EVENT_NAME" = "pull_request" ] \
-            && git cat-file -e "$PR_BASE_SHA^{commit}" 2>/dev/null \
-            && git cat-file -e "$PR_HEAD_SHA^{commit}" 2>/dev/null; then
-            git diff --no-renames --name-only -z "$PR_BASE_SHA...$PR_HEAD_SHA"
-          elif [ "$EVENT_NAME" = "push" ] \
-            && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
-            git diff --no-renames --name-only -z "$BEFORE_SHA" "$GITHUB_SHA"
-          else
-            printf '%s\0' "__unknown__"
-          fi | node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$PR_BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$PR_HEAD_SHA"
+          node scripts/ci-scope.mjs --git "$PR_BASE_SHA" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Verify vendored snapshots
+        if: ${{ steps.scope.outputs.snapshot == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/update-vendored-skills.mjs --verify
 
   format:
     needs: scope
@@ -89,10 +90,20 @@ jobs:
           node-version: ${{ needs.scope.outputs.node_version }}
           package-manager-cache: false
       - run: npm ci
-      - if: matrix.shard == ''
-        run: npm run check
-      - if: matrix.shard != ''
-        run: npm run check -- --test-shard=${{ matrix.shard }}
+      - name: Run selected checks
+        shell: bash
+        env:
+          TEST_SCOPE: ${{ needs.scope.outputs.test_scope }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          case "$TEST_SCOPE" in
+            full) set -- ;;
+            vendored|release) set -- "--focus=$TEST_SCOPE" ;;
+            *) echo "Invalid test scope: $TEST_SCOPE" >&2; exit 1 ;;
+          esac
+          if [ -n "$SHARD" ]; then set -- "$@" "--test-shard=$SHARD"; fi
+          npm run check -- "$@"
 
   windows-bootstrap:
     name: Windows bootstrap acceptance
@@ -416,6 +427,8 @@ jobs:
 
   quality:
     name: Static quality
+    needs: scope
+    if: ${{ needs.scope.outputs.quality == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -463,6 +476,7 @@ jobs:
       PEER_REQUIRED: ${{ needs.scope.outputs.peer }}
       PEER_RESULT: ${{ needs.peer-federation.result }}
       QUALITY_RESULT: ${{ needs.quality.result }}
+      QUALITY_REQUIRED: ${{ needs.scope.outputs.quality }}
     steps:
       - run: |
           set -euo pipefail
@@ -487,4 +501,4 @@ jobs:
           required_result "$SMOKE_REQUIRED" "$SMOKE_RESULT" "Simulated smoke"
           required_result "$BOOTSTRAP_REQUIRED" "$WINDOWS_BOOTSTRAP_RESULT" "Windows bootstrap"
           required_result "$PEER_REQUIRED" "$PEER_RESULT" "Peer federation"
-          required_result "true" "$QUALITY_RESULT" "Static quality"
+          required_result "$QUALITY_REQUIRED" "$QUALITY_RESULT" "Static quality"

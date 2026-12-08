@@ -14,7 +14,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { allowedChange, updateVendoredSkills } from "./update-vendored-skills.mjs";
+import {
+  allowedChange,
+  updateVendoredSkills,
+  verifyVendoredSkills,
+} from "./update-vendored-skills.mjs";
 
 const cliCommit = "a".repeat(40);
 const stackCommit = "b".repeat(40);
@@ -570,5 +574,36 @@ test("rejects changes outside the managed snapshots before publication", async (
   await assert.rejects(
     reconcile(root, { request }),
     /Unexpected changed path\(s\): unexpected\.txt/,
+  );
+});
+
+test("verifies the recorded upstream snapshots without reconciling or writing", async (t) => {
+  const root = fixture();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [vendor, commit] of [
+    ["github-cli", cliCommit],
+    ["gh-stack", stackCommit],
+  ])
+    writeFileSync(join(root, "vendor", vendor, "source.json"), JSON.stringify({ commit }));
+  const { request, requests } = upstream();
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  git("init", "--quiet");
+  git("add", ".");
+  await verifyVendoredSkills({ root, request });
+  git("update-index", "--chmod=+x", "vendor/github-cli/SKILL.md");
+  await assert.rejects(verifyVendoredSkills({ root, request }), /Unsafe vendored snapshot entry/u);
+  git("update-index", "--chmod=-x", "vendor/github-cli/SKILL.md");
+  assert.equal(
+    requests.some((url) => url.includes("/git/ref/")),
+    false,
+  );
+  assert.equal(
+    requests.some((url) => url.includes("/git/blobs/")),
+    false,
+  );
+  writeFileSync(join(root, "vendor/github-cli/SKILL.md"), "unexpected contents");
+  await assert.rejects(
+    verifyVendoredSkills({ root, request, checkGit: false }),
+    /does not match upstream blob/u,
   );
 });

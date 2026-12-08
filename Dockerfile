@@ -10,7 +10,13 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY . .
+COPY extension ./extension
+COPY bin ./bin
+COPY scripts/build.mjs scripts/node-target.mjs scripts/package-audit.mjs ./scripts/
+COPY docker/bundled-extensions.cjs ./docker/
+COPY README.md CHANGELOG.md LICENSE .gitignore ./
+COPY docs ./docs
+COPY skills ./skills
 
 RUN npm run build \
  && npm run package:audit \

@@ -5,3 +5,7 @@
 .pi-herdsman
 node_modules
 dist
+
+extension/**/*.test.ts
+bin/**/*.test.ts
+bin/**/*.test-support.mjs
