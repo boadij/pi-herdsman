@@ -561,6 +561,71 @@ test("Coordinator shutdown preserves observed Agent progress when its tree canno
   );
 });
 
+test("Coordinator marker guard accepts normal unregistration but rejects a new generation", async () => {
+  const target = {
+    role: "manager" as const,
+    sessionId: "manager-session",
+    workspaceId: WORKSPACE,
+    paneId: "manager-pane",
+    tabId: "manager-tab",
+    instanceId: "manager-instance",
+  };
+  for (const replacement of [false, true]) {
+    let running = true;
+    let readinessChecks = 0;
+    const state = {
+      role: target.role,
+      piSessionId: target.sessionId,
+      instanceId: target.instanceId,
+      build: HERDSMAN_BUILD,
+    };
+    const project = createLeadProjectRuntime({
+      supervisionRuntime,
+      HERDSMAN_BUILD,
+      requireCompatibleBuild: () => {},
+      readLeadCoordinationState: () =>
+        running ? state : replacement ? { ...state, instanceId: "replacement" } : undefined,
+      liveLead: async () =>
+        running
+          ? [{ workspace_id: target.workspaceId, pane_id: target.paneId, tab_id: target.tabId }]
+          : [],
+      withQuiescedTree: async (
+        _ctx: unknown,
+        _session: string,
+        _workspace: string,
+        run: (locks: ReadonlySet<string>) => Promise<unknown>,
+      ) => run(new Set()),
+      stopOwnedAgentsForSession: async () => ({ complete: true, closures: [] }),
+      stopProjectLeadPane: async (
+        _ctx: unknown,
+        _target: unknown,
+        _session: string,
+        _signal: unknown,
+        guard: (phase?: "settled") => Promise<void>,
+      ) => {
+        await guard();
+        running = false;
+        await guard("settled");
+      },
+    } as any);
+    const stopping = project.stopCoordinatorExecution(
+      target,
+      fakeContext(),
+      async () => {},
+      undefined,
+      undefined,
+      async () => {
+        assert.equal(running, true, "initial startup attestation requires the running Coordinator");
+        readinessChecks++;
+      },
+    );
+    if (replacement)
+      await assert.rejects(stopping, /Coordinator role or generation changed before stop/);
+    else await stopping;
+    assert.equal(readinessChecks, 1);
+  }
+});
+
 test("staff message rejects an identity change during attachment preparation", async () => {
   const entries: SessionEntry[] = [];
   const ctx = fakeContext(entries) as any;

@@ -2237,6 +2237,7 @@ export function cascadeExecutor(
               pane: state
                 ? {
                     pane_id: state.paneId,
+                    terminal_id: `${state.paneId}-terminal`,
                     tab_id: `${state.agentLabel}-tab`,
                     workspace_id: state.workspaceId,
                     cwd: state.cwd,
@@ -3136,6 +3137,8 @@ export function startupExecutor(
                   value.agents[0].name = alias;
                   value.agents[0].pane_id = activePaneId;
                   value.agents[0].tab_id = "startup-tab";
+                  value.agents[0].cwd = testCwd;
+                  value.agents[0].terminal_id = "startup-terminal";
                   if (reportNullSession) value.agents[0].agent_session = null;
                   return JSON.stringify({ id: AGENT_ID, result: value });
                 })()

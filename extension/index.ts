@@ -1376,7 +1376,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         target: HerdrRecord,
         session: string,
         signal?: AbortSignal,
-        revalidate?: () => Promise<void>,
+        revalidate?: (phase?: "settled") => Promise<void>,
       ) => {
         const presence = readPeerLeadRecord(peerRuntime(), session);
         const expectedPath =
