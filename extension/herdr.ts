@@ -2629,68 +2629,33 @@ async function launchPiInVerifiedPane(
       options.signal?.throwIfAborted();
       if (Date.now() >= until) error("start", "prepared Coordinator shell readiness timed out");
     };
-    let expectedShell: PaneProcess | undefined;
-    // Native atomic readiness/admission would replace this bounded workaround
-    // on dedicated panes. Client observations cannot claim a PTY.
-    const waitForPreparedShell = async (
-      target: HerdrManagerPaneSelection,
-      until: number,
-      recheckTarget = false,
-    ) => {
+    // Native atomic readiness/admission would replace these observations,
+    // which cannot claim a PTY.
+    const waitForPreparedShell = async (target: HerdrManagerPaneSelection, until: number) => {
       const observationDeadline = until + START_DIAGNOSTIC_TIMEOUT;
-      for (;;) {
-        assertReadinessBudget(until);
-        await verifyManagerPane(pi, ctx, target, options.signal, observationDeadline);
-        assertReadinessBudget(until);
-        const observed = (await paneProcess(
-          pi,
-          ctx,
-          options.paneId,
-          options.signal,
-          observationDeadline,
-          true,
-        ))! as PaneProcessWithCompleteness;
-        const foreground = observed.foreground_processes;
-        const shell = capturedShellProcess(observed);
-        const group = observed.foreground_process_group_id;
-        if (
-          observed[foregroundProcessesComplete] !== true ||
-          !foreground?.length ||
-          new Set(foreground.map((process) => process.pid)).size !== foreground.length ||
-          (group === undefined
-            ? !shell || foreground.length !== 1
-            : (group === observed.shell_pid) !== !!shell)
-        )
-          error("start", "prepared Coordinator shell foreground evidence is unavailable");
-        const argv0 = expectedShell && capturedShellProcess(expectedShell)?.argv0;
-        if (
-          (expectedShell && expectedShell.shell_pid !== observed.shell_pid) ||
-          (shell && argv0 !== undefined && shell.argv0 !== argv0)
-        )
-          error("start", "prepared Coordinator shell identity changed");
-        if (!expectedShell || (argv0 === undefined && shell?.argv0 !== undefined))
-          expectedShell = observed;
-        assertReadinessBudget(until);
-        if (settledShell(expectedShell, observed)) {
-          if (!recheckTarget) return observed;
-          // Revalidate at the marker checkpoint or after waiting, then sample again.
-          await verifyTarget(observationDeadline);
-          recheckTarget = false;
-        } else {
-          recheckTarget = true;
-          const remaining = until - Date.now();
-          if (remaining <= 0) continue;
-          await sleep(Math.min(POLL_INTERVAL, remaining), undefined, {
-            signal: options.signal,
-          });
-        }
-      }
+      const shell = await awaitSettledShell({
+        deadline: until,
+        operation: "start",
+        context: "prepared Coordinator shell readiness timed out",
+        signal: options.signal,
+        expected: attempt?.shellProcess,
+        observe: async (remaining) => {
+          await verifyManagerPane(pi, ctx, target, options.signal, observationDeadline);
+          remaining();
+          return paneProcess(pi, ctx, options.paneId, options.signal, observationDeadline, true);
+        },
+        checkpoint: () => verifyTarget(observationDeadline),
+      });
+      assertReadinessBudget(until);
+      await verifyTarget(observationDeadline);
+      assertReadinessBudget(until);
+      return shell;
     };
 
     stage = "pane_readiness";
     if (manager) {
       const until = readinessEnd(startupEnd);
-      attempt.shellProcess = await waitForPreparedShell(manager.pane, until, true);
+      attempt.shellProcess = await waitForPreparedShell(manager.pane, until);
       await manager.assertCurrentAuthority();
       assertReadinessBudget(until);
     }
@@ -2992,12 +2957,14 @@ async function waitForShellMarker(
     if (operation === "start") return startupCallTimeout(deadline);
     return settlementRemaining(deadline, operation);
   };
+  signal?.throwIfAborted();
   const marker = `__PI_HERDSMAN_READY_${randomUUID()}__`;
   await runHerdr(pi, ctx, ["pane", "run", paneId, `echo ${marker}`], {
     signal,
     timeout: timeout(),
     noResult: true,
   });
+  signal?.throwIfAborted();
   const waitTimeout = timeout();
   await runHerdr(
     pi,
@@ -3011,114 +2978,203 @@ async function waitForShellMarker(
   );
 }
 
-async function proveShellReady(
+function unsettledForegroundReason(observed: PaneProcess): string | undefined {
+  const foreground = observed.foreground_processes;
+  if (
+    (observed as PaneProcessWithCompleteness)[foregroundProcessesComplete] !== true ||
+    !foreground?.length
+  )
+    return "foreground evidence is unavailable or incomplete";
+  const shell = capturedShellProcess(observed);
+  const group = observed.foreground_process_group_id;
+  if (
+    new Set(foreground.map((process) => process.pid)).size !== foreground.length ||
+    (group === undefined
+      ? !shell || foreground.length !== 1
+      : (group === observed.shell_pid) !== !!shell)
+  )
+    return "foreground evidence is inconsistent";
+}
+
+async function awaitSettledShell(options: {
+  deadline: number;
+  operation: "start" | "close" | "rollback";
+  context: string;
+  signal?: AbortSignal;
+  expected?: PaneProcess;
+  occupier?: PaneProcess;
+  observe: (remaining: () => number) => Promise<PaneProcess | undefined>;
+  checkpoint?: () => Promise<void>;
+}): Promise<PaneProcess> {
+  const { deadline, operation, context, signal, occupier, observe, checkpoint } = options;
+  let expected = options.expected;
+  let confirmed = false;
+  let reason = "no confirmed observation";
+  const remaining = () => {
+    signal?.throwIfAborted();
+    const time = deadline - Date.now();
+    if (time <= 0) error(operation, `${context}: ${reason}`);
+    return time;
+  };
+  for (;;) {
+    remaining();
+    const observed = await observe(remaining);
+    remaining();
+    const shell = observed && capturedShellProcess(observed);
+    const argv0 = expected && capturedShellProcess(expected)?.argv0;
+    if (
+      observed &&
+      expected &&
+      (expected.shell_pid !== observed.shell_pid ||
+        (expected.pane_id !== undefined && expected.pane_id !== observed.pane_id) ||
+        (argv0 !== undefined &&
+          observed.foreground_processes?.some(
+            (process) =>
+              process.pid === observed.shell_pid &&
+              process.argv0 !== undefined &&
+              process.argv0 !== argv0,
+          )))
+    )
+      error(operation, "shell identity changed during settlement");
+    if (observed && !expected)
+      expected = { pane_id: observed.pane_id, shell_pid: observed.shell_pid };
+
+    let positive = false;
+    if (!observed) reason = "original agent is still registered";
+    else {
+      const unsettled = unsettledForegroundReason(observed);
+      if (unsettled) reason = unsettled;
+      else {
+        if (argv0 === undefined && shell?.argv0 !== undefined) expected = observed;
+        if (argv0 !== undefined && shell && shell.argv0 === undefined)
+          reason = "shell executable identity is unavailable";
+        else if (settledShell(expected!, observed, occupier)) {
+          if (confirmed) return observed;
+          positive = true;
+          reason = "awaiting second positive observation";
+          if (checkpoint) await checkpoint();
+        } else reason = "foreground is occupied or occupier exclusion is unproven";
+      }
+    }
+    confirmed = positive;
+    await sleep(Math.min(POLL_INTERVAL, remaining()), undefined, { signal });
+  }
+}
+
+// A fresh registry and exact terminal proof for the already-authorized agent.
+// A missing session projection does not authorize anything new, and stale
+// metadata for the exact original session does not itself imply occupancy.
+async function preservedPaneRegistration(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  expected: RunningAgentProof,
+  operation: "close" | "rollback",
+  remaining: () => number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const listed = await runHerdr(pi, ctx, ["agent", "list"], { signal, timeout: remaining() });
+  if (
+    !Array.isArray(listed?.agents) ||
+    listed.agents.some(
+      (agent: any) =>
+        typeof agent?.pane_id !== "string" ||
+        !agent.pane_id ||
+        (agent.name != null && typeof agent.name !== "string"),
+    )
+  )
+    error(operation, "agent list ownership proof is unavailable");
+  const matches = listed.agents.filter(
+    (agent: any) =>
+      agent.pane_id === expected.paneId ||
+      (expected.name !== undefined && agent.name === expected.name),
+  );
+  const current = matches[0];
+  const sessionConflicts = (session: unknown) =>
+    session != null && !matchesExpectedSession(session, expected.session);
+  if (
+    matches.length > 1 ||
+    (current &&
+      ((current.name || undefined) !== expected.name ||
+        current.pane_id !== expected.paneId ||
+        current.workspace_id !== expected.workspaceId ||
+        current.tab_id !== expected.tabId ||
+        !sameCwd(current.cwd, expected.cwd) ||
+        (current.terminal_id != null && current.terminal_id !== expected.terminalId) ||
+        sessionConflicts(current.agent_session)))
+  )
+    error(operation, `pane ${expected.paneId} agent ownership changed`);
+  const pane = (
+    await runHerdr(pi, ctx, ["pane", "get", expected.paneId], { signal, timeout: remaining() })
+  ).pane;
+  if (!matchesAttemptPane(pane, expected) || sessionConflicts(pane.agent_session))
+    error(operation, `pane ${expected.paneId} ownership changed`);
+  return current !== undefined;
+}
+
+async function observePreservedShell(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   paneId: string,
-  expected: PaneProcess | undefined,
-  deadline: number,
-  operation: "start" | "close" | "rollback",
+  operation: "close" | "rollback",
+  remaining: () => number,
   signal?: AbortSignal,
-  terminalOccupier?: PaneProcess,
 ): Promise<PaneProcess> {
-  await waitForShellMarker(pi, ctx, paneId, deadline, operation, signal);
-  const timeout =
-    operation === "start" ? startupCallTimeout(deadline) : settlementRemaining(deadline, operation);
   const result = await runHerdr(pi, ctx, ["pane", "process-info", "--pane", paneId], {
     signal,
-    timeout,
+    timeout: remaining(),
   });
-  const value = result?.process_info;
-  const shell = normalizePaneProcess(value, paneId, true);
-  if (!shell || !settledShell(expected ?? shell, shell, terminalOccupier))
-    error(operation, `pane ${paneId} did not become an available shell`);
-  return shell;
+  const observed = normalizePaneProcess(result?.process_info, paneId, true);
+  if (!observed) error(operation, `pane ${paneId} process ownership is unproven`);
+  return observed;
 }
 
 async function settlePreservedPane(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  herdrAgent: string,
-  expected: {
-    paneId: string;
-    tabId: string;
-    workspaceId: string;
-    cwd: string;
-  },
+  expected: RunningAgentProof,
   processIdentity: PaneProcess,
   operation: "close" | "rollback",
   signal?: AbortSignal,
-  terminalOccupier?: PaneProcess,
-): Promise<void> {
+  occupier?: PaneProcess,
+  revalidate?: (phase?: "settled") => Promise<void>,
+): Promise<PaneProcess> {
   const deadline = Date.now() + SETTLE_TIMEOUT;
-  let safeObservation = false;
-  while (Date.now() < deadline) {
-    const listed = await runHerdr(pi, ctx, ["agent", "list"], {
-      signal,
-      timeout: settlementRemaining(deadline, operation),
-    });
-    if (!Array.isArray(listed?.agents))
-      error(operation, "agent list ownership proof is unavailable");
-    const agents = listed.agents;
-    const currentAgent = agents.find((item: any) => item.name === herdrAgent);
-    const replacement = agents.find(
-      (item: any) => item.pane_id === expected.paneId && item.name !== herdrAgent,
-    );
-    if (currentAgent || replacement) {
-      safeObservation = false;
-    } else {
-      const pane = (
-        await runHerdr(pi, ctx, ["pane", "get", expected.paneId], {
-          signal,
-          timeout: settlementRemaining(deadline, operation),
-        })
-      ).pane;
-      if (
-        !pane ||
-        pane.pane_id !== expected.paneId ||
-        pane.workspace_id !== expected.workspaceId ||
-        pane.tab_id !== expected.tabId ||
-        !sameCwd(pane.cwd, expected.cwd)
-      )
-        error(operation, `pane ${expected.paneId} ownership changed`);
-      const observed = await paneProcess(
-        pi,
-        ctx,
-        expected.paneId,
-        signal,
-        undefined,
-        false,
-        settlementRemaining(deadline, operation),
-      );
-      if (observed && settledShell(processIdentity, observed, terminalOccupier)) {
-        if (safeObservation) {
-          if (!capturedShellProcess(processIdentity))
-            await proveShellReady(
-              pi,
-              ctx,
-              expected.paneId,
-              processIdentity,
-              deadline,
-              operation,
-              signal,
-              terminalOccupier,
-            );
-          return;
-        }
-        safeObservation = true;
-      } else {
-        safeObservation = false;
-      }
-    }
-    await sleep(Math.min(POLL_INTERVAL, settlementRemaining(deadline, operation)), undefined, {
-      signal,
-    });
-  }
-  error(operation, `agent ${herdrAgent} did not settle back to its original shell`);
+  const observeRegistration = (remaining: () => number) =>
+    preservedPaneRegistration(pi, ctx, expected, operation, remaining, signal);
+  const rejectRegistration = () =>
+    error(operation, `pane ${expected.paneId} agent registration reappeared`);
+  const options = {
+    deadline,
+    operation,
+    signal,
+    occupier,
+    context: `pane ${expected.paneId} did not settle back to its original shell`,
+    observe: async (remaining: () => number) => {
+      if (await observeRegistration(remaining)) return undefined;
+      return observePreservedShell(pi, ctx, expected.paneId, operation, remaining, signal);
+    },
+  };
+  const shell = await awaitSettledShell({ ...options, expected: processIdentity });
+  if (capturedShellProcess(processIdentity)) return shell;
+  signal?.throwIfAborted();
+  if (await observeRegistration(() => settlementRemaining(deadline, operation)))
+    rejectRegistration();
+  signal?.throwIfAborted();
+  settlementRemaining(deadline, operation);
+  if (revalidate) await revalidate("settled");
+  await waitForShellMarker(pi, ctx, expected.paneId, deadline, operation, signal);
+  return awaitSettledShell({
+    ...options,
+    context: `pane ${expected.paneId} did not become an available shell`,
+    expected: shell,
+    observe: async (remaining) => (await options.observe(remaining)) ?? rejectRegistration(),
+  });
 }
 
 type RunningAgentExpectation = {
+  name?: string;
   paneId?: string;
+  terminalId?: string;
   tabId?: string;
   workspaceId?: string;
   cwd?: string;
@@ -3126,6 +3182,8 @@ type RunningAgentExpectation = {
 };
 type RunningAgentProof = {
   paneId: string;
+  terminalId: string;
+  name?: string;
   tabId: string;
   workspaceId: string;
   cwd: string;
@@ -3332,6 +3390,8 @@ async function proveExactRunningAgent(
   const agentSession = sessionIdentity(agent?.agent_session);
   if (
     !agent ||
+    (agent.name != null && typeof agent.name !== "string") ||
+    ("name" in expected && (agent.name || undefined) !== expected.name) ||
     (agent.name !== herdrAgent && !(herdrAgent === expected.paneId && paneId === herdrAgent)) ||
     !paneId ||
     !workspaceId ||
@@ -3357,6 +3417,10 @@ async function proveExactRunningAgent(
     pane.pane_id !== paneId ||
     pane.workspace_id !== workspaceId ||
     pane.tab_id !== agent.tab_id ||
+    typeof pane.terminal_id !== "string" ||
+    !pane.terminal_id ||
+    (expected.terminalId !== undefined && pane.terminal_id !== expected.terminalId) ||
+    (agent.terminal_id != null && agent.terminal_id !== pane.terminal_id) ||
     (expected.tabId !== undefined && pane.tab_id !== expected.tabId) ||
     !sameCwd(pane.cwd, cwd) ||
     (pane.agent_session !== undefined &&
@@ -3405,6 +3469,16 @@ async function proveExactRunningAgent(
     (capturedPids.length > 0
       ? terminalOccupierGone(processOwner, observed)
       : alreadyAtShell && settledShell(processOwner, observed));
+  const proof: RunningAgentProof = {
+    paneId,
+    terminalId: pane.terminal_id,
+    name: agent.name || undefined,
+    tabId: agent.tab_id,
+    workspaceId,
+    cwd,
+    session: expected.session,
+    process: observed,
+  };
   const postCompletionShellTransition =
     allowPostCompletionTransition && runningOwnerMatches && !capturedPidContinuity;
   if (processOwner !== undefined && (!runningOwnerMatches || postCompletionShellTransition)) {
@@ -3414,25 +3488,41 @@ async function proveExactRunningAgent(
       !recoveryProven
     )
       error(operation, `pane ${paneId} process ownership is unproven`);
-    await proveShellReady(
-      pi,
-      ctx,
-      paneId,
-      processOwner,
-      Date.now() + SETTLE_TIMEOUT,
+    const deadline = Date.now() + SETTLE_TIMEOUT;
+    const remaining = () => {
+      signal?.throwIfAborted();
+      return settlementRemaining(deadline, operation);
+    };
+    let registrationDisappeared = false;
+    const verifyRegistration = async (within: () => number) => {
+      const present = await preservedPaneRegistration(pi, ctx, proof, operation, within, signal);
+      if (present && registrationDisappeared && proof.name !== undefined)
+        error(operation, `pane ${paneId} agent registration reappeared`);
+      if (!present) registrationDisappeared = true;
+    };
+    await verifyRegistration(remaining);
+    await waitForShellMarker(pi, ctx, paneId, deadline, operation, signal);
+    proof.process = await awaitSettledShell({
+      deadline,
       operation,
+      context: `pane ${paneId} did not become an available shell`,
       signal,
-      capturedPids.length > 0 ? processOwner : undefined,
-    );
+      expected:
+        capturedShellProcess(processOwner)?.argv0 === undefined &&
+        capturedShellProcess(observed)?.argv0 !== undefined &&
+        !unsettledForegroundReason(observed)
+          ? observed
+          : processOwner,
+      occupier: capturedPids.length > 0 ? processOwner : undefined,
+      observe: async (remaining) => {
+        await verifyRegistration(remaining);
+        return observePreservedShell(pi, ctx, paneId, operation, remaining, signal);
+      },
+    });
+    await verifyRegistration(remaining);
+    remaining();
   }
-  return {
-    paneId,
-    tabId: agent.tab_id,
-    workspaceId,
-    cwd,
-    session: expected.session,
-    process: observed,
-  };
+  return proof;
 }
 
 export type RetainedPaneTarget = Readonly<{
@@ -3672,17 +3762,13 @@ export async function closeHerdrPane(
       pi,
       ctx,
       herdrAgent,
-      {
-        paneId: initial.paneId,
-        workspaceId: initial.workspaceId,
-        cwd: initial.cwd,
-        session: initial.session,
-      },
+      initial,
       initial.process,
       "close",
       allowPostCompletionTransition,
       signal,
     );
+    signal?.throwIfAborted();
     await runHerdr(pi, ctx, ["pane", "close", proved.paneId], {
       signal,
       noResult: true,
@@ -3713,7 +3799,7 @@ export async function stopHerdrAgentPreservingPane(
     session?: ExpectedSession;
   },
   signal?: AbortSignal,
-  revalidate?: () => Promise<void>,
+  revalidate?: (phase?: "settled") => Promise<void>,
 ): Promise<void> {
   const release = await lockLifecycleForWorkspace(expected?.workspaceId ?? workspace(ctx), signal);
   try {
@@ -3731,12 +3817,7 @@ export async function stopHerdrAgentPreservingPane(
       pi,
       ctx,
       herdrAgent,
-      {
-        paneId: initial.paneId,
-        workspaceId: initial.workspaceId,
-        cwd: initial.cwd,
-        session: initial.session,
-      },
+      initial,
       initial.process,
       "rollback",
       false,
@@ -3748,6 +3829,7 @@ export async function stopHerdrAgentPreservingPane(
     // Recheck supervisory generation after child cleanup and the Herdr proofs,
     // while still holding the workspace lock and before sending any keys.
     if (revalidate) await revalidate();
+    signal?.throwIfAborted();
     if (!alreadyAtShell)
       await runHerdr(pi, ctx, ["agent", "send-keys", proved.paneId, "ctrl+c", "ctrl+d"], {
         signal,
@@ -3756,17 +3838,12 @@ export async function stopHerdrAgentPreservingPane(
     await settlePreservedPane(
       pi,
       ctx,
-      herdrAgent,
-      {
-        paneId: proved.paneId,
-        tabId: proved.tabId,
-        workspaceId: proved.workspaceId,
-        cwd: proved.cwd,
-      },
+      proved,
       proved.process,
       "rollback",
       signal,
       alreadyAtShell ? undefined : proved.process,
+      revalidate,
     );
   } finally {
     release();
@@ -3781,7 +3858,7 @@ export async function rollbackHerdrStart(
 ): Promise<void> {
   const release = await lockLifecycle(ctx, signal);
   try {
-    const expectedShell = started.shellProcess;
+    let expectedShell = started.shellProcess;
     if (started.launchMayHaveStarted && !expectedShell)
       error("rollback", `pane ${started.paneId} process ownership is unproven`);
     const listedAgents = await runHerdr(pi, ctx, ["agent", "list"], {
@@ -3816,6 +3893,7 @@ export async function rollbackHerdrStart(
           tabId: started.tabId,
           workspaceId: started.workspaceId,
           cwd: started.cwd,
+          terminalId: started.terminalId,
           session: sessionReference,
         },
         undefined,
@@ -3827,13 +3905,7 @@ export async function rollbackHerdrStart(
         pi,
         ctx,
         started.herdrAgent,
-        {
-          paneId: initial.paneId,
-          tabId: initial.tabId,
-          workspaceId: initial.workspaceId,
-          cwd: initial.cwd,
-          session: initial.session,
-        },
+        initial,
         initial.process,
         "rollback",
         false,
@@ -3845,21 +3917,17 @@ export async function rollbackHerdrStart(
       if (alreadyAtShell) runningOccupier = undefined;
       else if (expectedShell !== undefined && sameShellProcessOwner(expectedShell, proved.process))
         error("rollback", `pane ${proved.paneId} foreground shell has unproven occupants`);
-      else
+      else {
+        signal?.throwIfAborted();
         await runHerdr(pi, ctx, ["agent", "send-keys", proved.paneId, "ctrl+c", "ctrl+d"], {
           signal,
           noResult: true,
         });
-      await settlePreservedPane(
+      }
+      expectedShell = await settlePreservedPane(
         pi,
         ctx,
-        started.herdrAgent,
-        {
-          paneId: started.paneId,
-          tabId: started.tabId,
-          workspaceId: started.workspaceId,
-          cwd: started.cwd,
-        },
+        proved,
         expectedShell,
         "rollback",
         signal,

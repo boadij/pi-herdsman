@@ -297,7 +297,7 @@ export type LeadProjectHost = {
     target: HerdrRecord,
     sessionId: string,
     signal?: AbortSignal,
-    revalidate?: () => Promise<void>,
+    revalidate?: (phase?: "settled") => Promise<void>,
   ): Promise<void>;
   stopProjectLead(
     sessionId: string,
@@ -505,7 +505,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     heldLocks?: ReadonlySet<string>,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
     revalidate?: () => Promise<void>,
-    guardStop?: () => Promise<void>,
+    guardStop?: (phase?: "settled") => Promise<void>,
   ) => {
     const result = await host.stopOwnedAgentsForSession(
       ctx,
@@ -536,8 +536,16 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     observe?.(result, persisted);
     return { result, persisted };
   };
-  const assertStopGeneration = (session: string, role: "lead" | "manager", instanceId: string) => {
+  const assertStopGeneration = (
+    session: string,
+    role: "lead" | "manager",
+    instanceId: string,
+    phase?: "settled",
+  ) => {
     const state = host.readLeadCoordinationState(host.supervisionRuntime(), session);
+    // Normal exit removes live coordination state. Only the marker boundary,
+    // after exact native unregister and shell settlement, allows that absence.
+    if (!state && phase === "settled") return;
     if (
       !state ||
       state.piSessionId !== session ||
@@ -636,9 +644,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         observe,
         revalidate,
         revalidate && expectedLead
-          ? async () => {
-              await guardStop?.();
-              assertStopGeneration(session, "lead", expectedLead.instanceId);
+          ? async (phase) => {
+              if (phase !== "settled") await guardStop?.();
+              assertStopGeneration(session, "lead", expectedLead.instanceId, phase);
             }
           : undefined,
       );
@@ -717,9 +725,9 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           async () => {
             await verify();
           },
-          async () => {
-            await guardStop?.();
-            assertStopGeneration(target.sessionId, target.role, target.instanceId);
+          async (phase) => {
+            if (phase !== "settled") await guardStop?.();
+            assertStopGeneration(target.sessionId, target.role, target.instanceId, phase);
           },
         );
         return {

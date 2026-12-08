@@ -71,6 +71,16 @@ import support, {
   writeAgentStartupOutcome,
 } from "./support.ts";
 const { updateConfig } = await import("./config.ts");
+const advanceMockTimersUntil = async (
+  t: { mock: { timers: { reset(): void } } },
+  done: () => boolean,
+): Promise<void> => {
+  t.mock.timers.reset();
+  for (let attempt = 0; attempt < 10 && !done(); attempt++) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+};
 const agentTool = (pi: ReturnType<typeof fakePi>, name: string) =>
   pi.tools.find(
     (candidate) =>
@@ -1606,6 +1616,7 @@ test("recovery requires the official session and retries one failed delivery", a
     new RegExp(`To continue this session, use resume_agent with session="result:${label}#2"\\.`),
   );
   assert.deepEqual(attemptedRefs, Array(transientFailures + 1).fill(`result:${label}#2`));
+  await advanceMockTimersUntil(t, () => readResult(mailbox, REQUEST_ID) === undefined);
   assert.doesNotMatch(delivered, /Agent result source:/);
   assert.equal(
     readFileSync(resultPath(REQUEST_ID), "utf8"),
@@ -1782,6 +1793,9 @@ test("completed and failed one-shot agents converge after durable delivery", asy
     t.mock.timers.tick(1000);
     for (let index = 0; index < 10; index++)
       await new Promise<void>((resolve) => setImmediate(resolve));
+    await advanceMockTimersUntil(t, () =>
+      children.every((child) => lifecycle.closeOrder.includes(child.agentLabel)),
+    );
 
     assert.deepEqual(
       new Set(lifecycle.closeOrder),
@@ -1864,6 +1878,7 @@ test("one-shot close failure retains the result for exact cleanup retry", async 
         await new Promise<void>((resolve) => setImmediate(resolve));
     }
     assert.equal(deliveries, 1);
+    await advanceMockTimersUntil(t, () => lifecycle.closeOrder.includes(label));
     assert.deepEqual(lifecycle.closeOrder, [label]);
     assert.equal(readAgentState(mailbox), undefined);
   } finally {
@@ -1958,6 +1973,7 @@ test("delivered-result cascade retries descendant mailbox cleanup failure", asyn
     t.mock.timers.tick(250);
     for (let index = 0; index < 10; index++)
       await new Promise<void>((resolve) => setImmediate(resolve));
+    await advanceMockTimersUntil(t, () => lifecycle.closeOrder.includes(parent.agentLabel));
     assert.deepEqual(lifecycle.closeOrder, [child.agentLabel, parent.agentLabel]);
     assert.equal(readAgentState(parentMailbox), undefined);
     assert.equal(readResult(parentMailbox, REQUEST_ID), undefined);
@@ -3459,6 +3475,7 @@ test("result is removed after agent state reaches completed", async (t) => {
   await Promise.resolve();
   for (let index = 0; index < 5; index++)
     await new Promise<void>((resolve) => setImmediate(resolve));
+  await advanceMockTimersUntil(t, () => readResult(mailbox, REQUEST_ID) === undefined);
   assert.equal(readResult(mailbox, REQUEST_ID), undefined);
   assert.deepEqual(lifecycle.closeOrder, [label]);
   assert.equal(
@@ -3827,6 +3844,7 @@ test("mixed-build owner notification still gates completed-result mailbox cleanu
 test("live result cleanup keeps a later request owned by the mailbox", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const durableSecondResult of [false, true]) {
+    if (durableSecondResult) t.mock.timers.enable({ apis: ["setTimeout"] });
     setLeadEnvironment();
     const label = `root-result-race-${durableSecondResult ? "result" : "request"}`;
     const state = managedState(label, REQUEST_ID);
@@ -3908,6 +3926,7 @@ test("live result cleanup keeps a later request owned by the mailbox", async (t)
       t.mock.timers.tick(250);
       for (let index = 0; index < 5; index++)
         await new Promise<void>((resolve) => setImmediate(resolve));
+      await advanceMockTimersUntil(t, () => readAgentState(mailbox) === undefined);
       assert.equal(readAgentState(mailbox), undefined);
       assert.equal(readResult(mailbox, REQUEST_ID), undefined);
       assert.deepEqual(lifecycle.closeOrder, [label]);
@@ -4239,6 +4258,7 @@ test("automatic close invokes the exact lifecycle only after live identity proof
             result: {
               pane: {
                 pane_id: identity.paneId,
+                terminal_id: `${identity.paneId}-terminal`,
                 workspace_id: WORKSPACE,
                 tab_id: identity.tabId,
                 cwd: "/tmp",
@@ -4695,6 +4715,7 @@ test("an already delivered durable result retires a restored interrupt without r
     realFs.rmdirSync(retainedPath);
     t.mock.timers.tick(250);
     for (let flush = 0; flush < 8; flush++) await new Promise((resolve) => setImmediate(resolve));
+    await advanceMockTimersUntil(t, () => lifecycle.closeOrder.includes(label));
     assert.deepEqual(lifecycle.closeOrder, [label]);
     assert.equal(readAgentState(mailbox), undefined);
     assert.equal(readResult(mailbox, REQUEST_ID), undefined);
