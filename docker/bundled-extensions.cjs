@@ -65,23 +65,14 @@ function validateSeedMetadata(root, { name, version }, artifact) {
     throw new Error(name + " npm metadata does not match the seed artifact");
 }
 
-function prepareSeeds() {
-  const root = "/npm-seed";
-  const cache = "/npm-seed-cache";
+function prepareOptionalSeeds() {
   const seedDirectory = "/optional-seeds";
   const licenses = "/optional-licenses";
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdsman-pack-"));
   try {
     fs.mkdirSync(seedDirectory);
     fs.mkdirSync(licenses);
-    const seeds = [
-      {
-        name: "pi-herdsman",
-        version: readJson("/package/package.json").version,
-        unpacked: "/package",
-        artifact: "/pi-herdsman-seed.tgz",
-      },
-    ];
+    fs.mkdirSync("/optional-unpacked");
     for (const spec of optionalPackages) {
       const { name, version } = spec;
       const filename = execFileSync(
@@ -96,7 +87,7 @@ function prepareSeeds() {
         throw new Error("npm pack returned an invalid filename for " + name);
       const artifact = path.join(seedDirectory, name + ".tgz");
       fs.copyFileSync(path.join(temporary, filename), artifact);
-      const unpacked = path.join(temporary, name);
+      const unpacked = path.join("/optional-unpacked", name);
       fs.mkdirSync(unpacked);
       execFileSync("tar", ["-xzf", artifact, "-C", unpacked, "--strip-components=1"], {
         stdio: "inherit",
@@ -105,40 +96,61 @@ function prepareSeeds() {
       const license = path.join(unpacked, "LICENSE");
       requireFile(license);
       fs.copyFileSync(license, path.join(licenses, name + "-LICENSE"));
-      seeds.push({ ...spec, unpacked, artifact });
-    }
-    execFileSync(
-      "npm",
-      [
-        "install",
-        "--prefix",
-        root,
-        "--cache",
-        cache,
-        "--legacy-peer-deps",
-        "--ignore-scripts",
-        "--no-audit",
-        "--no-fund",
-        ...seeds.map(({ artifact }) => artifact),
-      ],
-      { stdio: "inherit" },
-    );
-    execFileSync(
-      "npm",
-      ["pkg", "set", "--prefix", root, ...seeds.map(({ name }) => "dependencies." + name + "=*")],
-      { stdio: "inherit" },
-    );
-    for (const seed of seeds) {
-      const installed = path.join(root, "node_modules", seed.name);
-      execFileSync("diff", ["-qr", seed.unpacked, installed], { stdio: "inherit" });
-      if (seed.extension) validateOptionalPackage(installed, seed);
-      validateSeedMetadata(root, seed, seed.artifact);
     }
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
 }
 
+function prepareSeeds() {
+  const root = "/npm-seed";
+  const cache = "/npm-seed-cache";
+  const seeds = [
+    {
+      name: "pi-herdsman",
+      version: readJson("/package/package.json").version,
+      unpacked: "/package",
+      artifact: "/pi-herdsman-seed.tgz",
+    },
+    ...optionalPackages.map((spec) => ({
+      ...spec,
+      unpacked: path.join("/optional-unpacked", spec.name),
+      artifact: path.join("/optional-seeds", spec.name + ".tgz"),
+    })),
+  ];
+  execFileSync(
+    "npm",
+    [
+      "install",
+      "--prefix",
+      root,
+      "--cache",
+      cache,
+      "--legacy-peer-deps",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      ...seeds.map(({ artifact }) => artifact),
+    ],
+    { stdio: "inherit" },
+  );
+  execFileSync(
+    "npm",
+    ["pkg", "set", "--prefix", root, ...seeds.map(({ name }) => "dependencies." + name + "=*")],
+    { stdio: "inherit" },
+  );
+  for (const seed of seeds) {
+    const installed = path.join(root, "node_modules", seed.name);
+    execFileSync("diff", ["-qr", seed.unpacked, installed], { stdio: "inherit" });
+    if (seed.extension) validateOptionalPackage(installed, seed);
+    validateSeedMetadata(root, seed, seed.artifact);
+  }
+}
+
 module.exports = { optionalPackages, validateOptionalPackage, validateSeedMetadata };
 
-if (require.main === module) prepareSeeds();
+if (require.main === module) {
+  if (process.argv[2] === "optional") prepareOptionalSeeds();
+  else if (process.argv[2] === "assemble") prepareSeeds();
+  else throw new Error("expected optional or assemble");
+}

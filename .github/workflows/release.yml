@@ -264,7 +264,7 @@ jobs:
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           pull: true
-          no-cache-filters: runtime
+          no-cache-filters: system
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max,ignore-error=true
       - name: Record platform digest
