@@ -15,6 +15,8 @@ for cmd in gh rg fd fzf jq git-lfs; do
     *) echo "Unexpected image CLI location: $target" >&2; exit 1 ;;
   esac
   test -x "$target"
+  resolved=$(cd /opt/pi-herdsman-cli && MISE_TRUSTED_CONFIG_PATHS=/opt/pi-herdsman-cli mise which "$cmd")
+  test "$(realpath -e "$resolved")" = "$target"
   "$cmd" --version
 done
 
