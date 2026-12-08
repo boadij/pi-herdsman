@@ -3315,7 +3315,14 @@ async function proveExactRunningAgent(
       signal?.throwIfAborted();
       return settlementRemaining(deadline, operation);
     };
-    await preservedPaneRegistration(pi, ctx, proof, operation, remaining, signal);
+    let registrationDisappeared = false;
+    const verifyRegistration = async (within: () => number) => {
+      const present = await preservedPaneRegistration(pi, ctx, proof, operation, within, signal);
+      if (present && registrationDisappeared && proof.name !== undefined)
+        error(operation, `pane ${paneId} agent registration reappeared`);
+      if (!present) registrationDisappeared = true;
+    };
+    await verifyRegistration(remaining);
     await waitForShellMarker(pi, ctx, paneId, deadline, operation, signal);
     proof.process = await awaitSettledShell({
       deadline,
@@ -3330,11 +3337,11 @@ async function proveExactRunningAgent(
           : processOwner,
       occupier: capturedPids.length > 0 ? processOwner : undefined,
       observe: async (remaining) => {
-        await preservedPaneRegistration(pi, ctx, proof, operation, remaining, signal);
+        await verifyRegistration(remaining);
         return observePreservedShell(pi, ctx, paneId, operation, remaining, signal);
       },
     });
-    await preservedPaneRegistration(pi, ctx, proof, operation, remaining, signal);
+    await verifyRegistration(remaining);
     remaining();
   }
   return proof;

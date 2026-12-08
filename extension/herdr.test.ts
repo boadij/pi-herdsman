@@ -5161,6 +5161,7 @@ test("completed agent shell transition closes the pane without stop keys", async
   let processInfoCalls = 0;
   let closed = false;
   let conflict = false;
+  let reappearedWithoutSession = false;
   const response = (value: unknown) => ({
     code: 0,
     stdout: JSON.stringify({ id: 1, result: value }),
@@ -5213,7 +5214,7 @@ test("completed agent shell transition closes the pane without stop keys", async
       if (key === "agent list")
         return response({
           agents:
-            !closed && conflict && processInfoCalls >= 5
+            !closed && (conflict || reappearedWithoutSession) && processInfoCalls >= 5
               ? [
                   {
                     name: "agent-1",
@@ -5222,7 +5223,9 @@ test("completed agent shell transition closes the pane without stop keys", async
                     workspace_id: "workspace-1",
                     tab_id: "tab-1",
                     cwd: "/tmp",
-                    agent_session: { ...session, value: "replacement-session" },
+                    ...(!reappearedWithoutSession && {
+                      agent_session: { ...session, value: "replacement-session" },
+                    }),
                   },
                 ]
               : [],
@@ -5233,9 +5236,10 @@ test("completed agent shell transition closes the pane without stop keys", async
   } as any;
 
   try {
-    for (const variant of ["disappeared", "conflicting session"]) {
+    for (const variant of ["disappeared", "conflicting session", "reappeared without session"]) {
       await t.test(variant, async () => {
         conflict = variant === "conflicting session";
+        reappearedWithoutSession = variant === "reappeared without session";
         calls.length = 0;
         processInfoCalls = 0;
         closed = false;
@@ -5247,9 +5251,10 @@ test("completed agent shell transition closes the pane without stop keys", async
           session: { id: "session-1" },
           allowPostCompletionTransition: true,
         });
-        if (!conflict) await close;
-        else await assert.rejects(close, /agent ownership changed/);
-        assert.equal(closed, !conflict);
+        if (!conflict && !reappearedWithoutSession) await close;
+        else if (conflict) await assert.rejects(close, /agent ownership changed/);
+        else await assert.rejects(close, /agent registration reappeared/);
+        assert.equal(closed, !conflict && !reappearedWithoutSession);
         assert.equal(processInfoCalls, 5);
         assert.equal(
           calls.some((args) => args[0] === "agent" && args[1] === "send-keys"),
