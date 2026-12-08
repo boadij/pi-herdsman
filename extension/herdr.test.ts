@@ -3667,6 +3667,7 @@ test("unnamed pane-targeted stop settles only with exact ownership", async () =>
   };
   const pane = {
     pane_id: "pane-1",
+    terminal_id: "terminal-1",
     workspace_id: "workspace-1",
     tab_id: "tab-1",
     cwd: "/tmp",
@@ -3692,9 +3693,18 @@ test("unnamed pane-targeted stop settles only with exact ownership", async () =>
     stderr: "",
   });
   try {
-    for (const variant of ["valid", "pane", "session", "process", "missing expected pane"]) {
+    for (const variant of [
+      "valid",
+      "pane",
+      "session",
+      "process",
+      "terminal swap",
+      "agent terminal mismatch",
+      "missing expected pane",
+    ]) {
       const calls: string[][] = [];
       let observations = 0;
+      let paneReads = 0;
       let stopped = false;
       const pi = {
         exec: async (_command: string, args: string[]) => {
@@ -3704,11 +3714,19 @@ test("unnamed pane-targeted stop settles only with exact ownership", async () =>
             return response({
               agent: {
                 ...pane,
+                terminal_id:
+                  variant === "agent terminal mismatch" ? "replacement-terminal" : pane.terminal_id,
                 pane_id: variant === "pane" ? "pane-2" : "pane-1",
                 agent_session: variant === "session" ? { ...session, value: "session-2" } : session,
               },
             });
-          if (key === "pane get") return response({ pane });
+          if (key === "pane get")
+            return response({
+              pane:
+                ++paneReads === 2 && variant === "terminal swap"
+                  ? { ...pane, terminal_id: "replacement-terminal" }
+                  : pane,
+            });
           if (key === "tab list")
             return response({
               tabs: [{ tab_id: "tab-1", workspace_id: "workspace-1" }],
@@ -3770,6 +3788,7 @@ test("preserving stop settles a shell shared with prompt hook children", async (
   };
   const pane = {
     pane_id: "pane-1",
+    terminal_id: "terminal-1",
     workspace_id: "workspace-1",
     tab_id: "tab-1",
     cwd: "/tmp",
@@ -3798,22 +3817,33 @@ test("preserving stop settles a shell shared with prompt hook children", async (
     stderr: "",
   });
   const stopWith = (
-    markerObservation: unknown,
+    markerObservations: unknown[] = [],
     agentStillListed = false,
     delaySettlement = false,
+    takeover?: "terminal" | "agent" | "moved alias",
   ) => {
     const calls: string[][] = [];
     const timeouts: number[] = [];
     let simulatedDelay = 0;
     let stopped = false;
     let markerAsked = false;
+    let markerSamples = 0;
     const pi = {
       exec: async (_command: string, args: string[], options: any) => {
         calls.push(args);
         if (options?.timeout !== undefined) timeouts.push(options.timeout);
         const key = args.slice(0, 2).join(" ");
-        if (key === "agent get") return response({ agent: pane });
-        if (key === "pane get") return response({ pane });
+        if (key === "agent get")
+          return response({
+            agent: takeover === "moved alias" ? { ...pane, name: "original" } : pane,
+          });
+        if (key === "pane get")
+          return response({
+            pane:
+              markerSamples && takeover === "terminal"
+                ? { ...pane, terminal_id: "replacement-terminal" }
+                : pane,
+          });
         if (key === "tab list")
           return response({
             tabs: [{ tab_id: "tab-1", workspace_id: "workspace-1" }],
@@ -3821,7 +3851,8 @@ test("preserving stop settles a shell shared with prompt hook children", async (
         if (key === "pane process-info")
           return response({
             process_info: markerAsked
-              ? (markerObservation ?? preserved)
+              ? (markerObservations[Math.min(markerSamples++, markerObservations.length - 1)] ??
+                preserved)
               : !stopped
                 ? running
                 : preserved,
@@ -3832,7 +3863,14 @@ test("preserving stop settles a shell shared with prompt hook children", async (
             advanceHerdrTestClock?.(simulatedDelay);
           }
           return response({
-            agents: stopped && !agentStillListed ? [] : [pane],
+            agents:
+              markerSamples && takeover === "agent"
+                ? [{ ...pane, name: "replacement" }]
+                : markerSamples && takeover === "moved alias"
+                  ? [{ ...pane, name: "original", pane_id: "other-pane" }]
+                  : stopped && !agentStillListed
+                    ? []
+                    : [pane],
           });
         }
         if (key === "agent send-keys") {
@@ -3865,7 +3903,12 @@ test("preserving stop settles a shell shared with prompt hook children", async (
     };
   };
   try {
-    const preservedRun = stopWith(undefined);
+    const omitted = { pane_id: "pane-1", shell_pid: 12 };
+    const preservedRun = stopWith([
+      omitted,
+      { ...preserved, foreground_process_group_id: 99 },
+      preserved,
+    ]);
     await preservedRun.stop();
     assert.ok(
       preservedRun.timeouts.some((timeout) => timeout === 30_000),
@@ -3892,7 +3935,7 @@ test("preserving stop settles a shell shared with prompt hook children", async (
     // A prompt hook in the shell's group must not hide a takeover: the pane
     // ownership proof still fails closed when the agent keeps the terminal.
     await assert.rejects(
-      stopWith(running).stop(),
+      stopWith([running]).stop(),
       /(did not become an available shell|deadline exhausted)/,
     );
 
@@ -3901,8 +3944,22 @@ test("preserving stop settles a shell shared with prompt hook children", async (
     // agent-list guard, not the relaxed predicate, is what rules the agent out.
     await assert.rejects(
       stopWith(undefined, true).stop(),
-      /(did not settle back to its original shell|deadline exhausted)/,
+      /did not settle back to its original shell: original agent is still registered/,
     );
+    await assert.rejects(
+      stopWith([omitted]).stop(),
+      /foreground evidence is unavailable or incomplete/,
+    );
+    for (const takeover of ["terminal", "agent", "moved alias"] as const) {
+      const run = stopWith([omitted], false, false, takeover);
+      await assert.rejects(run.stop(), /ownership changed/);
+      assert.deepEqual(
+        run.calls
+          .filter((args) => ["send-keys", "run", "close"].includes(args[1]!))
+          .map((args) => args[1]),
+        ["send-keys", "run"],
+      );
+    }
   } finally {
     if (previousWorkspace === undefined) delete environment.HERDR_WORKSPACE_ID;
     else environment.HERDR_WORKSPACE_ID = previousWorkspace;
@@ -3922,6 +3979,7 @@ test("preserving stop does not interrupt an already-restored shell", async () =>
   const pane = {
     name: "agent-1",
     pane_id: "pane-1",
+    terminal_id: "terminal-1",
     workspace_id: "workspace-1",
     tab_id: "tab-1",
     cwd: "/tmp",
@@ -4006,6 +4064,7 @@ test("preserving stop does not interrupt an ambiguous shell process group", asyn
   const pane = {
     name: "agent-1",
     pane_id: "pane-1",
+    terminal_id: "terminal-1",
     workspace_id: "workspace-1",
     tab_id: "tab-1",
     cwd: "/tmp",
@@ -4083,6 +4142,7 @@ test("preserving stop rejects a surviving original agent process", async () => {
   };
   const pane = {
     pane_id: "pane-1",
+    terminal_id: "terminal-1",
     workspace_id: "workspace-1",
     tab_id: "tab-1",
     cwd: "/tmp",
@@ -4198,6 +4258,27 @@ test("preserving stop rejects a surviving original agent process", async () => {
       false,
     );
 
+    let guardChecks = 0;
+    const revokedDuringSettlement = stopWith(settled, undefined, running, async () => {
+      if (++guardChecks === 1) return;
+      assert.equal(
+        revokedDuringSettlement.calls.filter((args) => args[1] === "process-info").length,
+        4,
+      );
+      throw new Error("Coordinator generation changed during settlement");
+    });
+    await assert.rejects(
+      revokedDuringSettlement.stop(),
+      /Coordinator generation changed during settlement/,
+    );
+    assert.equal(guardChecks, 2);
+    assert.deepEqual(
+      revokedDuringSettlement.calls
+        .filter((args) => ["send-keys", "run", "close"].includes(args[1]!))
+        .map((args) => args[1]),
+      ["send-keys"],
+    );
+
     // The captured original pid is still alive in the restored shell's
     // foreground group, so no observation settles the pane.
     const settlement = stopWith(surviving);
@@ -4265,6 +4346,7 @@ test("preserving stop refuses a process takeover at the destructive boundary", a
   };
   const pane = {
     pane_id: "pane-1",
+    terminal_id: "terminal-1",
     workspace_id: "workspace-1",
     tab_id: "tab-1",
     cwd: "/tmp",
@@ -4929,6 +5011,7 @@ test("close accepts a same-workspace tab move without historical tab identity", 
         return response({
           pane: {
             pane_id: "pane-1",
+            terminal_id: "terminal-1",
             workspace_id: "workspace-1",
             tab_id: "tab-2",
             cwd: "/tmp",
@@ -5004,6 +5087,7 @@ test("close accepts exact pane_not_found after a full server restore", async () 
         return response({
           pane: {
             pane_id: "pane-1",
+            terminal_id: "terminal-1",
             workspace_id: "workspace-1",
             tab_id: "tab-1",
             cwd: "/tmp",
@@ -5051,7 +5135,7 @@ test("close accepts exact pane_not_found after a full server restore", async () 
   );
 });
 
-test("completed agent shell transition closes the pane without stop keys", async () => {
+test("completed agent shell transition closes the pane without stop keys", async (t) => {
   const environment = globalThis.process.env;
   const previousWorkspace = environment.HERDR_WORKSPACE_ID;
   environment.HERDR_WORKSPACE_ID = "workspace-1";
@@ -5076,6 +5160,7 @@ test("completed agent shell transition closes the pane without stop keys", async
   const calls: string[][] = [];
   let processInfoCalls = 0;
   let closed = false;
+  let conflict = false;
   const response = (value: unknown) => ({
     code: 0,
     stdout: JSON.stringify({ id: 1, result: value }),
@@ -5100,6 +5185,7 @@ test("completed agent shell transition closes the pane without stop keys", async
         return response({
           pane: {
             pane_id: "pane-1",
+            terminal_id: "terminal-1",
             workspace_id: "workspace-1",
             tab_id: "tab-1",
             cwd: "/tmp",
@@ -5112,42 +5198,78 @@ test("completed agent shell transition closes the pane without stop keys", async
         });
       if (key === "pane process-info")
         return response({
-          process_info: processInfoCalls++ === 0 ? running : shell,
+          process_info:
+            processInfoCalls++ === 0
+              ? running
+              : processInfoCalls === 3
+                ? { pane_id: "pane-1", shell_pid: 10 }
+                : shell,
         });
       if (key === "pane run" || key === "pane wait-output") return response({});
       if (key === "pane close") {
         closed = true;
         return { code: 0, stdout: "", stderr: "" };
       }
-      if (key === "agent list") return response({ agents: closed ? [] : [{ name: "agent-1" }] });
+      if (key === "agent list")
+        return response({
+          agents:
+            !closed && conflict && processInfoCalls >= 5
+              ? [
+                  {
+                    name: "agent-1",
+                    pane_id: "pane-1",
+                    terminal_id: "terminal-1",
+                    workspace_id: "workspace-1",
+                    tab_id: "tab-1",
+                    cwd: "/tmp",
+                    agent_session: { ...session, value: "replacement-session" },
+                  },
+                ]
+              : [],
+        });
       if (key === "pane list") return response({ panes: closed ? [] : [{ pane_id: "pane-1" }] });
       throw new Error("unexpected Herdr call: " + args.join(" "));
     },
   } as any;
 
   try {
-    await closeHerdrPane(pi, { cwd: "/tmp" } as any, "agent-1", {
-      paneId: "pane-1",
-      tabId: "tab-1",
-      workspaceId: "workspace-1",
-      cwd: "/tmp",
-      session: { id: "session-1" },
-      allowPostCompletionTransition: true,
-    });
+    for (const variant of ["disappeared", "conflicting session"]) {
+      await t.test(variant, async () => {
+        conflict = variant === "conflicting session";
+        calls.length = 0;
+        processInfoCalls = 0;
+        closed = false;
+        const close = closeHerdrPane(pi, { cwd: "/tmp" } as any, "agent-1", {
+          paneId: "pane-1",
+          tabId: "tab-1",
+          workspaceId: "workspace-1",
+          cwd: "/tmp",
+          session: { id: "session-1" },
+          allowPostCompletionTransition: true,
+        });
+        if (!conflict) await close;
+        else await assert.rejects(close, /agent ownership changed/);
+        assert.equal(closed, !conflict);
+        assert.equal(processInfoCalls, 5);
+        assert.equal(
+          calls.some((args) => args[0] === "agent" && args[1] === "send-keys"),
+          false,
+        );
+        assert.match(
+          calls.find((args) => args[0] === "pane" && args[1] === "run")?.[3] ?? "",
+          /^echo __PI_HERDSMAN_READY_[0-9a-f-]{36}__$/,
+        );
+        assert.equal(calls.filter((args) => args[0] === "pane" && args[1] === "run").length, 1);
+        assert.equal(
+          calls.filter((args) => args[0] === "pane" && args[1] === "close").length,
+          Number(closed),
+        );
+      });
+    }
   } finally {
     if (previousWorkspace === undefined) delete environment.HERDR_WORKSPACE_ID;
     else environment.HERDR_WORKSPACE_ID = previousWorkspace;
   }
-  assert.equal(closed, true);
-  assert.equal(
-    calls.some((args) => args[0] === "agent" && args[1] === "send-keys"),
-    false,
-  );
-  assert.match(
-    calls.find((args) => args[0] === "pane" && args[1] === "run")?.[3] ?? "",
-    /^echo __PI_HERDSMAN_READY_[0-9a-f-]{36}__$/,
-  );
-  assert.equal(calls.filter((args) => args[0] === "pane" && args[1] === "close").length, 1);
 });
 
 test("post-completion cleanup accepts only a complete shell-only initial snapshot", async () => {
@@ -5208,6 +5330,7 @@ test("post-completion cleanup accepts only a complete shell-only initial snapsho
             return response({
               pane: {
                 pane_id: "pane-1",
+                terminal_id: "terminal-1",
                 workspace_id: "workspace-1",
                 tab_id: "tab-1",
                 cwd: "/tmp",
@@ -5229,7 +5352,21 @@ test("post-completion cleanup accepts only a complete shell-only initial snapsho
             return { code: 0, stdout: "", stderr: "" };
           }
           if (key === "agent list")
-            return response({ agents: closed ? [] : [{ name: "agent-1" }] });
+            return response({
+              agents: closed
+                ? []
+                : [
+                    {
+                      name: "agent-1",
+                      pane_id: "pane-1",
+                      terminal_id: "terminal-1",
+                      workspace_id: "workspace-1",
+                      tab_id: "tab-1",
+                      cwd: "/tmp",
+                      agent_session: session,
+                    },
+                  ],
+            });
           if (key === "pane list")
             return response({ panes: closed ? [] : [{ pane_id: "pane-1" }] });
           throw new Error(`unexpected Herdr call: ${args.join(" ")}`);
@@ -5259,7 +5396,10 @@ test("post-completion cleanup accepts only a complete shell-only initial snapsho
   }
 });
 
-test("shared process-group equality cannot hide a completed shell transition", async () => {
+test("shared process-group equality cannot hide a completed shell transition", async (t) => {
+  const now = Date.now();
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now + elapsed);
   const environment = globalThis.process.env;
   const previousWorkspace = environment.HERDR_WORKSPACE_ID;
   environment.HERDR_WORKSPACE_ID = "workspace-1";
@@ -5317,6 +5457,7 @@ test("shared process-group equality cannot hide a completed shell transition", a
         return response({
           pane: {
             pane_id: "pane-1",
+            terminal_id: "terminal-1",
             workspace_id: "workspace-1",
             tab_id: "tab-1",
             cwd: "/tmp",
@@ -5327,13 +5468,15 @@ test("shared process-group equality cannot hide a completed shell transition", a
         return response({
           tabs: [{ tab_id: "tab-1", workspace_id: "workspace-1" }],
         });
-      if (key === "pane process-info")
+      if (key === "pane process-info") {
+        if (++processCalls > 3) elapsed += 30_000;
         return response({
-          process_info: processCalls++ === 0 ? running : processCalls === 2 ? shell : surviving,
+          process_info: processCalls === 1 ? running : processCalls === 2 ? shell : surviving,
         });
+      }
       if (key === "pane run" || key === "pane wait-output")
         return { code: 0, stdout: "", stderr: "" };
-      if (key === "agent list") return response({ agents: [{ name: "agent-1" }] });
+      if (key === "agent list") return response({ agents: [] });
       throw new Error(`unexpected or destructive Herdr call: ${args.join(" ")}`);
     },
   } as any;
@@ -5354,7 +5497,7 @@ test("shared process-group equality cannot hide a completed shell transition", a
     if (previousWorkspace === undefined) delete environment.HERDR_WORKSPACE_ID;
     else environment.HERDR_WORKSPACE_ID = previousWorkspace;
   }
-  assert.equal(processCalls, 3, "the shell transition was revalidated after its marker");
+  assert.equal(processCalls, 4, "the shell transition was revalidated after its marker");
   assert.equal(
     calls.some((args) => args[0] === "pane" && args[1] === "close"),
     false,
@@ -5409,6 +5552,7 @@ test("strict close rejects a completed agent shell transition", async () => {
         return response({
           pane: {
             pane_id: "pane-1",
+            terminal_id: "terminal-1",
             workspace_id: "workspace-1",
             tab_id: "tab-1",
             cwd: "/tmp",
@@ -5563,6 +5707,7 @@ test("rollback refuses malformed or taken-over process ownership before cleanup"
         return response({
           pane: {
             pane_id: "pane-1",
+            terminal_id: "terminal-1",
             workspace_id: "workspace-1",
             tab_id: "tab-1",
             cwd: "/tmp",
@@ -7276,6 +7421,7 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
     "foreground job",
     "initial activity",
     "post-marker activity",
+    "transient foreground evidence",
     "native busy",
     "artifact changed before Manager guard",
     "artifact changed while publishing Manager guard",
@@ -7291,6 +7437,8 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
     "registration during wait",
     "session lost during wait",
     "session changed during settled sample",
+    "session changed during marker confirmation",
+    "session changed during dispatch confirmation",
     "Manager checkpoint budget",
     "Coordinator checkpoint budget",
     "cancelled during wait",
@@ -7312,6 +7460,7 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
       let hasTab = false;
       let markers = 0;
       let samples = 0;
+      let markerSample = 0;
       let busy = false;
       let observedJob = false;
       let starts = 0;
@@ -7324,10 +7473,20 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
       const coordinator =
         scenario === "Coordinator checkpoint budget" ||
         scenario === "artifact changed before Coordinator dispatch" ||
-        scenario === "session changed during settled sample";
+        scenario.startsWith("session changed during");
       const checkpointCalls: Array<[string, number | undefined]> = [];
-      const inMarkerRecheck = () => checkBudget && samples === 1 && markers === 0;
-      if (scenario === "persistent activity" || scenario === "expired retry")
+      const inMarkerRecheck = () => checkBudget && samples > 0 && markers === 0;
+      const persistentForeground = [
+        "foreground job",
+        "incomplete evidence",
+        "incomplete post-marker evidence",
+        "missing executable",
+      ].includes(scenario);
+      if (
+        persistentForeground ||
+        scenario === "persistent activity" ||
+        scenario === "expired retry"
+      )
         t.mock.method(Date, "now", () => now() + elapsed);
       if (checkBudget) {
         const fixed = now();
@@ -7488,15 +7647,54 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
                   );
                 if (scenario === "cancelled during wait") controller.abort(new Error("cancelled"));
               }
+              if (
+                (scenario === "session changed during marker confirmation" && samples === 2) ||
+                (scenario === "session changed during dispatch confirmation" &&
+                  markers === 1 &&
+                  samples - markerSample === 2)
+              )
+                writeFileSync(
+                  path,
+                  JSON.stringify({ type: "session", id: randomUUID(), cwd }) + "\n",
+                );
               if (scenario === "persistent activity" && samples === 2) elapsed += 2_000;
               if (scenario === "authority lost" && otherGroup) authorityLost = true;
               const incomplete =
                 scenario === "incomplete evidence" ||
                 (scenario === "incomplete post-marker evidence" && markers > 0);
+              const identity = { pane_id: paneId, shell_pid: shellPid };
+              if (
+                persistentForeground &&
+                (incomplete || scenario !== "incomplete post-marker evidence")
+              ) {
+                if (samples > 1) elapsed += 450;
+              }
+              if (scenario === "replacement shell") return response({ process_info: identity });
+              if (scenario === "transient foreground evidence") {
+                const phaseSample = samples - markerSample;
+                const shell = { pid: shellPid, argv0 };
+                const projections = [
+                  undefined,
+                  [shell],
+                  [],
+                  [shell, {}],
+                  [shell, shell],
+                  [shell],
+                  [shell],
+                  [shell],
+                ];
+                return response({
+                  process_info: {
+                    ...identity,
+                    foreground_process_group_id:
+                      phaseSample === 1 ? undefined : phaseSample === 6 ? 99 : shellPid,
+                    foreground_processes: projections[phaseSample - 1],
+                  },
+                });
+              }
               return response({
                 process_info: {
-                  pane_id: paneId,
-                  shell_pid: shellPid,
+                  ...identity,
                   foreground_process_group_id: otherGroup ? 99 : shellPid,
                   foreground_processes: incomplete
                     ? [{ pid: shellPid }, {}]
@@ -7508,6 +7706,8 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
             }
             case "pane run":
               assert.equal(busy, false);
+              if (scenario === "transient foreground evidence") assert.equal(samples, 8);
+              markerSample = samples;
               markers++;
               admission.push("marker");
               return response({});
@@ -7521,6 +7721,8 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               return response({});
             case "agent start":
               assert.equal(busy, false);
+              if (scenario === "transient foreground evidence")
+                assert.equal(samples - markerSample, 8);
               admission.push("native");
               starts++;
               startedArgs = args;
@@ -7658,6 +7860,8 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
         case "registration during wait":
         case "session lost during wait":
         case "session changed during settled sample":
+        case "session changed during marker confirmation":
+        case "session changed during dispatch confirmation":
         case "cancelled during wait":
         case "expired retry":
         case "authority lost":
@@ -7669,6 +7873,11 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
               /occupied|identity changed|evidence is unavailable|timed out|authority lost|exact Manager session|exact Pi session|cancelled/,
             );
             assert.equal(error.retryAttempted, scenario === "expired retry");
+            if (scenario.startsWith("incomplete"))
+              assert.match(
+                error.message,
+                /timed out: foreground evidence is unavailable or incomplete/,
+              );
             if (scenario === "incomplete post-marker evidence")
               assert.deepEqual(error.attempt.shellProcess?.foreground_processes, [
                 { pid: 12, argv0: "/bin/sh" },
@@ -7678,9 +7887,12 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
           assert.equal(
             markers,
             Number(
-              ["authority lost", "expired retry", "incomplete post-marker evidence"].includes(
-                scenario,
-              ),
+              [
+                "authority lost",
+                "expired retry",
+                "incomplete post-marker evidence",
+                "session changed during dispatch confirmation",
+              ].includes(scenario),
             ),
           );
           if (scenario === "incomplete post-marker evidence") assert.equal(diagnostics, 1);
@@ -7693,6 +7905,16 @@ test("Chief prepares and launches an exact Manager pane across workspaces", asyn
             ["api snapshot", 2_000],
             [coordinator ? "pane get" : "worktree list", 1_600],
             ...(coordinator ? [] : [["workspace get", 1_200]]),
+            ...(coordinator
+              ? [
+                  ["api snapshot", 1_600],
+                  ["pane get", 1_200],
+                ]
+              : [
+                  ["api snapshot", 1_200],
+                  ["worktree list", 800],
+                  ["workspace get", 400],
+                ]),
           ]);
           assert.equal(markers, 1);
           assert.equal(starts, 1);

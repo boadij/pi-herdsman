@@ -4143,6 +4143,7 @@ async function runManagerStartupScenario(
         return respond({
           pane: {
             pane_id: treeAgent.paneId,
+            terminal_id: `${treeAgent.paneId}-terminal`,
             workspace_id: treeAgent.workspaceId,
             tab_id: `${treeAgent.agentLabel}-tab`,
             cwd: treeAgent.cwd,
