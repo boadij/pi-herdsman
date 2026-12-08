@@ -428,6 +428,29 @@ function matchesSession(reference: ManagerRecoveryReference, session: Session) {
 }
 
 export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
+  const retainedManagerStartupLocks = new Map<string, ReturnType<typeof claimManagerStartupLock>>();
+  const claimChiefManagerStartupLock = (canonicalRepoKey: string) => {
+    const retained = retainedManagerStartupLocks.get(canonicalRepoKey);
+    if (retained) {
+      retained.release();
+      if (retainedManagerStartupLocks.get(canonicalRepoKey) === retained)
+        retainedManagerStartupLocks.delete(canonicalRepoKey);
+    }
+    return claimManagerStartupLock(canonicalRepoKey);
+  };
+  const releaseChiefManagerStartupLock = (
+    canonicalRepoKey: string,
+    lock: ReturnType<typeof claimManagerStartupLock> | undefined,
+    failure?: { error: unknown },
+  ) => {
+    try {
+      releaseManagerStartupLock(lock, failure);
+    } catch (error) {
+      if (lock) retainedManagerStartupLocks.set(canonicalRepoKey, lock);
+      throw error;
+    }
+  };
+
   async function prepareRepository(
     params: PrepareRepositoryParams,
     ctx: ExtensionContext,
@@ -696,7 +719,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     await host.assertChief(ctx);
     const runtime = host.runtime();
     const repository = await primaryWorkspaceRepository(pi, ctx, target.workspaceId, ctx.signal);
-    const lock = settle ? claimManagerStartupLock(repository.canonicalRepoKey) : undefined;
+    const lock = settle ? claimChiefManagerStartupLock(repository.canonicalRepoKey) : undefined;
     let failure: { error: unknown } | undefined;
     try {
       const { descriptorPath, assertCurrent } =
@@ -751,7 +774,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       failure = { error };
       throw error;
     } finally {
-      releaseManagerStartupLock(lock, failure);
+      releaseChiefManagerStartupLock(repository.canonicalRepoKey, lock, failure);
     }
   }
 
@@ -869,7 +892,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     try {
       const { canonicalRepoKey } = repository;
       const runtime = host.runtime();
-      const lock = claimManagerStartupLock(canonicalRepoKey);
+      const lock = claimChiefManagerStartupLock(canonicalRepoKey);
       let session: Session | undefined;
       let attempt: Extract<CoordinatorStartAttempt, { phase: "pending" }> | undefined;
       let launchMayHaveStarted = false;
@@ -1314,7 +1337,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         }
         throw failure.error;
       } finally {
-        releaseManagerStartupLock(lock, failure);
+        releaseChiefManagerStartupLock(canonicalRepoKey, lock, failure);
       }
     } catch (error) {
       const primary = error instanceof AggregateError ? error.cause : error;

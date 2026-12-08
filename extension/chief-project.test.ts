@@ -25,7 +25,7 @@ import { runtimeBuild } from "./compatibility.ts";
 import { OperationError } from "./errors.ts";
 import { reserveCoordinatorSession } from "./coordinator-session.ts";
 import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
-import { acquireProcessLock } from "./lock.ts";
+import { acquireProcessLock, readProcessLockStatus } from "./lock.ts";
 import { updateConfig } from "./config.ts";
 import { AGENT_COORDINATION_TOOLS } from "./agent-definitions.ts";
 import {
@@ -394,6 +394,11 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
       const cloneCalls: string[] = [];
       const placementCalls: string[] = [];
       let denyChief = false;
+      let retargetOnWaitOutput = scenario === "authority retarget before dispatch";
+      let retainedStartupClaimId: string | undefined;
+      let retriedStartupClaimId: string | undefined;
+      let paneAbsentForRetargetRetry = false;
+      let paneAbsentObservations = 0;
       let observedPid = process.pid;
       let launches = 0;
       let initialReadinessSamples = 0;
@@ -688,6 +693,17 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                     error: { code: "pane_not_found", message: "Pane is absent" },
                   }),
                 };
+              if (paneAbsentForRetargetRetry && args.includes(pane.pane_id)) {
+                paneAbsentObservations++;
+                if (paneAbsentObservations === 2) paneAbsentForRetargetRetry = false;
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr: JSON.stringify({
+                    error: { code: "pane_not_found", message: "Pane is absent" },
+                  }),
+                };
+              }
               if (
                 manager &&
                 !managerPublished &&
@@ -697,6 +713,24 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
                 managerPublished = true;
               }
               if (!launches) assert.ok(!existsSync(guardPath), "Readiness must not commit launch");
+              if (
+                scenario === "authority retarget before dispatch" &&
+                launches > 0 &&
+                retainedStartupClaimId
+              ) {
+                assert.ok(id);
+                const attempt = readCoordinatorStartAttempt(runtime, id);
+                assert.equal(attempt?.phase, "claimed");
+                assert.equal(attempt?.launchId, launchId);
+                const current = readProcessLockStatus(
+                  descriptorPath + ".startup.lock",
+                  "Manager startup lock",
+                  true,
+                );
+                assert.equal(current.live, true);
+                assert.notEqual(current.claim.id, retainedStartupClaimId);
+                retriedStartupClaimId = current.claim.id;
+              }
               return response({
                 process_info: {
                   pane_id: pane.pane_id,
@@ -718,7 +752,8 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
               return response({});
             case "pane wait-output":
               if (scenario === "denied") denyChief = true;
-              if (scenario === "authority retarget before dispatch") {
+              if (retargetOnWaitOutput) {
+                retargetOnWaitOutput = false;
                 await Promise.resolve();
                 pointAliasAt(replacementAuthority);
               }
@@ -1290,6 +1325,34 @@ test("Chief lifecycle uses one exact Pi conversation and preserves uncertain sta
         }
         pointAliasAt(join(root, "missing-pi"));
         assert.deepEqual(listUnsettledManagerLaunches(runtime), { complete: false, sessions: [] });
+        if (scenario === "authority retarget before dispatch") {
+          const startupLockPath = descriptorPath + ".startup.lock";
+          const retained = readProcessLockStatus(startupLockPath, "Manager startup lock", true);
+          assert.equal(retained.live, true);
+          assert.equal(retained.claim.pid, process.pid);
+          retainedStartupClaimId = retained.claim.id;
+          const unresolvedSessionId = JSON.parse(
+            readFileSync(join(intents, remainingIntents()[0]!), "utf8"),
+          ).sessionId as string;
+          const unresolved = readCoordinatorStartAttempt(runtime, unresolvedSessionId);
+          assert.equal(unresolved?.phase, "pending");
+          assert.equal(unresolved?.canonicalRepoKey, canonicalRepoKey);
+          assert.equal(unresolved?.paneId, pane.pane_id);
+
+          // Reconcile only after native evidence proves the old pane absent, then retry normally.
+          tabCreated = false;
+          paneAbsentForRetargetRetry = true;
+          pointAliasAt(originalAuthority);
+          const retried = await start();
+          assert.deepEqual(retried, { status: "started", repository, definition: "manager" });
+          assert.ok(retriedStartupClaimId);
+          assert.notEqual(retriedStartupClaimId, retainedStartupClaimId);
+          assert.equal(existsSync(startupLockPath), false);
+          assert.equal(readCoordinatorStartAttempt(runtime, id!), undefined);
+          assert.equal(existsSync(guardPath), false);
+          assert.equal(launches, 1);
+          assert.deepEqual(readdirSync(replacementAuthority), []);
+        }
         return;
       }
       assert.equal(launches, 1, JSON.stringify(first));
