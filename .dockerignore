@@ -6,6 +6,6 @@
 node_modules
 dist
 
-**/*.test.ts
-**/*.test.mjs
-**/*.test-support.mjs
+extension/**/*.test.ts
+bin/**/*.test.ts
+bin/**/*.test-support.mjs
