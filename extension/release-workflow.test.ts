@@ -64,7 +64,7 @@ test("release publication recovers with exact identity and independent publisher
   assert.match(container, /amd64:x86_64\|arm64:aarch64/);
   assert.match(container, /platforms: linux\/\$\{\{ matrix\.arch \}\}/);
   assert.match(container, /push-by-digest=true,name-canonical=true,push=true/);
-  assert.match(container, /provenance: mode=max\n +pull: true\n +no-cache-filters: runtime/);
+  assert.match(container, /provenance: mode=max\n +pull: true\n +no-cache-filters: system/);
   assert.match(
     container,
     /cache-to: type=gha,scope=release-\$\{\{ matrix\.arch \}\},mode=max,ignore-error=true/,

@@ -21,6 +21,7 @@ jobs:
       test_scope: ${{ steps.scope.outputs.test_scope }}
       package: ${{ steps.scope.outputs.package }}
       container: ${{ steps.scope.outputs.container }}
+      layer_reuse: ${{ steps.scope.outputs.layer_reuse }}
       smoke: ${{ steps.scope.outputs.smoke }}
       bootstrap: ${{ steps.scope.outputs.bootstrap }}
       peer: ${{ steps.scope.outputs.peer }}
@@ -46,6 +47,11 @@ jobs:
           test "$(git rev-parse HEAD^1)" = "$PR_BASE_SHA"
           test "$(git rev-parse HEAD^2)" = "$PR_HEAD_SHA"
           node scripts/ci-scope.mjs --git "$PR_BASE_SHA" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "$PR_BASE_SHA" "$GITHUB_SHA" -- Dockerfile docker/bundled-extensions.cjs docker/layer-reuse.sh; then
+            echo "layer_reuse=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "layer_reuse=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Verify vendored snapshots
         if: ${{ steps.scope.outputs.snapshot == 'true' }}
@@ -270,6 +276,11 @@ jobs:
           done
       - if: ${{ needs.scope.outputs.container == 'smoke' }}
         run: scripts/container-smoke.sh
+      - if: ${{ needs.scope.outputs.layer_reuse == 'true' }}
+        uses: docker/setup-buildx-action@v4
+      - name: Verify independent container layers
+        if: ${{ needs.scope.outputs.layer_reuse == 'true' }}
+        run: bash docker/layer-reuse.sh
 
   container-arm64:
     name: Container CLI smoke (ARM64)
