@@ -64,7 +64,13 @@ jobs:
           node-version: ${{ needs.scope.outputs.node_version }}
           package-manager-cache: false
       - run: npm ci
-      - run: npm run format:check
+      - id: formatting
+        run: npm run format:check
+      - name: Diagnostic formatting diff
+        if: ${{ failure() && steps.formatting.outcome == 'failure' }}
+        run: |
+          npm run format -- scripts/check.mjs scripts/ci-scope.mjs scripts/update-vendored-skills.test.mjs
+          git diff -- scripts/check.mjs scripts/ci-scope.mjs scripts/update-vendored-skills.test.mjs
 
   validate:
     name: validate (${{ matrix.os }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
@@ -97,14 +103,13 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          args=()
           case "$TEST_SCOPE" in
-            full) ;;
-            vendored|release) args+=("--focus=$TEST_SCOPE") ;;
+            full) set -- ;;
+            vendored|release) set -- "--focus=$TEST_SCOPE" ;;
             *) echo "Invalid test scope: $TEST_SCOPE" >&2; exit 1 ;;
           esac
-          if [ -n "$SHARD" ]; then args+=("--test-shard=$SHARD"); fi
-          npm run check -- "${args[@]}"
+          if [ -n "$SHARD" ]; then set -- "$@" "--test-shard=$SHARD"; fi
+          npm run check -- "$@"
 
   windows-bootstrap:
     name: Windows bootstrap acceptance
@@ -440,6 +445,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint -- --deny-warnings
+      - name: Verify new focused check groups
+        run: |
+          npm run check -- --focus=vendored
+          npm run check -- --focus=release
 
   ci:
     name: CI
