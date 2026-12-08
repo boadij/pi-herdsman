@@ -340,7 +340,8 @@ export async function runCheck(args = []) {
       return {
         ok: false,
         kind: "usage",
-        diagnostic: "check: expected optional --focus=vendored|release and --test-shard=index/total",
+        diagnostic:
+          "check: expected optional --focus=vendored|release and --test-shard=index/total",
       };
     }
   }

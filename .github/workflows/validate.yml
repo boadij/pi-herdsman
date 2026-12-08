@@ -64,13 +64,7 @@ jobs:
           node-version: ${{ needs.scope.outputs.node_version }}
           package-manager-cache: false
       - run: npm ci
-      - id: formatting
-        run: npm run format:check
-      - name: Diagnostic formatting diff
-        if: ${{ failure() && steps.formatting.outcome == 'failure' }}
-        run: |
-          npm run format -- scripts/check.mjs scripts/ci-scope.mjs scripts/update-vendored-skills.test.mjs
-          git diff -- scripts/check.mjs scripts/ci-scope.mjs scripts/update-vendored-skills.test.mjs
+      - run: npm run format:check
 
   validate:
     name: validate (${{ matrix.os }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
@@ -445,10 +439,6 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint -- --deny-warnings
-      - name: Verify new focused check groups
-        run: |
-          npm run check -- --focus=vendored
-          npm run check -- --focus=release
 
   ci:
     name: CI

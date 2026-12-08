@@ -793,7 +793,10 @@ if (process.argv[2] === "--self-test") {
   assert.equal(classifyCandidate([ordinary("unknown.md")]).tests, true);
   assert.equal(classifyCandidate([ordinary(".pi/agents/unknown/nested.md")]).quality, true);
   assert.equal(classifyCandidate([ordinary("docs/assets/thumbnail.webp")]).quality, false);
-  assert.equal(classifyCandidate([ordinary("vendor/github-cli/references/unsafe.sh")]).snapshot, true);
+  assert.equal(
+    classifyCandidate([ordinary("vendor/github-cli/references/unsafe.sh")]).snapshot,
+    true,
+  );
   assert.equal(classifyCandidate([ordinary(".pi/agents/ship.md")]).tests, false);
   assert.equal(classifyCandidate([ordinary(".pi/settings.json")]).tests, true);
   const metadata = (version) => {

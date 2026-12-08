@@ -593,8 +593,14 @@ test("verifies the recorded upstream snapshots without reconciling or writing", 
   git("update-index", "--chmod=+x", "vendor/github-cli/SKILL.md");
   await assert.rejects(verifyVendoredSkills({ root, request }), /Unsafe vendored snapshot entry/u);
   git("update-index", "--chmod=-x", "vendor/github-cli/SKILL.md");
-  assert.equal(requests.some((url) => url.includes("/git/ref/")), false);
-  assert.equal(requests.some((url) => url.includes("/git/blobs/")), false);
+  assert.equal(
+    requests.some((url) => url.includes("/git/ref/")),
+    false,
+  );
+  assert.equal(
+    requests.some((url) => url.includes("/git/blobs/")),
+    false,
+  );
   writeFileSync(join(root, "vendor/github-cli/SKILL.md"), "unexpected contents");
   await assert.rejects(
     verifyVendoredSkills({ root, request, checkGit: false }),
