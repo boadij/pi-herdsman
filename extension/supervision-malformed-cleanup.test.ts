@@ -48,6 +48,7 @@ mock.module("node:fs", {
     },
     mkdirSync: realFs.mkdirSync,
     lstatSync: realFs.lstatSync,
+    readlinkSync: realFs.readlinkSync,
     openSync: (...args: Parameters<typeof realFs.openSync>) => {
       const fd = realFs.openSync(...args);
       if (typeof args[0] === "string" && args[0] === failureDirectory) directoryFsyncFds.add(fd);

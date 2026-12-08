@@ -14,10 +14,39 @@ user-wide file:
 The default location is `~/.pi/agent/pi-herdsman/config.json`. Herdsman uses
 Pi's resolved agent directory (`getAgentDir()`), not a separate profile setting.
 Pi's `--agent-dir` takes precedence over `PI_CODING_AGENT_DIR`, which takes
-precedence over the default. Configuration, definitions and durable state use
-the resolved directory. For Herdr integration installation and standalone
-processes that use the environment, set `PI_CODING_AGENT_DIR` to the same directory.
+precedence over the default. Configuration, definitions and profile-local
+durable state use the resolved directory. For Herdr integration installation and
+standalone processes that use the environment, set `PI_CODING_AGENT_DIR` to the
+same directory.
 See [Getting started](../getting-started.md) for installation.
+
+## Account-wide Manager authority
+
+Every local Pi profile and Herdr socket under the same OS account shares one
+Manager authority store at
+`<canonical OS account home>/.pi/agent/pi-herdsman/account/manager-authority-v1/managers`.
+The Pi agent directory setting, shell `HOME`, and XDG variables do not change
+this location. Manager recovery references and Pi session history remain
+profile-local.
+
+On POSIX, the account home's `.pi` entry can be a real directory or an
+account-owned symlink to an existing directory strictly inside that home, for
+example `.pi -> .config/pi`. Absolute in-home targets also work. A link is
+rejected if it dangles, uses a literal `..` component, or resolves through any
+other symlink. Non-directories, directories owned by another user, and group-
+or other-writable directories on the target path are rejected. No redirects
+are allowed in the authority path below `.pi`, starting at `agent`. Windows does
+not support this alias; symlinks and junctions are rejected.
+
+A custom Pi profile does not eliminate the `.pi` requirement. If the entry
+is absent, Herdsman creates a real, private `.pi` directory when needed for
+an authority write. Reads do not create it.
+Do not move the authority directory or retarget `.pi` while Managers,
+Chiefs, or launch execution are active in any local profile or socket. For an
+offline relocation, verify account-wide quiescence and use the
+[upgrade skill](../../skills/herdsman-upgrade/SKILL.md) to verify the transfer
+and preserve unresolved launch records. Herdsman does not transfer them
+or look for an old location automatically.
 
 ## Trusted project preferences
 

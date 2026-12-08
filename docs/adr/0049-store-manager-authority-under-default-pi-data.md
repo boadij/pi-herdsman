@@ -56,3 +56,19 @@ stores. Current path integrity, record validation, locking and unresolved launch
 protections are unchanged. Mixed-version operation remains unsupported. Use the
 [upgrade skill](../../skills/herdsman-upgrade/SKILL.md) and release history for
 user-requested migration.
+
+## Subsequent clarification (2026-12-08): validated Pi root aliases
+
+[#1312](https://github.com/boadij/pi-herdsman/issues/1312) narrows the redirect
+prohibition on POSIX: only the account home's `.pi` entry may be an owned
+symlink, and its target must be a real directory strictly inside the canonical
+account home. Validate each literal target component before confirming native
+resolution; reject `..` components and additional links. Target directories
+must meet the existing ownership and write-permission checks. The authority
+suffix remains redirect-free, and Windows still rejects symlinks and junctions.
+
+The logical store is unchanged. Operations bind to its validated physical path
+and reject an observed relocation rather than switching stores mid-operation.
+This does not detect arbitrary same-path replacement or historical locations.
+Relocation is offline only: verify account-wide quiescence and preserve retained
+launch evidence. No additional store, fallback, or automatic migration is added.

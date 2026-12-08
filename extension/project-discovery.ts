@@ -361,6 +361,11 @@ export async function discoverEnvironment(
     const key = project.canonicalRepoKey;
     try {
       signal.throwIfAborted();
+      const path = managerDescriptorPath(key);
+      const assertCurrent = () => {
+        if (managerDescriptorPath(key) !== path)
+          throw new Error("Manager authority directory changed during observation");
+      };
       const status = readManagerDescriptorStatus(runtime, key);
       if (status?.live) {
         const checkout = project.primaryCheckoutPath;
@@ -380,6 +385,7 @@ export async function discoverEnvironment(
           signal,
         );
         signal.throwIfAborted();
+        assertCurrent();
         const confirmed = readManagerDescriptorStatus(runtime, key);
         if (!confirmed?.live || !sameManagerDescriptor(confirmed.descriptor, status.descriptor))
           throw new Error("Manager lease changed during observation");
@@ -393,7 +399,7 @@ export async function discoverEnvironment(
       )
         throw new Error("Herdr workspace observation incomplete for this repository");
       const checkNoPendingLaunch = () => {
-        const path = managerDescriptorPath(key);
+        assertCurrent();
         if (
           lstatSync(`${path}.unsettled`, { throwIfNoEntry: false }) ||
           readManagerLockStatus(`${path}.startup.lock`, "Manager startup lock")?.live
@@ -409,6 +415,7 @@ export async function discoverEnvironment(
         (known?.path === reference.piSessionFile && known.id === reference.piSessionId
           ? known.valid
           : await observeRecovery(reference));
+      signal.throwIfAborted();
       checkNoPendingLaunch();
       if (readManagerDescriptorStatus(runtime, key)?.live)
         throw new Error("Manager lease changed during observation");
