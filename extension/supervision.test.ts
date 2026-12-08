@@ -3618,7 +3618,21 @@ test("Manager leases preserve legacy descriptors and validate Core native identi
 
 test("Manager authority spans profiles and repository aliases, but discovery and recovery stay profile scoped", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "manager-profiles-"));
-  const env = ["PI_CODING_AGENT_DIR", "HOME", "USERPROFILE"] as const;
+  const env = [
+    "PI_CODING_AGENT_DIR",
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+  ] as const;
+  const home = realFs.realpathSync.native(directory);
+  const account = os.userInfo();
+  t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+  const piRoot = process.platform === "win32" ? join(home, ".pi") : join(home, ".config", "pi");
+  if (process.platform !== "win32") {
+    mkdirSync(piRoot, { recursive: true, mode: 0o700 });
+    symlinkSync(".config/pi", join(home, ".pi"));
+  }
   const before = env.map((key) => process.env[key]);
   t.after(() => {
     env.forEach((key, index) => {
@@ -3626,7 +3640,6 @@ test("Manager authority spans profiles and repository aliases, but discovery and
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     });
-    rmSync(directory, { recursive: true, force: true });
   });
   const sharedSocket = socket();
   const profile = (name: string) => {
@@ -3681,11 +3694,28 @@ test("Manager authority spans profiles and repository aliases, but discovery and
     paneId: "pane",
     tabId: "tab",
   };
-  assert.equal(managerDescriptorPath(canonicalRepoKey), managerDescriptorPath(aliasKey));
+  const descriptor = managerDescriptorPath(canonicalRepoKey);
+  assert.equal(descriptor, managerDescriptorPath(aliasKey));
+  assert.equal(
+    dirname(descriptor),
+    join(piRoot, "agent", "pi-herdsman", "account", "manager-authority-v1", "managers"),
+  );
+  for (const key of env) process.env[key] = join(directory, "first");
+  assert.equal(managerDescriptorPath(canonicalRepoKey), descriptor);
+  assert.throws(() => managerDescriptorPath("relative", true), /Invalid Manager repository key/);
+  assert.equal(existsSync(join(piRoot, "agent")), false);
   const startup = claimManagerStartupLock(canonicalRepoKey);
+  assert.equal(startup.descriptorPath, descriptor);
+  startup.assertCurrent();
   t.after(startup.release);
   const lease = claimManagerLease(identity, first);
   t.after(lease.release);
+  assert.throws(
+    () => claimManagerLease(identity, supervisionRuntime(socket())),
+    ProcessLockOccupiedError,
+  );
+  for (const key of env) process.env[key] = join(directory, "second");
+  assert.equal(managerDescriptorPath(aliasKey), descriptor);
   assert.throws(() => claimManagerStartupLock(aliasKey), ProcessLockOccupiedError);
   assert.throws(
     () => claimManagerLease({ ...identity, canonicalRepoKey: aliasKey }, second),
@@ -3700,6 +3730,7 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   t.after(other.release);
   const otherStartup = claimManagerStartupLock(otherKey);
   t.after(otherStartup.release);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   assert.deepEqual(listManagerDescriptors(first, true), [lease.descriptor]);
   assert.deepEqual(listManagerDescriptors(second, true), [other.descriptor]);
   const reference = {
@@ -3712,6 +3743,100 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   assert.equal(readManagerRecoveryReference(second, canonicalRepoKey), undefined);
   assert.equal(removeManagerRecoveryReference(second, reference), false);
   assert.deepEqual(readManagerRecoveryReference(first, canonicalRepoKey), reference);
+});
+
+test("Manager Pi root alias validates the literal target and uses only the physical store", async (t) => {
+  const posix = process.platform !== "win32";
+  for (const [scenario, reason] of posix
+    ? ([
+        ["relative", undefined],
+        ["absolute", undefined],
+        ["dangling", /Missing Manager Pi root target/],
+        ["foreign link", /owned by UID .* expected UID/],
+        ["foreign target", /owned by UID .* expected UID/],
+        ["writable ancestor", /writable by other users/],
+        ["outside", /inside the account home/],
+        ["sibling prefix", /inside the account home/],
+        ["account home", /inside the account home/],
+        ["target file", /not a directory/],
+        ["intermediate link", /refusing to follow/],
+        ["cycle", /refusing to follow/],
+        ["traversal", /target traversal/],
+        ["nested redirect", /refusing to follow/],
+      ] as const)
+    : ([["junction", /symlink or junction/]] as const)) {
+    await t.test(scenario, (t) => {
+      const fixture = realFs.realpathSync.native(mkdtempSync(join(tmpdir(), "manager-pi-root-")));
+      const home = join(fixture, "home");
+      const target = join(home, ".config", "pi");
+      mkdirSync(target, { recursive: true, mode: 0o700 });
+      const account = os.userInfo();
+      t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+      t.after(() => {
+        support.statOwnerOverride = undefined;
+        rmSync(fixture, { recursive: true, force: true });
+      });
+      const link = join(home, ".pi");
+      let raw = target;
+      switch (scenario) {
+        case "relative":
+          raw = "./.config/./pi/";
+          break;
+        case "dangling":
+          raw = ".config/missing";
+          break;
+        case "foreign link":
+          support.statOwnerOverride = { path: link, uid: account.uid + 1 };
+          break;
+        case "foreign target":
+          support.statOwnerOverride = { path: target, uid: account.uid + 1 };
+          break;
+        case "writable ancestor":
+          chmodSync(dirname(target), 0o775);
+          break;
+        case "outside":
+          raw = fixture;
+          break;
+        case "sibling prefix":
+          raw = join(fixture, "home-sibling");
+          mkdirSync(raw);
+          break;
+        case "account home":
+          raw = home;
+          break;
+        case "target file":
+          raw = join(home, "file");
+          writeFileSync(raw, "not a directory");
+          break;
+        case "intermediate link":
+          symlinkSync(".config", join(home, "redirect"));
+          raw = "redirect/pi";
+          break;
+        case "cycle":
+          raw = ".pi";
+          break;
+        case "traversal":
+          raw = ".config/missing/../pi";
+          break;
+        case "nested redirect":
+          symlinkSync(fixture, join(target, "agent"));
+          break;
+      }
+      symlinkSync(raw, link, posix ? "dir" : "junction");
+      if (reason) {
+        assert.throws(() => managerAuthorityDirectory(), reason);
+        assert.throws(() => managerAuthorityDirectory(true), reason);
+        assert.deepEqual(readdirSync(target), scenario === "nested redirect" ? ["agent"] : []);
+        return;
+      }
+      const segments = ["agent", "pi-herdsman", "account", "manager-authority-v1", "managers"];
+      assert.equal(managerAuthorityDirectory(), join(target, ...segments));
+      assert.deepEqual(readdirSync(target), []);
+      assert.equal(managerAuthorityDirectory(true), join(target, ...segments));
+      for (const [index] of segments.entries())
+        assert.equal(statSync(join(target, ...segments.slice(0, index + 1))).mode & 0o777, 0o700);
+    });
+  }
 });
 
 test("Manager account authority validates the entire path", async (t) => {
@@ -3915,57 +4040,104 @@ test(
 
 test("Manager releases validate captured ancestors and permit cleanup after repair", async (t) => {
   for (const startup of [false, true]) {
-    await t.test(startup ? "startup lock" : "Manager lease", (t) => {
-      const home = mkdtempSync(join(tmpdir(), "manager-release-home-"));
-      t.after(() => rmSync(home, { recursive: true, force: true }));
-      const account = os.userInfo();
-      t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
-      const repo = join(home, "repo", ".git");
-      const runtime = supervisionRuntime(socket());
-      const claim = startup
-        ? claimManagerStartupLock(repo)
-        : claimManagerLease(
-            {
-              build: BUILD,
-              piSessionId: id(),
-              paneId: "pane",
-              tabId: "tab",
-              workspaceId: "workspace",
-              repoKey: "repo",
-              canonicalRepoKey: repo,
-            },
-            runtime,
+    for (const alias of process.platform === "win32" ? [false] : [false, true]) {
+      await t.test(
+        `${startup ? "startup lock" : "Manager lease"} with ${alias ? "aliased" : "real"} Pi root`,
+        (t) => {
+          const home = realFs.realpathSync.native(
+            mkdtempSync(join(tmpdir(), "manager-release-home-")),
           );
-      const descriptor = managerDescriptorPath(repo);
-      const lock = descriptor + (startup ? ".startup.lock" : ".lock");
-      const [owner] = readdirSync(lock);
-      const ownerPath = join(lock, owner!);
-      const ownerBytes = readFileSync(ownerPath);
-      const descriptorBytes = startup ? undefined : readFileSync(descriptor);
-      const checkUnchanged = () => {
-        assert.deepEqual(readdirSync(lock), [owner]);
-        assert.deepEqual(readFileSync(ownerPath), ownerBytes);
-        if (descriptorBytes) assert.deepEqual(readFileSync(descriptor), descriptorBytes);
-      };
-      const ancestor = join(home, ".pi");
-      if (process.platform !== "win32") {
-        chmodSync(ancestor, 0o775);
-        assert.throws(claim.release, /writable by other users/);
-        checkUnchanged();
-        chmodSync(ancestor, 0o755);
-      }
-      const relocated = join(home, "relocated");
-      renameSync(ancestor, relocated);
-      symlinkSync(relocated, ancestor, process.platform === "win32" ? "junction" : "dir");
-      assert.throws(claim.release, /symlink or junction/);
-      rmSync(ancestor);
-      renameSync(relocated, ancestor);
-      checkUnchanged();
+          const ancestor = join(home, ".pi");
+          const piRoot = alias ? join(home, "first") : ancestor;
+          if (alias) {
+            mkdirSync(piRoot);
+            symlinkSync(piRoot, ancestor);
+          }
+          t.after(() => rmSync(home, { recursive: true, force: true }));
+          const account = os.userInfo();
+          t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+          const repo = join(home, "repo", ".git");
+          const runtime = supervisionRuntime(socket());
+          const identity = {
+            build: BUILD,
+            piSessionId: id(),
+            paneId: "pane",
+            tabId: "tab",
+            workspaceId: "workspace",
+            repoKey: "repo",
+            canonicalRepoKey: repo,
+          };
+          const claim = startup
+            ? claimManagerStartupLock(repo)
+            : claimManagerLease(identity, runtime);
+          const descriptor = managerDescriptorPath(repo);
+          const lock = descriptor + (startup ? ".startup.lock" : ".lock");
+          const [owner] = readdirSync(lock);
+          const ownerPath = join(lock, owner!);
+          const ownerBytes = readFileSync(ownerPath);
+          const descriptorBytes = startup ? undefined : readFileSync(descriptor);
+          const checkUnchanged = () => {
+            assert.deepEqual(readdirSync(lock), [owner]);
+            assert.deepEqual(readFileSync(ownerPath), ownerBytes);
+            if (descriptorBytes) assert.deepEqual(readFileSync(descriptor), descriptorBytes);
+          };
+          if (process.platform !== "win32") {
+            chmodSync(piRoot, 0o775);
+            assert.throws(claim.release, /writable by other users/);
+            checkUnchanged();
+            chmodSync(piRoot, 0o755);
+          }
+          if (alias) {
+            const relocated = join(home, "replacement");
+            mkdirSync(relocated);
+            unlinkSync(ancestor);
+            assert.throws(claim.release, /authority directory changed/);
+            symlinkSync(relocated, ancestor);
+            const replacementDirectory = managerAuthorityDirectory(true);
+            if ("assertCurrent" in claim)
+              assert.throws(claim.assertCurrent, /authority directory changed/);
+            assert.throws(claim.release, /authority directory changed/);
+            assert.deepEqual(readdirSync(replacementDirectory), []);
+            checkUnchanged();
+            unlinkSync(ancestor);
+            symlinkSync(piRoot, ancestor);
+          } else {
+            const relocated = join(home, "relocated");
+            renameSync(ancestor, relocated);
+            symlinkSync(relocated, ancestor, process.platform === "win32" ? "junction" : "dir");
+            assert.throws(
+              claim.release,
+              process.platform === "win32" ? /symlink or junction/ : /authority directory changed/,
+            );
+            rmSync(ancestor);
+            renameSync(relocated, ancestor);
+          }
+          const directory = dirname(descriptor);
+          const hidden = join(home, "hidden");
+          renameSync(directory, hidden);
+          assert.throws(claim.release, /authority directory is missing/);
+          renameSync(hidden, directory);
+          checkUnchanged();
+          if ("assertCurrent" in claim) claim.assertCurrent();
 
-      claim.release();
-      assert.equal(existsSync(lock), false);
-      assert.equal(existsSync(descriptor), false);
-    });
+          claim.release();
+          assert.equal(existsSync(lock), false);
+          assert.equal(existsSync(descriptor), false);
+          claim.release();
+          assert.equal(existsSync(lock), false, "release remains idempotent");
+          if (startup) {
+            const competing = claimManagerStartupLock(repo);
+            competing.release();
+          } else {
+            const competing = claimManagerLease({ ...identity, piSessionId: id() }, runtime);
+            assert.notEqual(competing.descriptor.leaseId, "");
+            competing.release();
+            assert.equal(existsSync(lock), false);
+            assert.equal(existsSync(descriptor), false);
+          }
+        },
+      );
+    }
   }
 });
 
@@ -4087,8 +4259,17 @@ test("Manager leases are exclusive per physical repository and fail closed on st
     );
     assert.throws(() => listManagerDescriptors(runtime, true), /generation changed/);
     first.release();
-    assert.equal(statSync(path).isFile(), true);
-    unlinkSync(path);
+    assert.equal(statSync(path).isFile(), true, "do not remove a changed descriptor generation");
+    const replacement = claimManagerLease({ ...identity, piSessionId: id() }, runtime);
+    try {
+      assert.deepEqual(
+        readManagerDescriptor(runtime, identity.canonicalRepoKey),
+        replacement.descriptor,
+      );
+    } finally {
+      replacement.release();
+    }
+    assert.equal(existsSync(path), false);
     assert.equal(
       sameManagerDescriptor(first.descriptor, {
         ...first.descriptor,

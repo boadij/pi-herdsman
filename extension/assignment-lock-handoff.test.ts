@@ -2085,6 +2085,20 @@ test("Chief reconciles only the ready Core Manager named by the repository guard
   const { createChiefProjectRuntime } = await import("./chief-project.ts");
   const fs = support.realFs;
   const checkout = fs.realpathSync.native(fs.mkdtempSync(join(support.testTmpRoot, "core-guard-")));
+  const home = fs.realpathSync.native(
+    fs.mkdtempSync(join(support.testTmpRoot, "core-guard-home-")),
+  );
+  const original = join(home, "original");
+  const replacement = join(home, "replacement");
+  const alias = join(home, ".pi");
+  if (process.platform !== "win32") {
+    const os = (await import("node:os")).default;
+    const account = os.userInfo();
+    t.mock.method(os, "userInfo", () => ({ ...account, homedir: home }));
+    fs.mkdirSync(original);
+    fs.mkdirSync(replacement);
+    fs.symlinkSync(original, alias);
+  }
   const common = join(checkout, ".git");
   fs.mkdirSync(common);
   const server = {
@@ -2250,6 +2264,27 @@ test("Chief reconciles only the ready Core Manager named by the repository guard
   assert.equal((await reconcile()).status, "partial_failure");
   assert.ok(fs.existsSync(guard));
   chiefLease = pending.core.leaseId;
+  if (process.platform !== "win32") {
+    const statuses = new Map<string, "live" | "exited">([["t2", "live"]]);
+    nativeStatus = statuses;
+    const retarget = t.mock.method(statuses, "get", (address: string) => {
+      assert.equal(address, "t2");
+      fs.unlinkSync(alias);
+      fs.symlinkSync(replacement, alias);
+      return "live" as const;
+    });
+    try {
+      assert.equal((await reconcile()).status, "partial_failure");
+      assert.deepEqual(storage.readCoordinatorStartAttempt(runtime, sessionId), retained);
+      assert.ok(fs.existsSync(guard));
+      assert.ok(fs.existsSync(guard.replace(/\.unsettled$/, ".startup.lock")));
+      assert.deepEqual(fs.readdirSync(replacement), []);
+    } finally {
+      retarget.mock.restore();
+      fs.unlinkSync(alias);
+      fs.symlinkSync(original, alias);
+    }
+  }
   assert.deepEqual(await reconcile(), { status: "already_running", repository: checkout });
   assert.equal(storage.readCoordinatorStartAttempt(runtime, sessionId), undefined);
   assert.equal(fs.existsSync(guard), false);

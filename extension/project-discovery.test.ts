@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -491,6 +492,12 @@ test("discovery does not infer running from a lease alone or expose foreign auth
     tabId: "tab",
     workspaceId,
   };
+  const alias = join(root, ".pi");
+  const original = join(root, "original-pi");
+  if (process.platform !== "win32") {
+    mkdirSync(original);
+    symlinkSync(original, alias);
+  }
   const local = claimManagerLease(identity, runtime);
   try {
     const unready = await observe({
@@ -514,6 +521,35 @@ test("discovery does not infer running from a lease alone or expose foreign auth
     assert.equal(verified, 1);
     assert.equal(running.complete, true);
     assert.equal(running.projects[0]?.managerStatus, "running");
+
+    if (process.platform !== "win32") {
+      const replacement = join(root, "replacement-pi");
+      // Matching lease evidence in the replacement must not confirm the original observation.
+      cpSync(original, replacement, { recursive: true });
+      const retarget = (target: string) => {
+        rmSync(alias);
+        symlinkSync(target, alias);
+      };
+      try {
+        const changed = await observe({
+          inventory,
+          verifyRunningManager: async () => {
+            verified++;
+            retarget(replacement);
+          },
+        });
+        assert.equal(verified, 2);
+        assert.equal(changed.complete, false);
+        assert.equal(changed.projects[0]?.managerStatus, "unknown");
+        assert.ok(
+          changed.diagnostics.includes(
+            "Some Manager authority or readiness observations were inconclusive",
+          ),
+        );
+      } finally {
+        retarget(original);
+      }
+    }
   } finally {
     local.release();
   }
