@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { nodeTarget } from "./node-target.mjs";
@@ -241,9 +240,11 @@ function classify(paths) {
 function toolingMetadata(manifest, lock) {
   const normalized = structuredClone({ manifest, lock });
   const { manifest: pkg, lock: pinned } = normalized;
-  if (pinned.lockfileVersion !== 3 || !pinned.packages?.[""]) throw new Error("Unsupported lockfile");
+  if (pinned.lockfileVersion !== 3 || !pinned.packages?.[""])
+    throw new Error("Unsupported lockfile");
   const tools = ["oxfmt", "oxlint"];
-  const family = (name) => tools.find((tool) => name === tool || name.startsWith("@" + tool + "/binding-"));
+  const family = (name) =>
+    tools.find((tool) => name === tool || name.startsWith("@" + tool + "/binding-"));
   for (const tool of tools) {
     const version = pkg.devDependencies?.[tool];
     if (
@@ -271,7 +272,8 @@ function toolingMetadata(manifest, lock) {
       entry.link ||
       entry.hasInstallScript ||
       version !== manifest.devDependencies[tool] ||
-      entry.resolved !== "https://registry.npmjs.org/" + name + "/-/" + name.split("/").at(-1) + "-" + version + ".tgz" ||
+      entry.resolved !==
+        `https://registry.npmjs.org/${name}/-/${name.split("/").at(-1)}-${version}.tgz` ||
       !/^sha512-[A-Za-z0-9+/]{86}==$/u.test(entry.integrity ?? "")
     )
       throw new Error("Unexpected tooling package");
@@ -305,20 +307,75 @@ function toolingOnly(before, after) {
   }
 }
 
+function releaseMetadata({ manifest, lock, release, changelog }) {
+  const { version, ...pkg } = manifest;
+  if (
+    typeof version !== "string" ||
+    !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u.test(version) ||
+    lock.version !== version ||
+    lock.packages?.[""]?.version !== version ||
+    release["."] !== version ||
+    !changelog.startsWith("# Changelog\n\n## [" + version + "](")
+  )
+    throw new Error("Inconsistent release metadata");
+  const pinned = structuredClone(lock);
+  const versions = { ...release };
+  delete pinned.version;
+  delete pinned.packages[""].version;
+  delete versions["."];
+  return { version, rest: { pkg, pinned, versions } };
+}
+
+function releaseOnly(before, after) {
+  try {
+    const previous = releaseMetadata(before);
+    const next = releaseMetadata(after);
+    return previous.version !== next.version && isDeepStrictEqual(previous.rest, next.rest);
+  } catch {
+    return false;
+  }
+}
+
 function ordinaryChange({ oldMode, newMode }) {
   return [oldMode, newMode].every((mode) => mode === "100644" || mode === "000000");
 }
 
-function classifyCandidate(changes, tooling = false) {
+function regularChange(change) {
+  return (
+    ordinaryChange(change) ||
+    [change.oldMode, change.newMode].every((mode) => mode === "100755" || mode === "000000")
+  );
+}
+
+const vendoredTests = new Set([
+  "scripts/update-vendored-skills.mjs",
+  "scripts/update-vendored-skills.test.mjs",
+  "scripts/verify-vendored-skills-branch.mjs",
+  "scripts/verify-vendored-skills-branch.test.mjs",
+  ".github/workflows/gh-skill-drift.yml",
+]);
+
+function classifyCandidate(changes, metadata = "none") {
   const paths = changes.map(({ path }) => path);
   for (const change of changes)
     if (allowedChange(change.path) && !ordinaryChange(change))
       throw new Error("Unsafe vendored snapshot entry: " + change.path);
-  const scope = classify([
-    ...paths.filter((path) => !tooling || !["package.json", "package-lock.json"].includes(path)),
-    ...(changes.every(ordinaryChange) ? [] : ["__unknown__"]),
-  ]);
-  if (tooling) scope.format = true;
+  const remaining = [
+    ...paths.filter((path) => metadata === "none" || !["package.json", "package-lock.json"].includes(path)),
+    ...(changes.every(regularChange) ? [] : ["__unknown__"]),
+  ];
+  const scope = classify(remaining);
+  const testPaths = remaining.filter((path) => classify([path]).tests);
+  let testScope = scope.tests ? "full" : "none";
+  if (testPaths.length && testPaths.every((path) => vendoredTests.has(path))) testScope = "vendored";
+  if (metadata !== "none") scope.format = true;
+  if (metadata === "release") {
+    scope.tests = true;
+    scope.package = true;
+    // The version is also an input to the container's installed seed.
+    scope.container = "smoke";
+    testScope = testScope === "none" ? "release" : "full";
+  }
   const contentOnly = (path) =>
     allowedChange(path) ||
     /^(?:AGENTS|CONTRIBUTING|CONTRIBUTORS|CHANGELOG|README)\.md$/u.test(path) ||
@@ -326,15 +383,18 @@ function classifyCandidate(changes, tooling = false) {
     path === ".oxfmtrc.json";
   return {
     ...scope,
-    snapshot: paths.some(allowedChange),
+    snapshot: paths.some((path) => allowedChange(path) || path === "scripts/update-vendored-skills.mjs"),
+    test_scope: testScope,
     quality: !changes.every((change) => ordinaryChange(change) && contentOnly(change.path)),
   };
 }
 
 function gitChanges(base, candidate) {
-  const raw = execFileSync("git", [
-    "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, candidate, "--",
-  ], { encoding: "utf8" }).split("\0");
+  const raw = execFileSync(
+    "git",
+    ["diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, candidate, "--"],
+    { encoding: "utf8" },
+  ).split("\0");
   if (raw.pop() !== "" || raw.length % 2 !== 0) throw new Error("Invalid Git diff");
   const changes = [];
   for (let index = 0; index < raw.length; index += 2) {
@@ -342,21 +402,33 @@ function gitChanges(base, candidate) {
     if (!match || !raw[index + 1]) throw new Error("Invalid Git diff entry");
     changes.push({ oldMode: match[1], newMode: match[2], path: raw[index + 1] });
   }
+  const changedOrdinary = (path) =>
+    changes.some((change) => change.path === path && ordinaryChange(change));
+  const read = (revision, path) =>
+    execFileSync("git", ["show", revision + ":" + path], { encoding: "utf8" });
   const metadata = (revision) => ({
-    manifest: JSON.parse(execFileSync("git", ["show", revision + ":package.json"], { encoding: "utf8" })),
-    lock: JSON.parse(execFileSync("git", ["show", revision + ":package-lock.json"], { encoding: "utf8" })),
+    manifest: JSON.parse(read(revision, "package.json")),
+    lock: JSON.parse(read(revision, "package-lock.json")),
   });
-  let tooling = false;
-  if (["package.json", "package-lock.json"].every((path) =>
-    changes.some((change) => change.path === path && ordinaryChange(change)),
-  )) {
+  let kind = "none";
+  if (["package.json", "package-lock.json"].every(changedOrdinary)) {
     try {
-      tooling = toolingOnly(metadata(base), metadata(candidate));
+      const before = metadata(base);
+      const after = metadata(candidate);
+      if (toolingOnly(before, after)) kind = "tooling";
+      else if ([".release-please-manifest.json", "CHANGELOG.md"].every(changedOrdinary)) {
+        const release = (revision, value) => ({
+          ...value,
+          release: JSON.parse(read(revision, ".release-please-manifest.json")),
+          changelog: read(revision, "CHANGELOG.md"),
+        });
+        if (releaseOnly(release(base, before), release(candidate, after))) kind = "release";
+      }
     } catch {
       // Unrecognized metadata must retain full validation.
     }
   }
-  return classifyCandidate(changes, tooling);
+  return classifyCandidate(changes, kind);
 }
 
 if (process.argv[2] === "--self-test") {
@@ -472,6 +544,7 @@ if (process.argv[2] === "--self-test") {
       bootstrap: false,
       peer: false,
       snapshot: true,
+      test_scope: "none",
       quality: false,
     });
     assert.throws(() => classifyCandidate([{ ...entry, newMode: "120000" }]), /Unsafe/u);
@@ -718,8 +791,41 @@ if (process.argv[2] === "--self-test") {
   const after = metadata("1.0.1");
   assert.equal(toolingOnly(before, after), true);
   const manifests = [ordinary("package.json"), ordinary("package-lock.json")];
-  assert.equal(classifyCandidate(manifests, true).tests, false);
-  assert.equal(classifyCandidate([...manifests, ordinary("extension/index.ts")], true).tests, true);
+  assert.equal(classifyCandidate(manifests, "tooling").tests, false);
+  assert.equal(
+    classifyCandidate([...manifests, ordinary("extension/index.ts")], "tooling").test_scope,
+    "full",
+  );
+  assert.equal(
+    classifyCandidate([ordinary("scripts/update-vendored-skills.mjs")]).test_scope,
+    "vendored",
+  );
+  assert.equal(
+    classifyCandidate([ordinary("scripts/update-vendored-skills.mjs"), ordinary("extension/index.ts")])
+      .test_scope,
+    "full",
+  );
+  assert.equal(
+    classifyCandidate([{ path: "scripts/container-smoke.sh", oldMode: "100755", newMode: "100755" }])
+      .tests,
+    false,
+  );
+  const release = (version) => ({
+    manifest: { version, name: "pi-herdsman" },
+    lock: { version, packages: { "": { version } } },
+    release: { ".": version },
+    changelog: "# Changelog\n\n## [" + version + "](https://example.invalid)\n",
+  });
+  assert.equal(releaseOnly(release("1.0.0"), release("1.0.1")), true);
+  assert.equal(releaseOnly(release("1.0.0"), { ...release("1.0.1"), release: { ".": "1.0.0" } }), false);
+  assert.equal(releaseOnly(release("1.0.0"), { ...release("1.0.1"), lock: { version: "1.0.1", packages: { "": { version: "1.0.1" }, new: {} } } }), false);
+  assert.equal(classifyCandidate(manifests, "release").test_scope, "release");
+  assert.equal(classifyCandidate(manifests, "release").container, "smoke");
+  assert.equal(classifyCandidate(manifests, "release").peer, false);
+  assert.equal(
+    classifyCandidate([...manifests, ordinary("extension/index.ts")], "release").test_scope,
+    "full",
+  );
   after.manifest.scripts = { build: "changed" };
   assert.equal(toolingOnly(before, after), false);
   delete after.manifest.scripts;
@@ -728,16 +834,9 @@ if (process.argv[2] === "--self-test") {
   process.exit(0);
 }
 
-const scope =
-  process.argv[2] === "--git"
-    ? gitChanges(process.argv[3], process.argv[4])
-    : classifyCandidate(
-        readFileSync(0, "utf8").split("\0").filter(Boolean).map((path) => ({
-          path,
-          oldMode: "unknown",
-          newMode: "unknown",
-        })),
-      );
+if (process.argv[2] !== "--git" || process.argv.length !== 5)
+  throw new Error("Expected --git BASE CANDIDATE");
+const scope = gitChanges(process.argv[3], process.argv[4]);
 
 for (const [name, value] of Object.entries(scope)) {
   console.log(`${name}=${value}`);

@@ -18,6 +18,7 @@ jobs:
       quality: ${{ steps.scope.outputs.quality }}
       snapshot: ${{ steps.scope.outputs.snapshot }}
       tests: ${{ steps.scope.outputs.tests }}
+      test_scope: ${{ steps.scope.outputs.test_scope }}
       package: ${{ steps.scope.outputs.package }}
       container: ${{ steps.scope.outputs.container }}
       smoke: ${{ steps.scope.outputs.smoke }}
@@ -89,10 +90,21 @@ jobs:
           node-version: ${{ needs.scope.outputs.node_version }}
           package-manager-cache: false
       - run: npm ci
-      - if: matrix.shard == ''
-        run: npm run check
-      - if: matrix.shard != ''
-        run: npm run check -- --test-shard=${{ matrix.shard }}
+      - name: Run selected checks
+        shell: bash
+        env:
+          TEST_SCOPE: ${{ needs.scope.outputs.test_scope }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          args=()
+          case "$TEST_SCOPE" in
+            full) ;;
+            vendored|release) args+=("--focus=$TEST_SCOPE") ;;
+            *) echo "Invalid test scope: $TEST_SCOPE" >&2; exit 1 ;;
+          esac
+          if [ -n "$SHARD" ]; then args+=("--test-shard=$SHARD"); fi
+          npm run check -- "${args[@]}"
 
   windows-bootstrap:
     name: Windows bootstrap acceptance

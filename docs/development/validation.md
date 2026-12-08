@@ -263,8 +263,12 @@ Vendored snapshot changes verify Git entry modes, recorded upstream commits,
 licenses, and exact snapshot contents in the scope job without installing npm
 dependencies or selecting unrelated jobs. Isolated Oxfmt/Oxlint updates select
 formatting and static quality only when the complete manifest and lockfile
-comparison confirms the approved development-tool metadata changes; all other
-dependency changes retain broad validation. Published docs
+comparison confirms the approved development-tool metadata changes. Synchronized
+release-version-only changes select the bounded release test group, package audit,
+and container acceptance (the version is part of the installed seed). Other
+dependency changes retain broad validation. Isolated vendored-updater changes use
+the bounded vendored test group on all supported platforms. These focused groups
+are partial validation, not substitutes for the full local check. Published docs
 and skills still require the package audit, including its private-material
 screening; Docker runtime instructions remain container inputs. Non-formatable
 assets skip formatting verification, and installer and release workflow edits select their

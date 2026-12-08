@@ -310,7 +310,27 @@ export async function runTestRunner(args, deadline, label = "tests", stdio = "in
   clearTimeout(timeoutId);
 }
 
+const focusedChecks = {
+  vendored: [
+    "scripts/update-vendored-skills.test.mjs",
+    "scripts/verify-vendored-skills-branch.test.mjs",
+  ],
+  release: [
+    "bin/peer-bridge.test.ts",
+    "docker/pi-herdsman-peer.test.mjs",
+    "extension/compatibility.test.ts",
+    "extension/extension-contract.test.ts",
+    "extension/installer.test.ts",
+    "extension/release-workflow.test.ts",
+  ],
+};
+
 export async function runCheck(args = []) {
+  const focus = args[0]?.startsWith("--focus=") ? args[0].slice("--focus=".length) : undefined;
+  if (focus !== undefined && !Object.hasOwn(focusedChecks, focus))
+    return { ok: false, kind: "usage", diagnostic: "check: unknown focused check group" };
+  const files = focus === undefined ? [] : focusedChecks[focus];
+  if (focus !== undefined) args = args.slice(1);
   if (args.length > 0) {
     const match =
       args.length === 1 && /^--test-shard=([1-9]\d*)\/([1-9]\d*)(?![\s\S])/.exec(args[0]);
@@ -325,7 +345,7 @@ export async function runCheck(args = []) {
     }
   }
   const deadline = Date.now() + CHECK_TIMEOUT_MS;
-  return runTestRunner([...testRunnerArgs, ...args], deadline);
+  return runTestRunner([...testRunnerArgs, ...args, ...files], deadline);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {

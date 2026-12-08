@@ -516,9 +516,13 @@ export async function verifyVendoredSkills({
       const entries = execFileSync("git", ["ls-files", "--stage", "-z", "--", source.destination], {
         cwd: root,
         encoding: "utf8",
-      }).split("\0").filter(Boolean);
+      })
+        .split("\0")
+        .filter(Boolean);
       const required = new Set(
-        ["source.json", "LICENSE", ...actual.files.keys()].map((path) => source.destination + "/" + path),
+        ["source.json", "LICENSE", ...actual.files.keys()].map(
+          (path) => source.destination + "/" + path,
+        ),
       );
       for (const entry of entries) {
         const tab = entry.indexOf("\t");

@@ -576,12 +576,24 @@ test("rejects changes outside the managed snapshots before publication", async (
 test("verifies the recorded upstream snapshots without reconciling or writing", async (t) => {
   const root = fixture();
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const [vendor, commit] of [["github-cli", cliCommit], ["gh-stack", stackCommit]])
+  for (const [vendor, commit] of [
+    ["github-cli", cliCommit],
+    ["gh-stack", stackCommit],
+  ])
     writeFileSync(join(root, "vendor", vendor, "source.json"), JSON.stringify({ commit }));
   const { request, requests } = upstream();
-  await verifyVendoredSkills({ root, request, checkGit: false });
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  git("init", "--quiet");
+  git("add", ".");
+  await verifyVendoredSkills({ root, request });
+  git("update-index", "--chmod=+x", "vendor/github-cli/SKILL.md");
+  await assert.rejects(verifyVendoredSkills({ root, request }), /Unsafe vendored snapshot entry/u);
+  git("update-index", "--chmod=-x", "vendor/github-cli/SKILL.md");
   assert.equal(requests.some((url) => url.includes("/git/ref/")), false);
   assert.equal(requests.some((url) => url.includes("/git/blobs/")), false);
   writeFileSync(join(root, "vendor/github-cli/SKILL.md"), "unexpected contents");
-  await assert.rejects(verifyVendoredSkills({ root, request, checkGit: false }), /does not match upstream blob/u);
+  await assert.rejects(
+    verifyVendoredSkills({ root, request, checkGit: false }),
+    /does not match upstream blob/u,
+  );
 });

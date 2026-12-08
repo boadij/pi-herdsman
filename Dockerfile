@@ -14,7 +14,7 @@ COPY extension ./extension
 COPY bin ./bin
 COPY scripts/build.mjs scripts/node-target.mjs scripts/package-audit.mjs ./scripts/
 COPY docker/bundled-extensions.cjs ./docker/
-COPY README.md CHANGELOG.md LICENSE ./
+COPY README.md CHANGELOG.md LICENSE .gitignore ./
 COPY docs ./docs
 COPY skills ./skills
 
