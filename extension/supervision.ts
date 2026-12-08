@@ -6,6 +6,7 @@ import {
   lstatSync,
   fstatSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   mkdirSync,
   openSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { CoreSessionProof } from "./herdr-core.ts";
 import {
@@ -2304,6 +2305,19 @@ export type ManagerLease = {
   runtime: SupervisionRuntime;
   release: () => void;
 };
+export class ManagerLeasePublicationError extends AggregateError {
+  readonly retryRelease: () => void;
+
+  constructor(publicationError: unknown, releaseError: unknown, retryRelease: () => void) {
+    super(
+      [publicationError, releaseError],
+      `Manager descriptor publication failed and its lease could not be released: ${String(publicationError)}; ${String(releaseError)}`,
+      { cause: publicationError },
+    );
+    this.retryRelease = retryRelease;
+  }
+}
+
 export type ManagerDescriptorStatus = Readonly<{
   descriptor: ManagerDescriptor;
   live: boolean;
@@ -2348,7 +2362,6 @@ export function inspectManagerAuthorityRecord(
 }
 
 const MANAGER_AUTHORITY_SEGMENTS = [
-  ".pi",
   "agent",
   "pi-herdsman",
   "account",
@@ -2356,16 +2369,45 @@ const MANAGER_AUTHORITY_SEGMENTS = [
   "managers",
 ];
 
-function resolveManagerAuthority(create: boolean) {
-  const { home, uid } = managerAccountHome();
-  const directory = join(home, ...MANAGER_AUTHORITY_SEGMENTS);
-  walkManagerAuthority(home, uid, create);
-  return { home, uid, directory };
+function resolveManagerAuthority(create: boolean, account = managerAccountHome()) {
+  const { home, uid } = account;
+  const pi = join(home, ".pi");
+  const stat = inspectManagerAuthorityPath(pi);
+  let piRoot = pi;
+  if (stat?.isSymbolicLink() && process.platform !== "win32") {
+    if (stat.uid !== uid)
+      throw new Error(
+        `Manager Pi root link "${pi}" is owned by UID ${stat.uid}; expected UID ${uid}`,
+      );
+    const raw = readlinkSync(pi);
+    if (raw.split("/").includes(".."))
+      throw new Error(`Unsupported Manager Pi root target traversal: ${pi}`);
+    const target = resolve(home, raw);
+    const rel = relative(home, target);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+      throw new Error(`Manager Pi root must resolve inside the account home: ${pi}`);
+    if (!walkManagerAuthority(home, uid, rel.split(sep), false))
+      throw new Error(`Missing Manager Pi root target: ${target}`);
+    if (realpathSync.native(pi) !== target)
+      throw new Error(`Manager Pi root resolution changed or is unsafe: ${pi}`);
+    piRoot = target;
+  } else if (stat) {
+    assertManagerAuthorityDirectory(pi, stat, uid);
+  } else if (!walkManagerAuthority(home, uid, [".pi"], create)) {
+    return { home, uid, directory: join(pi, ...MANAGER_AUTHORITY_SEGMENTS), exists: false };
+  }
+  const exists = walkManagerAuthority(piRoot, uid, MANAGER_AUTHORITY_SEGMENTS, create);
+  return { home, uid, directory: join(piRoot, ...MANAGER_AUTHORITY_SEGMENTS), exists };
 }
 
-function walkManagerAuthority(home: string, uid: number, create: boolean): boolean {
-  let path = home;
-  for (const segment of MANAGER_AUTHORITY_SEGMENTS) {
+function walkManagerAuthority(
+  base: string,
+  uid: number,
+  segments: readonly string[],
+  create: boolean,
+): boolean {
+  let path = base;
+  for (const segment of segments) {
     path = join(path, segment);
     let stat = inspectManagerAuthorityPath(path);
     if (!stat && !create) return false;
@@ -2394,20 +2436,28 @@ export function managerAuthorityDirectory(create = false): string {
 
 function resolveManagerDescriptor(canonicalRepoKey: string, create: boolean) {
   if (!validCanonicalRepoKey(canonicalRepoKey)) throw new Error("Invalid Manager repository key");
-  const { home, uid, directory } = resolveManagerAuthority(create);
-  return { home, uid, path: managerIdentityPath(directory, canonicalRepoKey) };
+  const authority = resolveManagerAuthority(create);
+  return { authority, path: managerIdentityPath(authority.directory, canonicalRepoKey) };
 }
 
 export function managerDescriptorPath(canonicalRepoKey: string, create = false): string {
   return resolveManagerDescriptor(canonicalRepoKey, create).path;
 }
 
-function managerReleasePathIsSafe(home: string, uid: number): boolean {
-  // Validate the canonical home captured at acquisition without following a redirect.
+function assertCurrentManagerAuthority(captured: ReturnType<typeof resolveManagerAuthority>): void {
+  const { home, uid, directory } = captured;
+  // Validate the canonical home captured at acquisition, not a new account-home lookup.
   const stat = inspectManagerAuthorityPath(home);
-  if (!stat) return false;
+  if (!stat) throw new Error(`Manager authority account home is missing: ${home}`);
   assertManagerAuthorityDirectory(home, stat, uid);
-  return walkManagerAuthority(home, uid, false);
+  if (realpathSync.native(home) !== home)
+    throw new Error(`Manager authority account home resolution changed: ${home}`);
+  const current = resolveManagerAuthority(false, captured);
+  if (current.directory !== directory)
+    throw new Error(
+      `Manager authority directory changed from "${directory}" to "${current.directory}"`,
+    );
+  if (!current.exists) throw new Error(`Manager authority directory is missing: ${directory}`);
 }
 
 export type ManagerRecoveryReference = Readonly<{
@@ -2500,16 +2550,20 @@ const MANAGER_LIFECYCLE_MAX_BYTES = 8192;
 /** Serializes Chief startup decisions, independently of the Manager's lease. */
 export function claimManagerStartupLock(
   canonicalRepoKey: string,
-): ReturnType<typeof acquireProcessLock> {
-  const { path, home, uid } = resolveManagerDescriptor(canonicalRepoKey, true);
+): ReturnType<typeof acquireProcessLock> & { descriptorPath: string; assertCurrent: () => void } {
+  const { path, authority } = resolveManagerDescriptor(canonicalRepoKey, true);
+  const assertCurrent = () => assertCurrentManagerAuthority(authority);
   const lease = acquireProcessLock(`${path}.startup.lock`, {
     name: "Manager startup lock",
     verifyIntegrity: true,
   });
   return {
     claim: lease.claim,
+    descriptorPath: path,
+    assertCurrent,
     release: () => {
-      if (managerReleasePathIsSafe(home, uid)) lease.release();
+      assertCurrent();
+      lease.release();
     },
   };
 }
@@ -3488,7 +3542,7 @@ export function claimManagerLease(
       (!Number.isInteger(identity.createdAt) || identity.createdAt < 0))
   )
     throw new Error("Invalid Manager identity");
-  const { path, home, uid } = resolveManagerDescriptor(identity.canonicalRepoKey, true);
+  const { path, authority } = resolveManagerDescriptor(identity.canonicalRepoKey, true);
   const lease = acquireProcessLock(`${path}.lock`, {
     name: "Manager supervision lease",
     verifyIntegrity: true,
@@ -3509,32 +3563,34 @@ export function claimManagerLease(
     canonicalRepoKey: identity.canonicalRepoKey,
     createdAt: identity.createdAt ?? Date.now(),
   };
+  let released = false;
+  const release = () => {
+    if (released) return;
+    assertCurrentManagerAuthority(authority);
+    try {
+      const current = readManagerDescriptorAtPath(path, runtime, identity.canonicalRepoKey);
+      if (current?.live && sameManagerDescriptor(current.descriptor, descriptor)) {
+        unlinkSync(path);
+        fsyncDirectory(dirname(path));
+      }
+    } catch {
+      /* A replaced or malformed descriptor is not ours to remove. */
+    } finally {
+      lease.release();
+      released = true;
+    }
+  };
   try {
     writeDescriptor(path, descriptor);
-  } catch (error) {
-    if (managerReleasePathIsSafe(home, uid)) lease.release();
-    throw error;
+  } catch (publicationError) {
+    try {
+      release();
+    } catch (releaseError) {
+      throw new ManagerLeasePublicationError(publicationError, releaseError, release);
+    }
+    throw publicationError;
   }
-  let released = false;
-  return {
-    descriptor,
-    runtime,
-    release: () => {
-      if (released || !managerReleasePathIsSafe(home, uid)) return;
-      try {
-        const current = readManagerDescriptorAtPath(path, runtime, identity.canonicalRepoKey);
-        if (current?.live && sameManagerDescriptor(current.descriptor, descriptor)) {
-          unlinkSync(path);
-          fsyncDirectory(dirname(path));
-        }
-      } catch {
-        /* A replaced or malformed descriptor is not ours to remove. */
-      } finally {
-        lease.release();
-        released = true;
-      }
-    },
-  };
+  return { descriptor, runtime, release };
 }
 
 export type ProjectAssignment = Readonly<{

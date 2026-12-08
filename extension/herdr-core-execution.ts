@@ -374,7 +374,9 @@ export async function launchCoreCoordinator(
     signal?: AbortSignal;
     withAuthority<T>(operation: () => T): T;
     beforeDispatch?(): void;
+    assertCurrent?(): void;
     verifyReady?(execution: ReturnType<typeof coreStartupProof>): boolean;
+    afterSettlement?(): void;
   },
 ) {
   if (intent.role !== "manager" && intent.role !== "assigned-lead")
@@ -417,7 +419,16 @@ export async function launchCoreCoordinator(
   ).catch((error: unknown) => {
     if (!(error instanceof TerminalLaunchUnverified)) {
       // launchCore wraps every error after submitting terminal.run.
-      settleCoordinatorStartupRecord(runtime, intent);
+      try {
+        input.assertCurrent?.();
+        settleCoordinatorStartupRecord(runtime, intent);
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [error, cleanupError],
+          `${String(error)}; unused Coordinator startup intent could not be removed: ${String(cleanupError)}`,
+          { cause: error },
+        );
+      }
     }
     throw error;
   });
@@ -452,6 +463,7 @@ type CoreReadyOptions = {
   launchConfiguration?: string;
   withAuthority<T>(operation: () => T): T;
   verifyReady?(execution: ReturnType<typeof coreStartupProof>): boolean;
+  afterSettlement?(): void;
 };
 
 // Readiness only. The caller must hold admission and the role-specific authority
@@ -508,6 +520,7 @@ export async function settleCoreCoordinatorReady(
       return false;
     if (!settleCoordinatorStartupRecord(runtime, claimed))
       throw new Error("Core Coordinator startup changed before settlement");
+    input.afterSettlement?.();
     return true;
   });
 }
