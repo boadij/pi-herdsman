@@ -734,7 +734,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                         : "session-dependent";
                   const contextMode =
                     category === "chief"
-                      ? "Chief forced prompt includes only global user instructions; project context excluded"
+                      ? "Chief prompt includes only global user instructions; project context excluded"
                       : activeRole
                         ? "Current Pi context from getSystemPromptOptions()"
                         : inheritance
@@ -834,9 +834,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                     add("Runtime contributions", "Session-dependent.");
                   } else if (category === "chief") {
                     add(
-                      activeChief
-                        ? "Active Chief forced prompt"
-                        : "Prospective Chief forced prompt",
+                      activeChief ? "Active Chief instructions" : "Prospective Chief instructions",
                       chiefPrompt ?? "",
                       undefined,
                       "text",
