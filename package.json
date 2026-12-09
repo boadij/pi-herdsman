@@ -71,9 +71,9 @@
     "proper-lockfile": "4.1.2"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-tui": "1.9.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "22.20.7",
     "@types/proper-lockfile": "4.1.4",
@@ -103,7 +103,7 @@
   },
   "piHerdsman": {
     "runtime": {
-      "pi": "1.8.0",
+      "pi": "1.9.0",
       "herdr": {
         "version": "0.9.5",
         "sha256": {
