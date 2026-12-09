@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.58.6](https://github.com/boadij/pi-herdsman/compare/v0.58.5...v0.58.6) (2026-12-09)
+
+
+### Fixes
+
+* **chief:** preserve native Codemode tool and skill discovery without exposing project-specific instructions ([115dc9d](https://github.com/boadij/pi-herdsman/commit/115dc9d2ddf2fb65f50edeb356efd42f035e6d39))
+
+
+### Other Changes
+
+* **deps:** update dependency pi-bots to v0.7.0 ([#1323](https://github.com/boadij/pi-herdsman/issues/1323)) ([2ac5945](https://github.com/boadij/pi-herdsman/commit/2ac594583019d72c4aa97deb812c664e8f848a92))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.6 ([#1321](https://github.com/boadij/pi-herdsman/issues/1321)) ([a56c97c](https://github.com/boadij/pi-herdsman/commit/a56c97cdd3e32d185be1f46e28ca70f6d8c5bf0a))
+* **deps:** update node.js to v26.15.0 ([#1324](https://github.com/boadij/pi-herdsman/issues/1324)) ([9e01bd5](https://github.com/boadij/pi-herdsman/commit/9e01bd5b107fffa5aac19ae5abf305a07dffe66e))
+* **deps:** update Pi runtime and SDK to v1.9.0 ([115dc9d](https://github.com/boadij/pi-herdsman/commit/115dc9d2ddf2fb65f50edeb356efd42f035e6d39))
+
 ## [0.58.5](https://github.com/boadij/pi-herdsman/compare/v0.58.4...v0.58.5) (2026-12-08)
 
 
