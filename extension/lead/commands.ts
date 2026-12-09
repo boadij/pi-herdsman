@@ -834,9 +834,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                     add("Runtime contributions", "Session-dependent.");
                   } else if (category === "chief") {
                     add(
-                      activeChief
-                        ? "Active Chief instructions"
-                        : "Prospective Chief instructions",
+                      activeChief ? "Active Chief instructions" : "Prospective Chief instructions",
                       chiefPrompt ?? "",
                       undefined,
                       "text",

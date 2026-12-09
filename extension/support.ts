@@ -7,7 +7,11 @@ import os, { tmpdir } from "node:os";
 import { mock, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { clampThinkingLevel } from "@earendil-works/pi-ai";
+import {
+  clampThinkingLevel,
+  getCurrentSystemMessage,
+  getCurrentSystemPrompt,
+} from "@earendil-works/pi-ai";
 import {
   Theme as PiTheme,
   resolveCliModel,
@@ -636,6 +640,7 @@ mock.module("@earendil-works/pi-tui", {
 mock.module("@earendil-works/pi-ai", {
   namedExports: {
     clampThinkingLevel,
+    getCurrentSystemMessage,
     contentText: (content: string | readonly { type: string; text: string }[], separator = "\n") =>
       typeof content === "string"
         ? content
@@ -1265,6 +1270,23 @@ export function invokeEventHandlers(
     }
     return result;
   };
+}
+
+export async function invokeChiefPrompt(
+  pi: ReturnType<typeof fakePi>,
+  event: unknown,
+  ctx: ExtensionContext,
+): Promise<string> {
+  await invokeEventHandlers(pi, "before_agent_start")(event, ctx);
+  const projection = (await invokeEventHandlers(pi, "context_with_system")(
+    {
+      type: "context_with_system",
+      messages: [{ role: "system", content: "base", timestamp: 1 }],
+    },
+    ctx,
+  )) as { messages?: Parameters<typeof getCurrentSystemPrompt>[0] } | undefined;
+  assert.ok(projection?.messages);
+  return getCurrentSystemPrompt(projection.messages);
 }
 
 export function stopSummary(pi: ReturnType<typeof fakePi>): string {

@@ -2873,12 +2873,10 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   );
   assert.match(renderedStaffResult.text, /✓ sent to workspace\/api/);
   assert.ok(pi.pi.getActiveTools().includes("codemode"));
-  assert.deepEqual(pi.pi.getActiveTools().filter((name) => name !== "codemode"), [
-    "list_staff",
-    "inspect_staff",
-    "read_staff_transcript",
-    "message_staff",
-  ]);
+  assert.deepEqual(
+    pi.pi.getActiveTools().filter((name) => name !== "codemode"),
+    ["list_staff", "inspect_staff", "read_staff_transcript", "message_staff"],
+  );
   const snapshotsBeforePreparation = pi.calls.filter(isApiSnapshot).length;
   const globalInstructionPath = join(PI_AGENT_ROOT, "global-instructions.md");
   const earlySections = { codemode: "STALE PROJECT SKILL CATALOG" };
