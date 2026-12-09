@@ -2002,7 +2002,7 @@ test("Coordinator Details show current prompt inputs in composition order", asyn
   assert.match(lines, /active-session inputs/u);
 });
 
-test("Chief Details use the forced prompt producer with global-only context", async () => {
+test("Chief Details use the prompt producer with global-only context", async () => {
   const { chiefGlobalInstructions, chiefSystemPrompt } = await import("../chief-prompt.ts");
   const choices = ["roles", "chief:chief", "details", undefined, undefined];
   let displayed: string[] | undefined;
@@ -2076,7 +2076,7 @@ test("Chief Details use the forced prompt producer with global-only context", as
   } as any);
 
   const details = displayed!.join("\n");
-  assert.match(details, /Prospective Chief forced prompt/u);
+  assert.match(details, /Prospective Chief instructions/u);
   assert.match(details, /Global user instruction sentinel/u);
   assert.doesNotMatch(details, /Project context sentinel/u);
   assert.match(details, /project context excluded/u);

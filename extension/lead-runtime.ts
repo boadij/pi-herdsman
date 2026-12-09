@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { projectChiefSystemPrompt } from "./chief-prompt.ts";
 import { readGitWorktreeInventory } from "./git-worktree.ts";
 import type { ShutdownIssue } from "./lead/shutdown.ts";
 import {
@@ -4998,8 +4999,19 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   // Pi can schedule cache replay even for a run whose provider request is aborted.
   let abortedRoleChangeRun = false;
+  let chiefPrompt: { sessionId: string; content?: string } | undefined;
   pi.on("cache_warming_decision", () => (abortedRoleChangeRun ? { action: "stop" } : undefined));
-  pi.on("before_agent_start", (event: any, ctx: ExtensionContext) => {
+  pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
+    chiefPrompt = undefined;
+    if (options.agentEventOptions.isCurrentChief(ctx)) {
+      chiefPrompt = { sessionId: ctx.sessionManager.getSessionId() };
+      // An earlier Codemode hook may have captured the previous role's tools or skills.
+      // Let the native hook contribute a fresh section if it runs after Herdsman.
+      if (event.systemPromptOptions) {
+        delete event.systemPromptOptions.forceSystemPrompt;
+        if (event.systemPromptOptions.sections) delete event.systemPromptOptions.sections.codemode;
+      }
+    }
     // Pi input may already be past its input hooks, or a custom turn may have
     // been deferred by Pi. Abort before the provider observes intermediate tools.
     abortedRoleChangeRun =
@@ -5014,11 +5026,40 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     }
     if (!isQuarantinedSession(ctx)) {
       controller.refreshDelegateSchema();
-      return agentEvents.beforeAgentStart(event, ctx);
+      const prepared = chiefPrompt;
+      const result = await agentEvents.beforeAgentStart(event, ctx);
+      if (prepared) {
+        prepared.content = result?.systemPrompt;
+        return;
+      }
+      return result;
     }
     pi.setActiveTools([]);
     event.systemPrompt = `${event.systemPrompt}\n\nThis session belongs to a managed Agent restored without its authorized launch context. Execution is disabled. Return to its original Lead and use Herdsman's recovery controls to reconcile the assignment.`;
     return event;
+  });
+  pi.on("context_with_system", (event, ctx) => {
+    const prepared = chiefPrompt;
+    if (!prepared && !options.agentEventOptions.isCurrentChief(ctx)) return;
+    const content =
+      prepared &&
+      prepared.sessionId === ctx.sessionManager.getSessionId() &&
+      !abortedRoleChangeRun &&
+      !leadRuntime.roleSuspended &&
+      options.agentEventOptions.isCurrentChief(ctx)
+        ? prepared.content
+        : undefined;
+    if (!content) {
+      abortedRoleChangeRun = true;
+      ctx.abort();
+    }
+    return {
+      messages: projectChiefSystemPrompt(
+        event.messages,
+        content,
+        pi.getActiveTools().includes("codemode"),
+      ),
+    };
   });
   pi.on("agent_start", (_event: unknown, ctx: ExtensionContext) =>
     isQuarantinedSession(ctx) ? undefined : agentEvents.agentStart(ctx),
@@ -5029,6 +5070,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       herdRunRuntime!.beforeSettle(event);
   });
   pi.on("agent_settled", async (event: { aborted: boolean }, ctx: ExtensionContext) => {
+    chiefPrompt = undefined;
     if (isQuarantinedSession(ctx)) return;
     await roleTransitions.persistPendingManagerRecovery(ctx);
     const result = agentEvents.agentSettled(ctx, event.aborted);
@@ -5402,6 +5444,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   pi.on("session_shutdown", (_event: unknown, ctx: ExtensionContext) => {
     roleTransitions.invalidateNavigation();
     abortedRoleChangeRun = false;
+    chiefPrompt = undefined;
     startupGeneration++;
     pendingCoordinatorStartup = undefined;
     inheritedProjection = undefined;

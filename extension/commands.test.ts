@@ -579,6 +579,7 @@ import support, {
   fakeChiefPi,
   fakeContext,
   fakePi,
+  invokeChiefPrompt,
   invokeEventHandlers,
   fakeAgentContext,
   herdrAlias,
@@ -10558,18 +10559,13 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
         systemPromptOptions: { contextFiles: [] },
       };
       try {
-        chiefPrompt = await invokeEventHandlers(chief, "before_agent_start")(
-          chiefPromptEvent,
-          chiefCtx,
-        );
+        chiefPrompt = await invokeChiefPrompt(chief, chiefPromptEvent, chiefCtx);
       } finally {
         sessionManager.open = originalOpen;
       }
       assert.equal(openCalls, 0);
-      assert.ok(isRecord(chiefPrompt));
-      assert.ok(typeof chiefPrompt.systemPrompt === "string");
       assert.match(
-        chiefPrompt.systemPrompt,
+        chiefPrompt,
         /When eligible same-role direct reports need technical coordination,[\s\S]*communicate directly rather than relaying their messages/,
       );
       const contextMessage = chief.sentMessageCalls
@@ -14173,13 +14169,11 @@ test("Chief profile drives the turn-start tools, prompt, and tool-call guard", a
       systemPrompt: "base",
       systemPromptOptions: { contextFiles: [] },
     };
-    const prompt = await invokeEventHandlers(pi, "before_agent_start")(event, ctx);
-    assert.ok(isRecord(prompt));
-    assert.ok(typeof prompt.systemPrompt === "string");
-    assert.match(prompt.systemPrompt, /verified workspace-neutral Chief/);
-    assert.match(prompt.systemPrompt, /Each unresolved unit of work has one executor/);
-    assert.match(prompt.systemPrompt, /A proven lost Agent remains unresolved/);
-    assert.match(prompt.systemPrompt, /Configured chief body/);
+    const prompt = await invokeChiefPrompt(pi, event, ctx);
+    assert.match(prompt, /verified workspace-neutral Chief/);
+    assert.match(prompt, /Each unresolved unit of work has one executor/);
+    assert.match(prompt, /A proven lost Agent remains unresolved/);
+    assert.match(prompt, /Configured chief body/);
     assert.ok(pi.pi.getActiveTools().includes("read"));
     assert.ok(pi.pi.getActiveTools().includes("list_staff"));
     for (const name of ["list_agents", "reply_agent", "stop_agent"])
@@ -14214,10 +14208,8 @@ test("Chief profile drives the turn-start tools, prompt, and tool-call guard", a
     await pi.commandOptions.get("chief-refresh").handler("", ctx);
     assert.ok(notices.length > 0);
     assert.deepEqual(pi.pi.getActiveTools(), previousTools);
-    const afterInvalid = await invokeEventHandlers(pi, "before_agent_start")(event, ctx);
-    assert.ok(isRecord(afterInvalid));
-    assert.ok(typeof afterInvalid.systemPrompt === "string");
-    assert.match(afterInvalid.systemPrompt, /Configured chief body/);
+    const afterInvalid = await invokeChiefPrompt(pi, event, ctx);
+    assert.match(afterInvalid, /Configured chief body/);
 
     writeFileSync(overridePath, "---\nname: chief\ntools: []\n---\nChanged chief body");
     let releaseIdle!: () => void;
@@ -17307,10 +17299,12 @@ for (const headless of [false, true]) {
       assert.equal(ticks.size, headless ? 0 : 1);
       const before = harness.pi.calls.filter(isApiSnapshot).length;
       if (headless) {
-        const preflight = invokeEventHandlers(harness.pi, "before_agent_start");
-        const result = await preflight({ systemPrompt: "base" }, harness.context);
-        assert.ok(isRecord(result) && typeof result.systemPrompt === "string");
-        assert.match(result.systemPrompt, /Current environment/u);
+        const result = await invokeChiefPrompt(
+          harness.pi,
+          { systemPrompt: "base" },
+          harness.context,
+        );
+        assert.match(result, /Current environment/u);
         assert.ok(harness.pi.calls.filter(isApiSnapshot).length > before);
         assert.equal(ticks.size, 0);
       } else {

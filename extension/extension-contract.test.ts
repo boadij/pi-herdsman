@@ -8,12 +8,20 @@ import { test } from "node:test";
 import { createServer, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import packageMetadata from "../package.json" with { type: "json" };
-import { validateToolArguments, type Api, type Model } from "@earendil-works/pi-ai";
+import {
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  validateToolArguments,
+  type Api,
+  type Model,
+} from "@earendil-works/pi-ai";
 import {
   buildSessionProjection,
   convertToLlm,
   type BeforeAgentStartEventResult,
   type BeforeAgentStartEvent,
+  type ContextEventResult,
+  type ContextWithSystemEvent,
   type ExtensionContext,
   type ToolCallEventResult,
   type NormalizedBuildSystemPromptOptions,
@@ -321,7 +329,17 @@ async function invokeBeforeAgentStart(
     if (proposal !== undefined) result = proposal;
   }
   assertBeforeAgentStartResult(result);
-  return result;
+  const project = pi.events.get("context_with_system")?.[0];
+  const projection = (await project?.(
+    {
+      type: "context_with_system",
+      messages: [{ role: "system", content: "base", timestamp: 1 }],
+    },
+    context,
+  )) as ContextEventResult | undefined;
+  return projection?.messages
+    ? { ...result, systemPrompt: getCurrentSystemPrompt(projection.messages) }
+    : result;
 }
 
 async function assertLiveDelegateSchema(
@@ -2748,7 +2766,7 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   const pi = fakePi({
     entries,
     activeTools: REGISTERED_ROLE_TOOLS.map(({ name }) => name),
-    allTools: REGISTERED_ROLE_TOOLS,
+    allTools: [...REGISTERED_ROLE_TOOLS, { name: "codemode" }],
   });
   const activeIntervals = new Map<object, number>();
   t.mock.method(globalThis, "setInterval", (_callback: TimerHandler, delay: number) => {
@@ -2856,18 +2874,19 @@ test("active chief describes authoritative remote ask projection", async (t) => 
     { args: { target: "lead:0123456789" } },
   );
   assert.match(renderedStaffResult.text, /✓ sent to workspace\/api/);
-  assert.deepEqual(pi.pi.getActiveTools(), [
-    "list_staff",
-    "inspect_staff",
-    "read_staff_transcript",
-    "message_staff",
-  ]);
+  assert.ok(pi.pi.getActiveTools().includes("codemode"));
+  assert.deepEqual(
+    pi.pi.getActiveTools().filter((name) => name !== "codemode"),
+    ["list_staff", "inspect_staff", "read_staff_transcript", "message_staff"],
+  );
   const snapshotsBeforePreparation = pi.calls.filter(isApiSnapshot).length;
   const globalInstructionPath = join(PI_AGENT_ROOT, "global-instructions.md");
+  const earlySections = { codemode: "STALE PROJECT SKILL CATALOG" };
   const beforeStart = await invokeBeforeAgentStart(
     pi,
     {
       systemPromptOptions: {
+        sections: earlySections,
         contextFiles: [
           {
             path: globalInstructionPath,
@@ -2909,6 +2928,54 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   assert.match(String(chiefPrompt), /Custom Chief strategy/);
   assert.match(String(chiefPrompt), /GLOBAL CHIEF INSTRUCTION SENTINEL/);
   assert.doesNotMatch(String(chiefPrompt), /PROJECT CHIEF CONTEXT MUST BE EXCLUDED/);
+  assert.equal(earlySections.codemode, undefined);
+  const history = { role: "user" as const, content: "Keep conversation", timestamp: 2 };
+  const nativeRequest = {
+    type: "context_with_system",
+    messages: [
+      {
+        role: "system",
+        content: "PREVIOUS LEAD PROMPT",
+        sections: { codemode: "STALE PROJECT SKILL CATALOG" },
+        toolsAdded: [{ name: "read", description: "Read", parameters: {} }],
+        timestamp: 1,
+      },
+      history,
+      {
+        role: "system",
+        content: "",
+        sections: { codemode: "<codemode>list_staff</codemode>", cwd: "PROJECT DIRECTORY" },
+        toolsAdded: [{ name: "codemode", description: "Code Mode", parameters: {} }],
+        toolsRemoved: [{ name: "read" }],
+        timestamp: 3,
+      },
+    ],
+  } satisfies ContextWithSystemEvent;
+  const project = pi.events.get("context_with_system")![0];
+  const projected = (await project(nativeRequest, context)) as ContextEventResult;
+  assert.ok(projected.messages);
+  const effective = getCurrentSystemPrompt(projected.messages);
+  assert.match(effective, /verified workspace-neutral Chief/);
+  assert.match(effective, /<codemode>list_staff<\/codemode>/);
+  assert.doesNotMatch(effective, /PREVIOUS LEAD PROMPT|STALE PROJECT SKILL CATALOG/);
+  assert.doesNotMatch(effective, /PROJECT DIRECTORY/);
+  const toolNames = getCurrentTools(projected.messages).map(({ name }) => name);
+  assert.deepEqual(toolNames, ["codemode"]);
+  assert.deepEqual(projected.messages.slice(1), [history]);
+  let aborted = false;
+  const staleContext = {
+    ...context,
+    sessionManager: { ...context.sessionManager, getSessionId: () => randomUUID() },
+    abort: () => {
+      aborted = true;
+    },
+  };
+  const rejected = (await project(nativeRequest, staleContext)) as ContextEventResult;
+  assert.equal(aborted, true);
+  assert.ok(rejected.messages);
+  assert.deepEqual(getCurrentTools(rejected.messages), []);
+  const rejectedPrompt = getCurrentSystemPrompt(rejected.messages);
+  assert.doesNotMatch(rejectedPrompt, /PREVIOUS LEAD PROMPT|list_staff/);
   const contractIndex = String(chiefPrompt).indexOf("## Chief role");
   const bodyIndex = String(chiefPrompt).indexOf("Custom Chief strategy");
   const globalIndex = String(chiefPrompt).indexOf("GLOBAL CHIEF INSTRUCTION SENTINEL");
@@ -3594,7 +3661,7 @@ test("chief activation reports unresolved mailbox state instead of owned work", 
         contextFiles: [],
       },
     };
-    await invokeBeforeAgentStart(pi, restoredEvent, context);
+    assert.equal(await invokeBeforeAgentStart(pi, restoredEvent, context), undefined);
     const restored = restoredEvent.systemPromptOptions.sections.pi_herdsman_role;
     assert.match(restored, /You are an ordinary Lead/);
     assert.match(restored, /Own architecture/);
