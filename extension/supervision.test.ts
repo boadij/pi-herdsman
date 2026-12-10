@@ -4741,6 +4741,115 @@ test("global assignment authority finds cross-socket matches and serializes the 
   assert.equal(globalProjectAssignmentSnapshot().get(assignmentId), undefined);
 });
 
+test("fresh assignment publication protects physical checkouts across runtimes", async (t) => {
+  for (const [first, second, incomplete] of [
+    ["core", "herdr", false],
+    ["herdr", "core", false],
+    ["core", "herdr", true],
+  ] as const) {
+    const name = incomplete ? "incomplete foreign inventory" : `${first} → ${second}`;
+    await t.test(name, async (t) => {
+      const directory = mkdtempSync(join(tmpdir(), "assignment-checkouts-"));
+      process.env.PI_CODING_AGENT_DIR = join(directory, "profile");
+      t.after(() => {
+        process.env.PI_CODING_AGENT_DIR = PI_AGENT_ROOT;
+        rmSync(directory, { recursive: true, force: true });
+      });
+      const endpoint = join(directory, "sock");
+      const runtimes = {
+        core: supervisionRuntime({ backend: "core", endpoint, serverId: "a".repeat(32) }),
+        herdr: supervisionRuntime({ backend: "herdr", socket: endpoint }),
+      };
+      assert.notEqual(runtimes.core.root, runtimes.herdr.root);
+      const git = (cwd: string, ...args: string[]) => {
+        const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      git(directory, "init", "--quiet");
+      git(
+        directory,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "initial",
+      );
+      const repoKey = realFs.realpathSync.native(join(directory, ".git"));
+      const assignment = (branch: string) => {
+        const checkoutPath = join(dirname(repoKey), branch);
+        git(directory, "worktree", "add", "--quiet", "-b", branch, checkoutPath);
+        return { version: 2 as const, id: id(), repoKey, branch, checkoutPath, text: "task" };
+      };
+      const incumbent = assignment("original");
+      const unrelated = assignment("independent");
+      await writeProjectAssignmentAfter(runtimes[first], undefined, incumbent);
+      await writeProjectAssignmentAfter(runtimes[second], undefined, unrelated);
+      assert.deepEqual(
+        readProjectAssignment(runtimes[second], repoKey, unrelated.branch),
+        unrelated,
+      );
+      await assert.rejects(
+        writeProjectAssignmentAfter(runtimes[first], undefined, { ...incumbent, id: id() }),
+        /resume it with resume_work/,
+      );
+
+      const incumbentPath = projectAssignmentPath(runtimes[first], repoKey, incumbent.branch);
+      const unrelatedPath = projectAssignmentPath(runtimes[second], repoKey, unrelated.branch);
+      const incumbentBytes = readFileSync(incumbentPath);
+      const unrelatedBytes = readFileSync(unrelatedPath);
+      if (incomplete) {
+        const unclaimed = assignment("unclaimed");
+        const broken = projectAssignmentPath(runtimes[first], repoKey, unclaimed.branch);
+        writeProjectAssignment(runtimes[first], { ...unclaimed, checkoutPath: undefined });
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed),
+          /Project assignment directory is unavailable/,
+        );
+        writeFileSync(broken, "{broken", "utf8");
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed),
+          /Unable to read project assignment/,
+        );
+        assert.equal(readFileSync(broken, "utf8"), "{broken");
+        assert.equal(readProjectAssignment(runtimes[second], repoKey, unclaimed.branch), undefined);
+      } else {
+        const alias = join(dirname(repoKey), "alias");
+        symlinkSync(
+          incumbent.checkoutPath,
+          alias,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        git(incumbent.checkoutPath, "branch", "-m", "renamed");
+        const repoAlias = join(dirname(repoKey), "git-alias");
+        symlinkSync(repoKey, repoAlias, process.platform === "win32" ? "junction" : "dir");
+        const challenger = {
+          ...incumbent,
+          id: id(),
+          repoKey: repoAlias,
+          branch: "renamed",
+          checkoutPath: alias,
+        };
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, challenger),
+          /Checkout is already claimed by managed assignment original/,
+        );
+        assert.equal(
+          readProjectAssignment(runtimes[second], repoAlias, challenger.branch),
+          undefined,
+        );
+      }
+      assert.deepEqual(readFileSync(incumbentPath), incumbentBytes);
+      assert.deepEqual(readFileSync(unrelatedPath), unrelatedBytes);
+    });
+  }
+});
+
 test("final assignment publication serializes replacement and rejects prior invalidation", () => {
   const runtime = supervisionRuntime(socket());
   const evidence = () => ({
@@ -5917,33 +6026,6 @@ test("global authority wait handles release, cancellation, and timeout without r
   } finally {
     holder.release();
   }
-});
-
-test("assignment compare-and-write creates only when the target is absent", async () => {
-  const runtime = supervisionRuntime(socket());
-  const assignment = {
-    version: 2 as const,
-    id: id(),
-    repoKey: "create-only",
-    branch: "feature",
-    text: "task",
-  };
-  await writeProjectAssignmentAfter(runtime, undefined, assignment);
-  assert.deepEqual(
-    readProjectAssignment(runtime, assignment.repoKey, assignment.branch),
-    assignment,
-  );
-  await assert.rejects(
-    writeProjectAssignmentAfter(runtime, undefined, {
-      ...assignment,
-      id: id(),
-    }),
-    /resume it with resume_work/,
-  );
-  assert.deepEqual(
-    readProjectAssignment(runtime, assignment.repoKey, assignment.branch),
-    assignment,
-  );
 });
 
 test("pending retirements preserve exact generations and reject conflicting storage", () => {
