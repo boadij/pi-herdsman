@@ -813,7 +813,7 @@ export const WORK_CONTINUATION_GUIDANCE =
   "delivery mechanism exists. If no permitted execution or continuation path " +
   "exists, report the specific blocker without claiming completion.";
 
-export const SHARED_AGENT_INSTRUCTIONS = `${AUTHORITY_GUIDANCE}
+const sharedAgentInstructions = (ownerInteraction: boolean) => `${AUTHORITY_GUIDANCE}
 
 Work only on the assigned objective and preserve its stated scope, constraints,
 authority, and acceptance criteria.
@@ -838,7 +838,9 @@ do not select evidence unless the owner needs it.
 Do not silently broaden scope or make an unapproved scope, architecture,
 security, protocol, repository-boundary, product, or operational decision.
 
-Use notify_owner only for material information your direct owner needs before
+${
+  ownerInteraction
+    ? `Use notify_owner only for material information your direct owner needs before
 the normal final handoff, or for an explicitly requested meaningful
 checkpoint. Do not send routine progress, duplicate an imminent final result,
 or notify merely to show activity.
@@ -861,7 +863,9 @@ budgets. Call await_owner alone as the final tool call of the turn. Wait for the
 direct owner's reply only after the tool confirms the question was sent; if
 rejected, address the error or report a non-empty blocker. Keep at most one
 question outstanding. Do not guess the answer. The reply resumes the same
-assignment.
+assignment.`
+    : "Owner messaging is unavailable; report blockers in your normal response."
+}
 
 Treat inactivity as advisory, not proof of a hang. Preserve exact identity and
 cleanup evidence on failure. Do not blindly retry destructive cleanup or
@@ -870,6 +874,7 @@ silently take over delegated work.
 Return a concise actionable handoff covering what you inspected or changed,
 validation performed, material findings or decisions, unresolved risks or
 blockers, remaining work, and reusable paths or artifacts.`;
+export const SHARED_AGENT_INSTRUCTIONS = sharedAgentInstructions(true);
 const INTERRUPT_RECOVERY_GRACE_MS = 60_000;
 const GENERAL_INACTIVITY_MS = 600_000;
 const HANDOFF_ATTENTION_AFTER_MS = 600_000;
@@ -1123,24 +1128,27 @@ const AGENT_UNRESOLVED_NAVIGATION_GUIDANCE =
   "wait solely for those Agent results.";
 const SAME_STALE_EPISODE_GUIDANCE =
   "If the stale episode is unchanged, do not assume queued steering took effect or queue another steer just because the reminder recurred. Wait if existing evidence supports legitimate long-running work; consider an authorized interrupt only if evidence warrants abandoning the current operation.";
+const AGENT_STATUS_SAFETY_GUIDANCE =
+  "A proven lost Agent remains unresolved; physical disappearance is not completion. A physically unknown Agent remains fail-closed: do not control, close, replace, or infer completion of that generation. Unknown Agent identity does not by itself prove a currently active competing writer. For a concrete recovery decision, use available current evidence and at most one bounded diagnostic read when necessary; distinguish historical Agent identity from current execution and delegated scope. Continue necessary independent work that remains authorized and has no unresolved execution conflict. Do not take over the Agent's unresolved assignment. Do not take over or replace unresolved delegated work until the current generation is resolved or explicitly closed. If evidence is insufficient to exclude competing execution, preserve the affected scope and identify the specific missing evidence or external action. Do not repeat the same identity investigation without new evidence.";
 export const AGENT_UNRESOLVED_GUIDANCE =
   "Use list_agents when fresh Agent state or ownership is materially needed for a control or recovery decision, or to refresh the definition roster; do not use it for progress polling. " +
   "Follow current available_tools and revalidation: steer_agent queues a cooperative correction for Pi to deliver after the current assistant turn and its tool calls reach a steering boundary; it does not preempt the current operation. interrupt_agent requests cancellation and replacement; acknowledgement is not proof of settlement or continuation. " +
   "Use reply_agent only to answer that Agent's exact pending await_owner question. stop_agent abandons an eligible Agent generation and its unfinished assignment. inspect_agent provides bounded live terminal/process evidence; read_agent_transcript provides bounded persisted conversation/tool evidence. " +
   `${AGENT_UNRESOLVED_NAVIGATION_GUIDANCE} ` +
   "Stale health attention is advisory, not proof of stalled execution. Inspect explicitly if diagnosis would change your decision; do not repeat reads solely because a reminder recurs. " +
-  `${SAME_STALE_EPISODE_GUIDANCE} ` +
-  "A proven lost Agent remains unresolved; physical disappearance is not completion. A physically unknown Agent remains fail-closed: do not control, close, replace, or infer completion of that generation. Unknown Agent identity does not by itself prove a currently active competing writer. For a concrete recovery decision, use available current evidence and at most one bounded diagnostic read when necessary; distinguish historical Agent identity from current execution and delegated scope. Continue necessary independent work that remains authorized and has no unresolved execution conflict. Do not take over the Agent's unresolved assignment. Do not take over or replace unresolved delegated work until the current generation is resolved or explicitly closed. If evidence is insufficient to exclude competing execution, preserve the affected scope and identify the specific missing evidence or external action. Do not repeat the same identity investigation without new evidence.";
+  `${SAME_STALE_EPISODE_GUIDANCE} ${AGENT_STATUS_SAFETY_GUIDANCE}`;
 export const AGENT_DELEGATION_GUIDANCE =
   "Delegate bounded execution work when an Agent can reasonably own it and delegation is useful. " +
   "Keep work local when it is trivial, inseparable from work you must own, " +
   "otherwise unsuitable for an Agent, or delegation would add more coordination than value.";
-export const AGENT_HANDOFF_GUIDANCE =
-  "When delegating a bounded task, prefer resume_agent if a known exact historical " +
-  "managed-Agent Pi session carries substantial context relevant to that task " +
-  "and remains eligible; otherwise use delegate_agent to start fresh from a definition. " +
-  "When a result ref is shown, prefer it to the exact session UUID or path. " +
-  "Retired sessions cannot be continued while context retirement is enabled. " +
+const agentHandoffGuidance = (canResume: boolean) =>
+  (canResume
+    ? "When delegating a bounded task, prefer resume_agent if a known exact historical " +
+      "managed-Agent Pi session carries substantial context relevant to that task " +
+      "and remains eligible; otherwise use delegate_agent to start fresh from a definition. " +
+      "When a result ref is shown, prefer it to the exact session UUID or path. " +
+      "Retired sessions cannot be continued while context retirement is enabled. "
+    : "Use delegate_agent to start a fresh Agent from a definition. ") +
   "If further work is needed, delegate a fresh Agent with the prior handoff " +
   "and relevant files. Each live Agent generation exists for one " +
   "assignment; after its terminal result is delivered, Herdsman cleans up that " +
@@ -1185,7 +1193,7 @@ omit unrelated evidence and evidence already inherited as the same required vers
 but explicitly forward changed versions. Summaries do not transfer evidence.
 The lead retains architecture, approved scope, acceptance, and final-decision
 authority. Delegate only to definitions listed in your effective agents field.
-await_owner follows its normal eligibility rules when you have no unresolved
+When available, await_owner follows its normal eligibility rules when you have no unresolved
 direct-agent work. If unresolved direct-agent work exists, every such agent
 must itself be validly waiting on an owner answer; ordinary active or
 pending-result agent work still blocks escalation.`;
@@ -9088,7 +9096,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           try {
             promptPaths = writePrivatePromptSnapshots([
               ...(preparedDefinition.body ? [preparedDefinition.body] : []),
-              SHARED_AGENT_INSTRUCTIONS,
+              freshOwner ? sharedAgentInstructions(false) : SHARED_AGENT_INSTRUCTIONS,
             ]);
           } catch (error) {
             promptWriteFailed = true;
@@ -9165,6 +9173,12 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               });
               open = false;
               if (registrationError) throw registrationError;
+              if (freshOwner && (registrations.size || reservedChildSessionId))
+                fail(
+                  "invalid_request",
+                  "Core does not support external bootstrap participants",
+                  p.action,
+                );
               for (const [id, prepare] of registrations) {
                 const result = await prepare();
                 if (result !== undefined) {
@@ -9187,12 +9201,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               open = false;
               preparing = false;
             }
-            if (freshOwner && (participants.length || reservedChildSessionId))
-              fail(
-                "invalid_request",
-                "Core does not support external bootstrap participants",
-                p.action,
-              );
             if (participants.length)
               writeAgentBootstrap(mailbox, {
                 version: 5,
@@ -10217,7 +10225,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 ),
               }
             : {}),
-          ...(controllerScope.kind === "managed-agent"
+          ...(!options.freshTerminal && controllerScope.kind === "managed-agent"
             ? {
                 retain: Type.Optional(
                   Type.Boolean({
@@ -10267,8 +10275,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       promptGuidelines: [
         ...(controllerScope.kind === "managed-agent" ? [AGENT_DELEGATION_GUIDANCE] : []),
         AGENT_EXECUTION_OWNERSHIP_GUIDANCE,
-        AGENT_HANDOFF_GUIDANCE,
-        AGENT_UNRESOLVED_GUIDANCE,
+        agentHandoffGuidance(!options.freshTerminal),
+        options.freshTerminal
+          ? `Use list_agents for material status or definition discovery, not polling. ${AGENT_UNRESOLVED_NAVIGATION_GUIDANCE} ${AGENT_STATUS_SAFETY_GUIDANCE}`
+          : AGENT_UNRESOLVED_GUIDANCE,
       ],
       description:
         "List current owned Agent state and refresh the Agent-definition roster. When Agent model overrides are enabled, agent_models shows current choices. Do not use for progress polling.",

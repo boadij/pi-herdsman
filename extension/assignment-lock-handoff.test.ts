@@ -354,6 +354,10 @@ test("fresh Core Chief prepares its first roster without relaxing project tools"
   });
   await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
   await lead.commandOptions.get("chief").handler("", ctx);
+  const notices: string[] = [];
+  ctx.ui.notify = (message) => notices.push(message);
+  await lead.commandOptions.get("chief").handler("", ctx);
+  assert.deepEqual(notices, ["Chief mode is already active."]);
   for (const handler of lead.events.get("before_agent_start")!) await handler({}, ctx);
   const sent = lead.sent.find(
     (message: any) => message.customType === "pi-herdsman-supervision-context",
@@ -366,6 +370,18 @@ test("fresh Core Chief prepares its first roster without relaxing project tools"
       .execute("start", { role: "manager", checkout: ctx.cwd }, undefined, undefined, ctx),
     { code: "ENOENT" },
   );
+  const menus: string[][] = [];
+  ctx.ui.select = async (_title, items) => {
+    menus.push(items.map((item) => item.split("  ")[0]));
+    return menus.length === 1
+      ? items.find((item) => item.startsWith("Chief coordination"))
+      : undefined;
+  };
+  await lead.commandOptions.get("herdsman").handler("", { ...ctx, mode: "rpc" });
+  assert.deepEqual(menus.slice(0, 2), [
+    ["Coordinator profiles", "Manager", "Chief coordination"],
+    ["Leave Chief mode"],
+  ]);
 });
 
 test("ordinary Core admission refuses saved supervision or an exact assigned session", async (t) => {
@@ -559,6 +575,12 @@ test("Core managed admission verifies again before publishing the ready proof", 
         assert.deepEqual(outcome.execution, realCore.coreStartupProof(binding));
         assert.deepEqual((outcome.execution as { server: unknown }).server, binding.server);
         assert.equal(realMailbox.readAgentState(mailbox)?.piSessionId, binding.session.id);
+        const tools = new Map(pi.tools.map((tool) => [tool.name, tool]));
+        for (const name of ["await_owner", "notify_owner", "resume_agent"])
+          assert.equal(tools.has(name), false, name);
+        const schema = tools.get("delegate_agent")!.parameters.properties;
+        for (const name of ["retain", "model", "thinking"])
+          assert.equal(schema[name], undefined, name);
       } else {
         if (scenario === "stale Manager readiness") {
           assert.match(String(ownerRefusal), /Exact Core Manager ownership is unavailable/);
@@ -799,18 +821,29 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
     if (screens.length === 1) {
       assert.deepEqual(
         items.map((item) => item.split("  ")[0]),
-        ["Lead mode", "Agents & definitions", "Manager", "Settings", "Usage & costs"],
+        [
+          "Lead mode",
+          "Agents & definitions",
+          "Manager",
+          "Chief coordination",
+          "Settings",
+          "Usage & costs",
+        ],
       );
       assert.equal(
-        items.some((item) =>
-          /chief|placement|recovery|stop|remove|termination|destructive/i.test(item),
-        ),
+        items.some((item) => /placement|recovery|stop|remove|termination|destructive/i.test(item)),
         false,
       );
       return "Settings";
     }
     if (screens.length === 2) {
-      assert.deepEqual(items, ["Sessions & agents", "Interface", "Delegation options"]);
+      assert.deepEqual(items, [
+        "Sessions & agents",
+        "Manager",
+        "Chief",
+        "Interface",
+        "Delegation options",
+      ]);
       return "Delegation options";
     }
     if (screens.length === 3) {
@@ -826,19 +859,32 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
   await lead.commandOptions.get("herdsman").handler("", ctx);
   assert.deepEqual(screens.slice(1, 4), ["Settings", "Delegation options", "Agent nesting limit"]);
   assert.equal(readConfig().maxAgentDepth, 4);
+  const managerFolder = join(support.PI_AGENT_ROOT, "coordinators", "managers");
+  const customProfile = join(managerFolder, "review-manager.md");
+  const profile = "---\ndescription: Inspect this Core Manager.\n---\nCustom body.\n";
+  support.realFs.mkdirSync(managerFolder, { recursive: true });
+  support.realFs.writeFileSync(customProfile, profile);
+  t.after(() => support.realFs.unlinkSync(customProfile));
   let definitionScreens = 0;
   ctx.ui.select = async (_title, items) => {
-    if (++definitionScreens === 1) return "Ordinary Lead profiles";
+    if (++definitionScreens === 1) return "Coordinator profiles";
     if (definitionScreens === 2) {
+      const custom = items.find((item) => item.startsWith("review-manager (manager)"));
+      assert.ok(custom);
+      return custom;
+    }
+    if (definitionScreens === 3) {
       assert.deepEqual(
         items.map((item) => item.split("  ")[0]),
-        ["flexible-lead (lead)", "orchestrator-lead (lead)"],
+        ["Details…"],
       );
+      return "Details…";
     }
     return undefined;
   };
   await lead.commandOptions.get("herdsman-definitions").handler("", ctx);
-  assert.equal(definitionScreens, 3);
+  assert.ok(notices.some((notice) => notice.includes("review-manager")));
+  assert.equal(support.realFs.readFileSync(customProfile, "utf8"), profile);
   const placement = readConfig().spawnPlacement;
   for (const requested of ["", "tab", "subtree", "split"]) {
     await lead.commandOptions.get("herdsman-placement").handler(requested, ctx);
@@ -1926,6 +1972,20 @@ test("ordinary Core shares a checkout, rechecks exact claims, and fences uncerta
   assert.equal(coreUncertain.attempts, 0);
   coreUncertain.beforeDispatch = undefined;
   support.realFs.rmSync(lateRuntime.root, { recursive: true });
+  let prepares = 0;
+  lead.pi.events.on("pi-herdsman:managed-agent-bootstrap", (event: any) => {
+    if (event.agent === "core-with-bootstrap")
+      event.register("test", () => {
+        prepares++;
+      });
+  });
+  const unsupported = await delegate("core-with-bootstrap");
+  assert.match(
+    unsupported.details.error.message,
+    /Core does not support external bootstrap participants/,
+  );
+  assert.equal(prepares, 0);
+  assert.equal(coreUncertain.attempts, 0);
   const boundFailure = await delegate("core-bound");
   assert.match(boundFailure.details.error.message, /initialization failed: definition failed/);
   assert.match((await delegate("core-bound")).details.error.message, /label already exists/);
@@ -2473,7 +2533,13 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
     support.realFs.rmSync(checkout, { recursive: true, force: true });
   });
   const entries: unknown[] = [];
-  const ctx = { ...support.fakeContext(entries), cwd: checkout, hasUI: true };
+  const ctx = { ...support.fakeContext(entries), cwd: checkout, hasUI: true, mode: "tui" as const };
+  let renderWidget: (() => readonly string[]) | undefined;
+  ctx.ui.setWidget = (key, factory) => {
+    if (key !== "pi-herdsman" || typeof factory !== "function") return;
+    const widget = factory({ requestRender() {} } as never, ctx.ui.theme);
+    renderWidget = () => widget.render(100);
+  };
   const sessionId = ctx.sessionManager.getSessionId();
   const sessionFile = join(checkout, "assigned.jsonl");
   ctx.sessionManager.getSessionFile = () => sessionFile;
@@ -2605,6 +2671,14 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       (message) => message.customType === "pi-herdsman-project_assignment",
     );
     assert.match(handoff?.content ?? "", /Run the project/);
+    const prompt = Object.values(event.systemPromptOptions.sections).join("\n");
+    assert.match(prompt, /You are an Assigned Lead/);
+    assert.doesNotMatch(prompt, /message_manager|list_peers|message_peer/);
+    await t.waitFor(() => {
+      const header = renderWidget?.()[0] ?? "";
+      assert.match(header, /Assigned Lead.*managed-lead/);
+      assert.doesNotMatch(header, /orchestrate/);
+    });
     const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
     const { requireCompatibleBuild } = await import("./compatibility.ts");
     const transitions = createLeadRoleTransitions(

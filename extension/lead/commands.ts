@@ -13,8 +13,6 @@ import {
 } from "../config.ts";
 import {
   discoverGlobalAgentDefinition,
-  FLEXIBLE_LEAD_DEFINITION_NAME,
-  ORCHESTRATOR_LEAD_DEFINITION_NAME,
   notifyDefinitionWarning,
   discoverRoleDefinitions,
   expandDefinitionBodyFragments,
@@ -42,6 +40,8 @@ import {
 type LeadCommandHost = {
   nativeLayout?(ctx: ExtensionContext): void;
   coreManager?: boolean;
+  coreChief?: boolean;
+  coreMenuRole?(ctx: ExtensionContext): "lead" | "manager" | "chief";
   hierarchyShutdown: ReturnType<typeof createHierarchyShutdown>;
   collectOwnedSessionUsage(
     ctx: ExtensionContext,
@@ -98,6 +98,7 @@ type LeadCommandHost = {
   roleCharter(ctx: ExtensionContext): string;
   isCurrentChief(ctx: ExtensionContext): boolean;
   supervisoryProfileBody(ctx: ExtensionContext, role: "manager" | "chief"): string;
+  managerProfileName?(ctx: ExtensionContext): string | undefined;
   executionPrompt(): string | undefined;
   leadExecutionDefinition(): AgentDefinition | undefined;
   resolveDefinition(
@@ -294,12 +295,17 @@ export async function openHerdsmanMenu(
   ctx: ExtensionCommandContext,
   host: Pick<LeadCommandHost, "selectMenu" | "build"> &
     Partial<
-      Pick<LeadCommandHost, "leadExecutionPresentation" | "isLead" | "roleActive" | "coreManager">
+      Pick<
+        LeadCommandHost,
+        "leadExecutionPresentation" | "isLead" | "roleActive" | "coreManager" | "coreMenuRole"
+      >
     >,
   actions: Partial<Record<HerdsmanMenuSection, () => Promise<void>>>,
 ): Promise<void> {
   let selectedSection = "execution";
   while (true) {
+    const coreRole = host.coreMenuRole?.(ctx);
+    const supervisingOnCore = coreRole === "chief" || coreRole === "manager";
     const execution = host.leadExecutionPresentation?.();
     if ((!execution || execution.managed || !host.isLead?.()) && selectedSection === "execution")
       selectedSection = "agents";
@@ -320,8 +326,10 @@ export async function openHerdsmanMenu(
         : []),
       {
         value: "agents",
-        label: "Agents & definitions",
-        help: "Configure Agent definitions and Coordinator profiles.",
+        label: supervisingOnCore ? "Coordinator profiles" : "Agents & definitions",
+        help: supervisingOnCore
+          ? "Inspect Coordinator profiles."
+          : "Configure Agent definitions and Coordinator profiles.",
       },
       {
         value: "stop-hierarchy",
@@ -342,16 +350,14 @@ export async function openHerdsmanMenu(
           ? "Activate or leave Manager mode. Project placement, recovery, and forced termination are unavailable in Core Manager mode."
           : "Coordinate independent project work across Git branches.",
       },
-      ...(!host.coreManager
-        ? [
-            {
-              value: "chief",
-              label: "Chief coordination",
-              description: host.roleActive?.("chief") ? "Active" : "Inactive",
-              help: "Supervise Managers and unassigned Leads across Herdsman.",
-            },
-          ]
-        : []),
+      {
+        value: "chief",
+        label: "Chief coordination",
+        description: host.roleActive?.("chief") ? "Active" : "Inactive",
+        help: host.coreManager
+          ? "Activate or leave Chief mode to supervise direct-report Managers."
+          : "Supervise Managers and unassigned Leads across Herdsman.",
+      },
       {
         value: "settings",
         label: "Settings",
@@ -362,7 +368,14 @@ export async function openHerdsmanMenu(
         label: "Usage & costs",
         help: "View token usage and model costs for this session and its managed work.",
       },
-    ].filter((item) => Object.hasOwn(actions, item.value));
+    ].filter(
+      (item) =>
+        Object.hasOwn(actions, item.value) &&
+        (!supervisingOnCore ||
+          item.value === "agents" ||
+          item.value === "manager" ||
+          (item.value === "chief" && coreRole === "chief")),
+    );
     const selected = await host.selectMenu(
       ctx,
       `Pi Herdsman · ${formatRuntimeBuild(host.build)}`,
@@ -584,7 +597,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       ctx: ExtensionCommandContext,
       initialSection?: "agents" | "roles",
     ): Promise<void> {
-      host.nativeLayout?.(ctx);
+      const coreRole = host.coreMenuRole?.(ctx);
+      if (coreRole && coreRole !== "lead") initialSection = "roles";
       let selectedSection = "agents";
       const selectedDefinitions: Record<string, string | undefined> = {};
       const loadDefinitions = async (
@@ -623,9 +637,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               },
               {
                 value: "roles",
-                label: host.nativeLayout ? "Ordinary Lead profiles" : "Coordinator profiles",
+                label: "Coordinator profiles",
                 help: host.nativeLayout
-                  ? "Inspect the Flexible and Orchestrator profiles. Profiles do not grant authority."
+                  ? "Inspect Lead, Manager and Chief profiles without editing them. Profiles do not grant authority."
                   : "Profiles for existing Lead, Manager, and Chief roles; these do not grant authority.",
               },
             ],
@@ -636,18 +650,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         selectedSection = section;
         definitionList: while (true) {
           const warnings: string[] = [];
-          const definitions = await loadDefinitions(section, true, (message) =>
+          const availableDefinitions = await loadDefinitions(section, true, (message) =>
             warnings.push(message),
           );
-          const availableDefinitions =
-            host.nativeLayout && section === "roles"
-              ? definitions.filter(
-                  ({ category, name }) =>
-                    category === "lead" &&
-                    (name === FLEXIBLE_LEAD_DEFINITION_NAME ||
-                      name === ORCHESTRATOR_LEAD_DEFINITION_NAME),
-                )
-              : definitions;
           if (!availableDefinitions.length && !warnings.length) {
             ctx.ui.notify(
               `No ${section === "agents" ? "Agent definitions" : "Coordinator profiles"} are available.`,
@@ -713,8 +718,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           selectedDefinitions[section] = definitionKey(selectedEntry);
           let definition = selectedEntry;
           const { category, name: selectedName } = definition;
+          const readOnly = !!host.nativeLayout && category !== "agent";
           let selectedScope = definitionEditTargets(definition)[0]?.scope ?? "global";
-          let selectedAction = "model";
+          let selectedAction = readOnly ? "details" : "model";
           while (true) {
             const targets = definitionEditTargets(definition);
             if (!targets.some((candidate) => candidate.scope === selectedScope)) {
@@ -726,6 +732,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             }
             const target = targets.find((candidate) => candidate.scope === selectedScope)!;
             const snapshotResult = (() => {
+              if (readOnly) return {};
               try {
                 return {
                   snapshot: readDefinitionEditSnapshot(definition, target),
@@ -773,7 +780,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               ctx,
               definition.name,
               [
-                ...(targets.length > 1
+                ...(!readOnly && targets.length > 1
                   ? [
                       {
                         value: "scope",
@@ -782,7 +789,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       },
                     ]
                   : []),
-                ...(launchSettings
+                ...(!readOnly && launchSettings
                   ? [
                       {
                         value: "model",
@@ -794,7 +801,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       },
                     ]
                   : []),
-                ...(launchSettings
+                ...(!readOnly && launchSettings
                   ? [
                       {
                         value: "thinking",
@@ -824,7 +831,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               ],
               selectedAction,
             );
-            if (!action) break;
+            if (!action || (readOnly && action !== "details")) break;
             selectedAction = action;
             if (action === "scope") {
               const chosen = await host.selectMenu(
@@ -896,7 +903,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   const managedLeadProfile = managedDefinition;
                   let activeRole =
                     (category === "manager" &&
-                      current.name === "manager" &&
+                      current.name === (host.managerProfileName?.(ctx) ?? "manager") &&
                       host.roleActive("manager")) ||
                     (category === "chief" && host.isCurrentChief(ctx)) ||
                     (category === "lead" &&
@@ -1107,7 +1114,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       appendDefinition(
                         "Effective Lead profile on disk · active prompt is a session snapshot",
                       );
-                    } else if (category === "manager" && current.name === "manager")
+                    } else if (category === "manager")
                       appendDefinition(
                         "Effective Manager profile on disk · active prompt is a session snapshot",
                       );
@@ -1142,8 +1149,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               }
               continue;
             }
-            if ("error" in snapshotResult) {
-              ctx.ui.notify(String(snapshotResult.error), "warning");
+            if (!snapshot) {
+              if (snapshotError) ctx.ui.notify(String(snapshotError), "warning");
               continue;
             }
             let field: "model" | "thinking" | "enabled";
@@ -1260,7 +1267,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             }
             const result = host.updateAgentOverride(latest, field, value, {
               scope: selectedScope,
-              expectedContent: snapshotResult.snapshot.content,
+              expectedContent: snapshot.content,
             });
             const verified = await reloadDefinition(category, definition.name);
             if (!verified) throw new Error(`definition ${definition.name} is no longer available`);
@@ -1407,7 +1414,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         ctx,
         host.selectMenu,
         (category) => this.openSettingsCategory(ctx, category),
-        host.nativeLayout ? ["sessions", "interface", "delegation"] : undefined,
+        host.nativeLayout ? ["sessions", "interface", "delegation", "manager", "chief"] : undefined,
       );
     },
     async openSettingsCategory(ctx: ExtensionCommandContext, category: string): Promise<void> {
@@ -1442,7 +1449,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         const config = host.readConfig();
         const project = loadProjectState();
         let repository: Awaited<ReturnType<typeof host.getRemovalPreauthorization>> | undefined;
-        if (category === "manager") {
+        if (category === "manager" && !host.nativeLayout) {
           try {
             repository = await host.getRemovalPreauthorization(ctx);
           } catch {
@@ -1466,7 +1473,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           return `${enabled ? "On" : "Off"} · ${overridden ? "Project" : "Global"}`;
         };
         const available = (value: string) =>
-          !host.nativeLayout || (value !== "agent-layout" && value !== "cwd-override");
+          !host.nativeLayout ||
+          ![
+            "agent-layout",
+            "cwd-override",
+            "auto-activate-manager",
+            "manager-merge",
+            "removal-confirmation",
+          ].includes(value);
         const selected = await host.selectMenu(
           ctx,
           category === "sessions"
@@ -1573,7 +1587,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               category: "delegation",
               label: "Agent model overrides",
               description: config.allowAgentModelOverrides ? "On" : "Off",
-              help: "Allow authorized owners to choose a model or thinking level for one fresh Agent assignment.",
+              help: host.nativeLayout
+                ? "Allow Lead, Manager and Chief owners to choose a model or thinking level for one fresh Agent assignment. Nested Core Agents cannot override models or thinking."
+                : "Allow authorized owners to choose a model or thinking level for one fresh Agent assignment.",
             },
             {
               value: "allowed-override-models",
@@ -2093,7 +2109,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             { value: "agent-definitions", label: "Agent definitions" },
             {
               value: "coordinator-profiles",
-              label: host.nativeLayout ? "Ordinary Lead profiles" : "Coordinator profiles",
+              label: "Coordinator profiles",
             },
           ],
           selectedSection,
@@ -2105,13 +2121,19 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       }
     },
     openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
-      host.nativeLayout?.(ctx);
       return openHerdsmanMenu(ctx, host, {
         execution: () => this.openExecutionMenu(ctx),
-        agents: () => this.openAgentsMenu(ctx),
+        agents: () => {
+          const role = host.coreMenuRole?.(ctx);
+          return role && role !== "lead"
+            ? this.openDefinitionsMenu(ctx, "roles")
+            : this.openAgentsMenu(ctx);
+        },
         ...(!host.nativeLayout && {
           "stop-hierarchy": () => this.confirmAndStopHierarchy(ctx),
           manager: () => this.openRoleMenu("manager", ctx),
+        }),
+        ...((!host.nativeLayout || host.coreChief) && {
           chief: () => this.openRoleMenu("chief", ctx),
         }),
         ...(host.coreManager && { manager: () => this.openRoleMenu("manager", ctx) }),
@@ -2124,13 +2146,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       const title = role === "manager" ? "Project management" : "Chief mode";
       let selectedAction: string | undefined;
       while (true) {
-        const active = host.roleActive(role);
+        const coreRole = host.coreMenuRole?.(ctx);
+        if (coreRole === "manager" && role === "chief") return;
+        const active = coreRole ? coreRole === role : host.roleActive(role);
         const selected = await host.selectMenu(
           ctx,
           title,
           active
             ? [
-                ...(!host.coreManager || role !== "manager"
+                ...(!host.nativeLayout
                   ? [
                       {
                         value: "overview",
@@ -2146,7 +2170,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       },
                     ]
                   : []),
-                ...(!host.coreManager || role !== "manager"
+                ...(!host.nativeLayout
                   ? [
                       {
                         value: "refresh",
@@ -2183,7 +2207,11 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     ): Promise<void> {
       try {
         if (action === "open" && host.roleActive(role)) {
-          if (host.coreManager) ctx.ui.notify(name + " mode is already active.", "info");
+          if (host.nativeLayout)
+            ctx.ui.notify(
+              `${role === "manager" ? "Manager" : "Chief"} mode is already active.`,
+              "info",
+            );
           else await host.openSupervisionOverview(ctx);
           return;
         }

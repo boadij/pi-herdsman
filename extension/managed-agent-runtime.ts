@@ -3057,7 +3057,7 @@ export function registerManagedAgentRuntime(
           (fresh
             ? ""
             : "Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.");
-      if (verified && pi.getActiveTools().includes("delegate_agent")) {
+      if (!fresh && verified && pi.getActiveTools().includes("delegate_agent")) {
         try {
           const config = readConfig();
           if (config.allowAgentModelOverrides) {
@@ -3374,24 +3374,25 @@ export function registerManagedAgentRuntime(
       execution.latest = value;
     },
   });
-  registerManagedAgentAskOwnerTool(pi, async (...args) => {
-    const observation = execution.observation;
-    try {
-      return await executeAskOwner(...args);
-    } catch (error) {
-      if (
-        error instanceof OperationError &&
-        error.detail.operation === "await_owner" &&
-        error.detail.details?.capacity === true &&
-        observation?.requestId &&
-        observation === execution.observation &&
-        execution.assignment?.activeRequestId === observation.requestId &&
-        !execution.assignment.pendingAskId
-      )
-        observation.askOwnerCapacityError = error.message.slice(0, 512);
-      throw error;
-    }
-  });
+  if (!fresh)
+    registerManagedAgentAskOwnerTool(pi, async (...args) => {
+      const observation = execution.observation;
+      try {
+        return await executeAskOwner(...args);
+      } catch (error) {
+        if (
+          error instanceof OperationError &&
+          error.detail.operation === "await_owner" &&
+          error.detail.details?.capacity === true &&
+          observation?.requestId &&
+          observation === execution.observation &&
+          execution.assignment?.activeRequestId === observation.requestId &&
+          !execution.assignment.pendingAskId
+        )
+          observation.askOwnerCapacityError = error.message.slice(0, 512);
+        throw error;
+      }
+    });
   const executeNotifyOwner = createManagedAgentNotifyOwnerHandler({
     state: () => execution.assignment,
     sameIdentity: sameManagedAgentIdentity,
@@ -3431,13 +3432,13 @@ export function registerManagedAgentRuntime(
     readMessages: readOwnerMessages,
     writeMessage: writeOwnerMessage,
   });
-  registerManagedAgentNotifyOwnerTool(pi, executeNotifyOwner);
+  if (!fresh) registerManagedAgentNotifyOwnerTool(pi, executeNotifyOwner);
   const prepareDelegatingRoster = async (ctx: ExtensionContext): Promise<void> => {
     startupDefinitionRoster = undefined;
     if (!delegationEnabled) return;
     modelCatalogSnapshot = undefined;
     try {
-      const text = sessionAgentModelCatalog(ctx, readConfig());
+      const text = fresh ? undefined : sessionAgentModelCatalog(ctx, readConfig());
       if (text)
         modelCatalogSnapshot = {
           sessionId: ctx.sessionManager.getSessionId(),

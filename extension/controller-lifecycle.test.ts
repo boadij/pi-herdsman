@@ -6891,7 +6891,7 @@ test("supervisor turns do not enter Lead herd-run tracking", async () => {
   assert.equal(settledResults, 1);
 });
 
-test("Lead keeps the startup model catalog when the live Pi scope changes", async (t) => {
+test("Lead projects the current model catalog without restarting the session", async (t) => {
   const { readConfig, updateConfig } = await import("./config.ts");
   const prior = readConfig();
   setLeadEnvironment();
@@ -6919,7 +6919,9 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
     assert.doesNotMatch(initial!, /test\/second/);
 
     ctx.scopedModels = scoped(second);
-    assert.equal(await prompt(), initial);
+    const refreshed = await prompt();
+    assert.match(refreshed!, /test\/second/);
+    assert.doesNotMatch(refreshed!, /test\/first/);
     const live = await registeredAgentTool(pi, "list").execute(
       "list-model-catalog",
       {},
@@ -6931,15 +6933,12 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
       live.details.agent_models.map(({ model }: { model: string }) => model),
       ["test/second"],
     );
-    await pi.events.get("session_start")![0](undefined, ctx);
-    const refreshed = await prompt();
-    assert.match(refreshed!, /test\/second/);
-
+    updateConfig("allowedAgentModels", ["test/first"]);
+    assert.equal(await prompt(), initial);
     updateConfig("allowAgentModelOverrides", false);
-    await pi.events.get("session_start")![0](undefined, ctx);
     assert.equal(await prompt(), undefined);
     updateConfig("allowAgentModelOverrides", true);
-    assert.equal(await prompt(), refreshed);
+    assert.equal(await prompt(), initial);
   } finally {
     await pi.events.get("session_shutdown")?.[0](undefined, ctx);
     updateConfig("allowAgentModelOverrides", prior.allowAgentModelOverrides);

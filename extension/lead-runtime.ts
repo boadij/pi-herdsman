@@ -1301,7 +1301,6 @@ export function createLeadSessionStartRuntime(host: {
   diagnostic(): void;
   autoActivateManager(ctx: ExtensionContext): boolean;
   clearDefinitionRoster(): void;
-  snapshotModelCatalog?(ctx: ExtensionContext): void;
   clearChiefStartPreflight(): void;
   roleTransitions: LeadRoleTransitionRuntime;
   isRoot(): boolean;
@@ -1425,11 +1424,6 @@ export function createLeadSessionStartRuntime(host: {
         host.quarantineNativeAgentRestore?.(ctx);
         host.setLeadExecutionPending(false);
         return;
-      }
-      try {
-        host.snapshotModelCatalog?.(ctx);
-      } catch (error) {
-        host.appendDefinitionError(ctx, error);
       }
       if (isRoot()) present(() => host.leadStatusRuntime.prime(ctx));
       let skipLeadExecutionProfileResolution = false;
@@ -2214,14 +2208,13 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const ordinaryTerminal = options.ordinaryTerminal;
   let releaseTerminalAdmission: (() => void) | undefined;
+  const hasOrdinaryTerminalAdmission = (ctx: ExtensionContext) =>
+    !!releaseTerminalAdmission &&
+    sessionKind?.kind === "ordinary" &&
+    ctx.sessionManager.getSessionId() === sessionKind.sessionId &&
+    !leadExecutionPending;
   const assertOrdinaryTerminal = (ctx: ExtensionContext) => {
-    if (
-      !releaseTerminalAdmission ||
-      sessionKind?.kind !== "ordinary" ||
-      ctx.sessionManager.getSessionId() !== sessionKind.sessionId ||
-      leadExecutionPending ||
-      verifiedActiveRootRole("lead") !== "lead"
-    )
+    if (!hasOrdinaryTerminalAdmission(ctx) || verifiedActiveRootRole("lead") !== "lead")
       throw new Error("This action requires a verified ordinary Lead");
   };
   const revokeTerminalAdmission = () => {
@@ -2570,7 +2563,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     )
       return [];
     const discovery = definition.frontmatter.agents?.length
-      ? ["list_agents", "delegate_agent", "resume_agent"]
+      ? ["list_agents", "delegate_agent", ...(!ordinaryTerminal ? ["resume_agent"] : [])]
       : [];
     return leadToolState.appendRegisteredTools(
       [],
@@ -4012,14 +4005,34 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const signal = controller.sessionSignal();
     if (ordinaryTerminal) {
       const snapshot = await controller.observeFreshAgentStatus(ctx);
-      const role = activeRootRoleForPresentation() ?? "controller";
+      const role = activeRootRoleForPresentation();
+      const managed = role === "lead" && sessionKind?.kind === "managed";
+      const name =
+        role === "lead"
+          ? managed
+            ? ordinaryTerminal.assignedLead
+              ? "Assigned Lead"
+              : "Managed Lead"
+            : "Lead"
+          : role === "manager"
+            ? "Manager"
+            : role === "chief"
+              ? "Chief"
+              : "controller";
+      const profile =
+        role === "manager" || role === "chief"
+          ? currentSupervisoryProfile(ctx, role)
+          : role === "lead"
+            ? leadExecution
+            : undefined;
       return {
         ...snapshot,
         ...options.statusSnapshotHost.ownToolsSnapshot(),
-        breadcrumb: [{ text: role }],
+        breadcrumb: [{ text: profile?.valid ? `${name} (${profile.definition.name})` : name }],
         herdRunStartedAt: herdRunRuntime?.startedAt(),
-        execution:
-          role === "lead" && leadExecution
+        execution: managed
+          ? { kind: "managed", lifecycle: managedLifecycle }
+          : role === "lead" && leadExecution
             ? { kind: "ordinary", mode: leadExecution.mode }
             : undefined,
       };
@@ -4200,8 +4213,18 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   });
   const commandRuntime = createLeadCommandRuntime({
     ...options.commandHost,
-    ...(ordinaryTerminal && { nativeLayout: assertOrdinaryTerminal }),
+    ...(ordinaryTerminal && {
+      nativeLayout: assertOrdinaryTerminal,
+      coreMenuRole(ctx: ExtensionContext) {
+        const role = hasOrdinaryTerminalAdmission(ctx) && verifiedActiveRootRole();
+        if (!role)
+          throw new Error("This menu requires a verified ordinary Lead or active Core role");
+        return role;
+      },
+    }),
     coreManager: !!ordinaryTerminal?.managerScope,
+    coreChief: !!ordinaryTerminal && !ordinaryTerminal.coordinatorRole,
+    managerProfileName: (ctx) => currentSupervisoryProfile(ctx, "manager")?.definition.name,
     refreshManagedLeadAssignment,
     getRemovalPreauthorization: (ctx: ExtensionContext) =>
       projectRuntime.getRemovalPreauthorization(ctx),

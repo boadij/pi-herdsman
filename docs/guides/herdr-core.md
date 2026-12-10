@@ -23,11 +23,16 @@ place an existing verified terminal in an exact destination; tab, subtree and
 split placement are unavailable under Core. Refusal leaves placement settings
 unchanged and does not dispatch an Agent. Legacy placement is unchanged.
 
-The Herdsman menu exposes Agent definitions, the two ordinary Lead profiles,
-and applicable session, interface, and delegation settings. Agent model and
-thinking overrides use the shared allowlist and are rechecked before dispatch.
-Core only launches Agents in the Lead's directory; cross-directory delegation
-is unavailable. The ordinary Lead can use Pi skills and the shared skill loader.
+From an admitted ordinary Lead, the Herdsman menu exposes Agent definitions,
+read-only Coordinator profile inspection, Manager and Chief activation, and
+applicable settings. Verified active Managers and Chiefs can inspect profiles
+and leave their role from the menu. A Core Manager must leave Manager mode
+before an eligible ordinary Lead can activate Chief. Manager and Chief settings include Git initialization confirmation;
+Chief settings also include the projects directory. Coordinator owners can use
+the shared Agent model and thinking override allowlist, which is rechecked
+before dispatch. Nested Core Agents cannot override model or thinking or retain
+new continuing requirements. Cross-directory Agent delegation is unavailable.
+The ordinary Lead can use Pi skills and the shared skill loader.
 
 The widget and `list_agents` show observed Agent status without focusing
 terminals. `read_agent_transcript` reads bounded Pi transcript evidence for
@@ -61,8 +66,10 @@ The Manager's project tools are limited to:
   as active only when its native identity is verified; otherwise it reports
   unknown.
 
-Assigned Leads delegate Agents in their own checkout and use the shared
-project-message path to report results to the Manager.
+Assigned Leads delegate Agents in their own checkout; the widget shows their
+assigned role and effective profile. Their normal response is delivered to the
+Manager automatically, without file attachments. Direct Manager messaging
+from an Assigned Lead is unavailable.
 
 From a verified ordinary Core Lead, use `/chief` to activate Chief. Pass
 `role: "manager"` and the exact canonical, trusted primary Git checkout path
@@ -121,8 +128,9 @@ processes sharing these locks. Mixed builds and Pi processes opened outside
 Herdsman are not protected by this admission protocol.
 
 Managed Core Agents load explicitly configured extensions but disable ambient
-extension discovery and MCP. External managed bootstrap participants are not
-supported. The native launcher passes only an allowlist of environment variables
+extension discovery and MCP. Owner questions and notifications and historical
+Agent continuation are unavailable. Core rejects external managed bootstrap
+participants before running their preparation callbacks. The native launcher passes only an allowlist of environment variables
 needed for Pi, Core and Herdsman, plus basic shell context; arbitrary inherited
 variables, including provider credentials supplied through the environment, are
 not forwarded.

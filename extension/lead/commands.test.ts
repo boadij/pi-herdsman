@@ -447,6 +447,23 @@ test("max Agent depth Settings validates choices and reports persistence errors"
   }
 });
 
+test("Core Manager menu offers leave but no direct switch to Chief", async () => {
+  const menus: string[][] = [];
+  const runtime = createLeadCommandRuntime({
+    build: HERDSMAN_BUILD,
+    coreManager: true,
+    coreChief: true,
+    coreMenuRole: () => "manager",
+    nativeLayout: () => assert.fail("ordinary-operation guard called by role menu"),
+    selectMenu: async (_ctx: unknown, _title: string, items: { value: string }[]) => {
+      menus.push(items.map(({ value }) => value));
+      return menus.length === 1 ? "manager" : undefined;
+    },
+  } as any);
+  await runtime.openHerdsmanMenu({} as any);
+  assert.deepEqual(menus.slice(0, 2), [["agents", "manager"], ["leave"]]);
+});
+
 test("Herdsman root renders when status and definition metadata fail", async () => {
   for (const scenario of [
     { role: "lead", managed: false, mode: "flexible" },

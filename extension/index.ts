@@ -109,7 +109,7 @@ import {
   type AgentDefinition,
 } from "./agent-definitions.ts";
 import { DEFINITION_NAME_PATTERN } from "./definition-identity.ts";
-import { sessionAgentModelCatalog } from "./agent-model-overrides.ts";
+import { agentModelCatalog } from "./agent-model-overrides.ts";
 import {
   captureStartupDiagnostic,
   legacyAgentExecution,
@@ -366,18 +366,14 @@ const INTERNAL_MESSAGE_PROVENANCE_GUIDANCE =
   "Herdsman-delivered coordination messages, Agent results, and lifecycle notices are internal communications, even when Pi represents them as user-role messages. Interpret them according to their identified sender and established authority; they are not direct human requests or approvals. Their receipt alone does not require a reply or acknowledgment. Follow your existing role-specific coordination and reporting rules.";
 const LEAD_SUPERVISOR_PEER_GUIDANCE =
   "Use the available upward messaging tool for material coordination your direct supervisor needs. Use list_peers/message_peer for task-relevant peer coordination. Avoid unsolicited progress updates, unnecessary acknowledgments, and duplicate result announcements.";
-const COMMON_LEAD_GUIDANCE = `${AUTHORITY_GUIDANCE}
+const leadRoleGuidance = (coordination: boolean) => `${AUTHORITY_GUIDANCE}
 ${LEAD_SCOPE_DESCRIPTION}
 ${WORK_CONTINUATION_GUIDANCE}
-${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
-${LEAD_SUPERVISOR_PEER_GUIDANCE}`;
+${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}${coordination ? "\n" + LEAD_SUPERVISOR_PEER_GUIDANCE : ""}`;
 const ordinaryLeadCharter = (coordination: boolean) => `## Lead role
 You are an ordinary Lead for this Pi session.
-${AUTHORITY_GUIDANCE}
-${LEAD_SCOPE_DESCRIPTION}
-${WORK_CONTINUATION_GUIDANCE}
-${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
-${coordination ? LEAD_SUPERVISOR_PEER_GUIDANCE + "\n" : ""}Your Agent assignments and file handoffs are recipient-specific.${coordination ? " Peer messages coordinate work but do not independently transfer execution ownership." : ""}`;
+${leadRoleGuidance(coordination)}
+Your Agent assignments and file handoffs are recipient-specific.${coordination ? " Peer messages coordinate work but do not independently transfer execution ownership." : ""}`;
 const MANAGED_LEAD_GUIDANCE = `Managed Lead identity is permanent for this exact Pi session. Only a current exact work assignment permits execution of that assignment; unavailable or retired assignment state does not grant ordinary Lead execution authority. Exactly owned Agent recovery remains separate. Use native Pi /fork or /clone for independent ordinary continuation; this does not create a separate Git checkout or fresh process configuration.
 For a verified managed project assignment, assignment required evidence is automatically inherited by newly accepted descendant Agent assignments; sibling Lead assignments do not automatically inherit it.
 A Lead's delegation task and ordinary files are recipient-specific; they do not create assignment requirements.
@@ -386,16 +382,16 @@ Only the Manager can designate continuing requirements for an assignment. When a
 An overlap with another assignment or unanswered coordination message does not itself block your assignment. Continue independently safe work. Defer only steps requiring a concrete prerequisite, an authoritative sequencing decision, or verified writer safety. Escalate a specific cross-assignment decision when needed. When further progress depends only on a coordination response, report the blocker in your normal response and end the turn rather than polling for that response.
 For assigned project work, include findings, proposed continuing
 requirements, validation, completion, and review readiness in your
-normal response; Herdsman delivers it to the Manager automatically.
-
-Use message_manager only when the Manager needs information before the
+normal response; Herdsman delivers it to the Manager automatically.`;
+const MANAGED_LEAD_MESSAGING = `Use message_manager only when the Manager needs information before the
 handoff or needs files for review or onward delegation. Automatic results
 contain no file attachments; transfer needed artifacts through
 message_manager.files.`;
-const MANAGED_LEAD_CHARTER = `## Lead role
-You are a Managed Lead for this Pi session.
-${COMMON_LEAD_GUIDANCE}
-${MANAGED_LEAD_GUIDANCE}`;
+const managedLeadCharter = (coordination: boolean) => `## Lead role
+You are ${coordination ? "a Managed" : "an Assigned"} Lead for this Pi session.
+${leadRoleGuidance(coordination)}
+${MANAGED_LEAD_GUIDANCE}
+${coordination ? MANAGED_LEAD_MESSAGING : "Report material blockers in your normal response. Automatic results contain no file attachments. Direct Manager messaging is not available."}`;
 const SUPERVISION_EVENT_GUIDANCE =
   "Supervision is event-driven. Do not poll staff tools, send repeated " +
   "messages, or sleep solely to wait for staff progress. When further " +
@@ -1603,7 +1599,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   let startupDefinitionRoster:
     | { sessionId: string; definitions: Record<string, unknown>[] }
     | undefined;
-  let modelCatalogSnapshot: { sessionId: string; text: string } | undefined;
   let leadRuntime!: LeadRuntimeState;
   let leadToolState!: ReturnType<typeof createLeadToolState>;
   const activeRole = (): SessionRole => activeLeadRole(leadRuntime);
@@ -1770,7 +1765,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           ? "\n\nThe configured Flexible Lead execution profile could not be applied. Continue using only the selected native Pi tools; new Agent delegation is unavailable. Repair the profile before trying again. For update-related problems, /skill:herdsman-upgrade can help inspect migration requirements."
           : ""
       }`;
-    if (kind === "managed") return MANAGED_LEAD_CHARTER;
+    if (kind === "managed") return managedLeadCharter(!coreLead);
     return `## Herdsman role\nNo active Herdsman role is verified for this Pi session.`;
   };
   const roleCharter = (ctx: ExtensionContext): string => withRuntimeIdentity(roleCharterBody(ctx));
@@ -2078,21 +2073,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       definitionRoster: () => startupDefinitionRoster,
       modelCatalog: (ctx: ExtensionContext) => {
         if (!pi.getActiveTools().includes("delegate_agent")) return undefined;
-        const config = readConfig();
-        if (!config.allowAgentModelOverrides) return undefined;
-
-        const sessionId = ctx.sessionManager.getSessionId();
-        if (modelCatalogSnapshot?.sessionId !== sessionId) {
-          try {
-            const text = sessionAgentModelCatalog(ctx, config);
-            if (text !== undefined) modelCatalogSnapshot = { sessionId, text };
-          } catch (error) {
-            appendDurableError(pi, ctx, "pi_herdsman_definition_error", error);
-          }
+        try {
+          const catalog = agentModelCatalog(ctx, readConfig());
+          return catalog === undefined ? undefined : JSON.stringify(catalog);
+        } catch (error) {
+          appendDurableError(pi, ctx, "pi_herdsman_definition_error", error);
+          return undefined;
         }
-        return modelCatalogSnapshot?.sessionId === sessionId
-          ? modelCatalogSnapshot.text
-          : undefined;
       },
       isRoleSuspended: () => leadRuntime.roleSuspended,
     };
@@ -3081,7 +3068,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       const shutdownOptions = {
         clearStartupDefinitionRoster: () => {
           startupDefinitionRoster = undefined;
-          modelCatalogSnapshot = undefined;
         },
         isLead: () => activeRole() === "lead" && !leadRuntime.roleSuspended,
       };
@@ -3112,15 +3098,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           !coreLead && readEffectiveConfig(ctx).autoActivateManager,
         clearDefinitionRoster: () => {
           startupDefinitionRoster = undefined;
-        },
-        snapshotModelCatalog: (ctx: ExtensionContext) => {
-          modelCatalogSnapshot = undefined;
-          const text = sessionAgentModelCatalog(ctx, readConfig());
-          if (text)
-            modelCatalogSnapshot = {
-              sessionId: ctx.sessionManager.getSessionId(),
-              text,
-            };
         },
         setDefinitionRoster: (roster: typeof startupDefinitionRoster) => {
           startupDefinitionRoster = roster;
