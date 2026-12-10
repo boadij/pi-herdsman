@@ -11274,24 +11274,35 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const gitWorktreeInventory = async (
     ctx: ExtensionContext,
     repoKey: string,
-    primaryWorkspaceId: string,
+    primaryWorkspaceId: string | undefined,
     sourceCheckoutPath: string,
     knownScope?: WorktreeGroupScope,
   ) => {
     if (!isAbsolute(sourceCheckoutPath)) return undefined;
     try {
-      const scope =
-        knownScope ?? (await host.worktreeGroupScope(ctx, primaryWorkspaceId, ctx.signal));
-      if (!scope) return undefined;
-      if (scope.repoKey !== repoKey) return undefined;
-      const rootResult = await host.pi.exec(
-        "git",
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        { cwd: sourceCheckoutPath, signal: ctx.signal, timeout: 10_000 },
-      );
-      if (rootResult.code !== 0 || rootResult.killed || rootResult.stderr?.trim()) return undefined;
-      const commonDir = String(rootResult.stdout ?? "").trim();
-      if (!commonDir || !isAbsolute(commonDir)) return undefined;
+      if (primaryWorkspaceId === undefined) {
+        const scope = await gitRepositoryScope(host.pi, sourceCheckoutPath, ctx.signal);
+        if (
+          !scope.isPrimary ||
+          !sameDirectory(scope.checkoutPath, sourceCheckoutPath) ||
+          !sameDirectory(scope.checkoutPath, ctx.cwd) ||
+          !sameDirectory(scope.canonicalRepoKey, repoKey)
+        )
+          return undefined;
+      } else {
+        const scope =
+          knownScope ?? (await host.worktreeGroupScope(ctx, primaryWorkspaceId, ctx.signal));
+        if (scope?.repoKey !== repoKey) return undefined;
+        const rootResult = await host.pi.exec(
+          "git",
+          ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+          { cwd: sourceCheckoutPath, signal: ctx.signal, timeout: 10_000 },
+        );
+        if (rootResult.code !== 0 || rootResult.killed || rootResult.stderr?.trim())
+          return undefined;
+        const commonDir = String(rootResult.stdout ?? "").trim();
+        if (!isAbsolute(commonDir) || !sameDirectory(commonDir, repoKey)) return undefined;
+      }
       const inventory = await readGitWorktreeInventory(host.pi, {
         cwd: sourceCheckoutPath,
         signal: ctx.signal,
@@ -11299,8 +11310,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       });
       if (
         !inventory ||
-        !sameDirectory(commonDir, repoKey) ||
-        gitPathStatus(sourceCheckoutPath) !== "present"
+        gitPathStatus(sourceCheckoutPath) !== "present" ||
+        (primaryWorkspaceId === undefined &&
+          !inventory.some(({ path }) => sameDirectory(path, sourceCheckoutPath)))
       )
         return undefined;
       return inventory;
@@ -11311,7 +11323,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const reconcileProjectAssignments = async (
     ctx: ExtensionContext,
     repoKey: string,
-    primaryWorkspaceId: string,
+    primaryWorkspaceId: string | undefined,
     sourceCheckoutPath: string,
     projectWorkLocked = false,
     onlyBranch?: string,
@@ -11319,11 +11331,19 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     expectedAssignmentId?: string,
     knownScope?: WorktreeGroupScope,
   ): Promise<void> => {
-    const manager = await currentManager(ctx);
+    const reconciliationManager = () => {
+      if (primaryWorkspaceId !== undefined) return currentManager(ctx);
+      if (activeLeadRole(state) === "manager" && !state.roleSuspended && state.managerLease)
+        return currentManager(ctx, { repoKey });
+    };
+    const manager = await reconciliationManager();
     if (
       !manager ||
       manager.repoKey !== repoKey ||
-      requireHerdrManagerPlacement(manager).workspaceId !== primaryWorkspaceId
+      (manager.nativeIdentity
+        ? primaryWorkspaceId !== undefined ||
+          manager.nativeIdentity.binding.process.cwd !== sourceCheckoutPath
+        : primaryWorkspaceId === undefined || manager.workspaceId !== primaryWorkspaceId)
     )
       return;
     const assignments = listProjectAssignments(host.supervisionRuntime(), repoKey).filter(
@@ -11365,6 +11385,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
               (worktree.locked || !worktree.prunable || gitPathStatus(worktree.path) !== "absent"),
           )
         );
+      if (primaryWorkspaceId === undefined) return true;
       // Without checkout provenance, any linked checkout could be the assigned one.
       return inventory.some(
         (worktree) =>
@@ -11389,10 +11410,10 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       )
         continue;
       const retireIfAbsent = async () => {
-        const latestManager = await currentManager(ctx);
+        const latestManager = await reconciliationManager();
         if (!latestManager || !host.sameManagerDescriptor(latestManager, manager)) return;
         const retireUnderAssignmentLock = async () => {
-          const latestManager = await currentManager(ctx);
+          const latestManager = await reconciliationManager();
           if (!latestManager || !host.sameManagerDescriptor(latestManager, manager)) return;
           const current = host.readProjectAssignment(
             host.supervisionRuntime(),
@@ -11413,6 +11434,10 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
             sourceCheckoutPath,
           );
           if (!inventory) return;
+          if (manager.nativeIdentity) {
+            const verifiedManager = await reconciliationManager();
+            if (!verifiedManager || !host.sameManagerDescriptor(verifiedManager, manager)) return;
+          }
           const currentProvenance = checkoutProvenance(current);
           if (
             currentProvenance.conflicting ||
@@ -11450,12 +11475,12 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     requireMessageRecovery = false,
   ): Promise<void> => {
     const lease = state.managerLease?.descriptor;
-    if (!lease || "nativeIdentity" in lease) return;
     if (
+      !lease ||
       activeLeadRole(state) !== "manager" ||
       state.roleSuspended ||
       lease.piSessionId !== ctx.sessionManager.getSessionId() ||
-      lease.workspaceId !== host.workspaceId()
+      (!lease.nativeIdentity && lease.workspaceId !== host.workspaceId())
     )
       return;
     const manager = await currentManager(ctx, {
@@ -11468,10 +11493,19 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (requireMessageRecovery) throw error;
       host.appendDurableError(host.pi, ctx, "pi_herdsman_state_error", error);
     }
+    if (manager.nativeIdentity) {
+      await reconcileProjectAssignments(
+        ctx,
+        manager.repoKey,
+        undefined,
+        manager.nativeIdentity.binding.process.cwd,
+      );
+      return;
+    }
     const topology = await host.runHerdr(
       host.pi,
       ctx,
-      ["worktree", "list", "--workspace", requireHerdrManagerPlacement(manager).workspaceId],
+      ["worktree", "list", "--workspace", manager.workspaceId],
       { signal: ctx.signal },
     );
     if (
@@ -11482,7 +11516,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     await reconcileProjectAssignments(
       ctx,
       manager.repoKey,
-      requireHerdrManagerPlacement(manager).workspaceId,
+      manager.workspaceId,
       topology.source.source_checkout_path,
     );
   };

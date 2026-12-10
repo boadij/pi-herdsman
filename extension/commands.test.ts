@@ -7340,7 +7340,10 @@ for (const fresh of [false, true])
         });
         return { release: () => {} };
       },
-      supervisionRuntime: (selected?: any) => supervisionRuntime(selected),
+      supervisionRuntime: (selected = identity) => supervisionRuntime(selected),
+      readLeadCoordinationState: () => ({ role: "manager", piSessionId: sessionId }),
+      requireCompatibleBuild: () => {},
+      recoverStaleProjectMessages: () => {},
       sessionLeadRoleState: readLeadRoleState,
       activationGuard: () => {},
       prepareSupervisoryProfile: () => ({}),
@@ -7446,6 +7449,278 @@ for (const fresh of [false, true])
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+test("Core Manager reconciles project messages and absent checkouts under an exact lease", async (t) => {
+  const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
+  const { createLeadCommandRuntime } = await import("./lead/commands.ts");
+  const {
+    listProjectMessageHeaders,
+    recoverStaleProjectMessages,
+    removeProjectMessagesForAssignment,
+    retireProjectAssignment,
+    writeProjectMessage,
+  } = await import("./supervision.ts");
+  const root = mkdtempSync(join(tmpdir(), "core-manager-transition-"));
+  const home = join(root, "home");
+  mkdirSync(home, { mode: 0o700 });
+  t.mock.method(os, "userInfo", () => ({
+    username: "herdsman-test",
+    uid: process.getuid?.() ?? 0,
+    gid: process.getgid?.() ?? 0,
+    shell: "/bin/sh",
+    homedir: home,
+  }));
+  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const oldSocket = process.env.HERDR_SOCKET_PATH;
+  const checkout = join(root, "repo");
+  mkdirSync(checkout);
+  assert.equal(spawnSync("git", ["init", "--quiet", checkout]).status, 0);
+  process.env.PI_CODING_AGENT_DIR = join(root, "profile");
+  delete process.env.HERDR_SOCKET_PATH;
+  const sessionId = randomUUID();
+  const sessionFile = join(root, "session.jsonl");
+  const entries: any[] = [{ type: "session", id: sessionId, cwd: checkout }];
+  writeFileSync(sessionFile, JSON.stringify(entries[0]) + "\n");
+  const binding = {
+    server: {
+      endpoint: join(root, "core.sock"),
+      id: "a".repeat(32),
+      socket: "core-socket",
+      pid: process.pid,
+      birth: "core-server-birth",
+      peer: "core-peer",
+    },
+    process: {
+      address: "core-process-address",
+      created: Date.now(),
+      pid: process.pid,
+      birth: "core-process-birth",
+      cwd: checkout,
+    },
+    session: { id: sessionId, path: sessionFile },
+  };
+  const identity = {
+    backend: "core" as const,
+    endpoint: binding.server.endpoint,
+    serverId: binding.server.id,
+  };
+  const runtime = supervisionRuntime(identity);
+  const { gitManagerRepositoryScope } = await import("./herdr.ts");
+  let inventoryReads = 0;
+  let unavailableInventoryRead = 1;
+  let loseAuthorityOnInventoryRead = 0;
+  let authorityObservable = true;
+  const gitPi = {
+    exec: async (command: string, args: string[], options: { cwd: string }) => {
+      assert.equal(command, "git", "Core reconciliation must not query Herdr topology");
+      if (args[0] === "worktree") {
+        if (++inventoryReads === unavailableInventoryRead)
+          return { code: 0, stdout: "incomplete inventory", stderr: "" };
+        if (inventoryReads === loseAuthorityOnInventoryRead) authorityObservable = false;
+      }
+      const result = spawnSync(command, args, { cwd: options.cwd, encoding: "utf8" });
+      return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+    },
+  };
+  const scope = () => gitManagerRepositoryScope(gitPi as any, checkout);
+  let branch: any[] = [];
+  const ctx: any = fakeContext();
+  ctx.cwd = checkout;
+  ctx.sessionManager.getSessionId = () => sessionId;
+  ctx.sessionManager.getSessionFile = () => sessionFile;
+  ctx.sessionManager.getBranch = () => branch;
+  ctx.sessionManager.getEntries = () => entries;
+  ctx.waitForIdle = async () => {};
+  ctx.isIdle = () => true;
+  const roleEntry = (role: string) => ({
+    type: "custom",
+    customType: "pi-herdsman-role",
+    data: { sessionId, role, leadTools: ["read"] },
+  });
+  const host: any = {
+    processRole: "lead",
+    controllerScope: { kind: "root" },
+    identity: { workspaceId: randomUUID() },
+    explicitSessionCurrent: () => true,
+    pi: { ...fakePi().pi, ...gitPi },
+    build: HERDSMAN_BUILD,
+    managerIdentity: () => ({ backend: "core", binding }),
+    managerScope: scope,
+    acquireRoleAdmission: (selected: any) => {
+      assert.deepEqual(selected, {
+        backend: "core",
+        endpoint: identity.endpoint,
+        serverId: identity.serverId,
+      });
+      return { release: () => {} };
+    },
+    supervisionRuntime: (selected = identity) => supervisionRuntime(selected),
+    sessionLeadRoleState: readLeadRoleState,
+    activationGuard: () => {},
+    prepareSupervisoryProfile: () => ({}),
+    prepareLead: () => ({ definition: { name: "lead" } }),
+    applyLead: () => {},
+    claimManagerLease,
+    persistRole: (role: string) => {
+      branch = [...branch, roleEntry(role)];
+      writeFileSync(
+        sessionFile,
+        [...entries, ...branch].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+      );
+    },
+    persistCoordinatorState: () => true,
+    persistLeadCoordination: () => true,
+    publishLeadRole: async () => {},
+    clearSupervisionUI: () => {},
+    clearNormalUI: () => {},
+    startSupervisionUI: () => {},
+    startNormalUI: () => {},
+    markLeadCoordinationUnhealthy: () => {},
+    readManagerDescriptorStatus: (...args: Parameters<typeof readManagerDescriptorStatus>) =>
+      authorityObservable ? readManagerDescriptorStatus(...args) : undefined,
+    sameManagerDescriptor,
+    readLeadCoordinationState: () => ({ role: "manager", piSessionId: sessionId }),
+    requireCompatibleBuild: () => {},
+    recoverStaleProjectMessages,
+    readProjectAssignment,
+    projectAssignmentPath,
+    acquireProcessLock,
+    retireProjectAssignment,
+    removeProjectMessagesForAssignment: (
+      ...args: Parameters<typeof removeProjectMessagesForAssignment>
+    ) => {
+      const [storage, assignment] = args;
+      assert.equal(
+        readProjectAssignment(storage, assignment.repoKey, assignment.branch),
+        undefined,
+      );
+      removeProjectMessagesForAssignment(...args);
+    },
+    assertCurrentLeadCoordination: () => {},
+    getLeadTools: () => ["read"],
+    normalizeLeadTools: (tools: string[]) => tools,
+    normalizeBaseTools: (tools: string[]) => tools,
+    captureInheritedTools: () => {},
+    setLeadTools: () => {},
+    commitSupervisoryProfile: () => {},
+    reconcileRoleTools: () => {},
+    advancePeerPresenceGeneration: () => {},
+    removeCoordinatorPresence: () => {},
+    coordinationHealthy: () => true,
+    scheduleCoordinatorPresence: async () => {},
+    appendDurableError: (_pi: unknown, _ctx: unknown, _kind: string, error: Error) => {
+      throw error;
+    },
+  };
+  const transitions = createLeadRoleTransitions(
+    {
+      controllerRole: "lead",
+      roleSuspended: false,
+      chiefMode: "inactive",
+      chiefModeGeneration: 0,
+      managerModeGeneration: 0,
+      sessionGeneration: 0,
+    } as any,
+    host,
+  );
+  const notices: string[] = [];
+  ctx.ui.notify = (message: string) => notices.push(message);
+  let underlyingError: unknown;
+  const commandRuntime = createLeadCommandRuntime({
+    coreManager: true,
+    roleActive: (role: string) => role === "manager" && transitions.activeManager(),
+    switchRole: async (commandContext: any, target: any) => {
+      try {
+        const result = await transitions.switchRole(commandContext, target);
+        if (result) commandContext.ui.notify(result);
+      } catch (error) {
+        underlyingError = error;
+        throw error;
+      }
+    },
+  } as any);
+  try {
+    assert.equal(process.env.HERDR_SOCKET_PATH, undefined);
+    const canonicalRepoKey = (await scope()).canonicalRepoKey;
+    const assignment = {
+      version: 2 as const,
+      id: randomUUID(),
+      repoKey: canonicalRepoKey,
+      branch: "removed-checkout",
+      checkoutPath: join(root, "removed-checkout"),
+      text: "task",
+    };
+    writeProjectAssignment(runtime, assignment);
+    const message = {
+      version: 2 as const,
+      id: randomUUID(),
+      repoKey: assignment.repoKey,
+      branch: assignment.branch,
+      fromSessionId: assignment.id,
+      text: "result",
+      createdAt: 1,
+    };
+    const stale = { ...message, id: randomUUID(), fromSessionId: randomUUID() };
+    writeProjectMessage(stale, runtime);
+    writeProjectMessage(message, runtime);
+    const messages = () =>
+      listProjectMessageHeaders(runtime, canonicalRepoKey, assignment.branch).map(({ id }) => id);
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.deepEqual(new Set(messages()), new Set([stale.id, message.id]));
+    await commandRuntime.runRoleCommand("manager", "open", ctx);
+    assert.ifError(underlyingError);
+    assert.equal(transitions.activeManager(), true);
+    assert.ok(notices.includes("Manager mode active."));
+    assert.deepEqual(messages(), [message.id]);
+    assert.deepEqual(
+      readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
+      assignment,
+    );
+    unavailableInventoryRead = inventoryReads + 2;
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.equal(inventoryReads, unavailableInventoryRead);
+    assert.deepEqual(
+      readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
+      assignment,
+    );
+    assert.deepEqual(messages(), [message.id]);
+    loseAuthorityOnInventoryRead = inventoryReads + 2;
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.equal(authorityObservable, false);
+    assert.deepEqual(
+      readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
+      assignment,
+    );
+    assert.deepEqual(messages(), [message.id]);
+    authorityObservable = true;
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.equal(readProjectAssignment(runtime, canonicalRepoKey, assignment.branch), undefined);
+    assert.deepEqual(messages(), []);
+    assert.deepEqual(readManagerRecoveryReference(runtime, canonicalRepoKey), {
+      version: 1,
+      canonicalRepoKey,
+      piSessionId: sessionId,
+      piSessionFile: sessionFile,
+    });
+    const status = readManagerDescriptorStatus(runtime, canonicalRepoKey);
+    assert.equal(status?.live, true);
+    assert.equal(status?.descriptor.piSessionId, sessionId);
+    assert.deepEqual(status?.descriptor.build, HERDSMAN_BUILD);
+    assert.deepEqual(status?.descriptor.nativeIdentity, { backend: "core", binding });
+    await commandRuntime.runRoleCommand("manager", "leave", ctx);
+    assert.ifError(underlyingError);
+    assert.equal(transitions.activeManager(), false);
+    assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
+    assert.equal(readManagerRecoveryReference(runtime, canonicalRepoKey), undefined);
+    assert.ok(notices.some((notice) => notice.startsWith("Lead execution:")));
+  } finally {
+    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+    if (oldSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = oldSocket;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Manager auto-start finalization suspends and invalidates Lead when rollback release fails", async () => {
   const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
