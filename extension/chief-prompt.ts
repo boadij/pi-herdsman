@@ -1,4 +1,6 @@
 import { dirname, resolve } from "node:path";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 
 export type ChiefPromptOptions = {
   contextFiles?: readonly { path?: string; content?: string }[];
@@ -35,4 +37,24 @@ export function chiefSystemPrompt(
   ]
     .filter((section): section is string => section !== undefined)
     .join("\n\n");
+}
+
+// Retain the native tool loadout and discovery, not the previous role's instructions.
+export function projectChiefSystemPrompt(
+  messages: ContextWithSystemEvent["messages"],
+  content: string | undefined,
+  codemodeActive: boolean,
+): ContextWithSystemEvent["messages"] {
+  const head = getCurrentSystemMessage(messages);
+  const codemode = content && codemodeActive ? head?.sections?.codemode : undefined;
+  return [
+    {
+      role: "system",
+      content: content ?? "No active Herdsman role is verified for this Pi session.",
+      timestamp: head?.timestamp ?? 0,
+      ...(content && head?.toolsAdded ? { toolsAdded: head.toolsAdded } : {}),
+      ...(codemode ? { sections: { codemode } } : {}),
+    },
+    ...messages.filter(({ role }) => role !== "system"),
+  ];
 }

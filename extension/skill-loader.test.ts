@@ -7,6 +7,8 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
+  getCurrentSystemMessage,
+  getCurrentSystemPrompt,
   getCurrentTools,
 } from "@earendil-works/pi-ai";
 import {
@@ -20,6 +22,7 @@ import {
   type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { registerSkillLoader } from "./skill-loader.ts";
+import { projectChiefSystemPrompt } from "./chief-prompt.ts";
 
 function testSkill(cwd: string, name: string, disableModelInvocation = false): Skill {
   const filePath = join(cwd, `${name}.md`);
@@ -64,6 +67,7 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
   let tools: string[] | undefined;
   let skills = [guide, manual];
   let chief = false;
+  let projectChief = false;
   let shadowRead = false;
   function resourceOptions(mode: "only" | "on") {
     return {
@@ -77,7 +81,6 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
       noThemes: true,
       skillsOverride: () => ({ skills: [guide, manual], diagnostics: [] }),
       extensionFactories: [
-        createCodemodeExtension({ mode }),
         (pi: ExtensionAPI) => {
           pi.on("before_agent_start", (event) => {
             if (shadowRead) {
@@ -94,9 +97,22 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
             }
             if (tools) pi.setActiveTools(tools);
             event.systemPromptOptions.skills = skills;
+            if (projectChief)
+              event.systemPromptOptions.sections.project_context = "PROJECT CONTEXT SENTINEL";
           });
           registerSkillLoader(pi, () => chief);
+          pi.on("context_with_system", (event) => {
+            if (projectChief)
+              return {
+                messages: projectChiefSystemPrompt(
+                  event.messages,
+                  "CHIEF PROMPT SENTINEL",
+                  pi.getActiveTools().includes("codemode"),
+                ),
+              };
+          });
         },
+        createCodemodeExtension({ mode }),
       ],
     };
   }
@@ -125,6 +141,8 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
   const session = await startSession();
 
   let declarations: ReturnType<typeof getCurrentTools> = [];
+  let codemodeSection = "";
+  let modelPrompt = "";
   async function prompt(
     call?: ReturnType<typeof fauxToolCall>,
     afterDeclaration?: () => void,
@@ -132,15 +150,20 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
     onNextDeclarations?: (nextDeclarations: ReturnType<typeof getCurrentTools>) => void,
   ) {
     declarations = [];
+    codemodeSection = "";
+    modelPrompt = "";
     faux.setResponses([
       (context) => {
         declarations = getCurrentTools(context.messages);
+        codemodeSection = getCurrentSystemMessage(context.messages)?.sections?.codemode ?? "";
+        modelPrompt = getCurrentSystemPrompt(context.messages);
         afterDeclaration?.();
         return call
           ? fauxAssistantMessage([call], { stopReason: "toolUse" })
           : fauxAssistantMessage("done");
       },
       (context) => {
+        codemodeSection = getCurrentSystemMessage(context.messages)?.sections?.codemode ?? "";
         onNextDeclarations?.(getCurrentTools(context.messages));
         return fauxAssistantMessage("done");
       },
@@ -194,11 +217,11 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
     if (nonReader === "codemode") {
       assert.equal(declaration, undefined);
       assert.ok(session.getCallableToolNames().includes("load_skill"));
-      const codemode = declarations.find(({ name }) => name === "codemode");
-      assert.ok(codemode?.description.includes("Do not reload a skill"));
-      assert.ok(codemode?.description.includes('- "guide":'));
-      assert.ok(!codemode?.description.includes('"manual"'));
-      assert.ok(!codemode?.description.includes(cwd));
+      assert.ok(declarations.some(({ name }) => name === "codemode"));
+      assert.ok(codemodeSection.includes("Do not reload a skill"));
+      assert.ok(codemodeSection.includes('- "guide":'));
+      assert.ok(!codemodeSection.includes('"manual"'));
+      assert.ok(!codemodeSection.includes(cwd));
       const registered = session.getAllTools().find(({ name }) => name === "load_skill");
       assert.ok(registered?.description.includes("Do not reload a skill"));
       assert.ok(
@@ -228,11 +251,17 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
   assert.ok(session.getCallableToolNames().includes("load_skill"));
   await prompt(
     fauxToolCall("codemode", {
-      code: 'text(await tools.load_skill({ name: "guide" }));',
+      code: 'text(await api("load_skill")); text(await tools.load_skill({ name: "guide" }));',
     }),
   );
   assert.equal(lastToolResult().toolName, "codemode");
   assert.equal(lastToolResult().isError, false);
+  assert.match(
+    lastToolResult()
+      .content.map((item) => (item.type === "text" ? item.text : ""))
+      .join("\\n"),
+    /Do not reload a skill/,
+  );
   assert.match(
     lastToolResult()
       .content.map((item) => (item.type === "text" ? item.text : ""))
@@ -292,8 +321,21 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
   assert.ok(!chiefDeclaration.description.includes('- "guide":'));
   assert.equal(lastToolResult().isError, false);
 
+  // Exercise the same projection as the Coordinator runtime against real Pi discovery.
+  projectChief = true;
+  tools = ["load_skill", "codemode"];
+  assert.equal(await prompt(), undefined);
+  assert.match(modelPrompt, /CHIEF PROMPT SENTINEL/);
+  assert.doesNotMatch(modelPrompt, /PROJECT CONTEXT SENTINEL/);
+  assert.ok(codemodeSection.includes('- "user-guide":'));
+  assert.ok(!codemodeSection.includes('- "guide":'));
+  assert.ok(declarations.some(({ name }) => name === "codemode"));
+  projectChief = false;
+  tools = ["load_skill", "read"];
+
   skills = [guide];
   assert.equal(await prompt(), undefined, "Chief has no user-scoped skills");
+  assert.doesNotMatch(modelPrompt, /CHIEF PROMPT SENTINEL/);
   chief = false;
   assert.ok(await prompt(), "project skills return outside Chief scope");
 
@@ -324,8 +366,12 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
   assert.ok(!nextDeclarations.some(({ name }) => name === "load_skill"));
   const nextCodemode = nextDeclarations.find(({ name }) => name === "codemode");
   assert.ok(nextCodemode);
-  assert.ok(!nextCodemode.description.includes('- "guide":'));
+  // Discovery is a prompt-start snapshot; execution authorization changes immediately.
+  assert.ok(codemodeSection.includes('- "guide":'));
   assert.ok(!session.getCallableToolNames().includes("load_skill"));
+  tools = ["load_skill", "bash", "codemode"];
+  await prompt();
+  assert.ok(!codemodeSection.includes('- "guide":'));
 
   tools = ["load_skill"];
   skills = [guide];
