@@ -31,6 +31,7 @@ import {
   verifyCoreAppIdentity,
   verifyCoreAppLead,
 } from "./core-app-smoke.mjs";
+import packageMetadata from "../package.json" with { type: "json" };
 import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
   correlatedOwnedAgentQuestion,
@@ -14876,7 +14877,7 @@ async function runCoreAppSmoke(args) {
       ctx.managerScenario = {
         revision,
         node: process.version,
-        pi: "1.8.0",
+        pi: packageMetadata.piHerdsman.runtime.pi,
         core: "0.1.23",
         canonicalRepoKey: managerScopeKey,
         executionMode: "tui",
@@ -15150,7 +15151,7 @@ async function runCoreAppSmoke(args) {
         JSON.stringify(
           {
             revision,
-            pi: "1.8.0",
+            pi: packageMetadata.piHerdsman.runtime.pi,
             core: "0.1.23",
             rootId,
             rootTerminal: target.address,
@@ -15265,7 +15266,7 @@ async function runCoreAppSmoke(args) {
     );
     const provenance = {
       revision,
-      pi: "1.8.0",
+      pi: packageMetadata.piHerdsman.runtime.pi,
       core: "0.1.23",
       rootId,
       rootTerminal: target.address,

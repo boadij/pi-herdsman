@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.58.6](https://github.com/boadij/pi-herdsman/compare/v0.58.5...v0.58.6) (2026-12-09)
+
+
+### Fixes
+
+* **chief:** preserve native Codemode tool and skill discovery without exposing project-specific instructions ([115dc9d](https://github.com/boadij/pi-herdsman/commit/115dc9d2ddf2fb65f50edeb356efd42f035e6d39))
+
+
+### Other Changes
+
+* **deps:** update dependency pi-bots to v0.7.0 ([#1323](https://github.com/boadij/pi-herdsman/issues/1323)) ([2ac5945](https://github.com/boadij/pi-herdsman/commit/2ac594583019d72c4aa97deb812c664e8f848a92))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.6 ([#1321](https://github.com/boadij/pi-herdsman/issues/1321)) ([a56c97c](https://github.com/boadij/pi-herdsman/commit/a56c97cdd3e32d185be1f46e28ca70f6d8c5bf0a))
+* **deps:** update node.js to v26.15.0 ([#1324](https://github.com/boadij/pi-herdsman/issues/1324)) ([9e01bd5](https://github.com/boadij/pi-herdsman/commit/9e01bd5b107fffa5aac19ae5abf305a07dffe66e))
+* **deps:** update Pi runtime and SDK to v1.9.0 ([115dc9d](https://github.com/boadij/pi-herdsman/commit/115dc9d2ddf2fb65f50edeb356efd42f035e6d39))
+
+## [0.58.5](https://github.com/boadij/pi-herdsman/compare/v0.58.4...v0.58.5) (2026-12-08)
+
+
+### Fixes
+
+* **deps:** unify vendored GitHub skill snapshot policies ([#1307](https://github.com/boadij/pi-herdsman/issues/1307)) ([1769dff](https://github.com/boadij/pi-herdsman/commit/1769dff0d73b172990cb1a1020efe540eebf2ca3))
+* **herdr:** tolerate transient shell settlement evidence ([#1317](https://github.com/boadij/pi-herdsman/issues/1317)) ([e933705](https://github.com/boadij/pi-herdsman/commit/e93370580b624b6505623fbe410c88a1e47f2ba5))
+* **manager:** support validated Pi root symlinks ([#1318](https://github.com/boadij/pi-herdsman/issues/1318)) ([d928c17](https://github.com/boadij/pi-herdsman/commit/d928c173593842960da3ee32728720b77f86b2af))
+
+
+### Performance
+
+* **ci:** validate affected contracts instead of unrelated work ([#1310](https://github.com/boadij/pi-herdsman/issues/1310)) ([e16f9cc](https://github.com/boadij/pi-herdsman/commit/e16f9cccba208265d21e5c720636d04ebc1f9c51))
+* **docker:** reuse independently versioned image layers ([#1316](https://github.com/boadij/pi-herdsman/issues/1316)) ([ea8c732](https://github.com/boadij/pi-herdsman/commit/ea8c732f17fa7fa6dc9999d92d0575c40f398aee))
+
+
+### Other Changes
+
+* **deps:** update vendored GitHub skills ([#1309](https://github.com/boadij/pi-herdsman/issues/1309)) ([018bdce](https://github.com/boadij/pi-herdsman/commit/018bdced0d917c7f502294fb008cfc62935ee642))
+
 ## [0.58.4](https://github.com/boadij/pi-herdsman/compare/v0.58.3...v0.58.4) (2026-12-07)
 
 
