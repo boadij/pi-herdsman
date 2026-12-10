@@ -89,6 +89,10 @@ async function managerDelegateAssignmentTest(
       : `/tmp/herdr-${randomUUID()}.sock`;
   const lifecycleSocketPath = process.env.HERDR_SOCKET_PATH;
   t.after(() => {
+    realFs.rmSync(supervisionRuntime(lifecycleSocketPath!).assignments, {
+      recursive: true,
+      force: true,
+    });
     if (process.platform === "win32") return;
     try {
       realFs.unlinkSync(lifecycleSocketPath!);

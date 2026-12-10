@@ -4174,21 +4174,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 verifyManagerAuthority("project assignment was published");
                 evidenceScope?.verify();
                 evidenceScope?.verifyProvenance();
-                const competingClaim = host
-                  .listProjectAssignments(runtime, manager.repoKey)
-                  .find((existing) => {
-                    if (existing.id === assignment.id) return false;
-                    let claimedPath = existing.checkoutPath;
-                    if (!claimedPath) {
-                      const saved = readAssignmentSessionCheckout(existing);
-                      if (saved.status === "verified") claimedPath = saved.cwd;
-                    }
-                    return !!claimedPath && sameDirectory(claimedPath, assignment.checkoutPath!);
-                  });
-                if (competingClaim)
-                  throw new Error(
-                    `Checkout is already claimed by managed assignment ${competingClaim.branch}; resume that work instead.`,
-                  );
               },
               host.onProjectAssignmentAuthorityWaitOccupied,
             );
