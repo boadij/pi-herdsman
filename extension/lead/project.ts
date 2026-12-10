@@ -3947,6 +3947,89 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         operation.action === "resume"
           ? resolveAssignmentCheckout(assignment, topology.worktrees, savedSessionCwd)
           : undefined;
+      async function resolveComparisonTarget(baseRef: string | undefined) {
+        if (!baseRef) return;
+        const destinationRef = `refs/heads/${assignment.branch}`;
+        try {
+          const destination = await pi.exec(
+            "git",
+            ["for-each-ref", "--format=%(refname)", destinationRef],
+            { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
+          );
+          if (destination.code !== 0 || destination.killed || destination.truncated)
+            throw new Error("branch lookup unavailable");
+          const branchExists = String(destination.stdout ?? "")
+            .split(/\r?\n/u)
+            .includes(destinationRef);
+          if (!branchExists) {
+            const base = await pi.exec(
+              "git",
+              ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", baseRef],
+              { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
+            );
+            signal?.throwIfAborted();
+            if (base.killed || base.truncated)
+              throw new Error("comparison base lookup unavailable");
+            const ref = String(base.stdout ?? "").trim();
+            const refs = ref ? ref.split(/\r?\n/u) : [];
+            const shortName = ref.replace(/^refs\/(?:heads|remotes)\//u, "");
+            if (
+              base.code === 0 &&
+              !base.stderr?.trim() &&
+              refs.length === 1 &&
+              /^refs\/(?:heads|remotes)\/.+$/u.test(ref) &&
+              (baseRef === ref || baseRef === shortName) &&
+              ref !== destinationRef
+            )
+              comparisonTarget = ref;
+            else if (
+              base.code === 0 &&
+              !base.stderr?.trim() &&
+              !ref &&
+              /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(baseRef)
+            ) {
+              const commit = await pi.exec(
+                "git",
+                ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`],
+                { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
+              );
+              signal?.throwIfAborted();
+              if (commit.code !== 0 || commit.killed || commit.truncated || commit.stderr?.trim())
+                throw new Error("comparison commit lookup unavailable");
+              const sha = String(commit.stdout ?? "").trim();
+              if (sha === baseRef.toLowerCase()) {
+                // ponytail: infer only from exact local branch tips at creation time;
+                // Git ancestry alone cannot establish later PR retargeting intent.
+                const parents = await pi.exec(
+                  "git",
+                  ["for-each-ref", `--points-at=${sha}`, "--format=%(refname)", "refs/heads/"],
+                  { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
+                );
+                signal?.throwIfAborted();
+                if (
+                  parents.code !== 0 ||
+                  parents.killed ||
+                  parents.truncated ||
+                  parents.stderr?.trim()
+                )
+                  throw new Error("comparison branch lookup unavailable");
+                const candidates = String(parents.stdout ?? "")
+                  .split(/\r?\n/u)
+                  .filter(Boolean);
+                if (
+                  candidates.length === 1 &&
+                  /^refs\/heads\/.+$/u.test(candidates[0]!) &&
+                  candidates[0] !== destinationRef
+                )
+                  comparisonTarget = candidates[0];
+              }
+            }
+          }
+        } catch {
+          if (signal?.aborted) throw signal.reason;
+          comparisonWarning = "Could not initialize the branch comparison target.";
+        }
+      }
       const matchingWorktrees =
         operation.action === "resume"
           ? assignedPlacement?.status === "matched"
@@ -3964,6 +4047,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           )
         )
           throw new Error("Unresolved Coordinator startup blocks Core assignment");
+        await resolveComparisonTarget(operation.base);
         const dataRoot = herdsmanDataRoot();
         const root = join(dataRoot, "worktrees");
         mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -4019,94 +4103,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       } else {
         if (operation.action === "resume")
           throw new Error("The existing project checkout is unavailable");
-        if (operation.action === "delegate" && operation.base) {
-          const destinationRef = `refs/heads/${assignment.branch}`;
-          try {
-            const destination = await pi.exec(
-              "git",
-              ["for-each-ref", "--format=%(refname)", destinationRef],
-              { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
-            );
-            if (destination.code !== 0 || destination.killed || destination.truncated)
-              throw new Error("branch lookup unavailable");
-            const branchExists = String(destination.stdout ?? "")
-              .split(/\r?\n/u)
-              .includes(destinationRef);
-            if (!branchExists) {
-              const base = await pi.exec(
-                "git",
-                [
-                  "rev-parse",
-                  "--symbolic-full-name",
-                  "--verify",
-                  "--end-of-options",
-                  operation.base,
-                ],
-                { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
-              );
-              signal?.throwIfAborted();
-              if (base.killed || base.truncated)
-                throw new Error("comparison base lookup unavailable");
-              const ref = String(base.stdout ?? "").trim();
-              const refs = ref ? ref.split(/\r?\n/u) : [];
-              const shortName = ref.replace(/^refs\/(?:heads|remotes)\//u, "");
-              if (
-                base.code === 0 &&
-                !base.stderr?.trim() &&
-                refs.length === 1 &&
-                /^refs\/(?:heads|remotes)\/.+$/u.test(ref) &&
-                (operation.base === ref || operation.base === shortName) &&
-                ref !== destinationRef
-              )
-                comparisonTarget = ref;
-              else if (
-                base.code === 0 &&
-                !base.stderr?.trim() &&
-                !ref &&
-                /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(operation.base)
-              ) {
-                const commit = await pi.exec(
-                  "git",
-                  ["rev-parse", "--verify", "--end-of-options", `${operation.base}^{commit}`],
-                  { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
-                );
-                signal?.throwIfAborted();
-                if (commit.code !== 0 || commit.killed || commit.truncated || commit.stderr?.trim())
-                  throw new Error("comparison commit lookup unavailable");
-                const sha = String(commit.stdout ?? "").trim();
-                if (sha === operation.base.toLowerCase()) {
-                  // ponytail: infer only from exact local branch tips at creation time;
-                  // Git ancestry alone cannot establish later PR retargeting intent.
-                  const parents = await pi.exec(
-                    "git",
-                    ["for-each-ref", `--points-at=${sha}`, "--format=%(refname)", "refs/heads/"],
-                    { cwd: localScope.checkoutPath, signal, timeout: 3_000 },
-                  );
-                  signal?.throwIfAborted();
-                  if (
-                    parents.code !== 0 ||
-                    parents.killed ||
-                    parents.truncated ||
-                    parents.stderr?.trim()
-                  )
-                    throw new Error("comparison branch lookup unavailable");
-                  const candidates = String(parents.stdout ?? "")
-                    .split(/\r?\n/u)
-                    .filter(Boolean);
-                  if (
-                    candidates.length === 1 &&
-                    /^refs\/heads\/.+$/u.test(candidates[0]!) &&
-                    candidates[0] !== destinationRef
-                  )
-                    comparisonTarget = candidates[0];
-                }
-              }
-            }
-          } catch {
-            if (signal?.aborted) throw signal.reason;
-            comparisonWarning = "Could not initialize the branch comparison target.";
-          }
-        }
+        await resolveComparisonTarget(operation.base);
         const args = [
           "worktree",
           "create",
@@ -4236,7 +4233,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         if (authorize) authorize(publish);
         else publish();
       };
+      const assertManagerCurrent = async () => {
+        const fresh = await currentManager(ctx);
+        if (!fresh || !sameManagerDescriptor(fresh, manager))
+          throw new Error("Manager changed during project activation");
+      };
       if (core) {
+        await initializeComparisonTarget();
         const projectTrusted = effectiveProjectTrusted!;
         const { launchArgs, expectedStartupModel } = prepareLaunch(
           selectedDefinition!,
@@ -4310,6 +4313,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
               branch,
               checkout: cwd,
               status: "ready",
+              ...(comparisonWarning ? { comparison_warning: comparisonWarning } : {}),
             };
             return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
           }
@@ -4361,12 +4365,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           (isPiAgent(agent) &&
             (herdrSessionId(agent) === assignment.id ||
               (agent.pane_id === initialPaneId && agent.tab_id === initialTabId))));
-      const assertManagerCurrent = async () => {
-        const fresh = await currentManager(ctx);
-        if (!fresh || !sameManagerDescriptor(fresh, manager))
-          throw new Error("Manager changed during project activation");
-      };
-      if (operation.action === "delegate" && comparisonTarget) {
+      async function initializeComparisonTarget() {
+        if (!comparisonTarget) return;
         await assertManagerCurrent();
         await assertAssignedGitCheckout(cwd!);
         try {
@@ -4423,6 +4423,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           comparisonWarning = "Could not initialize the branch comparison target.";
         }
       }
+      await initializeComparisonTarget();
       const verifyLeadCandidate = (
         candidate: any,
         panes: HerdrRecord[],

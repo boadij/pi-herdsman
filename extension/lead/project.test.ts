@@ -3180,6 +3180,8 @@ test(
     let failHandoff = false;
     let checkoutPath: string | undefined;
     let branch = "project/core-assignment";
+    let expectedComparison: string | undefined;
+    let failComparisonLookup = false;
     type Host = Parameters<typeof createLeadProjectRuntime>[0];
     const launchCoreAssignedLead: NonNullable<Host["launchCoreAssignedLead"]> = async (
       _ctx,
@@ -3194,6 +3196,9 @@ test(
       assert.ok(coordinatorAdmissionClaimIsCurrent(intent.admission, undefined, native));
       assert.equal(SessionManager.open(intent.sessionFile).getSessionId(), intent.sessionId);
       assert.equal(git(["branch", "--show-current"], intent.checkoutPath).stdout.trim(), branch);
+      const comparison = git(["config", "--local", "--get-all", `branch.${branch}.herdsman-base`]);
+      assert.equal(comparison.code, expectedComparison === undefined ? 1 : 0);
+      assert.equal(comparison.stdout.trim(), expectedComparison ?? "");
       checkoutPath = intent.checkoutPath;
       t.after(() => realFs.rmSync(intent.checkoutPath, { recursive: true, force: true }));
       input.withAuthority(() => {
@@ -3207,6 +3212,8 @@ test(
       pi: {
         exec: async (command: string, args: string[], options: { cwd: string }) => {
           assert.equal(command, "git");
+          if (failComparisonLookup && args[0] === "for-each-ref")
+            return { code: 128, stdout: "", stderr: "lookup unavailable", killed: false };
           return git(args, options.cwd);
         },
         getThinkingLevel: () => "off",
@@ -3241,10 +3248,10 @@ test(
       HERDSMAN_EXTENSION_PATH,
       leadCoordinationTools: [],
     } as unknown as Host);
-    const start = () =>
+    const start = (base?: string) =>
       project.executeStaff(
         "project",
-        { action: "delegate", branch, task: "Do the work." },
+        { action: "delegate", branch, task: "Do the work.", ...(base ? { base } : {}) },
         undefined,
         undefined,
         ctx,
@@ -3304,5 +3311,51 @@ test(
     assert.equal(git(["branch", "--show-current"], retained.checkoutPath).stdout.trim(), branch);
     assert.equal(handedOff, false);
     await assertDuplicateRefused(3);
+
+    await t.test("Core comparison metadata shares fresh branch and commit policy", async () => {
+      loseReply = failHandoff = false;
+      const base = git(["symbolic-ref", "HEAD"]).stdout.trim();
+      assert.ok(base.startsWith("refs/heads/"));
+      assert.equal(
+        git([
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "-qm",
+          "new tip",
+          "--allow-empty",
+        ]).code,
+        0,
+      );
+      const sha = git(["rev-parse", "HEAD"]).stdout.trim();
+      // Only the primary branch points to the new tip until the first delegation.
+      for (const [name, explicit, target] of [
+        ["unique-commit", sha, base],
+        ["ambiguous-commit", sha, undefined],
+        ["explicit", base, base],
+        ["existing", base, "refs/heads/existing-comparison"],
+        ["lookup-failure", base, undefined],
+      ] as const) {
+        branch = `project/comparison-${name}`;
+        expectedComparison = target;
+        if (name === "existing") {
+          assert.equal(
+            git(["config", "--local", `branch.${branch}.herdsman-base`, target]).code,
+            0,
+          );
+        }
+        failComparisonLookup = name === "lookup-failure";
+        const result = await start(explicit);
+        assert.equal(result.details.status, "ready");
+        assert.equal(
+          result.details.comparison_warning,
+          failComparisonLookup ? "Could not initialize the branch comparison target." : undefined,
+        );
+      }
+    });
   },
 );
