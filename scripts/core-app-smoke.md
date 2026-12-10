@@ -1,6 +1,6 @@
 # Isolated Core smoke
 
-On non-root macOS with the supported user installations of Pi 1.8.0 and Herdr
+On non-root macOS with the supported user installations of Pi 1.9.0 and Herdr
 Core 0.1.23 and the normal build’s Rust toolchain, run:
 
 ```sh

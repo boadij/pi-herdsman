@@ -10,6 +10,7 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { coreAppParallelTask, decide } from "./smoke-faux.mjs";
+import packageMetadata from "../package.json" with { type: "json" };
 
 // Only the Core smoke fixture uses this wire adapter; Pi still runs its real provider client.
 export function coreAppCompletion({ model, messages, tools }, models) {
@@ -195,8 +196,9 @@ export async function coreAppExecutables() {
       async (relative) => trustedExecutable(await realpath(join(home, relative))),
     ),
   );
-  if (pi !== join(home, ".local/share/pi/versions/1.8.0/pi"))
-    throw new Error("Core smoke requires the supported Pi 1.8.0 installation");
+  const version = packageMetadata.piHerdsman.runtime.pi;
+  if (pi !== join(home, ".local/share/pi/versions", version, "pi"))
+    throw new Error(`Core smoke requires the supported Pi ${version} installation`);
   return { core, pi, home };
 }
 

@@ -18,6 +18,7 @@ import {
 import { freshTerminalRootSessionId } from "./mailbox.ts";
 import { sessionActivationLockPath } from "./lock.ts";
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
+import packageMetadata from "../package.json" with { type: "json" };
 
 const PI = "PI_HERDSMAN_CORE_PI";
 const RESERVATION = "PI_HERDSMAN_CORE_RESERVATION";
@@ -400,7 +401,8 @@ export async function observeOrdinaryCoreSession(
   const home = realpathSync(userInfo().homedir);
   const pi = trustedInstalledExecutable(join(home, ".local/share/pi/current/pi"), uid);
   check(
-    pi === join(home, ".local/share/pi/versions/1.8.0/pi") && process.execPath === pi,
+    pi === join(home, ".local/share/pi/versions", packageMetadata.piHerdsman.runtime.pi, "pi") &&
+      process.execPath === pi,
     "not the supported native Pi release",
   );
   const core = trustedInstalledExecutable(
