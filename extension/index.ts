@@ -1962,7 +1962,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         ),
     };
     prepareSupervisionMessage = (ctx, inventory) =>
-      leadRuntimes.supervisionUiRuntime!.prepareMessage(ctx, inventory);
+      leadRuntimes.supervisionUiRuntime!.prepareMessage(
+        ctx,
+        inventory,
+        coreLead && activeRole() === "manager"
+          ? () => projectRuntime.observeCoreStaff(ctx, ctx.signal)
+          : undefined,
+      );
     const assertChiefProjectAuthority = async (ctx: ExtensionContext) => {
       if (
         !isCurrentChief(ctx) ||

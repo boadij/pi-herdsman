@@ -766,6 +766,35 @@ test("Supervision context formatting preserves state, safety, and bounded record
   }
 });
 
+test("Core Manager staff displays retained startup without inventing reports", () => {
+  const work = [
+    { branch: "project", session: "lead-session", status: "unknown" as const, startup: "pending" },
+  ];
+  const context = formatSupervisionContext(
+    { leads: [], work },
+    {
+      status: "fresh",
+      role: "manager",
+      coreManager: true,
+    },
+  );
+  const rendered = renderedText(
+    renderCoordinationResult(
+      "staff",
+      "list",
+      { details: { ok: true, work } },
+      { expanded: true },
+      presentationTheme,
+      {},
+    ),
+  );
+  for (const text of [context, rendered]) {
+    assert.match(text, /project · unknown · startup=pending/);
+    assert.doesNotMatch(text, /direct_leads:|workspace=|target:/);
+  }
+  assert.match(context, /unknown means liveness was not verified/);
+});
+
 test("Manager supervision context identifies relationships and selectors", () => {
   const lead = {
     displayName: "Lead",

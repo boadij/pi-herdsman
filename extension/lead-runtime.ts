@@ -8224,6 +8224,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     prepareMessage: async (
       ctx: ExtensionContext,
       inventory?: HerdrSessionSnapshot,
+      observeCoreStaff?: () => ReturnType<LeadProjectRuntime["observeCoreStaff"]>,
     ): Promise<{ customType: string; content: string; display: boolean } | undefined> => {
       if (!host.isCurrentChief(ctx) && host.activeRole() !== "manager") return;
       const currentGeneration = generation(ctx);
@@ -8231,7 +8232,12 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         (host.isCurrentChief(ctx) || host.activeRole() === "manager") &&
         generation(ctx) === currentGeneration;
       try {
-        const result = await refresh(ctx, inventory, true);
+        const result = observeCoreStaff
+          ? await observeCoreStaff().then(
+              (work) => ({ snapshot: { leads: [], work }, status: "fresh" as const }),
+              () => ({ snapshot: undefined, status: "unavailable" as const }),
+            )
+          : await refresh(ctx, inventory, true);
         if (!result || !isCurrent()) return;
         const { snapshot, status: contextStatus } = result;
         const targets = new Map<string, string>();
@@ -8371,6 +8377,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           status: contextStatus,
           role: host.activeRole() === "manager" ? "manager" : "chief",
           targets,
+          coreManager: !!observeCoreStaff,
           ...(git ? { git } : {}),
         });
         for (const candidate of candidates)

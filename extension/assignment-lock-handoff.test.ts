@@ -2849,6 +2849,16 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
     const status = (result: Awaited<ReturnType<typeof reconcile>>) =>
       "status" in result.details ? result.details.status : undefined;
     try {
+      const staff = await project.executeStaff(
+        "staff",
+        { action: "list" },
+        undefined,
+        undefined,
+        managerCtx as never,
+      );
+      assert.deepEqual(staff.details.work, await project.observeCoreStaff(managerCtx as never));
+      assert.equal(staff.details.work[0]?.status, "unknown");
+      assert.ok(staff.details.work[0]?.startup);
       assert.equal(status(await reconcile()), "handoff_incomplete");
       assert.equal(storage.readCoordinatorStartAttempt(runtime, sessionId), undefined);
       const receipt = handoff as unknown as { details: Record<string, unknown> };

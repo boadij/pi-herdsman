@@ -5254,6 +5254,44 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           if (statSync(promptPath, { throwIfNoEntry: false })) unlinkSync(promptPath);
     }
   };
+  const observeCoreStaff = async (
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+    authority?: Awaited<ReturnType<typeof currentManager>>,
+  ) => {
+    authority ??= await currentManager(ctx);
+    if (
+      activeRole() !== "manager" ||
+      leadRuntime.roleSuspended ||
+      authority?.nativeIdentity?.backend !== "core"
+    )
+      throw new Error("Core staff requires verified active Manager authority");
+    const runtime = supervisionRuntime();
+    const work = [];
+    for (const assignment of listProjectAssignments(runtime, authority.repoKey)) {
+      signal?.throwIfAborted();
+      const startup = readCoordinatorStartupRecord(runtime, assignment.id);
+      const live =
+        !startup && (await host.observeCoreAssignedLead?.(assignment, signal).catch(() => false));
+      const current = readProjectAssignment(runtime, assignment.repoKey, assignment.branch);
+      if (!isDeepStrictEqual(current, assignment)) continue;
+      work.push({
+        branch: assignment.branch,
+        session: assignment.id,
+        status: live ? ("active" as const) : ("unknown" as const),
+        ...(startup && { startup: startup.version === 2 ? startup.phase : "retained" }),
+      });
+    }
+    const current = await currentManager(ctx);
+    if (
+      activeRole() !== "manager" ||
+      leadRuntime.roleSuspended ||
+      !current ||
+      !sameManagerDescriptor(current, authority)
+    )
+      throw new Error("Manager authority changed");
+    return work;
+  };
   const executeStaff = async (
     _id: string,
     raw: unknown,
@@ -5303,26 +5341,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       if (params.action !== "list" && params.action !== "delegate")
         throw new Error("Core Manager supports only fresh delegation and read-only project status");
       if (params.action === "list") {
-        const runtime = supervisionRuntime();
-        const work = [];
-        for (const assignment of listProjectAssignments(runtime, authority.repoKey)) {
-          signal?.throwIfAborted();
-          const startup = readCoordinatorStartupRecord(runtime, assignment.id);
-          const live =
-            !startup &&
-            (await host.observeCoreAssignedLead?.(assignment, signal).catch(() => false));
-          const current = readProjectAssignment(runtime, assignment.repoKey, assignment.branch);
-          if (!isDeepStrictEqual(current, assignment)) continue;
-          work.push({
-            branch: assignment.branch,
-            session: assignment.id,
-            status: live ? "active" : "unknown",
-            ...(startup && { startup: startup.version === 2 ? startup.phase : "retained" }),
-          });
-        }
-        const current = await currentManager(ctx);
-        if (!current || !sameManagerDescriptor(current, authority))
-          throw new Error("Manager authority changed");
+        const work = await observeCoreStaff(ctx, signal, authority);
         const details = { ok: true, action: "list", work };
         return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
       }
@@ -6388,6 +6407,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     setRepositoryMergeOverride,
     forgetLegacyProjectAssignment,
     executeStaff,
+    observeCoreStaff,
     updateAssignmentEvidence,
     inspectRequiredEvidence,
     removeRequiredEvidence,

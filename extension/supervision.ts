@@ -4862,6 +4862,7 @@ export type ProjectWorkSnapshot = Readonly<{
   branch: string;
   session: string;
   status: ProjectWorkStatus;
+  startup?: string;
   runtimeState?: RuntimeState;
   task?: string;
   issue?: string;
