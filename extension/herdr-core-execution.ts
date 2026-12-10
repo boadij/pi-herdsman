@@ -70,13 +70,14 @@ export function coreTerminalOwner(
   binding: CoreBinding | OrdinaryCoreBinding,
   withSessionAuthority?: (dispatch: () => void) => void,
   restoredOrdinary = false,
+  ownerWorkspaceId?: string,
 ): FreshTerminalOwner {
   const verifyRecoveryScope = (
     workspaceId: string,
     identity: Parameters<NonNullable<FreshTerminalOwner["recoverSettled"]>>[1],
   ) => {
     if (
-      workspaceId !== coreWorkspace(binding.server.id, binding.session.id) ||
+      workspaceId !== (ownerWorkspaceId ?? coreWorkspace(binding.server.id, binding.session.id)) ||
       identity.cwd !== binding.process.cwd
     )
       throw new Error("Core recovery workspace or checkout does not match the owner");
@@ -150,15 +151,15 @@ export function coreTerminalOwner(
         binding,
       );
     },
+    verifyHistoricalAssignment(workspaceId, { paneId, cwd, session }, startup) {
+      verifyRecoveryScope(workspaceId, { paneId, cwd, session });
+      verifyCoreAgentObservationProof(
+        binding,
+        { address: paneId, cwd, session },
+        startup.execution,
+      );
+    },
     ...("terminal" in binding && {
-      verifyHistoricalAssignment(workspaceId, { paneId, cwd, session }, startup) {
-        verifyRecoveryScope(workspaceId, { paneId, cwd, session });
-        verifyCoreAgentObservationProof(
-          binding,
-          { address: paneId, cwd, session },
-          startup.execution,
-        );
-      },
       recoverSettled: (...args) => recover("clean_exit", ...args),
       ...(restoredOrdinary &&
         withSessionAuthority && {
@@ -169,7 +170,7 @@ export function coreTerminalOwner(
         }),
     }),
     observe({ paneId, cwd, session }, startup, signal) {
-      return observeCoreAgent(
+      return observeCoreAgentExecution(
         binding,
         { address: paneId, cwd, session },
         startup.execution,
@@ -199,8 +200,11 @@ export function coreManagedAdmission(
         verifyAssignedOwner,
       );
       return {
-        owner: coreTerminalOwner(child, (dispatch) =>
-          withSessionAuthority(child.session.id, dispatch),
+        owner: coreTerminalOwner(
+          child,
+          (dispatch) => withSessionAuthority(child.session.id, dispatch),
+          false,
+          identity.workspaceId,
         ),
         startupEvidence: { execution: coreStartupProof(child) },
       };

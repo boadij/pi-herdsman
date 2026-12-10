@@ -80,7 +80,7 @@ let managedObservation:
       ...args: Parameters<typeof realCore.verifyCoreChild>
     ) => ReturnType<typeof realCore.verifyCoreChild>)
   | undefined;
-let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
+let nativeStatus: ReadonlyMap<string, "live" | "exited" | "lost"> | undefined;
 let coreUncertain:
   | { sessionDir: string; attempts: number; retained: string[]; beforeDispatch?: () => void }
   | undefined;
@@ -176,8 +176,15 @@ mock.module("./herdr-core.ts", {
     },
     async observeCoreAgent(_owner: CoreBinding, target: { address: string }) {
       const state = nativeStatus?.get(target.address);
-      if (!state) throw new Error("native status unavailable");
+      if (!state || state === "lost") throw new Error("native status unavailable");
       return state;
+    },
+    async observeCoreAgentExecution(
+      ...args: Parameters<typeof realCore.observeCoreAgentExecution>
+    ) {
+      if (!nativeStatus) return realCore.observeCoreAgentExecution(...args);
+      const state = nativeStatus.get(args[1].address);
+      return state === "exited" ? "clean_exit" : (state ?? "unknown");
     },
     async observeManagedCoreSession() {
       assert.ok(assignedObservation, "unexpected Coordinator observation");
@@ -1490,7 +1497,7 @@ test("Core result delivery reports retry exhaustion without releasing ownership 
   assert.deepEqual(realMailbox.readResult(mailboxPath, requestId), result);
 });
 
-test("Core status keeps an exact nested completed or unknown child below its working parent", async (t) => {
+test("Core status distinguishes nested loss, unknown and durable settlement in both owner views", async (t) => {
   const { createAgentController } = await import("./agent-controller.ts");
   const { StatusWidget } = await import("./presentation.ts");
   const ctx = support.fakeContext();
@@ -1509,7 +1516,14 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
   const { coreTerminalOwner } = await import("./herdr-core-execution.ts");
   const { legacyAgentExecution } = await import("./herdr.ts");
-  const owner = { ...coreTerminalOwner(binding), async verify() {} };
+  let historicalProof = true;
+  const owner = {
+    ...coreTerminalOwner(binding),
+    async verify() {},
+    verifyHistoricalAssignment() {
+      assert.ok(historicalProof, "exact historical startup proof unavailable");
+    },
+  };
   const pi = support.fakePi().pi as never;
   const controller = createAgentController(pi, {
     build,
@@ -1598,6 +1612,7 @@ test("Core status keeps an exact nested completed or unknown child below its wor
     [[], "settling"],
     [[receipt], "settling"],
     [[settlement], "settling"],
+    [[settlement, receipt], "settling"],
     [
       [{ ...receipt, details: { ...receipt.details, ownerSessionId: rootSessionId } }, settlement],
       "settling",
@@ -1683,10 +1698,57 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   widget.setSnapshot(snapshot);
   assert.equal(widget.render(40)[2], "   └─ ○ scout  widget-leaf");
   assert.match(widget.render(16)[2]!, /^   └─ ○ scout/u);
+  const nested = support.fakeContext([receipt, settlement]);
+  nested.sessionManager.getSessionId = () => support.PARENT_SESSION_ID;
+  const nestedOwner = { ...owner, sessionId: support.PARENT_SESSION_ID };
+  const nestedController = createAgentController(pi, {
+    build,
+    legacyTerminal: legacyAgentExecution(pi),
+    freshTerminal: { owner: () => nestedOwner },
+    scope: { kind: "managed-agent" },
+    managedAgentRootSessionId: () => rootSessionId,
+    workspaceId: () => workspaceId,
+    registerRecipientFanIn: false,
+  } as unknown as AgentControllerOptions);
+  t.after(() => nestedController.shutdown());
+  for (const [native, proof, expected] of [
+    [undefined, true, "done"],
+    [undefined, false, "unknown"],
+    ["lost", false, "lost"],
+    ["exited", false, "settling"],
+  ] as const) {
+    historicalProof = proof;
+    nativeStatus = new Map([["t31", "live"]]);
+    if (native) nativeStatus = new Map([...nativeStatus, ["t32", native]]);
+    const rootView = await controller.observeFreshAgentStatus(ctx);
+    assert.equal(rootView.agents[1]?.state, expected);
+    assert.equal(rootView.agents[1]?.parentLabel, "widget-parent");
+    const nestedView = await nestedController.observeFreshAgentStatus(nested);
+    assert.deepEqual(
+      nestedView.agents.map(({ label, state, parentLabel }) => [label, state, parentLabel]),
+      [[leaf.agentLabel, expected, undefined]],
+    );
+  }
+  historicalProof = true;
   nativeStatus = new Map([["t31", "live"]]);
-  const uncertain = await controller.observeFreshAgentStatus(ctx);
-  assert.equal(uncertain.agents[1]?.state, "unknown");
-  assert.equal(uncertain.agents[1]?.parentLabel, "widget-parent");
+  const duplicate = {
+    ...realMailbox.readAgentState(paths[1]!)!,
+    agentLabel: "duplicate-run",
+    paneId: "t33",
+    piSessionId: support.DEFAULT_PI_SESSION_ID,
+    piSessionFile: join(sessionDir, support.DEFAULT_PI_SESSION_ID + ".jsonl"),
+  };
+  const duplicatePath = realMailbox.agentMailboxPath(workspaceId, duplicate.agentLabel);
+  paths.push(duplicatePath);
+  realMailbox.writeAgentState(duplicatePath, duplicate);
+  for (const [view, context] of [
+    [controller, ctx],
+    [nestedController, nested],
+  ] as const) {
+    const snapshot = await view.observeFreshAgentStatus(context);
+    assert.equal(snapshot.unavailable, false);
+    assert.equal(snapshot.agents.find(({ label }) => label === leaf.agentLabel)?.state, "unknown");
+  }
 });
 
 test("Core pending rows preserve unavailable inventory without changing the legacy widget", async () => {

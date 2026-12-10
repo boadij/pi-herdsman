@@ -5184,7 +5184,20 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       controlState: agent.state,
     };
   };
-  const assertUniqueCoreMailbox = (runtime: Runtime, inventory = scanAgentStates()) => {
+  const assertUniqueCoreMailbox = (
+    runtime: Pick<
+      Runtime,
+      | "ownerSessionId"
+      | "label"
+      | "piSessionId"
+      | "piSessionFile"
+      | "workspaceId"
+      | "paneId"
+      | "runId"
+      | "mailboxPath"
+    >,
+    inventory = scanAgentStates(),
+  ) => {
     const matches = inventory.states.filter(
       ({ state }) =>
         (state.ownerSessionId === runtime.ownerSessionId && state.agentLabel === runtime.label) ||
@@ -6867,6 +6880,27 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       const details = agentResultDetails(entry);
       return !!details && Object.entries(expected).every(([key, value]) => details[key] === value);
     });
+  const hasCoreSettlement = (
+    entries: readonly unknown[],
+    runtime: Parameters<typeof resultIdentity>[0],
+    requestId: string,
+  ) => {
+    const expected = resultIdentity(runtime, requestId);
+    return entries.some((entry, index) => {
+      if (!entry || typeof entry !== "object") return false;
+      const marker = entry as { type?: string; customType?: string; data?: unknown };
+      return (
+        marker.type === "custom" &&
+        marker.customType === "pi_herdsman_core_settled" &&
+        isDeepStrictEqual(marker.data, {
+          runId: runtime.runId,
+          requestId,
+          address: runtime.paneId,
+        }) &&
+        hasDeliveredResult(entries.slice(0, index), expected)
+      );
+    });
+  };
   const recoverRuntimes = async (context: ExtensionContext, signal: AbortSignal): Promise<void> => {
     recoveryComplete = false;
     if (signal.aborted) return;
@@ -6978,17 +7012,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             terminal.verifyHistoricalAssignment &&
             state.build &&
             sameRuntimeBuild(startup.build, state.build) &&
-            entries.some(
-              (entry, index) =>
-                entry.type === "custom" &&
-                entry.customType === "pi_herdsman_core_settled" &&
-                isDeepStrictEqual(entry.data, {
-                  runId: state.runId,
-                  requestId,
-                  address: state.paneId,
-                }) &&
-                hasDeliveredResult(entries.slice(0, index), resultIdentity(runtime, requestId)),
-            )
+            hasCoreSettlement(entries, runtime, requestId)
           ) {
             assertUniqueCoreMailbox(runtime, {
               states: snapshot.mailboxes,
@@ -11669,7 +11693,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       const owner = options.freshTerminal?.owner();
       if (!active || !owner || owner.sessionId !== ctx.sessionManager.getSessionId())
         throw new Error("Fresh Agent owner is unavailable");
-      const root = owner.sessionId;
+      const root =
+        options.scope?.kind === "managed-agent"
+          ? options.managedAgentRootSessionId?.(ctx)
+          : owner.sessionId;
+      if (!root) throw new Error("Fresh Agent ownership root is unavailable");
       const inventory = scanAgentStates();
       const workspaceId = options.workspaceId();
       const candidates = inventory.states.filter(
@@ -11682,11 +11710,16 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         {
           agents: candidates.filter(({ state }) => {
             const runtime = runtimes.get(state.agentLabel);
-            return !(runtime?.runId === state.runId && runtime.exitExecution?.settled);
+            return !(
+              runtime?.exitExecution?.settled &&
+              !state.activeRequestId &&
+              state.completedRequestId === runtime.completedRequestId &&
+              sameIdentity(state, recordDependencies.runtimeIdentityState(runtime))
+            );
           }),
         },
         options.scope,
-        root,
+        owner.sessionId,
       );
       const agents = await Promise.all(
         visible.map(async ({ state, path, parentLabel }): Promise<StatusAgent> => {
@@ -11696,7 +11729,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             const startup = readAgentStartupOutcome(path);
             if (
               startup?.status === "ready" &&
-              sameRuntimeBuild(startup.build, options.build) &&
               !!state.build &&
               sameRuntimeBuild(startup.build, state.build) &&
               sameAgentLaunch(startup, state) &&
@@ -11707,63 +11739,62 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                   candidate.state.paneId === state.paneId,
               ).length === 1
             ) {
-              const execution = await owner.observe(
-                {
-                  paneId: state.paneId,
-                  cwd: state.cwd,
-                  session: { id: state.piSessionId, path: state.piSessionFile },
-                },
-                startup,
-                sessionAbortController?.signal,
-              );
-              if (
-                state.completedRequestId &&
-                state.lastAck?.accepted &&
-                state.lastAck.requestId === state.completedRequestId
-              ) {
-                lifecycle = "settling";
-                if (execution === "exited" && parentLabel) {
+              const target = {
+                paneId: state.paneId,
+                cwd: state.cwd,
+                session: { id: state.piSessionId, path: state.piSessionFile },
+              };
+              const acknowledged = state.lastAck?.accepted && state.lastAck.requestId;
+              const completed =
+                !state.activeRequestId && state.completedRequestId === acknowledged
+                  ? state.completedRequestId
+                  : undefined;
+              if (completed && owner.verifyHistoricalAssignment) {
+                try {
                   const parents = candidates.filter(
                     ({ state: candidate }) => candidate.piSessionId === state.ownerSessionId,
                   );
                   const parent = parents.length === 1 ? parents[0]?.state : undefined;
-                  if (parent?.agentLabel === parentLabel && parent.piSessionFile) {
-                    const entries = readPersistedSessionEntries(
-                      parent,
-                      (file) => readFileSync(file, "utf8"),
-                      (file) => canonicalSessionPath(file) === file && statSync(file).isFile(),
+                  const entries =
+                    state.ownerSessionId === owner.sessionId
+                      ? ctx.sessionManager.getEntries()
+                      : parentLabel && parent?.agentLabel === parentLabel && parent.piSessionFile
+                        ? readPersistedSessionEntries(
+                            parent,
+                            (file) => readFileSync(file, "utf8"),
+                            (file) =>
+                              canonicalSessionPath(file) === file && statSync(file).isFile(),
+                          )
+                        : [];
+                  if (
+                    hasCoreSettlement(entries, { ...state, label: state.agentLabel }, completed)
+                  ) {
+                    assertUniqueCoreMailbox(
+                      { ...state, label: state.agentLabel, mailboxPath: path },
+                      inventory,
                     );
-                    const requestId = state.completedRequestId;
-                    const expected = resultIdentity(
-                      { ...state, label: state.agentLabel },
-                      requestId,
-                    );
-                    if (
-                      entries.some((entry, index) => {
-                        if (
-                          entry.type !== "custom" ||
-                          entry.customType !== "pi_herdsman_core_settled"
-                        )
-                          return false;
-                        return (
-                          isDeepStrictEqual(entry.data, {
-                            runId: state.runId,
-                            requestId,
-                            address: state.paneId,
-                          }) && hasDeliveredResult(entries.slice(0, index), expected)
-                        );
-                      })
-                    )
-                      lifecycle = "done";
+                    owner.verifyHistoricalAssignment(workspaceId, target, startup);
+                    lifecycle = "done";
                   }
+                } catch {
+                  // Fall back to observation when exact historical evidence is unavailable.
                 }
-              } else if (execution === "live")
-                lifecycle =
-                  state.activeRequestId &&
-                  state.lastAck?.accepted &&
-                  state.lastAck.requestId === state.activeRequestId
-                    ? "working"
-                    : "starting";
+              }
+              if (lifecycle !== "done" && sameRuntimeBuild(startup.build, options.build)) {
+                const execution = await owner.observe(
+                  target,
+                  startup,
+                  sessionAbortController?.signal,
+                );
+                if (execution === "lost") lifecycle = "lost";
+                else if (completed && (execution === "live" || execution === "clean_exit"))
+                  lifecycle = "settling";
+                else if (execution === "live")
+                  lifecycle =
+                    state.activeRequestId && state.activeRequestId === acknowledged
+                      ? "working"
+                      : "starting";
+              }
             }
           } catch {
             // Durable state is not evidence that the exact execution is live.
@@ -11782,7 +11813,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (
         !active ||
         options.freshTerminal?.owner() !== owner ||
-        ctx.sessionManager.getSessionId() !== root
+        ctx.sessionManager.getSessionId() !== owner.sessionId
       )
         throw new Error("Fresh Agent status observation is obsolete");
       return { agents, stale: false, unavailable: inventory.issues.length > 0 };

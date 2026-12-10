@@ -61,7 +61,7 @@ export interface FreshTerminalOwner extends TerminalExecution<
     identity: TerminalIdentity,
     startup: ManagedAgentReadyOutcome,
     signal?: AbortSignal,
-  ): Promise<"live" | "exited">;
+  ): Promise<ExecutionObservation>;
 }
 
 export type FreshTerminal = {
