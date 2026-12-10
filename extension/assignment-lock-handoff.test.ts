@@ -87,6 +87,7 @@ let coreUncertain:
 let coordinatorLaunch: typeof realCore.launchCore | undefined;
 let assignedObservation: CoreBinding | undefined;
 let restoreObservation: import("./herdr-core.ts").OrdinaryCoreBinding | undefined;
+let freshChiefObservation: import("./herdr-core.ts").OrdinaryCoreBinding | undefined;
 let expectedManagerProof: ReturnType<typeof realCore.coreStartupProof> | undefined;
 let coreManagerLive = true;
 mock.module("./herdr-core.ts", {
@@ -228,6 +229,7 @@ mock.module("./herdr-core.ts", {
         return restoreObservation;
       }
       assert.ok(coreSession, "unexpected ordinary Core observation");
+      if (freshChiefObservation) return freshChiefObservation;
       return {
         terminal: {},
         session: coreSession,
@@ -235,9 +237,10 @@ mock.module("./herdr-core.ts", {
         process: { address: "t1" },
       };
     },
-    async verifyOrdinaryCoreSession(binding: { session: unknown }) {
+    async verifyOrdinaryCoreSession(binding: CoreBinding, _ctx: unknown, persisted: boolean) {
       if (coordinatorLaunch) return;
       assert.deepEqual(binding.session, coreSession);
+      if (freshChiefObservation && persisted) support.realFs.statSync(binding.session.path);
     },
   },
 });
@@ -304,6 +307,65 @@ test("ordinary Core admission holds the exact session lock and projects fresh de
     await lead.events.get("session_shutdown")![0]!({}, ctx);
   }
   assert.ok(!support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
+});
+
+test("fresh Core Chief prepares its first roster without relaxing project tools", async (t) => {
+  setCoreEnvironment(t);
+  const entries: unknown[] = [];
+  const ctx = { ...support.fakeContext(entries), cwd: support.testTmpRoot, hasUI: true };
+  const path = join(ctx.cwd, "fresh-chief.jsonl");
+  ctx.sessionManager.getSessionFile = () => path;
+  coreSession = { id: ctx.sessionManager.getSessionId(), path };
+  freshChiefObservation = {
+    terminal: { tty: 42, launchPid: process.pid, launchBirth: "pi" },
+    installed: { core: "core", pi: "pi", profile: ctx.cwd, proof: "profile", checkout: "checkout" },
+    session: coreSession,
+    server: {
+      id: coreId,
+      endpoint: process.env.HC_TERMINAL_SOCKET!,
+      socket: "core",
+      pid: process.pid,
+      birth: "core",
+      peer: "core",
+    },
+    process: { address: "t1", argv: [], cwd: ctx.cwd, pid: process.pid, birth: "pi", created: 1 },
+  };
+  const lead = support.fakePi({
+    entries,
+    exec: async (command, args) => {
+      assert.equal(command, "herdr");
+      assert.deepEqual(args, ["api", "snapshot"]);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          id: 1,
+          result: { snapshot: { panes: [], agents: [], workspaces: [] } },
+        }),
+        stderr: "",
+        killed: false,
+      };
+    },
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    coreSession = undefined;
+    freshChiefObservation = undefined;
+  });
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  await lead.commandOptions.get("chief").handler("", ctx);
+  for (const handler of lead.events.get("before_agent_start")!) await handler({}, ctx);
+  const sent = lead.sent.find(
+    (message: any) => message.customType === "pi-herdsman-supervision-context",
+  );
+  assert.match((sent as { content: string }).content, /<supervision_state status="fresh">/);
+  assert.equal(support.realFs.existsSync(path), false);
+  await assert.rejects(
+    lead.tools
+      .find(({ name }) => name === "start_coordinator")
+      .execute("start", { role: "manager", checkout: ctx.cwd }, undefined, undefined, ctx),
+    { code: "ENOENT" },
+  );
 });
 
 test("ordinary Core admission refuses saved supervision or an exact assigned session", async (t) => {

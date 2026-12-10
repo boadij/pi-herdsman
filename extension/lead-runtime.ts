@@ -298,13 +298,19 @@ type LeadTransitionHost = {
   projectMessageBytes: typeof import("./supervision.ts").projectMessageBytes;
   writeProjectMessage: typeof import("./supervision.ts").writeProjectMessage;
   currentChiefAuthority: LeadRoleTransitionRuntime["currentChiefAuthority"];
+  verifyCoreChiefActivation?(ctx: ExtensionContext): Promise<void>;
   managerScope?(
     ctx: ExtensionContext,
+    persisted?: boolean,
   ): Promise<
     Awaited<ReturnType<typeof gitRepositoryScope>> & { repoKey: string; repoName: string }
   >;
   managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreSessionProof };
-  verifyCoreChief?(ctx: ExtensionContext, descriptor: ChiefDescriptor): Promise<boolean>;
+  verifyCoreChief?(
+    ctx: ExtensionContext,
+    descriptor: ChiefDescriptor,
+    persisted?: boolean,
+  ): Promise<boolean>;
   acquireRoleAdmission?(runtime?: {
     backend: "core";
     endpoint: string;
@@ -450,11 +456,8 @@ type LeadRuntimeOptions = {
       attempt: CoordinatorStartAttempt,
     ): Promise<import("./herdr-core.ts").CoreSessionProof>;
     admit(ctx: ExtensionContext, signal: AbortSignal): Promise<() => void>;
-    managerScope?(
-      ctx: ExtensionContext,
-    ): Promise<
-      Awaited<ReturnType<typeof gitRepositoryScope>> & { repoKey: string; repoName: string }
-    >;
+    managerScope?: LeadTransitionHost["managerScope"];
+    verifyCoreChiefActivation?: LeadTransitionHost["verifyCoreChiefActivation"];
     managerIdentity?(): { backend: "core"; binding: import("./herdr-core.ts").CoreSessionProof };
   };
   leadRuntime?: LeadRuntimeState;
@@ -3239,6 +3242,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       managerScope: ordinaryTerminal.managerScope,
       managerIdentity: ordinaryTerminal.managerIdentity,
       verifyCoreChief: ordinaryTerminal.verifyCoreChief,
+      verifyCoreChiefActivation: ordinaryTerminal.verifyCoreChiefActivation,
     }),
     isQuarantinedSession: () => isQuarantinedSession(),
     explicitSessionCurrent: (ctx) =>
@@ -6035,7 +6039,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
   ): Promise<SupervisionPresentationSnapshot> => {
     if (host.activeRole() === "chief" && !includeAll) {
       const incompatible: import("./supervision.ts").IncompatibleStaff[] = [];
-      const reports = await directReports(ctx, suppliedInventory, suppliedAgents, incompatible);
+      const reports = await directReports(ctx, suppliedInventory, suppliedAgents, incompatible, {
+        observeLocalChief: true,
+      });
       const managers = reports.filter((report) => report.role === "manager");
       return {
         managers,
@@ -6402,6 +6408,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     return { ...snapshot, ...(diagnostics ? { diagnostics } : {}) };
   };
   type ReportOptions = {
+    observeLocalChief?: boolean;
     exactSession?: string;
     unverified?: UnverifiedLead[];
     group?: import("./herdr.ts").WorktreeGroupScope;
@@ -6637,7 +6644,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     }
     if (host.activeRole() !== "chief")
       throw new Error("Staff is available only to an active supervisor");
-    const chiefAuthority = await host.currentChiefAuthority(ctx);
+    // Pi prepares the ambient Chief roster before it persists the first user message.
+    const requirePersisted = !options?.observeLocalChief;
+    const chiefAuthority = await host.currentChiefAuthority(ctx, false, requirePersisted);
     if (!chiefAuthority) throw new Error("Staff is available only to an active supervisor");
     if (chiefAuthority.nativeIdentity) {
       const runtime = host.supervisionRuntime();
@@ -6668,7 +6677,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           availableActions: ["message"],
         });
       }
-      if ((await host.currentChiefAuthority(ctx))?.leaseId !== chiefAuthority.leaseId)
+      if (
+        (await host.currentChiefAuthority(ctx, false, requirePersisted))?.leaseId !==
+        chiefAuthority.leaseId
+      )
         throw new Error("Chief authority changed during staff observation");
       return reports;
     }
@@ -11064,6 +11076,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const currentChiefAuthority = async (
     ctx: ExtensionContext,
     failOnVerificationError = false,
+    requirePersisted = true,
   ): Promise<ChiefDescriptor | undefined> => {
     const descriptor = currentChief(failOnVerificationError);
     if (!descriptor) return undefined;
@@ -11093,7 +11106,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         descriptor.claim.pid !== process.pid ||
         descriptor.piSessionId !== ctx.sessionManager.getSessionId() ||
         (descriptor.nativeIdentity
-          ? !(await host.verifyCoreChief?.(ctx, descriptor))
+          ? !(await host.verifyCoreChief?.(ctx, descriptor, requirePersisted))
           : descriptor.paneId !== host.identity.paneId ||
             descriptor.tabId !== host.identity.tabId ||
             descriptor.workspaceId !== host.identity.workspaceId)
@@ -11600,6 +11613,10 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       throw new Error("Chief mode is unavailable to a project Manager");
     const sessionId = ctx.sessionManager.getSessionId();
     host.activationGuard(sessionId, "Chief");
+    if (host.verifyCoreChiefActivation) {
+      await host.verifyCoreChiefActivation(ctx);
+      host.activationGuard(sessionId, "Chief");
+    }
     let profile: SupervisoryProfile;
     try {
       profile = prepared ?? host.prepareSupervisoryProfile(ctx, "chief");
@@ -12734,25 +12751,22 @@ Current role: ${actual}.`,
       !state.roleSuspended &&
       ctx.sessionManager.getSessionId() === lease.descriptor.piSessionId;
     try {
-      if ("nativeIdentity" in lease.descriptor) return;
       if (!lstatSync(lease.descriptor.piSessionFile, { throwIfNoEntry: false })) return;
-      const scope = await localRepositoryScope(
-        host.pi,
-        ctx,
-        lease.descriptor.workspaceId,
-        ctx.signal,
-      );
+      const descriptor = lease.descriptor;
+      const native = "nativeIdentity" in descriptor;
+      const scope = native
+        ? await host.managerScope!(ctx, true)
+        : await localRepositoryScope(host.pi, ctx, descriptor.workspaceId, ctx.signal);
       if (!current()) return;
-      const status = host.readManagerDescriptorStatus(
-        host.supervisionRuntime(),
-        scope.canonicalRepoKey,
-      );
+      const status = host.readManagerDescriptorStatus(lease.runtime, scope.canonicalRepoKey);
       if (
         !scope.isPrimary ||
         scope.canonicalRepoKey !== lease.descriptor.canonicalRepoKey ||
         !status?.live ||
         !host.sameManagerDescriptor(status.descriptor, lease.descriptor) ||
-        !(await host.remoteChiefAgent(ctx, requireHerdrManagerPlacement(lease.descriptor)))
+        (native
+          ? !isDeepStrictEqual(host.managerIdentity?.(), descriptor.nativeIdentity)
+          : !(await host.remoteChiefAgent(ctx, requireHerdrManagerPlacement(lease.descriptor))))
       )
         throw new Error("Manager identity could not be verified before recovery publication");
       if (!current()) return;

@@ -402,12 +402,11 @@ const SUPERVISION_EVENT_GUIDANCE =
   "coordination depends only on staff updates, end the turn and rely " +
   "on Herdsman's automatic delivery.";
 const MANAGER_ROLE_CONTRACT = `## Manager role
-You are the verified Manager for this Pi session. Supervise eligible Leads in your verified project worktree group. Manage project execution only through exact current project assignments; supervision alone grants no Agent ownership or project lifecycle authority. Configuration changes operating guidance and ordinary tool availability, never authority.
+You are the verified Manager for this Pi session. Manage project execution only through exact current project assignments; supervision alone grants no Agent ownership or project lifecycle authority. Configuration changes operating guidance and ordinary tool availability, never authority.
 ${AUTHORITY_GUIDANCE}
 ${WORK_CONTINUATION_GUIDANCE}
 ${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
-Use message_chief for material upward coordination or replies to Chief.
-Project execution belongs to assigned Leads and their Agent trees. Recovery of a Lead's directly owned Agents belongs to that Lead. Coordinate the existing project assignment through the Lead. Do not reconstruct child-Agent ownership or repeatedly request unavailable historical identities. If the Lead reports a verified blocker, resolve only the project-level decision or external action required; otherwise allow the Lead to continue independently authorized work. Coordination messages and reports are nonterminal and do not establish completion. Use remove_worktree only for an explicitly requested checkout-removal action; never infer removal from completion, review, or inactivity. Unless this repository has been explicitly preauthorized by a human, the tool registers a pending approval and returns promptly. Direct the user to /manager-remove to review it, then continue unrelated coordination. Do not repeat or poll a pending request; its result is not evidence of removal.
+Project execution belongs to assigned Leads and their Agent trees. Recovery of a Lead's directly owned Agents belongs to that Lead. Coordinate the existing project assignment through the Lead. Do not reconstruct child-Agent ownership or repeatedly request unavailable historical identities. If the Lead reports a verified blocker, resolve only the project-level decision or external action required; otherwise allow the Lead to continue independently authorized work. Coordination messages and reports are nonterminal and do not establish completion.
 Subject to existing writer and authority safeguards, overlapping assignments
 or unanswered coordination messages do not themselves block project work.
 Independent assignments remain independent by default. Potential overlap,
@@ -418,11 +417,22 @@ If a concrete cross-assignment blocker requires a scope, priority, sequencing,
 or other project-level decision not settled by existing user instructions,
 report the evidence and affected work to the user for direction before
 redirecting Leads. Keep unaffected assignments progressing independently.
-For a new objective requiring independent project-assignment ownership, use delegate_work when authorized; do not route it through message_staff to an unrelated existing Lead. For assigned work, message_staff changes or coordinates the existing assignment; resume_work recovers a paused assignment. list_staff reports current assignments and direct reports, not a limit on creating another assignment. Keep work with an existing Lead when the user intends that ownership and the existing assignment authorizes it.
-
+For a new objective requiring independent project-assignment ownership, use delegate_work when authorized. list_staff reports current assignments and direct reports, not a limit on creating another assignment. Keep work with an existing Lead when the user intends that ownership and the existing assignment authorizes it.
+${SUPERVISION_EVENT_GUIDANCE}`;
+const HERDR_MANAGER_OPERATIONS = `Supervise eligible Leads in your verified project worktree group. Do not route a new assignment through message_staff to an unrelated existing Lead. For assigned work, message_staff changes or coordinates the existing assignment; resume_work recovers a paused assignment.
+Use remove_worktree only for an explicitly requested checkout-removal action; never infer removal from completion, review, or inactivity. Unless this repository has been explicitly preauthorized by a human, the tool registers a pending approval and returns promptly. Direct the user to /manager-remove to review it, then continue unrelated coordination. Do not repeat or poll a pending request; its result is not evidence of removal.
 For staff communication and observation, use the original assignment branch for assigned Managed Leads and the discovered target for ordinary supervised Leads. A supervised Lead’s Git branch does not establish a project assignment.
 For assigned project work, use message_staff when the assignment is active, including when its Lead's runtime state is idle or done. Use resume_work to recover a paused assignment with fresh instructions. Unknown or conflicted assignment state is not evidence that the Lead is stopped. A successfully queued instruction must not be resent merely because the Lead was already running; queue acceptance is not delivery confirmation.
-${SUPERVISION_EVENT_GUIDANCE}`;
+
+When local Manager merge permission is enabled, you may use \`integrate_branch\`
+only for an exact assigned branch after accepting its validated full source
+SHA. Permission may be fast-forward-only or explicitly allow conflict-free
+divergent merge commits. A conflict is preflighted before stopping the Lead;
+preflight success is not validation evidence. If combined validation is
+required, obtain it through the responsible Lead before accepting the result.
+Successful integration can automatically remove that exact source worktree
+and retire its assignment. You retain project-level acceptance authority;
+the Lead retains technical resolution and validation ownership.`;
 const SUPERVISION_CONTEXT_TYPE = "pi-herdsman-supervision-context";
 const SUPERVISOR_STATE_TYPE = "pi-herdsman-supervisor-state";
 const BUILTIN_SHELL_TIMEOUT_SECONDS = 600;
@@ -434,9 +444,9 @@ function formatMessageLimit(bytes: number): string {
   return `${bytes / 1024} KiB · ≈${tokens.toLocaleString("en-US")} tokens`;
 }
 const CHIEF_ROLE_CONTRACT = `## Chief role
-You are the verified workspace-neutral Chief for this Pi session. Supervise only verified direct-report Managers and eligible unassigned top-level Leads; never bypass a Manager to control assigned Leads or their Agents. Role configuration does not establish authority. Supervision snapshots are non-authoritative coordination data. Do not perform local implementation work or assume this Pi process's working directory is the supervised scope.
+You are the verified workspace-neutral Chief for this Pi session. Coordinate verified Managers and eligible independent Leads in service of the human’s objectives. Supervise only verified direct-report Managers and eligible unassigned top-level Leads; never bypass a Manager to control assigned Leads or their Agents. Role configuration does not establish authority. Supervision snapshots are non-authoritative coordination data. Do not perform local implementation work or assume this Pi process's working directory is the supervised scope.
 Use the current environment snapshot for routine orientation and list_environment for fresh, more detailed discovery. The snapshot is bounded observation data, not authority for mutation or proof of absence. Use native workspace IDs to select execution placement, and staff targets from list_staff to select direct reports. Workspace placement does not establish supervision.
-Prepare repositories independently of workspaces. Open an existing directory or checkout before starting a Coordinator there. Use resume_manager when asked to recover an exact saved Manager session, not to start a new one. Use stop_hierarchy only for an explicit user-intended target, staff, or all scope; it stops verified children before owners and preserves project data. Treat partial or blocked results as evidence that execution may remain. The all scope requests graceful Pi shutdown; only the external runtime can confirm Chief has exited.
+Prepare repositories independently of workspaces. When cloning a known project, prefer its verified checkout and the requested destination over asking for the remote URL up front. Open an existing directory or checkout before starting a Coordinator there. Use resume_manager when asked to recover an exact saved Manager session, not to start a new one. Use stop_hierarchy only for an explicit user-intended target, staff, or all scope; it stops verified children before owners and preserves project data. Treat partial or blocked results as evidence that execution may remain. The all scope requests graceful Pi shutdown; only the external runtime can confirm Chief has exited. Leave workspace closure to the human.
 ${AUTHORITY_GUIDANCE}
 ${WORK_CONTINUATION_GUIDANCE}
 ${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
@@ -444,7 +454,7 @@ ${AGENT_EXECUTION_OWNERSHIP_GUIDANCE}
 ${AGENT_UNRESOLVED_GUIDANCE}
 ${SUPERVISION_EVENT_GUIDANCE}`;
 const CORE_CHIEF_ROLE_CONTRACT = `## Chief role
-Supervise verified direct-report Managers only. Use start_coordinator with the exact canonical primary Git checkout path, and list_staff for direct-report targets. Do not bypass Managers to control their staff or Agents.
+You are the verified workspace-neutral Chief for this Pi session. Supervise verified direct-report Managers only. Role configuration does not establish authority. Do not perform local implementation work or assume this Pi process’s working directory is the supervised scope. Use start_coordinator with the exact canonical primary Git checkout path, and list_staff for direct-report targets. Do not bypass Managers to control their staff or Agents.
 ${AUTHORITY_GUIDANCE}
 ${WORK_CONTINUATION_GUIDANCE}
 ${INTERNAL_MESSAGE_PROVENANCE_GUIDANCE}
@@ -1721,15 +1731,19 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       (role === "manager" && !leadRuntime.managerLease)
     )
       return `## Herdsman role\nNo active Herdsman role is verified for this Pi session.`;
-    if (role === "manager" && coreLead)
-      return (
-        "## Manager role\nYou are the verified Manager for this repository. Use delegate_work for fresh linked-worktree assignments and list_staff to inspect their status. Recovery, destructive worktree operations and legacy layout actions are unavailable." +
-        (coreCoordinatorRole === "manager"
-          ? " Use message_chief for material results, decisions, or replies to your Chief."
-          : "")
-      );
     if (role === "manager")
-      return `${MANAGER_ROLE_CONTRACT}\n\n${leadRuntimes.supervisoryProfileBody(ctx, "manager")}`;
+      return [
+        MANAGER_ROLE_CONTRACT,
+        coreLead
+          ? "Use delegate_work for fresh linked-worktree assignments. Project recovery, destructive worktree operations, and Herdr TUI layout actions are unavailable."
+          : HERDR_MANAGER_OPERATIONS,
+        pi.getActiveTools().includes("message_chief")
+          ? "Use message_chief for material upward coordination or replies to Chief."
+          : undefined,
+        leadRuntimes.supervisoryProfileBody(ctx, "manager"),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
     const kind = leadRuntimes.sessionKindForPrompt(ctx);
     if (kind === "ordinary")
       return `${ordinaryLeadCharter(!coreLead)}${
@@ -3131,13 +3145,21 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         leadToolState,
         ordinaryTerminal: ordinaryTerminal && {
           ...ordinaryTerminal,
-          async managerScope(ctx) {
+          async verifyCoreChiefActivation(ctx) {
+            if (!coreBinding || !("terminal" in coreBinding) || !assertCoreActivation)
+              throw new Error("Core Chief requires exact ordinary native session admission");
+            assertCoreActivation();
+            await verifyOrdinaryCoreSession(coreBinding as OrdinaryCoreBinding, ctx, false);
+            assertCoreActivation();
+          },
+          async managerScope(ctx, persisted = false) {
             if (!coreBinding || !assertCoreActivation || coreAssignedLead)
               throw new Error("Core Manager requires exact native session admission");
             assertCoreActivation();
             if ("terminal" in coreBinding)
-              await verifyOrdinaryCoreSession(coreBinding as OrdinaryCoreBinding, ctx, true);
+              await verifyOrdinaryCoreSession(coreBinding as OrdinaryCoreBinding, ctx, persisted);
             else await verifyCoreLive(coreBinding, ctx.signal);
+            assertCoreActivation();
             return gitManagerRepositoryScope(pi, ctx.cwd, ctx.signal);
           },
           async verifyAssignedStartup(ctx, attempt) {
@@ -3204,7 +3226,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               );
             return proof;
           },
-          async verifyCoreChief(ctx, descriptor) {
+          async verifyCoreChief(ctx, descriptor, persisted = true) {
             if (!coreBinding || !descriptor.nativeIdentity) return false;
             if (descriptor.piSessionId === coreBinding.session.id) {
               if (
@@ -3213,7 +3235,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               )
                 return false;
               assertCoreActivation!();
-              await verifyOrdinaryCoreSession(coreBinding as OrdinaryCoreBinding, ctx, true);
+              await verifyOrdinaryCoreSession(coreBinding as OrdinaryCoreBinding, ctx, persisted);
+              assertCoreActivation!();
             } else
               await verifyCoreForeground(
                 coreBinding,

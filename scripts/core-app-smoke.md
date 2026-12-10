@@ -37,9 +37,11 @@ npm run smoke -- core-manager-tui --simulated
 ```
 
 This scenario creates a fresh primary repository and verifies it has no Manager
-authority. It checks ordinary Core admission and the exact Pi session with a
-settled READY turn, then sends `/manager` once through the Pi TUI. Activation
-requires both TUI confirmation and a matching live repository, session, and
-Core process descriptor. Only then does it send `/manager-leave` once and
-verify the authority is absent. On failure or ambiguity it retains the private
-lane without further authority queries, input, or terminal/server cleanup.
+authority. It checks ordinary Core admission, activates and releases Chief
+authority, and activates Manager authority before the first conversation. It
+checks the exact live descriptor without a session file, then verifies Pi
+creates the session on the first normal turn and Herdsman publishes the matching
+recovery reference. It checks normal Manager release, then uses Chief to start
+a named Manager and checks provider-visible instructions for both Managers.
+On failure or ambiguity it retains the private lane without further authority
+queries, input, or terminal/server cleanup.

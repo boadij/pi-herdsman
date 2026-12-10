@@ -45,7 +45,13 @@ import {
 
 export { matchesProjectMessageContent };
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
-import { readManagerDescriptorStatus, supervisionRuntime } from "../extension/supervision.ts";
+import {
+  chiefLeaseIsHeld,
+  readChiefDescriptor,
+  readManagerDescriptorStatus,
+  readManagerRecoveryReference,
+  supervisionRuntime,
+} from "../extension/supervision.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -439,6 +445,8 @@ const SMOKE_STAGE_LABELS = new Set([
   "core-app-server-exit",
   "core-app-server-stop",
   "core-delegation",
+  "core-chief-fresh",
+  "core-chief-profile",
   "core-manager-activation",
   "core-manager-lead-identity",
   "core-manager-ordinary-lead-admission",
@@ -7367,7 +7375,9 @@ function isolatedSessionRoots(ctx) {
     ctx.paths.piSessions,
     // Chief reserves the exact child session through Pi's SDK default,
     // which is inside the isolated agent directory, not the CLI override.
-    ...(ctx.scenario === "chief-manager" ? [join(ctx.paths.piAgent, "sessions")] : []),
+    ...(["chief-manager", "core-manager-tui"].includes(ctx.scenario)
+      ? [join(ctx.paths.piAgent, "sessions")]
+      : []),
   ];
 }
 
@@ -14780,6 +14790,8 @@ async function runCoreAppSmoke(args) {
   let provider;
   let coreServer;
   let readManagerStatus;
+  let readManagerRecovery;
+  let readManagerEvidence;
   let phase = "setup";
   markStage(ctx, "core-app-preflight");
   try {
@@ -14816,8 +14828,84 @@ async function runCoreAppSmoke(args) {
     const agentModel = model + "-agent";
     const label = "smoke-core-app-agent";
     const parentModel = model + "-parent";
+    const managerMarker = "CUSTOM_CORE_MANAGER_PROFILE_SMOKE";
+    if (isManagerScenario) {
+      const profiles = join(paths.piAgent, "coordinators", "managers");
+      await mkdir(profiles, { recursive: true });
+      await writeFile(join(profiles, "manager.md"), `---\nname: manager\n---\n${managerMarker}\n`, {
+        flag: "wx",
+      });
+      await writeFile(
+        join(profiles, "smoke-manager.md"),
+        `---\nname: smoke-manager\nmodel: ${leadModel}\n---\nCUSTOM_CHIEF_STARTED_MANAGER_SMOKE\n`,
+        { flag: "wx" },
+      );
+    }
     provider = await startCoreAppProvider(
       [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
+      isManagerScenario
+        ? ({ messages, tools }) => {
+            const prompt = JSON.stringify(
+              messages.filter(({ role }) => role === "system" || role === "developer"),
+            );
+            const last = messages.at(-1);
+            const text = JSON.stringify(last?.content) ?? "";
+            assert.doesNotMatch(
+              (tools ?? []).map(({ function: tool }) => tool.name).join(" "),
+              /\b(?:remove_worktree|integrate_branch|resume_work)\b/,
+            );
+            if (last?.role === "user" && text.includes("CORE_CHIEF_PROFILE_SMOKE")) {
+              assert.match(prompt, /## Chief role/);
+              assert.doesNotMatch(
+                prompt,
+                /CUSTOM_CORE_MANAGER_PROFILE_SMOKE|resume_manager|open_workspace/,
+              );
+              assert.ok(tools.some(({ function: tool }) => tool.name === "start_coordinator"));
+              return {
+                finish: "tool_calls",
+                delta: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "smoke-start-manager",
+                      type: "function",
+                      function: {
+                        name: "start_coordinator",
+                        arguments: JSON.stringify({
+                          role: "manager",
+                          checkout: cwd,
+                          definition: "smoke-manager",
+                        }),
+                      },
+                    },
+                  ],
+                },
+              };
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-start-manager") {
+              assert.equal(JSON.parse(last.content).status, "started");
+              return { finish: "stop", delta: { role: "assistant", content: "MANAGER_STARTED" } };
+            }
+            assert.match(prompt, /they are not direct human requests or approvals/);
+            assert.match(prompt, /Supervision is event-driven/);
+            assert.match(prompt, /Authority flows through the responsible direct supervisor/);
+            assert.match(prompt, /For external outcomes required by your authorized work/);
+            assert.doesNotMatch(prompt, /\b(?:remove_worktree|integrate_branch|resume_work)\b/);
+            if (text.includes("CORE_MANAGER_READINESS_TURN")) {
+              assert.match(prompt, /CUSTOM_CORE_MANAGER_PROFILE_SMOKE/);
+              assert.doesNotMatch(prompt, /\bmessage_chief\b/);
+              return undefined;
+            }
+            assert.ok(text.includes("CORE_CHIEF_STARTED_MANAGER_TURN"));
+            assert.match(prompt, /CUSTOM_CHIEF_STARTED_MANAGER_SMOKE/);
+            assert.match(prompt, /Use message_chief for material upward coordination/);
+            return {
+              finish: "stop",
+              delta: { role: "assistant", content: "MANAGER_PROFILE_VERIFIED" },
+            };
+          }
+        : undefined,
     );
     await writeFile(
       join(paths.piAgent, "models.json"),
@@ -14887,23 +14975,25 @@ async function runCoreAppSmoke(args) {
         (await realpath(cwd)) === cwd,
         "Manager smoke repository path is not canonical",
       );
-      readManagerStatus = async (profile = paths.piAgent) =>
+      readManagerEvidence = (read) =>
         relay(async (call) => {
           const coreStatus = await call("server.status");
           const previous = process.env.PI_CODING_AGENT_DIR;
-          process.env.PI_CODING_AGENT_DIR = profile;
+          process.env.PI_CODING_AGENT_DIR = paths.piAgent;
           try {
             const runtime = supervisionRuntime({
               backend: "core",
               endpoint: coreServer.endpoint,
               serverId: coreStatus.core.id,
             });
-            return readManagerDescriptorStatus(runtime, managerScopeKey);
+            return read(runtime, managerScopeKey);
           } finally {
             if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
             else process.env.PI_CODING_AGENT_DIR = previous;
           }
         });
+      readManagerStatus = () => readManagerEvidence(readManagerDescriptorStatus);
+      readManagerRecovery = () => readManagerEvidence(readManagerRecoveryReference);
       requireSmokeEvidence(
         !(await readManagerStatus()),
         "Fresh Manager smoke repository already has an authority claim; retaining evidence",
@@ -14940,7 +15030,9 @@ async function runCoreAppSmoke(args) {
         leadModel + ":off",
         "--no-tools",
         "--tools",
-        "+delegate_agent",
+        isManagerScenario
+          ? "+delegate_agent,+delegate_work,+list_staff,+start_coordinator,+message_staff"
+          : "+delegate_agent",
       ],
       no_parent: true,
       no_notify: true,
@@ -15022,31 +15114,64 @@ async function runCoreAppSmoke(args) {
       });
     phase = "scenario";
     const finished = [];
-    if (readManagerStatus) {
-      await send("CORE_MANAGER_READINESS_TURN");
+    if (readManagerEvidence) {
+      requireSmokeEvidence(
+        !(await exactIsolatedSession(ctx, rootId)),
+        "Fresh Pi already has a session file",
+      );
+      const readChief = () =>
+        readManagerEvidence((runtime) =>
+          chiefLeaseIsHeld(runtime) ? readChiefDescriptor(runtime.descriptor) : undefined,
+        );
+      markStage(ctx, "core-chief-fresh");
+      requireSmokeEvidence(!(await readChief()), "Private Core runtime already has a Chief");
+      await sendCommand(terminal, ready, "/chief");
       await waitForEvidence(
         ctx,
-        "core-manager-ready-turn",
+        "core-chief-fresh",
         async () => {
-          const current = await exactIsolatedSession(ctx, rootId);
-          return {
-            done:
-              !!current &&
-              !!assistantResultForSession(current, "CORE_MANAGER_READINESS_TURN", "READY"),
-          };
+          const chief = await readChief();
+          if (!chief) return { done: false };
+          const binding = chief.nativeIdentity?.binding;
+          requireSmokeEvidence(
+            chief.piSessionId === rootId &&
+              binding?.server.id === ctx.coreIdentity.coreId &&
+              binding.process.pid === target.pid &&
+              binding.process.address === target.address &&
+              binding.process.created === target.created_ms &&
+              !(await exactIsolatedSession(ctx, rootId)),
+            "Fresh Chief authority must match the test-owned execution without a session file",
+          );
+          const screen = await relay((call) => call("terminal.read", { ...terminal, lines: 30 }));
+          return { done: screen.text.includes("Chief mode active.") };
         },
         timing,
       );
-      const session = await exactIsolatedSession(ctx, rootId);
-      requireSmokeEvidence(session, "TUI Lead session missing after READY turn");
+      const leaveChief = async (stage) => {
+        await sendCommand(terminal, ready, "/chief-leave");
+        const confirmReady = async (call) =>
+          (await ready(call)) &&
+          (await call("terminal.read", { ...terminal, lines: 30 })).text.includes(
+            "Leave chief mode?",
+          );
+        await waitForEvidence(
+          ctx,
+          stage,
+          () => relay(async (call) => ({ done: await confirmReady(call) })),
+          timing,
+        );
+        await sendCommand(terminal, confirmReady, "y");
+        await waitForEvidence(ctx, stage, async () => ({ done: !(await readChief()) }), timing);
+      };
+      await leaveChief("core-chief-fresh");
+      ctx.managerScenario.freshChief = "exact-live-lease-without-session-file-and-normal-release";
       ctx.managerScenario.readinessBarrier = {
         coreAdmission: "verified",
         sessionId: rootId,
-        sessionFile: session.path,
         coreId: ctx.coreIdentity.coreId,
         terminal: target.address,
         pid: target.pid,
-        readyTurn: "settled",
+        readyTurn: "not-started",
       };
       ctx.managerScenario.activationDispatched = true;
       const receipt = await sendCommand(terminal, ready, "/manager");
@@ -15103,13 +15228,20 @@ async function runCoreAppSmoke(args) {
             coreManagerDescriptorMatches(status, {
               piSessionId: rootId,
               canonicalRepoKey: managerScopeKey,
-              sessionFile: ctx.managerScenario.readinessBarrier.sessionFile,
+              sessionFile: status.descriptor.piSessionFile,
               coreIdentity: ctx.coreIdentity,
               process: { pid: target.pid, address: target.address, created: target.created_ms },
             }),
             "Manager authority does not match the test-owned Core session and repository",
           );
           managerLease = status.descriptor;
+          requireSmokeEvidence(
+            dirname(managerLease.piSessionFile) === paths.piSessions &&
+              managerLease.piSessionFile.endsWith(`_${rootId}.jsonl`) &&
+              !(await exactIsolatedSession(ctx, rootId)) &&
+              !(await readManagerRecovery()),
+            "Fresh Manager must have an exact intended session path and no durable recovery evidence",
+          );
           Object.assign(ctx.managerScenario, {
             activation: "verified-live",
             leaseId: managerLease.leaseId,
@@ -15130,6 +15262,24 @@ async function runCoreAppSmoke(args) {
         },
         timing,
       );
+      await send("CORE_MANAGER_READINESS_TURN");
+      await waitForEvidence(
+        ctx,
+        "core-manager-ready-turn",
+        async () => {
+          provider.verify();
+          const session = await exactIsolatedSession(ctx, rootId);
+          const recovery = await readManagerRecovery();
+          return {
+            done:
+              session?.path === managerLease.piSessionFile &&
+              !!assistantResultForSession(session, "CORE_MANAGER_READINESS_TURN", "READY") &&
+              recovery?.piSessionId === rootId &&
+              recovery.piSessionFile === session.path,
+          };
+        },
+        timing,
+      );
       const releaseReceipt = await sendCommand(terminal, ready, "/manager-leave");
       ctx.managerScenario.releaseCommandReceipt = {
         dispatch: "terminal.keys",
@@ -15139,9 +15289,108 @@ async function runCoreAppSmoke(args) {
       await waitForEvidence(
         ctx,
         "core-manager-release",
+        async () => ({ done: !(await readManagerStatus()) && !(await readManagerRecovery()) }),
+        timing,
+      );
+      await sendCommand(terminal, ready, "/chief");
+      await waitForEvidence(
+        ctx,
+        "core-chief-profile",
+        async () => ({ done: (await readChief())?.piSessionId === rootId }),
+        timing,
+      );
+      await send("CORE_CHIEF_PROFILE_SMOKE");
+      const started = await waitForEvidence(
+        ctx,
+        "core-chief-profile",
+        async () => {
+          provider.verify();
+          const chief = await exactIsolatedSession(ctx, rootId);
+          const status = await readManagerStatus();
+          if (
+            !status ||
+            !chief ||
+            !assistantResultForSession(chief, "CORE_CHIEF_PROFILE_SMOKE", "MANAGER_STARTED")
+          )
+            return { done: false };
+          const child = status.descriptor;
+          const session = await exactIsolatedSession(ctx, child.piSessionId);
+          requireSmokeEvidence(
+            session?.path === child.piSessionFile &&
+              child.piSessionId !== rootId &&
+              child.nativeIdentity?.binding.process.cwd === cwd,
+            "Chief did not start an exact test-owned Manager session",
+          );
+          return { done: true, value: child };
+        },
+        timing,
+      );
+      const childTerminal = { terminal: started.nativeIdentity.binding.process.address };
+      const childReady = async (call) => {
+        const observed = await call("terminal.get", childTerminal);
+        return (
+          observed.state === "live" &&
+          observed.cwd === cwd &&
+          coreManagerDescriptorMatches(
+            { live: true, descriptor: started },
+            {
+              piSessionId: started.piSessionId,
+              canonicalRepoKey: managerScopeKey,
+              sessionFile: started.piSessionFile,
+              coreIdentity: ctx.coreIdentity,
+              process: {
+                pid: observed.pid,
+                address: observed.address,
+                created: observed.created_ms,
+              },
+            },
+          )
+        );
+      };
+      await relay(async (call) => {
+        requireSmokeEvidence(
+          await childReady(call),
+          "Chief-started Manager identity changed before input",
+        );
+        const result = await call("terminal.send", {
+          ...childTerminal,
+          text: "CORE_CHIEF_STARTED_MANAGER_TURN",
+        });
+        requireSmokeEvidence(
+          Number.isSafeInteger(result?.turn) && result.turn >= 0,
+          "Manager input dispatch receipt invalid",
+        );
+      });
+      await waitForEvidence(
+        ctx,
+        "core-chief-profile",
+        async () => {
+          provider.verify();
+          const session = await exactIsolatedSession(ctx, started.piSessionId);
+          return {
+            done:
+              !!session &&
+              !!assistantResultForSession(
+                session,
+                "CORE_CHIEF_STARTED_MANAGER_TURN",
+                "MANAGER_PROFILE_VERIFIED",
+              ),
+          };
+        },
+        timing,
+      );
+      requireSmokeEvidence(
+        (await readManagerStatus())?.descriptor.leaseId === started.leaseId,
+        "Chief-started Manager lease changed before quit",
+      );
+      await sendCommand(childTerminal, childReady, "/quit");
+      await waitForEvidence(
+        ctx,
+        "core-chief-profile",
         async () => ({ done: !(await readManagerStatus()) }),
         timing,
       );
+      await leaveChief("core-chief-profile");
       Object.assign(ctx.managerScenario, {
         release: "exact-owned-lease-absent-after-manager-leave",
         outcome: "passed",
@@ -15159,6 +15408,9 @@ async function runCoreAppSmoke(args) {
             repo: managerScopeKey,
             leaseId: managerLease.leaseId,
             executionMode: "tui",
+            freshChief: ctx.managerScenario.freshChief,
+            recoveryPublishedOnFirstTurn: true,
+            providerProfiles: ["manual Manager", "Chief-started Manager"],
             readinessBarrier: ctx.managerScenario.readinessBarrier,
             commandReceipt: ctx.managerScenario.commandReceipt,
             activation: "verified-live",
@@ -15172,7 +15424,7 @@ async function runCoreAppSmoke(args) {
         { flag: "wx" },
       );
       console.log(
-        "smoke core-manager-tui: PASS (interactive Pi TUI Manager activation, exact lease status, normal release; lane retained)",
+        "smoke core-manager-tui: PASS (fresh Chief and Manager activation, first Manager persistence, manual and Chief-started provider prompts, normal release; lane retained)",
       );
       return;
     }

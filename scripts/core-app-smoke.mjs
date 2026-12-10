@@ -97,7 +97,7 @@ export function coreAppFailureReason(error) {
   return "fixture-handler-error";
 }
 
-export async function startCoreAppProvider(models) {
+export async function startCoreAppProvider(models, fixture) {
   const token = randomUUID();
   let failure;
   const requests = new Map();
@@ -118,7 +118,7 @@ export async function startCoreAppProvider(models) {
       handlerStage = "body-parse";
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       handlerStage = "fixture-completion";
-      const { delta, finish } = coreAppCompletion(body, models);
+      const { delta, finish } = fixture?.(body) ?? coreAppCompletion(body, models);
       requests.set(body.model, (requests.get(body.model) ?? 0) + 1);
       // shortcut: fixed dwell, use a bounded rendezvous if launches exceed this on supported hosts.
       if (
