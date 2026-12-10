@@ -104,8 +104,11 @@ integration checks, not replacements for real-model acceptance.
 [`core-app --simulated`](../../scripts/core-app-smoke.md) runs ordinary Pi in a
 private native Core server on supported macOS installations. The companion
 `core-manager-tui --simulated` scenario checks interactive Manager activation,
-exact live authority, and normal release in a fresh repository. Ambiguous runs
-retain the private lane without further authority queries or terminal input.
+exact live authority, and normal release in a fresh repository. It also checks
+Chief and Chief-started Manager skill loading and exact Agent settlement, and
+refuses project evidence outside the Manager's direct Agent evidence scope.
+Ambiguous runs retain the private lane without further authority queries or
+terminal input.
 The Core App scenario covers basic,
 repeated, overlapping and nested delegation without App or the normal Pi
 profile. Real-model mode refuses before launch until the harness can use

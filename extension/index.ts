@@ -908,13 +908,33 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       if (assignments.has(id)) throw new Error("This Pi session has a Manager assignment");
       operation();
     });
-  const verifyAssignedCoreOwner = (owner: CoreBinding, dispatch?: () => void) => {
+  const verifyCoreCoordinatorAgentOwner = (owner: CoreBinding, dispatch?: () => void) => {
     const runtime = createSupervisionRuntime({
       backend: "core",
       endpoint: owner.server.endpoint,
       serverId: owner.server.id,
     });
     const state = readLeadCoordinationState(runtime, owner.session.id);
+    if (state?.role === "manager") {
+      const proof = coreStartupProof(owner);
+      verifyCoreStartup(owner, state.startupAttestation?.coreExecution);
+      const managers = listManagerDescriptors(runtime, true).filter(
+        (manager) => manager.piSessionId === owner.session.id,
+      );
+      const manager = managers[0];
+      if (
+        managers.length !== 1 ||
+        !manager?.build ||
+        !state.build ||
+        !sameRuntimeBuild(manager.build, HERDSMAN_BUILD) ||
+        !sameRuntimeBuild(state.build, HERDSMAN_BUILD) ||
+        manager.claim.pid !== owner.process.pid ||
+        !isDeepStrictEqual(manager.nativeIdentity?.binding, proof)
+      )
+        throw new Error("Exact Core Manager ownership is unavailable");
+      withUnassignedSession(owner.session.id, () => dispatch?.());
+      return;
+    }
     if (!state?.build || !sameRuntimeBuild(state.build, HERDSMAN_BUILD) || state.role !== "lead")
       throw new Error("Assigned Lead readiness is unavailable");
     verifyCoreStartup(owner, state.startupAttestation?.coreExecution);
@@ -932,7 +952,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
   };
   const terminalAdmission =
     terminalEnvironment === "core"
-      ? coreManagedAdmission(withUnassignedSession, verifyAssignedCoreOwner)
+      ? coreManagedAdmission(withUnassignedSession, verifyCoreCoordinatorAgentOwner)
       : undefined;
   const managedPaneId = terminalAdmission ? coreTerminalAddress() : undefined;
   const agentEnvError =
@@ -1342,16 +1362,15 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                 throw new Error("Core Coordinator lost exact session admission");
             };
             assertCoreActivation = assertActivation;
-            if (coreAssignedLead)
-              coreOwner = {
-                ...coreTerminalOwner(binding, (dispatch) =>
-                  verifyAssignedCoreOwner(binding, () => {
-                    assertActivation();
-                    dispatch();
-                  }),
-                ),
-                workspaceId: coreWorkspace(binding.server.id, binding.session.id),
-              };
+            coreOwner = {
+              ...coreTerminalOwner(binding, (dispatch) =>
+                verifyCoreCoordinatorAgentOwner(binding, () => {
+                  assertActivation();
+                  dispatch();
+                }),
+              ),
+              workspaceId: coreWorkspace(binding.server.id, binding.session.id),
+            };
             return () => {
               assertCoreActivation = undefined;
               coreOwner = undefined;
@@ -3564,7 +3583,17 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     registerSkillLoader(
       pi,
       () => activeRole() === "chief",
-      coreLead ? (sessionId) => coreOwner?.sessionId === sessionId : undefined,
+      coreLead
+        ? (sessionId) => {
+            if (coreBinding?.session.id !== sessionId || !assertCoreActivation) return false;
+            try {
+              assertCoreActivation();
+              return true;
+            } catch {
+              return false;
+            }
+          }
+        : undefined,
     );
     return;
   }

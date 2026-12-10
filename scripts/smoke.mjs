@@ -20,7 +20,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
-import { coreAppCases, matchesProjectMessageContent } from "./smoke-faux.mjs";
+import { coreAppCases, coreAppLeafTask, matchesProjectMessageContent } from "./smoke-faux.mjs";
 import {
   isCoreAppHandlerStage,
   coreAppExecutables,
@@ -14832,19 +14832,36 @@ async function runCoreAppSmoke(args) {
     if (isManagerScenario) {
       const profiles = join(paths.piAgent, "coordinators", "managers");
       await mkdir(profiles, { recursive: true });
+      await writeFile(
+        join(dirname(profiles), "chief.md"),
+        `---\nname: chief\ntools: [codemode]\nagents: [${label}]\n---\n`,
+        { flag: "wx" },
+      );
+      const skill = join(paths.piAgent, "skills", "core-owner-probe");
+      await mkdir(skill, { recursive: true });
+      await writeFile(
+        join(skill, "SKILL.md"),
+        "---\nname: core-owner-probe\ndescription: Check Core Coordinator skill access.\n---\nCORE_OWNER_SKILL_MARKER\n",
+        { flag: "wx" },
+      );
       await writeFile(join(profiles, "manager.md"), `---\nname: manager\n---\n${managerMarker}\n`, {
         flag: "wx",
       });
       await writeFile(
         join(profiles, "smoke-manager.md"),
-        `---\nname: smoke-manager\nmodel: ${leadModel}\n---\nCUSTOM_CHIEF_STARTED_MANAGER_SMOKE\n`,
+        `---\nname: smoke-manager\nmodel: ${leadModel}\ntools: [codemode]\nagents: [${label}]\n---\nCUSTOM_CHIEF_STARTED_MANAGER_SMOKE\n`,
         { flag: "wx" },
       );
     }
     provider = await startCoreAppProvider(
       [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
       isManagerScenario
-        ? ({ messages, tools }) => {
+        ? ({ model, messages, tools }) => {
+            if (model === agentModel.split("/")[1])
+              return {
+                finish: "stop",
+                delta: { role: "assistant", content: "CORE_APP_AGENT_COMPLETED" },
+              };
             const prompt = JSON.stringify(
               messages.filter(({ role }) => role === "system" || role === "developer"),
             );
@@ -14854,6 +14871,57 @@ async function runCoreAppSmoke(args) {
               (tools ?? []).map(({ function: tool }) => tool.name).join(" "),
               /\b(?:remove_worktree|integrate_branch|resume_work)\b/,
             );
+            const names = (tools ?? []).map(({ function: tool }) => tool.name);
+            const reply = (content) => ({ finish: "stop", delta: { role: "assistant", content } });
+            const call = (name, args, id = "smoke-" + name) => ({
+              finish: "tool_calls",
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id,
+                    type: "function",
+                    function: { name, arguments: JSON.stringify(args) },
+                  },
+                ],
+              },
+            });
+            if (last?.role === "user" && text.includes("Agent result · agent="))
+              return reply("CORE_COORDINATOR_AGENT_SETTLED");
+            if (
+              last?.role === "user" &&
+              text.includes("Each unresolved unit of work has one executor")
+            )
+              return reply("CORE_COORDINATOR_AGENT_WAITING");
+            if (last?.role === "tool" && last.tool_call_id === "smoke-ineligible") {
+              assert.match(text, /unavailable|not found|not allowed/i);
+              return reply("READY");
+            }
+            if (last?.role === "user" && text.includes("CORE_COORDINATOR_REF_PROBE"))
+              return call("delegate_agent", {
+                definition: label,
+                label: "smoke-project-ref-refused",
+                task: coreAppLeafTask,
+                files: ["evidence:unavailable-project-evidence"],
+              });
+            if (last?.role === "user" && text.includes("CORE_COORDINATOR_AGENT_PROBE")) {
+              assert.ok(names.includes("delegate_agent"));
+              assert.ok(names.includes("load_skill"));
+              assert.ok(!names.includes("resume_agent"));
+              return call("load_skill", { name: "core-owner-probe" });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-load_skill") {
+              assert.match(text, /CORE_OWNER_SKILL_MARKER/);
+              return call("delegate_agent", { definition: label, label, task: coreAppLeafTask });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-delegate_agent") {
+              if (text.includes("Evidence reference")) {
+                assert.match(text, /not available in the accepted evidence scope/);
+                return reply("CORE_COORDINATOR_REF_REFUSED");
+              }
+              return reply("CORE_COORDINATOR_AGENT_STARTED");
+            }
             if (last?.role === "user" && text.includes("CORE_CHIEF_PROFILE_SMOKE")) {
               assert.match(prompt, /## Chief role/);
               assert.doesNotMatch(
@@ -14861,29 +14929,13 @@ async function runCoreAppSmoke(args) {
                 /CUSTOM_CORE_MANAGER_PROFILE_SMOKE|resume_manager|open_workspace/,
               );
               assert.ok(tools.some(({ function: tool }) => tool.name === "start_coordinator"));
-              return {
-                finish: "tool_calls",
-                delta: {
-                  role: "assistant",
-                  tool_calls: [
-                    {
-                      index: 0,
-                      id: "smoke-start-manager",
-                      type: "function",
-                      function: {
-                        name: "start_coordinator",
-                        arguments: JSON.stringify({
-                          role: "manager",
-                          checkout: cwd,
-                          definition: "smoke-manager",
-                        }),
-                      },
-                    },
-                  ],
-                },
-              };
+              return call("start_coordinator", {
+                role: "manager",
+                checkout: cwd,
+                definition: "smoke-manager",
+              });
             }
-            if (last?.role === "tool" && last.tool_call_id === "smoke-start-manager") {
+            if (last?.role === "tool" && last.tool_call_id === "smoke-start_coordinator") {
               assert.equal(JSON.parse(last.content).status, "started");
               return { finish: "stop", delta: { role: "assistant", content: "MANAGER_STARTED" } };
             }
@@ -14894,8 +14946,13 @@ async function runCoreAppSmoke(args) {
             assert.doesNotMatch(prompt, /\b(?:remove_worktree|integrate_branch|resume_work)\b/);
             if (text.includes("CORE_MANAGER_READINESS_TURN")) {
               assert.match(prompt, /CUSTOM_CORE_MANAGER_PROFILE_SMOKE/);
+              assert.ok(!names.includes("delegate_agent"));
               assert.doesNotMatch(prompt, /\bmessage_chief\b/);
-              return undefined;
+              return call(
+                "delegate_agent",
+                { definition: label, label: "smoke-ineligible", task: coreAppLeafTask },
+                "smoke-ineligible",
+              );
             }
             assert.ok(text.includes("CORE_CHIEF_STARTED_MANAGER_TURN"));
             assert.match(prompt, /CUSTOM_CHIEF_STARTED_MANAGER_SMOKE/);
@@ -15022,7 +15079,7 @@ async function runCoreAppSmoke(args) {
         "--no-extensions",
         "--extension",
         extension,
-        "--no-skills",
+        ...(isManagerScenario ? [] : ["--no-skills"]),
         "--no-prompt-templates",
         "--no-context-files",
         "--no-mcp",
@@ -15031,7 +15088,7 @@ async function runCoreAppSmoke(args) {
         "--no-tools",
         "--tools",
         isManagerScenario
-          ? "+delegate_agent,+delegate_work,+list_staff,+start_coordinator,+message_staff"
+          ? "+delegate_agent,+delegate_work,+list_staff,+start_coordinator,+message_staff,+load_skill"
           : "+delegate_agent",
       ],
       no_parent: true,
@@ -15299,6 +15356,20 @@ async function runCoreAppSmoke(args) {
         async () => ({ done: (await readChief())?.piSessionId === rootId }),
         timing,
       );
+      const agentProbe = "CORE_COORDINATOR_AGENT_PROBE";
+      const waitForCoordinatorAgent = (ownerId) =>
+        waitForEvidence(
+          ctx,
+          "core-coordinator-agent",
+          async () => {
+            provider.verify();
+            const owner = await exactIsolatedSession(ctx, ownerId);
+            return { done: !!owner && !!(await coreAppChildEvidence(ctx, relay, owner, label)) };
+          },
+          timing,
+        );
+      await send(agentProbe);
+      await waitForCoordinatorAgent(rootId);
       await send("CORE_CHIEF_PROFILE_SMOKE");
       const started = await waitForEvidence(
         ctx,
@@ -15379,6 +15450,32 @@ async function runCoreAppSmoke(args) {
         },
         timing,
       );
+      const sendManagerProbe = (text) =>
+        relay(async (call) => {
+          requireSmokeEvidence(
+            await childReady(call),
+            "Manager identity changed before Agent probe",
+          );
+          await call("terminal.send", { ...childTerminal, text });
+        });
+      const refProbe = "CORE_COORDINATOR_REF_PROBE";
+      await sendManagerProbe(refProbe);
+      await waitForEvidence(
+        ctx,
+        "core-coordinator-agent",
+        async () => {
+          provider.verify();
+          const owner = await exactIsolatedSession(ctx, started.piSessionId);
+          return {
+            done:
+              !!owner &&
+              !!assistantResultForSession(owner, refProbe, "CORE_COORDINATOR_REF_REFUSED"),
+          };
+        },
+        timing,
+      );
+      await sendManagerProbe(agentProbe);
+      await waitForCoordinatorAgent(started.piSessionId);
       requireSmokeEvidence(
         (await readManagerStatus())?.descriptor.leaseId === started.leaseId,
         "Chief-started Manager lease changed before quit",
@@ -15411,6 +15508,7 @@ async function runCoreAppSmoke(args) {
             freshChief: ctx.managerScenario.freshChief,
             recoveryPublishedOnFirstTurn: true,
             providerProfiles: ["manual Manager", "Chief-started Manager"],
+            coordinatorAgentOwners: [rootId, started.piSessionId],
             readinessBarrier: ctx.managerScenario.readinessBarrier,
             commandReceipt: ctx.managerScenario.commandReceipt,
             activation: "verified-live",
@@ -15424,7 +15522,7 @@ async function runCoreAppSmoke(args) {
         { flag: "wx" },
       );
       console.log(
-        "smoke core-manager-tui: PASS (fresh Chief and Manager activation, first Manager persistence, manual and Chief-started provider prompts, normal release; lane retained)",
+        "smoke core-manager-tui: PASS (fresh Chief and Manager activation, first Manager persistence, manual and Chief-started provider prompts, Coordinator-owned Agent settlement and skill access, normal release; lane retained)",
       );
       return;
     }

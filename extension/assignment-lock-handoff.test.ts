@@ -435,8 +435,12 @@ test("a partial Core managed launch does not fall back to ordinary admission", a
 });
 
 test("Core managed admission verifies again before publishing the ready proof", async (t) => {
-  for (const allow of [false, true]) {
-    await t.test(allow ? "exact startup" : "identity lost before ready", async (t) => {
+  for (const scenario of [
+    "exact startup",
+    "identity lost before ready",
+    "stale Manager readiness",
+  ]) {
+    await t.test(scenario, async (t) => {
       setCoreEnvironment(t);
       support.setAgentEnvironment("core-managed", ["child"]);
       for (const key of Object.keys(process.env))
@@ -475,15 +479,67 @@ test("Core managed admission verifies again before publishing the ready proof", 
           path: sessionFile,
         },
       };
+      const storage = await import("./supervision.ts");
+      const runtime = storage.supervisionRuntime({
+        backend: "core",
+        endpoint: binding.server.endpoint,
+        serverId: coreId,
+      });
+      const manager = {
+        ...binding,
+        session: {
+          id: process.env.PI_HERDSMAN_OWNER_SESSION_ID!,
+          path: join(ctx.cwd, "manager.jsonl"),
+        },
+        process: { ...binding.process, address: "t1" },
+      };
+      if (scenario === "stale Manager readiness")
+        storage.writeLeadCoordinationState(runtime, {
+          version: 1,
+          build: support.HERDSMAN_BUILD,
+          role: "manager",
+          instanceId: manager.session.id,
+          piSessionId: manager.session.id,
+          updatedAt: Date.now(),
+          startupAttestation: {
+            kind: "model_restore",
+            assignmentId: manager.session.id,
+            generation: manager.session.id,
+            result: "verified",
+            launchId: "896c26c9-c381-47a5-b76e-3c11d0cb6c64",
+            launchConfiguration: "a".repeat(64),
+            coreExecution: realCore.coreStartupProof(manager),
+          },
+        });
       let observations = 0;
-      managedObservation = async (context, runId, owner, scope, root) => {
+      let ownerRefusal: unknown;
+      managedObservation = async (
+        context,
+        runId,
+        owner,
+        scope,
+        root,
+        _managedOwner,
+        coordinatorOwner,
+      ) => {
         assert.equal(context, ctx);
         assert.equal(runId, process.env.PI_HERDSMAN_RUN_ID);
         assert.equal(scope, workspaceId);
         assert.equal(owner, process.env.PI_HERDSMAN_OWNER_SESSION_ID);
         assert.equal(root, owner);
         assert.equal(realMailbox.readAgentState(mailbox), undefined);
-        if (++observations === 2 && !allow) throw new Error("managed binding changed");
+        observations++;
+        if (scenario === "stale Manager readiness") {
+          assert.ok(coordinatorOwner);
+          try {
+            coordinatorOwner(manager);
+          } catch (error) {
+            ownerRefusal = error;
+            throw error;
+          }
+        }
+        if (observations === 2 && scenario === "identity lost before ready")
+          throw new Error("managed binding changed");
         return binding;
       };
       const pi = support.fakePi({ entries });
@@ -496,15 +552,18 @@ test("Core managed admission verifies again before publishing the ready proof", 
       support.registerExtension!(pi.pi as never);
       for (const start of pi.events.get("session_start") ?? [])
         await start({ reason: "startup" }, ctx);
-      assert.equal(observations, 2);
+      assert.equal(observations, scenario === "stale Manager readiness" ? 1 : 2);
       const outcome = realMailbox.readAgentStartupOutcome(mailbox);
-      if (allow) {
+      if (scenario === "exact startup") {
         assert.equal(outcome?.status, "ready", JSON.stringify(outcome));
         assert.deepEqual(outcome.execution, realCore.coreStartupProof(binding));
         assert.deepEqual((outcome.execution as { server: unknown }).server, binding.server);
         assert.equal(realMailbox.readAgentState(mailbox)?.piSessionId, binding.session.id);
       } else {
-        assert.equal(outcome?.status, "failed");
+        if (scenario === "stale Manager readiness") {
+          assert.match(String(ownerRefusal), /Exact Core Manager ownership is unavailable/);
+          assert.equal(outcome, undefined);
+        } else assert.equal(outcome?.status, "failed");
         assert.equal(realMailbox.readAgentState(mailbox), undefined);
       }
     });

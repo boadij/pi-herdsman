@@ -2502,6 +2502,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       return leadDelegationPolicy(ctx, leadExecution.definition);
     }
     if (role === "manager" || role === "chief") {
+      if (
+        ordinaryTerminal &&
+        (!releaseTerminalAdmission ||
+          options.controllerServices.freshTerminal?.owner()?.sessionId !== sessionKind.sessionId)
+      )
+        return new Set<string>();
       const profile = currentSupervisoryProfile(leadRuntime.leadContext!, role);
       if (profile?.valid) {
         try {
@@ -2555,11 +2561,21 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         )
       : [];
   const supervisoryAgentTools = (ctx: ExtensionContext, definition: AgentDefinition): string[] => {
+    if (
+      ordinaryTerminal &&
+      (!releaseTerminalAdmission ||
+        options.controllerServices.freshTerminal?.owner()?.sessionId !==
+          ctx.sessionManager.getSessionId() ||
+        !verifiedActiveRootRole())
+    )
+      return [];
     const discovery = definition.frontmatter.agents?.length
       ? ["list_agents", "delegate_agent", "resume_agent"]
       : [];
-    const management = ownedAgentManagementTools(ctx);
-    return [...new Set([...discovery, ...management])];
+    return leadToolState.appendRegisteredTools(
+      [],
+      [...discovery, ...ownedAgentManagementTools(ctx)],
+    );
   };
   const supervisoryTools = (
     ctx: ExtensionContext,
@@ -3527,7 +3543,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       !!options.controllerServices.rootAgentAdmissionBlocked?.(),
     registerRecipientFanIn: false,
     scope: { kind: "root" },
-    managerEvidence,
+    // Core has exact Agent-owner admission, not a TUI project evidence scope.
+    managerEvidence: ordinaryTerminal ? undefined : managerEvidence,
     persistClosedDescendants: async (ctx, closures, selected) => {
       const persisted = await projectRuntime.persistNestedStopClosures(ctx, [
         ...closures,
