@@ -3105,7 +3105,8 @@ test(
   "Core Manager provisions native checkout and publishes exact assignment before dispatch",
   { skip: process.platform === "win32" },
   async (t) => {
-    const { writeCoordinatorStartAttempt } = await import("../supervision.ts");
+    const { readLeadCoordinationState, writeCoordinatorStartAttempt } =
+      await import("../supervision.ts");
     const dir = realFs.realpathSync.native(realFs.mkdtempSync(join(tmpdir(), "core-project-")));
     t.after(() => realFs.rmSync(dir, { recursive: true, force: true }));
     const git = (args: string[], cwd = dir) => {
@@ -3224,6 +3225,7 @@ test(
         return assignment ? [assignment] : [];
       },
       readProjectAssignment,
+      readLeadCoordinationState,
       observeCoreAssignedLead: async () => live,
       messageLimits: async () => ({ inline: { bytes: 10000 }, mailbox: { bytes: 10000 } }),
       resolveMessageFiles: () => [],
@@ -3253,10 +3255,10 @@ test(
       const assignment = readProjectAssignment(runtime, repoKey, branch)!;
       assert.ok(assignment);
       const startup = readCoordinatorStartAttempt(runtime, assignment.id);
-      await assert.rejects(start, {
-        message:
-          "Core assignment already exists; startup or handoff was not reconciled. No Lead was launched.",
-      });
+      await assert.rejects(
+        start,
+        /Core assignment already exists; .*No Lead was launched and no task was sent/,
+      );
       assert.equal(dispatches, expectedDispatches);
       assert.deepEqual(readProjectAssignment(runtime, repoKey, branch), assignment);
       assert.deepEqual(readCoordinatorStartAttempt(runtime, assignment.id), startup);

@@ -43,7 +43,7 @@ import {
   type RequiredEvidence,
   type ResultBinding,
 } from "./storage.ts";
-import { readPiSessionHeaderId } from "./herdr.ts";
+import { readAssignmentSessionCheckout, readPiSessionHeaderId } from "./herdr.ts";
 import { isRuntimeBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import type { ExtensionActions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -605,7 +605,12 @@ export function coordinationMessageDigest(record: ChiefMessageRecord): string {
 
 /** The live Pi-history predicate shared by inbox draining and receipt tests. */
 export function coordinationMessageDelivered(
-  record: ChiefMessageRecord,
+  record:
+    | ChiefMessageRecord
+    | (Pick<
+        ChiefMessageRecord,
+        "id" | "leaseId" | "fromSessionId" | "toSessionId" | "leadSessionId" | "branch"
+      > & { kind: "project_assignment" }),
   sessionId: string,
   entries: readonly unknown[],
 ): boolean {
@@ -3717,6 +3722,7 @@ export function writeProjectAssignmentAfter(
             ? "Project assignment changed before required evidence was updated"
             : `Work already exists on ${assignment.branch}; resume it with resume_work.`,
         );
+      if (!expected) assertUnclaimedProjectCheckout(assignment);
       writeProjectAssignmentUnlocked(runtime, assignment);
     },
     signal,
@@ -4127,6 +4133,37 @@ function scanGlobalProjectAssignments(): Map<string, GlobalProjectAssignment[]> 
     }
   }
   return bySession;
+}
+
+// Unlike sameDirectory, a failed observation must not prove that two claims are distinct.
+function projectDirectoryIdentity(path: string | undefined): string {
+  if (!path || !isAbsolute(path)) throw new Error("Project assignment directory is unavailable");
+  const canonical = realpathSync.native(path);
+  const stat = statSync(canonical, { bigint: true });
+  if (!stat.isDirectory()) throw new Error("Project assignment path is not a directory");
+  return stat.dev && stat.ino ? `${stat.dev}:${stat.ino}` : canonical;
+}
+
+function assertUnclaimedProjectCheckout(candidate: ProjectAssignment): void {
+  const repository = projectDirectoryIdentity(candidate.repoKey);
+  const checkout = projectDirectoryIdentity(candidate.checkoutPath);
+  for (const claims of scanGlobalProjectAssignments().values()) {
+    for (const { assignment } of claims) {
+      if (projectDirectoryIdentity(assignment.repoKey) !== repository) continue;
+      const saved = readAssignmentSessionCheckout(assignment);
+      if (saved.status === "conflict")
+        throw new Error("Conflicting project assignment checkout provenance");
+      const claimed = projectDirectoryIdentity(
+        assignment.checkoutPath ?? (saved.status === "verified" ? saved.cwd : undefined),
+      );
+      if (saved.status === "verified" && projectDirectoryIdentity(saved.cwd) !== claimed)
+        throw new Error("Conflicting project assignment checkout provenance");
+      if (checkout === claimed)
+        throw new Error(
+          `Checkout is already claimed by managed assignment ${assignment.branch}; resume that work instead.`,
+        );
+    }
+  }
 }
 
 /** The full O(N) scan and caller's final synchronous action share the authority lock. */

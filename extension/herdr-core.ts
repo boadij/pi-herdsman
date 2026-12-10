@@ -17,7 +17,7 @@ import {
 } from "./herdr-core-process.ts";
 import { freshTerminalRootSessionId } from "./mailbox.ts";
 import { sessionActivationLockPath } from "./lock.ts";
-import { TerminalLaunchUnverified } from "./terminal-backend.ts";
+import { TerminalLaunchUnverified, type ExecutionObservation } from "./terminal-backend.ts";
 import packageMetadata from "../package.json" with { type: "json" };
 
 const PI = "PI_HERDSMAN_CORE_PI";
@@ -1112,28 +1112,30 @@ export function verifyCoreOwner(expected: CoreBinding, current: CoreBinding): vo
   check(equal(expected, current), "verified owner changed");
 }
 
-export async function coreSettled(
+export async function observeBoundCoreExecution(
   binding: CoreBinding,
   signal?: AbortSignal,
   owner = binding,
-): Promise<boolean> {
-  const config = settings(owner);
-  const p = binding.process;
-  const t = await boundCoreTerminal(config, binding.server, p, signal, p.argv);
-  if (t.state === "live") {
-    check(equal(liveProcess(t, config), p), "settlement process changed");
-    return false;
+): Promise<ExecutionObservation> {
+  try {
+    const config = settings(owner);
+    const p = binding.process;
+    const t = await boundCoreTerminal(config, binding.server, p, signal, p.argv);
+    if (t.state === "live") {
+      check(equal(liveProcess(t, config), p), "settlement process changed");
+      return "live";
+    }
+    return coreExitObservation(t, p);
+  } catch {
+    signal?.throwIfAborted();
+    return "unknown";
   }
-  assertCleanCoreExit(t, p);
-  return true;
 }
-
-type CoreExecutionObservation = "live" | "clean_exit" | "lost" | "unknown";
 
 function coreExitObservation(
   t: any,
   p: Pick<Process, "pid" | "birth">,
-): Exclude<CoreExecutionObservation, "live"> {
+): Exclude<ExecutionObservation, "live"> {
   if (t.state !== "finished" || t.reason !== "exited") return "unknown";
   const clean = t.exit_code === 0 && t.signal === null;
   const abnormal =
@@ -1215,7 +1217,7 @@ export async function observeCoreAgentExecution(
   target: CoreAgentTarget,
   observed: unknown,
   signal?: AbortSignal,
-): Promise<CoreExecutionObservation> {
+): Promise<ExecutionObservation> {
   try {
     return await exactCoreAgentObservation(owner, target, observed, signal);
   } catch {
@@ -1224,13 +1226,12 @@ export async function observeCoreAgentExecution(
   }
 }
 
-async function exactCoreAgentObservation(
+export function verifyCoreAgentObservationProof(
   owner: CoreBinding,
   target: CoreAgentTarget,
   observed: unknown,
-  signal?: AbortSignal,
-): Promise<CoreExecutionObservation> {
-  const config = settings(owner);
+  config = settings(owner),
+) {
   const { address, cwd, session } = target;
   const sessionDir = target.coordinator ? dirname(session.path) : config.sessionDir;
   const proof = observed as ReturnType<typeof coreStartupProof> | undefined;
@@ -1249,6 +1250,18 @@ async function exactCoreAgentObservation(
       dirname(session.path) === sessionDir,
     "incompatible Agent observation proof",
   );
+  return { p, sessionDir };
+}
+
+async function exactCoreAgentObservation(
+  owner: CoreBinding,
+  target: CoreAgentTarget,
+  observed: unknown,
+  signal?: AbortSignal,
+): Promise<ExecutionObservation> {
+  const config = settings(owner);
+  const { cwd, session } = target;
+  const { p, sessionDir } = verifyCoreAgentObservationProof(owner, target, observed, config);
   const t = await boundCoreTerminal(config, owner.server, p, signal);
   check(
     t.argv?.[0] === config.helper &&

@@ -10,11 +10,13 @@ import {
   assertCoreAgentGenerationCurrent,
   assertCoreLaunchSupported,
   coreSessionDirectory,
-  coreSettled,
+  observeBoundCoreExecution,
   coreStartupProof,
   coreWorkspace,
   launchCore,
   observeCoreAgent,
+  observeCoreAgentExecution,
+  verifyCoreAgentObservationProof,
   observeManagedCoreSession,
   verifyCoreChild,
   verifyCoreLive,
@@ -60,7 +62,7 @@ function verifiedExecution(binding: CoreBinding, owner = binding): ExitVerifiedE
     verifyStartup: (startup) => verifyCoreStartup(binding, startup.execution),
     // Child startup evidence describes the child, not the ordinary owner’s verified installation.
     verifyLive: (signal) => verifyCoreLive(binding, signal, owner),
-    settled: (signal) => coreSettled(binding, signal, owner),
+    observeExecution: (signal) => observeBoundCoreExecution(binding, signal, owner),
   };
 }
 
@@ -68,30 +70,36 @@ export function coreTerminalOwner(
   binding: CoreBinding | OrdinaryCoreBinding,
   withSessionAuthority?: (dispatch: () => void) => void,
   restoredOrdinary = false,
+  ownerWorkspaceId?: string,
 ): FreshTerminalOwner {
-  const recover = async (
-    expected: "live" | "exited",
+  const verifyRecoveryScope = (
     workspaceId: string,
     identity: Parameters<NonNullable<FreshTerminalOwner["recoverSettled"]>>[1],
-    startup: Parameters<NonNullable<FreshTerminalOwner["recoverSettled"]>>[2],
-    signal?: AbortSignal,
-  ): Promise<ExitVerifiedExecution> => {
+  ) => {
     if (
-      workspaceId !== coreWorkspace(binding.server.id, binding.session.id) ||
+      workspaceId !== (ownerWorkspaceId ?? coreWorkspace(binding.server.id, binding.session.id)) ||
       identity.cwd !== binding.process.cwd
     )
       throw new Error("Core recovery workspace or checkout does not match the owner");
+  };
+  const recover = async (
+    expected: "live" | "clean_exit",
+    ...[workspaceId, identity, startup, signal]: Parameters<
+      NonNullable<FreshTerminalOwner["recoverSettled"]>
+    >
+  ): Promise<ExitVerifiedExecution> => {
+    verifyRecoveryScope(workspaceId, identity);
     const observe = (signal?: AbortSignal) =>
-      observeCoreAgent(
+      observeCoreAgentExecution(
         binding,
         { address: identity.paneId, cwd: identity.cwd, session: identity.session },
         startup.execution,
         signal,
       );
-    if ((await observe(signal)) !== expected)
+    const execution = await observe(signal);
+    if (execution !== expected)
       throw new Error(
-        "Core recovery requires verified " +
-          (expected === "live" ? "live Agent" : "clean Agent exit"),
+        `Core recovery requires verified ${expected === "live" ? "live Agent" : "clean Agent exit"} (observed ${execution})`,
       );
     return {
       ...identity,
@@ -106,9 +114,7 @@ export function coreTerminalOwner(
       ...(expected === "live" && {
         assertLiveGeneration: () => assertCoreAgentGenerationCurrent(binding, startup.execution),
       }),
-      async settled(signal) {
-        return (await observe(signal)) === "exited";
-      },
+      observeExecution: observe,
     };
   };
   return {
@@ -145,8 +151,16 @@ export function coreTerminalOwner(
         binding,
       );
     },
+    verifyHistoricalAssignment(workspaceId, { paneId, cwd, session }, startup) {
+      verifyRecoveryScope(workspaceId, { paneId, cwd, session });
+      verifyCoreAgentObservationProof(
+        binding,
+        { address: paneId, cwd, session },
+        startup.execution,
+      );
+    },
     ...("terminal" in binding && {
-      recoverSettled: (...args) => recover("exited", ...args),
+      recoverSettled: (...args) => recover("clean_exit", ...args),
       ...(restoredOrdinary &&
         withSessionAuthority && {
           liveRecovery: {
@@ -156,7 +170,7 @@ export function coreTerminalOwner(
         }),
     }),
     observe({ paneId, cwd, session }, startup, signal) {
-      return observeCoreAgent(
+      return observeCoreAgentExecution(
         binding,
         { address: paneId, cwd, session },
         startup.execution,
@@ -186,8 +200,11 @@ export function coreManagedAdmission(
         verifyAssignedOwner,
       );
       return {
-        owner: coreTerminalOwner(child, (dispatch) =>
-          withSessionAuthority(child.session.id, dispatch),
+        owner: coreTerminalOwner(
+          child,
+          (dispatch) => withSessionAuthority(child.session.id, dispatch),
+          false,
+          identity.workspaceId,
         ),
         startupEvidence: { execution: coreStartupProof(child) },
       };

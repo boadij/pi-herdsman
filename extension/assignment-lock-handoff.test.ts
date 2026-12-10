@@ -80,7 +80,7 @@ let managedObservation:
       ...args: Parameters<typeof realCore.verifyCoreChild>
     ) => ReturnType<typeof realCore.verifyCoreChild>)
   | undefined;
-let nativeStatus: ReadonlyMap<string, "live" | "exited"> | undefined;
+let nativeStatus: ReadonlyMap<string, "live" | "exited" | "lost"> | undefined;
 let coreUncertain:
   | { sessionDir: string; attempts: number; retained: string[]; beforeDispatch?: () => void }
   | undefined;
@@ -177,8 +177,15 @@ mock.module("./herdr-core.ts", {
     },
     async observeCoreAgent(_owner: CoreBinding, target: { address: string }) {
       const state = nativeStatus?.get(target.address);
-      if (!state) throw new Error("native status unavailable");
+      if (!state || state === "lost") throw new Error("native status unavailable");
       return state;
+    },
+    async observeCoreAgentExecution(
+      ...args: Parameters<typeof realCore.observeCoreAgentExecution>
+    ) {
+      if (!nativeStatus) return realCore.observeCoreAgentExecution(...args);
+      const state = nativeStatus.get(args[1].address);
+      return state === "exited" ? "clean_exit" : (state ?? "unknown");
     },
     async observeManagedCoreSession() {
       assert.ok(assignedObservation, "unexpected Coordinator observation");
@@ -1235,7 +1242,7 @@ test("ordinary Core restore adopts and consumes only its exact retained reservat
   await fake.events.get("session_shutdown")![0]!({}, ctx);
 });
 
-test("Core recovery redelivers an exact settled result once across owners with a matching receipt", async (t) => {
+test("Core recovery recognizes only an exact historical settlement pair after native pruning", async (t) => {
   const { createAgentController } = await import("./agent-controller.ts");
   const entries: unknown[] = [];
   const ctx = support.fakeContext(entries);
@@ -1279,18 +1286,57 @@ test("Core recovery redelivers an exact settled result once across owners with a
   });
   let deliveries = 0;
   const errors: unknown[] = [];
-  for (let generation = 0; generation < 2; generation++) {
+  let nativeChecks = 0;
+  let durableChecks = 0;
+  for (const scenario of [
+    "native",
+    "exact",
+    "receipt",
+    "marker",
+    "wrong owner",
+    "wrong child",
+    "wrong run",
+    "wrong request",
+    "reverse order",
+  ]) {
+    errors.length = 0;
+    nativeChecks = 0;
+    durableChecks = 0;
+    const prior = [...entries] as any[];
+    if (scenario === "receipt") entries.pop();
+    if (scenario === "marker") entries.shift();
+    if (scenario === "wrong owner")
+      entries[0] = { ...prior[0], details: { ...prior[0].details, ownerSessionId: id } };
+    if (scenario === "wrong child")
+      entries[0] = { ...prior[0], details: { ...prior[0].details, piSessionFile: ctx.cwd } };
+    if (scenario === "wrong run")
+      entries[1] = { ...prior[1], data: { ...prior[1].data, runId: ownerSessionId } };
+    if (scenario === "wrong request")
+      entries[1] = { ...prior[1], data: { ...prior[1].data, requestId: ownerSessionId } };
+    if (scenario === "reverse order") entries.reverse();
     const controller = createAgentController(
-      support.fakePi().pi as never,
+      support.fakePi({ entries }).pi as never,
       {
-        build,
+        build: scenario === "exact" ? { ...build, sha256: "f".repeat(64) } : build,
         scope: { kind: "root" },
         registerRecipientFanIn: false,
         freshTerminal: {
           owner: () => ({
             sessionId: ownerSessionId,
             async verify() {},
+            verifyHistoricalAssignment(workspace: string, target: object, observed: object) {
+              durableChecks++;
+              assert.equal(workspace, identity.workspaceId);
+              assert.deepEqual(observed, startup);
+              assert.deepEqual(target, {
+                paneId: identity.paneId,
+                cwd: ctx.cwd,
+                session: { id, path },
+              });
+            },
             async recoverSettled(workspace: string, target: object, observed: object) {
+              nativeChecks++;
+              if (scenario !== "native") throw new Error("terminal record pruned");
               assert.equal(workspace, identity.workspaceId);
               assert.deepEqual(observed, startup);
               assert.deepEqual(target, {
@@ -1301,8 +1347,8 @@ test("Core recovery redelivers an exact settled result once across owners with a
               return {
                 ...target,
                 verifyStartup() {},
-                async settled() {
-                  return true;
+                async observeExecution() {
+                  return "clean_exit";
                 },
               };
             },
@@ -1326,11 +1372,20 @@ test("Core recovery redelivers an exact settled result once across owners with a
     );
     try {
       await controller.recoverRuntimes(ctx, new AbortController().signal);
+      assert.equal(
+        controller.canFinalizeOwnedHerd(ctx, ownerSessionId),
+        scenario === "native" || scenario === "exact",
+        scenario,
+      );
+      assert.equal(nativeChecks, scenario === "exact" ? 0 : 1, scenario);
+      assert.equal(durableChecks, scenario === "exact" ? 1 : 0, scenario);
+      if (scenario === "native" || scenario === "exact") assert.deepEqual(errors, []);
+      else assert.match(String(errors[0]), /terminal record pruned/);
+      assert.equal(deliveries, 1, scenario);
     } finally {
       controller.shutdown();
+      if (scenario !== "native") entries.splice(0, entries.length, ...prior);
     }
-    assert.deepEqual(errors, []);
-    assert.equal(deliveries, 1);
   }
 });
 
@@ -1395,8 +1450,8 @@ test("restored Core steering rechecks exact authority and assignment at publicat
           assertLiveGeneration: () =>
             assert.ok(generationCurrent, "Core server or Agent generation changed"),
           verifyStartup: (current: object) => assert.deepEqual(current, startup),
-          async settled() {
-            return false;
+          async observeExecution() {
+            return "live";
           },
         };
       },
@@ -1552,9 +1607,9 @@ test("Core result delivery reports retry exhaustion without releasing ownership 
         async verifyLive() {},
         session: { id: piSessionId, path: piSessionFile },
         verifyStartup() {},
-        async settled() {
+        async observeExecution() {
           probes++;
-          return false;
+          return "live";
         },
       },
     },
@@ -1609,7 +1664,7 @@ test("Core result delivery reports retry exhaustion without releasing ownership 
   assert.deepEqual(realMailbox.readResult(mailboxPath, requestId), result);
 });
 
-test("Core status keeps an exact nested completed or unknown child below its working parent", async (t) => {
+test("Core status distinguishes nested loss, unknown and durable settlement in both owner views", async (t) => {
   const { createAgentController } = await import("./agent-controller.ts");
   const { StatusWidget } = await import("./presentation.ts");
   const ctx = support.fakeContext();
@@ -1628,7 +1683,14 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
   const { coreTerminalOwner } = await import("./herdr-core-execution.ts");
   const { legacyAgentExecution } = await import("./herdr.ts");
-  const owner = { ...coreTerminalOwner(binding), async verify() {} };
+  let historicalProof = true;
+  const owner = {
+    ...coreTerminalOwner(binding),
+    async verify() {},
+    verifyHistoricalAssignment() {
+      assert.ok(historicalProof, "exact historical startup proof unavailable");
+    },
+  };
   const pi = support.fakePi().pi as never;
   const controller = createAgentController(pi, {
     build,
@@ -1717,6 +1779,7 @@ test("Core status keeps an exact nested completed or unknown child below its wor
     [[], "settling"],
     [[receipt], "settling"],
     [[settlement], "settling"],
+    [[settlement, receipt], "settling"],
     [
       [{ ...receipt, details: { ...receipt.details, ownerSessionId: rootSessionId } }, settlement],
       "settling",
@@ -1765,8 +1828,8 @@ test("Core status keeps an exact nested completed or unknown child below its wor
         async verifyLive() {
           if (!childLive) throw new Error("exact execution no longer live");
         },
-        async settled() {
-          return !childLive;
+        async observeExecution() {
+          return childLive ? "live" : "clean_exit";
         },
       },
     },
@@ -1802,10 +1865,57 @@ test("Core status keeps an exact nested completed or unknown child below its wor
   widget.setSnapshot(snapshot);
   assert.equal(widget.render(40)[2], "   └─ ○ scout  widget-leaf");
   assert.match(widget.render(16)[2]!, /^   └─ ○ scout/u);
+  const nested = support.fakeContext([receipt, settlement]);
+  nested.sessionManager.getSessionId = () => support.PARENT_SESSION_ID;
+  const nestedOwner = { ...owner, sessionId: support.PARENT_SESSION_ID };
+  const nestedController = createAgentController(pi, {
+    build,
+    legacyTerminal: legacyAgentExecution(pi),
+    freshTerminal: { owner: () => nestedOwner },
+    scope: { kind: "managed-agent" },
+    managedAgentRootSessionId: () => rootSessionId,
+    workspaceId: () => workspaceId,
+    registerRecipientFanIn: false,
+  } as unknown as AgentControllerOptions);
+  t.after(() => nestedController.shutdown());
+  for (const [native, proof, expected] of [
+    [undefined, true, "done"],
+    [undefined, false, "unknown"],
+    ["lost", false, "lost"],
+    ["exited", false, "settling"],
+  ] as const) {
+    historicalProof = proof;
+    nativeStatus = new Map([["t31", "live"]]);
+    if (native) nativeStatus = new Map([...nativeStatus, ["t32", native]]);
+    const rootView = await controller.observeFreshAgentStatus(ctx);
+    assert.equal(rootView.agents[1]?.state, expected);
+    assert.equal(rootView.agents[1]?.parentLabel, "widget-parent");
+    const nestedView = await nestedController.observeFreshAgentStatus(nested);
+    assert.deepEqual(
+      nestedView.agents.map(({ label, state, parentLabel }) => [label, state, parentLabel]),
+      [[leaf.agentLabel, expected, undefined]],
+    );
+  }
+  historicalProof = true;
   nativeStatus = new Map([["t31", "live"]]);
-  const uncertain = await controller.observeFreshAgentStatus(ctx);
-  assert.equal(uncertain.agents[1]?.state, "unknown");
-  assert.equal(uncertain.agents[1]?.parentLabel, "widget-parent");
+  const duplicate = {
+    ...realMailbox.readAgentState(paths[1]!)!,
+    agentLabel: "duplicate-run",
+    paneId: "t33",
+    piSessionId: support.DEFAULT_PI_SESSION_ID,
+    piSessionFile: join(sessionDir, support.DEFAULT_PI_SESSION_ID + ".jsonl"),
+  };
+  const duplicatePath = realMailbox.agentMailboxPath(workspaceId, duplicate.agentLabel);
+  paths.push(duplicatePath);
+  realMailbox.writeAgentState(duplicatePath, duplicate);
+  for (const [view, context] of [
+    [controller, ctx],
+    [nestedController, nested],
+  ] as const) {
+    const snapshot = await view.observeFreshAgentStatus(context);
+    assert.equal(snapshot.unavailable, false);
+    assert.equal(snapshot.agents.find(({ label }) => label === leaf.agentLabel)?.state, "unknown");
+  }
 });
 
 test("Core pending rows preserve unavailable inventory without changing the legacy widget", async () => {
@@ -2679,6 +2789,110 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       assert.match(header, /Assigned Lead.*managed-lead/);
       assert.doesNotMatch(header, /orchestrate/);
     });
+    const { createLeadProjectRuntime } = await import("./lead/project.ts");
+    const { settleCoreCoordinatorReady } = await import("./herdr-core-execution.ts");
+    admission.release();
+    nativeStatus = new Map([["t2", "live"]]);
+    coordinatorLaunch = async () => assert.fail("retained assignment must not redispatch");
+    let simulateAssignmentChange = false;
+    let staleAssignmentRead = false;
+    const project = createLeadProjectRuntime({
+      pi: support.fakePi({
+        exec: async (command, args, options?: { cwd?: string; timeout?: number }) => {
+          assert.equal(command, "git");
+          assert.ok(options?.cwd);
+          const stdout = (
+            {
+              "--show-toplevel": options.cwd,
+              "--git-dir": options.cwd === checkout ? gitDir : common,
+              "--git-common-dir": common,
+              HEAD: "project",
+            } as Record<string, string>
+          )[args.at(-1)!];
+          assert.ok(stdout, args.join(" "));
+          return { stdout, stderr: "", code: 0, killed: false };
+        },
+      }).pi,
+      HERDSMAN_BUILD: support.HERDSMAN_BUILD,
+      leadRuntime: { managerLease: lease },
+      activeRole: () => "manager",
+      currentManager: async () => lease.descriptor,
+      managerLease: () => lease,
+      sameManagerDescriptor: storage.sameManagerDescriptor,
+      supervisionRuntime: () => runtime,
+      readProjectAssignment: (...args: Parameters<typeof storage.readProjectAssignment>) => {
+        const assignment = storage.readProjectAssignment(...args);
+        return assignment && staleAssignmentRead ? { ...assignment, text: "changed" } : assignment;
+      },
+      readLeadCoordinationState: storage.readLeadCoordinationState,
+      withProjectWorkLock: async (_key: string, operation: () => Promise<unknown>) => operation(),
+      launchCoreAssignedLead: () => assert.fail("retained assignment must not dispatch"),
+      writeChiefMessage: () => assert.fail("retained assignment must not republish"),
+      settleCoreAssignedLead: (
+        ...args: Parameters<typeof settleCoreCoordinatorReady> extends [any, ...infer Rest]
+          ? Rest
+          : never
+      ) => settleCoreCoordinatorReady(owner, ...args),
+      observeCoreAssignedLead: async () => {
+        staleAssignmentRead = simulateAssignmentChange;
+        return nativeStatus?.get("t2") === "live";
+      },
+    } as never);
+    const managerCtx = { ...support.fakeContext(), cwd: common };
+    managerCtx.sessionManager.getSessionId = () => owner.session.id;
+    const reconcile = () =>
+      project.activateProjectLead(
+        { action: "delegate", branch: "project", task: "Do not dispatch this task" },
+        managerCtx as never,
+      );
+    const assignmentBefore = storage.readProjectAssignment(runtime, common, "project");
+    const status = (result: Awaited<ReturnType<typeof reconcile>>) =>
+      "status" in result.details ? result.details.status : undefined;
+    try {
+      assert.equal(status(await reconcile()), "handoff_incomplete");
+      assert.equal(storage.readCoordinatorStartAttempt(runtime, sessionId), undefined);
+      const receipt = handoff as unknown as { details: Record<string, unknown> };
+      const persist = (details: Record<string, unknown>, id = sessionId) =>
+        support.realFs.writeFileSync(
+          sessionFile,
+          [
+            { type: "session", version: 3, id, cwd: checkout },
+            entries[0],
+            { ...handoff, type: "custom_message", details },
+          ]
+            .map((entry) => JSON.stringify(entry))
+            .join("\n") + "\n",
+        );
+      for (const [field, value] of Object.entries({
+        id: "other",
+        fromSessionId: "other",
+        toSessionId: "other",
+        leadSessionId: "other",
+        leaseId: "other",
+        branch: "other",
+      })) {
+        persist({ ...receipt.details, [field]: value });
+        assert.equal(status(await reconcile()), "handoff_incomplete", field);
+      }
+      persist(receipt.details, "other-session");
+      assert.equal(status(await reconcile()), "handoff_incomplete");
+      persist(receipt.details);
+      const recovered = await reconcile();
+      assert.equal(status(recovered), "assignment_persisted");
+      assert.match(JSON.stringify(recovered.content), /Task acceptance is not verified/);
+      simulateAssignmentChange = true;
+      await assert.rejects(
+        reconcile,
+        /assignment changed before Core Coordinator settlement or handoff/,
+      );
+      simulateAssignmentChange = staleAssignmentRead = false;
+      nativeStatus = undefined;
+      await assert.rejects(reconcile, /readiness could not be verified/);
+      assert.deepEqual(storage.readProjectAssignment(runtime, common, "project"), assignmentBefore);
+    } finally {
+      nativeStatus = undefined;
+      coordinatorLaunch = undefined;
+    }
     const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
     const { requireCompatibleBuild } = await import("./compatibility.ts");
     const transitions = createLeadRoleTransitions(

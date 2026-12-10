@@ -25,12 +25,14 @@ export type TerminalIdentity = {
   session: TerminalSessionIdentity;
 };
 
+export type ExecutionObservation = "live" | "clean_exit" | "lost" | "unknown";
+
 // No native connection, process generation or startup-proof fields cross this boundary.
 export type ExitVerifiedExecution = TerminalIdentity & {
   verifyStartup(startup: ManagedAgentReadyOutcome): void;
   verifyLive(signal?: AbortSignal): Promise<void>;
   assertLiveGeneration?(): void;
-  settled(signal?: AbortSignal): Promise<boolean>;
+  observeExecution(signal?: AbortSignal): Promise<ExecutionObservation>;
 };
 
 export interface FreshTerminalOwner extends TerminalExecution<
@@ -44,6 +46,11 @@ export interface FreshTerminalOwner extends TerminalExecution<
     recover: NonNullable<FreshTerminalOwner["recoverSettled"]>;
     withAuthority(publish: () => void): void;
   };
+  verifyHistoricalAssignment?(
+    workspaceId: string,
+    identity: TerminalIdentity,
+    startup: ManagedAgentReadyOutcome,
+  ): void;
   recoverSettled?(
     workspaceId: string,
     identity: TerminalIdentity,
@@ -54,7 +61,7 @@ export interface FreshTerminalOwner extends TerminalExecution<
     identity: TerminalIdentity,
     startup: ManagedAgentReadyOutcome,
     signal?: AbortSignal,
-  ): Promise<"live" | "exited">;
+  ): Promise<ExecutionObservation>;
 }
 
 export type FreshTerminal = {

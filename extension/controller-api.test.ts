@@ -8,7 +8,7 @@ import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "
 import { basename, dirname, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
-import { test, type TestContext } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
 import { Value } from "typebox/value";
 import type { RequestRecord, ManagedAgentState } from "./mailbox.ts";
 import { OperationError } from "./errors.ts";
@@ -3587,6 +3587,14 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
     delete process.env.HERDR_SOCKET_PATH;
     setLeadEnvironment();
   }
+});
+
+// Startup scenarios share the file's private profile, but not durable assignments.
+afterEach(() => {
+  const root = join(PI_AGENT_ROOT, "pi-herdsman", "runtime", "supervision-v2");
+  if (!realFs.existsSync(root)) return;
+  for (const runtime of realFs.readdirSync(root))
+    realFs.rmSync(join(root, runtime, "assignments"), { recursive: true, force: true });
 });
 
 async function runManagerStartupScenario(
