@@ -10,7 +10,12 @@ export type CoordinatorStopTarget = {
   instanceId: string;
 };
 
-import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  CURRENT_SESSION_VERSION,
+  getAgentDir,
+  parseSessionEntries,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -33,6 +38,7 @@ import {
   samePeerLeadAuthority,
   peerRuntime,
   coordinatorPresenceState,
+  coordinationMessageDelivered,
   migrateProjectAssignmentEvidenceAfter,
   readManagerDescriptor,
   writeProjectAssignmentAfter,
@@ -120,7 +126,18 @@ import { inheritedStartupModelExpectation, modelToken } from "../agent-model-ove
 import type { MessageFileInput } from "../core.ts";
 import type { ManagedAgentState } from "../mailbox.ts";
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export type ManagerEvidence = (
@@ -3342,54 +3359,130 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       if (core) {
         const assignment = currentAssignment;
         const retained = readCoordinatorStartupRecord(runtime, assignment.id);
+        const definition = assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME;
+        const checkout = assignment.checkoutPath;
+        const sessionFile = assignment.piSessionFile;
+        const unresolved = (reason: string): never => {
+          throw new Error(
+            `Core assignment already exists; ${reason}. No Lead was launched and no task was sent.`,
+          );
+        };
         if (
-          host.settleCoreAssignedLead &&
-          retained?.version === 2 &&
-          retained.phase === "claimed" &&
-          retained.role === "assigned-lead" &&
-          retained.core?.leaseId === manager.leaseId &&
-          retained.canonicalRepoKey === manager.canonicalRepoKey &&
-          retained.assignmentRepoKey === assignment.repoKey &&
-          retained.branch === assignment.branch &&
-          retained.checkoutPath === assignment.checkoutPath &&
-          retained.sessionFile === assignment.piSessionFile &&
-          retained.definition === (assignment.definition ?? MANAGED_LEAD_DEFINITION_NAME) &&
-          (operation.definition === undefined || operation.definition === retained.definition)
-        ) {
-          const scope = await gitRepositoryScope(pi, retained.checkoutPath, signal);
+          !checkout ||
+          !sessionFile ||
+          (operation.definition !== undefined && operation.definition !== definition)
+        )
+          return unresolved("exact Lead checkout, saved session or definition was not verified");
+        if (
+          retained &&
+          (retained.version !== 2 ||
+            retained.phase !== "claimed" ||
+            retained.role !== "assigned-lead" ||
+            retained.core?.leaseId !== manager.leaseId ||
+            retained.canonicalRepoKey !== manager.canonicalRepoKey ||
+            retained.assignmentRepoKey !== assignment.repoKey ||
+            retained.branch !== assignment.branch ||
+            retained.checkoutPath !== checkout ||
+            retained.sessionFile !== sessionFile ||
+            retained.definition !== definition)
+        )
+          return unresolved(
+            "retained startup does not match the exact assignment and current Manager lease",
+          );
+        const scope = await gitRepositoryScope(pi, checkout, signal);
+        if (
+          scope.isPrimary ||
+          scope.checkoutPath !== checkout ||
+          scope.canonicalRepoKey !== manager.canonicalRepoKey
+        )
+          return unresolved("Lead checkout is not the exact linked Git checkout");
+        await assertAssignedGitCheckout(checkout);
+        const state = readLeadCoordinationState(runtime, assignment.id);
+        const withAuthority = <T>(perform: () => T) =>
+          withCoreAssignmentAuthority(assignment, perform);
+        const ready = retained
+          ? await host.settleCoreAssignedLead?.(ctx, runtime, retained, {
+              build: HERDSMAN_BUILD,
+              signal,
+              withAuthority,
+            })
+          : state?.startupAttestation?.launchId &&
+            (await host.observeCoreAssignedLead?.(assignment, signal));
+        if (!ready) return unresolved("exact live Lead readiness could not be verified");
+        return withAuthority(() => {
           if (
-            scope.isPrimary ||
-            scope.checkoutPath !== retained.checkoutPath ||
-            scope.canonicalRepoKey !== manager.canonicalRepoKey
+            readCoordinatorStartupRecord(runtime, assignment.id) ||
+            !isDeepStrictEqual(readLeadCoordinationState(runtime, assignment.id), state)
           )
-            throw new Error("Retained Lead checkout is not the exact linked Git checkout");
-          await assertAssignedGitCheckout(retained.checkoutPath);
-          const ready = await host.settleCoreAssignedLead(ctx, runtime, retained, {
-            build: HERDSMAN_BUILD,
-            signal,
-            withAuthority: (perform) => withCoreAssignmentAuthority(assignment, perform),
-          });
-          if (ready)
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: "Retained Lead startup verified. Assignment handoff is unconfirmed; no task was sent and no Lead was launched.",
-                },
-              ],
-              details: {
-                ok: false,
-                action: "delegate",
-                session: assignment.id,
-                branch,
-                checkout: retained.checkoutPath,
-                status: "handoff_incomplete",
+            return unresolved("Lead startup evidence changed before checking delivery");
+          let delivered = false;
+          try {
+            if (realpathSync.native(sessionFile) !== sessionFile)
+              throw new Error("Saved Lead session path is not canonical");
+            const fd = openSync(
+              sessionFile,
+              constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK,
+            );
+            try {
+              if (!fstatSync(fd).isFile())
+                throw new Error("Saved Lead session is not a regular file");
+              const [header, ...entries] = parseSessionEntries(readFileSync(fd, "utf8"));
+              if (
+                header?.type === "session" &&
+                header.version === CURRENT_SESSION_VERSION &&
+                header.id === assignment.id &&
+                header.cwd === checkout &&
+                !entries.some((entry) => entry.type === "session")
+              ) {
+                verifyAssignedLeadDefinition(
+                  readCoordinatorDefinitionBinding(entries, assignment.id),
+                  definition,
+                  true,
+                );
+                delivered = coordinationMessageDelivered(
+                  {
+                    kind: "project_assignment",
+                    id: assignment.id,
+                    leaseId: manager.leaseId,
+                    fromSessionId: manager.piSessionId,
+                    toSessionId: assignment.id,
+                    leadSessionId: assignment.id,
+                    branch: assignment.branch,
+                  },
+                  assignment.id,
+                  entries.filter(
+                    (entry) =>
+                      entry.type === "custom_message" &&
+                      (entry.details as { toSessionId?: unknown } | undefined)?.toSessionId ===
+                        assignment.id,
+                  ),
+                );
+              }
+            } finally {
+              closeSync(fd);
+            }
+          } catch {
+            // Unreadable or mismatched history cannot distinguish unsent from previously delivered.
+          }
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: delivered
+                  ? "Lead startup verified and the existing assignment message is persisted in its Pi session. Task acceptance is not verified; this call did not send the requested task or launch a Lead."
+                  : "Lead startup verified, but the exact persisted assignment receipt is missing or unverifiable in the saved Lead session. Handoff remains unresolved; do not retry publication. This call did not send the requested task or launch a Lead.",
               },
-            };
-        }
-        throw new Error(
-          "Core assignment already exists; startup or handoff was not reconciled. No Lead was launched.",
-        );
+            ],
+            details: {
+              ok: delivered,
+              action: "delegate",
+              session: assignment.id,
+              branch,
+              checkout,
+              status: delivered ? "assignment_persisted" : "handoff_incomplete",
+            },
+          };
+        });
       }
       throw new Error(`Work already exists on ${branch}; resume it with resume_work.`);
     }

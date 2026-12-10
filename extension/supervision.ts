@@ -605,7 +605,12 @@ export function coordinationMessageDigest(record: ChiefMessageRecord): string {
 
 /** The live Pi-history predicate shared by inbox draining and receipt tests. */
 export function coordinationMessageDelivered(
-  record: ChiefMessageRecord,
+  record:
+    | ChiefMessageRecord
+    | (Pick<
+        ChiefMessageRecord,
+        "id" | "leaseId" | "fromSessionId" | "toSessionId" | "leadSessionId" | "branch"
+      > & { kind: "project_assignment" }),
   sessionId: string,
   entries: readonly unknown[],
 ): boolean {

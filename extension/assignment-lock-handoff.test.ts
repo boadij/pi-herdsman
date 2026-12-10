@@ -2594,6 +2594,110 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       (message) => message.customType === "pi-herdsman-project_assignment",
     );
     assert.match(handoff?.content ?? "", /Run the project/);
+    const { createLeadProjectRuntime } = await import("./lead/project.ts");
+    const { settleCoreCoordinatorReady } = await import("./herdr-core-execution.ts");
+    admission.release();
+    nativeStatus = new Map([["t2", "live"]]);
+    coordinatorLaunch = async () => assert.fail("retained assignment must not redispatch");
+    let simulateAssignmentChange = false;
+    let staleAssignmentRead = false;
+    const project = createLeadProjectRuntime({
+      pi: support.fakePi({
+        exec: async (command, args, options?: { cwd?: string; timeout?: number }) => {
+          assert.equal(command, "git");
+          assert.ok(options?.cwd);
+          const stdout = (
+            {
+              "--show-toplevel": options.cwd,
+              "--git-dir": options.cwd === checkout ? gitDir : common,
+              "--git-common-dir": common,
+              HEAD: "project",
+            } as Record<string, string>
+          )[args.at(-1)!];
+          assert.ok(stdout, args.join(" "));
+          return { stdout, stderr: "", code: 0, killed: false };
+        },
+      }).pi,
+      HERDSMAN_BUILD: support.HERDSMAN_BUILD,
+      leadRuntime: { managerLease: lease },
+      activeRole: () => "manager",
+      currentManager: async () => lease.descriptor,
+      managerLease: () => lease,
+      sameManagerDescriptor: storage.sameManagerDescriptor,
+      supervisionRuntime: () => runtime,
+      readProjectAssignment: (...args: Parameters<typeof storage.readProjectAssignment>) => {
+        const assignment = storage.readProjectAssignment(...args);
+        return assignment && staleAssignmentRead ? { ...assignment, text: "changed" } : assignment;
+      },
+      readLeadCoordinationState: storage.readLeadCoordinationState,
+      withProjectWorkLock: async (_key: string, operation: () => Promise<unknown>) => operation(),
+      launchCoreAssignedLead: () => assert.fail("retained assignment must not dispatch"),
+      writeChiefMessage: () => assert.fail("retained assignment must not republish"),
+      settleCoreAssignedLead: (
+        ...args: Parameters<typeof settleCoreCoordinatorReady> extends [any, ...infer Rest]
+          ? Rest
+          : never
+      ) => settleCoreCoordinatorReady(owner, ...args),
+      observeCoreAssignedLead: async () => {
+        staleAssignmentRead = simulateAssignmentChange;
+        return nativeStatus?.get("t2") === "live";
+      },
+    } as never);
+    const managerCtx = { ...support.fakeContext(), cwd: common };
+    managerCtx.sessionManager.getSessionId = () => owner.session.id;
+    const reconcile = () =>
+      project.activateProjectLead(
+        { action: "delegate", branch: "project", task: "Do not dispatch this task" },
+        managerCtx as never,
+      );
+    const assignmentBefore = storage.readProjectAssignment(runtime, common, "project");
+    const status = (result: Awaited<ReturnType<typeof reconcile>>) =>
+      "status" in result.details ? result.details.status : undefined;
+    try {
+      assert.equal(status(await reconcile()), "handoff_incomplete");
+      assert.equal(storage.readCoordinatorStartAttempt(runtime, sessionId), undefined);
+      const receipt = handoff as unknown as { details: Record<string, unknown> };
+      const persist = (details: Record<string, unknown>, id = sessionId) =>
+        support.realFs.writeFileSync(
+          sessionFile,
+          [
+            { type: "session", version: 3, id, cwd: checkout },
+            entries[0],
+            { ...handoff, type: "custom_message", details },
+          ]
+            .map((entry) => JSON.stringify(entry))
+            .join("\n") + "\n",
+        );
+      for (const [field, value] of Object.entries({
+        id: "other",
+        fromSessionId: "other",
+        toSessionId: "other",
+        leadSessionId: "other",
+        leaseId: "other",
+        branch: "other",
+      })) {
+        persist({ ...receipt.details, [field]: value });
+        assert.equal(status(await reconcile()), "handoff_incomplete", field);
+      }
+      persist(receipt.details, "other-session");
+      assert.equal(status(await reconcile()), "handoff_incomplete");
+      persist(receipt.details);
+      const recovered = await reconcile();
+      assert.equal(status(recovered), "assignment_persisted");
+      assert.match(JSON.stringify(recovered.content), /Task acceptance is not verified/);
+      simulateAssignmentChange = true;
+      await assert.rejects(
+        reconcile,
+        /assignment changed before Core Coordinator settlement or handoff/,
+      );
+      simulateAssignmentChange = staleAssignmentRead = false;
+      nativeStatus = undefined;
+      await assert.rejects(reconcile, /readiness could not be verified/);
+      assert.deepEqual(storage.readProjectAssignment(runtime, common, "project"), assignmentBefore);
+    } finally {
+      nativeStatus = undefined;
+      coordinatorLaunch = undefined;
+    }
     const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
     const { requireCompatibleBuild } = await import("./compatibility.ts");
     const transitions = createLeadRoleTransitions(
