@@ -110,7 +110,7 @@ if (darwin) {
 }
 const {
   assertCoreLaunchSupported,
-  coreSettled,
+  observeBoundCoreExecution,
   coreWorkspace,
   coreStartupProof,
   detectTerminalEnvironment,
@@ -624,7 +624,7 @@ test(
           await assert.rejects(childExecution.verifyLive(), /argv.*cwd mismatch/);
           launchedExecution!.argv = childArgv;
           await childExecution.verifyLive();
-          assert.equal(await childExecution.settled(), false);
+          assert.equal(await childExecution.observeExecution(), "live");
           launchedUid++;
           await assert.rejects(childExecution.verifyLive(), /invalid owner/);
           launchedUid--;
@@ -632,12 +632,12 @@ test(
           await assert.rejects(childExecution.verifyLive(), /Core peer generation changed/);
           peer = ordinary.server.peer!;
           launched!.state = "finished";
-          await assert.rejects(childExecution.settled(), /clean process exit unproven/);
+          assert.equal(await childExecution.observeExecution(), "unknown");
           launchedGone = true;
-          assert.equal(await childExecution.settled(), true);
+          assert.equal(await childExecution.observeExecution(), "clean_exit");
           launchedGone = false;
           writeFileSync(helperFile, "replacement helper");
-          await assert.rejects(childExecution.settled(), /observer changed/);
+          assert.equal(await childExecution.observeExecution(), "unknown");
           writes = 0;
           launched = undefined;
           await assert.rejects(verifyOrdinaryCoreSession(ordinary, ctx, true), /observer changed/);
@@ -657,22 +657,22 @@ test(
         }
       }
       await verifyCoreLive(binding);
-      assert.equal(await coreSettled(binding), false);
+      assert.equal(await observeBoundCoreExecution(binding), "live");
       terminal.state = "finished";
-      await assert.rejects(coreSettled(binding), /clean process exit unproven/);
+      assert.equal(await observeBoundCoreExecution(binding), "unknown");
       if (darwin) {
         instance = { kind: "unknown" };
-        await assert.rejects(coreSettled(binding), /clean process exit unproven/);
+        assert.equal(await observeBoundCoreExecution(binding), "unknown");
         for (const absent of [
           { kind: "gone" },
           { ...child, birth: "replacement-instance" },
         ] as const) {
           instance = absent;
-          assert.equal(await coreSettled(binding), true);
+          assert.equal(await observeBoundCoreExecution(binding), "clean_exit");
         }
         instance = { kind: "gone" };
         terminal.reason = "lost";
-        await assert.rejects(coreSettled(binding), /clean process exit unproven/);
+        assert.equal(await observeBoundCoreExecution(binding), "unknown");
         terminal.reason = "exited";
         instance = child;
       }
@@ -868,10 +868,7 @@ test(
           observeCoreAgent(binding, observation, childProof),
           /clean process exit unproven/,
         );
-        await assert.rejects(
-          coreSettled(childBinding, undefined, binding),
-          /clean process exit unproven/,
-        );
+        assert.equal(await observeBoundCoreExecution(childBinding, undefined, binding), "lost");
         launched = undefined;
         assert.equal(await observeCoreAgentExecution(binding, observation, childProof), "unknown");
         loseLaunchReply = true;

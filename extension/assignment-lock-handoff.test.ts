@@ -1068,7 +1068,7 @@ test("ordinary Core restore adopts and consumes only its exact retained reservat
   await fake.events.get("session_shutdown")![0]!({}, ctx);
 });
 
-test("Core recovery redelivers an exact settled result once across owners with a matching receipt", async (t) => {
+test("Core recovery recognizes only an exact historical settlement pair after native pruning", async (t) => {
   const { createAgentController } = await import("./agent-controller.ts");
   const entries: unknown[] = [];
   const ctx = support.fakeContext(entries);
@@ -1112,18 +1112,57 @@ test("Core recovery redelivers an exact settled result once across owners with a
   });
   let deliveries = 0;
   const errors: unknown[] = [];
-  for (let generation = 0; generation < 2; generation++) {
+  let nativeChecks = 0;
+  let durableChecks = 0;
+  for (const scenario of [
+    "native",
+    "exact",
+    "receipt",
+    "marker",
+    "wrong owner",
+    "wrong child",
+    "wrong run",
+    "wrong request",
+    "reverse order",
+  ]) {
+    errors.length = 0;
+    nativeChecks = 0;
+    durableChecks = 0;
+    const prior = [...entries] as any[];
+    if (scenario === "receipt") entries.pop();
+    if (scenario === "marker") entries.shift();
+    if (scenario === "wrong owner")
+      entries[0] = { ...prior[0], details: { ...prior[0].details, ownerSessionId: id } };
+    if (scenario === "wrong child")
+      entries[0] = { ...prior[0], details: { ...prior[0].details, piSessionFile: ctx.cwd } };
+    if (scenario === "wrong run")
+      entries[1] = { ...prior[1], data: { ...prior[1].data, runId: ownerSessionId } };
+    if (scenario === "wrong request")
+      entries[1] = { ...prior[1], data: { ...prior[1].data, requestId: ownerSessionId } };
+    if (scenario === "reverse order") entries.reverse();
     const controller = createAgentController(
-      support.fakePi().pi as never,
+      support.fakePi({ entries }).pi as never,
       {
-        build,
+        build: scenario === "exact" ? { ...build, sha256: "f".repeat(64) } : build,
         scope: { kind: "root" },
         registerRecipientFanIn: false,
         freshTerminal: {
           owner: () => ({
             sessionId: ownerSessionId,
             async verify() {},
+            verifyHistoricalAssignment(workspace: string, target: object, observed: object) {
+              durableChecks++;
+              assert.equal(workspace, identity.workspaceId);
+              assert.deepEqual(observed, startup);
+              assert.deepEqual(target, {
+                paneId: identity.paneId,
+                cwd: ctx.cwd,
+                session: { id, path },
+              });
+            },
             async recoverSettled(workspace: string, target: object, observed: object) {
+              nativeChecks++;
+              if (scenario !== "native") throw new Error("terminal record pruned");
               assert.equal(workspace, identity.workspaceId);
               assert.deepEqual(observed, startup);
               assert.deepEqual(target, {
@@ -1134,8 +1173,8 @@ test("Core recovery redelivers an exact settled result once across owners with a
               return {
                 ...target,
                 verifyStartup() {},
-                async settled() {
-                  return true;
+                async observeExecution() {
+                  return "clean_exit";
                 },
               };
             },
@@ -1159,11 +1198,20 @@ test("Core recovery redelivers an exact settled result once across owners with a
     );
     try {
       await controller.recoverRuntimes(ctx, new AbortController().signal);
+      assert.equal(
+        controller.canFinalizeOwnedHerd(ctx, ownerSessionId),
+        scenario === "native" || scenario === "exact",
+        scenario,
+      );
+      assert.equal(nativeChecks, scenario === "exact" ? 0 : 1, scenario);
+      assert.equal(durableChecks, scenario === "exact" ? 1 : 0, scenario);
+      if (scenario === "native" || scenario === "exact") assert.deepEqual(errors, []);
+      else assert.match(String(errors[0]), /terminal record pruned/);
+      assert.equal(deliveries, 1, scenario);
     } finally {
       controller.shutdown();
+      if (scenario !== "native") entries.splice(0, entries.length, ...prior);
     }
-    assert.deepEqual(errors, []);
-    assert.equal(deliveries, 1);
   }
 });
 
@@ -1228,8 +1276,8 @@ test("restored Core steering rechecks exact authority and assignment at publicat
           assertLiveGeneration: () =>
             assert.ok(generationCurrent, "Core server or Agent generation changed"),
           verifyStartup: (current: object) => assert.deepEqual(current, startup),
-          async settled() {
-            return false;
+          async observeExecution() {
+            return "live";
           },
         };
       },
@@ -1385,9 +1433,9 @@ test("Core result delivery reports retry exhaustion without releasing ownership 
         async verifyLive() {},
         session: { id: piSessionId, path: piSessionFile },
         verifyStartup() {},
-        async settled() {
+        async observeExecution() {
           probes++;
-          return false;
+          return "live";
         },
       },
     },
@@ -1598,8 +1646,8 @@ test("Core status keeps an exact nested completed or unknown child below its wor
         async verifyLive() {
           if (!childLive) throw new Error("exact execution no longer live");
         },
-        async settled() {
-          return !childLive;
+        async observeExecution() {
+          return childLive ? "live" : "clean_exit";
         },
       },
     },

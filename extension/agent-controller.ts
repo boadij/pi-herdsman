@@ -3516,7 +3516,7 @@ export function validateAssignmentRequest(params: Params): void {
 }
 
 export type Runtime = {
-  exitExecution?: { binding: ExitVerifiedExecution; settlementDeadline?: number; settled?: true };
+  exitExecution?: { binding?: ExitVerifiedExecution; settlementDeadline?: number; settled?: true };
   recoveredLive?: true;
   steeringUncertain?: string;
   label: string;
@@ -6966,6 +6966,40 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             !sameAgentLaunch(startup, state)
           )
             throw new Error("Incomplete exact Core Agent recovery evidence");
+          const target = {
+            paneId: state.paneId,
+            cwd: state.cwd,
+            session: { id: state.piSessionId, path: state.piSessionFile },
+          };
+          const requestId = state.completedRequestId;
+          if (
+            !live &&
+            requestId &&
+            terminal.verifyHistoricalAssignment &&
+            state.build &&
+            sameRuntimeBuild(startup.build, state.build) &&
+            entries.some(
+              (entry, index) =>
+                entry.type === "custom" &&
+                entry.customType === "pi_herdsman_core_settled" &&
+                isDeepStrictEqual(entry.data, {
+                  runId: state.runId,
+                  requestId,
+                  address: state.paneId,
+                }) &&
+                hasDeliveredResult(entries.slice(0, index), resultIdentity(runtime, requestId)),
+            )
+          ) {
+            assertUniqueCoreMailbox(runtime, {
+              states: snapshot.mailboxes,
+              issues: snapshot.stateIssues,
+            });
+            terminal.verifyHistoricalAssignment(state.workspaceId, target, startup);
+            // Durable receipts settle historical work but cannot authorize live operations.
+            runtime.exitExecution = { settled: true };
+            runtimes.set(runtime.label, runtime);
+            continue;
+          }
           requireCompatibleBuild(
             options.build,
             startup.build,
@@ -6980,16 +7014,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             });
           }
           runtime.exitExecution = {
-            binding: await recover(
-              state.workspaceId,
-              {
-                paneId: state.paneId,
-                cwd: state.cwd,
-                session: { id: state.piSessionId, path: state.piSessionFile },
-              },
-              startup,
-              signal,
-            ),
+            binding: await recover(state.workspaceId, target, startup, signal),
           };
           if (live) {
             const current = assertUniqueCoreMailbox(runtime);
@@ -7600,7 +7625,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     const execution = runtime.exitExecution;
     if (execution) {
       if (execution.settled) return true;
-      if (!(await execution.binding.settled(signal))) return false;
+      const observed = await execution.binding?.observeExecution(signal);
+      if (observed === "live") return false;
+      if (observed !== "clean_exit") throw new Error(`Agent exit is not verified (${observed})`);
       if (!execution.settled) {
         // Settlement is non-destructive; retain the exact mailbox and terminal evidence.
         pi.appendEntry("pi_herdsman_core_settled", {
@@ -7744,8 +7771,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           return false;
         requireCompatibleBuild(options.build, persistedState.build, "result", "Core managed state");
         const child = await verifyFreshAssignment(runtime, context);
-        if (!(await child.settled(signal)))
-          throw new Error("Core Agent has not exited naturally yet");
+        const observed = await child.observeExecution(signal);
+        if (observed === "live") throw new Error("Core Agent has not exited naturally yet");
+        if (observed !== "clean_exit") throw new Error(`Agent exit is not verified (${observed})`);
         signal?.throwIfAborted();
         if (!active || runtimes.get(runtime.label) !== runtime) return false;
       } else deliverOwnerMessages(runtime, context, signal, false, budget);
@@ -11779,6 +11807,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             const runtime = options.freshTerminal && runtimes.get(state.agentLabel);
             return (
               !runtime?.exitExecution?.settled ||
+              !!state.activeRequestId ||
+              !state.completedRequestId ||
+              state.completedRequestId !== runtime.completedRequestId ||
               !sameIdentity(state, recordDependencies.runtimeIdentityState(runtime))
             );
           })
