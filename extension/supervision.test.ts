@@ -4789,6 +4789,24 @@ test("fresh assignment publication protects physical checkouts across runtimes",
       const incumbent = assignment("original");
       const unrelated = assignment("independent");
       await writeProjectAssignmentAfter(runtimes[first], undefined, incumbent);
+      const removedRepo = join(dirname(repoKey), "removed-repo");
+      mkdirSync(removedRepo);
+      git(removedRepo, "init", "--quiet");
+      const historical = {
+        ...incumbent,
+        id: id(),
+        repoKey: realFs.realpathSync.native(join(removedRepo, ".git")),
+        checkoutPath: removedRepo,
+      };
+      await writeProjectAssignmentAfter(runtimes[first], undefined, historical);
+      const historicalPath = projectAssignmentPath(
+        runtimes[first],
+        historical.repoKey,
+        historical.branch,
+      );
+      const historicalBytes = readFileSync(historicalPath);
+      rmSync(removedRepo, { recursive: true });
+
       await writeProjectAssignmentAfter(runtimes[second], undefined, unrelated);
       assert.deepEqual(
         readProjectAssignment(runtimes[second], repoKey, unrelated.branch),
@@ -4805,6 +4823,15 @@ test("fresh assignment publication protects physical checkouts across runtimes",
       const unrelatedBytes = readFileSync(unrelatedPath);
       if (incomplete) {
         const unclaimed = assignment("unclaimed");
+        symlinkSync(
+          join(directory, "missing-target"),
+          removedRepo,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        await assert.rejects(writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed), {
+          code: "ENOENT",
+        });
+        unlinkSync(removedRepo);
         const broken = projectAssignmentPath(runtimes[first], repoKey, unclaimed.branch);
         writeProjectAssignment(runtimes[first], { ...unclaimed, checkoutPath: undefined });
         await assert.rejects(
@@ -4846,6 +4873,7 @@ test("fresh assignment publication protects physical checkouts across runtimes",
       }
       assert.deepEqual(readFileSync(incumbentPath), incumbentBytes);
       assert.deepEqual(readFileSync(unrelatedPath), unrelatedBytes);
+      assert.deepEqual(readFileSync(historicalPath), historicalBytes);
     });
   }
 });

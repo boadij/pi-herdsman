@@ -4136,9 +4136,26 @@ function scanGlobalProjectAssignments(): Map<string, GlobalProjectAssignment[]> 
 }
 
 // Unlike sameDirectory, a failed observation must not prove that two claims are distinct.
-function projectDirectoryIdentity(path: string | undefined): string {
+function projectDirectoryIdentity(
+  path: string | undefined,
+  allowAbsent = false,
+): string | undefined {
   if (!path || !isAbsolute(path)) throw new Error("Project assignment directory is unavailable");
-  const canonical = realpathSync.native(path);
+  let canonical: string;
+  try {
+    canonical = realpathSync.native(path);
+  } catch (error) {
+    if (!allowAbsent || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // ENOENT can also mean a dangling symlink at the recorded path or one of its parents.
+    for (let entry = path; ; entry = dirname(entry)) {
+      if (lstatSync(entry, { throwIfNoEntry: false })) {
+        if (entry !== path && statSync(entry).isDirectory()) return undefined;
+        break;
+      }
+      if (entry === dirname(entry)) break;
+    }
+    throw error;
+  }
   const stat = statSync(canonical, { bigint: true });
   if (!stat.isDirectory()) throw new Error("Project assignment path is not a directory");
   return stat.dev && stat.ino ? `${stat.dev}:${stat.ino}` : canonical;
@@ -4149,7 +4166,7 @@ function assertUnclaimedProjectCheckout(candidate: ProjectAssignment): void {
   const checkout = projectDirectoryIdentity(candidate.checkoutPath);
   for (const claims of scanGlobalProjectAssignments().values()) {
     for (const { assignment } of claims) {
-      if (projectDirectoryIdentity(assignment.repoKey) !== repository) continue;
+      if (projectDirectoryIdentity(assignment.repoKey, true) !== repository) continue;
       const saved = readAssignmentSessionCheckout(assignment);
       if (saved.status === "conflict")
         throw new Error("Conflicting project assignment checkout provenance");
