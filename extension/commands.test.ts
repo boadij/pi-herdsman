@@ -7246,6 +7246,13 @@ test("Manager auto-start suspends and invalidates Lead when identity cleanup rel
 test("Core Manager role commands acquire and release a real isolated Manager lease", async (t) => {
   const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
   const { createLeadCommandRuntime } = await import("./lead/commands.ts");
+  const {
+    listProjectMessageHeaders,
+    recoverStaleProjectMessages,
+    removeProjectMessagesForAssignment,
+    retireProjectAssignment,
+    writeProjectMessage,
+  } = await import("./supervision.ts");
   const root = mkdtempSync(join(tmpdir(), "core-manager-transition-"));
   const home = join(root, "home");
   mkdirSync(home, { mode: 0o700 });
@@ -7292,8 +7299,18 @@ test("Core Manager role commands acquire and release a real isolated Manager lea
   };
   const runtime = supervisionRuntime(identity);
   const { gitManagerRepositoryScope } = await import("./herdr.ts");
+  let inventoryReads = 0;
+  let unavailableInventoryRead = 1;
+  let loseAuthorityOnInventoryRead = 0;
+  let authorityObservable = true;
   const gitPi = {
     exec: async (command: string, args: string[], options: { cwd: string }) => {
+      assert.equal(command, "git", "Core reconciliation must not query Herdr topology");
+      if (args[0] === "worktree") {
+        if (++inventoryReads === unavailableInventoryRead)
+          return { code: 0, stdout: "incomplete inventory", stderr: "" };
+        if (inventoryReads === loseAuthorityOnInventoryRead) authorityObservable = false;
+      }
       const result = spawnSync(command, args, { cwd: options.cwd, encoding: "utf8" });
       return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
     },
@@ -7318,7 +7335,7 @@ test("Core Manager role commands acquire and release a real isolated Manager lea
     controllerScope: { kind: "root" },
     identity: { workspaceId: randomUUID() },
     explicitSessionCurrent: () => true,
-    pi: fakePi().pi,
+    pi: { ...fakePi().pi, ...gitPi },
     build: HERDSMAN_BUILD,
     managerIdentity: () => ({ backend: "core", binding }),
     managerScope: scope,
@@ -7330,7 +7347,7 @@ test("Core Manager role commands acquire and release a real isolated Manager lea
       });
       return { release: () => {} };
     },
-    supervisionRuntime: (selected?: any) => supervisionRuntime(selected),
+    supervisionRuntime: (selected = identity) => supervisionRuntime(selected),
     sessionLeadRoleState: readLeadRoleState,
     activationGuard: () => {},
     prepareSupervisoryProfile: () => ({}),
@@ -7352,8 +7369,26 @@ test("Core Manager role commands acquire and release a real isolated Manager lea
     startSupervisionUI: () => {},
     startNormalUI: () => {},
     markLeadCoordinationUnhealthy: () => {},
-    readManagerDescriptorStatus,
+    readManagerDescriptorStatus: (...args: Parameters<typeof readManagerDescriptorStatus>) =>
+      authorityObservable ? readManagerDescriptorStatus(...args) : undefined,
     sameManagerDescriptor,
+    readLeadCoordinationState: () => ({ role: "manager", piSessionId: sessionId }),
+    requireCompatibleBuild: () => {},
+    recoverStaleProjectMessages,
+    readProjectAssignment,
+    projectAssignmentPath,
+    acquireProcessLock,
+    retireProjectAssignment,
+    removeProjectMessagesForAssignment: (
+      ...args: Parameters<typeof removeProjectMessagesForAssignment>
+    ) => {
+      const [storage, assignment] = args;
+      assert.equal(
+        readProjectAssignment(storage, assignment.repoKey, assignment.branch),
+        undefined,
+      );
+      removeProjectMessagesForAssignment(...args);
+    },
     assertCurrentLeadCoordination: () => {},
     getLeadTools: () => ["read"],
     normalizeLeadTools: (tools: string[]) => tools,
@@ -7399,11 +7434,61 @@ test("Core Manager role commands acquire and release a real isolated Manager lea
   } as any);
   try {
     assert.equal(process.env.HERDR_SOCKET_PATH, undefined);
+    const canonicalRepoKey = (await scope()).canonicalRepoKey;
+    const assignment = {
+      version: 2 as const,
+      id: randomUUID(),
+      repoKey: canonicalRepoKey,
+      branch: "removed-checkout",
+      checkoutPath: join(root, "removed-checkout"),
+      text: "task",
+    };
+    writeProjectAssignment(runtime, assignment);
+    const message = {
+      version: 2 as const,
+      id: randomUUID(),
+      repoKey: assignment.repoKey,
+      branch: assignment.branch,
+      fromSessionId: assignment.id,
+      text: "result",
+      createdAt: 1,
+    };
+    const stale = { ...message, id: randomUUID(), fromSessionId: randomUUID() };
+    writeProjectMessage(stale, runtime);
+    writeProjectMessage(message, runtime);
+    const messages = () =>
+      listProjectMessageHeaders(runtime, canonicalRepoKey, assignment.branch).map(({ id }) => id);
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.deepEqual(new Set(messages()), new Set([stale.id, message.id]));
     await commandRuntime.runRoleCommand("manager", "open", ctx);
     assert.ifError(underlyingError);
     assert.equal(transitions.activeManager(), true);
     assert.ok(notices.includes("Manager mode active."));
-    const canonicalRepoKey = (await scope()).canonicalRepoKey;
+    assert.deepEqual(messages(), [message.id]);
+    assert.deepEqual(
+      readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
+      assignment,
+    );
+    unavailableInventoryRead = inventoryReads + 2;
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.equal(inventoryReads, unavailableInventoryRead);
+    assert.deepEqual(
+      readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
+      assignment,
+    );
+    assert.deepEqual(messages(), [message.id]);
+    loseAuthorityOnInventoryRead = inventoryReads + 2;
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.equal(authorityObservable, false);
+    assert.deepEqual(
+      readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
+      assignment,
+    );
+    assert.deepEqual(messages(), [message.id]);
+    authorityObservable = true;
+    await transitions.reconcileCurrentManagerAssignments(ctx);
+    assert.equal(readProjectAssignment(runtime, canonicalRepoKey, assignment.branch), undefined);
+    assert.deepEqual(messages(), []);
     assert.deepEqual(readManagerRecoveryReference(runtime, canonicalRepoKey), {
       version: 1,
       canonicalRepoKey,
