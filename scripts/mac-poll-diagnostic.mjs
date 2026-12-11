@@ -98,13 +98,65 @@ export async function classifyCandidateArgument(
   return ids?.slice(1).includes(ids[0]) ? "candidateArgumentSameFileDifferentSpelling" : different;
 }
 
+export function matchesMacStartup({ witness, state, ready, receipt, pane, build, smokeRun }) {
+  if (!witness || !state || !ready || !receipt || !pane || !build || !smokeRun) return false;
+  return (
+    witness.smokeRun === smokeRun &&
+    Number.isSafeInteger(witness.pid) &&
+    witness.pid > 0 &&
+    witness.pid === pane.pid &&
+    !!witness.birth &&
+    witness.birth === pane.birth &&
+    Number.isInteger(witness.uid) &&
+    witness.uid === pane.uid &&
+    witness.paneId === pane.paneId &&
+    ["runId", "paneId", "ownerSessionId", "agentLabel", "workspaceId"].every(
+      (key) => witness[key] && witness[key] === state[key] && witness[key] === ready[key],
+    ) &&
+    state.version === 5 &&
+    ready.version === 5 &&
+    ready.status === "ready" &&
+    [state.build, ready.build].every(
+      (actual) => actual?.version === build.version && actual?.sha256 === build.sha256,
+    ) &&
+    receipt.version === 1 &&
+    receipt.action === "delegate" &&
+    receipt.owner_session_id === state.ownerSessionId &&
+    receipt.agent === state.agentLabel &&
+    !!receipt.definition &&
+    receipt.definition === state.agentDefinition &&
+    !!receipt.session_id &&
+    receipt.session_id === state.piSessionId &&
+    receipt.session_id === witness.piSessionId &&
+    !!receipt.session_path &&
+    receipt.session_path === state.piSessionFile &&
+    receipt.session_path === witness.piSessionFile &&
+    !!receipt.request_id &&
+    [state.activeRequestId, state.completedRequestId].includes(receipt.request_id)
+  );
+}
+
+export function macWitnessGeneration(instance) {
+  if (typeof instance !== "string" || instance.length > 512) return;
+  const observation = parseCoreProcessSnapshot(Buffer.from(instance), "instance", "darwin");
+  if (observation.kind === "present") return observation;
+}
+
 // Use a later acceptance poll only if its opening bracket has already arrived.
 // A slow observer never asks the poll to wait or initiates a Herdr command.
-export function macPollDiagnostic(sample, classify, slots) {
+export function macPollDiagnostic(sample, classify, slots, startupEnabled = false) {
   const abort = new AbortController();
   const panes = new Map();
   const counts = {};
   const session = Array(slots).fill("unavailable");
+  const startup = Array.from({ length: slots }, () => ({}));
+  function matchingPanes({ pid, birth, uid }) {
+    return [...panes.entries()].filter(
+      ([, pane]) =>
+        pane.pid === pid && pane.observed?.birth === birth && pane.observed?.uid === uid,
+    );
+  }
+  let startupCounts;
   function record(kind) {
     counts[kind] = (counts[kind] ?? 0) + 1;
   }
@@ -127,6 +179,29 @@ export function macPollDiagnostic(sample, classify, slots) {
     noteSession(slot, kind) {
       if (!abort.signal.aborted) session[slot] = kind;
     },
+    noteStartup(slot, read) {
+      const entry = startup[slot];
+      if (abort.signal.aborted || entry.reading || entry.joined) return;
+      if (![...panes.values()].some((pane) => pane.observed)) return;
+      entry.reading = true;
+      setImmediate(async () => {
+        try {
+          if (abort.signal.aborted) return;
+          const evidence = await read(abort.signal);
+          if (!evidence || abort.signal.aborted) return;
+          const { pid, birth, uid } = evidence.witness;
+          const candidates = matchingPanes({ pid, birth, uid });
+          if (candidates.length !== 1) return;
+          const [paneId, pane] = candidates[0];
+          if (matchesMacStartup({ ...evidence, pane: { paneId, pid, birth, uid } }))
+            entry.joined = { pid, birth, uid, status: pane.status };
+        } catch {
+          // Missing or incomplete files are not evidence.
+        } finally {
+          entry.reading = false;
+        }
+      }).unref();
+    },
     after(pane, bracket, processes) {
       if (abort.signal.aborted) return;
       if (!Array.isArray(processes)) processes = [];
@@ -142,7 +217,11 @@ export function macPollDiagnostic(sample, classify, slots) {
             after?.kind === "present" && before.birth === after.birth && before.uid === after.uid
               ? await classify(after.execution, abort.signal)
               : "generationUnverified";
-          if (!abort.signal.aborted) bracket.status = status;
+          if (!abort.signal.aborted) {
+            bracket.status = status;
+            if (status !== "generationUnverified")
+              bracket.observed = { birth: after.birth, uid: after.uid };
+          }
         });
         return;
       }
@@ -174,11 +253,24 @@ export function macPollDiagnostic(sample, classify, slots) {
         abort.abort();
         for (const { status } of panes.values())
           record(status === "armed" || status === "pending" ? "unavailable" : status);
+        if (startupEnabled) {
+          const joins = startup
+            .map(({ joined }) => joined)
+            .filter((joined) => joined && matchingPanes(joined).length === 1);
+          startupCounts = {
+            joined: joins.length,
+            joinedCandidateArgumentPairAbsent: joins.filter(
+              ({ status }) => status === "candidateArgumentPairAbsent",
+            ).length,
+          };
+        }
         panes.clear();
       }
       const sessionCounts = { unavailable: 0, ambiguous: 0, presentUnjoined: 0 };
       for (const kind of session) sessionCounts[kind]++;
-      return { observations: { ...counts }, session: sessionCounts };
+      const result = { observations: { ...counts }, session: sessionCounts };
+      if (startupCounts) result.startup = { ...startupCounts };
+      return result;
     },
   };
 }

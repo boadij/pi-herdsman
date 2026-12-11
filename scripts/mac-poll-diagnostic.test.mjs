@@ -7,9 +7,90 @@ import { setImmediate } from "node:timers/promises";
 import {
   classifyCandidateArgument,
   macPollDiagnostic,
+  matchesMacStartup,
   readMacProcess,
 } from "./mac-poll-diagnostic.mjs";
 import { waitForEvidence } from "./smoke.mjs";
+
+test("startup joins only the exact generation, launch, receipt and installed readiness", async () => {
+  const build = { version: "1", sha256: "a".repeat(64) };
+  const launch = {
+    runId: "launch",
+    paneId: "pane",
+    ownerSessionId: "owner",
+    agentLabel: "agent",
+    workspaceId: "workspace",
+  };
+  const witness = {
+    ...launch,
+    smokeRun: "fresh",
+    piSessionId: "child",
+    piSessionFile: "/session",
+    pid: 23,
+    birth: "1:0",
+    uid: 501,
+  };
+  const state = {
+    ...launch,
+    version: 5,
+    build,
+    piSessionId: "child",
+    piSessionFile: "/session",
+    agentDefinition: "scout",
+    completedRequestId: "request",
+  };
+  const ready = { ...launch, version: 5, build, status: "ready" };
+  const receipt = {
+    version: 1,
+    action: "delegate",
+    agent: "agent",
+    definition: "scout",
+    owner_session_id: "owner",
+    session_id: "child",
+    session_path: "/session",
+    request_id: "request",
+  };
+  const pane = { paneId: "pane", pid: 23, birth: "1:0", uid: 501 };
+  const evidence = { witness, state, ready, receipt, pane, build, smokeRun: "fresh" };
+  assert.equal(matchesMacStartup(evidence), true);
+  for (const [part, field, wrong] of [
+    ["pane", "birth", "2:0"],
+    ["pane", "uid", 502],
+    ["pane", "pid", 24],
+    ["pane", "paneId", "other"],
+    ["witness", "smokeRun", "old"],
+    ["witness", "runId", "old"],
+    ["witness", "piSessionId", "other"],
+    ["receipt", "request_id", "other"],
+    ["receipt", "session_path", "/other"],
+    ["ready", "status", "failed"],
+    ["ready", "build", { ...build, sha256: "b".repeat(64) }],
+  ]) {
+    assert.equal(
+      matchesMacStartup({ ...evidence, [part]: { ...evidence[part], [field]: wrong } }),
+      false,
+      field,
+    );
+  }
+  for (const part of ["witness", "receipt", "state", "ready", "pane"]) {
+    assert.equal(matchesMacStartup({ ...evidence, [part]: undefined }), false, part);
+  }
+  const diagnostic = macPollDiagnostic(
+    () => ({ kind: "present", birth: pane.birth, uid: pane.uid }),
+    () => "candidateArgumentPairAbsent",
+    2,
+    true,
+  );
+  diagnostic.after(pane.paneId, undefined, [record]);
+  await setImmediate();
+  diagnostic.after(pane.paneId, diagnostic.before(pane.paneId), [record]);
+  await setImmediate();
+  diagnostic.noteStartup(0, () => evidence);
+  await setImmediate();
+  diagnostic.noteStartup(1, () => ({ ...evidence, witness: { ...witness, birth: "2:0" } }));
+  await setImmediate();
+  assert.deepEqual(diagnostic.stop().startup, { joined: 1, joinedCandidateArgumentPairAbsent: 1 });
+});
 
 const record = { pid: 23, name: "node" };
 const generation = { kind: "present", birth: "1:0", uid: 501 };

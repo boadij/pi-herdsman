@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { stat } from "node:fs/promises";
-import { execFileSync } from "node:child_process";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +11,66 @@ import {
   getCurrentTools,
   getCurrentSystemPrompt,
 } from "@earendil-works/pi-ai";
+
+// This callback receives the result only while the same Pi process is still alive.
+async function recordMacStartup(dir, piSessionId, piSessionFile) {
+  const {
+    HERDR_PANE_ID: paneId,
+    PI_HERDSMAN_RUN_ID: runId,
+    PI_HERDSMAN_OWNER_SESSION_ID: ownerSessionId,
+    PI_HERDSMAN_LABEL: agentLabel,
+    PI_HERDSMAN_WORKSPACE_ID: workspaceId,
+    PI_HERDSMAN_MAILBOX: mailbox,
+  } = process.env;
+  if (
+    !paneId ||
+    !runId ||
+    !ownerSessionId ||
+    !workspaceId ||
+    !mailbox ||
+    !["smoke-core-implementer", "smoke-core-next"].includes(agentLabel) ||
+    !/^[0-9a-f-]{36}$/i.test(piSessionId) ||
+    !piSessionFile
+  )
+    return;
+  const { helper, smokeRun } = JSON.parse(
+    await readFile(join(process.env.PI_CODING_AGENT_DIR, "smoke-mac-startup.json"), "utf8"),
+  );
+  const pid = process.pid;
+  const child = execFile(
+    helper,
+    [String(pid), "instance"],
+    {
+      env: {},
+      timeout: 1000,
+      killSignal: "SIGKILL",
+      maxBuffer: 512,
+    },
+    (error, instance) => {
+      if (error) return;
+      void writeFile(
+        join(dir, `smoke-mac-startup-${piSessionId}.json`),
+        JSON.stringify({
+          smokeRun,
+          pid,
+          instance,
+          paneId,
+          runId,
+          ownerSessionId,
+          agentLabel,
+          workspaceId,
+          mailbox,
+          piSessionId,
+          piSessionFile,
+        }),
+        { flag: "wx", mode: 0o600 },
+      ).catch(() => {});
+    },
+  );
+  child.unref();
+  child.stdout?.unref?.();
+  child.stderr?.unref?.();
+}
 
 export function matchesProjectMessageContent(actual, expected) {
   return (
@@ -2217,7 +2277,7 @@ export default function install(pi) {
   }
   faux.setResponses([response]);
   pi.registerProvider(faux.provider);
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId();
     const chiefManagerModel = !ctx.model
       ? "missing"
@@ -2226,6 +2286,11 @@ export default function install(pi) {
         : "other";
     const evidenceDir = join(process.env.PI_CODING_AGENT_DIR, "pi-herdsman", "runtime");
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
+    if (process.platform === "darwin" && event.reason === "startup") {
+      void recordMacStartup(evidenceDir, sessionId, ctx.sessionManager.getSessionFile()).catch(
+        () => {},
+      );
+    }
     appendFileSync(
       join(evidenceDir, "smoke-faux-session-start.jsonl"),
       `${JSON.stringify({

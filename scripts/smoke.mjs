@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
+import { constants } from "node:fs";
 import {
   access,
   copyFile,
@@ -44,6 +45,7 @@ import {
 import {
   classifyCandidateArgument,
   macPollDiagnostic,
+  macWitnessGeneration,
   readMacProcess,
 } from "./mac-poll-diagnostic.mjs";
 import packageMetadata from "../package.json" with { type: "json" };
@@ -2852,6 +2854,47 @@ export async function observeTerminalOwnerMessage(ctx, identity, receipt, toolNa
   }
 }
 
+async function readMacStartupJson(path, limit, signal) {
+  signal.throwIfAborted();
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > limit) return;
+    const bytes = Buffer.alloc(stat.size + 1);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead === stat.size) return JSON.parse(bytes.toString("utf8", 0, bytesRead));
+  } finally {
+    await file.close();
+  }
+}
+
+async function macStartupEvidence(ctx, receipt, signal) {
+  const config = await ctx.macStartup;
+  if (!config || !/^[0-9a-f-]{36}$/i.test(receipt.session_id)) return;
+  const dir = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
+  const witness = await readMacStartupJson(
+    join(dir, `smoke-mac-startup-${receipt.session_id}.json`),
+    8192,
+    signal,
+  );
+  const generation = macWitnessGeneration(witness?.instance);
+  if (!generation || typeof witness.mailbox !== "string") return;
+  const name = basename(witness.mailbox);
+  const mailbox = join(dir, "mailboxes-v5", name);
+  if (
+    !/^[0-9a-f]{32}$/.test(name) ||
+    mailbox !== witness.mailbox ||
+    !(await lstat(mailbox)).isDirectory()
+  )
+    return;
+  const [state, ready] = await Promise.all(
+    ["state.json", "startup.json"].map((file) =>
+      readMacStartupJson(join(mailbox, file), 65536, signal),
+    ),
+  );
+  return { witness: { ...witness, ...generation }, receipt, state, ready, ...config };
+}
+
 export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
   for (const role of ["implementer", "next"]) {
     const agentLabel = `smoke-core-${role}`;
@@ -2861,6 +2904,21 @@ export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
       identity ? "presentUnjoined" : delegation === "ambiguous" ? "ambiguous" : "unavailable",
     );
     if (!identity) continue;
+    if (ctx.macStartup) {
+      const accepted = entries.filter(
+        (entry) =>
+          entry.type === "custom" &&
+          entry.customType === "pi-herdsman-agent-accepted-assignment" &&
+          entry.data?.owner_session_id === ctx.coreRootSessionId &&
+          entry.data?.agent === agentLabel &&
+          entry.data?.session_id === identity.piSessionId &&
+          entry.data?.request_id === identity.requestId,
+      );
+      if (accepted.length === 1)
+        ctx.macPoll.descendants.noteStartup(role === "implementer" ? 0 : 1, (signal) =>
+          macStartupEvidence(ctx, accepted[0].data, signal),
+        );
+    }
     const receipts = correlatedAgentReceipts(
       entries,
       { ...identity, agentLabel },
@@ -16982,7 +17040,7 @@ async function main() {
     };
     ctx.macPoll = {
       root: macPollDiagnostic(sample, classify, 1),
-      descendants: macPollDiagnostic(sample, classify, 2),
+      descendants: macPollDiagnostic(sample, classify, 2, ctx.simulated),
     };
   }
   ctx.initialPrompt = initialPromptForScenario(scenario, ctx);
@@ -17036,6 +17094,24 @@ async function main() {
     ctx.parentEnv = { ...parent.env, HERDR_WORKSPACE_ID: ctx.rootWorkspaceId };
     if (ctx.simulatedProviderExtension) {
       await copyFile(join(repoRoot, "scripts", "smoke-faux.mjs"), ctx.simulatedProviderExtension);
+      if (ctx.macPoll && ctx.simulated) {
+        ctx.macStartup = (async () => {
+          const { helper } = await installedHerdrCoreSmokeArtifacts(installedDirectory);
+          const build = {
+            version: installed.packageId.slice(installed.packageId.lastIndexOf("@") + 1),
+            sha256: createHash("sha256")
+              .update(await readFile(ctx.candidateExtension))
+              .digest("hex"),
+          };
+          const smokeRun = randomUUID();
+          await writeFile(
+            join(paths.piAgent, "smoke-mac-startup.json"),
+            JSON.stringify({ helper, smokeRun }),
+            { flag: "wx", mode: 0o600 },
+          );
+          return { build, smokeRun };
+        })().catch(() => undefined);
+      }
       if (scenario === "herdr-tui" || scenario === "continuation" || scenario === "active-stop")
         await prepareFauxAgentOverlays(
           paths,
