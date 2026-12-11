@@ -218,4 +218,3 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
     throw new Error(`Invalid Git common-directory result for ${projectRoot}`);
   return join(realpathSync(commonDir), "pi-herdsman");
 }
-

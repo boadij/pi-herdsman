@@ -902,7 +902,11 @@ test("private repository preferences are shared without dirtying linked worktree
   const linked = join(root, "linked");
   const clone = join(root, "clone");
   const git = (path: string, ...args: string[]) =>
-    execFileSync("git", args, { cwd: path, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    execFileSync("git", args, {
+      cwd: path,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
   try {
     git(root, "init", "-q", "-b", "main", cwd);
     realFs.mkdirSync(join(cwd, ".pi"));
@@ -910,13 +914,36 @@ test("private repository preferences are shared without dirtying linked worktree
     const shared = '{"piHerdsman":{"autoActivateManager":false},"theme":"dark"}\n';
     realFs.writeFileSync(projectPath, shared);
     git(cwd, "add", ".pi/settings.json");
-    git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-      "-c", "commit.gpgsign=false", "commit", "-qm", "initial");
+    git(
+      cwd,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "initial",
+    );
     git(cwd, "worktree", "add", "-qb", "topic", linked);
-    realFs.writeFileSync(join(linked, ".pi", "settings.json"), '{"piHerdsman":{"autoActivateManager":true}}\n');
+    realFs.writeFileSync(
+      join(linked, ".pi", "settings.json"),
+      '{"piHerdsman":{"autoActivateManager":true}}\n',
+    );
     git(linked, "add", ".pi/settings.json");
-    git(linked, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-      "-c", "commit.gpgsign=false", "commit", "-qm", "project override");
+    git(
+      linked,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "project override",
+    );
     git(root, "clone", "-q", cwd, clone);
     const ctx = { cwd, isProjectTrusted: () => true };
     const other = { ...ctx, cwd: linked };
@@ -932,21 +959,42 @@ test("private repository preferences are shared without dirtying linked worktree
     assert.equal(readEffectiveConfig(ctx).autoActivateManager, true);
     assert.equal(readEffectiveConfig(other).contextRetirement, false);
     assert.equal(readEffectiveConfig({ ...ctx, cwd: clone }).autoActivateManager, false);
-    assert.equal(readPrivateRepositoryOverrides({ ...ctx, isProjectTrusted: () => false }), undefined);
+    assert.equal(
+      readPrivateRepositoryOverrides({ ...ctx, isProjectTrusted: () => false }),
+      undefined,
+    );
     assert.equal(readPrivateRepositoryOverrides({ ...ctx, cwd: root }), undefined);
     assert.equal(git(cwd, "status", "--porcelain"), "");
     assert.equal(git(linked, "status", "--porcelain"), "");
     assert.equal(realFs.readFileSync(projectPath, "utf8"), shared);
     assert.throws(
-      () => updatePrivateRepositoryOverride({ ...ctx, cwd: clone }, "autoActivateManager", true, repository.root),
+      () =>
+        updatePrivateRepositoryOverride(
+          { ...ctx, cwd: clone },
+          "autoActivateManager",
+          true,
+          repository.root,
+        ),
       /changed/,
     );
     assert.throws(
-      () => updatePrivateRepositoryOverride({ ...ctx, isProjectTrusted: () => false }, "autoActivateManager", true, repository.root),
+      () =>
+        updatePrivateRepositoryOverride(
+          { ...ctx, isProjectTrusted: () => false },
+          "autoActivateManager",
+          true,
+          repository.root,
+        ),
       /changed/,
     );
     assert.throws(
-      () => updatePrivateRepositoryOverride(ctx, "managerGitManagementEnabled" as never, true, repository.root),
+      () =>
+        updatePrivateRepositoryOverride(
+          ctx,
+          "managerGitManagementEnabled" as never,
+          true,
+          repository.root,
+        ),
       /key/,
     );
     updatePrivateRepositoryOverride(ctx, "autoActivateManager", undefined, repository.root);
@@ -961,7 +1009,10 @@ test("private repository preferences are shared without dirtying linked worktree
       () => updatePrivateRepositoryOverride(ctx, "contextRetirement", false, repository.root),
       /unsupported piHerdsman field/,
     );
-    assert.equal(realFs.readFileSync(privatePath, "utf8"), '{"managerGitManagementEnabled":"full"}');
+    assert.equal(
+      realFs.readFileSync(privatePath, "utf8"),
+      '{"managerGitManagementEnabled":"full"}',
+    );
     assert.equal(git(cwd, "status", "--porcelain"), "");
     assert.equal(git(linked, "status", "--porcelain"), "");
   } finally {

@@ -1274,7 +1274,11 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           const projectValue = preferences.project?.[key];
           const enabled = privateValue ?? projectValue ?? config[key];
           const source =
-            privateValue !== undefined ? "Private repository" : projectValue !== undefined ? "Project" : "Global";
+            privateValue !== undefined
+              ? "Private repository"
+              : projectValue !== undefined
+                ? "Project"
+                : "Global";
           return `${enabled ? "On" : "Off"} · ${source}`;
         };
         const selected = await host.selectMenu(
@@ -1793,9 +1797,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             {
               value: "global",
               label: "Global default",
-              description: label(global) + (privateValue !== undefined || projectValue !== undefined
-                ? " · overridden"
-                : ""),
+              description:
+                label(global) +
+                (privateValue !== undefined || projectValue !== undefined ? " · overridden" : ""),
             },
             {
               value: "project",
@@ -1808,16 +1812,18 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   (privateValue !== undefined ? " · overridden by private repository" : ""),
             },
             ...(repository || repositoryError
-              ? [{
-                  value: "private",
-                  label: "Private repository",
-                  description:
-                    repositoryError ??
-                    (privateValue === undefined
-                      ? `Inherit ${projectValue === undefined ? "global" : "project"} setting (${label(inherited)})`
-                      : label(privateValue)),
-                  help: "Personal preferences shared across linked worktrees in this clone.",
-                }]
+              ? [
+                  {
+                    value: "private",
+                    label: "Private repository",
+                    description:
+                      repositoryError ??
+                      (privateValue === undefined
+                        ? `Inherit ${projectValue === undefined ? "global" : "project"} setting (${label(inherited)})`
+                        : label(privateValue)),
+                    help: "Personal preferences shared across linked worktrees in this clone.",
+                  },
+                ]
               : []),
           ],
           selectedScope ?? (repository ? "private" : "global"),
@@ -1841,12 +1847,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           markCurrent(
             [
               ...(scope !== "global"
-                ? [{
-                    value: "inherit",
-                    label: scope === "project"
-                      ? `Use global setting (${label(global)})`
-                      : `Inherit ${projectValue === undefined ? "global" : "project"} setting (${label(inherited)})`,
-                  }]
+                ? [
+                    {
+                      value: "inherit",
+                      label:
+                        scope === "project"
+                          ? `Use global setting (${label(global)})`
+                          : `Inherit ${projectValue === undefined ? "global" : "project"} setting (${label(inherited)})`,
+                    },
+                  ]
                 : []),
               { value: "on", label: "On" },
               { value: "off", label: "Off" },
@@ -1867,9 +1876,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           } else {
             host.updatePrivateRepositoryOverride(ctx, key, value, repository!.root);
           }
-          const masked = scope === "global"
-            ? privateValue !== undefined || projectValue !== undefined
-            : scope === "project" && privateValue !== undefined;
+          const masked =
+            scope === "global"
+              ? privateValue !== undefined || projectValue !== undefined
+              : scope === "project" && privateValue !== undefined;
           ctx.ui.notify(
             `${title}: ${value === undefined ? "Inherits lower setting" : label(value)} (${scope})${masked ? " · overridden" : ""}.`,
           );

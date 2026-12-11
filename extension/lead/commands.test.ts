@@ -1440,7 +1440,12 @@ test("Private repository preferences are the default editable scope and show mas
       project[key] = value;
       writes.push(["project", value]);
     },
-    updatePrivateRepositoryOverride: (_ctx: unknown, key: "autoActivateManager", value: boolean | undefined, expected: string) => {
+    updatePrivateRepositoryOverride: (
+      _ctx: unknown,
+      key: "autoActivateManager",
+      value: boolean | undefined,
+      expected: string,
+    ) => {
       assert.equal(expected, root);
       if (value === undefined) delete overrides[key];
       else overrides[key] = value;
@@ -1458,11 +1463,18 @@ test("Private repository preferences are the default editable scope and show mas
       return answers.shift();
     },
   } as any);
-  await runtime.openProjectSetting({
-    isProjectTrusted: () => true,
-    ui: { notify: (message: string) => notices.push(message) },
-  } as any, "autoActivateManager");
-  assert.deepEqual(writes, [["private", false], ["project", true], ["private", undefined]]);
+  await runtime.openProjectSetting(
+    {
+      isProjectTrusted: () => true,
+      ui: { notify: (message: string) => notices.push(message) },
+    } as any,
+    "autoActivateManager",
+  );
+  assert.deepEqual(writes, [
+    ["private", false],
+    ["project", true],
+    ["private", undefined],
+  ]);
   assert.match(notices[1]!, /overridden/);
 });
 
