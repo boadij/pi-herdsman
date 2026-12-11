@@ -654,6 +654,8 @@ const managerTools = [
   "stop_lead",
   "remove_worktree",
   "integrate_branch",
+  "git_inspect",
+  "git_manage",
   "load_skill",
 ];
 const chiefCoordinationTools = [
@@ -7978,7 +7980,10 @@ async function managerRemovalFixture(
     revokeMergeAfterMutation?: boolean;
     replaceAssignmentOnMerge?: boolean;
     targetOccupants?: any[];
+    dirtyWorktree?: "source" | "target";
+    hiddenSubmoduleChanges?: boolean;
     targetAdvanceAtWorkLock?: string;
+    targetAdvanceOnStop?: string;
     branchRefHead?: string;
     sourceBranch?: string;
     absentCheckout?: boolean;
@@ -8246,7 +8251,9 @@ async function managerRemovalFixture(
         }
         if (args[0] === "worktree" && args[1] === "list")
           return { code: 0, stdout: inventoryOutput(), stderr: "" };
-        if (args[0] === "show-ref" && args[1] === "--verify") {
+        const readingTargetRef =
+          args[0] === "show-ref" && args.at(-1) === "refs/heads/main" && runOptions.cwd === repoKey;
+        if (args[0] === "show-ref" && args[1] === "--verify" && !readingTargetRef) {
           const ref = args.at(-1);
           return {
             code: 0,
@@ -8254,7 +8261,7 @@ async function managerRemovalFixture(
             stderr: "",
           };
         }
-        if (args[0] === "rev-parse" && args[1] === "HEAD") {
+        if (readingTargetRef || (args[0] === "rev-parse" && args[1] === "HEAD")) {
           if (options.sourceHead && runOptions.cwd === checkoutPath)
             return { code: 0, stdout: `${options.sourceHead}\n`, stderr: "" };
           if (currentTargetHead && runOptions.cwd === repoKey)
@@ -8270,7 +8277,11 @@ async function managerRemovalFixture(
           if (options.replaceAssignmentBeforeFinalReconcile) replaceAssignment();
           const branches = options.targetBranchSequence ?? ["main"];
           const branch = branches[Math.min(targetBranchReads++, branches.length - 1)];
-          return { code: 0, stdout: `${branch}\n`, stderr: "" };
+          return {
+            code: 0,
+            stdout: (args.includes("--short") ? "" : "refs/heads/") + branch,
+            stderr: "",
+          };
         }
         if (args[0] === "merge") {
           gitMutations.push(args);
@@ -8338,12 +8349,17 @@ async function managerRemovalFixture(
             stdout: "",
             stderr: "",
           };
-        if (args[0] === "status")
-          return {
-            code: 0,
-            stdout: checkoutDirty ? "?? dirty-file\n" : "",
-            stderr: "",
-          };
+        if (args[0] === "status") {
+          const dirty =
+            (options.dirtyWorktree === "source" && runOptions.cwd === checkoutPath) ||
+            (options.dirtyWorktree === "target" && runOptions.cwd === repoKey);
+          let stdout = "";
+          if (checkoutDirty || (dirty && !options.hiddenSubmoduleChanges))
+            stdout = "?? dirty-file\n";
+          if (dirty && options.hiddenSubmoduleChanges && args.includes("--ignore-submodules=none"))
+            stdout = " M module\n";
+          return { code: 0, stdout, stderr: "" };
+        }
         throw new Error(`Unexpected Git command: ${args.join(" ")} (${runOptions.cwd})`);
       },
     } as any,
@@ -8364,7 +8380,7 @@ async function managerRemovalFixture(
     supervisionRuntime: () => ({}),
     projectAssignmentPath: (_runtime: unknown, _repo: string, name: string) =>
       join(repoKey, `${name}.assignment`),
-    acquireProcessLock: () => ({ release: () => {} }),
+    acquireProcessLock,
     listProjectAssignments: () => (assignment ? [assignment] : []),
     readProjectAssignment: (_runtime: unknown, _repo: string, name: string) =>
       assignment?.branch === name ? assignment : undefined,
@@ -8625,6 +8641,7 @@ async function managerRemovalFixture(
     },
     stopProjectLeadPane: async () => {
       stoppedLeadCount++;
+      if (options.targetAdvanceOnStop) currentTargetHead = options.targetAdvanceOnStop;
       leadRunning = false;
     },
     withProjectWorkLock: async (_key: string, operation: () => unknown) => {
@@ -8919,6 +8936,8 @@ test("Manager merge runtime rejects disabled permission and stale accepted HEAD 
         action: "merge",
         branch: "feat/remove-test",
         expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: "2".repeat(40),
       },
       undefined,
       undefined,
@@ -8940,6 +8959,8 @@ test("Manager merge runtime rejects disabled permission and stale accepted HEAD 
         action: "merge",
         branch: "feat/remove-test",
         expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: "2".repeat(40),
       },
       undefined,
       undefined,
@@ -8987,6 +9008,8 @@ test("Manager merge requires a matching completed handoff before stopping or mut
         action: "merge",
         branch: "feat/remove-test",
         expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: "1".repeat(40),
       },
       undefined,
       undefined,
@@ -9011,6 +9034,8 @@ test("Manager merge runtime reports target divergence without checkout mutation"
       action: "merge",
       branch: "feat/remove-test",
       expected_head: "2".repeat(40),
+      target_branch: "main",
+      expected_target_head: "2".repeat(40),
     },
     undefined,
     undefined,
@@ -9028,7 +9053,7 @@ test("Manager divergent merge preflights, verifies exact parents and finalizes",
   const fixture = await managerRemovalFixture(t, {
     allowDivergence: true,
     targetHead: "1".repeat(40),
-    integratedTargetCodes: [1, 1, 1, 1, 1, 1, 0, 0],
+    integratedTargetCodes: [1, 1, 1, 1, 0, 0],
   });
   const result = await fixture.runtime.executeStaff(
     "merge",
@@ -9036,6 +9061,8 @@ test("Manager divergent merge preflights, verifies exact parents and finalizes",
       action: "merge",
       branch: "feat/remove-test",
       expected_head: "2".repeat(40),
+      target_branch: "main",
+      expected_target_head: "1".repeat(40),
     },
     undefined,
     undefined,
@@ -9069,6 +9096,8 @@ test("Manager divergent conflict and unavailable/interrupted previews preserve t
         action: "merge",
         branch: "feat/remove-test",
         expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: "1".repeat(40),
       },
       undefined,
       undefined,
@@ -9092,16 +9121,12 @@ test("Manager divergent conflict and unavailable/interrupted previews preserve t
   }
 });
 
-test("Manager divergent merge rejects a target advance and failed verification without cleanup", async (t) => {
-  for (const options of [
-    { targetAdvanceOnPreview: "8".repeat(40) },
-    { wrongMergeParents: true },
-    { divergentTree: "9".repeat(40) },
-  ]) {
+test("Manager divergent merge preserves the source on failed verification", async (t) => {
+  for (const options of [{ wrongMergeParents: true }, { divergentTree: "9".repeat(40) }]) {
     const fixture = await managerRemovalFixture(t, {
       allowDivergence: true,
       targetHead: "1".repeat(40),
-      integratedTargetCodes: [1, 1, 1, 1, 1, 1, 0, 0],
+      integratedTargetCodes: [1, 1, 1, 1, 0, 0],
       ...options,
     });
     const result = await fixture.runtime.executeStaff(
@@ -9110,18 +9135,15 @@ test("Manager divergent merge rejects a target advance and failed verification w
         action: "merge",
         branch: "feat/remove-test",
         expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: "1".repeat(40),
       },
       undefined,
       undefined,
       fixture.ctx,
     );
     assert.equal(result.details.status, "blocked");
-    assert.equal(
-      result.details.reason,
-      options.targetAdvanceOnPreview
-        ? "target_changed_before_merge"
-        : "divergent_merge_verification_failed",
-    );
+    assert.equal(result.details.reason, "divergent_merge_verification_failed");
     assert.deepEqual(fixture.removals, []);
   }
 });
@@ -9139,6 +9161,8 @@ test("Manager divergent permission revocation after preview blocks mutation", as
       action: "merge",
       branch: "feat/remove-test",
       expected_head: "2".repeat(40),
+      target_branch: "main",
+      expected_target_head: "1".repeat(40),
     },
     undefined,
     undefined,
@@ -9160,7 +9184,7 @@ test("retry of an unverified divergent merge cannot finalize by source ancestry 
     divergentTree: "9".repeat(40),
     mergeTreeSequence: ["6".repeat(40), "9".repeat(40)],
     integratedMergeLog: `${mergeHead} ${firstParent} ${acceptedHead}\n`,
-    integratedTargetCodes: [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0],
+    integratedTargetCodes: [1, 1, 1, 1, 0, 0, 0, 0, 1, 0],
   });
   const integrate = () =>
     fixture.runtime.executeStaff(
@@ -9169,6 +9193,8 @@ test("retry of an unverified divergent merge cannot finalize by source ancestry 
         action: "merge",
         branch: "feat/remove-test",
         expected_head: acceptedHead,
+        target_branch: "main",
+        expected_target_head: firstParent,
       },
       undefined,
       undefined,
@@ -9208,41 +9234,114 @@ test("retry of an unverified divergent merge cannot finalize by source ancestry 
   assert.ok(existsSync(fixture.checkoutPath));
 });
 
-test("Manager merge permits exactly its verified target occupant", async (t) => {
-  const managerOccupant = {
-    workspace_id: "manager-workspace",
-    pane_id: "manager-pane",
-    tab_id: "manager-tab",
-    pi_session_id: "manager-session",
-  };
-  for (const targetOccupants of [
-    [
-      managerOccupant,
+test("Manager merge refuses a dirty source or target before mutation", async (t) => {
+  for (const [dirtyWorktree, hiddenSubmoduleChanges] of [
+    ["source", false],
+    ["target", false],
+    ["source", true],
+    ["target", true],
+  ] as const) {
+    const change = hiddenSubmoduleChanges ? "hidden submodule changes" : "untracked file";
+    await t.test(`${dirtyWorktree}: ${change}`, async (t) => {
+      const targetHead = "0".repeat(40);
+      const fixture = await managerRemovalFixture(t, {
+        dirtyWorktree,
+        hiddenSubmoduleChanges,
+        targetHead,
+      });
+      await assert.rejects(
+        fixture.runtime.executeStaff(
+          "merge",
+          {
+            action: "merge",
+            branch: "feat/remove-test",
+            expected_head: "2".repeat(40),
+            target_branch: "main",
+            expected_target_head: targetHead,
+          },
+          undefined,
+          undefined,
+          fixture.ctx,
+        ),
+        dirtyWorktree === "source" && !hiddenSubmoduleChanges
+          ? /Checkout is dirty or could not be verified/
+          : /Source and target worktrees must be clean/,
+      );
+      assert.deepEqual(fixture.gitMutations, []);
+      assert.deepEqual(fixture.removals, []);
+    });
+  }
+});
+
+test("Manager merge succeeds with an ordinary Lead active in the primary workspace", async (t) => {
+  const targetHead = "0".repeat(40);
+  const fixture = await managerRemovalFixture(t, {
+    targetHead,
+    integratedTargetCodes: [1, 0, 1, 0, 0],
+    targetOccupants: [
       {
-        ...managerOccupant,
-        pane_id: "other-pane",
-        pi_session_id: "other-session",
+        workspace_id: "manager-workspace",
+        pane_id: "manager-pane",
+        tab_id: "manager-tab",
+        pi_session_id: "manager-session",
+      },
+      {
+        workspace_id: "manager-workspace",
+        pane_id: "ordinary-lead-pane",
+        tab_id: "ordinary-lead-tab",
+        pi_session_id: "ordinary-lead-session",
+        status: "working",
       },
     ],
-    [managerOccupant, managerOccupant],
-  ]) {
-    const fixture = await managerRemovalFixture(t, { targetOccupants });
-    await assert.rejects(
-      fixture.runtime.executeStaff(
-        "merge",
-        {
-          action: "merge",
-          branch: "feat/remove-test",
-          expected_head: "2".repeat(40),
-        },
-        undefined,
-        undefined,
-        fixture.ctx,
-      ),
-      /occupies the primary target/,
+  });
+  const result = await fixture.runtime.executeStaff(
+    "merge",
+    {
+      action: "merge",
+      branch: "feat/remove-test",
+      expected_head: "2".repeat(40),
+      target_branch: "main",
+      expected_target_head: targetHead,
+    },
+    undefined,
+    undefined,
+    fixture.ctx,
+  );
+  assert.equal(result.details.status, "complete");
+  assert.equal(fixture.gitMutations.length, 1);
+  assert.equal(fixture.removals.length, 1);
+  assert.equal(fixture.stoppedLeadCount(), 0);
+});
+
+test("Manager merge refuses contention on the existing repository mutation lock", async (t) => {
+  const targetHead = "0".repeat(40);
+  const fixture = await managerRemovalFixture(t, {
+    targetHead,
+    integratedTargetCodes: [1, 0, 1, 0, 0],
+  });
+  const lock = acquireProcessLock(join(fixture.repoKey, "__integration__.assignment.lock"));
+  const integrate = () =>
+    fixture.runtime.executeStaff(
+      "merge",
+      {
+        action: "merge",
+        branch: "feat/remove-test",
+        expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: targetHead,
+      },
+      undefined,
+      undefined,
+      fixture.ctx,
     );
+  try {
+    await assert.rejects(integrate, /Repository mutation lock is in progress/);
+    assert.equal(fixture.stoppedLeadCount(), 0);
     assert.deepEqual(fixture.gitMutations, []);
     assert.deepEqual(fixture.removals, []);
+    assert.ok(fixture.assignment());
+  } finally {
+    lock.release();
   }
 });
 
@@ -9260,6 +9359,8 @@ test("already-integrated retry cleans up after the target advances", async (t) =
       action: "merge",
       branch: "feat/remove-test",
       expected_head: acceptedHead,
+      target_branch: "main",
+      expected_target_head: "2".repeat(40),
     },
     undefined,
     undefined,
@@ -9271,31 +9372,82 @@ test("already-integrated retry cleans up after the target advances", async (t) =
   assert.equal(fixture.removals.length, 1);
 });
 
-test("target divergence discovered under integration lock returns needs_update without stopping or cleanup", async (t) => {
+test("Manager merge enforces the explicit target on new integration and both cleanup paths", async (t) => {
+  const expected_head = "2".repeat(40);
+  const targetHead = "3".repeat(40);
+  for (const [options, target_branch, expected_target_head, error] of [
+    [{}, undefined, targetHead, /target_branch must be/],
+    [{}, "main", undefined, /expected_target_head must be/],
+    [{}, "main", "3".repeat(41), /expected_target_head must be/],
+    [{ integratedTargetCodes: [1] }, "main", "4".repeat(40), /expected_target_head is stale/],
+    [{ integratedTargetCodes: [1] }, "other", targetHead, /not on target_branch/],
+    [{ integratedTargetCodes: [0] }, "other", targetHead, /not on target_branch/],
+    [{ absentCheckout: true }, "other", targetHead, /not on target_branch/],
+  ] as const) {
+    const fixture = await managerRemovalFixture(t, {
+      targetHead,
+      branchRefHead: expected_head,
+      ...options,
+      integratedTargetCodes:
+        "integratedTargetCodes" in options ? [...options.integratedTargetCodes] : undefined,
+    });
+    await assert.rejects(
+      fixture.runtime.executeStaff(
+        "merge",
+        {
+          action: "merge",
+          branch: "feat/remove-test",
+          expected_head,
+          target_branch,
+          expected_target_head,
+        },
+        undefined,
+        undefined,
+        fixture.ctx,
+      ),
+      error,
+    );
+    assert.equal(fixture.stoppedLeadCount(), 0);
+    assert.deepEqual(fixture.gitMutations, []);
+    assert.deepEqual(fixture.removals, []);
+    assert.equal(fixture.reconciliationAssignmentId(), undefined);
+    assert.ok(fixture.assignment());
+  }
+});
+
+test("Manager merge rejects stale target advancements before stopping or merging", async (t) => {
   const acceptedHead = "2".repeat(40);
-  const fixture = await managerRemovalFixture(t, {
-    runningLead: true,
-    targetHead: "0".repeat(40),
-    targetAdvanceAtWorkLock: "4".repeat(40),
-    integratedTargetCodes: [1, 0, 1, 1],
-  });
-  const result = await fixture.runtime.executeStaff(
-    "merge",
-    {
-      action: "merge",
-      branch: "feat/remove-test",
-      expected_head: acceptedHead,
-    },
-    undefined,
-    undefined,
-    fixture.ctx,
-  );
-  assert.equal(result.details.status, "needs_update");
-  assert.equal(result.details.integrated, false);
-  assert.equal(result.details.source_branch, undefined);
-  assert.equal(fixture.stoppedLeadCount(), 0);
-  assert.deepEqual(fixture.gitMutations, []);
-  assert.deepEqual(fixture.removals, []);
+  for (const [advance, stopped] of [
+    [{ targetAdvanceAtWorkLock: "4".repeat(40) }, 0],
+    [{ targetAdvanceOnPreview: "4".repeat(40), allowDivergence: true }, 0],
+    [{ targetAdvanceOnStop: "4".repeat(40) }, 1],
+  ] as const) {
+    const fixture = await managerRemovalFixture(t, {
+      runningLead: true,
+      targetHead: "0".repeat(40),
+      integratedTargetCodes: "allowDivergence" in advance ? [1, 1, 1, 1] : [1, 0, 1, 0, 1],
+      ...advance,
+    });
+    await assert.rejects(
+      fixture.runtime.executeStaff(
+        "merge",
+        {
+          action: "merge",
+          branch: "feat/remove-test",
+          expected_head: acceptedHead,
+          target_branch: "main",
+          expected_target_head: "0".repeat(40),
+        },
+        undefined,
+        undefined,
+        fixture.ctx,
+      ),
+      /expected_target_head is stale/,
+    );
+    assert.equal(fixture.stoppedLeadCount(), stopped);
+    assert.deepEqual(fixture.gitMutations, []);
+    assert.deepEqual(fixture.removals, []);
+  }
 });
 
 test("absent checkout recovery rejects a source branch advanced past the accepted SHA", async (t) => {
@@ -9311,6 +9463,8 @@ test("absent checkout recovery rejects a source branch advanced past the accepte
         action: "merge",
         branch: "feat/remove-test",
         expected_head: acceptedHead,
+        target_branch: "main",
+        expected_target_head: "2".repeat(40),
       },
       undefined,
       undefined,
@@ -9322,12 +9476,13 @@ test("absent checkout recovery rejects a source branch advanced past the accepte
   assert.equal(fixture.reconciliationAssignmentId(), undefined);
 });
 
-test("absent checkout recovery reconciles an exact accepted source revision without claiming a work lock", async (t) => {
+test("absent checkout recovery reconciles the accepted source after the intended target advances", async (t) => {
   const acceptedHead = "2".repeat(40);
+  const advancedTarget = "4".repeat(40);
   const fixture = await managerRemovalFixture(t, {
     absentCheckout: true,
     branchRefHead: acceptedHead,
-    targetHead: acceptedHead,
+    targetHead: advancedTarget,
   });
   const result = await fixture.runtime.executeStaff(
     "merge",
@@ -9335,6 +9490,8 @@ test("absent checkout recovery reconciles an exact accepted source revision with
       action: "merge",
       branch: "feat/remove-test",
       expected_head: acceptedHead,
+      target_branch: "main",
+      expected_target_head: "2".repeat(40),
     },
     undefined,
     undefined,
@@ -9342,6 +9499,7 @@ test("absent checkout recovery reconciles an exact accepted source revision with
   );
   assert.equal(result.details.status, "complete");
   assert.equal(result.details.integrated, true);
+  assert.equal(result.details.target_head, advancedTarget);
   assert.equal(result.details.checkout_removed, true);
   assert.equal(result.details.assignment_retired, true);
   assert.equal(fixture.reconciliationAssignmentId(), "assigned-lead");
@@ -9364,6 +9522,8 @@ test("absent integrated checkout cleanup pending omits an unverified source bran
       action: "merge",
       branch: "feat/remove-test",
       expected_head: acceptedHead,
+      target_branch: "main",
+      expected_target_head: "2".repeat(40),
     },
     undefined,
     undefined,
@@ -9389,6 +9549,8 @@ test("absent checkout recovery refuses reconciliation after Manager identity cha
         action: "merge",
         branch: "feat/remove-test",
         expected_head: acceptedHead,
+        target_branch: "main",
+        expected_target_head: "2".repeat(40),
       },
       undefined,
       undefined,
@@ -9415,6 +9577,8 @@ test("absent checkout recovery refuses reconciliation after assignment identity 
         action: "merge",
         branch: "feat/remove-test",
         expected_head: acceptedHead,
+        target_branch: "main",
+        expected_target_head: "2".repeat(40),
       },
       undefined,
       undefined,
@@ -9451,6 +9615,8 @@ test("Manager merge runtime keeps integrated cleanup failure pending", async (t)
       action: "merge",
       branch: "feat/remove-test",
       expected_head: "2".repeat(40),
+      target_branch: "main",
+      expected_target_head: "2".repeat(40),
     },
     undefined,
     undefined,
@@ -9476,6 +9642,8 @@ test("Manager merge rejects a replacement Lead after quiescing the preflight Lea
         action: "merge",
         branch: "feat/remove-test",
         expected_head: "2".repeat(40),
+        target_branch: "main",
+        expected_target_head: "2".repeat(40),
       },
       undefined,
       undefined,
@@ -9491,14 +9659,14 @@ test("Manager merge rejects a replacement Lead after quiescing the preflight Lea
 test("Manager merge preserves the source if the primary branch changes after integration", async (t) => {
   const acceptedHead = "2".repeat(40);
   for (const [targetBranchSequence, status] of [
-    [["main", "main", "other"], "blocked"],
-    [["main", "main", "main", "other"], "cleanup_pending"],
-    [["main", "main", "main", "main", "other"], "cleanup_pending"],
+    [["main", "main", "main", "main", "other"], "blocked"],
+    [["main", "main", "main", "main", "main", "other"], "cleanup_pending"],
+    [["main", "main", "main", "main", "main", "main", "other"], "cleanup_pending"],
   ] as const) {
     const fixture = await managerRemovalFixture(t, {
       sourceHead: acceptedHead,
       targetHead: "0".repeat(40),
-      integratedTargetCodes: [1, 0, 1, 0, 1, 0, 0],
+      integratedTargetCodes: [1, 0, 1, 0, 0],
       targetBranchSequence: [...targetBranchSequence],
     });
     const result = await fixture.runtime.executeStaff(
@@ -9507,6 +9675,8 @@ test("Manager merge preserves the source if the primary branch changes after int
         action: "merge",
         branch: "feat/remove-test",
         expected_head: acceptedHead,
+        target_branch: "main",
+        expected_target_head: "0".repeat(40),
       },
       undefined,
       undefined,
@@ -9535,7 +9705,13 @@ test("Manager project operations reject a checkout branch without an exact assig
     await assert.rejects(
       fixture.runtime.executeStaff(
         action,
-        { action, branch: sourceBranch, expected_head: "2".repeat(40) },
+        {
+          action,
+          branch: sourceBranch,
+          expected_head: "2".repeat(40),
+          target_branch: "main",
+          expected_target_head: "2".repeat(40),
+        },
         undefined,
         undefined,
         fixture.ctx,
@@ -9561,7 +9737,7 @@ test("Manager merge runtime fast-forwards and verifies cleanup against the exact
     sourceHead: acceptedHead,
     sourceBranch: "feat/switched-source",
     targetHead: "0".repeat(40),
-    integratedTargetCodes: [1, 0, 1, 0, 1, 0, 0],
+    integratedTargetCodes: [1, 0, 1, 0, 0],
   });
   const result = await fixture.runtime.executeStaff(
     "merge",
@@ -9569,6 +9745,8 @@ test("Manager merge runtime fast-forwards and verifies cleanup against the exact
       action: "merge",
       branch: "feat/remove-test",
       expected_head: acceptedHead,
+      target_branch: "main",
+      expected_target_head: "0".repeat(40),
     },
     undefined,
     undefined,
@@ -9592,7 +9770,7 @@ test("Manager merge runtime leaves verified integration pending when permission 
   const fixture = await managerRemovalFixture(t, {
     sourceHead: acceptedHead,
     targetHead: "0".repeat(40),
-    integratedTargetCodes: [1, 0, 1, 0, 1, 0, 0],
+    integratedTargetCodes: [1, 0, 1, 0, 0],
     revokeMergeAfterMutation: true,
   });
   const result = await fixture.runtime.executeStaff(
@@ -9601,6 +9779,8 @@ test("Manager merge runtime leaves verified integration pending when permission 
       action: "merge",
       branch: "feat/remove-test",
       expected_head: acceptedHead,
+      target_branch: "main",
+      expected_target_head: "0".repeat(40),
     },
     undefined,
     undefined,
@@ -9621,7 +9801,7 @@ test("Manager merge runtime does not clean up a replacement assignment after int
   const fixture = await managerRemovalFixture(t, {
     sourceHead: acceptedHead,
     targetHead: "0".repeat(40),
-    integratedTargetCodes: [1, 0, 1, 0, 1, 0, 0],
+    integratedTargetCodes: [1, 0, 1, 0, 0],
     replaceAssignmentOnMerge: true,
   });
   const result = await fixture.runtime.executeStaff(
@@ -9630,6 +9810,8 @@ test("Manager merge runtime does not clean up a replacement assignment after int
       action: "merge",
       branch: "feat/remove-test",
       expected_head: acceptedHead,
+      target_branch: "main",
+      expected_target_head: "0".repeat(40),
     },
     undefined,
     undefined,

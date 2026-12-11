@@ -98,6 +98,8 @@ schema is:
   "inlineAttachmentLimitBytes": 131072,
   "mailboxPayloadLimitBytes": 131072,
   "worktreeRemovalPreapprovedRepos": ["/verified/repository"],
+  "managerGitManagementEnabled": false,
+  "managerGitManagementOverrides": {},
   "managerMergeEnabled": false,
   "managerMergeOverrides": { "/verified/repository": true }
 }
@@ -124,6 +126,8 @@ An absent file means these defaults:
 | `inlineAttachmentLimitBytes`             | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `mailboxPayloadLimitBytes`               | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `worktreeRemovalPreapprovedRepos`        |               `[]` | exact verified repository identities explicitly opted in by an active Manager |
+| `managerGitManagementEnabled`            |            `false` | Allow Managers to switch branches and fetch configured remotes                |
+| `managerGitManagementOverrides`          |               `{}` | map of verified repository identities to boolean Git management permissions   |
 | `managerMergeEnabled`                    |            `false` | `false`, `true` (fast-forward only), or `"divergent"`                         |
 | `managerMergeOverrides`                  |               `{}` | map of verified repository identities to the same three policy values         |
 
@@ -296,6 +300,18 @@ These settings do not change Herdr machine pairing or enablement.
 See [Peer reference](peer.md#communication-controls) for how the settings
 affect discovery, delivery, and pending messages.
 
+### Manager Git management
+
+In Manager settings, **Manage Git branches and remotes** controls whether a
+verified legacy Herdr Manager may use [`git_manage`](staff.md#git_manage) to switch branches
+and fetch configured remotes. It defaults to off. A user-owned
+`managerGitManagementOverrides` entry for the verified repository takes
+precedence over `managerGitManagementEnabled`; remove the entry to inherit the
+global setting. Granting permission in the settings UI requires interactive
+confirmation. Project `.pi/settings.json` cannot grant it, and local merge
+permission does not imply it. Read-only Git inspection does not require this
+permission.
+
 ### Manager local merge
 
 Manager local-merge permission is stored only in this user-wide Herdsman
@@ -318,10 +334,12 @@ repository. Increasing effective authority or creating a positive repository
 override requires native confirmation. The policy is persisted
 in user-wide Herdsman configuration, not project settings. `cleanup_pending`
 means integration succeeded but checkout removal and/or assignment retirement
-is incomplete; with permission still enabled, retrying the same accepted SHA
-can retry guarded cleanup. An already-absent checkout is reconciled only when
-the accepted SHA is verified on the primary branch and assignment/provenance
-checks pass.
+is incomplete. `integrate_branch` always requires the intended `target_branch`
+and full `expected_target_head`. A new merge requires the exact target tip.
+With permission still enabled, guarded cleanup can be retried after that tip
+advances, provided the same intended branch is checked out in the primary
+checkout and contains the accepted source commit. An already-absent checkout
+also requires verified assignment and checkout provenance.
 
 Placement affects future starts, not existing agents. `tab` uses one lead-owned
 agents tab, `subtree` gives each lead-direct agent its own tab, and `split`

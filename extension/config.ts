@@ -40,6 +40,8 @@ export type HerdsmanConfig = {
   inlineAttachmentLimitBytes: number;
   mailboxPayloadLimitBytes: number;
   worktreeRemovalPreapprovedRepos: string[];
+  managerGitManagementEnabled: boolean;
+  managerGitManagementOverrides: Record<string, boolean>;
   managerMergeEnabled: ManagerMergeSetting;
   managerMergeOverrides: Record<string, ManagerMergeSetting>;
 };
@@ -68,6 +70,8 @@ export const DEFAULT_CONFIG: HerdsmanConfig = {
   inlineAttachmentLimitBytes: DEFAULT_BYTE_LIMIT,
   mailboxPayloadLimitBytes: DEFAULT_BYTE_LIMIT,
   worktreeRemovalPreapprovedRepos: [],
+  managerGitManagementEnabled: false,
+  managerGitManagementOverrides: {},
   managerMergeEnabled: false,
   managerMergeOverrides: {},
 };
@@ -114,6 +118,8 @@ const CONFIG_KEYS = new Set<ConfigKey>([
   "inlineAttachmentLimitBytes",
   "mailboxPayloadLimitBytes",
   "worktreeRemovalPreapprovedRepos",
+  "managerGitManagementEnabled",
+  "managerGitManagementOverrides",
   "managerMergeEnabled",
   "managerMergeOverrides",
 ]);
@@ -161,15 +167,22 @@ function containsControlCharacter(value: string): boolean {
   return false;
 }
 
-function validManagerMergeOverrides(value: unknown): value is Record<string, ManagerMergeSetting> {
+function validRepositoryOverrides<T>(
+  value: unknown,
+  validSetting: (setting: unknown) => setting is T,
+): value is Record<string, T> {
   return (
     !!value &&
     typeof value === "object" &&
     !Array.isArray(value) &&
     Object.entries(value).every(
-      ([repoKey, enabled]) => validRepoIdentity(repoKey) && validManagerMergeSetting(enabled),
+      ([repoKey, enabled]) => validRepoIdentity(repoKey) && validSetting(enabled),
     )
   );
+}
+
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === "boolean";
 }
 
 function parseRawConfig(content: string): Partial<HerdsmanConfig> {
@@ -245,6 +258,7 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
   for (const key of [
     "managerGitBootstrapWithoutConfirmation",
     "chiefGitBootstrapWithoutConfirmation",
+    "managerGitManagementEnabled",
   ] as const) {
     if (key in record) {
       const value = record[key];
@@ -257,8 +271,13 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
       throw new Error("Invalid Pi Herdsman config field managerMergeEnabled");
     result.managerMergeEnabled = record.managerMergeEnabled;
   }
+  if ("managerGitManagementOverrides" in record) {
+    if (!validRepositoryOverrides(record.managerGitManagementOverrides, isBoolean))
+      throw new Error("Invalid Pi Herdsman config field managerGitManagementOverrides");
+    result.managerGitManagementOverrides = record.managerGitManagementOverrides;
+  }
   if ("managerMergeOverrides" in record) {
-    if (!validManagerMergeOverrides(record.managerMergeOverrides))
+    if (!validRepositoryOverrides(record.managerMergeOverrides, validManagerMergeSetting))
       throw new Error("Invalid Pi Herdsman config field managerMergeOverrides");
     result.managerMergeOverrides = record.managerMergeOverrides;
   }
@@ -312,6 +331,57 @@ export function effectiveMergePolicy(
     allowDivergence: setting === "divergent",
     source: Object.hasOwn(config.managerMergeOverrides, repoKey) ? "repository" : "global",
   };
+}
+
+export function effectiveManagerGitManagement(config: HerdsmanConfig, repoKey: string): boolean {
+  if (!validRepoIdentity(repoKey)) throw new Error("A verified repository identity is required");
+  const overrides = config.managerGitManagementOverrides;
+  return Object.hasOwn(overrides, repoKey)
+    ? overrides[repoKey]
+    : config.managerGitManagementEnabled;
+}
+
+export function setManagerGitManagementOverride(
+  repoKey: string,
+  enabled: boolean | undefined,
+  expected: {
+    global: boolean;
+    override: boolean | undefined;
+  },
+): void {
+  if (!validRepoIdentity(repoKey) || (enabled !== undefined && !isBoolean(enabled)))
+    throw new Error(
+      "A verified repository identity and optional Git management permission are required",
+    );
+  const path = herdsmanConfigPath();
+  const release = claimProcessLock(`${path}.lock`, {
+    name: "Pi Herdsman config update",
+  });
+  try {
+    const current = readRawConfig();
+    if (
+      (current.managerGitManagementEnabled ?? DEFAULT_CONFIG.managerGitManagementEnabled) !==
+        expected.global ||
+      current.managerGitManagementOverrides?.[repoKey] !== expected.override
+    )
+      throw new Error("Manager Git management policy changed; reopen the selector.");
+    const overrides = { ...current.managerGitManagementOverrides };
+    if (enabled === undefined) delete overrides[repoKey];
+    else overrides[repoKey] = enabled;
+    if (Object.keys(overrides).length) current.managerGitManagementOverrides = overrides;
+    else delete current.managerGitManagementOverrides;
+    if (Object.keys(current).length)
+      writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
+    else {
+      try {
+        unlinkSync(path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  } finally {
+    release();
+  }
 }
 
 export function setManagerMergeOverride(
@@ -401,6 +471,7 @@ function readRawConfig(): Partial<HerdsmanConfig> {
 
 export function readConfig(): HerdsmanConfig {
   const config = { ...DEFAULT_CONFIG, ...readRawConfig() };
+  config.managerGitManagementOverrides = { ...config.managerGitManagementOverrides };
   config.managerMergeOverrides = { ...config.managerMergeOverrides };
   return config;
 }
@@ -544,7 +615,7 @@ export function readEffectiveConfig(ctx: ProjectContext): HerdsmanConfig {
 export function updateConfig<K extends ConfigKey>(
   key: K,
   value: HerdsmanConfig[K] | undefined,
-  expectedManagerMergeEnabled?: ManagerMergeSetting,
+  expectedPolicy?: ManagerMergeSetting,
 ): void {
   const path = herdsmanConfigPath();
   const release = claimProcessLock(`${path}.lock`, {
@@ -553,12 +624,15 @@ export function updateConfig<K extends ConfigKey>(
   try {
     const current = readRawConfig();
     if (
-      expectedManagerMergeEnabled !== undefined &&
-      (key !== "managerMergeEnabled" ||
-        (current.managerMergeEnabled ?? DEFAULT_CONFIG.managerMergeEnabled) !==
-          expectedManagerMergeEnabled)
+      expectedPolicy !== undefined &&
+      ((key !== "managerMergeEnabled" && key !== "managerGitManagementEnabled") ||
+        (current[key] ?? DEFAULT_CONFIG[key]) !== expectedPolicy)
     )
-      throw new Error("Global Manager integration policy changed; reopen the selector.");
+      throw new Error(
+        key === "managerGitManagementEnabled"
+          ? "Global Manager Git management policy changed; reopen the selector."
+          : "Global Manager integration policy changed; reopen the selector.",
+      );
     if (value === undefined && !Object.hasOwn(current, key)) return;
     if (value !== undefined) {
       if (key === "statusWidgetMaxRows" && !validStatusWidgetMaxRows(value))
@@ -586,13 +660,19 @@ export function updateConfig<K extends ConfigKey>(
         throw new Error("Invalid Pi Herdsman config field allowedAgentModels");
       if (
         (key === "managerGitBootstrapWithoutConfirmation" ||
-          key === "chiefGitBootstrapWithoutConfirmation") &&
+          key === "chiefGitBootstrapWithoutConfirmation" ||
+          key === "managerGitManagementEnabled") &&
         typeof value !== "boolean"
       )
         throw new Error(`Invalid Pi Herdsman config field ${key}`);
       if (key === "managerMergeEnabled" && !validManagerMergeSetting(value))
         throw new Error("Invalid Pi Herdsman config field managerMergeEnabled");
-      if (key === "managerMergeOverrides" && !validManagerMergeOverrides(value))
+      if (key === "managerGitManagementOverrides" && !validRepositoryOverrides(value, isBoolean))
+        throw new Error("Invalid Pi Herdsman config field managerGitManagementOverrides");
+      if (
+        key === "managerMergeOverrides" &&
+        !validRepositoryOverrides(value, validManagerMergeSetting)
+      )
         throw new Error("Invalid Pi Herdsman config field managerMergeOverrides");
       if (
         key === "worktreeRemovalPreapprovedRepos" &&

@@ -6036,13 +6036,13 @@ async function runManagerHandoffSmoke(ctx) {
   );
 }
 
-function managerMergeToolRows(contents) {
+function managerMergeToolRows(contents, name) {
   const entries = sessionEntries(contents);
   return entries.flatMap((entry) => {
     const message = entry.message;
     if (entry.type !== "message" || message?.role !== "assistant") return [];
     return (Array.isArray(message.content) ? message.content : [])
-      .filter((part) => part?.type === "toolCall" && part.name === "integrate_branch")
+      .filter((part) => part?.type === "toolCall" && part.name === name)
       .map((call) => {
         const result = entries.find(
           (candidate) =>
@@ -6081,6 +6081,63 @@ async function managerMergeCheckoutState(path) {
   };
 }
 
+async function startManagerMergeOrdinaryLead(ctx) {
+  const gate = join(ctx.paths.root, "manager-merge-ordinary-lead");
+  const { pane } = await nestedCommand(ctx, [
+    "pane",
+    "split",
+    "--pane",
+    ctx.rootPaneId,
+    "--direction",
+    "right",
+    "--cwd",
+    ctx.primaryCheckoutPath,
+    "--no-focus",
+  ]);
+  assert.ok(pane?.pane_id && pane.pane_id !== ctx.rootPaneId);
+  assert.equal(pane.workspace_id, ctx.rootWorkspaceId);
+  assert.equal(resolve(pane.cwd), resolve(ctx.primaryCheckoutPath));
+  const prompt = "MANAGER_MERGE_HOLD_ORDINARY_LEAD";
+  const args = [
+    ...candidateArgs({ ...ctx, model: "smoke-faux/manager-merge-ordinary-lead" }),
+    "--tools",
+    "bash",
+    prompt,
+  ];
+  await submitPaneCommand(
+    ctx,
+    pane.pane_id,
+    rootCandidateCommand(["env", `SMOKE_MANAGER_MERGE_GATE=${gate}`, ...worktreePiCommand(args)]),
+  );
+  const observe = async () => {
+    const { agents } = await nestedCommand(ctx, ["agent", "list"]);
+    return agents?.find((agent) => agent.pane_id === pane.pane_id);
+  };
+  const session = await waitForEvidence(
+    ctx,
+    "manager-merge-ordinary-lead-active",
+    async () => {
+      const ready = await access(gate + ".ready").then(
+        () => true,
+        () => false,
+      );
+      const agent = await observe();
+      const session = agent?.agent_session?.value;
+      return { done: ready && agent?.agent_status === "working" && !!session, value: session };
+    },
+    { timeoutMs: 30_000, stallMs: MODEL_STALL_MS },
+  );
+  return {
+    assertActive: async () => {
+      const agent = await observe();
+      assert.equal(agent?.workspace_id, ctx.rootWorkspaceId);
+      assert.equal(agent?.agent_session?.value, session);
+      assert.equal(agent?.agent_status, "working", "the same ordinary Lead must still be active");
+    },
+    release: () => writeFile(gate + ".release", ""),
+  };
+}
+
 async function runManagerMergeSmoke(ctx) {
   const branch = `herdsman/smoke-manager-merge-${randomUUID()}`;
   ctx.owned.managerBranch = branch;
@@ -6110,6 +6167,14 @@ async function runManagerMergeSmoke(ctx) {
     { cwd: ctx.rootCwd },
   );
   await prepareTrustedFixtureWorktree(ctx, branch);
+  const primaryBefore = await managerMergeCheckoutState(ctx.primaryCheckoutPath);
+  assert.equal(primaryBefore.branch, "main");
+  assert.equal((await run("git", ["remote"], { cwd: ctx.rootCwd })).stdout.trim(), "");
+  const remotePath = join(ctx.paths.root, "manager-merge-remote.git");
+  await run("git", ["init", "--bare", remotePath], { cwd: ctx.paths.root });
+  await run("git", ["push", remotePath, "refs/heads/main:refs/heads/main"], { cwd: ctx.rootCwd });
+  const remote = "smoke-fixture";
+  await run("git", ["remote", "add", remote, remotePath], { cwd: ctx.rootCwd });
   await waitForEvidence(
     ctx,
     "manager-merge-root-agent",
@@ -6182,13 +6247,6 @@ async function runManagerMergeSmoke(ctx) {
   const assignmentRecord = JSON.parse(await readFile(assignmentPath, "utf8"));
   assert.equal(assignmentRecord.branch, branch);
   assert.ok(sourcePath && sourcePath !== ctx.primaryCheckoutPath);
-  assert.equal(
-    (await run("git", ["remote"], { cwd: ctx.rootCwd })).stdout.trim(),
-    "",
-    "fixture must have no remotes",
-  );
-  const primaryBefore = await managerMergeCheckoutState(ctx.primaryCheckoutPath);
-  assert.equal(primaryBefore.branch, "main");
 
   const sourceReport = await waitForEvidence(
     ctx,
@@ -6239,24 +6297,142 @@ async function runManagerMergeSmoke(ctx) {
       cwd: ctx.primaryCheckoutPath,
     })
   ).stdout.trim();
-  const mergePrompt = `MANAGER_MERGE_ATTEMPT ${initialSha}`;
-  await submitPaneCommand(ctx, ctx.rootPaneId, mergePrompt);
-  const complete = await waitForEvidence(
+  const trackingRef = `refs/remotes/${remote}/main`;
+  assert.equal(
+    (await run("git", ["for-each-ref", trackingRef], { cwd: ctx.primaryCheckoutPath })).stdout,
+    "",
+  );
+  const inspectPrompt = `MANAGER_MERGE_INSPECT ${targetAdvanced.head}`;
+  await submitPaneCommand(ctx, ctx.rootPaneId, inspectPrompt);
+  const { inspection, fetch } = await waitForEvidence(
     ctx,
-    "manager-merge-complete",
+    "manager-merge-inspection-and-fetch",
     async () => {
       const session = await manager();
-      const rows = session ? managerMergeToolRows(session.contents) : [];
-      const matching = rows.find(
-        (row) =>
-          row.arguments?.expected_head === initialSha && row.result?.details?.status === "complete",
-      );
-      return { done: !!matching, value: matching };
+      const inspection = session ? managerMergeToolRows(session.contents, "git_inspect") : [];
+      const fetch = session ? managerMergeToolRows(session.contents, "git_manage")[0] : undefined;
+      return {
+        done:
+          !!session &&
+          !!assistantResultForSession(session, inspectPrompt, "MANAGER_MERGE_INSPECTION_DONE"),
+        value: { inspection, fetch },
+      };
     },
     { timeoutMs: DEFAULT_MANAGER_READY_TIMEOUT_MS, stallMs: MODEL_STALL_MS },
   );
-  assert.equal(complete.arguments.branch, branch);
-  assert.equal(complete.result.isError, false);
+  assert.deepEqual(
+    inspection.map((row) => row.arguments.action),
+    ["status", "compare", "log"],
+  );
+  for (const row of inspection) {
+    assert.equal(row.result.isError, false);
+    assert.equal(row.result.details.action, row.arguments.action);
+  }
+  const [status, compare, log] = inspection.map((row) => row.result.details);
+  assert.equal(status.checkout.available, true);
+  assert.equal(status.checkout.branch, targetAdvanced.branch);
+  assert.equal(status.checkout.head, targetAdvanced.head);
+  assert.equal(status.checkout.dirty, false);
+  assert.equal(compare.base.sha, targetAdvanced.head);
+  assert.equal(compare.head.sha, initialSha);
+  assert.equal(compare.relationship, "diverged");
+  assert.deepEqual(
+    log.commits.map((commit) => commit.sha),
+    [initialSha],
+  );
+  assert.ok(fetch?.result, "Manager must call fetch after successful inspection");
+  assert.deepEqual(fetch.arguments, { action: "fetch" });
+  assert.equal(fetch.result.isError, false);
+  assert.equal(fetch.result.details.remote, remote);
+  assert.equal(fetch.result.details.refreshed, true);
+  assert.equal(
+    (
+      await run("git", ["rev-parse", "--verify", trackingRef], { cwd: ctx.primaryCheckoutPath })
+    ).stdout.trim(),
+    primaryBefore.head,
+  );
+  assert.deepEqual(await managerMergeCheckoutState(ctx.primaryCheckoutPath), targetAdvanced);
+  assert.deepEqual(await managerMergeCheckoutState(sourcePath), sourceInitial);
+
+  const alternate = "herdsman/smoke-manager-switch";
+  await run("git", ["branch", alternate, primaryBefore.head], { cwd: ctx.primaryCheckoutPath });
+  const ordinaryLead = await startManagerMergeOrdinaryLead(ctx);
+  const switchBranch = async (target) => {
+    await ordinaryLead.assertActive();
+    const prompt = `MANAGER_MERGE_SWITCH ${target}`;
+    await submitPaneCommand(ctx, ctx.rootPaneId, prompt);
+    const row = await waitForEvidence(
+      ctx,
+      `manager-merge-switch-${target}`,
+      async () => {
+        const session = await manager();
+        if (!session) return { done: false };
+        const row = managerMergeToolRows(session.contents, "git_manage").find(
+          ({ arguments: args }) => args.action === "switch" && args.branch === target,
+        );
+        return {
+          done: !!assistantResultForSession(session, prompt, "MANAGER_MERGE_SWITCH_DONE"),
+          value: row,
+        };
+      },
+      { timeoutMs: 30_000, stallMs: MODEL_STALL_MS },
+    );
+    await ordinaryLead.assertActive();
+    assert.ok(row?.result);
+    assert.equal(row.result.isError, false, row.result.content);
+    assert.equal(row.result.details.branch, target);
+    return row.result.details;
+  };
+
+  let complete;
+  try {
+    const assignmentBeforeRefusal = await readFile(assignmentPath, "utf8");
+    const refused = await switchBranch(branch);
+    assert.equal(refused.switched, false);
+    assert.match(refused.reason, /already (?:used by|checked out (?:at|in another)) worktree/i);
+    assert.deepEqual(await managerMergeCheckoutState(ctx.primaryCheckoutPath), targetAdvanced);
+    assert.deepEqual(await managerMergeCheckoutState(sourcePath), sourceInitial);
+    assert.equal(await readFile(assignmentPath, "utf8"), assignmentBeforeRefusal);
+
+    const switched = await switchBranch(alternate);
+    assert.equal(switched.switched, true);
+    assert.equal(switched.previous.branch, targetAdvanced.branch);
+    assert.equal(switched.previous.head, targetAdvanced.head);
+    assert.equal(switched.current.branch, alternate);
+    assert.equal(switched.current.head, primaryBefore.head);
+    const alternateState = await managerMergeCheckoutState(ctx.primaryCheckoutPath);
+    assert.equal(alternateState.branch, alternate);
+    assert.equal(alternateState.head, primaryBefore.head);
+
+    const restored = await switchBranch(targetAdvanced.branch);
+    assert.equal(restored.switched, true);
+    assert.deepEqual(await managerMergeCheckoutState(ctx.primaryCheckoutPath), targetAdvanced);
+
+    const mergePrompt = `MANAGER_MERGE_ATTEMPT ${initialSha} ${targetAdvanced.branch} ${targetAdvanced.head}`;
+    await submitPaneCommand(ctx, ctx.rootPaneId, mergePrompt);
+    complete = await waitForEvidence(
+      ctx,
+      "manager-merge-complete",
+      async () => {
+        const session = await manager();
+        const rows = session ? managerMergeToolRows(session.contents, "integrate_branch") : [];
+        const matching = rows.find((row) => row.arguments?.expected_head === initialSha);
+        return { done: !!matching?.result, value: matching };
+      },
+      { timeoutMs: DEFAULT_MANAGER_READY_TIMEOUT_MS, stallMs: MODEL_STALL_MS },
+    );
+    await ordinaryLead.assertActive();
+  } finally {
+    await ordinaryLead.release();
+  }
+  assert.deepEqual(complete.arguments, {
+    branch,
+    expected_head: initialSha,
+    target_branch: targetAdvanced.branch,
+    expected_target_head: targetAdvanced.head,
+  });
+  assert.equal(complete.result.isError, false, complete.result.content);
+  assert.equal(complete.result.details.status, "complete", complete.result.content);
   assert.equal(complete.result.details.source_head, initialSha);
   assert.equal(complete.result.details.target_branch, "main");
   assert.equal(complete.result.details.integrated, true);
@@ -15089,7 +15265,7 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
             const text = JSON.stringify(last?.content) ?? "";
             assert.doesNotMatch(
               (tools ?? []).map(({ function: tool }) => tool.name).join(" "),
-              /\b(?:remove_worktree|integrate_branch|resume_work)\b/,
+              /\b(?:remove_worktree|integrate_branch|resume_work|git_inspect|git_manage)\b/,
             );
             const names = (tools ?? []).map(({ function: tool }) => tool.name);
             const reply = (content) => ({ finish: "stop", delta: { role: "assistant", content } });
@@ -15226,7 +15402,10 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
             assert.match(prompt, /Supervision is event-driven/);
             assert.match(prompt, /Authority flows through the responsible direct supervisor/);
             assert.match(prompt, /For external outcomes required by your authorized work/);
-            assert.doesNotMatch(prompt, /\b(?:remove_worktree|integrate_branch|resume_work)\b/);
+            assert.doesNotMatch(
+              prompt,
+              /\b(?:remove_worktree|integrate_branch|resume_work|git_inspect|git_manage)\b/,
+            );
             if (text.includes("CORE_MANAGER_READINESS_TURN")) {
               assert.match(prompt, /CUSTOM_CORE_MANAGER_PROFILE_SMOKE/);
               assert.ok(!names.includes("delegate_agent"));
@@ -16913,7 +17092,8 @@ async function main() {
       await mkdir(join(paths.piAgent, "pi-herdsman"), { recursive: true });
       await writeFile(
         join(paths.piAgent, "pi-herdsman", "config.json"),
-        JSON.stringify({ managerMergeEnabled: "divergent" }) + "\n",
+        JSON.stringify({ managerMergeEnabled: "divergent", managerGitManagementEnabled: true }) +
+          "\n",
       );
     }
     if (scenario === "agent-crash-recovery") {

@@ -9,11 +9,13 @@ listed, inspected, and messaged by its supervisor before its first prompt.
 The status widget uses the same live roster. Disabling peer communication
 does not affect staff discovery or hierarchical messaging. Manager and Chief
 have the same direct-report observation and communication capabilities.
-Manager additionally has
+The legacy Herdr Manager additionally has
 the branch-based project operations `delegate_work`, `resume_work`,
-`stop_lead`, `remove_worktree`, and `integrate_branch`. Chief instead has
+`stop_lead`, `remove_worktree`, and `integrate_branch`, plus the repository Git
+tools `git_inspect` and `git_manage`. Chief instead has
 [repository, workspace, and Coordinator lifecycle tools](#chief-project-lifecycle),
 which grant no control over a Manager's assigned Leads or owned Agents.
+Core Manager project tools are limited to `list_staff` and fresh `delegate_work`.
 
 Managers select assigned Leads by the original assignment `branch`; ordinary
 supervised Leads and Chief's actionable direct reports use the stable `target`
@@ -31,7 +33,7 @@ acting. Forking a Pi conversation does not transfer target bindings; rediscover
 reports from the new session before acting. Do the same when identity or
 eligibility is uncertain. Presentation labels are not targets.
 
-**On this page:** [Chief project lifecycle](#chief-project-lifecycle) · [Shutdown](#hierarchical-shutdown) · [Reports and targeting](#direct-report-projection) · [List](#list_staff) · [Inspect](#inspect_staff) · [Transcript](#read_staff_transcript) · [Message](#message_staff) · [Delegate](#delegate_work) · [Resume](#resume_work) · [Stop](#stop_lead) · [Remove](#remove_worktree) · [Integrate](#integrate_branch) · [Assignment reports](#assignment-reports) · [Retirement](#assignment-retirement)
+**On this page:** [Chief project lifecycle](#chief-project-lifecycle) · [Shutdown](#hierarchical-shutdown) · [Reports and targeting](#direct-report-projection) · [List](#list_staff) · [Inspect](#inspect_staff) · [Transcript](#read_staff_transcript) · [Message](#message_staff) · [Delegate](#delegate_work) · [Resume](#resume_work) · [Stop](#stop_lead) · [Remove](#remove_worktree) · [Inspect Git](#git_inspect) · [Manage Git](#git_manage) · [Integrate](#integrate_branch) · [Assignment reports](#assignment-reports) · [Retirement](#assignment-retirement)
 
 ## Chief project lifecycle
 
@@ -530,6 +532,47 @@ false value is not proof that the assignment remains. Overall success requires
 both checkout absence and assignment retirement to be confirmed. Removal never
 deletes the Git branch or Pi conversation.
 
+## `git_inspect`
+
+Legacy Herdr Manager only. Read bounded Git evidence from the verified primary checkout.
+
+| Action    | Arguments                                                                       | Evidence                                                                                                                                    |
+| --------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`  | None                                                                            | Checkout branch and HEAD, dirtiness, upstream and ahead/behind counts when available, plus local refs, remote-tracking refs, and worktrees. |
+| `compare` | Required `base` and `head`                                                      | Resolved commit IDs, ancestry and divergence evidence, and change statistics from the merge base to `head` when available.                  |
+| `log`     | Optional `head` (default `HEAD`), `base`, and `limit` (default 20, range 1–100) | Commit IDs, dates, and subjects reachable from `head`, excluding commits reachable from `base` when supplied.                               |
+
+Remote-tracking refs are local observations, not proof of the remote's current
+state. Unavailable or truncated evidence is not proof of absence. Inspection
+does not fetch or authorize a later mutation.
+
+## `git_manage`
+
+Legacy Herdr Manager only. Both `switch` and `fetch` require the default-off, user-owned
+[Manager Git management permission](configuration.md#manager-git-management).
+
+For `{ "action": "switch", "branch": "main" }`, Herdsman runs native Git in
+the Manager’s verified primary checkout and verifies the result. Specify an
+existing local branch name. Herdsman verifies that the checkout is clean before
+switching and refuses to carry dirty edits across branches. Native Git still
+refuses if the destination branch is checked out in another worktree or the
+switch would overwrite ignored files. Herdsman does not force the switch,
+reset, stash, or stop unrelated sessions. See the [shared-checkout policy](#integrate_branch)
+below. The result reports `switched` and the requested `branch`, with
+`previous` and `current` checkout observations (branch and
+HEAD) on success. On refusal or incomplete verification it reports a reason
+and any available observations. A false `switched` value does not by itself
+prove the checkout was unchanged.
+
+For `fetch`, pass a configured remote name as `remote`, not a URL or refspec. If omitted,
+Herdsman uses the checked-out branch's configured remote or the sole configured
+remote; if neither can be selected, specify one explicitly.
+
+Fetch updates only the selected remote's branch-tracking refs and downloads
+Git objects. It does not prune refs, update tags or local branches, or change
+the checkout. Successful fetch is not proof that every retained tracking ref
+still exists on the remote.
+
 ## `integrate_branch`
 
 Manager only. Use the assignment branch to select work, then integrate the
@@ -537,12 +580,30 @@ actual named source branch at its verified checkout into the verified primary
 branch using fast-forward Git or an explicitly authorized clean divergent merge:
 
 ```json
-{ "branch": "feat/example", "expected_head": "<full commit SHA>" }
+{
+  "branch": "feat/example",
+  "expected_head": "<full source commit ID>",
+  "target_branch": "main",
+  "expected_target_head": "<full target commit ID>"
+}
 ```
 
 `expected_head` is the exact source revision the Manager accepted after
 validation; the actual source branch must still point to it and may differ from
-the assignment handle. This operation is separately controlled by the Manager
+the assignment handle. Both target fields are required: `target_branch` must
+name the branch already checked out in the verified primary checkout, and
+`expected_target_head` must match its current commit before a new merge. The
+tool does not switch branches. New integration requires clean source and
+target worktrees.
+
+Branch switches and integrations share a repository mutation lock that
+serializes these cooperating Manager operations. Other Leads or Agents being
+present or active in the primary workspace does not itself block either
+operation. The lock does not grant exclusive filesystem access or prevent
+writes from other sessions, shells, or processes. The Manager is responsible
+for coordinating with competing writers before mutating a shared checkout.
+
+This operation is separately controlled by the Manager
 local-merge policy (see
 [Configuration](configuration.md#manager-local-merge)). It does not fetch,
 push, or delete the Git branch. Clean divergent histories may create a verified
@@ -565,11 +626,13 @@ untouched. Successful integration triggers guarded cleanup of the exact
 assigned checkout, followed by assignment reconciliation; `complete` requires
 both cleanup facts. If either is incomplete, `cleanup_pending` reports the
 partial result without claiming finalization. An authorized retry with the
-same accepted SHA rechecks the exact assignment and policy and retries
-guarded cleanup. If the checkout is already absent, it is reconciled only
-after fresh Git evidence proves the accepted SHA is contained in the verified
-primary branch, plus checkout provenance and exact-assignment checks. Absence
-alone never proves integration. An already-integrated accepted SHA follows
+same accepted source commit and target branch rechecks the exact assignment
+and policy and retries guarded cleanup. Both target fields are still required.
+The checked-out target branch must match, but its tip need not equal the
+original `expected_target_head` once fresh Git evidence proves that the
+target contains the accepted source commit. If the source checkout is already
+absent, reconciliation still requires that ancestry proof, checkout provenance,
+and exact-assignment checks. Absence alone never proves integration. An already-integrated accepted SHA follows
 this existing cleanup-recovery path rather than requiring a new completion
 handoff. Other validation or Git-state uncertainty fails closed; a `blocked`
 result may require inspecting the primary checkout before retrying.

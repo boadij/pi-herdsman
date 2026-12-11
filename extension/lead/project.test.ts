@@ -43,6 +43,7 @@ const {
   writeLeadCoordinationState,
   writePeerLeadRecord,
   projectAssignmentAuthorityLockPath,
+  projectAssignmentPath,
   readCoordinatorStartAttempt,
   reportCoordinatorStartupFailure,
   readProjectAssignment,
@@ -869,6 +870,7 @@ function projectLifecycle(options: {
   let checkoutBranch = branch;
   let worktreeCreates = 0;
   let createdBase: string | undefined;
+  let primaryHead = "a".repeat(40);
   const gitCommands: string[][] = [];
   let comparisonValues = options.existingComparison;
   let lead: Record<string, unknown> | undefined;
@@ -957,7 +959,7 @@ function projectLifecycle(options: {
         }
         if (args[0] === "rev-parse" && args.includes("--verify"))
           return {
-            stdout: `${options.base?.toLowerCase()}\n`,
+            stdout: `${args.at(-1) === "HEAD^{commit}" ? primaryHead : options.base?.toLowerCase()}\n`,
             stderr: "",
             code: 0,
           };
@@ -991,6 +993,8 @@ function projectLifecycle(options: {
     HERDSMAN_BUILD,
     HERDSMAN_EXTENSION_PATH,
     supervisionRuntime: () => supervision as any,
+    projectAssignmentPath,
+    acquireProcessLock,
     readProjectAssignment: () => readProjectAssignment(supervision as any, repoKey, branch),
     listProjectAssignments: () => [],
     reconcileProjectAssignments: async () => {},
@@ -1159,7 +1163,10 @@ function projectLifecycle(options: {
       sha256: "a".repeat(64),
     }),
     persistRequiredTextFiles: () => [],
-    withProjectWorkLock: (_key: string, operation: () => unknown) => operation(),
+    withProjectWorkLock: (_key: string, operation: () => unknown) => {
+      primaryHead = "b".repeat(40);
+      return operation();
+    },
     withProjectAssignmentLock: async (_repo: string, _branch: string, operation: () => unknown) =>
       operation(),
     writeProjectAssignment: (_runtime: unknown, assignment: any, verify?: () => void) => {
@@ -1375,6 +1382,7 @@ test("fresh delegation initializes comparison metadata from an unambiguous creat
   const implicitBase = projectLifecycle({ launch });
   await assert.rejects(implicitBase.activate(), /launch observed/);
   assert.equal(implicitBase.comparisonValues, undefined);
+  assert.equal(implicitBase.createdBase, "a".repeat(40), "pin precedes branch work locking");
 
   const pinnedBase = "a".repeat(40);
   const pinnedScenarios: {
@@ -1780,7 +1788,9 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
       exec: async (command: string, args: string[]) => ({
         stdout:
           command === "git"
-            ? repoKey
+            ? args.at(-1) === "HEAD^{commit}"
+              ? "a".repeat(40)
+              : repoKey
             : JSON.stringify({
                 id: AGENT_ID,
                 result:
@@ -1816,6 +1826,8 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
     HERDSMAN_BUILD,
     HERDSMAN_EXTENSION_PATH,
     supervisionRuntime: () => ({}),
+    projectAssignmentPath: () => "test-repository-mutation",
+    acquireProcessLock: () => ({ release: () => {} }),
     readProjectAssignment: () => undefined,
     messageLimits: async () => ({
       inline: { bytes: 1000 },
@@ -1860,11 +1872,13 @@ test("new project worktree creation gets an extended Herdr timeout", async () =>
     observedCalls().map(({ args }) => args.slice(0, 2)),
     [
       ["worktree", "list"],
+      ["worktree", "list"],
       ["worktree", "create"],
     ],
   );
   assert.deepEqual(observedCalls()[0]?.options, { signal });
-  assert.deepEqual(observedCalls()[1]?.options, { signal, timeout: 180_000 });
+  assert.deepEqual(observedCalls()[1]?.options, { signal });
+  assert.deepEqual(observedCalls()[2]?.options, { signal, timeout: 180_000 });
 });
 
 test("resume revalidates checkout placement after async preparation", async (t) => {
@@ -3183,6 +3197,8 @@ test(
     let branch = "project/core-assignment";
     let expectedComparison: string | undefined;
     let failComparisonLookup = false;
+    const sampledBase = git(["rev-parse", "HEAD"]).stdout.trim();
+    let advanceHead = true;
     type Host = Parameters<typeof createLeadProjectRuntime>[0];
     const launchCoreAssignedLead: NonNullable<Host["launchCoreAssignedLead"]> = async (
       _ctx,
@@ -3197,6 +3213,10 @@ test(
       assert.ok(coordinatorAdmissionClaimIsCurrent(intent.admission, undefined, native));
       assert.equal(SessionManager.open(intent.sessionFile).getSessionId(), intent.sessionId);
       assert.equal(git(["branch", "--show-current"], intent.checkoutPath).stdout.trim(), branch);
+      if (dispatches === 0) {
+        assert.notEqual(git(["rev-parse", "HEAD"]).stdout.trim(), sampledBase);
+        assert.equal(git(["rev-parse", "HEAD"], intent.checkoutPath).stdout.trim(), sampledBase);
+      }
       const comparison = git(["config", "--local", "--get-all", `branch.${branch}.herdsman-base`]);
       assert.equal(comparison.code, expectedComparison === undefined ? 1 : 0);
       assert.equal(comparison.stdout.trim(), expectedComparison ?? "");
@@ -3215,7 +3235,26 @@ test(
           assert.equal(command, "git");
           if (failComparisonLookup && args[0] === "for-each-ref")
             return { code: 128, stdout: "", stderr: "lookup unavailable", killed: false };
-          return git(args, options.cwd);
+          const result = git(args, options.cwd);
+          if (advanceHead && args.at(-1) === "HEAD^{commit}") {
+            advanceHead = false;
+            assert.equal(
+              git([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "advanced",
+                "--allow-empty",
+              ]).code,
+              0,
+            );
+          }
+          return result;
         },
         getThinkingLevel: () => "off",
       },

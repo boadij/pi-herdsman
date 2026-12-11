@@ -991,6 +991,7 @@ test("Settings categories expose canonical rows, values and contextual help", as
       [
         ["auto-activate-manager", "Start Manager automatically", "Off · Global"],
         ["manager-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
+        ["manager-git-management", "Manage Git branches and remotes", "Off · Global"],
         ["manager-merge", "Merge accepted branches", "Repository unavailable"],
         ["removal-confirmation", "Confirm worktree removal", "Repository unavailable"],
       ],
@@ -1081,6 +1082,43 @@ test("Settings categories expose canonical rows, values and contextual help", as
   assert.deepEqual(documentedRows, displayedRows);
 });
 
+test("Manager Git management settings confirm global grants before a guarded write", async () => {
+  for (const [confirmed, aborted, writes] of [
+    [false, false, 0],
+    [true, true, 0],
+    [true, false, 1],
+  ] as const) {
+    const answers = ["global", "on"];
+    const updates: unknown[][] = [];
+    const controller = new AbortController();
+    const runtime = createLeadCommandRuntime({
+      readConfig: () => DEFAULT_CONFIG,
+      getRemovalPreauthorization: async () => {
+        throw new Error("No repository");
+      },
+      selectMenu: async () => answers.shift(),
+      updateConfig: (...args: unknown[]) => updates.push(args),
+    } as any);
+    let confirmations = 0;
+    await runtime.openManagerGitManagementSetting({
+      hasUI: true,
+      signal: controller.signal,
+      ui: {
+        confirm: async (title: string, message: string) => {
+          confirmations++;
+          assert.match(title, /Git management globally/);
+          assert.match(message, /configured remotes/);
+          if (aborted) controller.abort();
+          return confirmed;
+        },
+        notify: assert.fail,
+      },
+    } as any);
+    assert.equal(confirmations, 1);
+    assert.deepEqual(updates, writes ? [["managerGitManagementEnabled", true, false]] : []);
+  }
+});
+
 test("Settings identifies trusted project and verified repository sources", async () => {
   for (const [readFails, overrideMerge, project, merge] of [
     [false, true, "Off · Project", "Conflict-free · Repository"],
@@ -1092,6 +1130,7 @@ test("Settings identifies trusted project and verified repository sources", asyn
         autoActivateManager: true,
         managerMergeEnabled: true,
         managerMergeOverrides: overrideMerge ? { "/repo": "divergent" } : {},
+        managerGitManagementOverrides: overrideMerge ? { "/repo": true } : {},
       }),
       readProjectOverrides: () => {
         if (readFails) throw new Error("Unavailable");
@@ -1104,7 +1143,13 @@ test("Settings identifies trusted project and verified repository sources", asyn
       selectMenu: async (_ctx: unknown, _title: string, items: any[]) => {
         assert.deepEqual(
           items.map(({ description }) => description),
-          [project, "Required", merge, "Skipped · Repository"],
+          [
+            project,
+            "Required",
+            overrideMerge ? "On · Repository" : "Off · Global",
+            merge,
+            "Skipped · Repository",
+          ],
         );
       },
     } as any);

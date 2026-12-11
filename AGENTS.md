@@ -142,8 +142,9 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/lead-runtime.ts`: Shared legacy and Core Lead initialization, profile, and lifecycle; role composition, project integration wiring, and legacy supervisory activation and restoration.
 - `extension/lead/commands.ts`: Lead command menus, settings UI, and command dispatch.
 - `extension/lead/shutdown.ts`: Verified role-relative hierarchy shutdown, admission exclusion, child-first traversal, and settlement reporting.
+- `extension/git.ts`: Bounded Manager Git command runner.
 - `extension/git-worktree.ts`: Bounded native Git worktree inventory observation, NUL-framed parsing, and caller-directed linked-worktree provisioning with exact checkout verification.
-- `extension/lead/project.ts`: Managed project work operations, exact child-first Coordinator stop, and Git worktree inspection.
+- `extension/lead/project.ts`: Managed project work operations, explicit-target integration and guarded finalization, exact child-first Coordinator stop, and Git worktree inspection.
 - `extension/lead/coordination.ts`: Lead coordination, peer messaging, and session discovery.
 - `extension/agent-definitions.ts`: Category-aware definition discovery, layering, validation, edit targets, and launch arguments.
 - `extension/definition-identity.ts`: Pure definition-name and reserved-category validation shared with standalone peer supervision.
@@ -159,7 +160,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/native/herdr-core-observer/`: Rust helper with macOS and Linux implementations for process identity and socket peer verification, plus shared clean Pi exec and same-connection RPC relay.
 - `scripts/build.mjs`: Portable package build and private immutable Core development builds that bundle the platform-native observer.
 - `.github/workflows/npm-prepare.yml`, `scripts/package-observers.mjs`, and `scripts/package-audit.mjs`: Shared npm preparation, native observer provenance and assembly, and portable/native package audits.
-- `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
+- `extension/manager-git.ts`: Manager Git bootstrap, checkout verification, inspection, and constrained fetch.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.
 - `extension/mailbox.ts`: Durable mailbox protocol and record persistence.
