@@ -719,6 +719,11 @@ async function readRemoteTrackingMappings(
     !configured.includes(remote)
   )
     throw new Error(action + " requires a valid configured Git remote name");
+  const groups = gitNulRecords(
+    (await git(["config", "--null", "--name-only", "--get-regexp", "^remotes\\."], [0, 1])).stdout,
+  );
+  if (groups.some((group) => group.toLowerCase() === "remotes." + remote.toLowerCase()))
+    throw new Error("Configured Git remote name overlaps a remote group");
   const prefix = "refs/remotes/" + remote + "/";
   const key = "remote." + remote + ".";
   if ((await git(["check-ref-format", prefix + "branch"], [0, 1])).code !== 0)
@@ -1100,14 +1105,14 @@ export async function pushManagerGit(
       const fields = line.split("\t");
       return fields[1] === head + ":" + localRef;
     });
-    const flag = receipt.length === 1 ? receipt[0]!.split("\t")[0] : undefined;
+    const [flag, , summary] = receipt.length === 1 ? receipt[0]!.split("\t") : [];
     if (pushed.code === 0 && (flag === "*" || flag === " " || flag === "="))
       return {
         ...result,
         pushed: true as const,
         status: flag === "=" ? "up_to_date" : "published",
       };
-    if (flag === "!")
+    if (flag === "!" && /^\[(?:remote )?rejected\](?: |$)/u.test(summary ?? ""))
       return {
         ...result,
         pushed: false as const,

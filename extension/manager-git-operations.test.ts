@@ -528,6 +528,10 @@ test("push publishes the exact current branch without force, tags or implicit ex
   assert.equal(refused.pushed, false);
   assert.equal(refused.status, "rejected");
   assert.equal(git(remote, "rev-parse", "refs/heads/main"), next);
+  git(cwd, "config", "remote.origin.url", join(root, "unreachable.git"));
+  const unavailable = await push(initial);
+  assert.equal(unavailable.pushed, false);
+  assert.equal(unavailable.status, "unknown");
 });
 
 test("push refuses tracking ref aliases, foreign mappings and multiple push destinations", async (t) => {
@@ -546,6 +550,9 @@ test("push refuses tracking ref aliases, foreign mappings and multiple push dest
   git(cwd, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/victim");
   await assert.rejects(push(), /symbolic ref/);
   git(cwd, "symbolic-ref", "--delete", "refs/remotes/origin/main");
+  git(cwd, "config", "remotes.origin", "origin second");
+  await assert.rejects(push(), /remote group/);
+  git(cwd, "config", "--unset", "remotes.origin");
   git(cwd, "config", "--add", "remote.origin.pushurl", remote);
   git(cwd, "config", "--add", "remote.origin.pushurl", join(root, "second.git"));
   await assert.rejects(push(), /exactly one configured push URL/);
