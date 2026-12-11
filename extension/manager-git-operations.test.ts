@@ -13,7 +13,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
-import { fetchManagerGit, inspectManagerGit, switchManagerGit } from "./manager-git.ts";
+import {
+  branchManagerGit,
+  fetchManagerGit,
+  inspectManagerGit,
+  mergeManagerGit,
+  pushManagerGit,
+  switchManagerGit,
+} from "./manager-git.ts";
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
@@ -61,6 +68,7 @@ test("status observes checkout, local and remote refs, and linked worktrees with
   assert.equal(result.local_refs.items.length, 100);
   assert.equal(result.local_refs.truncated, true);
   assert.equal(result.remote_refs.items[0]?.ref, "refs/remotes/origin/main");
+  assert.deepEqual(result.remotes, { available: true, items: ["origin"], truncated: false });
   assert.deepEqual(
     result.worktrees.items.map((item) => item.branch),
     ["main", "linked"],
@@ -434,4 +442,120 @@ test("fetch refuses ambiguous remotes, foreign destinations and exact symbolic d
   const result = await fetch();
   assert.equal(result.refreshed, false);
   assert.doesNotMatch(JSON.stringify(result), /missing-private-url/);
+});
+
+test("branch creates a ref at the requested commit without switching or replacing a branch", async (t) => {
+  const { cwd, initial } = fixture(t);
+  git(cwd, "commit", "-qm", "later", "--allow-empty");
+  const head = git(cwd, "rev-parse", "HEAD");
+  writeFileSync(join(cwd, "keep"), "local edit");
+  const create = (branch: string, start_point?: string) =>
+    branchManagerGit(cwd, { action: "branch", branch, start_point });
+  assert.equal((await create("topic", initial)).created, true);
+  assert.equal(git(cwd, "rev-parse", "topic"), initial);
+  assert.equal((await create("topic", head)).created, false);
+  assert.equal(git(cwd, "rev-parse", "topic"), initial);
+  assert.equal((await create("another")).created, true);
+  assert.equal(git(cwd, "rev-parse", "another"), head);
+  await assert.rejects(create("--force"), /valid new local branch/);
+  assert.equal(git(cwd, "branch", "--show-current"), "main");
+  assert.equal(git(cwd, "rev-parse", "HEAD"), head);
+  assert.equal(readFileSync(join(cwd, "keep"), "utf8"), "local edit");
+});
+
+test("merge fast-forwards only the current branch from its remote-tracking counterpart", async (t) => {
+  const { cwd, root, initial } = fixture(t);
+  const remote = join(root, "remote.git");
+  git(root, "clone", "-q", "--bare", cwd, remote);
+  git(cwd, "remote", "add", "origin", remote);
+  git(cwd, "switch", "-qc", "source");
+  git(cwd, "commit", "-qm", "upstream tip", "--allow-empty");
+  const tip = git(cwd, "rev-parse", "HEAD");
+  git(cwd, "push", "-q", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/other");
+  git(cwd, "switch", "-q", "main");
+  const merge = (commit: string) => mergeManagerGit(cwd, { action: "merge", commit });
+  await assert.rejects(merge("source"), /remote-tracking/);
+  await assert.rejects(merge("origin/other"), /remote-tracking/);
+  const dirtyFile = join(cwd, "keep");
+  writeFileSync(dirtyFile, "local");
+  await assert.rejects(merge("origin/main"), /clean checkout/);
+  assert.equal(git(cwd, "rev-parse", "HEAD"), initial);
+  assert.equal(readFileSync(dirtyFile, "utf8"), "local");
+  rmSync(dirtyFile);
+  git(cwd, "config", "branch.main.mergeOptions", "--no-ff");
+  assert.equal((await merge("origin/main")).merged, true);
+  assert.equal(git(cwd, "rev-parse", "HEAD"), tip);
+  git(cwd, "commit", "-qm", "local commit", "--allow-empty");
+  const localTip = git(cwd, "rev-parse", "HEAD");
+  assert.equal((await merge("origin/main")).merged, true);
+  assert.equal(git(cwd, "rev-parse", "HEAD"), localTip);
+  git(cwd, "switch", "-q", "source");
+  git(cwd, "commit", "-qm", "divergent remote commit", "--allow-empty");
+  git(cwd, "push", "-q", "origin", "HEAD:refs/heads/main");
+  git(cwd, "switch", "-q", "main");
+  const refused = await merge("origin/main");
+  assert.ok(!refused.merged);
+  assert.match(refused.reason, /diverged/);
+  assert.equal(git(cwd, "rev-parse", "HEAD"), localTip);
+});
+
+test("push publishes the exact current branch without force, tags or implicit extra branches", async (t) => {
+  const { cwd, root, initial } = fixture(t);
+  const remote = join(root, "remote.git");
+  git(root, "init", "-q", "--bare", remote);
+  git(cwd, "remote", "add", "origin", remote);
+  git(cwd, "branch", "not-published");
+  git(cwd, "tag", "-a", "v1", "-m", "annotated tag");
+  git(cwd, "config", "push.followTags", "true");
+  git(cwd, "config", "remote.origin.mirror", "true");
+  git(cwd, "config", "remote.origin.push", "+refs/heads/*:refs/heads/*");
+  const push = (expected_head: string, branch = "main") =>
+    pushManagerGit(cwd, { action: "push", remote: "origin", branch, expected_head });
+  await assert.rejects(push(initial, "not-published"), /checked-out branch/);
+  assert.equal((await push(initial)).pushed, true);
+  assert.equal((await push(initial)).status, "up_to_date");
+  git(cwd, "commit", "-qm", "next", "--allow-empty");
+  const next = git(cwd, "rev-parse", "HEAD");
+  await assert.rejects(push(initial), /expected tip/);
+  writeFileSync(join(cwd, "keep"), "uncommitted");
+  assert.equal((await push(next)).pushed, true);
+  assert.equal(readFileSync(join(cwd, "keep"), "utf8"), "uncommitted");
+  assert.equal(git(remote, "rev-parse", "refs/heads/main"), next);
+  assert.equal(git(remote, "for-each-ref", "--format=%(refname)"), "refs/heads/main");
+  assert.equal(git(cwd, "rev-parse", "refs/remotes/origin/main"), next);
+  git(cwd, "reset", "--hard", initial);
+  const refused = await push(initial);
+  assert.equal(refused.pushed, false);
+  assert.equal(refused.status, "rejected");
+  assert.equal(git(remote, "rev-parse", "refs/heads/main"), next);
+  git(cwd, "config", "remote.origin.url", join(root, "unreachable.git"));
+  const unavailable = await push(initial);
+  assert.equal(unavailable.pushed, false);
+  assert.equal(unavailable.status, "unknown");
+});
+
+test("push refuses tracking ref aliases, foreign mappings and multiple push destinations", async (t) => {
+  const { cwd, root, initial } = fixture(t);
+  const remote = join(root, "remote.git");
+  git(root, "clone", "-q", "--bare", cwd, remote);
+  git(cwd, "remote", "add", "origin", remote);
+  git(cwd, "branch", "victim");
+  git(cwd, "commit", "-qm", "next", "--allow-empty");
+  const head = git(cwd, "rev-parse", "HEAD");
+  const push = () =>
+    pushManagerGit(cwd, { action: "push", remote: "origin", branch: "main", expected_head: head });
+  git(cwd, "config", "remote.origin.fetch", "+refs/heads/main:refs/heads/victim");
+  await assert.rejects(push(), /confined/);
+  git(cwd, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  git(cwd, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/victim");
+  await assert.rejects(push(), /symbolic ref/);
+  git(cwd, "symbolic-ref", "--delete", "refs/remotes/origin/main");
+  git(cwd, "config", "remotes.origin", "origin second");
+  await assert.rejects(push(), /remote group/);
+  git(cwd, "config", "--unset", "remotes.origin");
+  git(cwd, "config", "--add", "remote.origin.pushurl", remote);
+  git(cwd, "config", "--add", "remote.origin.pushurl", join(root, "second.git"));
+  await assert.rejects(push(), /exactly one configured push URL/);
+  assert.equal(git(cwd, "rev-parse", "victim"), initial);
+  assert.equal(git(remote, "rev-parse", "refs/heads/main"), initial);
 });

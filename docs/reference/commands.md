@@ -85,6 +85,7 @@ Neither menu depends on live Agent discovery or definition resolution to render.
 | `Manager`            | `Start Manager automatically`                |
 | `Manager`            | `Confirm Git initialization`                 |
 | `Manager`            | `Manage Git branches and remotes`            |
+| `Manager`            | `Push Git branches`                          |
 | `Manager`            | `Merge accepted branches`                    |
 | `Manager`            | `Confirm worktree removal`                   |
 | `Chief`              | `Projects directory`                         |
@@ -143,7 +144,8 @@ persisted execution choice; changing it does not change the current session.
 choices within each setting. Project inheritance removes the stored property in
 `.pi/settings.json`; invalid or untrusted project settings do not prevent global
 controls from being used. [`Manage Git branches and remotes`](configuration.md#manager-git-management)
-and `Merge accepted branches` each offer global and verified repository choices. Repository permissions are stored
+and `Merge accepted branches` each offer global and verified repository choices.
+[`Push Git branches`](configuration.md#manager-git-push) requires a verified repository and separate approval. Repository permissions are stored
 in user-level Herdsman authorization, not project settings. They can be managed
 without an active Manager when the repository identity is verified; granting
 permission requires interactive confirmation.

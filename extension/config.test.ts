@@ -82,6 +82,8 @@ const {
   setManagerMergeOverride,
   effectiveManagerGitManagement,
   setManagerGitManagementOverride,
+  isManagerGitPushPreapproved,
+  setManagerGitPushPreapproved,
   readEffectiveConfig,
   readProjectOverrides,
   updateConfig,
@@ -368,6 +370,29 @@ test("Manager Git management defaults off and follows only its user-owned permis
   );
 });
 
+test("expanded Git management and publication require separate explicit grants", () => {
+  const repo = "/repo-a";
+  updateConfig("managerGitManagementEnabled", true);
+  assert.equal(effectiveManagerGitManagement(readConfig(), repo), true);
+  assert.equal(isManagerGitPushPreapproved(repo), false);
+  setManagerGitManagementOverride(repo, "full", { global: true, override: undefined });
+  assert.equal(effectiveManagerGitManagement(readConfig(), repo), "full");
+  assert.equal(effectiveManagerGitManagement(readConfig(), "/repo-b"), true);
+  assert.equal(isManagerGitPushPreapproved(repo), false);
+  setManagerGitPushPreapproved(repo, true, false);
+  assert.equal(isManagerGitPushPreapproved(repo), true);
+  assert.equal(isManagerGitPushPreapproved("/repo-b"), false);
+  assert.throws(() => setManagerGitPushPreapproved(repo, false, false), /permission changed/);
+  setManagerGitPushPreapproved(repo, false, true);
+  assert.equal(isManagerGitPushPreapproved(repo), false);
+  assert.throws(
+    () => updateConfig("managerGitPushPreapprovedRepos", [repo, repo]),
+    /managerGitPushPreapprovedRepos/,
+  );
+  updateConfig("managerGitManagementEnabled", "full", true);
+  assert.throws(() => updateConfig("managerGitManagementEnabled", false, true), /policy changed/);
+});
+
 test("merge policy writes reject stale snapshots under the config lock", () => {
   updateConfig("managerMergeEnabled", true);
   const snapshot = readConfig();
@@ -566,6 +591,8 @@ test("trusted project preferences override only the two supported global values"
       '{"piHerdsman":{"chiefGitBootstrapWithoutConfirmation":true}}',
       '{"piHerdsman":{"managerGitManagementEnabled":true}}',
       '{"piHerdsman":{"managerGitManagementOverrides":{"/repo-a":true}}}',
+      '{"piHerdsman":{"managerGitManagementEnabled":"full"}}',
+      '{"piHerdsman":{"managerGitPushPreapprovedRepos":["/repo-a"]}}',
       "{",
     ]) {
       realFs.writeFileSync(`${cwd}/.pi/settings.json`, content);

@@ -975,6 +975,7 @@ test("Settings categories expose canonical rows, values and contextual help", as
         ["auto-activate-manager", "Start Manager automatically", "Off · Global"],
         ["manager-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
         ["manager-git-management", "Manage Git branches and remotes", "Off · Global"],
+        ["manager-git-push", "Push Git branches", "Repository unavailable"],
         ["manager-merge", "Merge accepted branches", "Repository unavailable"],
         ["removal-confirmation", "Confirm worktree removal", "Repository unavailable"],
       ],
@@ -1102,6 +1103,77 @@ test("Manager Git management settings confirm global grants before a guarded wri
   }
 });
 
+test("expanded local Git permission requires new confirmation", async () => {
+  for (const confirmed of [false, true]) {
+    const answers = ["global", "full"];
+    const updates: unknown[][] = [];
+    const runtime = createLeadCommandRuntime({
+      readConfig: () => ({ ...DEFAULT_CONFIG, managerGitManagementEnabled: true }),
+      getRemovalPreauthorization: async () => {
+        throw new Error("No repository");
+      },
+      selectMenu: async () => answers.shift(),
+      updateConfig: (...args: unknown[]) => updates.push(args),
+    } as any);
+    let confirmations = 0;
+    await runtime.openManagerGitManagementSetting({
+      hasUI: true,
+      ui: {
+        confirm: async (_title: string, message: string) => {
+          confirmations++;
+          assert.match(message, /fast-forward/);
+          assert.match(message, /Push permission is separate/);
+          return confirmed;
+        },
+        notify: assert.fail,
+      },
+    } as any);
+    assert.equal(confirmations, 1);
+    assert.deepEqual(updates, confirmed ? [["managerGitManagementEnabled", "full", true]] : []);
+  }
+});
+
+test("repository Git push requires explicit confirmation and a verified repository", async (t) => {
+  const profile = mkdtempSync(join(tmpdir(), "herdsman-push-setting-"));
+  const previousProfile = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = profile;
+  t.after(() => {
+    if (previousProfile === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousProfile;
+    rmSync(profile, { recursive: true, force: true });
+  });
+  const repoKey = "/repo";
+  const identity = { repoKey };
+  let choice = "on";
+  let confirmed = false;
+  let revalidated = 0;
+  const runtime = createLeadCommandRuntime({
+    readConfig,
+    getRemovalPreauthorization: async () => ({ repoKey, identity }),
+    selectMenu: async () => choice,
+    revalidateRepositorySettings: async (_ctx: unknown, observed: unknown) => {
+      assert.equal(observed, identity);
+      revalidated++;
+    },
+  } as any);
+  const ctx = {
+    hasUI: true,
+    ui: {
+      confirm: async () => confirmed,
+      notify: assert.fail,
+    },
+  } as any;
+  await runtime.openManagerGitPushSetting(ctx);
+  assert.deepEqual(readConfig().managerGitPushPreapprovedRepos, []);
+  confirmed = true;
+  await runtime.openManagerGitPushSetting(ctx);
+  assert.deepEqual(readConfig().managerGitPushPreapprovedRepos, [repoKey]);
+  choice = "off";
+  await runtime.openManagerGitPushSetting(ctx);
+  assert.deepEqual(readConfig().managerGitPushPreapprovedRepos, []);
+  assert.equal(revalidated, 2);
+});
+
 test("Settings identifies trusted project and verified repository sources", async () => {
   for (const [readFails, overrideMerge, project, merge] of [
     [false, true, "Off · Project", "Conflict-free · Repository"],
@@ -1129,7 +1201,8 @@ test("Settings identifies trusted project and verified repository sources", asyn
           [
             project,
             "Required",
-            overrideMerge ? "On · Repository" : "Off · Global",
+            overrideMerge ? "Switch/fetch · Repository" : "Off · Global",
+            "Off · Repository",
             merge,
             "Skipped · Repository",
           ],
