@@ -1133,6 +1133,47 @@ test("expanded local Git permission requires new confirmation", async () => {
   }
 });
 
+test("repository Git push requires explicit confirmation and a verified repository", async (t) => {
+  const profile = mkdtempSync(join(tmpdir(), "herdsman-push-setting-"));
+  const previousProfile = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = profile;
+  t.after(() => {
+    if (previousProfile === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousProfile;
+    rmSync(profile, { recursive: true, force: true });
+  });
+  const repoKey = "/repo";
+  const identity = { repoKey };
+  let choice = "on";
+  let confirmed = false;
+  let revalidated = 0;
+  const runtime = createLeadCommandRuntime({
+    readConfig,
+    getRemovalPreauthorization: async () => ({ repoKey, identity }),
+    selectMenu: async () => choice,
+    revalidateRepositorySettings: async (_ctx: unknown, observed: unknown) => {
+      assert.equal(observed, identity);
+      revalidated++;
+    },
+  } as any);
+  const ctx = {
+    hasUI: true,
+    ui: {
+      confirm: async () => confirmed,
+      notify: assert.fail,
+    },
+  } as any;
+  await runtime.openManagerGitPushSetting(ctx);
+  assert.deepEqual(readConfig().managerGitPushPreapprovedRepos, []);
+  confirmed = true;
+  await runtime.openManagerGitPushSetting(ctx);
+  assert.deepEqual(readConfig().managerGitPushPreapprovedRepos, [repoKey]);
+  choice = "off";
+  await runtime.openManagerGitPushSetting(ctx);
+  assert.deepEqual(readConfig().managerGitPushPreapprovedRepos, []);
+  assert.equal(revalidated, 2);
+});
+
 test("Settings identifies trusted project and verified repository sources", async () => {
   for (const [readFails, overrideMerge, project, merge] of [
     [false, true, "Off · Project", "Conflict-free · Repository"],

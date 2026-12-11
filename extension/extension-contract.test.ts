@@ -6613,7 +6613,13 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
       [
         manageGit,
         { action: "push", remote: "origin", branch: "main", expected_head: "1".repeat(40) },
-        { action: "push", remote: "origin", branch: "main", expected_head: "1".repeat(40), force: true },
+        {
+          action: "push",
+          remote: "origin",
+          branch: "main",
+          expected_head: "1".repeat(40),
+          force: true,
+        },
       ],
     ] as const) {
       assertPortableToolSchema(tool);
@@ -6764,11 +6770,23 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     try {
       updateConfig("managerGitManagementEnabled", true);
       await assert.rejects(
-        manageGit.execute("limited", { action: "branch", branch: "-invalid" }, undefined, undefined, context),
+        manageGit.execute(
+          "limited",
+          { action: "branch", branch: "-invalid" },
+          undefined,
+          undefined,
+          context,
+        ),
         /require full local Git management/,
       );
       await assert.rejects(
-        manageGit.execute("limited", { action: "merge", commit: "origin/main" }, undefined, undefined, context),
+        manageGit.execute(
+          "limited",
+          { action: "merge", commit: "origin/main" },
+          undefined,
+          undefined,
+          context,
+        ),
         /require full local Git management/,
       );
       updateConfig("managerGitManagementEnabled", "full");
@@ -6830,7 +6848,10 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     } finally {
       onWorkspaceGet = undefined;
       updateConfig("managerGitManagementEnabled", previousPermission || undefined);
-      updateConfig("managerGitPushPreapprovedRepos", previousPush.length ? previousPush : undefined);
+      updateConfig(
+        "managerGitPushPreapprovedRepos",
+        previousPush.length ? previousPush : undefined,
+      );
     }
     managerGitDir = realFs.realpathSync(tmpdir());
     try {

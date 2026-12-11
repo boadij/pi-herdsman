@@ -529,11 +529,11 @@ deletes the Git branch or Pi conversation.
 
 Manager only. Read bounded Git evidence from the verified primary checkout.
 
-| Action    | Arguments                                                                       | Evidence                                                                                                                                    |
-| --------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Action    | Arguments                                                                       | Evidence                                                                                                                                                             |
+| --------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `status`  | None                                                                            | Checkout branch and HEAD, dirtiness, upstream and ahead/behind counts when available, plus local refs, remote-tracking refs, configured remote names, and worktrees. |
-| `compare` | Required `base` and `head`                                                      | Resolved commit IDs, ancestry and divergence evidence, and change statistics from the merge base to `head` when available.                  |
-| `log`     | Optional `head` (default `HEAD`), `base`, and `limit` (default 20, range 1–100) | Commit IDs, dates, and subjects reachable from `head`, excluding commits reachable from `base` when supplied.                               |
+| `compare` | Required `base` and `head`                                                      | Resolved commit IDs, ancestry and divergence evidence, and change statistics from the merge base to `head` when available.                                           |
+| `log`     | Optional `head` (default `HEAD`), `base`, and `limit` (default 20, range 1–100) | Commit IDs, dates, and subjects reachable from `head`, excluding commits reachable from `base` when supplied.                                                        |
 
 Remote-tracking refs are local observations, not proof of the remote's current
 state. Unavailable or truncated evidence is not proof of absence. Inspection
@@ -546,13 +546,13 @@ Manager only. `switch` and `fetch` require the default-off, user-owned
 `branch` and `merge` require its full local management level; `push` requires
 [separate repository publication permission](configuration.md#manager-git-push).
 
-| Action | Arguments | Native behavior |
-| --- | --- | --- |
-| `branch` | `branch`, optional `start_point` (default `HEAD`) | Create a local branch at a resolved commit without switching or replacing an existing branch. |
-| `switch` | `branch` | Switch to an existing local branch in the clean primary checkout. |
-| `fetch` | Optional configured `remote` | Refresh constrained remote-tracking refs. |
-| `merge` | `commit` | Fast-forward only from the current branch's remote-tracking counterpart. |
-| `push` | `remote`, `branch`, `expected_head` (full commit ID) | Publish the current branch's exact committed tip to the same branch name on the configured remote, without force. |
+| Action   | Arguments                                            | Native behavior                                                                                                   |
+| -------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `branch` | `branch`, optional `start_point` (default `HEAD`)    | Create a local branch at a resolved commit without switching or replacing an existing branch.                     |
+| `switch` | `branch`                                             | Switch to an existing local branch in the clean primary checkout.                                                 |
+| `fetch`  | Optional configured `remote`                         | Refresh constrained remote-tracking refs.                                                                         |
+| `merge`  | `commit`                                             | Fast-forward only from the current branch's remote-tracking counterpart.                                          |
+| `push`   | `remote`, `branch`, `expected_head` (full commit ID) | Publish the current branch's exact committed tip to the same branch name on the configured remote, without force. |
 
 For `{ "action": "switch", "branch": "main" }`, Herdsman runs native Git in
 the Manager’s verified primary checkout and verifies the result. Specify an

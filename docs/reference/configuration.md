@@ -127,9 +127,9 @@ An absent file means these defaults:
 | `inlineAttachmentLimitBytes`             | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `mailboxPayloadLimitBytes`               | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `worktreeRemovalPreapprovedRepos`        |               `[]` | exact verified repository identities explicitly opted in by an active Manager |
-| `managerGitManagementEnabled`            |            `false` | `false`, `true` (switch/fetch), or `"full"` (also branch/merge) |
-| `managerGitManagementOverrides`          |               `{}` | map of verified repository identities to the same Git management settings |
-| `managerGitPushPreapprovedRepos`         |               `[]` | exact verified repository identities approved for Git push |
+| `managerGitManagementEnabled`            |            `false` | `false`, `true` (switch/fetch), or `"full"` (also branch/merge)               |
+| `managerGitManagementOverrides`          |               `{}` | map of verified repository identities to the same Git management settings     |
+| `managerGitPushPreapprovedRepos`         |               `[]` | exact verified repository identities approved for Git push                    |
 | `managerMergeEnabled`                    |            `false` | `false`, `true` (fast-forward only), or `"divergent"`                         |
 | `managerMergeOverrides`                  |               `{}` | map of verified repository identities to the same three policy values         |
 

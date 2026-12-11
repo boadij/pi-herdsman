@@ -85,7 +85,7 @@ Neither menu depends on live Agent discovery or definition resolution to render.
 | `Manager`            | `Start Manager automatically`                |
 | `Manager`            | `Confirm Git initialization`                 |
 | `Manager`            | `Manage Git branches and remotes`            |
-| `Manager`            | `Push Git branches`                         |
+| `Manager`            | `Push Git branches`                          |
 | `Manager`            | `Merge accepted branches`                    |
 | `Manager`            | `Confirm worktree removal`                   |
 | `Chief`              | `Projects directory`                         |

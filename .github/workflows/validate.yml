@@ -71,13 +71,6 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - run: npm run format:check
-      - name: Print formatter patch for draft validation
-        if: failure()
-        run: |
-          npm run format
-          echo 'BEGIN_DRAFT_FORMATTER_PATCH'
-          git diff --no-color --no-ext-diff -- docs/reference/commands.md docs/reference/configuration.md docs/reference/staff.md extension/config.ts extension/extension-contract.test.ts extension/index.ts extension/lead/commands.ts extension/manager-git.ts
-          echo 'END_DRAFT_FORMATTER_PATCH'
 
   validate:
     name: validate (${{ matrix.os }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})

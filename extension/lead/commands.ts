@@ -2008,7 +2008,13 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           : undefined;
         const previous = repository ? override : global;
         const current =
-          previous === undefined ? "inherit" : previous === "full" ? "full" : previous ? "on" : "off";
+          previous === undefined
+            ? "inherit"
+            : previous === "full"
+              ? "full"
+              : previous
+                ? "on"
+                : "off";
         const choice = await host.selectMenu(
           ctx,
           repository
@@ -2041,7 +2047,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             !(repository && choice === "inherit"))
         )
           return;
-        const enabled = choice === "inherit" ? undefined : choice === "full" ? "full" : choice === "on";
+        const enabled =
+          choice === "inherit" ? undefined : choice === "full" ? "full" : choice === "on";
         if (
           (enabled === true ||
             enabled === "full" ||
@@ -2071,7 +2078,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     async openManagerGitPushSetting(ctx: ExtensionCommandContext): Promise<void> {
       try {
         const repository = await host.getRemovalPreauthorization(ctx);
-        const enabled = host.readConfig().managerGitPushPreapprovedRepos.includes(repository.repoKey);
+        const enabled = host
+          .readConfig()
+          .managerGitPushPreapprovedRepos.includes(repository.repoKey);
         const choice = await host.selectMenu(
           ctx,
           "Repository · Push Git branches",

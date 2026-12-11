@@ -192,9 +192,7 @@ function validRepositoryOverrides<T>(
 
 function validGitPushRepos(value: unknown): value is string[] {
   return (
-    Array.isArray(value) &&
-    value.every(validRepoIdentity) &&
-    new Set(value).size === value.length
+    Array.isArray(value) && value.every(validRepoIdentity) && new Set(value).size === value.length
   );
 }
 
@@ -294,7 +292,12 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
     result.managerGitPushPreapprovedRepos = record.managerGitPushPreapprovedRepos;
   }
   if ("managerGitManagementOverrides" in record) {
-    if (!validRepositoryOverrides(record.managerGitManagementOverrides, validManagerGitManagementSetting))
+    if (
+      !validRepositoryOverrides(
+        record.managerGitManagementOverrides,
+        validManagerGitManagementSetting,
+      )
+    )
       throw new Error("Invalid Pi Herdsman config field managerGitManagementOverrides");
     result.managerGitManagementOverrides = record.managerGitManagementOverrides;
   }
@@ -454,7 +457,9 @@ export function setManagerMergeOverride(
 }
 
 export function isManagerGitPushPreapproved(repoKey: string): boolean {
-  return validRepoIdentity(repoKey) && readConfig().managerGitPushPreapprovedRepos.includes(repoKey);
+  return (
+    validRepoIdentity(repoKey) && readConfig().managerGitPushPreapprovedRepos.includes(repoKey)
+  );
 }
 
 export function setManagerGitPushPreapproved(repoKey: string, enabled: boolean, expected: boolean) {

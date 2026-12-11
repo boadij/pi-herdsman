@@ -248,7 +248,9 @@ async function readCheckoutStatus(git: ManagerGitRunner, mode: "inspect" | "muta
     "status",
     "--porcelain=v2",
     "--branch",
-    ...(mode === "mutation" ? ["--no-ahead-behind", "--ignore-submodules=none"] : ["--ahead-behind"]),
+    ...(mode === "mutation"
+      ? ["--no-ahead-behind", "--ignore-submodules=none"]
+      : ["--ahead-behind"]),
     "-z",
     "--untracked-files=normal",
   ]);
@@ -904,9 +906,11 @@ export async function mergeManagerGit(
   const previous = await readCheckoutStatus(git, "mutation");
   const result = { action: "merge" as const, previous };
   const branch = previous.branch;
-  if (!branch || !previous.head) throw new Error("Merge requires a named local branch with a commit");
+  if (!branch || !previous.head)
+    throw new Error("Merge requires a named local branch with a commit");
   const operation = await checkUnfinishedGitState(identity.gitDir);
-  if (operation) throw new Error("Finish or abort the in-progress Git " + operation + " before merging");
+  if (operation)
+    throw new Error("Finish or abort the in-progress Git " + operation + " before merging");
   if (previous.dirty) throw new Error("Merging requires a clean checkout");
   const local = await readDirectRef(git, "refs/heads/" + branch);
   if (local.sha !== previous.head) throw new Error("Current branch changed before merge");
@@ -925,7 +929,9 @@ export async function mergeManagerGit(
       ? remoteRef !== local.upstream
       : !configured.some((remote) => remoteRef === "refs/remotes/" + remote + "/" + branch))
   )
-    throw new Error("Merge requires the current branch's remote-tracking upstream or same-named counterpart");
+    throw new Error(
+      "Merge requires the current branch's remote-tracking upstream or same-named counterpart",
+    );
   if ((await readDirectRef(git, remoteRef)).sha !== sha)
     throw new Error("Remote-tracking revision could not be verified");
   const alreadyContained =
@@ -934,7 +940,11 @@ export async function mergeManagerGit(
     !alreadyContained &&
     (await git(["merge-base", "--is-ancestor", previous.head, sha], [0, 1])).code !== 0
   )
-    return { ...result, merged: false as const, reason: "Histories diverged; fast-forward refused" };
+    return {
+      ...result,
+      merged: false as const,
+      reason: "Histories diverged; fast-forward refused",
+    };
   const beforeMerge = await readCheckoutStatus(git, "mutation");
   if (
     (await readPrimaryIdentity(git, checkoutPath)).key !== identity.key ||
@@ -1041,7 +1051,10 @@ export async function pushManagerGit(
         localRef.length < prefix.length + suffix.length
       )
         continue;
-      tracking = destination!.replace("*", localRef.slice(prefix.length, localRef.length - suffix.length));
+      tracking = destination!.replace(
+        "*",
+        localRef.slice(prefix.length, localRef.length - suffix.length),
+      );
     }
     if ((await git(["symbolic-ref", "--quiet", "--no-recurse", tracking], [0, 1])).code === 0)
       throw new Error("Push tracking destination is a symbolic ref");
@@ -1089,7 +1102,11 @@ export async function pushManagerGit(
     });
     const flag = receipt.length === 1 ? receipt[0]!.split("\t")[0] : undefined;
     if (pushed.code === 0 && (flag === "*" || flag === " " || flag === "="))
-      return { ...result, pushed: true as const, status: flag === "=" ? "up_to_date" : "published" };
+      return {
+        ...result,
+        pushed: true as const,
+        status: flag === "=" ? "up_to_date" : "published",
+      };
     if (flag === "!")
       return {
         ...result,

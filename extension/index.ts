@@ -2428,7 +2428,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       const assertGitManagementEnabled = (repoKey: string, action: string) => {
         if (action === "push") {
           if (!isManagerGitPushPreapproved(repoKey))
-            throw new Error("Manager Git push is disabled; the user can enable Push Git branches for this repository in Manager settings");
+            throw new Error(
+              "Manager Git push is disabled; the user can enable Push Git branches for this repository in Manager settings",
+            );
           return;
         }
         const policy = effectiveManagerGitManagement(readConfig(), repoKey);
@@ -2503,7 +2505,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                 current.checkoutPath !== initial.checkoutPath ||
                 current.cwd !== initial.cwd
               )
-                throw new Error("Manager authority or primary checkout changed before Git mutation");
+                throw new Error(
+                  "Manager authority or primary checkout changed before Git mutation",
+                );
               assertGitManagementEnabled(current.repoKey, params.action);
               return current;
             };
@@ -2523,11 +2527,18 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               );
             }
             if (params.action === "push") {
-              const details = await pushManagerGit(current.checkoutPath, params, operationSignal, async () => {
-                await revalidate();
-              });
+              const details = await pushManagerGit(
+                current.checkoutPath,
+                params,
+                operationSignal,
+                async () => {
+                  await revalidate();
+                },
+              );
               return gitResult(
-                details.pushed ? "Publication verified by Git." : "Publication was not verified successful.",
+                details.pushed
+                  ? "Publication verified by Git."
+                  : "Publication was not verified successful.",
                 details,
               );
             }
