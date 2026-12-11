@@ -672,6 +672,8 @@ mock.module("typebox", {
         Object.defineProperty({ ...value }, "~optional", { value: true }),
       String: (options: object = {}) => ({ type: "string", ...options }),
       Boolean: (options: object = {}) => ({ type: "boolean", ...options }),
+      Literal: (value: string) => ({ type: "string", const: value }),
+      Union: (schemas: unknown[]) => ({ anyOf: schemas }),
       Number: (options: object = {}) => ({ type: "number", ...options }),
       Integer: (options: object = {}) => ({ type: "integer", ...options }),
       Array: (items: unknown, options: object = {}) => ({

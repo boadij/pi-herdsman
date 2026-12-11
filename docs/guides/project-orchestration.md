@@ -126,11 +126,30 @@ references through the [evidence handoff](handoffs.md).
 See [Assignment reports](../reference/staff.md#assignment-reports) for exact
 completion, failure and delivery semantics.
 
+## Inspect and manage Git state
+
+Use [`git_inspect`](../reference/staff.md#git_inspect) to check the Manager's
+primary checkout, compare revisions, or read a bounded commit log. These
+observations use local refs. With
+[Git management permission](../reference/configuration.md#manager-git-management),
+the Manager can use [`git_manage`](../reference/staff.md#git_manage) to switch
+the primary checkout to a local branch or to fetch updated remote-tracking
+refs without changing the branch or working files. The permission is separate
+from local integration.
+
+Switching and integration serialize with each other, not with arbitrary writes
+to the checkout. Coordinate with anyone using the primary checkout when their
+work could conflict. If Git refuses an operation, inspect the diagnostic and
+resolve the conflict rather than forcing it.
+
 ## Integrate completed branches
 
 When local integration is authorized, ask Manager to integrate the accepted
 exact commit from its verified assigned checkout. This is local Git
-integration, not a hosted pull-request merge or push.
+integration, not a hosted pull-request merge or push. Explicitly identify the
+branch already checked out in the Manager’s primary checkout and its expected
+full commit ID (`target_branch` and `expected_target_head`). Integration does
+not switch the checkout.
 
 > [!IMPORTANT]
 > Both source and target must be clean. The Manager needs a matching completed
@@ -146,7 +165,9 @@ Successful integration can remove the exact source worktree and retire its
 assignment while preserving the branch and conversation. A `cleanup_pending`
 outcome means integration and cleanup are not the same fact; follow the
 [guarded retry contract](../reference/staff.md#integrate_branch) with the same
-accepted SHA rather than assuming cleanup succeeded.
+accepted source commit and target branch. Both target fields are still
+required, but the branch can have advanced since the original call if it
+still contains the accepted commit.
 
 ## Pause and resume
 

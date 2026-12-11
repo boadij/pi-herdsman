@@ -3981,6 +3981,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     setRemovalPreauthorization: (
       ...args: Parameters<typeof projectRuntime.setRemovalPreauthorization>
     ) => projectRuntime.setRemovalPreauthorization(...args),
+    revalidateRepositorySettings: projectRuntime.revalidateRepositorySettings,
     setRepositoryMergeOverride: (
       ...args: Parameters<typeof projectRuntime.setRepositoryMergeOverride>
     ) => projectRuntime.setRepositoryMergeOverride(...args),

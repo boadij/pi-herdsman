@@ -34,6 +34,9 @@ import {
   sameRuntimeBuild,
 } from "./compatibility.ts";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
+import { fetchManagerGit, inspectManagerGit, switchManagerGit } from "./manager-git.ts";
+import { acquireRepositoryMutationLock } from "./lead/project.ts";
 import { COORDINATOR_TARGET_PATTERN } from "./coordinator-target.ts";
 import {
   Container,
@@ -200,6 +203,7 @@ import { fail, OperationError } from "./errors.ts";
 
 import {
   DEFAULT_STATUS_WIDGET_MAX_ROWS,
+  effectiveManagerGitManagement,
   readConfig,
   readEffectiveConfig,
   readProjectOverrides,
@@ -294,6 +298,8 @@ const MANAGER_TOOLS = [
   "stop_lead",
   "remove_worktree",
   "integrate_branch",
+  "git_inspect",
+  "git_manage",
 ] as const;
 const LEAD_COORDINATION_TOOLS = [
   ...AGENT_COORDINATION_TOOLS,
@@ -1217,6 +1223,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     "stop_lead",
     "remove_worktree",
     "integrate_branch",
+    "git_inspect",
+    "git_manage",
   ];
   if (processRole === "managed-agent") {
     leadStatusRuntime = createAgentStatusRuntime();
@@ -2277,6 +2285,185 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           });
         },
       });
+      const managerGitCheckout = async (ctx: ExtensionContext, signal?: AbortSignal) => {
+        signal?.throwIfAborted();
+        const lease = leadRuntime.managerLease;
+        if (
+          activeRole() !== "manager" ||
+          leadRuntime.roleSuspended ||
+          !lease ||
+          ctx.sessionManager.getSessionId() !== lease.descriptor.piSessionId
+        )
+          throw new Error("Verified active Manager authority is required for Git tools");
+        const identity = await projectRuntime.repositorySettingsIdentity(ctx, signal);
+        const manager = await roleTransitions.currentManager(ctx);
+        signal?.throwIfAborted();
+        if (
+          activeRole() !== "manager" ||
+          leadRuntime.roleSuspended ||
+          leadRuntime.managerLease !== lease ||
+          ctx.cwd !== identity.cwd ||
+          ctx.sessionManager.getSessionId() !== identity.sessionId ||
+          ctx.sessionManager.getSessionFile() !== identity.sessionFile ||
+          !manager ||
+          !sameManagerDescriptor(manager, lease.descriptor) ||
+          manager.piSessionId !== identity.sessionId ||
+          manager.workspaceId !== identity.workspaceId ||
+          manager.paneId !== identity.paneId ||
+          manager.tabId !== identity.tabId ||
+          !manager.piSessionFile ||
+          !identity.sessionFile ||
+          !sameObservedSessionPath(manager.piSessionFile, identity.sessionFile) ||
+          manager.canonicalRepoKey !== identity.canonicalRepoKey ||
+          manager.repoKey !== identity.repoKey ||
+          !identity.isPrimary
+        )
+          throw new Error("Git tools require the verified Manager primary checkout");
+        return { ...identity, manager };
+      };
+      const gitRevision = Type.String({
+        minLength: 1,
+        description: "Branch, full commit SHA, or HEAD",
+      });
+      const gitLogLimit = Type.Optional(Type.Integer({ minimum: 1, maximum: 100 }));
+      const gitInspectActions = Type.Union([
+        Type.Object({ action: Type.Literal("status") }, { additionalProperties: false }),
+        Type.Object(
+          { action: Type.Literal("compare"), base: gitRevision, head: gitRevision },
+          { additionalProperties: false },
+        ),
+        Type.Object(
+          {
+            action: Type.Literal("log"),
+            head: Type.Optional(gitRevision),
+            base: Type.Optional(gitRevision),
+            limit: gitLogLimit,
+          },
+          { additionalProperties: false },
+        ),
+      ]);
+      // Keep the advertised schema a top-level object for provider portability.
+      // Execute against the exact per-action contract, including direct calls.
+      const gitInspectParameters = Type.Object(
+        {
+          action: Type.Union([
+            Type.Literal("status"),
+            Type.Literal("compare"),
+            Type.Literal("log"),
+          ]),
+          base: Type.Optional(gitRevision),
+          head: Type.Optional(gitRevision),
+          limit: gitLogLimit,
+        },
+        { additionalProperties: false },
+      );
+      const gitRemote = Type.Optional(
+        Type.String({
+          minLength: 1,
+          description:
+            "Configured remote name; omit for the branch remote or sole configured remote",
+        }),
+      );
+      const gitBranch = Type.String({ minLength: 1, description: "Existing local branch name" });
+      const gitManageActions = Type.Union([
+        Type.Object(
+          { action: Type.Literal("fetch"), remote: gitRemote },
+          { additionalProperties: false },
+        ),
+        Type.Object(
+          { action: Type.Literal("switch"), branch: gitBranch },
+          { additionalProperties: false },
+        ),
+      ]);
+      const gitManageParameters = Type.Object(
+        {
+          action: Type.Union([Type.Literal("fetch"), Type.Literal("switch")]),
+          remote: gitRemote,
+          branch: Type.Optional(gitBranch),
+        },
+        { additionalProperties: false },
+      );
+      const assertGitManagementEnabled = (repoKey: string) => {
+        if (!effectiveManagerGitManagement(readConfig(), repoKey))
+          throw new Error(
+            "Manager Git management is disabled; the user can enable Manage Git branches and remotes in Manager settings",
+          );
+      };
+      const gitResult = <T>(summary: string, details: T) => ({
+        content: [{ type: "text" as const, text: summary + "\n" + JSON.stringify(details) }],
+        details,
+      });
+      pi.registerTool({
+        ...chiefProjectTool,
+        name: "git_inspect",
+        label: "inspect Git",
+        description:
+          "Read bounded Git evidence in the verified Manager primary checkout. Use status with no other fields; compare requires base and head; log accepts optional base, head (default HEAD), and limit (default 20, maximum 100). Remote-tracking refs are local observations, not proof of current remote state.",
+        parameters: gitInspectParameters,
+        execute: async (_id, params, signal, _update, ctx) => {
+          if (!Value.Check(gitInspectActions, params))
+            throw new Error("Invalid git_inspect action parameters");
+          const operationSignal =
+            signal && ctx.signal ? AbortSignal.any([signal, ctx.signal]) : (signal ?? ctx.signal);
+          const { checkoutPath } = await managerGitCheckout(ctx, operationSignal);
+          const details = await inspectManagerGit(checkoutPath, params, operationSignal);
+          const summary =
+            details.action === "status"
+              ? "Observed local Git status."
+              : details.action === "compare"
+                ? "Compared resolved Git revisions."
+                : "Read Git commit history.";
+          return gitResult(summary, details);
+        },
+      });
+      pi.registerTool({
+        ...chiefProjectTool,
+        name: "git_manage",
+        label: "manage Git",
+        description:
+          "Manage Git in the verified Manager primary checkout with the user's Git management permission. Use switch with an existing local branch name, or fetch with an optional configured remote name to refresh remote-tracking refs without changing the checked-out branch or files.",
+        parameters: gitManageParameters,
+        execute: async (_id, params, signal, _update, ctx) => {
+          if (!Value.Check(gitManageActions, params))
+            throw new Error("Invalid git_manage action parameters");
+          const operationSignal =
+            signal && ctx.signal ? AbortSignal.any([signal, ctx.signal]) : (signal ?? ctx.signal);
+          const initial = await managerGitCheckout(ctx, operationSignal);
+          assertGitManagementEnabled(initial.repoKey);
+          if (params.action === "fetch") {
+            const details = await fetchManagerGit(initial.checkoutPath, params, operationSignal);
+            return gitResult(
+              details.refreshed
+                ? "Refreshed remote-tracking refs."
+                : "Remote-tracking refs were not verified refreshed.",
+              details,
+            );
+          }
+          const lock = acquireRepositoryMutationLock(
+            { projectAssignmentPath, supervisionRuntime, acquireProcessLock },
+            initial.repoKey,
+          );
+          try {
+            const current = await managerGitCheckout(ctx, operationSignal);
+            if (
+              !sameManagerDescriptor(current.manager, initial.manager) ||
+              current.checkoutPath !== initial.checkoutPath ||
+              current.cwd !== initial.cwd
+            )
+              throw new Error("Manager authority or primary checkout changed before branch switch");
+            assertGitManagementEnabled(current.repoKey);
+            const details = await switchManagerGit(current.checkoutPath, params, operationSignal);
+            return gitResult(
+              details.switched
+                ? "Switched the primary checkout to the requested branch."
+                : "Git branch switch was not verified successful.",
+              details,
+            );
+          } finally {
+            lock.release();
+          }
+        },
+      });
       const staffTool = {
         name: "message_staff",
         label: "message staff",
@@ -2455,7 +2642,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           name: "integrate_branch",
           label: "integrate branch",
           description:
-            "Integrate the branch currently checked out in the verified assigned worktree into the verified primary branch using fast-forward Git, or a clean divergent merge when explicitly authorized. Supply the exact full source SHA accepted after validation. New integration requires a matching completed Lead handoff for that revision and no unresolved assigned execution; a visible SHA, idle status, or interim supervisor message is insufficient. If the handoff is missing or stale, wait for the normal completion handoff or request a fresh completion report; do not poll staff or integration tools. A completed handoff is not proof that tests passed or that the work is acceptable. A divergent merge may create a merge commit; actual conflicts are distinguished from divergent ancestry. Merge preflight failure/conflict occurs before stopping the Lead. If a later step fails after execution stops, it is not automatically restarted. Git integration does not prove tests or semantic acceptance. Verified integration triggers separately guarded cleanup; integration and cleanup can complete separately, so do not treat integration alone as full finalization. An already-integrated accepted SHA follows the existing guarded cleanup-recovery path.",
+            "Integrate the branch currently checked out in the verified assigned worktree into the explicitly named branch checked out in the verified primary checkout using fast-forward Git, or a clean divergent merge when explicitly authorized. Supply the exact full source SHA accepted after validation and the expected full target SHA (see git_inspect status). A new merge requires the exact target tip; guarded cleanup can proceed after it advances only when the intended branch still contains the accepted source commit. New integration requires a matching completed Lead handoff for that revision and no unresolved assigned execution; a visible SHA, idle status, or interim supervisor message is insufficient. If the handoff is missing or stale, wait for the normal completion handoff or request a fresh completion report; do not poll staff or integration tools. A completed handoff is not proof that tests passed or that the work is acceptable. A divergent merge may create a merge commit; actual conflicts are distinguished from divergent ancestry. Merge preflight failure/conflict occurs before stopping the Lead. If a later step fails after execution stops, it is not automatically restarted. Git integration does not prove tests or semantic acceptance. Verified integration triggers separately guarded cleanup; integration and cleanup can complete separately, so do not treat integration alone as full finalization. An already-integrated accepted SHA follows the existing guarded cleanup-recovery path.",
           parameters: Type.Object(
             {
               branch: Type.String({
@@ -2464,6 +2651,13 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               }),
               expected_head: Type.String({
                 description: "Exact full SHA of the accepted source commit",
+              }),
+              target_branch: Type.String({
+                description:
+                  "Intended Git branch name, without refs/heads/, in the primary checkout",
+              }),
+              expected_target_head: Type.String({
+                description: "Exact full SHA expected at the target tip before a new merge",
               }),
             },
             { additionalProperties: false },
@@ -2482,6 +2676,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                 action: "merge",
                 branch: p.branch,
                 expected_head: p.expected_head,
+                target_branch: p.target_branch,
+                expected_target_head: p.expected_target_head,
               },
               signal,
               update,

@@ -122,6 +122,9 @@ async function managerDelegateAssignmentTest(
     : repoPath;
   const repoKey = extendedPaths ? toNamespacedPath(gitRepoPath) : repoPath;
   const primaryPath = extendedPaths ? toNamespacedPath(repoPath) : repoKey;
+  const primaryHead = extendedPaths
+    ? git(["rev-parse", "--verify", "HEAD^{commit}"])
+    : "0".repeat(40);
   assert.ok(gitRepoPath);
   const childWorkspace = `child-${randomUUID()}`;
   const childCwd = realFs.mkdtempSync(join(PI_AGENT_ROOT, "manager-child-"));
@@ -227,6 +230,10 @@ async function managerDelegateAssignmentTest(
       return respond({});
     }
     if (command === "git") {
+      if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "HEAD^{commit}") {
+        assert.equal(realFs.realpathSync(options!.cwd!), realFs.realpathSync(repoPath));
+        return { stdout: `${primaryHead}\n`, stderr: "", code: 0 };
+      }
       if (
         extendedPaths &&
         created &&
@@ -270,7 +277,7 @@ async function managerDelegateAssignmentTest(
         return {
           stdout: [
             `worktree ${repoKey}`,
-            `HEAD ${"0".repeat(40)}`,
+            `HEAD ${primaryHead}`,
             "branch refs/heads/main",
             "",
             ...(!reportCheckoutAbsent
@@ -355,6 +362,7 @@ async function managerDelegateAssignmentTest(
       });
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "create") {
+      assert.equal(args[args.indexOf("--base") + 1], primaryHead);
       const branchIndex = args.indexOf("--branch");
       createdBranch = args[branchIndex + 1]!;
       assert.ok(createdBranch);

@@ -3390,9 +3390,14 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
     pane_id: "root-pane",
     tab_id: "root-tab",
   };
+  const primaryHead = "a".repeat(40);
   const exec = async (command: string, args: string[]) => {
     if (command === "git" && args[0] === "rev-parse")
-      return { stdout: `${repoKey}\n`, stderr: "", code: 0 };
+      return {
+        stdout: `${args.at(-1) === "HEAD^{commit}" ? primaryHead : repoKey}\n`,
+        stderr: "",
+        code: 0,
+      };
     if (command === "herdr" && args[0] === "workspace" && args[1] === "get")
       return respond({
         workspace: {
@@ -3442,6 +3447,7 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
       });
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "create") {
+      assert.equal(args[args.indexOf("--base") + 1], primaryHead);
       createCalls++;
       topologyCreated = true; // Herdr succeeded, but the response was lost.
       return { stdout: "", stderr: "transport closed", code: 1 };
@@ -3694,6 +3700,7 @@ async function runManagerStartupScenario(
     realFs.mkdtempSync(join(tmpdir(), "herdsman-repo-key-")),
   );
   const gitCwd = join(repoKey, "checkout");
+  const primaryHead = "a".repeat(40);
   realFs.mkdirSync(gitCwd);
   const reconciliationId = randomUUID();
   const reconciliationFile = join(repoKey, "reconciliation.jsonl");
@@ -3854,6 +3861,10 @@ async function runManagerStartupScenario(
         };
       if (args[0] === "submodule" && args[1] === "status")
         return { stdout: "", stderr: "", code: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "HEAD^{commit}") {
+        assert.equal(options?.cwd, gitCwd);
+        return { stdout: `${primaryHead}\n`, stderr: "", code: 0 };
+      }
       if (args[0] === "rev-parse") return { stdout: `${repoKey}\n`, stderr: "", code: 0 };
       if (args[0] === "symbolic-ref")
         return { stdout: `${gitBranchOutput}\n`, stderr: "", code: 0 };
@@ -3900,7 +3911,7 @@ async function runManagerStartupScenario(
           !mode.startsWith("active-missing") &&
           !aliasedCheckoutDeleted;
         const worktrees = [
-          `worktree ${gitCwd}\0HEAD ${"a".repeat(40)}\0branch refs/heads/main\0\0`,
+          `worktree ${gitCwd}\0HEAD ${primaryHead}\0branch refs/heads/main\0\0`,
           ...(hasManagedCheckout
             ? (realFs.mkdirSync(existingGitWorktree, { recursive: true }),
               [

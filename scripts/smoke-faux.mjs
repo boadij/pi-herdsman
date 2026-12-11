@@ -122,6 +122,7 @@ const modelIds = [
   "manager-handoff-lead",
   "manager-merge",
   "manager-merge-lead",
+  "manager-merge-ordinary-lead",
   "agent-crash-root",
   "agent-crash-recovery",
   "agent-crash-target",
@@ -910,6 +911,17 @@ export function decide(model, context) {
       throw new Error(MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED);
     return call("message_manager", { message: marker });
   }
+  if (model === "manager-merge-ordinary-lead") {
+    if (prompt !== "MANAGER_MERGE_HOLD_ORDINARY_LEAD")
+      throw new Error("Unexpected ordinary Lead smoke prompt");
+    if (correlatedCall(currentTurn(messages), "bash"))
+      return fauxAssistantMessage("MANAGER_MERGE_ORDINARY_LEAD_RELEASED");
+    return call("bash", {
+      command:
+        'test -n "$SMOKE_MANAGER_MERGE_GATE" && touch "$SMOKE_MANAGER_MERGE_GATE.ready" && while [ ! -f "$SMOKE_MANAGER_MERGE_GATE.release" ]; do sleep 0.1; done',
+      timeout: 180,
+    });
+  }
   if (model === "manager-merge-lead") {
     const command =
       "git config user.name 'Herdsman Smoke' && git config user.email smoke@example.invalid && printf 'source\n' > manager-merge-source.txt && git add manager-merge-source.txt && git commit -m 'Manager merge smoke source' && git rev-parse HEAD";
@@ -936,14 +948,38 @@ export function decide(model, context) {
       });
     }
     if (!assignment) throw new Error("Manager merge decision lacks its assigned Lead");
-    const attempt = prompt.match(/MANAGER_MERGE_ATTEMPT ([0-9a-f]{40,64})/i);
+    const branch = assignment.call.arguments.branch;
+    const inspect = prompt.match(/^MANAGER_MERGE_INSPECT (\S+)$/);
+    if (inspect) {
+      const turn = currentTurn(messages);
+      const actions = [
+        { action: "status" },
+        { action: "compare", base: inspect[1], head: branch },
+        { action: "log", base: inspect[1], head: branch, limit: 1 },
+      ];
+      const results = turn.filter((message) => message.role === "toolResult");
+      const next = actions[results.length];
+      if (!results.some((result) => result.isError)) {
+        if (next) return call("git_inspect", next);
+        if (results.length === actions.length) return call("git_manage", { action: "fetch" });
+      }
+      return fauxAssistantMessage("MANAGER_MERGE_INSPECTION_DONE");
+    }
+    const switching = prompt.match(/^MANAGER_MERGE_SWITCH (\S+)$/);
+    if (switching) {
+      if (currentTurn(messages).some((message) => message.role === "toolResult"))
+        return fauxAssistantMessage("MANAGER_MERGE_SWITCH_DONE");
+      return call("git_manage", { action: "switch", branch: switching[1] });
+    }
+    const attempt = prompt.match(/^MANAGER_MERGE_ATTEMPT (\S+) (\S+) (\S+)$/);
     if (attempt) {
-      const previous = correlatedCall(messages, "integrate_branch");
-      if (previous?.call.arguments?.expected_head === attempt[1])
-        return waitForResult("Waiting for the next explicit Manager merge scenario step.");
+      const previous = correlatedCall(currentTurn(messages), "integrate_branch");
+      if (previous) return fauxAssistantMessage("MANAGER_MERGE_ATTEMPT_DONE");
       return call("integrate_branch", {
-        branch: assignment.call.arguments.branch,
+        branch,
         expected_head: attempt[1],
+        target_branch: attempt[2],
+        expected_target_head: attempt[3],
       });
     }
     return waitForResult("Waiting for the next explicit Manager merge scenario step.");
@@ -1896,6 +1932,15 @@ export default function install(pi) {
         if (Object.entries(identity).some(([role, present]) => role !== expectedRole && present))
           throw new Error(`Provider request contains an identity other than ${expectedRole}`);
       }
+      if (
+        model.id === "manager-merge-ordinary-lead" &&
+        (!provenance.hasRoleSection ||
+          !provenance.hasLeadIdentity ||
+          provenance.hasManagedLeadIdentity ||
+          provenance.hasManagerIdentity ||
+          provenance.hasChiefIdentity)
+      )
+        throw new Error("Provider request omitted or contradicted the ordinary Lead role contract");
       if (model.id === "manager-handoff-lead" || model.id === "manager-merge-lead") {
         if (
           !provenance.hasRoleSection ||
