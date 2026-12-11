@@ -12,6 +12,7 @@ import {
   effectiveMergePolicy,
   effectiveManagerGitManagement,
   setManagerGitManagementOverride,
+  setManagerGitPushPreapproved,
 } from "../config.ts";
 import {
   discoverGlobalAgentDefinition,
@@ -59,7 +60,9 @@ type LeadCommandHost = {
   updateConfig(
     key: string,
     value: unknown,
-    expectedManagerMergeEnabled?: import("../config.ts").ManagerMergeSetting,
+    expectedManagerMergeEnabled?:
+      | import("../config.ts").ManagerMergeSetting
+      | import("../config.ts").ManagerGitManagementSetting,
   ): void;
   readConfig: typeof import("../config.ts").readConfig;
   readEffectiveConfig: typeof import("../config.ts").readEffectiveConfig;
@@ -190,6 +193,10 @@ const countLabel = (count: number, unit: "line" | "level") =>
 
 const mergeDescription = (policy: ReturnType<typeof effectiveMergePolicy>) =>
   `${!policy.enabled ? "Off" : policy.allowDivergence ? "Conflict-free" : "Fast-forward"} · ${policy.source === "repository" ? "Repository" : "Global"}`;
+
+function gitManagementLabel(setting: import("../config.ts").ManagerGitManagementSetting) {
+  return setting === "full" ? "Full" : setting ? "Switch/fetch" : "Off";
+}
 
 export function createLeadCommandRuntime(host: LeadCommandHost) {
   const confirmMergeGrant = (
@@ -1318,13 +1325,20 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               description:
                 repository &&
                 Object.hasOwn(config.managerGitManagementOverrides, repository.repoKey)
-                  ? effectiveManagerGitManagement(config, repository.repoKey)
-                    ? "On · Repository"
-                    : "Off · Repository"
-                  : config.managerGitManagementEnabled
-                    ? "On · Global"
-                    : "Off · Global",
-              help: "Allow Manager to switch to existing local branches and refresh remote-tracking refs from configured Git remotes.",
+                  ? `${gitManagementLabel(effectiveManagerGitManagement(config, repository.repoKey))} · Repository`
+                  : `${gitManagementLabel(config.managerGitManagementEnabled)} · Global`,
+              help: "Allow switching and fetching, or additionally creating branches and fast-forwarding from remote-tracking branches.",
+            },
+            {
+              value: "manager-git-push",
+              category: "manager",
+              label: "Push Git branches",
+              description: repository
+                ? config.managerGitPushPreapprovedRepos.includes(repository.repoKey)
+                  ? "On · Repository"
+                  : "Off · Repository"
+                : "Repository unavailable",
+              help: "Allow Manager to publish the current local branch to a configured remote without force-pushing.",
             },
             {
               value: "manager-merge",
@@ -1736,6 +1750,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           }
         } else if (selected === "manager-git-management") {
           await this.openManagerGitManagementSetting(ctx);
+        } else if (selected === "manager-git-push") {
+          await this.openManagerGitPushSetting(ctx);
         } else if (selected === "manager-merge") {
           await this.openMergeSetting(ctx);
         } else if (selected === "removal-confirmation") {
@@ -1991,7 +2007,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           ? config.managerGitManagementOverrides[repository.repoKey]
           : undefined;
         const previous = repository ? override : global;
-        const current = previous === undefined ? "inherit" : previous ? "on" : "off";
+        const current =
+          previous === undefined ? "inherit" : previous === "full" ? "full" : previous ? "on" : "off";
         const choice = await host.selectMenu(
           ctx,
           repository
@@ -2003,12 +2020,13 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 ? [
                     {
                       value: "inherit",
-                      label: global ? "Use global setting (On)" : "Use global setting (Off)",
+                      label: `Use global setting (${gitManagementLabel(global)})`,
                     },
                   ]
                 : []),
               { value: "off", label: "Off" },
-              { value: "on", label: "On" },
+              { value: "on", label: "Switch and fetch only" },
+              { value: "full", label: "Full local Git management" },
             ],
             current,
           ),
@@ -2017,17 +2035,24 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         if (
           !choice ||
           choice === current ||
-          (choice !== "on" && choice !== "off" && !(repository && choice === "inherit"))
+          (choice !== "on" &&
+            choice !== "off" &&
+            choice !== "full" &&
+            !(repository && choice === "inherit"))
         )
           return;
-        const enabled = choice === "inherit" ? undefined : choice === "on";
+        const enabled = choice === "inherit" ? undefined : choice === "full" ? "full" : choice === "on";
         if (
-          (enabled === true || (enabled === undefined && global && override === false)) &&
+          (enabled === true ||
+            enabled === "full" ||
+            (enabled === undefined && global && override !== global)) &&
           !(await ctx.ui.confirm(
             repository
               ? "Allow Manager Git management for this repository?"
               : "Allow Manager Git management globally?",
-            "Managers may switch the primary checkout to existing local branches and fetch configured remotes to refresh remote-tracking refs without asking again.",
+            (enabled ?? global) === "full"
+              ? "Managers may create and switch local branches, fetch configured remotes, and fast-forward the current branch from its remote-tracking counterpart without asking again. Push permission is separate."
+              : "Managers may switch the primary checkout to existing local branches and fetch configured remotes to refresh remote-tracking refs without asking again.",
             { signal: ctx.signal },
           ))
         )
@@ -2039,6 +2064,39 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         } else {
           host.updateConfig("managerGitManagementEnabled", enabled, global);
         }
+      } catch (error) {
+        ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
+      }
+    },
+    async openManagerGitPushSetting(ctx: ExtensionCommandContext): Promise<void> {
+      try {
+        const repository = await host.getRemovalPreauthorization(ctx);
+        const enabled = host.readConfig().managerGitPushPreapprovedRepos.includes(repository.repoKey);
+        const choice = await host.selectMenu(
+          ctx,
+          "Repository · Push Git branches",
+          markCurrent(
+            [
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
+            ],
+            enabled ? "on" : "off",
+          ),
+          enabled ? "on" : "off",
+        );
+        if ((choice !== "on" && choice !== "off") || (choice === "on") === enabled) return;
+        if (
+          choice === "on" &&
+          !(await ctx.ui.confirm(
+            "Allow Manager to push Git branches for this repository?",
+            "Managers may publish the exact committed tip of the current branch to a configured remote without asking again. Force-push, remote deletion and tag publication are not authorized.",
+            { signal: ctx.signal },
+          ))
+        )
+          return;
+        if (ctx.signal?.aborted || !ctx.hasUI) return;
+        await host.revalidateRepositorySettings(ctx, repository.identity);
+        setManagerGitPushPreapproved(repository.repoKey, choice === "on", enabled);
       } catch (error) {
         ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
       }
