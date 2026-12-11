@@ -201,6 +201,20 @@ test(
       assert.equal(stage, "cleanup-verified");
       await assert.rejects(writeHerdrCorePublicSummary(directory, input), { code: "EEXIST" });
       assert.equal(readFileSync(path, "utf8"), content);
+      const crossBackend = { ...input, scenario: "herdr-cross-backend" };
+      await assert.rejects(writeHerdrCorePublicSummary(directory, crossBackend), /provenance/);
+      await assert.rejects(
+        writeHerdrCorePublicSummary(directory, { ...crossBackend, tui: "/private/test-fixture" }),
+        /provenance/,
+      );
+      await writeHerdrCorePublicSummary(directory, { ...crossBackend, tui: "0.9.5" });
+      const crossSummary = readFileSync(join(directory, "herdr-cross-backend.json"), "utf8");
+      assert.deepEqual(JSON.parse(crossSummary).runtime, {
+        pi: input.pi,
+        herdrCore: input.core,
+        herdr: "0.9.5",
+      });
+      assert.doesNotMatch(crossSummary, /privatePath|must not publish|test-fixture/);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -679,6 +693,10 @@ test("Herdr Core is an explicit opt-in", () => {
   for (const flags of [[], ["--simulated"]]) {
     assert.equal(parseSmokeArgs(["herdr-core", ...flags]).scenario, "herdr-core");
   }
+  assert.equal(
+    parseSmokeArgs(["herdr-cross-backend", "--simulated"]).scenario,
+    "herdr-cross-backend",
+  );
   for (const oldName of ["core", "core-app", "core-manager-tui", "core-manager"])
     assert.throws(() => parseSmokeArgs([oldName, "--simulated"]), /unknown smoke scenario/u);
   assert.equal(

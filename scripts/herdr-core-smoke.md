@@ -51,6 +51,16 @@ quitting the verified Lead and stopping the isolated server. On failure or
 ambiguity it retains the private lane without further authority queries, input,
 or terminal/server cleanup.
 
+## Ordinary Core Lead recovery smoke
+
+Run `npm run smoke -- herdr-core-recovery --simulated` with the same native
+prerequisites. After the owner exits normally, the scenario removes only the
+exact settled Agent terminal record and restores the original Lead with the real
+`/lead-restore` command. It verifies no rerun, redelivery, or unresolved Agent.
+A second restore keeps an Agent live across owner exit and verifies a distinct
+steering acknowledgment, the receiver turn, and settlement of the original
+assignment. Both cases use fresh command readback and retain ambiguous lanes.
+
 ## Public success summaries
 
 Set `PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR` to an existing absolute, canonical

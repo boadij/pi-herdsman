@@ -12,6 +12,8 @@ type Scenario =
   | "herdr-tui"
   | "herdr-core"
   | "herdr-core-supervision"
+  | "herdr-core-recovery"
+  | "herdr-cross-backend"
   | "continuation"
   | "chief-tree"
   | "role-switching"
@@ -620,6 +622,7 @@ export function startParent(
   paths: OpenRecord,
   owned: unknown,
   options?: {
+    baseEnv?: Env;
     spawnProcess?: (...args: unknown[]) => unknown;
     tryHerdrCommand?: (...args: unknown[]) => Promise<unknown>;
     wait?: (
