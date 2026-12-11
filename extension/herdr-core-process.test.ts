@@ -200,8 +200,15 @@ test(
       await once(server, "listening");
       const wrongPeer = spawn(helper, ["relay", endpoint, "/bin/sh"], { timeout: 5000 });
       const wrongExit = once(wrongPeer, "close");
+      let unexpectedStdinError: Error | undefined;
+      wrongPeer.stdin.on("error", (error: NodeJS.ErrnoException) => {
+        // The rejected helper can exit before the fixture finishes writing.
+        if (error.code !== "EPIPE") unexpectedStdinError = error;
+      });
       wrongPeer.stdin.end("must not reach server\n");
-      assert.equal((await wrongExit)[0], 1);
+      const [wrongCode] = await wrongExit;
+      if (unexpectedStdinError) throw unexpectedStdinError;
+      assert.equal(wrongCode, 1);
       assert.deepEqual(requests, []);
       const child = spawn(helper, ["relay", endpoint, exe], { timeout: 5000 });
       const exited = once(child, "close");
