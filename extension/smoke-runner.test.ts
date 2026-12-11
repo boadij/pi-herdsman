@@ -86,6 +86,7 @@ import {
   nestedHerdrApiSocketPath,
   nestedPaneInput,
   nestedPaneText,
+  submitFreshPaneCommand,
   submitPaneCommand,
   waitForEvidence,
   parseHerdrOutput,
@@ -93,7 +94,6 @@ import {
   preflight,
   worktreePiCommand,
   retainCoreObservation,
-  retainInstalledMacObservation,
   formatSmokeFailure,
   managerBootstrapDelegationProjection,
   managerBootstrapDelegationState,
@@ -714,6 +714,21 @@ test("manager bootstrap timeout omits raw session evidence", () => {
   });
   assert.match(output, /resultState.*success/);
   assert.doesNotMatch(output, /PRIVATE/);
+});
+
+test("Manager diagnostics identify the failed check without leaking command data", () => {
+  for (const stage of [
+    "manager-merge-ordinary-lead-launch",
+    "manager-handoff-native-shell-discovery",
+  ]) {
+    const output = formatSmokeFailure(
+      { message: "PRIVATE", reason: "pi-executable-mismatch" },
+      stage,
+    );
+    assert.ok(output.includes(stage));
+    assert.match(output, /pi-executable-mismatch/);
+    assert.doesNotMatch(output, /PRIVATE/);
+  }
 });
 
 test("Core Chief descriptor failure reports only allowlisted reasons and frames", () => {
@@ -10224,6 +10239,32 @@ test("nested pane text reads bounded Herdr stdout without JSON parsing", async (
   assert.equal(text, screen);
 });
 
+test("fresh shell admits the unchanged command only after its exact marker line", async () => {
+  const ctx = { paths: {}, sessionName: "smoke" };
+  for (const ready of [true, false]) {
+    const calls: string[][] = [];
+    const submitted = submitFreshPaneCommand(
+      ctx,
+      "w1:p2",
+      "original command",
+      async (_file, args) => {
+        calls.push(args);
+        if (!ready && args[1] === "wait-output") throw new Error("not ready");
+        return { stdout: "", stderr: "", pid: 123 };
+      },
+    );
+    if (ready) await submitted;
+    else await assert.rejects(submitted, /not ready/);
+    const marker = calls[0]![3]!.slice(5);
+    assert.match(marker, /^__PI_HERDSMAN_READY_[0-9a-f-]{36}__$/);
+    assert.deepEqual(calls, [
+      ["pane", "run", "w1:p2", "echo " + marker],
+      ["pane", "wait-output", "w1:p2", "--regex", "^" + marker + "$", "--timeout", "5000"],
+      ...(ready ? [["pane", "run", "w1:p2", "original command"]] : []),
+    ]);
+  }
+});
+
 test("pane commands use one atomic pane run", async () => {
   const ctx = {
     paths: {
@@ -10671,55 +10712,6 @@ test("time-specific process diagnostics retain only bounded match metadata", asy
     cmdlinePresent: true,
     supportedInvocation: false,
     candidateExtensionCmdlineMatch: false,
-  });
-});
-
-test("installed macOS observations retain only timing and fixed classes", async () => {
-  const candidate = "/private/candidate";
-  const integration = "/private/integration";
-  const summary = {};
-  const samples = [
-    null,
-    [],
-    [[]],
-    [[{ pid: 321, name: "node" }]],
-    [
-      [
-        {
-          pid: 321,
-          name: "pi",
-          argv: ["pi", "--extension", candidate, "--extension", integration],
-        },
-      ],
-    ],
-    [[{ pid: 321, name: "pi", cmdline: "pi " + candidate + " /private/wrong" }]],
-    [[{ pid: 321, name: "node", argv: ["/private/wrong-node"] }]],
-    [[{ pid: 321, name: "node" }]],
-  ];
-  for (const [ms, panes] of samples.entries()) {
-    const records =
-      panes === null
-        ? null
-        : (
-            await inspectPaneProcesses(
-              panes.map(() => "w1:p2"),
-              null,
-              async () => ({ process_info: { foreground_processes: panes[0] } }),
-              candidate,
-              integration,
-              "core-gate",
-            )
-          ).records;
-    retainInstalledMacObservation(summary, records, ms);
-  }
-  assert.deepEqual(summary, {
-    observationError: { firstMs: 0, lastMs: 0 },
-    noDescendantPanes: { firstMs: 1, lastMs: 1 },
-    noForegroundRecords: { firstMs: 2, lastMs: 2 },
-    piOrNodeWithoutArguments: { firstMs: 3, lastMs: 7 },
-    matched: { firstMs: 4, lastMs: 4 },
-    integrationArgumentMismatch: { firstMs: 5, lastMs: 5 },
-    invocationMismatch: { firstMs: 6, lastMs: 6 },
   });
 });
 

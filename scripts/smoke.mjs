@@ -42,12 +42,8 @@ import {
   verifyHerdrCoreIdentity,
   verifyHerdrCoreLead,
 } from "./herdr-core-smoke.mjs";
-import {
-  classifyCandidateArgument,
-  macPollDiagnostic,
-  macWitnessGeneration,
-  readMacProcess,
-} from "./mac-poll-diagnostic.mjs";
+import { macCandidate, matchesMacStartup, verifiedMacStartup } from "./mac-smoke-process.mjs";
+import { parseCoreProcessSnapshot } from "../extension/herdr-core-process.ts";
 import packageMetadata from "../package.json" with { type: "json" };
 import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
@@ -412,6 +408,11 @@ const SMOKE_SAFE_CODES = new Set([
   "request-size-refused",
   "pane_not_found",
   "fixture-handler-error",
+  "routing-mismatch",
+  "pi-not-found",
+  "pi-executable-mismatch",
+  "pi-version-mismatch",
+  "shell-identity-mismatch",
   "manager-descriptor-missing-live-lease",
   "manager-descriptor-present-lease-missing",
   "observation error",
@@ -542,6 +543,10 @@ const SMOKE_STAGE_LABELS = new Set([
   "manager-merge-assignment",
   "manager-merge-complete",
   "manager-merge-lead-source",
+  "manager-merge-ordinary-lead-setup",
+  "manager-merge-ordinary-lead-pane",
+  "manager-merge-ordinary-lead-launch",
+  "manager-merge-ordinary-lead-active",
   "manager-merge-root-agent",
   "manager-mode-active-wait",
   "manager-mode-command",
@@ -2854,9 +2859,14 @@ export async function observeTerminalOwnerMessage(ctx, identity, receipt, toolNa
   }
 }
 
-async function readMacStartupJson(path, limit, signal) {
-  signal.throwIfAborted();
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+async function readMacStartupJson(path, limit) {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!file) return;
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.size > limit) return;
@@ -2868,57 +2878,27 @@ async function readMacStartupJson(path, limit, signal) {
   }
 }
 
-async function macStartupEvidence(ctx, receipt, signal) {
-  const config = await ctx.macStartup;
-  if (!config || !/^[0-9a-f-]{36}$/i.test(receipt.session_id)) return;
-  const dir = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
-  const witness = await readMacStartupJson(
-    join(dir, `smoke-mac-startup-${receipt.session_id}.json`),
-    8192,
-    signal,
+export function macAssignment(entries, ownerId, label) {
+  const { identity } = coreDelegationEdge(entries, label);
+  if (!identity || !ownerId) return;
+  const accepted = entries.filter(
+    (entry) =>
+      entry.type === "custom" &&
+      entry.customType === "pi-herdsman-agent-accepted-assignment" &&
+      entry.data?.owner_session_id === ownerId &&
+      entry.data?.agent === label,
   );
-  const generation = macWitnessGeneration(witness?.instance);
-  if (!generation || typeof witness.mailbox !== "string") return;
-  const name = basename(witness.mailbox);
-  const mailbox = join(dir, "mailboxes-v5", name);
-  if (
-    !/^[0-9a-f]{32}$/.test(name) ||
-    mailbox !== witness.mailbox ||
-    !(await lstat(mailbox)).isDirectory()
-  )
-    return;
-  const [state, ready] = await Promise.all(
-    ["state.json", "startup.json"].map((file) =>
-      readMacStartupJson(join(mailbox, file), 65536, signal),
-    ),
-  );
-  return { witness: { ...witness, ...generation }, receipt, state, ready, ...config };
+  if (accepted.length !== 1) return;
+  const receipt = accepted[0].data;
+  if (receipt.session_id === identity.piSessionId && receipt.request_id === identity.requestId)
+    return receipt;
 }
 
 export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
   for (const role of ["implementer", "next"]) {
     const agentLabel = `smoke-core-${role}`;
-    const { identity, delegation } = coreDelegationEdge(entries, agentLabel);
-    ctx.macPoll?.descendants.noteSession(
-      role === "implementer" ? 0 : 1,
-      identity ? "presentUnjoined" : delegation === "ambiguous" ? "ambiguous" : "unavailable",
-    );
+    const { identity } = coreDelegationEdge(entries, agentLabel);
     if (!identity) continue;
-    if (ctx.macStartup) {
-      const accepted = entries.filter(
-        (entry) =>
-          entry.type === "custom" &&
-          entry.customType === "pi-herdsman-agent-accepted-assignment" &&
-          entry.data?.owner_session_id === ctx.coreRootSessionId &&
-          entry.data?.agent === agentLabel &&
-          entry.data?.session_id === identity.piSessionId &&
-          entry.data?.request_id === identity.requestId,
-      );
-      if (accepted.length === 1)
-        ctx.macPoll.descendants.noteStartup(role === "implementer" ? 0 : 1, (signal) =>
-          macStartupEvidence(ctx, accepted[0].data, signal),
-        );
-    }
     const receipts = correlatedAgentReceipts(
       entries,
       { ...identity, agentLabel },
@@ -4115,19 +4095,13 @@ async function startCandidate(ctx) {
     env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
   });
   const simulatedCore = ctx.scenario === "herdr-tui" && ctx.simulated;
-  const observationStartedAt = Date.now();
+
   const started = await waitForEvidence(
     ctx,
     "candidate-start",
     async () => {
-      const observed = await observeCandidatePane(ctx, paneId, ctx.macPoll?.root);
+      const observed = await observeCandidatePane(ctx, paneId);
       const observationError = candidateStartObservationError(observed, paneId);
-      if (!observed.ok && ctx.installedMacProcessObservations)
-        retainInstalledMacObservation(
-          ctx.installedMacProcessObservations.root,
-          null,
-          Date.now() - observationStartedAt,
-        );
       if (observationError) return observationError;
       const matches = candidateProcess(
         observed.value,
@@ -4142,12 +4116,7 @@ async function startCandidate(ctx) {
         ctx.herdrStateExtension,
         "candidate-start",
       );
-      if (ctx.installedMacProcessObservations)
-        retainInstalledMacObservation(
-          ctx.installedMacProcessObservations.root,
-          inspection.records,
-          Date.now() - observationStartedAt,
-        );
+
       if (matches.length > 0 && ctx.scenario === "herdr-tui")
         ctx.coreCandidateStartRecords = sanitizedProcessRecords(inspection.records);
       const root =
@@ -5206,7 +5175,7 @@ async function smokeRootManagerLease(ctx, managerPath) {
       sessionEntries(session.contents)[0]?.id === descriptor.piSessionId,
     "Manager lease does not match the exact fixture session",
   );
-  const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", ctx.rootPaneId]);
+  const info = await managerCandidatePane(ctx, ctx.rootPaneId);
   const foreground = info.process_info?.foreground_processes ?? [];
   if (ctx.smokeRootManagerPid === undefined) {
     const processes = candidateProcess(info, ctx.candidateExtension, ctx.herdrStateExtension);
@@ -5351,7 +5320,7 @@ async function runManagerHandoffSmoke(ctx) {
       let errorCategory = "none";
       let processProof = null;
       try {
-        const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", lead.pane_id]);
+        const info = await managerCandidatePane(ctx, lead.pane_id);
         const processes = candidateProcess(info, ctx.candidateExtension, ctx.herdrStateExtension);
         processCount = processes.length;
         if (processes.length) {
@@ -5491,7 +5460,7 @@ async function runManagerHandoffSmoke(ctx) {
     "smoke-faux-provenance.jsonl",
   );
   const leadProcessPid = async () => {
-    const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", lead.pane_id]);
+    const info = await managerCandidatePane(ctx, lead.pane_id);
     const processes = candidateProcess(info, ctx.candidateExtension, ctx.herdrStateExtension);
     const provenance = (await readFile(provenancePath, "utf8"))
       .split(/\r?\n/)
@@ -5756,12 +5725,7 @@ async function runManagerHandoffSmoke(ctx) {
   const resumedSession = await isolatedSessionDetails(ctx, resumedLead);
   assert.equal(resumedSession?.path, stoppedSession.path);
   await assertSavedDefinition(resumedSession);
-  const resumedPane = await nestedCommand(ctx, [
-    "pane",
-    "process-info",
-    "--pane",
-    resumedLead.pane_id,
-  ]);
+  const resumedPane = await managerCandidatePane(ctx, resumedLead.pane_id);
   const processes = candidateProcess(resumedPane, ctx.candidateExtension, ctx.herdrStateExtension);
   assert.equal(processes.length, 1);
   assert.notEqual(processes[0].pid, initialLeadPid);
@@ -5932,7 +5896,7 @@ async function runManagerHandoffSmoke(ctx) {
       ].includes(proof)
         ? proof
         : "shell-identity-mismatch";
-      throw new Error("Native continuation shell discovery failed: " + reason);
+      throw Object.assign(new Error("Native continuation shell discovery failed"), { reason });
     }
     return { done: await shellReady() };
   });
@@ -6150,7 +6114,28 @@ async function managerMergeCheckoutState(path) {
   };
 }
 
+// A fresh macOS PTY can still be in canonical mode and reject a long command.
+export async function submitFreshPaneCommand(ctx, paneId, command, execute = run) {
+  const marker = "__PI_HERDSMAN_READY_" + randomUUID() + "__";
+  await submitPaneCommand(ctx, paneId, "echo " + marker, execute);
+  await nestedPaneInput(
+    ctx,
+    [
+      "pane",
+      "wait-output",
+      paneId,
+      "--regex",
+      "^" + marker + "$",
+      "--timeout",
+      String(OBSERVATION_TIMEOUT_MS),
+    ],
+    execute,
+  );
+  await submitPaneCommand(ctx, paneId, command, execute);
+}
+
 async function startManagerMergeOrdinaryLead(ctx) {
+  markStage(ctx, "manager-merge-ordinary-lead-setup");
   const gate = join(ctx.paths.root, "manager-merge-ordinary-lead");
   const { pane } = await nestedCommand(ctx, [
     "pane",
@@ -6163,9 +6148,11 @@ async function startManagerMergeOrdinaryLead(ctx) {
     ctx.primaryCheckoutPath,
     "--no-focus",
   ]);
+  markStage(ctx, "manager-merge-ordinary-lead-pane");
   assert.ok(pane?.pane_id && pane.pane_id !== ctx.rootPaneId);
   assert.equal(pane.workspace_id, ctx.rootWorkspaceId);
   assert.equal(resolve(pane.cwd), resolve(ctx.primaryCheckoutPath));
+  markStage(ctx, "manager-merge-ordinary-lead-launch");
   const prompt = "MANAGER_MERGE_HOLD_ORDINARY_LEAD";
   const args = [
     ...candidateArgs({ ...ctx, model: "smoke-faux/manager-merge-ordinary-lead" }),
@@ -6173,7 +6160,7 @@ async function startManagerMergeOrdinaryLead(ctx) {
     "bash",
     prompt,
   ];
-  await submitPaneCommand(
+  await submitFreshPaneCommand(
     ctx,
     pane.pane_id,
     rootCandidateCommand(["env", `SMOKE_MANAGER_MERGE_GATE=${gate}`, ...worktreePiCommand(args)]),
@@ -6804,6 +6791,7 @@ function supportedPiInvocation(proc) {
 }
 
 function candidateProcessMatch(proc, extension, integration) {
+  if (proc[verifiedMacStartup]) return "mac-startup";
   if (Array.isArray(proc.argv)) {
     if (
       supportedPiInvocation(proc) &&
@@ -6936,50 +6924,93 @@ export async function bestEffortProcessDiagnostics(...args) {
   }
 }
 
-// Store only the time range of each fixed observation class, never process data.
-export function retainInstalledMacObservation(summary, records, elapsedMs) {
-  const classes = new Set(
-    records === null
-      ? ["observationError"]
-      : records.length === 0
-        ? ["noDescendantPanes"]
-        : records.map((record) => {
-            if (record.error === "no foreground process records") return "noForegroundRecords";
-            if (record.error) return "observationError";
-            if (record.processMatch)
-              return Number.isSafeInteger(record.pid) && record.pid > 0 ? "matched" : "invalidPid";
-            if (!record.argvPresent && !record.cmdlinePresent)
-              return record.processName === "node" || record.processName === "pi"
-                ? "piOrNodeWithoutArguments"
-                : "otherWithoutArguments";
-            if (!record.supportedInvocation) return "invocationMismatch";
-            return (
-              record.argvPresent
-                ? record.candidateExtensionArgMatch
-                : record.candidateExtensionCmdlineMatch
-            )
-              ? "integrationArgumentMismatch"
-              : "candidateArgumentMismatch";
-          }),
-  );
-  for (const kind of classes) {
-    const range = (summary[kind] ??= { firstMs: elapsedMs, lastMs: elapsedMs });
-    range.lastMs = elapsedMs;
+async function verifyCandidatePane(ctx, paneId, info) {
+  const proc = macCandidate(info?.process_info, paneId);
+  if (!ctx.macStartup || !proc) return;
+  const { pid } = proc;
+  const dir = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
+  const witness = await readMacStartupJson(join(dir, "smoke-mac-startup-" + pid + ".json"), 8192);
+  if (
+    !witness ||
+    typeof witness.piSessionFile !== "string" ||
+    !isSessionDescendant(ctx.paths.piSessions, witness.piSessionFile)
+  )
+    return;
+  const managed = ctx.scenario === "herdr-tui" && paneId !== ctx.rootPaneId;
+  let receipt, state, ready;
+  if (managed) {
+    const label = witness.agentLabel;
+    if (
+      !["smoke-core-implementer", "smoke-core-next", "smoke-core-scout"].includes(label) ||
+      typeof witness.mailbox !== "string"
+    )
+      return;
+    const root = await rootSessionSnapshot(ctx);
+    if (!root) return;
+    const entries = sessionEntries(root.contents);
+    const ownerId = entries.find((entry) => entry.type === "session")?.id;
+    if (label === "smoke-core-scout") {
+      const parent = macAssignment(entries, ownerId, "smoke-core-implementer");
+      if (!parent || parent.session_id !== witness.ownerSessionId) return;
+      const session = await exactIsolatedSession(ctx, parent.session_id);
+      if (!session || session.path !== parent.session_path) return;
+      receipt = macAssignment(sessionEntries(session.contents), session.id, label);
+    } else receipt = macAssignment(entries, ownerId, label);
+    if (!receipt) return;
+    const name = basename(witness.mailbox);
+    const mailbox = join(dir, "mailboxes-v5", name);
+    if (
+      !/^[0-9a-f]{32}$/.test(name) ||
+      mailbox !== witness.mailbox ||
+      !(await lstat(mailbox)).isDirectory()
+    )
+      return;
+    [state, ready] = await Promise.all(
+      ["state.json", "startup.json"].map((file) => readMacStartupJson(join(mailbox, file), 65536)),
+    );
   }
+  // The startup sample precedes both observations. Recheck the same generation afterwards.
+  const [listing, current] = await Promise.all([
+    tryNestedCommand(ctx, ["agent", "list"]),
+    tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]),
+  ]);
+  if (!listing.ok || !current.ok || macCandidate(current.value?.process_info, paneId)?.pid !== pid)
+    return;
+  const { stdout } = await run(ctx.macStartup.helper, [String(pid), "execution"], {
+    encoding: "buffer",
+    env: {},
+    timeout: 1000,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024 + 8192,
+  }).catch(() => ({}));
+  if (!stdout) return;
+  const live = parseCoreProcessSnapshot(stdout, "execution", "darwin");
+  if (
+    matchesMacStartup({
+      ...ctx.macStartup,
+      witness,
+      pane: { paneId, pid },
+      agents: listing.value.agents,
+      live,
+      managed,
+      state,
+      ready,
+      receipt,
+    })
+  )
+    proc[verifiedMacStartup] = true;
 }
 
-function observeCandidatePane(ctx, paneId, diagnostic) {
-  const bracket = diagnostic?.before(paneId);
-  const request = tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
-  if (!diagnostic) return request;
-  return request.then((result) => {
-    try {
-      diagnostic.after(paneId, bracket, result.value?.process_info?.foreground_processes);
-    } catch {
-      // Diagnostic evidence cannot veto the acceptance observation.
-    }
-    return result;
-  });
+async function observeCandidatePane(ctx, paneId) {
+  const result = await tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+  if (result.ok) await verifyCandidatePane(ctx, paneId, result.value);
+  return result;
+}
+
+async function managerCandidatePane(ctx, paneId) {
+  const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+  await verifyCandidatePane(ctx, paneId, info);
+  return info;
 }
 
 async function inspectCandidateProcesses(ctx, reportArguments = false) {
@@ -6989,7 +7020,7 @@ async function inspectCandidateProcesses(ctx, reportArguments = false) {
     listedPanes(listed.value),
     ctx.rootPaneId,
     async (paneId) => {
-      const result = await observeCandidatePane(ctx, paneId, ctx.macPoll?.descendants);
+      const result = await observeCandidatePane(ctx, paneId);
       if (!result.ok) throw observationFailure(result.error);
       return result.value;
     },
@@ -7962,21 +7993,8 @@ async function runCoreSmoke(ctx) {
     ctx,
     "core-delegation",
     async () => {
-      const macObservations = ctx.installedMacProcessObservations;
-      const inspection = await inspectCandidateProcesses(ctx, Boolean(macObservations)).catch(
-        (error) => {
-          if (macObservations && error?.code === "SMOKE_OBSERVATION")
-            retainInstalledMacObservation(
-              macObservations.descendants,
-              null,
-              Date.now() - startedAt,
-            );
-          throw error;
-        },
-      );
+      const inspection = await inspectCandidateProcesses(ctx, !!ctx.macStartup);
       const elapsedMs = Date.now() - startedAt;
-      if (macObservations)
-        retainInstalledMacObservation(macObservations.descendants, inspection.records, elapsedMs);
       retainCoreObservation(ctx, inspection.records, elapsedMs);
       for (const item of inspection.verified) {
         observed.set(`${item.paneId}\0${item.pid}`, item);
@@ -8034,7 +8052,6 @@ async function runCoreSmoke(ctx) {
       const paneCount = distinctPaneCount([...observed.values()]);
       if (session && ctx.assistantResult) {
         ctx.lastVerified = "scenario_session_result_observed";
-        if (macObservations) macObservations.rootCompletionFirstMs ??= Date.now() - startedAt;
       }
       const scenarioReady = !!ctx.assistantResult && paneCount >= 2 && !!ctx.coreRootProcess;
       const provenanceObservation =
@@ -13933,9 +13950,7 @@ export async function collectDiagnostics(
         ? diagnostics.processes.filter((record) => record.processMatch).length
         : null,
       rootSessionObserved: !diagnostics.rootSession?.error,
-      ...(ctx.installedMacProcessObservations
-        ? { installedMacProcessObservations: ctx.installedMacProcessObservations }
-        : {}),
+
       ...(diagnostics.coreDelegation
         ? {
             coreDelegation: sanitizedCoreDelegation(diagnostics.coreDelegation),
@@ -14559,7 +14574,9 @@ function sanitizedProcessRecords(records) {
     parentPid: pid(record?.parentPid),
     processName: ["pi", "node", "other"].includes(record?.processName) ? record.processName : null,
     processMatch: record?.processMatch === true,
-    processMatchSource: ["argv", "cmdline", "process-title"].includes(record?.processMatchSource)
+    processMatchSource: ["argv", "cmdline", "process-title", "mac-startup"].includes(
+      record?.processMatchSource,
+    )
       ? record.processMatchSource
       : null,
     ...(["candidate-start", "core-gate"].includes(record?.stage)
@@ -16961,6 +16978,11 @@ async function main() {
     return runHerdrCoreSmoke(args, installedDirectory);
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
   const scenario = args.scenario;
+  const macStartup =
+    process.platform === "darwin" &&
+    args.simulated &&
+    ((installedDirectory !== undefined && scenario === "herdr-tui") ||
+      ["manager-handoff", "manager-merge"].includes(scenario));
   let preflightEvidence;
   let model;
   let installed;
@@ -16969,7 +16991,10 @@ async function main() {
       installed = await installedSmokePackage(installedDirectory);
     preflightEvidence = await preflight(pkg);
     model = await selectSmokeModel(args);
-    if (!installed) await run("npm", ["run", "build"], { cwd: repoRoot });
+    if (!installed) {
+      await run("npm", ["run", "build"], { cwd: repoRoot });
+      if (macStartup) await run("sh", ["scripts/build-herdr-core-observer.sh"], { cwd: repoRoot });
+    }
   } catch (error) {
     console.error(`smoke ${scenario}: SETUP FAIL\n${formatSmokeFailure(error, "preflight-build")}`);
     try {
@@ -17023,10 +17048,7 @@ async function main() {
   const ctx = {
     repoRoot,
     candidateExtension: installed?.extension ?? join(repoRoot, "dist", "index.js"),
-    installedMacProcessObservations:
-      installed && scenario === "herdr-tui" && process.platform === "darwin"
-        ? { root: {}, descendants: {}, rootCompletionFirstMs: null }
-        : undefined,
+
     herdrStateExtension: paths.herdrStateExtension,
     ...(scenario === "chief-tree" || scenario === "supervisor-agent"
       ? {
@@ -17053,32 +17075,7 @@ async function main() {
     expectedPiVersion: preflightEvidence.piVersion,
     preflight: preflightEvidence,
   };
-  if (ctx.installedMacProcessObservations) {
-    let artifacts;
-    const sample = async (pid, detail, signal) => {
-      artifacts ??= installedHerdrCoreSmokeArtifacts(installedDirectory);
-      const { helper } = await artifacts;
-      return readMacProcess(helper, pid, detail, signal);
-    };
-    const classify = (execution, signal) => {
-      if (!execution) return "argumentsUnavailable";
-      const { argv } = execution;
-      if (!supportedPiInvocation({ argv })) return "invocationMismatch";
-      if (!hasExtensionArg(argv, ctx.candidateExtension))
-        return classifyCandidateArgument(
-          execution,
-          ctx.candidateExtension,
-          [ctx.herdrStateExtension, ctx.simulatedProviderExtension],
-          signal,
-        );
-      if (!hasExtensionArg(argv, ctx.herdrStateExtension)) return "integrationArgumentMismatch";
-      return "invocationExtensionMatch";
-    };
-    ctx.macPoll = {
-      root: macPollDiagnostic(sample, classify, 1),
-      descendants: macPollDiagnostic(sample, classify, 2, ctx.simulated),
-    };
-  }
+
   ctx.initialPrompt = initialPromptForScenario(scenario, ctx);
   let failure;
   let phase = "setup";
@@ -17130,23 +17127,32 @@ async function main() {
     ctx.parentEnv = { ...parent.env, HERDR_WORKSPACE_ID: ctx.rootWorkspaceId };
     if (ctx.simulatedProviderExtension) {
       await copyFile(join(repoRoot, "scripts", "smoke-faux.mjs"), ctx.simulatedProviderExtension);
-      if (ctx.macPoll && ctx.simulated) {
-        ctx.macStartup = (async () => {
-          const { helper } = await installedHerdrCoreSmokeArtifacts(installedDirectory);
-          const build = {
-            version: installed.packageId.slice(installed.packageId.lastIndexOf("@") + 1),
-            sha256: createHash("sha256")
-              .update(await readFile(ctx.candidateExtension))
-              .digest("hex"),
-          };
-          const smokeRun = randomUUID();
-          await writeFile(
-            join(paths.piAgent, "smoke-mac-startup.json"),
-            JSON.stringify({ helper, smokeRun }),
-            { flag: "wx", mode: 0o600 },
-          );
-          return { build, smokeRun };
-        })().catch(() => undefined);
+      if (macStartup) {
+        const { helper } = await installedHerdrCoreSmokeArtifacts(installedDirectory ?? repoRoot);
+        const build = {
+          version: installed?.packageId.split("@").at(-1) ?? pkg.version,
+          sha256: createHash("sha256")
+            .update(await readFile(ctx.candidateExtension))
+            .digest("hex"),
+        };
+        ctx.macStartup = {
+          helper,
+          build,
+          smokeRun: randomUUID(),
+          node: await realpath(process.execPath),
+          uid: process.getuid(),
+        };
+        await writeFile(
+          join(paths.piAgent, "smoke-mac-startup.json"),
+          JSON.stringify({
+            helper,
+            smokeRun: ctx.macStartup.smokeRun,
+            candidate: ctx.candidateExtension,
+            integration: ctx.herdrStateExtension,
+            cli: await realpath(worktreePi),
+          }),
+          { flag: "wx", mode: 0o600 },
+        );
       }
       if (scenario === "herdr-tui" || scenario === "continuation" || scenario === "active-stop")
         await prepareFauxAgentOverlays(
@@ -17328,7 +17334,6 @@ async function main() {
       pkg.piHerdsman.runtime.herdr.version,
     );
     ctx.rootPaneId = await startCandidate(ctx);
-    ctx.macPoll?.root.stop();
     if (scenario === "continuation") await promptContinuationRoot(ctx);
     if (scenario === "agent-crash-recovery") {
       await waitForEvidence(
@@ -17354,7 +17359,6 @@ async function main() {
     }
     phase = "scenario";
     await runScenario(ctx, scenario);
-    ctx.macPoll?.descendants.stop();
     if (
       ctx.simulated &&
       ["herdr-tui", "continuation", "chief-tree", "role-switching", "terminal-failure"].includes(
@@ -17425,8 +17429,6 @@ async function main() {
     if (scenario === "deep-chain") console.log(`deep-chain: ${JSON.stringify(ctx.deepChain)}`);
     console.log(`authentication: ${ctx.authMechanism}`);
   } catch (error) {
-    ctx.macPoll?.root.stop();
-    ctx.macPoll?.descendants.stop();
     failure = { phase, error };
     console.error(
       `smoke ${scenario}: ${classifySmokeFailure(phase, error).replace("_", " ")}\n${formatSmokeFailure(error, ctx.stage)}`,
@@ -17562,10 +17564,6 @@ async function main() {
       ctx.evidenceSaveFailed = true;
     }
   } finally {
-    const macPollSummary = ctx.macPoll && {
-      root: ctx.macPoll.root.stop(),
-      descendants: ctx.macPoll.descendants.stop(),
-    };
     // Capture routing identity before cleanup can remove the isolated state.
     const parentOwnership = sanitizedFailureEvidence(
       { ...ctx, owned },
@@ -17574,8 +17572,7 @@ async function main() {
       "PENDING",
     ).parentOwnership;
     const cleanupError = await cleanup(paths, owned, ctx);
-    if (macPollSummary)
-      console.log("installed macOS passive process observations:", JSON.stringify(macPollSummary));
+
     if (cleanupError) {
       console.error("cleanup: FAIL");
       process.exitCode = 1;

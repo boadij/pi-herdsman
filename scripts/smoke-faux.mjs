@@ -1,6 +1,6 @@
-import { appendFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { readFile, stat, writeFile } from "node:fs/promises";
-import { execFile, execFileSync } from "node:child_process";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,8 +12,9 @@ import {
   getCurrentSystemPrompt,
 } from "@earendil-works/pi-ai";
 
-// This callback receives the result only while the same Pi process is still alive.
-async function recordMacStartup(dir, piSessionId, piSessionFile) {
+// Pi changes its OS title before loading extensions. Verify the retained invocation and
+// an actual Herdsman registration here; never persist the command line or environment.
+function recordMacStartup(pi, dir, piSessionId, piSessionFile) {
   const {
     HERDR_PANE_ID: paneId,
     PI_HERDSMAN_RUN_ID: runId,
@@ -22,54 +23,48 @@ async function recordMacStartup(dir, piSessionId, piSessionFile) {
     PI_HERDSMAN_WORKSPACE_ID: workspaceId,
     PI_HERDSMAN_MAILBOX: mailbox,
   } = process.env;
+  if (!paneId || !piSessionId || !piSessionFile) return;
+  const { helper, smokeRun, candidate, integration, cli } = JSON.parse(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR, "smoke-mac-startup.json"), "utf8"),
+  );
+  const extensions = process.argv.flatMap((arg, i) =>
+    arg === "--extension" ? [process.argv[i + 1]] : [],
+  );
   if (
-    !paneId ||
-    !runId ||
-    !ownerSessionId ||
-    !workspaceId ||
-    !mailbox ||
-    !["smoke-core-implementer", "smoke-core-next"].includes(agentLabel) ||
-    !/^[0-9a-f-]{36}$/i.test(piSessionId) ||
-    !piSessionFile
+    realpathSync(process.argv[1]) !== cli ||
+    ![candidate, integration].every(
+      (path) => extensions.filter((arg) => arg === path).length === 1,
+    ) ||
+    ![...pi.getAllTools(), ...pi.getCommands()].some((item) => item.sourceInfo?.path === candidate)
   )
     return;
-  const { helper, smokeRun } = JSON.parse(
-    await readFile(join(process.env.PI_CODING_AGENT_DIR, "smoke-mac-startup.json"), "utf8"),
-  );
+  const sha256 = createHash("sha256").update(readFileSync(candidate)).digest("hex");
   const pid = process.pid;
-  const child = execFile(
-    helper,
-    [String(pid), "instance"],
-    {
-      env: {},
-      timeout: 1000,
-      killSignal: "SIGKILL",
-      maxBuffer: 512,
-    },
-    (error, instance) => {
-      if (error) return;
-      void writeFile(
-        join(dir, `smoke-mac-startup-${piSessionId}.json`),
-        JSON.stringify({
-          smokeRun,
-          pid,
-          instance,
-          paneId,
-          runId,
-          ownerSessionId,
-          agentLabel,
-          workspaceId,
-          mailbox,
-          piSessionId,
-          piSessionFile,
-        }),
-        { flag: "wx", mode: 0o600 },
-      ).catch(() => {});
-    },
+  const instance = execFileSync(helper, [String(pid), "instance"], {
+    env: {},
+    timeout: 1000,
+    killSignal: "SIGKILL",
+    maxBuffer: 512,
+    encoding: "utf8",
+  });
+  writeFileSync(
+    join(dir, "smoke-mac-startup-" + pid + ".json"),
+    JSON.stringify({
+      smokeRun,
+      pid,
+      instance,
+      paneId,
+      runId,
+      ownerSessionId,
+      agentLabel,
+      workspaceId,
+      mailbox,
+      piSessionId,
+      piSessionFile,
+      sha256,
+    }),
+    { flag: "wx", mode: 0o600 },
   );
-  child.unref();
-  child.stdout?.unref?.();
-  child.stderr?.unref?.();
 }
 
 export function matchesProjectMessageContent(actual, expected) {
@@ -2287,9 +2282,11 @@ export default function install(pi) {
     const evidenceDir = join(process.env.PI_CODING_AGENT_DIR, "pi-herdsman", "runtime");
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
     if (process.platform === "darwin" && event.reason === "startup") {
-      void recordMacStartup(evidenceDir, sessionId, ctx.sessionManager.getSessionFile()).catch(
-        () => {},
-      );
+      try {
+        recordMacStartup(pi, evidenceDir, sessionId, ctx.sessionManager.getSessionFile());
+      } catch {
+        // Missing configuration or proof never authorizes a match.
+      }
     }
     appendFileSync(
       join(evidenceDir, "smoke-faux-session-start.jsonl"),
