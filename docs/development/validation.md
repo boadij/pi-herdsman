@@ -67,7 +67,8 @@ integrity. Prepare jobs do not publish or move registry tags.
 
 Validate installs that exact tarball into an isolated prefix and checks its
 contents, Pi extension discovery and skills. Supported native runners also
-exercise Core against the installed package with pinned Pi and Core; Windows
+exercise Herdr TUI and Core against the installed package with pinned runtimes.
+The installed smoke lanes do not build or load the checkout bundle. Windows
 checks package compatibility without executing any of the observers. Report
 hosted execution separately from build and inspection. The Linux hosts use GNU
 libc; this is not evidence for musl or older Linux distributions.

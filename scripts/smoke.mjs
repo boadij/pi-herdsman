@@ -31,6 +31,7 @@ import {
   isHerdrCoreHandlerStage,
   herdrCoreExecutables,
   installedHerdrCoreSmokeArtifacts,
+  installedSmokePackage,
   herdrCoreRelay,
   publicSmokeSummaryDirectory,
   writeHerdrCorePublicSummary,
@@ -3965,7 +3966,7 @@ export function requireNestedHerdrServer(status, sessionName, baseline) {
 }
 
 async function startCandidate(ctx) {
-  assert.equal(ctx.candidateExtension, join(ctx.repoRoot, "dist", "index.js"));
+  assert.ok(isAbsolute(ctx.candidateExtension), "candidate extension path must be absolute");
   assert.equal(
     ctx.herdrStateExtension,
     join(ctx.paths.piAgent, "extensions", "herdr-agent-state.ts"),
@@ -16110,10 +16111,12 @@ async function main() {
   const args = parseSmokeArgs(process.argv.slice(2));
   const installedDirectory = process.env.PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR;
   if (installedDirectory !== undefined) {
-    if (args.scenario !== "herdr-core" || !args.simulated)
-      throw new Error("PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR requires herdr-core --simulated");
+    if (!["herdr-core", "herdr-tui"].includes(args.scenario) || !args.simulated)
+      throw new Error(
+        "PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR requires herdr-core or herdr-tui with --simulated",
+      );
     if (process.env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR !== undefined)
-      throw new Error("Installed Core smoke does not support checkout-source public summaries");
+      throw new Error("Installed smoke does not support checkout-source public summaries");
   }
   if (args.scenario === "herdr-core" || args.scenario === "herdr-core-supervision")
     return runHerdrCoreSmoke(args, installedDirectory);
@@ -16121,10 +16124,13 @@ async function main() {
   const scenario = args.scenario;
   let preflightEvidence;
   let model;
+  let installed;
   try {
+    if (installedDirectory !== undefined)
+      installed = await installedSmokePackage(installedDirectory);
     preflightEvidence = await preflight(pkg);
     model = await selectSmokeModel(args);
-    await run("npm", ["run", "build"], { cwd: repoRoot });
+    if (!installed) await run("npm", ["run", "build"], { cwd: repoRoot });
   } catch (error) {
     console.error(`smoke ${scenario}: SETUP FAIL\n${formatSmokeFailure(error, "preflight-build")}`);
     try {
@@ -16177,7 +16183,7 @@ async function main() {
   const owned = {};
   const ctx = {
     repoRoot,
-    candidateExtension: join(repoRoot, "dist", "index.js"),
+    candidateExtension: installed?.extension ?? join(repoRoot, "dist", "index.js"),
     herdrStateExtension: paths.herdrStateExtension,
     ...(scenario === "chief-tree" || scenario === "supervisor-agent"
       ? {
@@ -16198,7 +16204,7 @@ async function main() {
     managerRecoveryDiagnostics: args.managerRecoveryDiagnostics,
     managerExternalRemoval: args.managerExternalRemoval,
     managerRemovalAcceptance: args.managerRemovalAcceptance,
-    expectedPackage: `${pkg.name}@${pkg.version}`,
+    expectedPackage: installed?.packageId ?? `${pkg.name}@${pkg.version}`,
     scenario,
     owned,
     expectedPiVersion: preflightEvidence.piVersion,
@@ -16209,8 +16215,9 @@ async function main() {
   let phase = "setup";
   let evidence;
   try {
-    ctx.rootCwd =
-      scenario === "manager-bootstrap"
+    ctx.rootCwd = installed
+      ? paths.root
+      : scenario === "manager-bootstrap"
         ? join(paths.root, "manager-bootstrap-project")
         : scenario === "agent-crash-recovery"
           ? join(paths.root, "crash-recovery-project")
@@ -16225,6 +16232,8 @@ async function main() {
                 scenario === "supervisor-agent"
               ? await prepareManagerRepository(paths)
               : repoRoot;
+    if (installed)
+      await copyFile(join(installedDirectory, "package.json"), join(ctx.rootCwd, "package.json"));
     if (scenario === "manager-bootstrap") await mkdir(ctx.rootCwd);
     if (scenario === "agent-crash-recovery" || scenario === "deep-chain")
       await mkdir(ctx.rootCwd, { recursive: true });
