@@ -264,6 +264,8 @@ import {
   readEffectiveConfig,
   readProjectOverrides,
   updateProjectOverride,
+  readPrivateRepositoryOverrides,
+  updatePrivateRepositoryOverride,
   updateConfig,
   validByteLimit,
   validMaxAgentDepth,
@@ -2322,6 +2324,8 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       readEffectiveConfig,
       readProjectOverrides,
       updateProjectOverride,
+      readPrivateRepositoryOverrides,
+      updatePrivateRepositoryOverride,
       contextAgentDefinitions,
       resolveDefinition: (...[category, name, options]: Parameters<typeof resolveDefinition>) =>
         category === "lead" &&

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as realFs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -86,6 +87,8 @@ const {
   setManagerGitPushPreapproved,
   readEffectiveConfig,
   readProjectOverrides,
+  readPrivateRepositoryOverrides,
+  updatePrivateRepositoryOverride,
   updateConfig,
   updateProjectOverride,
   validByteLimit,
@@ -890,5 +893,129 @@ test("config updates honor the shared process lock", () => {
     );
   } finally {
     release();
+  }
+});
+
+test("private repository preferences are shared without dirtying linked worktrees", () => {
+  const root = realFs.mkdtempSync(join(tmpdir(), "pi-herdsman-private-config-"));
+  const cwd = join(root, "primary");
+  const linked = join(root, "linked");
+  const clone = join(root, "clone");
+  const git = (path: string, ...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: path,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  try {
+    git(root, "init", "-q", "-b", "main", cwd);
+    realFs.mkdirSync(join(cwd, ".pi"));
+    const projectPath = join(cwd, ".pi", "settings.json");
+    const shared = '{"piHerdsman":{"autoActivateManager":false},"theme":"dark"}\n';
+    realFs.writeFileSync(projectPath, shared);
+    git(cwd, "add", ".pi/settings.json");
+    git(
+      cwd,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "initial",
+    );
+    git(cwd, "worktree", "add", "-qb", "topic", linked);
+    realFs.writeFileSync(
+      join(linked, ".pi", "settings.json"),
+      '{"piHerdsman":{"autoActivateManager":true}}\n',
+    );
+    git(linked, "add", ".pi/settings.json");
+    git(
+      linked,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "project override",
+    );
+    git(root, "clone", "-q", cwd, clone);
+    const ctx = { cwd, isProjectTrusted: () => true };
+    const other = { ...ctx, cwd: linked };
+    const repository = readPrivateRepositoryOverrides(ctx)!;
+    assert.equal(repository.root, readPrivateRepositoryOverrides(other)?.root);
+    assert.deepEqual(repository.overrides, {});
+    updatePrivateRepositoryOverride(ctx, "autoActivateManager", true, repository.root);
+    updatePrivateRepositoryOverride(other, "contextRetirement", false, repository.root);
+    assert.deepEqual(readPrivateRepositoryOverrides(ctx)?.overrides, {
+      autoActivateManager: true,
+      contextRetirement: false,
+    });
+    assert.equal(readEffectiveConfig(ctx).autoActivateManager, true);
+    assert.equal(readEffectiveConfig(other).contextRetirement, false);
+    assert.equal(readEffectiveConfig({ ...ctx, cwd: clone }).autoActivateManager, false);
+    assert.equal(
+      readPrivateRepositoryOverrides({ ...ctx, isProjectTrusted: () => false }),
+      undefined,
+    );
+    assert.equal(readPrivateRepositoryOverrides({ ...ctx, cwd: root }), undefined);
+    assert.equal(git(cwd, "status", "--porcelain"), "");
+    assert.equal(git(linked, "status", "--porcelain"), "");
+    assert.equal(realFs.readFileSync(projectPath, "utf8"), shared);
+    assert.throws(
+      () =>
+        updatePrivateRepositoryOverride(
+          { ...ctx, cwd: clone },
+          "autoActivateManager",
+          true,
+          repository.root,
+        ),
+      /changed/,
+    );
+    assert.throws(
+      () =>
+        updatePrivateRepositoryOverride(
+          { ...ctx, isProjectTrusted: () => false },
+          "autoActivateManager",
+          true,
+          repository.root,
+        ),
+      /changed/,
+    );
+    assert.throws(
+      () =>
+        updatePrivateRepositoryOverride(
+          ctx,
+          "managerGitManagementEnabled" as never,
+          true,
+          repository.root,
+        ),
+      /key/,
+    );
+    updatePrivateRepositoryOverride(ctx, "autoActivateManager", undefined, repository.root);
+    assert.equal(readEffectiveConfig(ctx).autoActivateManager, false);
+    assert.equal(readEffectiveConfig(other).autoActivateManager, true);
+    updatePrivateRepositoryOverride(other, "contextRetirement", undefined, repository.root);
+    const privatePath = join(repository.root, "config.json");
+    assert.equal(realFs.existsSync(privatePath), false);
+    realFs.writeFileSync(privatePath, '{"managerGitManagementEnabled":"full"}');
+    assert.throws(() => readEffectiveConfig(ctx), /unsupported piHerdsman field/);
+    assert.throws(
+      () => updatePrivateRepositoryOverride(ctx, "contextRetirement", false, repository.root),
+      /unsupported piHerdsman field/,
+    );
+    assert.equal(
+      realFs.readFileSync(privatePath, "utf8"),
+      '{"managerGitManagementEnabled":"full"}',
+    );
+    assert.equal(git(cwd, "status", "--porcelain"), "");
+    assert.equal(git(linked, "status", "--porcelain"), "");
+  } finally {
+    realFs.rmSync(root, { recursive: true, force: true });
   }
 });

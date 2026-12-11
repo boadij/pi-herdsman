@@ -74,6 +74,34 @@ continue to use the bundled, project-local, and user agent-definition
 locations described in the
 [agent-definition guide](../guides/agent-definitions.md).
 
+## Private repository preferences
+
+For personal repository-specific settings, prefer **Private repository** in
+the Settings selector. The same two preferences can be stored as flat JSON in
+`<git-common-dir>/pi-herdsman/config.json`, beside private Agent and Coordinator
+definitions:
+
+```json
+{
+  "autoActivateManager": true,
+  "contextRetirement": false
+}
+```
+
+Find the common directory using `git rev-parse --path-format=absolute --git-common-dir`.
+The private layer is shared by trusted linked worktrees of one local clone,
+takes precedence over project settings, and does not change checkout files.
+Omitted properties inherit project or global values. The last private override
+can be removed without touching Pi's project settings. Independent clones do
+not inherit private files. A non-Git or untrusted context has no private layer.
+Malformed applicable configuration is reported rather than silently ignored.
+
+Use **Current project** for intentionally shared or branch-specific
+preferences; editing it may change Git status. Existing project preferences
+are not automatically migrated. Git management, integration, publication and
+worktree removal permissions remain user-owned, never project or private
+repository preferences.
+
 ## Schema and defaults
 
 The file contains only explicitly configured overrides. The accepted flat
