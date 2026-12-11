@@ -342,6 +342,7 @@ type LeadRoleTransitionHost = LeadTransitionHost & {
   controllerScope: ControllerScope;
   coordinationHealthy(): boolean;
   executionTools?(): string[];
+  withSelectedSupervisor?(tools: string[]): string[];
   focusExistingChief(ctx: ExtensionContext): void;
   getLeadTools(): string[] | undefined;
   isCurrentChief(ctx: ExtensionContext): boolean;
@@ -539,7 +540,12 @@ type LeadRuntimeOptions = {
   >;
   agentEventOptions: Omit<
     Parameters<typeof createLeadAgentEventRuntime>[0],
-    "controller" | "herdRun" | "leadInboxRuntime" | "consumeChiefStartPreflight" | "executionPrompt"
+    | "controller"
+    | "herdRun"
+    | "leadInboxRuntime"
+    | "consumeChiefStartPreflight"
+    | "executionPrompt"
+    | "selectSupervisorTool"
   >;
   sessionStartOptions: Omit<
     Parameters<typeof createLeadSessionStartRuntime>[0],
@@ -2254,6 +2260,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }
     | undefined;
   let sessionKind: SessionKindEntry | undefined;
+  let selectedSupervisor: "manager" | "chief" | undefined;
+  let supervisorSelectionGeneration = 0;
+  const clearSupervisorSelection = () => {
+    selectedSupervisor = undefined;
+    supervisorSelectionGeneration++;
+  };
   let assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
   let verifiedManagedAssignment: { sessionId: string; assignment: ProjectAssignment } | undefined;
   let managedLifecycle: "assigned" | "unavailable" | "retired" = "unavailable";
@@ -3076,12 +3088,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     });
   };
   const leadEntryEffects: LeadEntryEffects = {
-    advancePresenceGeneration: () => coordinationRuntime.advancePresenceGeneration(),
+    advancePresenceGeneration: () => {
+      clearSupervisorSelection();
+      coordinationRuntime.advancePresenceGeneration();
+    },
     clearChiefStartPreflight: () => inboxRuntime.clearStartPreflight(),
     resetSupervisionSnapshot: () => supervisionUiRuntime.reset(),
     removeCoordinatorPresence: () => coordinationRuntime.removeCoordinatorPresence(),
     reconcileRoleTools: () => roleTransitions.reconcileRoleTools(),
-    restoreLeadTools: () => pi.setActiveTools(executionTools()),
+    restoreLeadTools: () => pi.setActiveTools(executionToolsWithSelectedSupervisor()),
     persistRole,
     persistCoordinatorState: () => coordinationRuntime.persistCoordinatorState(),
     coordinationHealthy: () => coordinationRuntime.coordinationHealthy(),
@@ -3143,14 +3158,22 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     }
     return restrict(leadToolState.projectLeadTools(baseline, leadExecution.definition));
   };
-  const executionToolsWithSelectedSupervisor = (): string[] => {
-    const tools = executionTools();
-    if (sessionKind?.kind === "managed") return tools;
-    const active = new Set(pi.getActiveTools());
-    const selected = options.supervisorToolNames.filter((name) => active.has(name));
-    if (selected.length === 1 && !tools.includes(selected[0]!)) tools.push(selected[0]!);
-    return tools;
+  // Active Pi tools are a projection, not the source of supervisor selection.
+  const withSelectedSupervisor = (tools: string[]): string[] => {
+    if (
+      sessionKind?.kind !== "ordinary" ||
+      activeLeadRole(leadRuntime) !== "lead" ||
+      leadRuntime.roleSuspended ||
+      leadExecutionPending ||
+      isQuarantinedSession() ||
+      !coordinationRuntime.coordinationHealthy() ||
+      !selectedSupervisor
+    )
+      return tools;
+    return leadToolState.appendRegisteredTools(tools, [`message_${selectedSupervisor}`]);
   };
+  const executionToolsWithSelectedSupervisor = (): string[] =>
+    withSelectedSupervisor(executionTools());
   const activationGuard = (_sessionId: string, role: "Chief" | "Manager"): void => {
     if (ordinaryTerminal?.coordinatorRole === "manager" && role === "Chief")
       throw new Error("A launched Core Manager cannot activate Chief");
@@ -3173,9 +3196,14 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     retireProjectAssignment,
     controllerScope: roleTransitionControllerScope,
     activationGuard,
-    advancePeerPresenceGeneration: () => coordinationRuntime.advancePresenceGeneration(),
-    setCoordinationHealthy: (healthy: boolean) =>
-      coordinationRuntime.setCoordinationHealthy(healthy),
+    advancePeerPresenceGeneration: () => {
+      clearSupervisorSelection();
+      coordinationRuntime.advancePresenceGeneration();
+    },
+    setCoordinationHealthy: (healthy: boolean) => {
+      if (!healthy) clearSupervisorSelection();
+      coordinationRuntime.setCoordinationHealthy(healthy);
+    },
     normalizeBaseTools: leadToolState.normalizeBaseTools,
     captureInheritedTools,
     inheritedProjection: () => {
@@ -3210,7 +3238,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     },
     appendRegisteredTools: leadToolState.appendRegisteredTools,
     normalizeLeadTools: leadToolState.normalizeLeadTools,
-    executionTools,
+    executionTools: executionToolsWithSelectedSupervisor,
+    withSelectedSupervisor,
     restoreLeadExecution: (ctx: ExtensionContext) => restoreLeadExecution(ctx),
     ownedTools: () => leadToolState.ownedTools,
     getLeadTools: () => leadToolState.getLeadTools(),
@@ -3238,8 +3267,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     enterLead,
     enterChief,
     waitForPeerPresence: () => coordinationRuntime.waitForPeerPresence(),
-    markLeadCoordinationUnhealthy: (ctx?: ExtensionContext) =>
-      coordinationRuntime.markLeadCoordinationUnhealthy(ctx),
+    markLeadCoordinationUnhealthy: (ctx?: ExtensionContext) => {
+      clearSupervisorSelection();
+      coordinationRuntime.markLeadCoordinationUnhealthy(ctx);
+    },
     reconcileRoleTools: () => roleTransitions.reconcileRoleTools(),
     enterSuspended,
     resetSupervisionSnapshot: () => supervisionUiRuntime.reset(),
@@ -4966,10 +4997,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     const saved =
       leadToolState.getLeadTools() ?? leadToolState.normalizeBaseTools(pi.getActiveTools());
     const baseline = [...saved];
-    const targetTools = restrictLeadAgentTools(
-      leadToolState.projectLeadTools(baseline, definition),
-      leadDelegationPolicy(ctx, definition),
-      hasOwnedRootAgents(ctx),
+    const targetTools = withSelectedSupervisor(
+      restrictLeadAgentTools(
+        leadToolState.projectLeadTools(baseline, definition),
+        leadDelegationPolicy(ctx, definition),
+        hasOwnedRootAgents(ctx),
+      ),
     );
     const previousExecution = leadExecution;
     const previousTools = pi.getActiveTools();
@@ -5004,7 +5037,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         inheritedProjection = undefined;
         leadExecution = { mode, valid: false, managed: false };
         try {
-          pi.setActiveTools(executionTools());
+          pi.setActiveTools(executionToolsWithSelectedSupervisor());
         } catch {
           // Preserve the original transition failure.
         }
@@ -5101,19 +5134,19 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const agentEvents = createLeadAgentEventRuntime({
     ...options.agentEventOptions,
     canListAgents: () => pi.getActiveTools().includes("list_agents"),
+    prepareLeadSupervisorStateMessage: async (ctx) => {
+      const generation = supervisorSelectionGeneration;
+      const observation = await options.agentEventOptions.prepareLeadSupervisorStateMessage(ctx);
+      return generation === supervisorSelectionGeneration && !ctx.signal?.aborted
+        ? observation
+        : undefined;
+    },
     selectSupervisorTool: (destination) => {
-      const selected =
-        sessionKind?.kind === "managed" &&
-        destination &&
-        (managedLifecycle !== "assigned" ||
-          leadExecutionPending ||
-          leadRuntime.roleSuspended ||
-          leadRuntime.chiefMode === "suspended" ||
-          !leadExecution?.valid ||
-          !leadExecution.managed)
-          ? undefined
-          : destination;
-      options.agentEventOptions.selectSupervisorTool?.(selected);
+      // No execution projection is available before session initialization.
+      if (!sessionKind) return;
+      selectedSupervisor = sessionKind.kind === "ordinary" ? destination : undefined;
+      // Managed Leads already derive this capability from assignment verification.
+      roleTransitions.reconcileRoleTools();
     },
     currentLeadRelativePolicy: () => {
       if (
@@ -5259,6 +5292,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     },
     activeTools: () => (leadExecutionPending ? startupTools : pi.getActiveTools()),
     clearLeadExecution: (ctx: ExtensionContext) => {
+      clearSupervisorSelection();
       ownStartup = undefined;
       coreAssignedIntent = undefined;
       coordinationRuntime.clearStartupAttestation();
@@ -5608,6 +5642,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let pendingCoordinatorStartup: (() => Promise<void>) | undefined;
   let startupGeneration = 0;
   pi.on("session_start", async (event, ctx) => {
+    clearSupervisorSelection();
     inheritedProjection = undefined;
     pendingCoordinatorStartup = undefined;
     const generation = ++startupGeneration;
@@ -5836,6 +5871,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     return { action: "handled" };
   });
   pi.on("session_tree", async (_event: unknown, ctx: ExtensionContext) => {
+    clearSupervisorSelection();
     roleTransitions.invalidateNavigation();
     if (isQuarantinedSession(ctx)) {
       pi.setActiveTools([]);
@@ -5856,6 +5892,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       controller.sessionTreeChanged(ctx, signal);
   });
   pi.on("session_shutdown", async (_event: unknown, ctx: ExtensionContext) => {
+    clearSupervisorSelection();
     roleTransitions.invalidateNavigation();
     abortedRoleChangeRun = false;
     chiefPrompt = undefined;
@@ -12534,12 +12571,13 @@ Current role: ${actual}.`,
         inheritingExecution !== undefined;
       if (canRetryCapture) {
         const current = host.pi.getActiveTools();
-        const permitted = host.normalizeLeadTools(
+        const baseline = host.normalizeLeadTools(
           current.filter(
             (name) =>
               !inheritingExecution.excluded.some((pattern) => matchesToolPattern(pattern, name)),
           ),
         );
+        const permitted = host.withSelectedSupervisor?.(baseline) ?? baseline;
         if (!sameToolSelection(current, permitted)) host.pi.setActiveTools(permitted);
         return;
       }

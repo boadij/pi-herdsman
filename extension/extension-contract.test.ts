@@ -8135,6 +8135,7 @@ test("registered message_manager publishes for a Lead initialized from its exact
     text: "registered message supervisor integration test",
   });
   const pi = fakePi({
+    allTools: [{ name: "message_manager" }],
     exec: (_command, args) =>
       args[0] === "worktree" && args[1] === "list"
         ? {

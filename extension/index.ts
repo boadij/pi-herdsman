@@ -2098,15 +2098,6 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         coreLead
           ? undefined
           : leadRuntimes.coordinationRuntime!.prepareLeadSupervisorStateMessage(ctx),
-      selectSupervisorTool: (destination?: "manager" | "chief") => {
-        const current = pi.getActiveTools();
-        const next = current.filter(
-          (name) => !(SUPERVISOR_TOOLS as readonly string[]).includes(name),
-        );
-        if (destination) next.push(`message_${destination}`);
-        if (next.length !== current.length || next.some((name, index) => name !== current[index]))
-          pi.setActiveTools(next);
-      },
       definitionRoster: () => startupDefinitionRoster,
       modelCatalog: (ctx: ExtensionContext) => {
         if (!pi.getActiveTools().includes("delegate_agent")) return undefined;

@@ -11551,6 +11551,16 @@ test("ordinary Lead uplink reaches its Manager while assigned branch targeting f
       JSON.stringify(lead.sentMessageCalls),
     );
     assert.ok(lead.pi.getActiveTools().includes("message_manager"));
+    // A profile projection must not infer the selected supervisor from Pi's
+    // mutable active tool set or lose it while rebuilding ordinary tools.
+    leadIsIdle = true;
+    lead.pi.setActiveTools(lead.pi.getActiveTools().filter((name) => name !== "message_manager"));
+    await lead.commandOptions.get("lead-orchestrate")!.handler("", leadCtx);
+    assert.ok(lead.pi.getActiveTools().includes("message_manager"));
+    assert.ok(!lead.pi.getActiveTools().includes("message_chief"));
+    await lead.commandOptions.get("lead-flexible")!.handler("", leadCtx);
+    assert.ok(lead.pi.getActiveTools().includes("message_manager"));
+    leadIsIdle = false;
     assert.equal(
       await lead.events.get("tool_call")![0]({ toolName: "message_manager", input: {} }, leadCtx),
       undefined,
