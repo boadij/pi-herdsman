@@ -80,6 +80,8 @@ const {
   setWorktreeRemovalPreapproved,
   effectiveMergePolicy,
   setManagerMergeOverride,
+  effectiveManagerGitManagement,
+  setManagerGitManagementOverride,
   readEffectiveConfig,
   readProjectOverrides,
   updateConfig,
@@ -335,6 +337,37 @@ test("Manager merge policy defaults off and repository overrides inherit, set, a
   assert.deepEqual(readConfig().worktreeRemovalPreapprovedRepos, []);
 });
 
+test("Manager Git management defaults off and follows only its user-owned permissions", () => {
+  const repo = "/repo-a";
+  updateConfig("managerMergeEnabled", "divergent");
+  assert.equal(effectiveManagerGitManagement(readConfig(), repo), false);
+  setManagerGitManagementOverride(repo, true, { global: false, override: undefined });
+  assert.equal(effectiveManagerGitManagement(readConfig(), repo), true);
+  assert.equal(effectiveManagerGitManagement(readConfig(), "/repo-b"), false);
+  assert.throws(
+    () => setManagerGitManagementOverride(repo, false, { global: false, override: undefined }),
+    /policy changed/,
+  );
+  updateConfig("managerGitManagementEnabled", true, false);
+  assert.throws(() => updateConfig("managerGitManagementEnabled", false, false), /policy changed/);
+  assert.throws(
+    () => setManagerGitManagementOverride(repo, false, { global: false, override: true }),
+    /policy changed/,
+  );
+  setManagerGitManagementOverride(repo, false, { global: true, override: true });
+  assert.equal(effectiveManagerGitManagement(readConfig(), repo), false);
+  setManagerGitManagementOverride(repo, undefined, { global: true, override: false });
+  assert.equal(effectiveManagerGitManagement(readConfig(), repo), true);
+  assert.throws(
+    () => updateConfig("managerGitManagementEnabled", "true" as never),
+    /managerGitManagement/,
+  );
+  assert.throws(
+    () => updateConfig("managerGitManagementOverrides", { [repo]: "divergent" } as never),
+    /managerGitManagement/,
+  );
+});
+
 test("merge policy writes reject stale snapshots under the config lock", () => {
   updateConfig("managerMergeEnabled", true);
   const snapshot = readConfig();
@@ -531,6 +564,8 @@ test("trusted project preferences override only the two supported global values"
       '{"piHerdsman":{"allowAgentCwdOverride":true}}',
       '{"piHerdsman":{"projectsDirectory":"~/Other"}}',
       '{"piHerdsman":{"chiefGitBootstrapWithoutConfirmation":true}}',
+      '{"piHerdsman":{"managerGitManagementEnabled":true}}',
+      '{"piHerdsman":{"managerGitManagementOverrides":{"/repo-a":true}}}',
       "{",
     ]) {
       realFs.writeFileSync(`${cwd}/.pi/settings.json`, content);

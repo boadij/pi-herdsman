@@ -10,6 +10,8 @@ import {
   DEFAULT_MAX_AGENT_DEPTH,
   DEFAULT_STATUS_WIDGET_MAX_ROWS,
   effectiveMergePolicy,
+  effectiveManagerGitManagement,
+  setManagerGitManagementOverride,
 } from "../config.ts";
 import {
   discoverGlobalAgentDefinition,
@@ -70,6 +72,9 @@ type LeadCommandHost = {
   setRemovalPreauthorization: ReturnType<
     typeof import("./project.ts").createLeadProjectRuntime
   >["setRemovalPreauthorization"];
+  revalidateRepositorySettings: ReturnType<
+    typeof import("./project.ts").createLeadProjectRuntime
+  >["revalidateRepositorySettings"];
   setRepositoryMergeOverride: ReturnType<
     typeof import("./project.ts").createLeadProjectRuntime
   >["setRepositoryMergeOverride"];
@@ -162,6 +167,7 @@ export type LeadCommandBaseHost = Omit<
   | "roleActive"
   | "switchRole"
   | "refreshRole"
+  | "revalidateRepositorySettings"
   | "maybeFinishHerdRun"
   | "getThinkingLevel"
 >;
@@ -1306,6 +1312,21 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               help: "Ask managed Agents to finish their assignments as context fills up, instead of compacting their sessions. Follow-up work needs a new Agent.",
             },
             {
+              value: "manager-git-management",
+              category: "manager",
+              label: "Manage Git branches and remotes",
+              description:
+                repository &&
+                Object.hasOwn(config.managerGitManagementOverrides, repository.repoKey)
+                  ? effectiveManagerGitManagement(config, repository.repoKey)
+                    ? "On · Repository"
+                    : "Off · Repository"
+                  : config.managerGitManagementEnabled
+                    ? "On · Global"
+                    : "Off · Global",
+              help: "Allow Manager to switch to existing local branches and refresh remote-tracking refs from configured Git remotes.",
+            },
+            {
               value: "manager-merge",
               category: "manager",
               label: "Merge accepted branches",
@@ -1713,6 +1734,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           } catch (error) {
             ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
           }
+        } else if (selected === "manager-git-management") {
+          await this.openManagerGitManagementSetting(ctx);
         } else if (selected === "manager-merge") {
           await this.openMergeSetting(ctx);
         } else if (selected === "removal-confirmation") {
@@ -1949,6 +1972,75 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           continue;
         }
         ctx.ui.notify(`Merge accepted branches: ${label(setting)} (global).`);
+      }
+    },
+    async openManagerGitManagementSetting(ctx: ExtensionCommandContext): Promise<void> {
+      try {
+        const config = host.readConfig();
+        const repo = await host.getRemovalPreauthorization(ctx).catch(() => undefined);
+        const scope = await host.selectMenu(ctx, "Manage Git branches and remotes", [
+          ...(repo
+            ? [{ value: "repository", label: "Repository", description: repo.repoKey }]
+            : []),
+          { value: "global", label: "Global" },
+        ]);
+        if (scope !== "global" && (scope !== "repository" || !repo)) return;
+        const repository = scope === "repository" ? repo : undefined;
+        const global = config.managerGitManagementEnabled;
+        const override = repository
+          ? config.managerGitManagementOverrides[repository.repoKey]
+          : undefined;
+        const previous = repository ? override : global;
+        const current = previous === undefined ? "inherit" : previous ? "on" : "off";
+        const choice = await host.selectMenu(
+          ctx,
+          repository
+            ? "Repository · Manage Git branches and remotes"
+            : "Global · Manage Git branches and remotes",
+          markCurrent(
+            [
+              ...(repository
+                ? [
+                    {
+                      value: "inherit",
+                      label: global ? "Use global setting (On)" : "Use global setting (Off)",
+                    },
+                  ]
+                : []),
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
+            ],
+            current,
+          ),
+          current,
+        );
+        if (
+          !choice ||
+          choice === current ||
+          (choice !== "on" && choice !== "off" && !(repository && choice === "inherit"))
+        )
+          return;
+        const enabled = choice === "inherit" ? undefined : choice === "on";
+        if (
+          (enabled === true || (enabled === undefined && global && override === false)) &&
+          !(await ctx.ui.confirm(
+            repository
+              ? "Allow Manager Git management for this repository?"
+              : "Allow Manager Git management globally?",
+            "Managers may switch the primary checkout to existing local branches and fetch configured remotes to refresh remote-tracking refs without asking again.",
+            { signal: ctx.signal },
+          ))
+        )
+          return;
+        if (ctx.signal?.aborted || !ctx.hasUI) return;
+        if (repository) {
+          await host.revalidateRepositorySettings(ctx, repository.identity);
+          setManagerGitManagementOverride(repository.repoKey, enabled, { global, override });
+        } else {
+          host.updateConfig("managerGitManagementEnabled", enabled, global);
+        }
+      } catch (error) {
+        ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");
       }
     },
     async openRemovalSetting(ctx: ExtensionCommandContext): Promise<void> {

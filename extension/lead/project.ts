@@ -299,6 +299,18 @@ export type LeadProjectHost = {
   >;
 };
 
+// This serializes Herdsman mutations, not arbitrary execution in the checkout.
+export function acquireRepositoryMutationLock(
+  host: Pick<
+    LeadProjectHost,
+    "projectAssignmentPath" | "supervisionRuntime" | "acquireProcessLock"
+  >,
+  repoKey: string,
+) {
+  const lockPath = `${host.projectAssignmentPath(host.supervisionRuntime(), repoKey, "__integration__")}.lock`;
+  return host.acquireProcessLock(lockPath, { name: "repository mutation lock" });
+}
+
 export function createLeadProjectRuntime(host: LeadProjectHost) {
   const stopClosureEntry = STOP_CLOSURE_ENTRY;
   const stopClosureProof = (
@@ -1136,19 +1148,20 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         !integrated.targetBranch
       )
         throw new Error("Verified integration authorization is stale; worktree preserved");
+      const integratedTargetRef = `refs/heads/${integrated.targetBranch}`;
       const [source, target] = await Promise.all([
         host.pi.exec("git", ["rev-parse", "HEAD"], {
           cwd: candidate.checkoutPath,
           signal: operationSignal,
           timeout: 10_000,
         }),
-        host.pi.exec("git", ["merge-base", "--is-ancestor", integrated.sourceHead, "HEAD"], {
-          cwd: candidate.sourceCheckoutPath,
-          signal: operationSignal,
-          timeout: 10_000,
-        }),
+        host.pi.exec(
+          "git",
+          ["merge-base", "--is-ancestor", integrated.sourceHead, integratedTargetRef],
+          { cwd: candidate.sourceCheckoutPath, signal: operationSignal, timeout: 10_000 },
+        ),
       ]);
-      const branch = await host.pi.exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+      const branch = await host.pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], {
         cwd: candidate.sourceCheckoutPath,
         signal: operationSignal,
         timeout: 10_000,
@@ -1161,7 +1174,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         branch.code !== 0 ||
         branch.killed ||
         branch.stderr?.trim() ||
-        String(branch.stdout ?? "").trim() !== integrated.targetBranch
+        String(branch.stdout ?? "").trim() !== integratedTargetRef
       )
         throw new Error("Integrated source or target could not be reverified; worktree preserved");
     }
@@ -1320,6 +1333,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   )
                     throw new Error("Project removal preauthorization was revoked");
                   if (integrated) {
+                    const integratedTargetRef = `refs/heads/${integrated.targetBranch}`;
                     const [source, target, targetBranch] = await Promise.all([
                       host.pi.exec("git", ["rev-parse", "HEAD"], {
                         cwd: final.checkoutPath,
@@ -1328,14 +1342,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                       }),
                       host.pi.exec(
                         "git",
-                        ["merge-base", "--is-ancestor", integrated.sourceHead, "HEAD"],
+                        ["merge-base", "--is-ancestor", integrated.sourceHead, integratedTargetRef],
                         {
                           cwd: final.sourceCheckoutPath,
                           signal: operationSignal,
                           timeout: 10_000,
                         },
                       ),
-                      host.pi.exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+                      host.pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], {
                         cwd: final.sourceCheckoutPath,
                         signal: operationSignal,
                         timeout: 10_000,
@@ -1350,7 +1364,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                       targetBranch.code !== 0 ||
                       targetBranch.killed ||
                       targetBranch.stderr?.trim() ||
-                      String(targetBranch.stdout ?? "").trim() !== integrated.targetBranch
+                      String(targetBranch.stdout ?? "").trim() !== integratedTargetRef
                     )
                       throw new Error(
                         "Integrated source or target changed before removal; worktree preserved",
@@ -1745,6 +1759,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
   };
   type RepositorySettingsIdentity = {
     repoKey: string;
+    canonicalRepoKey: string;
     checkoutPath: string;
     isPrimary: boolean;
     workspaceId: string;
@@ -1759,6 +1774,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     b: RepositorySettingsIdentity,
   ) =>
     a.repoKey === b.repoKey &&
+    a.canonicalRepoKey === b.canonicalRepoKey &&
     a.checkoutPath === b.checkoutPath &&
     a.isPrimary === b.isPrimary &&
     a.workspaceId === b.workspaceId &&
@@ -1769,6 +1785,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     a.sessionFile === b.sessionFile;
   const repositorySettingsIdentity = async (
     ctx: ExtensionContext,
+    signal = ctx.signal,
   ): Promise<RepositorySettingsIdentity> => {
     const workspaceId = process.env.HERDR_WORKSPACE_ID;
     const paneId = process.env.HERDR_PANE_ID;
@@ -1791,7 +1808,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         getAgent: async (id) =>
           (
             await host.runHerdr(host.pi, ctx, ["agent", "get", id], {
-              signal: ctx.signal,
+              signal,
             })
           )?.agent,
         expectedSession: host.expectedSession,
@@ -1805,7 +1822,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       host.pi,
       ctx,
       workspaceId,
-      ctx.signal,
+      signal,
     );
     if (
       workspaceId !== process.env.HERDR_WORKSPACE_ID ||
@@ -2051,7 +2068,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         retain?: boolean;
       }
     | { action: "remove"; branch: string }
-    | { action: "merge"; branch: string; expected_head: string }
+    | {
+        action: "merge";
+        branch: string;
+        expected_head: string;
+        target_branch: string;
+        expected_target_head: string;
+      }
     | { action: "stop"; branch: string }
     | { action: "inspect"; target?: string; branch?: string }
     | { action: "transcript"; target?: string; branch?: string }
@@ -2137,13 +2160,58 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       throw new Error("Resume instruction must not be empty");
     if (operation.action === "delegate" && operation.base !== undefined && !operation.base.trim())
       throw new Error("Base ref must not be empty");
+    let defaultBase: { head: string; checkoutPath: string } | undefined;
+    if (operation.action === "delegate" && operation.base === undefined) {
+      const manager = await currentManager(ctx);
+      if (
+        !manager ||
+        manager.repoKey !== repoKey ||
+        !leadRuntime.managerLease ||
+        !sameManagerDescriptor(manager, leadRuntime.managerLease.descriptor)
+      )
+        throw new Error("Manager lease is no longer active");
+      const scope = await localRepositoryScope(pi, ctx, manager.workspaceId, signal);
+      if (!scope.isPrimary || scope.repoKey !== repoKey)
+        throw new Error("Manager checkout is not the verified primary checkout");
+      const topology = await runHerdr(pi, ctx, ["worktree", "list", "--cwd", scope.checkoutPath], {
+        signal,
+      });
+      if (topology?.source?.repo_key !== repoKey || !Array.isArray(topology?.worktrees))
+        throw new Error("Herdr worktree topology is not authoritative during project activation");
+      if (!topology.worktrees.some((worktree: any) => worktree?.branch === operation.branch)) {
+        // Sample HEAD while serialized with other Manager Git mutations, then release
+        // before taking the branch work lock or launching anything.
+        const lease = acquireRepositoryMutationLock(host, repoKey);
+        try {
+          const result = await pi.exec("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+            cwd: scope.checkoutPath,
+            signal,
+            timeout: 3_000,
+          });
+          const head = String(result.stdout ?? "").trim();
+          if (
+            result.code !== 0 ||
+            result.killed ||
+            result.truncated ||
+            result.stderr?.trim() ||
+            !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)
+          )
+            throw new Error("Could not verify the primary HEAD commit for a new worktree");
+          defaultBase = { head, checkoutPath: scope.checkoutPath };
+        } finally {
+          lease.release();
+        }
+      }
+    }
     return withProjectWorkLock(`${repoKey}\0${operation.branch}`, () =>
-      activateProjectLeadLocked(operation, ctx, signal, admissionClaim),
+      activateProjectLeadLocked(operation, ctx, signal, admissionClaim, defaultBase),
     );
   };
   const mergeProject = async (
     branch: string,
     expectedHead: string,
+    targetBranch: string,
+    expectedTargetHead: string,
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<AgentToolResult<any>> => {
@@ -2320,6 +2388,38 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     operationSignal?.throwIfAborted();
     if (!/^[0-9a-f]{40,64}$/i.test(expectedHead))
       throw new Error("expected_head must be a full commit SHA");
+    if (typeof targetBranch !== "string" || !targetBranch.trim())
+      throw new Error("target_branch must be the intended primary branch name");
+    if (
+      typeof expectedTargetHead !== "string" ||
+      !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(expectedTargetHead)
+    )
+      throw new Error("expected_target_head must be a full commit SHA");
+    const targetRef = `refs/heads/${targetBranch}`;
+    const runGit = async (cwd: string, args: string[]) => {
+      operationSignal?.throwIfAborted();
+      const result = await host.pi.exec("git", args, {
+        cwd,
+        signal: operationSignal,
+        timeout: 30_000,
+      });
+      return result;
+    };
+    const output = async (cwd: string, args: string[]) => {
+      const result = await runGit(cwd, args);
+      if (result.code !== 0 || result.killed || result.stderr?.trim())
+        throw new Error(`Git verification failed: ${result.stderr || args[0]}`);
+      return String(result.stdout ?? "").trim();
+    };
+    const readTargetHead = async (path: string) => {
+      if ((await output(path, ["symbolic-ref", "--quiet", "HEAD"])) !== targetRef)
+        throw new Error("Primary checkout is not on target_branch; no merge was performed");
+      return output(path, ["show-ref", "--verify", "--hash", targetRef]);
+    };
+    const assertExpectedTargetHead = (head: string) => {
+      if (head !== expectedTargetHead)
+        throw new Error("expected_target_head is stale; no merge was performed");
+    };
     let candidate: Awaited<ReturnType<typeof inspectRemovalTarget>>;
     try {
       candidate = await inspectRemovalTarget(branch, ctx, operationSignal);
@@ -2374,33 +2474,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         String(sourceRef.stdout ?? "").trim() !== expectedHead
       )
         throw sourceError;
-      const [branchResult, targetResult, ancestryResult] = await Promise.all([
-        host.pi.exec("git", ["symbolic-ref", "--short", "HEAD"], {
-          cwd: targetPath,
-          signal: operationSignal,
-          timeout: 10_000,
-        }),
-        host.pi.exec("git", ["rev-parse", "HEAD"], {
-          cwd: targetPath,
-          signal: operationSignal,
-          timeout: 10_000,
-        }),
-        host.pi.exec("git", ["merge-base", "--is-ancestor", expectedHead, "HEAD"], {
-          cwd: targetPath,
-          signal: operationSignal,
-          timeout: 10_000,
-        }),
-      ]);
-      if (
-        branchResult.code !== 0 ||
-        targetResult.code !== 0 ||
-        ancestryResult.code !== 0 ||
-        ancestryResult.killed
-      )
-        throw sourceError;
-      const targetBranch = String(branchResult.stdout ?? "").trim();
-      const targetHead = String(targetResult.stdout ?? "").trim();
-      if (!targetBranch || !targetHead) throw sourceError;
       const saved = readAssignmentSessionCheckout(assignment);
       if (saved.status !== "verified" || !Array.isArray(topology.worktrees)) throw sourceError;
       const sourcePath = saved.cwd;
@@ -2431,6 +2504,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         )
       )
         throw sourceError;
+      const targetHead = await readTargetHead(targetPath);
+      const ancestryResult = await runGit(targetPath, [
+        "merge-base",
+        "--is-ancestor",
+        expectedHead,
+        targetHead,
+      ]);
+      if (ancestryResult.code !== 0 || ancestryResult.killed || ancestryResult.stderr?.trim())
+        throw sourceError;
       const finalManager = await host.currentManager(ctx);
       const finalAssignment = host.readProjectAssignment(
         host.supervisionRuntime(),
@@ -2444,7 +2526,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         !host.sameManagerDescriptor(leadRuntime.managerLease.descriptor, manager) ||
         finalAssignment?.id !== assignment.id ||
         finalAssignment.branch !== branch ||
-        finalAssignment.repoKey !== manager.repoKey
+        finalAssignment.repoKey !== manager.repoKey ||
+        !effectiveMergePolicy(host.readConfig(), manager.repoKey).enabled
       )
         throw sourceError;
       await host.reconcileProjectAssignments(
@@ -2489,21 +2572,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const permission = () => effectiveMergePolicy(host.readConfig(), candidate.manager.repoKey);
     if (!permission().enabled)
       throw new Error("Manager local merge is not enabled for this repository");
-    const runGit = async (cwd: string, args: string[]) => {
-      operationSignal?.throwIfAborted();
-      const result = await host.pi.exec("git", args, {
-        cwd,
-        signal: operationSignal,
-        timeout: 30_000,
-      });
-      return result;
-    };
-    const output = async (cwd: string, args: string[]) => {
-      const result = await runGit(cwd, args);
-      if (result.code !== 0 || result.killed || result.stderr?.trim())
-        throw new Error(`Git verification failed: ${result.stderr || args[0]}`);
-      return String(result.stdout ?? "").trim();
-    };
     const sourceHead = await output(candidate.checkoutPath, ["rev-parse", "HEAD"]);
     if (sourceHead !== expectedHead)
       throw new Error("Accepted source SHA is stale; worktree preserved");
@@ -2524,11 +2592,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     )
       throw new Error("Accepted source branch ref is stale; worktree preserved");
     const targetPath = candidate.sourceCheckoutPath;
-    const targetBranch = await output(targetPath, ["symbolic-ref", "--short", "HEAD"]);
-    const targetHead = await output(targetPath, ["rev-parse", "HEAD"]);
-    const initialTargetHead = targetHead;
+    const targetHead = await readTargetHead(targetPath);
     const clean = async (path: string) => {
-      const status = await runGit(path, ["status", "--porcelain=v1", "--untracked-files=all"]);
+      const status = await runGit(path, [
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+      ]);
       if (status.code !== 0 || status.killed || status.stderr?.trim() || status.stdout?.trim())
         throw new Error("Source and target worktrees must be clean; no changes were discarded");
       for (const state of [
@@ -2556,22 +2627,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     };
     await clean(targetPath);
     await clean(candidate.checkoutPath);
-    const targetOccupants = await host.herdrSessionSnapshot(host.pi, ctx, operationSignal);
-    const managerOccupants = targetOccupants.agents.filter(
-      (agent) => agent.workspace_id === candidate.manager.workspaceId && host.isPiAgent(agent),
-    );
-    const isCurrentManager = (agent: (typeof managerOccupants)[number]) =>
-      agent.workspace_id === candidate.manager.workspaceId &&
-      agent.pane_id === candidate.manager.paneId &&
-      agent.tab_id === candidate.manager.tabId &&
-      host.herdrSessionId(agent) === candidate.manager.piSessionId;
-    if (
-      managerOccupants.filter(isCurrentManager).length !== 1 ||
-      managerOccupants.some((agent) => !isCurrentManager(agent))
-    )
-      throw new Error(
-        "An active execution occupies the primary target; no integration was attempted",
-      );
     const ancestry = async (ancestor: string, descendant: string) => {
       const result = await runGit(targetPath, [
         "merge-base",
@@ -2616,6 +2671,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       return true;
     };
     const initiallyIntegrated = await ancestry(expectedHead, targetHead);
+    if (!initiallyIntegrated) assertExpectedTargetHead(targetHead);
     const initiallyFastForwardable = initiallyIntegrated
       ? false
       : await ancestry(targetHead, expectedHead);
@@ -2650,10 +2706,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             candidate.manager.repoKey,
             branch,
             async (): Promise<Integration> => {
-              const lockPath = `${host.projectAssignmentPath(host.supervisionRuntime(), candidate.manager.repoKey, "__integration__")}.lock`;
-              const lease = host.acquireProcessLock(lockPath, {
-                name: "repository integration lock",
-              });
+              const lease = acquireRepositoryMutationLock(host, candidate.manager.repoKey);
               try {
                 const current = await inspectRemovalTarget(branch, ctx, operationSignal);
                 if (
@@ -2669,7 +2722,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 await assertNoUnrelatedPiExecution(current, ctx, operationSignal);
                 await clean(targetPath);
                 await clean(current.checkoutPath);
-                const preStopTarget = await output(targetPath, ["rev-parse", "HEAD"]);
+                const preStopTarget = await readTargetHead(targetPath);
                 if (await ancestry(expectedHead, preStopTarget)) {
                   if (!(await verifyPreviouslyIntegratedMerges(preStopTarget)))
                     return {
@@ -2686,6 +2739,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     alreadyIntegrated: true as const,
                   };
                 }
+                assertExpectedTargetHead(preStopTarget);
                 const eligibility = await currentExecutionEligibility(current);
                 if (eligibility)
                   return {
@@ -2720,14 +2774,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   };
                 let expectedMergeTree: string | undefined;
                 if (!preStopFastForward) {
-                  if (preStopTarget !== initialTargetHead)
-                    return {
-                      kind: "blocked",
-                      targetHead: preStopTarget,
-                      targetBranch,
-                      integrated: false,
-                      reason: "target_changed_before_merge",
-                    };
+                  assertExpectedTargetHead(await readTargetHead(targetPath));
                   let preview;
                   try {
                     preview = await runGit(targetPath, [
@@ -2809,6 +2856,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     kind: "tool-result",
                     result: completionRefusal(finalEligibility),
                   };
+                assertExpectedTargetHead(await readTargetHead(targetPath));
                 if (stopTarget.liveLead)
                   await stopExecution(
                     stopTarget.assignment.id,
@@ -2816,22 +2864,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     ctx,
                     operationSignal,
                     heldLocks,
-                  );
-                const targetOccupantsNow = await host.herdrSessionSnapshot(
-                  host.pi,
-                  ctx,
-                  operationSignal,
-                );
-                const currentTargetOccupants = targetOccupantsNow.agents.filter(
-                  (agent) =>
-                    agent.workspace_id === current.manager.workspaceId && host.isPiAgent(agent),
-                );
-                if (
-                  currentTargetOccupants.filter(isCurrentManager).length !== 1 ||
-                  currentTargetOccupants.some((agent) => !isCurrentManager(agent))
-                )
-                  throw new Error(
-                    "An active execution occupies the primary target; no integration was attempted",
                   );
                 await clean(targetPath);
                 await clean(current.checkoutPath);
@@ -2841,12 +2873,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   "--short",
                   "HEAD",
                 ]).catch(() => "");
-                const currentTargetBranch = await output(targetPath, [
-                  "symbolic-ref",
-                  "--short",
-                  "HEAD",
-                ]);
-                const currentTarget = await output(targetPath, ["rev-parse", "HEAD"]);
                 if (
                   currentSource !== expectedHead ||
                   currentSourceBranch !== sourceBranch ||
@@ -2858,9 +2884,11 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   ])) !== expectedHead
                 )
                   throw new Error("Accepted source branch or SHA changed before integration");
-                if (currentTargetBranch !== targetBranch)
-                  throw new Error("Primary target branch changed before integration");
-                if (await ancestry(expectedHead, currentTarget)) {
+                const currentTarget = await readTargetHead(targetPath);
+                if (
+                  currentTarget !== preStopTarget &&
+                  (await ancestry(expectedHead, currentTarget))
+                ) {
                   if (!(await verifyPreviouslyIntegratedMerges(currentTarget)))
                     return {
                       kind: "blocked",
@@ -2876,7 +2904,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     alreadyIntegrated: true as const,
                   };
                 }
-                if (!(await ancestry(currentTarget, expectedHead)) && !permission().allowDivergence)
+                assertExpectedTargetHead(currentTarget);
+                if (!preStopFastForward && !permission().allowDivergence)
                   return {
                     kind: "tool-result",
                     result: {
@@ -2899,14 +2928,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                         assignment_retired: false,
                       },
                     },
-                  };
-                if (!preStopFastForward && currentTarget !== preStopTarget)
-                  return {
-                    kind: "blocked",
-                    targetHead: currentTarget,
-                    targetBranch,
-                    integrated: false,
-                    reason: "target_changed_before_merge",
                   };
                 if (!permission().enabled || (!preStopFastForward && !permission().allowDivergence))
                   throw new Error("Manager local merge permission was revoked");
@@ -2966,7 +2987,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   : undefined;
                 const observedBranch = await host.pi.exec(
                   "git",
-                  ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                  ["symbolic-ref", "--quiet", "HEAD"],
                   { cwd: targetPath, timeout: 10_000 },
                 );
                 const operationStates: string[] = [];
@@ -3004,7 +3025,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                   observedBranch.code === 0 &&
                   !observedBranch.killed &&
                   !observedBranch.stderr?.trim() &&
-                  String(observedBranch.stdout ?? "").trim() === targetBranch;
+                  String(observedBranch.stdout ?? "").trim() === targetRef;
                 const gitStateClean =
                   status.code === 0 &&
                   !status.killed &&
@@ -3169,6 +3190,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     ctx: ExtensionContext,
     signal?: AbortSignal,
     admissionClaim?: ProcessLockClaim,
+    defaultBase?: { head: string; checkoutPath: string },
   ) => {
     if (!admissionClaim || !coordinatorAdmissionClaimIsCurrent(admissionClaim))
       throw new Error("Coordinator admission claim is not current");
@@ -3694,8 +3716,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         branchWorktrees[0].open_workspace_id;
     if (!retainedAtOpenWorkspace)
       requireCurrentLaunchArtifact(HERDSMAN_BUILD, HERDSMAN_EXTENSION_PATH, operationName);
-    if (operation.action === "delegate" && branchWorktrees.length === 0)
+    let creationBase: string | undefined;
+    if (operation.action === "delegate" && branchWorktrees.length === 0) {
+      creationBase = operation.base;
+      if (defaultBase && sameDirectory(defaultBase.checkoutPath, localScope.checkoutPath))
+        creationBase ??= defaultBase.head;
+      if (creationBase === undefined)
+        throw new Error("Default worktree base could not be verified; retry delegation");
       requireHerdrPiIntegration(agentDir);
+    }
     let assignment: ProjectAssignment;
     const evidenceScope =
       operation.action === "resume"
@@ -3934,7 +3963,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           assignment.branch,
           "--no-focus",
         ];
-        args.push("--base", operation.base ?? "HEAD");
+        args.push("--base", creationBase!);
         const created = await runHerdr(pi, ctx, args, {
           signal,
           timeout: 180_000,
@@ -5016,7 +5045,14 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (params.action === "merge") {
       if (activeRole() !== "manager")
         throw new Error("Only Managers can integrate project branches");
-      return mergeProject(params.branch, params.expected_head, ctx, signal);
+      return mergeProject(
+        params.branch,
+        params.expected_head,
+        params.target_branch,
+        params.expected_target_head,
+        ctx,
+        signal,
+      );
     }
     if (params.action === "remove") {
       if (activeRole() !== "manager") throw new Error("Only Managers can remove project worktrees");
@@ -6010,6 +6046,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     approvePendingRemoval,
     cancelPendingRemoval,
     setRemovalPreauthorization,
+    repositorySettingsIdentity,
+    revalidateRepositorySettings,
     getRemovalPreauthorization,
     setRepositoryMergeOverride,
     forgetLegacyProjectAssignment,

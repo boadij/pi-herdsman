@@ -84,6 +84,7 @@ Neither menu depends on live Agent discovery or definition resolution to render.
 | `Sessions & agents`  | `Message and file limits`                    |
 | `Manager`            | `Start Manager automatically`                |
 | `Manager`            | `Confirm Git initialization`                 |
+| `Manager`            | `Manage Git branches and remotes`            |
 | `Manager`            | `Merge accepted branches`                    |
 | `Manager`            | `Confirm worktree removal`                   |
 | `Chief`              | `Projects directory`                         |
@@ -141,8 +142,8 @@ persisted execution choice; changing it does not change the current session.
 `Start Manager automatically` and `Finish Agents near context limit` offer global and trusted-project
 choices within each setting. Project inheritance removes the stored property in
 `.pi/settings.json`; invalid or untrusted project settings do not prevent global
-controls from being used. `Merge accepted branches` offers global and verified
-repository choices within the same setting. Repository permissions are stored
+controls from being used. [`Manage Git branches and remotes`](configuration.md#manager-git-management)
+and `Merge accepted branches` each offer global and verified repository choices. Repository permissions are stored
 in user-level Herdsman authorization, not project settings. They can be managed
 without an active Manager when the repository identity is verified; granting
 permission requires interactive confirmation.

@@ -9615,6 +9615,8 @@ test("Pi native nested dispatch executes direct tools and actual staff handler d
             action: Type.String(),
             branch: Type.String(),
             expected_head: Type.String(),
+            target_branch: Type.String(),
+            expected_target_head: Type.String(),
           }),
           execute: async (id, params, signal, update, context) => {
             staffExecutions++;
@@ -9634,6 +9636,8 @@ test("Pi native nested dispatch executes direct tools and actual staff handler d
                 action: "merge",
                 branch: "probe-branch",
                 expected_head: "deadbeef",
+                target_branch: "main",
+                expected_target_head: "1".repeat(40),
               },
               { signal },
             );

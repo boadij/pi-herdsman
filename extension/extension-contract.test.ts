@@ -60,6 +60,7 @@ import {
   writeLeadCoordinationState,
   peerLeadLockPath,
   peerRuntime,
+  projectAssignmentPath,
   writePeerLeadRecord as writePresence,
   writeProjectAssignment,
   claimCoordinatorStartAttempt,
@@ -562,7 +563,8 @@ function assertPortableToolSchema(tool: any, exposure: "direct" | "model-only" =
       tool.name,
     );
   }
-  assert.equal(tool.parameters.properties.action, undefined, tool.name);
+  if (tool.name !== "git_inspect" && tool.name !== "git_manage")
+    assert.equal(tool.parameters.properties.action, undefined, tool.name);
   // Provider constrained-sampling policy belongs to Pi, not Herdsman.
   assert.equal(tool.constrainedSampling, undefined, tool.name);
 }
@@ -605,6 +607,8 @@ const REGISTERED_ROLE_TOOLS = [
   "stop_lead",
   "remove_worktree",
   "integrate_branch",
+  "git_inspect",
+  "git_manage",
 ].map((name) => ({ name }));
 
 const SEMANTIC_TOOL_CASES = [
@@ -936,6 +940,8 @@ test("semantic coordination tools expose exact strict object contracts", () => {
       "stop_lead",
       "remove_worktree",
       "integrate_branch",
+      "git_inspect",
+      "git_manage",
       ...CHIEF_PROJECT_TOOLS,
     ].sort(),
   );
@@ -1375,6 +1381,8 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
       "stop_lead",
       "remove_worktree",
       "integrate_branch",
+      "git_inspect",
+      "git_manage",
       ...CHIEF_PROJECT_TOOLS,
     ].sort(),
   );
@@ -1392,7 +1400,12 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
     assertPortableToolSchema(tool);
     if (tool.name === "read_evidence") continue;
     assert.equal(tool.executionMode, "sequential");
-    if (CHIEF_PROJECT_TOOLS.some((name) => name === tool.name)) continue; // Use Pi’s default rendering.
+    if (
+      CHIEF_PROJECT_TOOLS.some((name) => name === tool.name) ||
+      tool.name === "git_inspect" ||
+      tool.name === "git_manage"
+    )
+      continue; // Use Pi’s default rendering.
     assert.equal(typeof tool.renderCall, "function");
     assert.equal(typeof tool.renderResult, "function");
   }
@@ -6501,6 +6514,8 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     stderr: "",
     code: 0,
   });
+  let managerGitDir: string | undefined;
+  let onWorkspaceGet: (() => void) | undefined;
   const managerIdentity = () => ({
     pane_id: process.env.HERDR_PANE_ID,
     tab_id: process.env.HERDR_TAB_ID,
@@ -6517,9 +6532,17 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     allTools: REGISTERED_ROLE_TOOLS,
     exec: (command, args) =>
       command === "git"
-        ? { stdout: realFs.realpathSync(process.cwd()), stderr: "", code: 0 }
+        ? {
+            stdout:
+              args.includes("--git-dir") && managerGitDir
+                ? managerGitDir
+                : realFs.realpathSync(process.cwd()),
+            stderr: "",
+            code: 0,
+          }
         : args[0] === "workspace" && args[1] === "get"
-          ? respond({ workspace: { workspace_id: WORKSPACE, worktree: null } })
+          ? (onWorkspaceGet?.(),
+            respond({ workspace: { workspace_id: WORKSPACE, worktree: null } }))
           : args[0] === "worktree" && args[1] === "list"
             ? respond({
                 source: {
@@ -6561,6 +6584,43 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
       beforeRoleTransition.systemPromptOptions.sections.pi_herdsman_role,
       /You are an ordinary Lead/,
     );
+    const inspectGit = pi.tools.find((tool) => tool.name === "git_inspect")!;
+    const manageGit = pi.tools.find((tool) => tool.name === "git_manage")!;
+    for (const [tool, valid, invalid] of [
+      [inspectGit, { action: "status" }, { action: "status", cwd: "/other" }],
+      [
+        inspectGit,
+        { action: "compare", base: "main", head: "HEAD" },
+        { action: "compare", base: "main" },
+      ],
+      [inspectGit, { action: "log", limit: 100 }, { action: "log", limit: 101 }],
+      [inspectGit, { action: "log" }, { action: "status", head: "HEAD" }],
+      [manageGit, { action: "fetch", remote: "origin" }, { action: "fetch", refspec: "anything" }],
+      [manageGit, { action: "switch", branch: "main" }, { action: "switch" }],
+      [
+        manageGit,
+        { action: "switch", branch: "main" },
+        { action: "switch", branch: "main", remote: "origin" },
+      ],
+      [manageGit, { action: "fetch" }, { action: "fetch", branch: "main" }],
+    ] as const) {
+      assertPortableToolSchema(tool);
+      assert.equal(Value.Check(tool.parameters, valid), true);
+      await assert.rejects(
+        tool.execute("invalid", invalid, undefined, undefined, context),
+        /Invalid .* parameters/,
+      );
+    }
+    for (const [tool, action] of [
+      [inspectGit, "status"],
+      [manageGit, "fetch"],
+    ] as const) {
+      assert.equal(pi.pi.getActiveTools().includes(tool.name), false);
+      await assert.rejects(
+        tool.execute("lead", { action }, undefined, undefined, context),
+        /Verified active Manager authority/,
+      );
+    }
     const managerCommand = pi.commandOptions.get("manager");
     const appendEntry = pi.pi.appendEntry;
     pi.pi.appendEntry = (type, data) => {
@@ -6661,8 +6721,86 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
       "stop_lead",
       "remove_worktree",
       "integrate_branch",
+      "git_inspect",
+      "git_manage",
     ])
       assert.ok(pi.pi.getActiveTools().includes(name), `${name} is active for the Manager`);
+    const switchRequest = { action: "switch", branch: "-invalid" };
+    await assert.rejects(
+      manageGit.execute("disabled", { action: "fetch" }, undefined, undefined, context),
+      /Manager Git management is disabled/,
+    );
+    await assert.rejects(
+      manageGit.execute("disabled", switchRequest, undefined, undefined, context),
+      /Manager Git management is disabled/,
+    );
+    const { readConfig, updateConfig } = await import("./config.ts");
+    const previousPermission = readConfig().managerGitManagementEnabled;
+    const lockPath =
+      projectAssignmentPath(
+        supervisionRuntime(),
+        realFs.realpathSync(process.cwd()),
+        "__integration__",
+      ) + ".lock";
+    try {
+      updateConfig("managerGitManagementEnabled", true);
+      const mergeLock = acquireProcessLock(lockPath, { name: "integration test lock" });
+      try {
+        await assert.rejects(
+          manageGit.execute("contended", switchRequest, undefined, undefined, context),
+          /Repository mutation lock is in progress/,
+        );
+        await assert.rejects(
+          manageGit.execute(
+            "independent",
+            { action: "fetch", remote: "-invalid" },
+            undefined,
+            undefined,
+            context,
+          ),
+          /Fetch requires a valid configured Git remote name/,
+        );
+      } finally {
+        mergeLock.release();
+      }
+      onWorkspaceGet = () => {
+        if (realFs.existsSync(lockPath)) updateConfig("managerGitManagementEnabled", false);
+      };
+      await assert.rejects(
+        manageGit.execute("revoked under lock", switchRequest, undefined, undefined, context),
+        /Manager Git management is disabled/,
+      );
+      assert.equal(realFs.existsSync(lockPath), false);
+      onWorkspaceGet = undefined;
+      updateConfig("managerGitManagementEnabled", true);
+      const refused = await manageGit.execute(
+        "native refusal",
+        switchRequest,
+        undefined,
+        undefined,
+        context,
+      );
+      assert.equal(refused.details.action, "switch");
+      assert.equal(refused.details.switched, false);
+      assert.equal(realFs.existsSync(lockPath), false);
+    } finally {
+      onWorkspaceGet = undefined;
+      updateConfig("managerGitManagementEnabled", previousPermission ? true : undefined);
+    }
+    managerGitDir = realFs.realpathSync(tmpdir());
+    try {
+      for (const [tool, action] of [
+        [inspectGit, "status"],
+        [manageGit, "fetch"],
+      ] as const) {
+        await assert.rejects(
+          tool.execute("linked", { action }, undefined, undefined, context),
+          /verified Manager primary checkout/,
+        );
+      }
+    } finally {
+      managerGitDir = undefined;
+    }
     assert.ok(pi.pi.getActiveTools().includes("delegate_agent"));
     const listed = await pi.tools
       .find((tool) => tool.name === "list_agents")!
@@ -6675,7 +6813,12 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     const mergeTool = pi.tools.find((tool) => tool.name === "integrate_branch");
     assert.ok(mergeTool);
     assertPortableToolSchema(mergeTool);
-    assert.deepEqual([...mergeTool.parameters.required].sort(), ["branch", "expected_head"]);
+    assert.deepEqual([...mergeTool.parameters.required].sort(), [
+      "branch",
+      "expected_head",
+      "expected_target_head",
+      "target_branch",
+    ]);
     for (const name of [
       "inspect_staff",
       "read_staff_transcript",
