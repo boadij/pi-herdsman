@@ -2496,14 +2496,18 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
             initial.repoKey,
           );
           try {
-            const current = await managerGitCheckout(ctx, operationSignal);
-            if (
-              !sameManagerDescriptor(current.manager, initial.manager) ||
-              current.checkoutPath !== initial.checkoutPath ||
-              current.cwd !== initial.cwd
-            )
-              throw new Error("Manager authority or primary checkout changed before Git mutation");
-            assertGitManagementEnabled(current.repoKey, params.action);
+            const revalidate = async () => {
+              const current = await managerGitCheckout(ctx, operationSignal);
+              if (
+                !sameManagerDescriptor(current.manager, initial.manager) ||
+                current.checkoutPath !== initial.checkoutPath ||
+                current.cwd !== initial.cwd
+              )
+                throw new Error("Manager authority or primary checkout changed before Git mutation");
+              assertGitManagementEnabled(current.repoKey, params.action);
+              return current;
+            };
+            const current = await revalidate();
             if (params.action === "branch") {
               const details = await branchManagerGit(current.checkoutPath, params, operationSignal);
               return gitResult(
@@ -2519,7 +2523,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               );
             }
             if (params.action === "push") {
-              const details = await pushManagerGit(current.checkoutPath, params, operationSignal);
+              const details = await pushManagerGit(current.checkoutPath, params, operationSignal, async () => {
+                await revalidate();
+              });
               return gitResult(
                 details.pushed ? "Publication verified by Git." : "Publication was not verified successful.",
                 details,
