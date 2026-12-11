@@ -155,8 +155,9 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution, managed admission, supervised Coordinator launch, and exact readiness settlement for supervised launches and ordinary Lead restore.
 - `extension/herdr-core.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
 - `extension/herdr-core-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
-- `extension/native/herdr-core-observer/`: Rust macOS helper for process identity, clean Pi exec, and same-connection RPC relay with native peer verification.
-- `scripts/build.mjs`: Portable package build and private immutable generations for ordinary macOS Core development.
+- `extension/core-installation.ts`: Shared resolution and trust checks for installed native Pi and Herdr Core executables.
+- `extension/native/herdr-core-observer/`: Rust helper with macOS and Linux implementations for process identity and socket peer verification, plus shared clean Pi exec and same-connection RPC relay.
+- `scripts/build.mjs`: Portable package build and private immutable Core development builds that bundle the platform-native observer.
 - `extension/manager-git.ts`: Shared Manager Git bootstrap and checkout verification.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.

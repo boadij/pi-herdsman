@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "herdr-core-observer-macos"
+name = "herdr-core-observer"
 version = "0.1.0"
 dependencies = [
  "libc",

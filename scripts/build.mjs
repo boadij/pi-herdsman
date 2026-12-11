@@ -37,14 +37,18 @@ export async function buildDistribution(root, dist) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dist = resolve(sourceRoot, "dist");
+  const explicitCore = process.argv.includes("--core", 2);
+  const supported =
+    ["darwin", "linux"].includes(process.platform) && ["arm64", "x64"].includes(process.arch);
+  if (explicitCore && !supported)
+    throw new Error(`Core development builds do not support ${process.platform}-${process.arch}`);
   // Package preparation and validation must keep the portable, self-contained distribution.
-  const coreDevelopment =
+  const coreContext =
     process.env.npm_lifecycle_event === "build" &&
-    process.platform === "darwin" &&
     process.env.HERDR_ENV !== "1" &&
     process.env.HC_TERMINAL_ID &&
     process.env.HC_TERMINAL_SOCKET;
-  if (coreDevelopment) {
+  if (explicitCore || (supported && coreContext)) {
     const cache = resolve(sourceRoot, ".core-build");
     mkdirSync(cache, { recursive: true, mode: 0o700 });
     if (!lstatSync(cache).isDirectory()) throw new Error("Core build cache must not be a symlink");

@@ -21,6 +21,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as coreInstallation from "./core-installation.ts";
 import * as nativeProcess from "./herdr-core-process.ts";
 import type {
   CoreProcessDetail,
@@ -38,6 +39,7 @@ const argv = [exe, "--mock-pi", "arg with spaces", ""];
 const helper = "/trusted/herdr-core-observer-macos";
 let helperFile: string | undefined;
 let observedTty = 42;
+let helperSupported = true;
 const terminalArgv = [helper, "clean-pi-agent", ...argv];
 const execution = { exe, argv, cwd };
 const child = { kind: "present", birth: "child-instance", uid: process.getuid?.() ?? -1 } as const;
@@ -53,18 +55,18 @@ if (darwin) {
     if (path === process.env.HC_TERMINAL_SOCKET)
       throw Object.assign(new Error("Bun cannot realpath a socket leaf"), { code: "EOPNOTSUPP" });
     const home = userInfo().homedir;
-    if (
-      path === join(home, ".local/share/pi/current/pi") ||
-      path === join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core")
-    )
+    if (path === join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"))
       return exe;
     return originalRealpath(path);
   });
   syncBuiltinESMExports();
+  mock.module("./core-installation.ts", {
+    namedExports: { ...coreInstallation, resolveTrustedCorePi: () => exe },
+  });
   mock.module("./herdr-core-process.ts", {
     namedExports: {
       ...nativeProcess,
-      coreProcessSupported: () => true,
+      coreProcessSupported: () => helperSupported,
       trustedHelper: () => helperFile ?? helper,
       async withCoreRelay(
         target: { endpoint: string },
@@ -107,6 +109,10 @@ if (darwin) {
       },
     },
   });
+} else {
+  mock.module("./herdr-core-process.ts", {
+    namedExports: { ...nativeProcess, coreProcessSupported: () => helperSupported },
+  });
 }
 const {
   assertCoreLaunchSupported,
@@ -145,6 +151,16 @@ test("Core startup proof projects only session identity from an OrdinaryCoreBind
     installed: { core: "core", pi: "pi", profile: "/profile", proof: "profile", checkout: "repo" },
   };
   assert.deepEqual(coreStartupProof(binding), { server, session, process });
+});
+
+test("Core launch follows native helper capability", () => {
+  assert.doesNotThrow(assertCoreLaunchSupported);
+  helperSupported = false;
+  try {
+    assert.throws(assertCoreLaunchSupported, /native launch transport unavailable/);
+  } finally {
+    helperSupported = true;
+  }
 });
 
 test("terminal environment only selects native candidates, never a partial managed launch", () => {
@@ -811,7 +827,6 @@ test(
           dispatchIfAuthorized: (dispatch) => dispatch(),
         });
       if (darwin) {
-        assert.doesNotThrow(assertCoreLaunchSupported);
         assert.equal(binding.server.peer, peer);
         peer = "";
         await assert.rejects(launch(), /native peer unavailable/);

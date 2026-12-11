@@ -3,18 +3,19 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { tmpdir, userInfo } from "node:os";
 import { readPiSessionHeaderIdentity } from "./herdr.ts";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
   CORE_VERSION,
-  coreProcessSupported as darwinProcessSupported,
+  coreProcessSupported,
   coreRpc,
   observeCoreProcess,
   trustedHelper,
   withCoreRelay,
 } from "./herdr-core-process.ts";
+import { resolveTrustedCoreExecutable, resolveTrustedCorePi } from "./core-installation.ts";
 import { freshTerminalRootSessionId } from "./mailbox.ts";
 import { sessionActivationLockPath } from "./lock.ts";
 import { TerminalLaunchUnverified, type ExecutionObservation } from "./terminal-backend.ts";
@@ -101,14 +102,15 @@ function settings(owner?: CoreBinding): CoreLaunchConfig {
     e[RESERVATION] && proof && checkout && profile && profile === getAgentDir() && sessionDir,
     "missing exact managed profile or reservation",
   );
-  const home = realpathSync(userInfo().homedir);
-  const uid = process.getuid!();
-  const pi = trustedInstalledExecutable(join(home, ".local/share/pi/current/pi"), uid);
+  const installation = {
+    home: realpathSync(userInfo().homedir),
+    uid: process.getuid!(),
+    platform: process.platform,
+    piVersion: packageMetadata.piHerdsman.runtime.pi,
+  };
+  const pi = resolveTrustedCorePi(installation);
   check(e[PI] === pi && process.execPath === pi, "managed Pi executable changed");
-  const core = trustedInstalledExecutable(
-    join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
-    uid,
-  );
+  const core = resolveTrustedCoreExecutable(installation);
   check(checkoutProof(process.cwd()) === checkout, "managed target checkout changed");
   return normalSettings(endpoint, { pi, core, profile, proof }, sessionDir, process.cwd());
 }
@@ -302,21 +304,6 @@ export function ordinaryCoreSession(ctx: ExtensionContext): Session {
   return { id, path };
 }
 
-function trustedInstalledExecutable(path: string, uid: number) {
-  const target = realpathSync(path);
-  const stat = lstatSync(target);
-  const owned = (s: typeof stat) => (s.uid === 0 || s.uid === uid) && !(s.mode & 0o022);
-  check(
-    stat.isFile() && owned(stat) && !(stat.mode & 0o6000) && !!(stat.mode & 0o111),
-    "untrusted installed executable",
-  );
-  for (let dir = dirname(target); ; dir = dirname(dir)) {
-    const parent = lstatSync(dir);
-    check(parent.isDirectory() && owned(parent), "untrusted executable directory");
-    if (dirname(dir) === dir) return target;
-  }
-}
-
 function observeOrdinaryTerminal(t: { pid: number }, pid: number, birth: string): OrdinaryTerminal {
   const current = ownedProcess(pid, "terminal");
   const launch = ownedProcess(t.pid, "terminal");
@@ -386,10 +373,7 @@ export async function observeOrdinaryCoreSession(
   restore?: NonNullable<ReturnType<typeof ordinaryCoreRestoreReservation>>,
 ): Promise<OrdinaryCoreBinding> {
   const uid = process.getuid?.();
-  check(
-    process.platform === "darwin" && uid && trustedHelper(),
-    "native Core observer unavailable",
-  );
+  check(uid && coreProcessSupported(), "native Core observer unavailable");
   check(
     detectTerminalEnvironment() === "core" &&
       (restore ? equal(ordinaryCoreRestoreReservation(), restore) : !hasCoreManagedLaunch()),
@@ -398,17 +382,15 @@ export async function observeOrdinaryCoreSession(
   const address = coreTerminalAddress()!;
   const endpoint = process.env.HC_TERMINAL_SOCKET!;
   validateSocketDirectory(endpoint);
-  const home = realpathSync(userInfo().homedir);
-  const pi = trustedInstalledExecutable(join(home, ".local/share/pi/current/pi"), uid);
-  check(
-    pi === join(home, ".local/share/pi/versions", packageMetadata.piHerdsman.runtime.pi, "pi") &&
-      process.execPath === pi,
-    "not the supported native Pi release",
-  );
-  const core = trustedInstalledExecutable(
-    join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
+  const installation = {
+    home: realpathSync(userInfo().homedir),
     uid,
-  );
+    platform: process.platform,
+    piVersion: packageMetadata.piHerdsman.runtime.pi,
+  };
+  const pi = resolveTrustedCorePi(installation);
+  check(process.execPath === pi, "not the supported native Pi release");
+  const core = resolveTrustedCoreExecutable(installation);
   const installed = {
     core,
     pi,
@@ -788,10 +770,7 @@ export async function verifyCoreCoordinator(
 }
 
 export function assertCoreLaunchSupported(): void {
-  check(
-    process.platform === "darwin" && darwinProcessSupported(),
-    "native launch transport unavailable",
-  );
+  check(coreProcessSupported(), "native launch transport unavailable");
 }
 
 export async function launchCore(

@@ -104,6 +104,45 @@
   "piHerdsman": {
     "runtime": {
       "pi": "1.9.0",
+      "piArchives": {
+        "darwin-arm64": {
+          "name": "pi-darwin-arm64.tar.gz",
+          "sha256": "44f7e12c56ab2e444014dfc1ac5356be074f035d581da2b308514216aa2d38b9"
+        },
+        "darwin-x64": {
+          "name": "pi-darwin-x64.tar.gz",
+          "sha256": "e19cb8c6e05d7278af059d715027355962b886bea9d56b5f828a77d8df7a04b5"
+        },
+        "linux-arm64": {
+          "name": "pi-linux-arm64.tar.gz",
+          "sha256": "e3608e828dacdfaf0e02f5fece102ce71a11659027f2c8c902818684de1e27ad"
+        },
+        "linux-x64": {
+          "name": "pi-linux-x64.tar.gz",
+          "sha256": "fd0226bf0c1d11de33d7915d61fabc06f06c0549e9a5f2d4d936636a0293e842"
+        }
+      },
+      "herdrCore": {
+        "version": "0.1.23",
+        "archives": {
+          "darwin-arm64": {
+            "name": "herdr-core-macos-aarch64.tar.gz",
+            "sha256": "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09"
+          },
+          "darwin-x64": {
+            "name": "herdr-core-macos-x86_64.tar.gz",
+            "sha256": "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33"
+          },
+          "linux-arm64": {
+            "name": "herdr-core-linux-aarch64.tar.gz",
+            "sha256": "7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d"
+          },
+          "linux-x64": {
+            "name": "herdr-core-linux-x86_64.tar.gz",
+            "sha256": "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+          }
+        }
+      },
       "herdr": {
         "version": "0.9.5",
         "sha256": {

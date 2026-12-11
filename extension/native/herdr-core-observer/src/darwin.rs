@@ -1,10 +1,13 @@
 //! Only the Darwin process-observation and socket-peer boundary uses FFI.
+use crate::{Execution, MAX_ARGC, MAX_ARGS_BYTES, ProcessInstance, same_user};
 use libc::{self as c, c_int, c_void, uid_t};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::io;
 use std::mem::{MaybeUninit, size_of, size_of_val};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
 use std::ptr;
 
 // mach/message.h and bsm/libbsm.h. Keep the token opaque outside this module.
@@ -26,16 +29,6 @@ unsafe extern "C" {
         buffer: *mut c_void,
         buffersize: u32,
     ) -> c_int;
-}
-
-pub fn uid() -> uid_t {
-    // SAFETY: no preconditions.
-    unsafe { c::getuid() }
-}
-
-pub fn euid() -> uid_t {
-    // SAFETY: no preconditions.
-    unsafe { c::geteuid() }
 }
 
 pub fn gone(pid: c_int) -> bool {
@@ -65,8 +58,7 @@ pub fn peer(stream: &UnixStream) -> Option<PeerToken> {
     // SAFETY: the borrowed descriptor stays open; output sizes/pointers match the SDK types.
     unsafe {
         (c::getpeereid(fd, &mut uid, &mut gid) == 0
-            && uid == self::uid()
-            && uid == euid()
+            && same_user(uid)
             && c::getsockopt(
                 fd,
                 c::SOL_LOCAL,
@@ -202,4 +194,117 @@ pub fn process_args(pid: c_int, max: usize) -> Option<Vec<u8>> {
     }
     buf.truncate(size);
     Some(buf)
+}
+
+pub struct Process(c_int);
+
+impl Process {
+    pub fn open(pid: c_int) -> io::Result<(Self, ProcessInstance)> {
+        let process = Self(pid);
+        let before = process.instance().ok_or_else(|| {
+            if gone(pid) {
+                io::Error::from_raw_os_error(c::ESRCH)
+            } else {
+                io::ErrorKind::InvalidData.into()
+            }
+        })?;
+        Ok((process, before))
+    }
+
+    pub fn instance(&self) -> Option<ProcessInstance> {
+        const PROC_FLAG_CONTROLT: u32 = 0x80;
+        let info = instance(self.0)?;
+        Some(ProcessInstance {
+            pid: self.0,
+            birth: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+            uid: info.pbi_uid,
+            tty: (info.pbi_flags & PROC_FLAG_CONTROLT != 0 && info.e_tdev != u32::MAX)
+                .then_some(info.e_tdev),
+            parent: info.pbi_ppid,
+        })
+    }
+
+    pub fn execution(&self, before: &ProcessInstance) -> Option<Execution> {
+        if !same_user(before.uid) {
+            return None;
+        }
+        let exe = executable(self.0, None)?;
+        let cwd = cwd(self.0)?;
+        let args = process_args(self.0, MAX_ARGS_BYTES)?;
+        let (count, argv) = counted_args(&args)?;
+        Some(Execution {
+            exe,
+            cwd,
+            count,
+            argv: argv.to_vec(),
+        })
+    }
+}
+
+pub struct Peer(PeerToken);
+
+impl Peer {
+    pub fn verify(stream: &UnixStream, core: &OsStr) -> Result<(Self, String), ExitCode> {
+        no_sigpipe(stream).map_err(|_| ExitCode::FAILURE)?;
+        let token = peer(stream).ok_or(ExitCode::FAILURE)?;
+        if executable(token.pid(), Some(token)).as_deref() != Some(core.as_bytes()) {
+            return Err(ExitCode::FAILURE);
+        }
+        Ok((Self(token), format!("{}:{}", token.pid(), token.version())))
+    }
+
+    pub fn revalidate(&self, stream: &UnixStream, _core: &OsStr) -> bool {
+        peer(stream) == Some(self.0)
+    }
+}
+
+fn counted_args(buf: &[u8]) -> Option<(usize, &[u8])> {
+    if buf.len() > MAX_ARGS_BYTES {
+        return None;
+    }
+    let (count, body) = buf.split_first_chunk::<4>()?;
+    let count = i32::from_ne_bytes(*count) as usize;
+    if !(1..=MAX_ARGC).contains(&count) {
+        return None;
+    }
+    let path_len = absolute_c_path(body)?.len();
+    // shortcut: use the target 64-bit Darwin exec-path alignment, not an open-ended NUL scan.
+    let (padding, args) = body.get(path_len..)?.split_at_checked(8 - path_len % 8)?;
+    if padding.iter().any(|&b| b != 0) || *args.first()? == 0 {
+        return None;
+    }
+    let end = args
+        .iter()
+        .enumerate()
+        .filter(|&(_, &byte)| byte == 0)
+        .nth(count - 1)?
+        .0;
+    Some((count, &args[..=end]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_counted_arguments_are_returned() {
+        fn parse(n: i32, bytes: &[u8]) -> Option<(usize, Vec<u8>)> {
+            let buf = [n.to_ne_bytes().as_slice(), bytes].concat();
+            counted_args(&buf).map(|(count, bytes)| (count, bytes.to_vec()))
+        }
+        let body = b"/pi\0\0\0\0\0/pi with space\0\0A=\"B\"\0SECRET=value\0";
+        assert_eq!(
+            parse(3, body),
+            Some((3, b"/pi with space\0\0A=\"B\"\0".to_vec()))
+        );
+        for (n, bytes) in [
+            (1, &b"/pi\0\0/pi\0"[..]),
+            (1, b"/pi\0/pi"),
+            (2, b"/pi\0\0\0\0\0\0/pi\0"),
+            (4097, body),
+            (0, body),
+        ] {
+            assert_eq!(parse(n, bytes), None);
+        }
+    }
 }
