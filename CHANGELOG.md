@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.59.0](https://github.com/boadij/pi-herdsman/compare/v0.58.7...v0.59.0) (2026-12-11)
+
+
+### Features
+
+* **config:** support worktree-safe private repository orchestration preferences ([#1344](https://github.com/boadij/pi-herdsman/issues/1344)) ([452ebf2](https://github.com/boadij/pi-herdsman/commit/452ebf291f62e096443cf6331d41a2e228c0c011))
+* **manager:** add Git capabilities and simplify checkout mutation safety ([#1340](https://github.com/boadij/pi-herdsman/issues/1340)) ([f724976](https://github.com/boadij/pi-herdsman/commit/f72497619452b4f9e51d86d911f02b2f572125f3))
+* **manager:** support Git branch creation, fast-forward merges and push ([#1342](https://github.com/boadij/pi-herdsman/issues/1342)) ([2d41fda](https://github.com/boadij/pi-herdsman/commit/2d41fdaa3c49fc96566f6372f4ccd2c06ac33015))
+
+
+### Other Changes
+
+* **deps:** update pi runtime and sdk to v1.10.0 ([#1345](https://github.com/boadij/pi-herdsman/issues/1345)) ([4481ea4](https://github.com/boadij/pi-herdsman/commit/4481ea48f920ac453385f552c9ec09ff3a73f5d6))
+
 ## [0.58.7](https://github.com/boadij/pi-herdsman/compare/v0.58.6...v0.58.7) (2026-12-11)
 
 
