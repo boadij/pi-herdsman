@@ -133,14 +133,14 @@ primary checkout, compare revisions, or read a bounded commit log. These
 observations use local refs. With
 [Git management permission](../reference/configuration.md#manager-git-management),
 the Manager can use [`git_manage`](../reference/staff.md#git_manage) to switch
-the primary checkout to a local branch or to fetch updated remote-tracking
+the clean primary checkout to a local branch or to fetch updated remote-tracking
 refs without changing the branch or working files. The permission is separate
 from local integration.
 
-Switching and integration serialize with each other, not with arbitrary writes
-to the checkout. Coordinate with anyone using the primary checkout when their
-work could conflict. If Git refuses an operation, inspect the diagnostic and
-resolve the conflict rather than forcing it.
+Before switching or integrating, the Manager coordinates with competing
+writers as described in the [shared-checkout policy](../reference/staff.md#integrate_branch).
+If Git refuses an operation, inspect the diagnostic and resolve the conflict
+rather than forcing it.
 
 ## Integrate completed branches
 

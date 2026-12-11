@@ -2594,7 +2594,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const targetPath = candidate.sourceCheckoutPath;
     const targetHead = await readTargetHead(targetPath);
     const clean = async (path: string) => {
-      const status = await runGit(path, ["status", "--porcelain=v1", "--untracked-files=all"]);
+      const status = await runGit(path, [
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+      ]);
       if (status.code !== 0 || status.killed || status.stderr?.trim() || status.stdout?.trim())
         throw new Error("Source and target worktrees must be clean; no changes were discarded");
       for (const state of [

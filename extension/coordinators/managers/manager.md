@@ -38,6 +38,10 @@ Successful integration can automatically remove that exact source worktree
 and retire its assignment. You retain project-level acceptance authority;
 the Lead retains technical resolution and validation ownership.
 
+Before switching branches or integrating, coordinate with anyone whose writes
+could interfere with the checkout mutation. The shared repository lock
+serializes Manager checkout mutations, not writes by other processes.
+
 Treat routine progress as informational. Intervene when a project-level
 decision or meaningful coordination is needed.
 

@@ -7495,6 +7495,8 @@ async function managerRemovalFixture(
     revokeMergeAfterMutation?: boolean;
     replaceAssignmentOnMerge?: boolean;
     targetOccupants?: any[];
+    dirtyWorktree?: "source" | "target";
+    hiddenSubmoduleChanges?: boolean;
     targetAdvanceAtWorkLock?: string;
     targetAdvanceOnStop?: string;
     branchRefHead?: string;
@@ -7862,12 +7864,17 @@ async function managerRemovalFixture(
             stdout: "",
             stderr: "",
           };
-        if (args[0] === "status")
-          return {
-            code: 0,
-            stdout: checkoutDirty ? "?? dirty-file\n" : "",
-            stderr: "",
-          };
+        if (args[0] === "status") {
+          const dirty =
+            (options.dirtyWorktree === "source" && runOptions.cwd === checkoutPath) ||
+            (options.dirtyWorktree === "target" && runOptions.cwd === repoKey);
+          let stdout = "";
+          if (checkoutDirty || (dirty && !options.hiddenSubmoduleChanges))
+            stdout = "?? dirty-file\n";
+          if (dirty && options.hiddenSubmoduleChanges && args.includes("--ignore-submodules=none"))
+            stdout = " M module\n";
+          return { code: 0, stdout, stderr: "" };
+        }
         throw new Error(`Unexpected Git command: ${args.join(" ")} (${runOptions.cwd})`);
       },
     } as any,
@@ -8740,6 +8747,45 @@ test("retry of an unverified divergent merge cannot finalize by source ancestry 
   assert.deepEqual(fixture.removals, []);
   assert.ok(fixture.assignment());
   assert.ok(existsSync(fixture.checkoutPath));
+});
+
+test("Manager merge refuses a dirty source or target before mutation", async (t) => {
+  for (const [dirtyWorktree, hiddenSubmoduleChanges] of [
+    ["source", false],
+    ["target", false],
+    ["source", true],
+    ["target", true],
+  ] as const) {
+    const change = hiddenSubmoduleChanges ? "hidden submodule changes" : "untracked file";
+    await t.test(`${dirtyWorktree}: ${change}`, async (t) => {
+      const targetHead = "0".repeat(40);
+      const fixture = await managerRemovalFixture(t, {
+        dirtyWorktree,
+        hiddenSubmoduleChanges,
+        targetHead,
+      });
+      await assert.rejects(
+        fixture.runtime.executeStaff(
+          "merge",
+          {
+            action: "merge",
+            branch: "feat/remove-test",
+            expected_head: "2".repeat(40),
+            target_branch: "main",
+            expected_target_head: targetHead,
+          },
+          undefined,
+          undefined,
+          fixture.ctx,
+        ),
+        dirtyWorktree === "source" && !hiddenSubmoduleChanges
+          ? /Checkout is dirty or could not be verified/
+          : /Source and target worktrees must be clean/,
+      );
+      assert.deepEqual(fixture.gitMutations, []);
+      assert.deepEqual(fixture.removals, []);
+    });
+  }
 });
 
 test("Manager merge succeeds with an ordinary Lead active in the primary workspace", async (t) => {

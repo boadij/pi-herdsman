@@ -208,7 +208,7 @@ test("fetch respects configured mapping and does not prune, auto-tag or alter ch
   assert.equal(readFileSync(join(cwd, "local"), "utf8"), "keep this");
 });
 
-test("switch verifies a named local branch and carries non-conflicting edits", async (t) => {
+test("switch refuses non-conflicting untracked work and succeeds after the checkout is clean", async (t) => {
   const { cwd, initial } = fixture(t);
   git(cwd, "switch", "-qc", "topic");
   writeFileSync(join(cwd, "tracked"), "destination");
@@ -232,19 +232,27 @@ test("switch verifies a named local branch and carries non-conflicting edits", a
       branch,
     );
   }
-  writeFileSync(join(cwd, "keep"), "local");
+  const untracked = join(cwd, "keep");
+  writeFileSync(untracked, "local");
+  const dirty = await switchManagerGit(cwd, { action: "switch", branch: "topic" });
+  assert.ok(!dirty.switched);
+  assert.match(dirty.reason, /requires a clean checkout/);
+  assert.equal(dirty.current?.dirty, true);
+  assert.equal(git(cwd, "branch", "--show-current"), "main");
+  assert.equal(git(cwd, "rev-parse", "HEAD"), initial);
+  assert.equal(readFileSync(untracked, "utf8"), "local");
+  rmSync(untracked);
   const result = await switchManagerGit(cwd, { action: "switch", branch: "topic" });
   assert.ok(result.switched, result.switched ? undefined : JSON.stringify(result));
   assert.equal(result.previous.branch, "main");
   assert.equal(result.previous.head, initial);
   assert.equal(result.current.branch, "topic");
   assert.equal(result.current.head, tip);
-  assert.equal(result.current.dirty, true);
-  assert.equal(readFileSync(join(cwd, "keep"), "utf8"), "local");
+  assert.equal(result.current.dirty, false);
   assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "destination");
 });
 
-test("switch preserves conflicting tracked edits and ignored files on native refusal", async (t) => {
+test("switch preserves tracked edits at preflight and ignored files on native refusal", async (t) => {
   const { cwd } = fixture(t);
   writeFileSync(join(cwd, "tracked"), "base");
   writeFileSync(join(cwd, ".gitignore"), "ignored\n");
@@ -258,7 +266,7 @@ test("switch preserves conflicting tracked edits and ignored files on native ref
   git(cwd, "switch", "-q", "main");
   const head = git(cwd, "rev-parse", "HEAD");
   for (const [file, contents, diagnostic] of [
-    ["tracked", "private local edit", /overwrite local changes/],
+    ["tracked", "private local edit", /requires a clean checkout/],
     ["ignored", "private ignored file", /overwrite untracked or ignored files/],
   ] as const) {
     writeFileSync(join(cwd, file), contents);
@@ -377,9 +385,10 @@ test("fetch refuses ambiguous remotes, foreign destinations and exact symbolic d
   for (const name of [remote, "--all", "unknown"])
     await assert.rejects(fetchManagerGit(cwd, { action: "fetch", remote: name }), /configured/i);
   const fetch = () => fetchManagerGit(cwd, { action: "fetch", remote: "origin" });
-  git(cwd, "remote", "add", "origin/nested", remote);
+  // Newer Git rejects overlapping names in remote add; represent the configured state directly.
+  git(cwd, "config", "--local", "remote.origin/nested.url", remote);
   await assert.rejects(fetch(), /overlap/i);
-  git(cwd, "remote", "remove", "origin/nested");
+  git(cwd, "config", "--local", "--remove-section", "remote.origin/nested");
   for (const destination of [
     "refs/heads/victim",
     "refs/tags/victim",

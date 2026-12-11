@@ -241,14 +241,14 @@ async function observe<T>(read: () => Promise<T>, signal?: AbortSignal) {
   }
 }
 
-async function readCheckoutStatus(git: ManagerGitRunner, aheadBehind = true) {
+async function readCheckoutStatus(git: ManagerGitRunner, mode: "inspect" | "switch" = "inspect") {
   const { stdout } = await git([
     "-c",
     "core.fsmonitor=false",
     "status",
     "--porcelain=v2",
     "--branch",
-    aheadBehind ? "--ahead-behind" : "--no-ahead-behind",
+    ...(mode === "switch" ? ["--no-ahead-behind", "--ignore-submodules=none"] : ["--ahead-behind"]),
     "-z",
     "--untracked-files=normal",
   ]);
@@ -602,7 +602,7 @@ export async function switchManagerGit(
         reason: "Destination branch must point to a commit",
       };
     target = sha;
-    previous = await readCheckoutStatus(git, false);
+    previous = await readCheckoutStatus(git, "switch");
     const operation = await checkUnfinishedSwitchState(identity.gitDir);
     if (operation)
       return {
@@ -611,6 +611,14 @@ export async function switchManagerGit(
         previous,
         current: previous,
         reason: "Finish or abort the in-progress Git " + operation + " before switching",
+      };
+    if (previous.dirty)
+      return {
+        ...result,
+        switched: false as const,
+        previous,
+        current: previous,
+        reason: "Switching requires a clean checkout; inspect local changes before retrying",
       };
     if ((await readSwitchIdentity(git, checkoutPath)).key !== identity.key)
       return {
@@ -626,7 +634,7 @@ export async function switchManagerGit(
       previous,
       reason: signal?.aborted
         ? "Git switch was cancelled before execution"
-        : "Could not verify the primary checkout, destination branch, or unfinished operation state",
+        : "Could not verify primary checkout cleanliness, destination branch, or unfinished operation state",
     };
   }
 
@@ -658,7 +666,7 @@ export async function switchManagerGit(
   let current: SwitchCheckout | undefined;
   try {
     if ((await readSwitchIdentity(readBack, checkoutPath)).key === identity.key)
-      current = await readCheckoutStatus(readBack, false);
+      current = await readCheckoutStatus(readBack, "switch");
   } catch {
     /* Missing postcondition evidence is reported below. */
   }

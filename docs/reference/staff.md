@@ -546,11 +546,13 @@ Manager only. Both `switch` and `fetch` require the default-off, user-owned
 
 For `{ "action": "switch", "branch": "main" }`, Herdsman runs native Git in
 the Manager’s verified primary checkout and verifies the result. Specify an
-existing local branch name. Git can refuse if the
-branch is already checked out elsewhere or switching would overwrite local
-changes or ignored files. Herdsman does not force the switch, reset, stash, or
-stop unrelated sessions. The result reports `switched` and the requested
-`branch`, with `previous` and `current` checkout observations (branch and
+existing local branch name. Herdsman verifies that the checkout is clean before
+switching and refuses to carry dirty edits across branches. Native Git still
+refuses if the destination branch is checked out in another worktree or the
+switch would overwrite ignored files. Herdsman does not force the switch,
+reset, stash, or stop unrelated sessions. See the [shared-checkout policy](#integrate_branch)
+below. The result reports `switched` and the requested `branch`, with
+`previous` and `current` checkout observations (branch and
 HEAD) on success. On refusal or incomplete verification it reports a reason
 and any available observations. A false `switched` value does not by itself
 prove the checkout was unchanged.
@@ -584,15 +586,15 @@ validation; the actual source branch must still point to it and may differ from
 the assignment handle. Both target fields are required: `target_branch` must
 name the branch already checked out in the verified primary checkout, and
 `expected_target_head` must match its current commit before a new merge. The
-tool does not switch branches.
+tool does not switch branches. New integration requires clean source and
+target worktrees.
 
 Branch switches and integrations share a repository mutation lock that
 serializes these cooperating Manager operations. Other Leads or Agents being
 present or active in the primary workspace does not itself block either
 operation. The lock does not grant exclusive filesystem access or prevent
-writes from other sessions, shells, or processes. Shared-checkout use accepts
-that residual risk; coordinate with other writers when concurrent changes
-could interfere.
+writes from other sessions, shells, or processes. The Manager is responsible
+for coordinating with competing writers before mutating a shared checkout.
 
 This operation is separately controlled by the Manager
 local-merge policy (see

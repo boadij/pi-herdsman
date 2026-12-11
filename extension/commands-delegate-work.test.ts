@@ -231,7 +231,7 @@ async function managerDelegateAssignmentTest(
     }
     if (command === "git") {
       if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "HEAD^{commit}") {
-        assert.equal(realFs.realpathSync(options!.cwd!), realFs.realpathSync(repoPath));
+        assert.equal(sameDirectory(options!.cwd!, repoPath), true);
         return { stdout: `${primaryHead}\n`, stderr: "", code: 0 };
       }
       if (
