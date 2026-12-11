@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -46,7 +47,7 @@ test("release publication recovers with exact identity and independent publisher
   for (const publisher of [npm, container]) {
     assert.match(
       publisher,
-      /^    needs: resolve\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
+      /^    needs: (?:resolve|\[resolve, prepare-npm\])\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
     );
     assert.match(
       publisher,
@@ -194,6 +195,27 @@ test(
         run({ METADATA: conflicting }, 5, [versions, metadata]);
         run({ VERSIONS: "[]", METADATA: conflicting }, 23, published);
       }
+      const nativeBytes = "native candidate";
+      const nativeIntegrity = "sha512-" + createHash("sha512").update(nativeBytes).digest("base64");
+      mkdirSync(resolve(dir, "npm-package"));
+      writeFileSync(resolve(dir, "npm-package", name + "-" + version + ".tgz"), nativeBytes);
+      const native = {
+        NATIVE: "true",
+        PREPARED_INTEGRITY: nativeIntegrity,
+        METADATA: JSON.stringify({
+          ...record,
+          gitHead: undefined,
+          dist: { integrity: nativeIntegrity },
+        }),
+      };
+      run(native, 0, [versions, metadata, retag]);
+      run({ ...native, VERSIONS: "[]" }, 0, [
+        versions,
+        /^publish .*npm-package.* --tag latest --registry /,
+        metadata,
+        retag,
+      ]);
+      run({ ...native, VERSIONS: "[]", PREPARED_INTEGRITY: sri }, 1, [versions]);
       run({ VERSIONS: "[null]" }, 5, [versions]);
       run({ VERSIONS_STATUS: "1" }, 1, [versions]);
       run({ METADATA: JSON.stringify({ ...record, gitHead: undefined }) }, 0, [
@@ -345,7 +367,7 @@ test("PR preview publication isolates publish credentials from PR code", () => {
   assert.match(previewWorkflow, /TAG="pr-\$PR"/);
   assert.match(
     previewWorkflow,
-    /prepare:[\s\S]*outputs:\s*\n\s+sha:\s*\$\{\{\s*steps\.target\.outputs\.sha\s*\}\}\s*\n\s*steps:/,
+    /prepare:[\s\S]*outputs:\s*\n\s+sha:\s*\$\{\{\s*steps\.target\.outputs\.sha\s*\}\}\s*\n\s*native:[^\n]+\n\s*steps:/,
   );
 
   assert.match(previewWorkflow, /npm run release:check -- --tag "pr-\$PR"/);

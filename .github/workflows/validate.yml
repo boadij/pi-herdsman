@@ -390,6 +390,74 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  package-native:
+    needs: scope
+    if: needs.scope.outputs.package == 'true'
+    uses: ./.github/workflows/npm-prepare.yml
+    with:
+      sha: ${{ github.sha }}
+
+  package-installed:
+    needs: [scope, package-native]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+          - runner: macos-15-intel
+            target: darwin-x64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: windows-latest
+            target: win32-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.scope.outputs.node_version }}
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+      - name: Install and verify the exact packed distribution
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          INTEGRITY: ${{ needs.package-native.outputs.integrity }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test "$(node -p 'process.platform + "-" + process.arch')" = "$TARGET"
+          tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
+          test "${#tarballs[@]}" = 1
+          tarball="${tarballs[0]}"
+          test "sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)" = "$INTEGRITY"
+          prefix=$(mktemp -d "$(cd "$HOME" && pwd -P)/.herdsman-package.XXXXXX")
+          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$tarball"
+          installed=$(cd "$prefix/node_modules/pi-herdsman" && pwd -P)
+          npm run package:audit -- --native "$SHA" "$tarball" "$installed"
+          echo "PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR=$installed" >> "$GITHUB_ENV"
+      - name: Install pinned native Pi and Herdr Core
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash .github/scripts/install-native-core-inputs.sh
+      - name: Exercise installed Core admission, delegation, and settlement
+        if: runner.os != 'Windows'
+        shell: bash
+        run: npm run smoke -- herdr-core --simulated
+
   smoke-herdr-core:
     name: Herdr Core native smoke
     needs: scope
@@ -541,6 +609,8 @@ jobs:
         format,
         validate,
         package,
+        package-native,
+        package-installed,
         container,
         container-arm64,
         smoke-herdr-tui,
@@ -558,6 +628,8 @@ jobs:
       TESTS_REQUIRED: ${{ needs.scope.outputs.tests }}
       PACKAGE_RESULT: ${{ needs.package.result }}
       PACKAGE_REQUIRED: ${{ needs.scope.outputs.package }}
+      PACKAGE_NATIVE_RESULT: ${{ needs.package-native.result }}
+      PACKAGE_INSTALLED_RESULT: ${{ needs.package-installed.result }}
       CONTAINER_RESULT: ${{ needs.container.result }}
       CONTAINER_REQUIRED: ${{ needs.scope.outputs.container != 'none' }}
       CONTAINER_ARM64_RESULT: ${{ needs.container-arm64.result }}
@@ -590,7 +662,9 @@ jobs:
 
           required_result "$FORMAT_REQUIRED" "$FORMAT_RESULT" "Formatting"
           required_result "$TESTS_REQUIRED" "$VALIDATE_RESULT" "Node tests"
-          required_result "$PACKAGE_REQUIRED" "$PACKAGE_RESULT" "Package"
+          required_result "$PACKAGE_REQUIRED" "$PACKAGE_RESULT" "Portable package"
+          required_result "$PACKAGE_REQUIRED" "$PACKAGE_NATIVE_RESULT" "Native package preparation"
+          required_result "$PACKAGE_REQUIRED" "$PACKAGE_INSTALLED_RESULT" "Installed package"
           required_result "$CONTAINER_REQUIRED" "$CONTAINER_RESULT" "Container"
           required_result "$CONTAINER_ARM64_REQUIRED" "$CONTAINER_ARM64_RESULT" "Container CLI smoke (ARM64)"
           required_result "$SMOKE_TUI_REQUIRED" "$SMOKE_TUI_RESULT" "Herdr TUI smoke"

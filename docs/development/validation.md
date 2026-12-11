@@ -50,6 +50,28 @@ When reviewing staged work, also run as appropriate:
 git diff HEAD --check
 ```
 
+## npm package preparation
+
+The normal build, prepack hook, and container seed are portable and Rust-free.
+The shared Validate, Release and Preview preparation workflow builds the four
+native observers on Darwin and Linux arm64 and x64 with locked Rust dependencies.
+It checks out the same exact Git commit for the JavaScript build and every
+observer. Preview changes only the package version and adds `previewSourceSha`.
+
+Preparation verifies the observer filename, executable header, SHA-256, source
+commit and mode, restores mode `0755` after artifact transport, and assembles one
+`pi-herdsman` tarball with lifecycle scripts disabled. The native audit verifies the
+tarball itself; the portable audit rejects native output. The workflow summary
+records the Git SHA, observer records, compressed tarball bytes, and npm SHA-512
+integrity. Prepare jobs do not publish or move registry tags.
+
+Validate installs that exact tarball into an isolated prefix and checks its
+contents, Pi extension discovery and skills. Supported native runners also
+exercise Core against the installed package with pinned Pi and Core; Windows
+checks package compatibility without executing any of the observers. Report
+hosted execution separately from build and inspection. The Linux hosts use GNU
+libc; this is not evidence for musl or older Linux distributions.
+
 ## What `npm run check` does
 
 The repository check command runs the complete Node test set in one isolated
