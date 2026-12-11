@@ -39,21 +39,26 @@ export function chiefSystemPrompt(
     .join("\n\n");
 }
 
-// Retain the native tool loadout and discovery, not the previous role's instructions.
+// Retain native model identity and tool discovery, not the previous role's instructions.
 export function projectChiefSystemPrompt(
   messages: ContextWithSystemEvent["messages"],
   content: string | undefined,
   codemodeActive: boolean,
 ): ContextWithSystemEvent["messages"] {
   const head = getCurrentSystemMessage(messages);
+  const model = content ? head?.sections?.model : undefined;
   const codemode = content && codemodeActive ? head?.sections?.codemode : undefined;
+  const sections = {
+    ...(model ? { model } : {}),
+    ...(codemode ? { codemode } : {}),
+  };
   return [
     {
       role: "system",
       content: content ?? "No active Herdsman role is verified for this Pi session.",
       timestamp: head?.timestamp ?? 0,
       ...(content && head?.toolsAdded ? { toolsAdded: head.toolsAdded } : {}),
-      ...(codemode ? { sections: { codemode } } : {}),
+      ...(model || codemode ? { sections } : {}),
     },
     ...messages.filter(({ role }) => role !== "system"),
   ];
