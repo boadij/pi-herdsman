@@ -18,9 +18,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, promisify } from "node:util";
+import { isDeepStrictEqual, parseArgs, promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
-import { herdrCoreCases, herdrCoreLeafTask, matchesProjectMessageContent } from "./smoke-faux.mjs";
+import {
+  herdrCoreCases,
+  herdrCoreLeafTask,
+  herdrCoreParentTask,
+  coreHierarchyTask,
+  matchesProjectMessageContent,
+} from "./smoke-faux.mjs";
 import {
   isHerdrCoreHandlerStage,
   herdrCoreExecutables,
@@ -49,6 +55,10 @@ export { matchesProjectMessageContent };
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   chiefLeaseIsHeld,
+  coordinationMessageDelivered,
+  readCoordinatorDefinitionBinding,
+  readLeadCoordinationState,
+  readProjectAssignment,
   readChiefDescriptor,
   readManagerDescriptorStatus,
   readManagerRecoveryReference,
@@ -449,6 +459,9 @@ const SMOKE_STAGE_LABELS = new Set([
   "herdr-core-supervision-cleanup",
   "herdr-core-public-summary",
   "core-delegation",
+  "core-assigned-lead-hierarchy",
+  "core-assigned-lead-staff",
+  "core-assigned-lead-exit",
   "core-chief-fresh",
   "core-chief-profile",
   "core-manager-activation",
@@ -14784,6 +14797,7 @@ async function herdrCoreChildEvidence(ctx, relay, owner, label) {
     address: terminal.address,
     sessionId: session.id,
     ownerId: owner.id,
+    resultIdentity: { ...edge.identity, runId: receipt.runId, paneId: terminal.address },
     requestId: receipt.requestId,
     runId: receipt.runId,
     createdMs: terminal.created_ms,
@@ -14814,6 +14828,29 @@ async function coreSmokeEntryExists(path) {
     if (error.code === "ENOENT") return false;
     throw error;
   }
+}
+
+const coreHierarchyBranch = "smoke-core-hierarchy";
+const coreHierarchyProbe = "CORE_CHIEF_STARTED_MANAGER_ASSIGN";
+const coreHierarchyStaffProbe = "CORE_CHIEF_STARTED_MANAGER_STAFF";
+const coreHierarchyParent = "smoke-herdr-core-parent";
+
+export function coreProjectAssignmentReceipts(session, { managerId, leaseId, branch }) {
+  const expected = {
+    kind: "project_assignment",
+    id: session.id,
+    leaseId,
+    fromSessionId: managerId,
+    toSessionId: session.id,
+    leadSessionId: session.id,
+    branch,
+  };
+  return sessionEntries(session.contents).filter(
+    (entry) =>
+      entry.type === "custom_message" &&
+      entry.details?.toSessionId === session.id &&
+      coordinationMessageDelivered(expected, session.id, [entry]),
+  );
 }
 
 async function runHerdrCoreSmoke(args) {
@@ -14911,6 +14948,7 @@ async function runHerdrCoreSmoke(args) {
       [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
       isManagerScenario
         ? ({ model, messages, tools }) => {
+            if (model === parentModel.split("/")[1]) return undefined;
             if (model === agentModel.split("/")[1])
               return {
                 finish: "stop",
@@ -14941,6 +14979,50 @@ async function runHerdrCoreSmoke(args) {
                 ],
               },
             });
+            if (last?.role === "user" && text.includes(coreHierarchyTask)) {
+              assert.ok(text.includes(`Project assignment for branch ${coreHierarchyBranch}:`));
+              assert.ok(names.includes("delegate_agent"));
+              assert.ok(!names.includes("delegate_work"));
+              return call(
+                "delegate_agent",
+                {
+                  definition: coreHierarchyParent,
+                  label: coreHierarchyParent,
+                  task: herdrCoreParentTask,
+                },
+                "smoke-assigned-lead-delegate",
+              );
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-assigned-lead-delegate")
+              return reply("CORE_ASSIGNED_LEAD_WAITING");
+            if (last?.role === "user" && text.includes(coreHierarchyProbe)) {
+              assert.match(prompt, /CUSTOM_CHIEF_STARTED_MANAGER_SMOKE/);
+              assert.ok(names.includes("delegate_work"));
+              return call("delegate_work", {
+                task: coreHierarchyTask,
+                branch: coreHierarchyBranch,
+              });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-delegate_work") {
+              assert.equal(JSON.parse(last.content).status, "ready");
+              return reply("CORE_ASSIGNED_LEAD_ACCEPTED");
+            }
+            if (last?.role === "user" && text.includes(coreHierarchyStaffProbe)) {
+              assert.ok(names.includes("list_staff"));
+              return call("list_staff", {});
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-list_staff")
+              return reply("CORE_ASSIGNED_LEAD_STAFF_OBSERVED");
+            if (
+              last?.role === "user" &&
+              text.includes(`Herd settled for assignment ${coreHierarchyBranch}`)
+            )
+              return reply("CORE_ASSIGNED_LEAD_REPORT_RECEIVED");
+            if (
+              last?.role === "user" &&
+              text.includes(`Agent result · agent=${coreHierarchyParent} ·`)
+            )
+              return reply("CORE_ASSIGNED_LEAD_HERD_SETTLED");
             if (last?.role === "user" && text.includes("Agent result · agent="))
               return reply("CORE_COORDINATOR_AGENT_SETTLED");
             if (
@@ -15527,6 +15609,205 @@ async function runHerdrCoreSmoke(args) {
       );
       await sendManagerProbe(agentProbe);
       await waitForCoordinatorAgent(started.piSessionId);
+
+      const readHierarchy = () =>
+        readManagerEvidence((runtime) => {
+          const assignment = readProjectAssignment(runtime, started.repoKey, coreHierarchyBranch);
+          const state = assignment && readLeadCoordinationState(runtime, assignment.id);
+          return { assignment, state };
+        });
+      markStage(ctx, "core-assigned-lead-hierarchy");
+      await sendManagerProbe(coreHierarchyProbe);
+      const hierarchy = await waitForEvidence(
+        ctx,
+        "core-assigned-lead-hierarchy",
+        async () => {
+          provider.verify();
+          const manager = await exactIsolatedSession(ctx, started.piSessionId);
+          if (!manager) return { done: false };
+          assertNoFailedProjectDelegation(manager.contents, coreHierarchyBranch);
+          const accepted = staffDelegateResults(manager.contents).filter(
+            (row) => row.branch === coreHierarchyBranch,
+          );
+          requireSmokeEvidence(accepted.length <= 1, "Duplicate Core project delegation");
+          if (!accepted.length) return { done: false };
+          const { assignment, state } = await readHierarchy();
+          const proof = state?.startupAttestation?.coreExecution;
+          const lead = assignment && (await exactIsolatedSession(ctx, assignment.id));
+          const leadEntries = lead ? sessionEntries(lead.contents) : [];
+          const definition = lead && readCoordinatorDefinitionBinding(leadEntries, lead.id);
+          requireSmokeEvidence(
+            assignment &&
+              accepted[0].status === "ready" &&
+              accepted[0].session === assignment.id &&
+              accepted[0].checkout === assignment.checkoutPath &&
+              assignment.definition === "managed-lead" &&
+              definition?.name === assignment.definition &&
+              definition.category === "lead" &&
+              state?.role === "lead" &&
+              state.startupAttestation?.assignmentId === assignment.id &&
+              proof?.server.id === ctx.coreIdentity.coreId &&
+              proof.server.endpoint === ctx.coreIdentity.endpoint &&
+              proof.session.id === assignment.id &&
+              proof.session.path === assignment.piSessionFile &&
+              proof.process.cwd === assignment.checkoutPath &&
+              lead?.path === assignment.piSessionFile &&
+              leadEntries[0]?.cwd === assignment.checkoutPath &&
+              ![rootId, started.piSessionId].includes(lead.id),
+            "Core project startup did not match the durable Assigned Lead identity",
+          );
+          const receipts = coreProjectAssignmentReceipts(lead, {
+            managerId: started.piSessionId,
+            leaseId: started.leaseId,
+            branch: coreHierarchyBranch,
+          });
+          requireSmokeEvidence(receipts.length <= 1, "Duplicate Core project assignment receipt");
+          if (!receipts.length) return { done: false };
+          const parent = await herdrCoreChildEvidence(ctx, relay, lead, coreHierarchyParent);
+          if (!parent) return { done: false };
+          const parentSession = await exactIsolatedSession(ctx, parent.sessionId);
+          const nested = await herdrCoreChildEvidence(
+            ctx,
+            relay,
+            parentSession,
+            "smoke-herdr-core-leaf",
+          );
+          requireSmokeEvidence(
+            nested &&
+              nested.finishedMs <= parent.finishedMs &&
+              new Set([rootId, manager.id, lead.id, parent.sessionId, nested.sessionId]).size ===
+                5 &&
+              !correlatedAgentReceipts(
+                sessionEntries(lead.contents),
+                nested.resultIdentity,
+                lead.id,
+              ).length,
+            "Core nested Agent did not settle once to its direct parent before parent exit",
+          );
+          const reports = leadEntries.filter(
+            ({ type, customType, data }) =>
+              type === "custom" &&
+              customType === "pi-herdsman-herd-run" &&
+              data?.sessionId === lead.id &&
+              data.phase === "report_sent" &&
+              data.kind === "herd_settlement",
+          );
+          requireSmokeEvidence(reports.length <= 1, "Duplicate Assigned Lead settlement report");
+          if (!reports.length) return { done: false };
+          const delivered = sessionEntries(manager.contents).filter(
+            ({ type, customType, details }) =>
+              type === "custom_message" &&
+              customType === "pi-herdsman-project_message" &&
+              details?.id === reports[0].data.reportId &&
+              details.fromSessionId === lead.id &&
+              details.repoKey === assignment.repoKey &&
+              details.branch === coreHierarchyBranch &&
+              details.kind === "herd_settlement",
+          );
+          requireSmokeEvidence(
+            delivered.length <= 1,
+            "Duplicate Manager settlement report receipt",
+          );
+          return { done: delivered.length === 1, value: { assignment, proof, parent, nested } };
+        },
+        timing,
+      );
+      markStage(ctx, "core-assigned-lead-staff");
+      await sendManagerProbe(coreHierarchyStaffProbe);
+      await waitForEvidence(
+        ctx,
+        "core-assigned-lead-staff",
+        async () => {
+          provider.verify();
+          const manager = await exactIsolatedSession(ctx, started.piSessionId);
+          if (
+            !manager ||
+            !assistantResultForSession(
+              manager,
+              coreHierarchyStaffProbe,
+              "CORE_ASSIGNED_LEAD_STAFF_OBSERVED",
+            )
+          )
+            return { done: false };
+          const entries = sessionEntries(manager.contents);
+          const staff = entries.filter(
+            ({ message }) =>
+              message?.role === "toolResult" &&
+              message.toolName === "list_staff" &&
+              message.toolCallId === "smoke-list_staff" &&
+              !message.isError,
+          );
+          requireSmokeEvidence(
+            staff.length === 1 &&
+              staff[0].message.details?.ok === true &&
+              isDeepStrictEqual(staff[0].message.details.work, [
+                {
+                  branch: coreHierarchyBranch,
+                  session: hierarchy.assignment.id,
+                  status: "active",
+                },
+              ]),
+            "Core Manager staff did not report the exact active Assigned Lead",
+          );
+          requireSmokeEvidence(
+            ![hierarchy.parent, hierarchy.nested].some(
+              ({ resultIdentity }) =>
+                correlatedAgentReceipts(entries, resultIdentity, manager.id).length,
+            ),
+            "Assigned Lead Agent results leaked to the Manager",
+          );
+          return { done: true };
+        },
+        timing,
+      );
+      const leadProcess = hierarchy.proof.process;
+      const leadTerminal = { terminal: leadProcess.address };
+      const sameLeadTerminal = (terminal) => {
+        const arg = terminal.argv?.indexOf("--session") ?? -1;
+        return (
+          terminal.address === leadProcess.address &&
+          terminal.created_ms === leadProcess.created &&
+          terminal.cwd === leadProcess.cwd &&
+          arg >= 0 &&
+          terminal.argv[arg + 1] === hierarchy.proof.session.path
+        );
+      };
+      markStage(ctx, "core-assigned-lead-exit");
+      await sendCommand(
+        leadTerminal,
+        async (call) => {
+          const terminal = await call("terminal.get", leadTerminal);
+          return (
+            sameLeadTerminal(terminal) &&
+            terminal.state === "live" &&
+            terminal.pid === leadProcess.pid
+          );
+        },
+        "/quit",
+      );
+      await waitForEvidence(
+        ctx,
+        "core-assigned-lead-exit",
+        async () => {
+          provider.verify();
+          const terminal = await relay((call) => call("terminal.get", leadTerminal));
+          requireSmokeEvidence(
+            sameLeadTerminal(terminal),
+            "Assigned Lead terminal identity changed",
+          );
+          if (terminal.state !== "finished") return { done: false };
+          requireSmokeEvidence(
+            terminal.exit_code === 0 && terminal.signal === null,
+            "Assigned Lead did not exit cleanly",
+          );
+          requireSmokeEvidence(
+            isDeepStrictEqual((await readHierarchy()).assignment, hierarchy.assignment),
+            "Assigned Lead exit changed the durable assignment",
+          );
+          return { done: true };
+        },
+        timing,
+      );
       requireSmokeEvidence(
         (await readManagerStatus())?.descriptor.leaseId === started.leaseId,
         "Chief-started Manager lease changed before quit",

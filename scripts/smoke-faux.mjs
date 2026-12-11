@@ -865,7 +865,9 @@ export const herdrCoreCases = [
 export const herdrCoreLeafTask = "HERDR_CORE_SMOKE: Return exactly HERDR_CORE_AGENT_COMPLETED.";
 export const herdrCoreParallelTask =
   "HERDR_CORE_SMOKE parallel: Return exactly HERDR_CORE_AGENT_COMPLETED.";
-const herdrCoreParentTask = "HERDR_CORE_SMOKE: Delegate the nested leaf and wait for its result.";
+export const coreHierarchyTask = "CORE_ASSIGNED_LEAD_NESTED_PROBE: Make no file changes.";
+export const herdrCoreParentTask =
+  "HERDR_CORE_SMOKE: Delegate the nested leaf and wait for its result.";
 
 function herdrCoreDecision(model, messages, prompt) {
   if (model === "herdr-core-agent") {
@@ -879,12 +881,18 @@ function herdrCoreDecision(model, messages, prompt) {
       throw new Error("Herdr Core Agent did not receive the exact smoke task");
     return fauxAssistantMessage("HERDR_CORE_AGENT_COMPLETED");
   }
-  const parent = model === "herdr-core-parent";
+  const assignedParent = model === "herdr-core-supervision-parent";
+  const parent = assignedParent || model === "herdr-core-parent";
+  const parentTask = assignedParent
+    ? (content) =>
+        content.startsWith(`Task:\n${herdrCoreParentTask}\n\n<file `) &&
+        content.includes(`\n${coreHierarchyTask}\n</file>`)
+    : (content) => content === herdrCoreParentTask;
   const start = messages.findLastIndex(
     (message) =>
       message.role === "user" &&
       (parent
-        ? text(message) === herdrCoreParentTask
+        ? parentTask(text(message))
         : herdrCoreCases.some((item) => item.prompt === text(message))),
   );
   if (start < 0) throw new Error("Unexpected Herdr Core Lead prompt");
@@ -932,7 +940,14 @@ function herdrCoreDecision(model, messages, prompt) {
 export function decide(model, context) {
   const messages = context.messages;
   const prompt = text(lastUser(messages));
-  if (["herdr-core-lead", "herdr-core-agent", "herdr-core-parent"].includes(model))
+  if (
+    [
+      "herdr-core-lead",
+      "herdr-core-agent",
+      "herdr-core-parent",
+      "herdr-core-supervision-parent",
+    ].includes(model)
+  )
     return herdrCoreDecision(model, messages, prompt);
   if (
     model === "chief-manager" &&

@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } 
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import install, { decide } from "./smoke-faux.mjs";
+import install, { coreHierarchyTask, decide, herdrCoreParentTask } from "./smoke-faux.mjs";
 import {
   herdrCoreCompletion,
   herdrCoreEndpoint,
@@ -17,6 +17,7 @@ import {
 } from "./herdr-core-smoke.mjs";
 import {
   coreManagerScreenIndicators,
+  coreProjectAssignmentReceipts,
   parseCoreManagerErrorLine,
   formatSmokeFailure,
   sanitizedFailureEvidence,
@@ -24,6 +25,56 @@ import {
   parseSmokeArgs,
   coreManagerDescriptorMatches,
 } from "./smoke.mjs";
+
+test("Core supervision parent uses the nested Agent script", () => {
+  const model = "herdr-core-supervision-parent";
+  const tools = [{ function: { name: "delegate_agent" } }];
+  const completion = (content) =>
+    herdrCoreCompletion({ model, messages: [user(content)], tools }, [model]);
+  const projectBrief =
+    '<file name="evidence:project-brief#1" bytes="' +
+    Buffer.byteLength(coreHierarchyTask) +
+    '">\n' +
+    coreHierarchyTask +
+    "\n</file>";
+  assert.throws(() => completion(herdrCoreParentTask), /Unexpected Herdr Core Lead prompt/u);
+  const { delta, finish } = completion(`Task:\n${herdrCoreParentTask}\n\n${projectBrief}`);
+  assert.equal(finish, "tool_calls");
+  assert.equal(delta.tool_calls[0].function.name, "delegate_agent");
+  assert.equal(JSON.parse(delta.tool_calls[0].function.arguments).label, "smoke-herdr-core-leaf");
+});
+
+test("Core assignment acceptance is not a persisted delivery receipt", () => {
+  const identity = { managerId: "manager", leaseId: "lease", branch: "work" };
+  const receipt = {
+    type: "custom_message",
+    customType: "pi-herdsman-project_assignment",
+    details: {
+      id: "lead",
+      leadSessionId: "lead",
+      fromSessionId: identity.managerId,
+      toSessionId: "lead",
+      leaseId: identity.leaseId,
+      branch: identity.branch,
+    },
+  };
+  const receipts = (...entries) =>
+    coreProjectAssignmentReceipts(
+      {
+        id: "lead",
+        contents: entries.map((entry) => JSON.stringify(entry)).join("\n"),
+      },
+      identity,
+    );
+  assert.deepEqual(
+    receipts({ type: "message", message: { details: { ok: true, status: "ready" } } }),
+    [],
+  );
+  for (const key of Object.keys(receipt.details))
+    assert.deepEqual(receipts({ ...receipt, details: { ...receipt.details, [key]: "other" } }), []);
+  assert.deepEqual(receipts(receipt), [receipt]);
+  assert.equal(receipts(receipt, receipt).length, 2);
+});
 
 test("Core fixture enforces platform socket byte limits", () => {
   for (const [platform, max] of [
