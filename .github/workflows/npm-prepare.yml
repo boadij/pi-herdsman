@@ -14,7 +14,7 @@ on:
         default: false
     outputs:
       integrity:
-        value: ${{ jobs.pack.outputs.integrity }}
+        value: ${{ jobs.accepted.outputs.integrity }}
 
 permissions:
   contents: read
@@ -78,6 +78,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       integrity: ${{ steps.pack.outputs.integrity }}
+      node_version: ${{ steps.pack.outputs.node_version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -127,6 +128,7 @@ jobs:
           integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
           test "$(jq -er '.[0].integrity' <<< "$pack")" = "$integrity"
           npm run package:audit -- --native "$SHA" "$tarball"
+          node -p '"node_version=" + require("./scripts/node-target.mjs").nodeTarget.version' >> "$GITHUB_OUTPUT"
           echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
           {
             echo '### npm package preparation'
@@ -145,3 +147,88 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 3
+
+  package-installed:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+          - runner: macos-15-intel
+            target: darwin-x64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: windows-latest
+            target: win32-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.pack.outputs.node_version }}
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+      - name: Install and verify the exact packed distribution
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+          TARGET: ${{ matrix.target }}
+          INTEGRITY: ${{ needs.pack.outputs.integrity }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test "$(node -p 'process.platform + "-" + process.arch')" = "$TARGET"
+          tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
+          test "${#tarballs[@]}" = 1
+          tarball="${tarballs[0]}"
+          test "sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)" = "$INTEGRITY"
+          prefix=$(mktemp -d "$(cd "$HOME" && pwd -P)/.herdsman-package.XXXXXX")
+          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$tarball"
+          installed=$(cd "$prefix/node_modules/pi-herdsman" && pwd -P)
+          npm run package:audit -- --native "$SHA" "$tarball" "$installed"
+          echo "PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR=$installed" >> "$GITHUB_ENV"
+      - name: Verify Herdr release checksums for packed acceptance
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/verify-herdr-release.sh
+      - name: Install verified Herdr for packed acceptance
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash .github/scripts/install-herdr.sh
+      - name: Exercise installed Herdr TUI
+        if: runner.os != 'Windows'
+        shell: bash
+        run: npm run smoke -- herdr-tui --simulated
+      - name: Install pinned native Pi and Herdr Core
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash .github/scripts/install-native-core-inputs.sh
+      - name: Exercise installed Core admission, delegation, and settlement
+        if: runner.os != 'Windows'
+        shell: bash
+        run: npm run smoke -- herdr-core --simulated
+
+  accepted:
+    needs: [pack, package-installed]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    outputs:
+      integrity: ${{ needs.pack.outputs.integrity }}
+    steps:
+      - name: Require preparation and installed acceptance
+        run: test "${{ needs.pack.result }}" = success && test "${{ needs.package-installed.result }}" = success

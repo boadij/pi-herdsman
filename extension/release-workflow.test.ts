@@ -23,6 +23,21 @@ const previewWorkflow = readFileSync(resolve(".github/workflows/preview.yml"), "
   "\n",
 );
 
+test("native package preparation requires installed acceptance before publication", () => {
+  const preparation = readFileSync(resolve(".github/workflows/npm-prepare.yml"), "utf8").replaceAll(
+    "\r\n",
+    "\n",
+  );
+  for (const caller of [workflow, previewWorkflow]) {
+    assert.ok(caller.includes("uses: ./.github/workflows/npm-prepare.yml"));
+  }
+  assert.ok(previewWorkflow.includes("needs.prepare-native.result == 'success'"));
+  assert.ok(preparation.includes("package-installed:\n    needs: pack"));
+  assert.ok(preparation.includes("INTEGRITY: ${{ needs.pack.outputs.integrity }}"));
+  assert.ok(preparation.includes('test "${{ needs.package-installed.result }}" = success'));
+  assert.doesNotMatch(preparation, /continue-on-error|id-token: write/);
+});
+
 test("release publication recovers with exact identity and independent publishers", () => {
   const [resolve, npm, container, manifest] = workflow.split(/^  (?:npm|container|manifest):\n/m);
   assert.match(resolve, /group: release\n  cancel-in-progress: false\n  queue: max/);
@@ -44,11 +59,19 @@ test("release publication recovers with exact identity and independent publisher
   assert.doesNotMatch(resolve, /releases\/latest/);
   assert.doesNotMatch(workflow, /continue-on-error|setup-qemu|always\(\)/);
 
+  assert.match(
+    container,
+    /^    needs: resolve\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
+  );
+  assert.ok(
+    npm.startsWith(`    needs: [resolve, prepare-npm]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' &&
+      (needs.resolve.outputs.native == 'false' ||
+       (needs.resolve.outputs.native == 'true' && needs.prepare-npm.result == 'success'))
+`),
+  );
   for (const publisher of [npm, container]) {
-    assert.match(
-      publisher,
-      /^    needs: (?:resolve|\[resolve, prepare-npm\])\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
-    );
     assert.match(
       publisher,
       /ref: \$\{\{ needs\.resolve\.outputs\.sha \}\}\n +persist-credentials: false/,
