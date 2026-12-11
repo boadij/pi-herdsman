@@ -805,6 +805,8 @@ export async function fetchManagerGit(
     configured,
     "Fetch",
   );
+  if (!(await gitConfigValues(git, key + "url"))[0])
+    throw new Error("Configured Git remote has no fetch URL");
   if ((await gitConfigValues(git, "fetch.bundleURI")).length)
     throw new Error("Constrained fetch does not support a configured bundle URI");
   await verifyFetchNamespace(git, remote, signal);
@@ -908,6 +910,12 @@ export async function mergeManagerGit(
   if (previous.dirty) throw new Error("Merging requires a clean checkout");
   const local = await readDirectRef(git, "refs/heads/" + branch);
   if (local.sha !== previous.head) throw new Error("Current branch changed before merge");
+  if (
+    params.commit === "HEAD" ||
+    gitOid.test(params.commit) ||
+    params.commit.startsWith("refs/heads/")
+  )
+    throw new Error("Merge requires a remote-tracking branch");
   const { ref, sha } = await resolveGitCommit(git, params.commit);
   const remoteRef = ref.startsWith("refs/remotes/") ? ref : "refs/remotes/" + ref;
   const { configured } = await readConfiguredRemotes(git);
@@ -927,8 +935,15 @@ export async function mergeManagerGit(
     (await git(["merge-base", "--is-ancestor", previous.head, sha], [0, 1])).code !== 0
   )
     return { ...result, merged: false as const, reason: "Histories diverged; fast-forward refused" };
-  if ((await readPrimaryIdentity(git, checkoutPath)).key !== identity.key)
-    throw new Error("Primary checkout identity changed before merge");
+  const beforeMerge = await readCheckoutStatus(git, "mutation");
+  if (
+    (await readPrimaryIdentity(git, checkoutPath)).key !== identity.key ||
+    beforeMerge.branch !== branch ||
+    beforeMerge.head !== previous.head ||
+    beforeMerge.dirty ||
+    (await checkUnfinishedGitState(identity.gitDir))
+  )
+    throw new Error("Primary checkout changed before merge; inspect it again");
   let completed = false;
   try {
     await git(
@@ -984,6 +999,7 @@ export async function pushManagerGit(
   checkoutPath: string,
   params: { action: "push"; remote: string; branch: string; expected_head: string },
   signal?: AbortSignal,
+  authorize?: () => Promise<void>,
 ) {
   const { remote, branch, expected_head: head } = params;
   const git = managerGitRunner(checkoutPath, signal);
@@ -1031,11 +1047,19 @@ export async function pushManagerGit(
       throw new Error("Push tracking destination is a symbolic ref");
   }
   await verifyFetchNamespace(git, remote, signal);
-  const urls = (await git(["remote", "get-url", "--push", "--all", remote])).stdout.trim().split("\n");
+  const urls = (await git(["remote", "get-url", "--push", "--all", remote])).stdout
+    .replace(/\r?\n$/u, "")
+    .split(/\r?\n/u);
   if (urls.length !== 1 || !urls[0])
     throw new Error("Push requires exactly one configured push URL");
-  if ((await readPrimaryIdentity(git, checkoutPath)).key !== identity.key)
-    throw new Error("Primary checkout identity changed before push");
+  const beforePush = await readCheckoutStatus(git, "mutation");
+  if (
+    (await readPrimaryIdentity(git, checkoutPath)).key !== identity.key ||
+    beforePush.branch !== branch ||
+    beforePush.head !== head
+  )
+    throw new Error("Primary checkout or expected tip changed before push");
+  await authorize?.();
   const result = { action: "push" as const, remote, branch, head };
   try {
     const pushed = await git(
