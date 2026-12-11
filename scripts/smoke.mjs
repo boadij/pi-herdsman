@@ -476,6 +476,7 @@ const SMOKE_STAGE_LABELS = new Set([
   "core-assigned-lead-hierarchy",
   "core-assigned-lead-staff",
   "core-assigned-lead-exit",
+  "core-chief-project-result",
   "core-chief-fresh",
   "core-chief-profile",
   "core-manager-activation",
@@ -15070,6 +15071,7 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
       agentModel: agentModel.split("/")[1],
       label,
     });
+    let finalProjectResult;
     provider = await startHerdrCoreProvider(
       [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
       isManagerScenario
@@ -15144,6 +15146,14 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
               assert.equal(JSON.parse(last.content).status, "ready");
               return reply("CORE_ASSIGNED_LEAD_ACCEPTED");
             }
+            if (last?.role === "user" && text.includes("CORE_REPORT_FINAL_PROJECT_RESULT")) {
+              assert.ok(finalProjectResult && names.includes("message_chief"));
+              return call("message_chief", { message: finalProjectResult });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-message_chief")
+              return reply("CORE_FINAL_PROJECT_RESULT_SENT");
+            if (last?.role === "user" && finalProjectResult && text.includes(finalProjectResult))
+              return reply("CORE_FINAL_PROJECT_RESULT_RECEIVED");
             if (last?.role === "user" && text.includes(coreHierarchyStaffProbe)) {
               assert.ok(names.includes("list_staff"));
               return call("list_staff", {});
@@ -16168,7 +16178,10 @@ export default (pi) => {
             delivered.length <= 1,
             "Duplicate Manager settlement report receipt",
           );
-          return { done: delivered.length === 1, value: { assignment, proof, parent, nested } };
+          return {
+            done: delivered.length === 1,
+            value: { assignment, proof, parent, nested, reportId: reports[0].data.reportId },
+          };
         },
         timing,
       );
@@ -16282,6 +16295,55 @@ export default (pi) => {
             "Assigned Lead exit changed the durable assignment",
           );
           return { done: true };
+        },
+        timing,
+      );
+      finalProjectResult = `Project ${coreHierarchyBranch} completed; Assigned Lead ${hierarchy.assignment.id} settlement ${hierarchy.reportId}.`;
+      markStage(ctx, "core-chief-project-result");
+      await sendManagerProbe("CORE_REPORT_FINAL_PROJECT_RESULT");
+      await waitForEvidence(
+        ctx,
+        "core-chief-project-result",
+        async () => {
+          provider.verify();
+          const manager = await exactIsolatedSession(ctx, started.piSessionId);
+          const chief = await exactIsolatedSession(ctx, rootId);
+          if (!manager || !chief) return { done: false };
+          const sent = sessionEntries(manager.contents).filter(
+            ({ message }) =>
+              message?.role === "toolResult" &&
+              message.toolName === "message_chief" &&
+              message.toolCallId === "smoke-message_chief",
+          );
+          if (!sent.length) return { done: false };
+          const id = sent[0].message.details?.id;
+          requireSmokeEvidence(
+            sent.length === 1 &&
+              !sent[0].message.isError &&
+              typeof id === "string" &&
+              id.length > 0,
+            "Manager did not queue exactly one final project result for Chief",
+          );
+          const expected = {
+            kind: "manager_message",
+            id,
+            leaseId: started.leaseId,
+            fromSessionId: started.piSessionId,
+            leadSessionId: started.piSessionId,
+            toSessionId: rootId,
+          };
+          const delivered = sessionEntries(chief.contents).filter(
+            (entry) =>
+              entry.type === "custom_message" &&
+              entry.details?.toSessionId === rootId &&
+              coordinationMessageDelivered(expected, chief.id, [entry]) &&
+              String(entry.content).includes(finalProjectResult),
+          );
+          requireSmokeEvidence(
+            delivered.length <= 1,
+            "Duplicate Chief final project result receipt",
+          );
+          return { done: delivered.length === 1 };
         },
         timing,
       );
