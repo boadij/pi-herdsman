@@ -714,6 +714,7 @@ test("Current setting choices remain visible after cursor movement and in non-TU
     const runtime = createLeadCommandRuntime({
       readConfig,
       readProjectOverrides: () => ({}),
+      readPrivateRepositoryOverrides: () => undefined,
       placementSettings: async () => ({ effective: "tab" }),
       messageLimits: async () => ({
         inline: { bytes: 4096 },
@@ -1187,6 +1188,7 @@ test("Settings identifies trusted project and verified repository sources", asyn
         managerMergeOverrides: overrideMerge ? { "/repo": "divergent" } : {},
         managerGitManagementOverrides: overrideMerge ? { "/repo": true } : {},
       }),
+      readPrivateRepositoryOverrides: () => undefined,
       readProjectOverrides: () => {
         if (readFails) throw new Error("Unavailable");
         return { autoActivateManager: false };
@@ -1401,6 +1403,7 @@ test("Project setting combines scopes and skips unchanged values", async () => {
   const selections: (string | undefined)[] = [];
   const runtime = createLeadCommandRuntime({
     readConfig: () => config,
+    readPrivateRepositoryOverrides: () => undefined,
     readProjectOverrides: () => ({ ...overrides }),
     updateProjectOverride: (_ctx: unknown, _key: string, value: boolean | undefined) => {
       writes.push(value);
@@ -1419,6 +1422,48 @@ test("Project setting combines scopes and skips unchanged values", async () => {
   assert.deepEqual(writes, [false, undefined]);
   assert.equal(selections[2], "project");
   assert.equal(config.autoActivateManager, true);
+});
+
+test("Private repository preferences are the default editable scope and show masked project values", async () => {
+  const answers = ["private", "off", "project", "on", "private", "inherit", undefined];
+  const project: { autoActivateManager?: boolean } = { autoActivateManager: false };
+  const overrides: { autoActivateManager?: boolean } = {};
+  const root = "/repo/.git/pi-herdsman";
+  const writes: unknown[][] = [];
+  const notices: string[] = [];
+  let visits = 0;
+  const runtime = createLeadCommandRuntime({
+    readConfig: () => ({ ...DEFAULT_CONFIG, autoActivateManager: true }),
+    readProjectOverrides: () => ({ ...project }),
+    readPrivateRepositoryOverrides: () => ({ root, overrides: { ...overrides } }),
+    updateProjectOverride: (_ctx: unknown, key: "autoActivateManager", value: boolean) => {
+      project[key] = value;
+      writes.push(["project", value]);
+    },
+    updatePrivateRepositoryOverride: (_ctx: unknown, key: "autoActivateManager", value: boolean | undefined, expected: string) => {
+      assert.equal(expected, root);
+      if (value === undefined) delete overrides[key];
+      else overrides[key] = value;
+      writes.push(["private", value]);
+    },
+    selectMenu: async (_ctx: unknown, title: string, items: any[], selected: string) => {
+      if (title === "Start Manager automatically") {
+        if (visits === 0) assert.equal(selected, "private");
+        if (visits === 1) {
+          assert.match(items.find((item) => item.value === "project").description, /overridden/);
+          assert.equal(items.find((item) => item.value === "private").description, "Off");
+        }
+        visits++;
+      }
+      return answers.shift();
+    },
+  } as any);
+  await runtime.openProjectSetting({
+    isProjectTrusted: () => true,
+    ui: { notify: (message: string) => notices.push(message) },
+  } as any, "autoActivateManager");
+  assert.deepEqual(writes, [["private", false], ["project", true], ["private", undefined]]);
+  assert.match(notices[1]!, /overridden/);
 });
 
 test("Removal selector passes verified identity and avoids unchanged writes", async () => {
@@ -1671,6 +1716,7 @@ test("Invalid and untrusted project settings leave global editing available", as
     const writes: unknown[] = [];
     const runtime = createLeadCommandRuntime({
       readConfig: () => ({ ...readConfig(), autoActivateManager: true }),
+      readPrivateRepositoryOverrides: () => undefined,
       readProjectOverrides: () => {
         throw new Error("malformed");
       },

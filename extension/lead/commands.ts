@@ -68,6 +68,8 @@ type LeadCommandHost = {
   readEffectiveConfig: typeof import("../config.ts").readEffectiveConfig;
   readProjectOverrides: typeof import("../config.ts").readProjectOverrides;
   updateProjectOverride: typeof import("../config.ts").updateProjectOverride;
+  readPrivateRepositoryOverrides: typeof import("../config.ts").readPrivateRepositoryOverrides;
+  updatePrivateRepositoryOverride: typeof import("../config.ts").updatePrivateRepositoryOverride;
   reviewPendingRemoval(ctx: ExtensionCommandContext): Promise<void>;
   getRemovalPreauthorization: ReturnType<
     typeof import("./project.ts").createLeadProjectRuntime
@@ -220,6 +222,26 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           }
         : item,
     );
+  const preferenceState = (ctx: ExtensionContext) => {
+    let project: ReturnType<typeof host.readProjectOverrides> | undefined;
+    let repository: ReturnType<typeof host.readPrivateRepositoryOverrides>;
+    let projectError: string | undefined;
+    let repositoryError: string | undefined;
+    if (!ctx.isProjectTrusted()) projectError = "Project is not trusted";
+    else {
+      try {
+        project = host.readProjectOverrides(ctx);
+      } catch (error) {
+        projectError = `Project settings unavailable: ${String(error)}`;
+      }
+      try {
+        repository = host.readPrivateRepositoryOverrides(ctx);
+      } catch (error) {
+        repositoryError = `Private repository settings unavailable: ${String(error)}`;
+      }
+    }
+    return { project, repository, projectError, repositoryError };
+  };
   const modelToken = (model: { provider: string; id: string }): string =>
     `${model.provider}/${model.id}`;
   return {
@@ -1224,24 +1246,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 : category === "communication"
                   ? "peer-communication"
                   : "agent-layout";
-      const loadProjectState = () => {
-        if (!ctx.isProjectTrusted()) return { trusted: false as const, overrides: {} };
-        try {
-          return {
-            trusted: true as const,
-            overrides: host.readProjectOverrides(ctx),
-          };
-        } catch (error) {
-          return {
-            trusted: true as const,
-            error: String(error),
-            overrides: {},
-          };
-        }
-      };
       while (true) {
         const config = host.readConfig();
-        const project = loadProjectState();
+        const preferences = preferenceState(ctx);
         let repository: Awaited<ReturnType<typeof host.getRemovalPreauthorization>> | undefined;
         if (category === "manager") {
           try {
@@ -1261,10 +1268,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           }
         }
         const projectDescription = (key: "autoActivateManager" | "contextRetirement") => {
-          if ("error" in project) return "Project unavailable";
-          const overridden = project.trusted && Object.hasOwn(project.overrides, key);
-          const enabled = overridden ? project.overrides[key] : config[key];
-          return `${enabled ? "On" : "Off"} · ${overridden ? "Project" : "Global"}`;
+          if (preferences.repositoryError) return "Private repository unavailable";
+          if (preferences.projectError && ctx.isProjectTrusted()) return "Project unavailable";
+          const privateValue = preferences.repository?.overrides[key];
+          const projectValue = preferences.project?.[key];
+          const enabled = privateValue ?? projectValue ?? config[key];
+          const source =
+            privateValue !== undefined ? "Private repository" : projectValue !== undefined ? "Project" : "Global";
+          return `${enabled ? "On" : "Off"} · ${source}`;
         };
         const selected = await host.selectMenu(
           ctx,
@@ -1767,20 +1778,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         key === "autoActivateManager"
           ? "Start Manager automatically"
           : "Finish Agents near context limit";
-      let selectedScope = "global";
+      let selectedScope: string | undefined;
+      const label = (value: boolean) => (value ? "On" : "Off");
       while (true) {
         const global = host.readConfig()[key];
-        let overrides: ReturnType<typeof host.readProjectOverrides> | undefined;
-        let unavailable: string | undefined;
-        if (!ctx.isProjectTrusted()) unavailable = "Project is not trusted";
-        else
-          try {
-            overrides = host.readProjectOverrides(ctx);
-          } catch (error) {
-            unavailable = `Project settings unavailable: ${String(error).replace(/^Error: /, "")}`;
-          }
-        const projectValue =
-          overrides && Object.hasOwn(overrides, key) ? overrides[key] : undefined;
+        const { project, repository, projectError, repositoryError } = preferenceState(ctx);
+        const projectValue = project?.[key];
+        const privateValue = repository?.overrides[key];
+        const inherited = projectValue ?? global;
         const scope = await host.selectMenu(
           ctx,
           title,
@@ -1788,50 +1793,60 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             {
               value: "global",
               label: "Global default",
-              description: global ? "On" : "Off",
+              description: label(global) + (privateValue !== undefined || projectValue !== undefined
+                ? " · overridden"
+                : ""),
             },
             {
               value: "project",
-              label: "Current project",
+              label: "Current project (may change Git status)",
               description:
-                unavailable ??
+                projectError ??
                 (projectValue === undefined
-                  ? `Use global setting (${global ? "On" : "Off"})`
-                  : projectValue
-                    ? "On"
-                    : "Off"),
+                  ? `Use global setting (${label(global)})`
+                  : label(projectValue)) +
+                  (privateValue !== undefined ? " · overridden by private repository" : ""),
             },
+            ...(repository || repositoryError
+              ? [{
+                  value: "private",
+                  label: "Private repository",
+                  description:
+                    repositoryError ??
+                    (privateValue === undefined
+                      ? `Inherit ${projectValue === undefined ? "global" : "project"} setting (${label(inherited)})`
+                      : label(privateValue)),
+                  help: "Personal preferences shared across linked worktrees in this clone.",
+                }]
+              : []),
           ],
-          selectedScope,
+          selectedScope ?? (repository ? "private" : "global"),
         );
-        if (!scope) return;
+        if (scope !== "global" && scope !== "project" && scope !== "private") return;
         selectedScope = scope;
-        if (scope === "project" && unavailable) {
-          ctx.ui.notify(unavailable, "warning");
+        if (scope === "project" && projectError) {
+          ctx.ui.notify(projectError, "warning");
           continue;
         }
-        const currentChoice =
-          scope === "global"
-            ? global
-              ? "on"
-              : "off"
-            : projectValue === undefined
-              ? "inherit"
-              : projectValue
-                ? "on"
-                : "off";
+        if (scope === "private" && (!repository || repositoryError)) {
+          ctx.ui.notify(repositoryError ?? "Private repository unavailable", "warning");
+          continue;
+        }
+        const previous =
+          scope === "global" ? global : scope === "project" ? projectValue : privateValue;
+        const currentChoice = previous === undefined ? "inherit" : previous ? "on" : "off";
         const choice = await host.selectMenu(
           ctx,
-          `${scope === "global" ? "Global" : "Project"} · ${title}`,
+          `${scope === "global" ? "Global" : scope === "project" ? "Project" : "Private repository"} · ${title}`,
           markCurrent(
             [
-              ...(scope === "project"
-                ? [
-                    {
-                      value: "inherit",
-                      label: `Use global setting (${global ? "On" : "Off"})`,
-                    },
-                  ]
+              ...(scope !== "global"
+                ? [{
+                    value: "inherit",
+                    label: scope === "project"
+                      ? `Use global setting (${label(global)})`
+                      : `Inherit ${projectValue === undefined ? "global" : "project"} setting (${label(inherited)})`,
+                  }]
                 : []),
               { value: "on", label: "On" },
               { value: "off", label: "Off" },
@@ -1840,18 +1855,23 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           ),
           currentChoice,
         );
-        if (!choice) continue;
+        if (choice !== "on" && choice !== "off" && choice !== "inherit") continue;
         const value = choice === "inherit" ? undefined : choice === "on";
+        if (value === previous) continue;
         try {
           if (scope === "global") {
-            if (value === global || value === undefined) continue;
+            if (value === undefined) continue;
             host.updateConfig(key, value);
-          } else {
-            if (value === projectValue) continue;
+          } else if (scope === "project") {
             host.updateProjectOverride(ctx, key, value);
+          } else {
+            host.updatePrivateRepositoryOverride(ctx, key, value, repository!.root);
           }
+          const masked = scope === "global"
+            ? privateValue !== undefined || projectValue !== undefined
+            : scope === "project" && privateValue !== undefined;
           ctx.ui.notify(
-            `${title}: ${value === undefined ? "Uses global setting" : value ? "On" : "Off"} (${scope}).`,
+            `${title}: ${value === undefined ? "Inherits lower setting" : label(value)} (${scope})${masked ? " · overridden" : ""}.`,
           );
         } catch (error) {
           ctx.ui.notify(String(error).replace(/^Error: /, ""), "error");

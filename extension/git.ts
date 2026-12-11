@@ -1,4 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { devNull } from "node:os";
 
 export const gitInventoryLimit = 100;
@@ -167,3 +169,53 @@ export async function resolveGitCommit(git: ManagerGitRunner, ref: string) {
     );
   return { ref, sha: commits[0]! };
 }
+
+export function privateRepositoryRoot(projectRoot: string): string | undefined {
+  if (
+    Object.keys(process.env).some((key) =>
+      ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE"].includes(
+        process.platform === "win32" ? key.toUpperCase() : key,
+      ),
+    )
+  )
+    throw new Error("Cannot resolve private repository settings with Git repository overrides");
+  let output: string;
+  try {
+    output = execFileSync(
+      "git",
+      ["rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--git-common-dir"],
+      {
+        cwd: projectRoot,
+        // The catch below matches Git's English diagnostic.
+        env: { ...process.env, LC_ALL: "C" },
+        encoding: "utf8",
+        timeout: 2_000,
+        maxBuffer: 8_192,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+  } catch (error) {
+    const failure = error as Error & {
+      code?: string;
+      status?: number | null;
+      stderr?: Buffer | string;
+    };
+    const diagnostic = failure.stderr?.toString() ?? "";
+    if (
+      failure.code === "ENOENT" ||
+      (failure.status === 128 && /not a git repository/u.test(diagnostic))
+    )
+      return undefined;
+    throw new Error(
+      `Cannot resolve private repository for ${projectRoot}: ${diagnostic.trimEnd() || failure.message}`,
+      { cause: error },
+    );
+  }
+  const [inside, commonDir, ...extra] = output.trimEnd().split(/\r?\n/u);
+  if (inside === "false") return undefined;
+  if (inside !== "true" || !commonDir || !isAbsolute(commonDir) || extra.length)
+    throw new Error(`Invalid Git common-directory result for ${projectRoot}`);
+  return join(realpathSync(commonDir), "pi-herdsman");
+}
+
