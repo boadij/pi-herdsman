@@ -4,10 +4,10 @@ import { parseCoreProcessSnapshot } from "../extension/herdr-core-process.ts";
 const limit = 1024 * 1024 + 8192;
 
 // Cancel locally without waiting for the child or keeping its pipes alive.
-export function readMacProcess(helper, pid, detail, signal) {
+function diagnosticOutput(helper, args, signal, maxBytes) {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
-    const child = spawn(helper, [String(pid), detail], {
+    const child = spawn(helper, args, {
       env: {},
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -38,16 +38,64 @@ export function readMacProcess(helper, pid, detail, signal) {
     signal.addEventListener("abort", cancel, { once: true });
     child.stdout.on("data", (chunk) => {
       bytes += chunk.length;
-      if (bytes > limit) cancel();
+      if (bytes > maxBytes) cancel();
       else chunks.push(chunk);
     });
     child.stdout.on("error", cancel);
     child.once("error", () => finish());
     child.once("close", (code) => {
-      if (settled || code !== 0 || signal.aborted || bytes > limit) return finish();
-      finish(parseCoreProcessSnapshot(Buffer.concat(chunks), detail, "darwin"));
+      if (settled || code !== 0 || signal.aborted || bytes > maxBytes) return finish();
+      finish(Buffer.concat(chunks));
     });
   });
+}
+
+export async function readMacProcess(helper, pid, detail, signal) {
+  const output = await diagnosticOutput(helper, [String(pid), detail], signal, limit);
+  return output && parseCoreProcessSnapshot(output, detail, "darwin");
+}
+
+// One cancellable, metadata-only comparison. Never open or hash argv-selected files.
+async function fileIdentities(paths, signal) {
+  const result = await diagnosticOutput(
+    "/usr/bin/stat",
+    ["-L", "-f", "%d:%i", ...paths],
+    signal,
+    512,
+  );
+  const ids = result?.toString("ascii").trimEnd().split("\n");
+  if (ids?.length === paths.length && ids.every((id) => /^[0-9]+:[0-9]+$/.test(id))) return ids;
+}
+
+export async function classifyCandidateArgument(
+  { argv, cwd },
+  expected,
+  otherExtensions,
+  signal,
+  identify = fileIdentities,
+) {
+  const paths = new Set();
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    const assigned = /^(?:--extension|-e)=(.*)$/s.exec(arg);
+    if (!assigned && arg !== "--extension" && arg !== "-e") continue;
+    const value = assigned ? assigned[1] : argv[++i];
+    if (!value || otherExtensions.includes(value)) continue;
+    if (value === expected && (assigned || arg === "-e")) return "candidateArgumentAlternateSyntax";
+    paths.add(value);
+  }
+  if (!paths.size) return "candidateArgumentPairAbsent";
+  const different = "candidateArgumentDifferentOrUnverifiableFile";
+  if (paths.size > 8 || signal.aborted) return different;
+  // Preserve path component traversal: collapsing '..' before stat can change symlink semantics.
+  const names = [
+    expected,
+    ...[...paths].map((path) => (path.startsWith("/") ? path : cwd + "/" + path)),
+  ];
+  if (names.some((path) => !path.startsWith("/") || Buffer.byteLength(path) > 4096))
+    return different;
+  const ids = await identify(names, signal);
+  return ids?.slice(1).includes(ids[0]) ? "candidateArgumentSameFileDifferentSpelling" : different;
 }
 
 // Use a later acceptance poll only if its opening bracket has already arrived.
@@ -65,7 +113,7 @@ export function macPollDiagnostic(sample, classify, slots) {
       if (abort.signal.aborted) return;
       try {
         const result = await sample(entry.pid, detail, abort.signal);
-        if (!abort.signal.aborted) next(result);
+        if (!abort.signal.aborted) await next(result);
       } catch {
         if (!abort.signal.aborted) entry.status = "unavailable";
       }
@@ -88,12 +136,13 @@ export function macPollDiagnostic(sample, classify, slots) {
           return;
         }
         bracket.status = "pending";
-        background(bracket, "execution", (after) => {
+        background(bracket, "execution", async (after) => {
           const before = bracket.before;
-          bracket.status =
+          const status =
             after?.kind === "present" && before.birth === after.birth && before.uid === after.uid
-              ? classify(after.execution)
+              ? await classify(after.execution, abort.signal)
               : "generationUnverified";
+          if (!abort.signal.aborted) bracket.status = status;
         });
         return;
       }

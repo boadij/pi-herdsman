@@ -41,7 +41,11 @@ import {
   verifyHerdrCoreIdentity,
   verifyHerdrCoreLead,
 } from "./herdr-core-smoke.mjs";
-import { macPollDiagnostic, readMacProcess } from "./mac-poll-diagnostic.mjs";
+import {
+  classifyCandidateArgument,
+  macPollDiagnostic,
+  readMacProcess,
+} from "./mac-poll-diagnostic.mjs";
 import packageMetadata from "../package.json" with { type: "json" };
 import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
@@ -16960,11 +16964,17 @@ async function main() {
       const { helper } = await artifacts;
       return readMacProcess(helper, pid, detail, signal);
     };
-    const classify = (execution) => {
+    const classify = (execution, signal) => {
       if (!execution) return "argumentsUnavailable";
       const { argv } = execution;
       if (!supportedPiInvocation({ argv })) return "invocationMismatch";
-      if (!hasExtensionArg(argv, ctx.candidateExtension)) return "candidateArgumentMismatch";
+      if (!hasExtensionArg(argv, ctx.candidateExtension))
+        return classifyCandidateArgument(
+          execution,
+          ctx.candidateExtension,
+          [ctx.herdrStateExtension, ctx.simulatedProviderExtension],
+          signal,
+        );
       if (!hasExtensionArg(argv, ctx.herdrStateExtension)) return "integrationArgumentMismatch";
       return "invocationExtensionMatch";
     };

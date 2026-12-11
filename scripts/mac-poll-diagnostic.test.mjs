@@ -1,14 +1,89 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { macPollDiagnostic, readMacProcess } from "./mac-poll-diagnostic.mjs";
+import {
+  classifyCandidateArgument,
+  macPollDiagnostic,
+  readMacProcess,
+} from "./mac-poll-diagnostic.mjs";
 import { waitForEvidence } from "./smoke.mjs";
 
 const record = { pid: 23, name: "node" };
 const generation = { kind: "present", birth: "1:0", uid: 501 };
+const expected = "/mock/dist/index.js";
+const integration = "/mock/integration.ts";
+const different = "candidateArgumentDifferentOrUnverifiableFile";
+
+test("refines a candidate miss without confusing known non-candidate extensions", async () => {
+  const signal = new AbortController().signal;
+  const classify = (args, identify = assert.fail) =>
+    classifyCandidateArgument(
+      { argv: ["pi", ...args], cwd: "/mock" },
+      expected,
+      [integration],
+      signal,
+      identify,
+    );
+  assert.equal(await classify(["--extension", integration]), "candidateArgumentPairAbsent");
+  for (const syntax of [["-e", expected], ["--extension=" + expected]]) {
+    assert.equal(await classify(syntax), "candidateArgumentAlternateSyntax");
+  }
+  assert.equal(await classify(["--extension", "other.js"], async () => undefined), different);
+  assert.equal(await classify(["--extension", "other.js"], async () => ["1:2", "1:3"]), different);
+  assert.equal(
+    await classify(Array.from({ length: 9 }, (_, i) => ["--extension", "/mock/" + i]).flat()),
+    different,
+  );
+});
+
+test(
+  "stat distinguishes a differently spelled audited file without reading its contents",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "mac-poll-file-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const file = join(cwd, "index.js");
+    await writeFile(file, "fixture");
+    await symlink(file, join(cwd, "alias.js"));
+    assert.equal(
+      await classifyCandidateArgument(
+        { argv: ["pi", "--extension", "alias.js"], cwd },
+        file,
+        [],
+        new AbortController().signal,
+      ),
+      "candidateArgumentSameFileDifferentSpelling",
+    );
+  },
+);
+
+test("stopping a bracket discards unfinished path classification", async () => {
+  let signal;
+  let finish;
+  const diagnostic = macPollDiagnostic(
+    () => generation,
+    (_execution, control) => {
+      signal = control;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+    1,
+  );
+  diagnostic.after("pane-a", undefined, [record]);
+  await setImmediate();
+  diagnostic.after("pane-a", diagnostic.before("pane-a"), [record]);
+  await setImmediate();
+  const stopped = diagnostic.stop();
+  assert.ok(signal.aborted);
+  assert.deepEqual(stopped.observations, { unavailable: 1 });
+  finish("candidateArgumentSameFileDifferentSpelling");
+  await setImmediate();
+  assert.deepEqual(diagnostic.stop(), stopped);
+});
 
 for (const [label, finish, expected] of [
   ["same generation", () => generation, "argumentsUnavailable"],
