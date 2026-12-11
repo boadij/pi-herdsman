@@ -93,6 +93,7 @@ import {
   preflight,
   worktreePiCommand,
   retainCoreObservation,
+  retainInstalledMacObservation,
   formatSmokeFailure,
   managerBootstrapDelegationProjection,
   managerBootstrapDelegationState,
@@ -10649,6 +10650,57 @@ test("time-specific process diagnostics retain only bounded match metadata", asy
     candidateExtensionArgMatch: true,
     integrationExtensionArgMatch: false,
     cmdlinePresent: true,
+    supportedInvocation: false,
+    candidateExtensionCmdlineMatch: false,
+  });
+});
+
+test("installed macOS observations retain only timing and fixed classes", async () => {
+  const candidate = "/private/candidate";
+  const integration = "/private/integration";
+  const summary = {};
+  const samples = [
+    null,
+    [],
+    [[]],
+    [[{ pid: 321, name: "node" }]],
+    [
+      [
+        {
+          pid: 321,
+          name: "pi",
+          argv: ["pi", "--extension", candidate, "--extension", integration],
+        },
+      ],
+    ],
+    [[{ pid: 321, name: "pi", cmdline: "pi " + candidate + " /private/wrong" }]],
+    [[{ pid: 321, name: "node", argv: ["/private/wrong-node"] }]],
+    [[{ pid: 321, name: "node" }]],
+  ];
+  for (const [ms, panes] of samples.entries()) {
+    const records =
+      panes === null
+        ? null
+        : (
+            await inspectPaneProcesses(
+              panes.map(() => "w1:p2"),
+              null,
+              async () => ({ process_info: { foreground_processes: panes[0] } }),
+              candidate,
+              integration,
+              "core-gate",
+            )
+          ).records;
+    retainInstalledMacObservation(summary, records, ms);
+  }
+  assert.deepEqual(summary, {
+    observationError: { firstMs: 0, lastMs: 0 },
+    noDescendantPanes: { firstMs: 1, lastMs: 1 },
+    noForegroundRecords: { firstMs: 2, lastMs: 2 },
+    piOrNodeWithoutArguments: { firstMs: 3, lastMs: 7 },
+    matched: { firstMs: 4, lastMs: 4 },
+    integrationArgumentMismatch: { firstMs: 5, lastMs: 5 },
+    invocationMismatch: { firstMs: 6, lastMs: 6 },
   });
 });
 
