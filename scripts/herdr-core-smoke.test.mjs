@@ -11,6 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -919,17 +920,32 @@ test(
     assert.equal(provenance.piVersion, process.versions.node);
 
     const leaf = provider.getModels().find(({ id }) => id === "herdr-core-agent");
-    const started = performance.now();
-    const completion = await provider
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.timers.reset();
+      syncBuiltinESMExports();
+    });
+    let completed = false;
+    const result = provider
       .stream(leaf, {
         messages: [user("HERDR_CORE_SMOKE: Return exactly HERDR_CORE_AGENT_COMPLETED.")],
       })
-      .result();
+      .result()
+      .then((completion) => {
+        completed = true;
+        return completion;
+      });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(14_999);
+    await new Promise(setImmediate);
+    assert.equal(completed, false, "leaf result must wait for App observation");
+    t.mock.timers.tick(1);
+    const completion = await result;
     assert.equal(
       completion.content[0]?.text,
       "HERDR_CORE_AGENT_COMPLETED",
       completion.errorMessage,
     );
-    assert.ok(performance.now() - started >= 14_900, "leaf result must wait for App observation");
   },
 );
