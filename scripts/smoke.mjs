@@ -30,6 +30,7 @@ import {
 import {
   isHerdrCoreHandlerStage,
   herdrCoreExecutables,
+  installedHerdrCoreSmokeArtifacts,
   herdrCoreRelay,
   publicSmokeSummaryDirectory,
   writeHerdrCorePublicSummary,
@@ -14854,7 +14855,7 @@ export function coreProjectAssignmentReceipts(session, { managerId, leaseId, bra
   );
 }
 
-async function runHerdrCoreSmoke(args) {
+async function runHerdrCoreSmoke(args, installedDirectory) {
   const ctx = { scenario: args.scenario, simulated: args.simulated };
   const timing = { timeoutMs: 90_000, stallMs: 60_000 };
   let provider;
@@ -14873,8 +14874,12 @@ async function runHerdrCoreSmoke(args) {
     const summaryDirectory = await publicSmokeSummaryDirectory(
       process.env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR,
     );
-    const source = await herdrCoreSource();
-    if (summaryDirectory && source.trackedChanges)
+    const installed =
+      installedDirectory === undefined
+        ? undefined
+        : await installedHerdrCoreSmokeArtifacts(installedDirectory);
+    const source = installed ? null : await herdrCoreSource();
+    if (summaryDirectory && source?.trackedChanges)
       throw new Error("Public Core smoke summary requires clean tracked sources");
     const runtime = packageMetadata.piHerdsman.runtime;
     const coreVersion = runtime.herdrCore?.version;
@@ -15129,18 +15134,22 @@ async function runHerdrCoreSmoke(args) {
         "]\nnoExtensions: true\n---\n",
       { flag: "wx" },
     );
-    const revision = source.trackedChanges ? null : source.head;
-    await writeFile(join(paths.root, "source.json"), JSON.stringify(source) + "\n", { flag: "wx" });
-    await run("npm", ["run", "build", "--", "--core"], { cwd: repoRoot, timeout: 300_000 });
-    const extension = await realpath(join(repoRoot, "dist", "index.js"));
-    requireSmokeEvidence(
-      isSessionDescendant(join(repoRoot, ".core-build"), extension),
-      "Core smoke needs the ordinary immutable build",
-    );
-    const helper = join(
-      dirname(extension),
-      "herdr-core-observer-" + process.platform + "-" + process.arch,
-    );
+    const revision = source && !source.trackedChanges ? source.head : null;
+    let extension, helper;
+    if (installed) {
+      ({ extension, helper } = installed);
+    } else {
+      await writeFile(join(paths.root, "source.json"), JSON.stringify(source) + "\n", {
+        flag: "wx",
+      });
+      await run("npm", ["run", "build", "--", "--core"], { cwd: repoRoot, timeout: 300_000 });
+      extension = await realpath(join(repoRoot, "dist", "index.js"));
+      requireSmokeEvidence(
+        isSessionDescendant(join(repoRoot, ".core-build"), extension),
+        "Core smoke needs the ordinary immutable build",
+      );
+      helper = join(dirname(extension), `herdr-core-observer-${process.platform}-${process.arch}`);
+    }
     coreServer = await startHerdrCoreServer(paths, core, home);
     await waitForEvidence(ctx, "herdr-core-server", coreServer.ready, {
       timeoutMs: 10_000,
@@ -16099,8 +16108,15 @@ async function runHerdrCoreSmoke(args) {
 
 async function main() {
   const args = parseSmokeArgs(process.argv.slice(2));
+  const installedDirectory = process.env.PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR;
+  if (installedDirectory !== undefined) {
+    if (args.scenario !== "herdr-core" || !args.simulated)
+      throw new Error("PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR requires herdr-core --simulated");
+    if (process.env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR !== undefined)
+      throw new Error("Installed Core smoke does not support checkout-source public summaries");
+  }
   if (args.scenario === "herdr-core" || args.scenario === "herdr-core-supervision")
-    return runHerdrCoreSmoke(args);
+    return runHerdrCoreSmoke(args, installedDirectory);
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
   const scenario = args.scenario;
   let preflightEvidence;
