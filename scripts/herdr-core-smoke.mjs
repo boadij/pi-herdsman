@@ -120,7 +120,7 @@ export async function startHerdrCoreProvider(models, fixture) {
       handlerStage = "body-parse";
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       handlerStage = "fixture-completion";
-      const { delta, finish } = fixture?.(body) ?? herdrCoreCompletion(body, models);
+      const { delta, finish } = (await fixture?.(body)) ?? herdrCoreCompletion(body, models);
       requests.set(body.model, (requests.get(body.model) ?? 0) + 1);
       // shortcut: fixed dwell, use a bounded rendezvous if launches exceed this on supported hosts.
       if (
@@ -226,15 +226,26 @@ export async function publicSmokeSummaryDirectory(directory) {
   return directory;
 }
 
-export async function writeHerdrCorePublicSummary(directory, { scenario, revision, pi, core }) {
+export async function writeHerdrCorePublicSummary(
+  directory,
+  { scenario, revision, pi, core, tui },
+) {
   const contracts = {
+    "herdr-cross-backend": [
+      "Cross-backend exclusive Manager authority and physical checkout protection",
+      "Both live Manager conflicts refused; Core assignment claim and reverse Git inventory conflict distinguished; sequential authority handover and same-physical-checkout TUI reuse verified",
+    ],
     "herdr-core": [
       "Exact Agent results and settlement",
       "Basic, repeated, parallel and nested delegation verified",
     ],
+    "herdr-core-recovery": [
+      "Ordinary Core Lead restore after exact settled-record removal and during live Agent work",
+      "The exact pruned Agent remained settled without rerun, redelivery, or unresolved work. The original live Agent accepted a distinct steering request, ran the receiver turn, and returned its original assignment result. Exact processes exited cleanly.",
+    ],
     "herdr-core-supervision": [
-      "Exact Chief and Manager activation, delegation and release",
-      "Fresh activation, persistence, profile prompts, Coordinator Agent settlement and normal release verified",
+      "Exact Chief and Manager activation, delegation, retained startup, handoff and release",
+      "Fresh activation, persistence, profile prompts, Coordinator Agent settlement and normal release verified. Reconciled the exact retained launch under current authority without dispatch or worktree changes. Missing and mismatched assignment receipts remained unresolved; the exact receipt verified persistence, not task acceptance.",
     ],
   };
   const kernel = release();
@@ -242,7 +253,7 @@ export async function writeHerdrCorePublicSummary(directory, { scenario, revisio
     !Object.hasOwn(contracts, scenario) ||
     typeof revision !== "string" ||
     !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(revision) ||
-    ![pi, core, kernel].every(
+    ![pi, core, kernel, ...(scenario === "herdr-cross-backend" ? [tui] : [])].every(
       (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,127}$/.test(value),
     )
   )
@@ -253,7 +264,11 @@ export async function writeHerdrCorePublicSummary(directory, { scenario, revisio
       {
         schemaVersion: 1,
         sourceSha: revision,
-        runtime: { pi, herdrCore: core },
+        runtime: {
+          pi,
+          herdrCore: core,
+          ...(scenario === "herdr-cross-backend" ? { herdr: tui } : {}),
+        },
         platform: { os: process.platform, arch: process.arch, kernel },
         scenario,
         stage: "cleanup-verified",

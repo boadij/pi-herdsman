@@ -320,8 +320,9 @@ Simulated acceptance uses real Pi, Herdsman, and Herdr processes without model
 credentials. It does not verify real-model decisions. The Herdr TUI job runs
 `herdr-tui`, `continuation`, `chief-tree`, `supervisor-agent`, `terminal-failure`,
 `agent-terminal-failure`, `manager-handoff`, `agent-crash-recovery`, and `deep-chain`.
-The separate Herdr Core job runs `herdr-core` and `herdr-core-supervision` and
-uploads only their bounded [public success summaries](../../scripts/herdr-core-smoke.md).
+The separate Herdr Core job runs `herdr-core`, `herdr-core-supervision`,
+`herdr-cross-backend`, and `herdr-core-recovery` and uploads only their bounded
+[public success summaries](../../scripts/herdr-core-smoke.md).
 `manager-merge` is also supported but deliberately opt-in, not part of CI.
 
 `npm run validate` remains unchanged and does not run smoke. Manual/live smoke

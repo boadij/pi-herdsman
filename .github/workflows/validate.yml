@@ -532,6 +532,40 @@ jobs:
             ${{ runner.temp }}/herdr-core-public-summaries/herdr-core-supervision.json
           if-no-files-found: error
           retention-days: 3
+      - name: Simulated native cross-backend acceptance
+        shell: bash
+        env:
+          PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
+        run: |
+          npm run smoke -- herdr-cross-backend --simulated
+          summary="$PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR/herdr-cross-backend.json"
+          [[ -f "$summary" && ! -L "$summary" && -O "$summary" && -s "$summary" ]]
+          test "$(stat -c '%a' "$summary")" = 600
+          test "$(stat -c '%s' "$summary")" -le 4096
+      - name: Upload sanitized cross-backend success summary
+        uses: actions/upload-artifact@v7
+        with:
+          name: herdr-cross-backend-smoke-success
+          path: ${{ runner.temp }}/herdr-core-public-summaries/herdr-cross-backend.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Simulated native Core recovery acceptance
+        shell: bash
+        env:
+          PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
+        run: |
+          npm run smoke -- herdr-core-recovery --simulated
+          summary="$PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR/herdr-core-recovery.json"
+          [[ -f "$summary" && ! -L "$summary" && -O "$summary" && -s "$summary" ]]
+          test "$(stat -c '%a' "$summary")" = 600
+          test "$(stat -c '%s' "$summary")" -le 4096
+      - name: Upload sanitized Core recovery success summary
+        uses: actions/upload-artifact@v7
+        with:
+          name: herdr-core-recovery-smoke-success
+          path: ${{ runner.temp }}/herdr-core-public-summaries/herdr-core-recovery.json
+          if-no-files-found: error
+          retention-days: 3
 
   peer-federation:
     name: Peer federation

@@ -103,6 +103,8 @@ const scenarioNames = [
   "herdr-tui",
   "herdr-core",
   "herdr-core-supervision",
+  "herdr-core-recovery",
+  "herdr-cross-backend",
   "continuation",
   "chief-tree",
   "role-switching",
@@ -460,6 +462,16 @@ const SMOKE_STAGE_LABELS = new Set([
   "herdr-core-server-stop",
   "herdr-core-supervision-cleanup",
   "herdr-core-public-summary",
+  "core-recovery-idle",
+  "core-recovery-exit",
+  "core-recovery-historical-settlement",
+  "core-recovery-historical-status",
+  "core-recovery-launcher-session",
+  "core-recovery-restore",
+  "core-recovery-live-start",
+  "core-recovery-steer-ack",
+  "core-recovery-steer-receiver",
+  "core-recovery-live-settlement",
   "core-delegation",
   "core-assigned-lead-hierarchy",
   "core-assigned-lead-staff",
@@ -3626,11 +3638,16 @@ export async function preflight(pkg, runCommand = run) {
 export async function startParent(
   paths,
   owned,
-  { spawnProcess = spawn, tryHerdrCommand = tryHerdr, wait = waitForEvidence } = {},
+  {
+    spawnProcess = spawn,
+    tryHerdrCommand = tryHerdr,
+    wait = waitForEvidence,
+    baseEnv = process.env,
+  } = {},
 ) {
   const name = `phs-${randomUUID().slice(0, 12)}`;
   nestedHerdrApiSocketPath(paths, name);
-  const env = parentControlEnv(process.env, paths, name);
+  const env = parentControlEnv(baseEnv, paths, name);
   const server = spawnProcess("herdr", ["--session", name, "server"], {
     env,
     stdio: ["ignore", "ignore", "pipe"],
@@ -3760,13 +3777,14 @@ export async function prepareFauxAgentOverlays(paths, extensionPath, names, exec
   }
 }
 
-async function prepareHerdr(paths) {
+async function prepareHerdr(paths, baseEnv = process.env) {
+  const env = isolatedEnv(baseEnv, paths);
   await run("herdr", ["config", "check"], {
-    env: isolatedEnv(process.env, paths),
+    env,
     stdio: ["ignore", "ignore", "pipe"],
   });
   await run("herdr", ["integration", "install", "pi"], {
-    env: isolatedEnv(process.env, paths),
+    env,
     stdio: ["ignore", "ignore", "pipe"],
   });
   await access(paths.herdrStateExtension);
@@ -14964,12 +14982,34 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
     const paths = (ctx.paths = await createIsolation(
       process.platform === "linux" ? home : undefined,
     ));
+    const recovery =
+      args.scenario === "herdr-core-recovery"
+        ? await import("./herdr-core-recovery-smoke.mjs")
+        : undefined;
     await writeFile(
       join(paths.piAgent, "settings.json"),
-      JSON.stringify({ radiusIntroShown: true }) + "\n",
+      JSON.stringify({
+        radiusIntroShown: true,
+        ...(recovery && { lastChangelogVersion: piVersion }),
+      }) + "\n",
       { flag: "wx" },
     );
+    if (recovery) {
+      const directory = join(paths.piAgent, "pi-herdsman");
+      await mkdir(directory);
+      await writeFile(join(directory, "config.json"), '{"defaultLeadExecution":"orchestrate"}\n', {
+        flag: "wx",
+      });
+    }
     const isManagerScenario = args.scenario === "herdr-core-supervision";
+    const retainedBranch = "smoke-core-retained";
+    const retainedFault = join(paths.root, "retained-fault.json");
+    const retainedProbes = {
+      CORE_RETAINED_CANCEL: retainedBranch,
+      CORE_RETAINED_MISSING: retainedBranch,
+      CORE_RETAINED_MISMATCH: retainedBranch,
+      CORE_RETAINED_PERSISTED: coreHierarchyBranch,
+    };
     const cwd = join(paths.root, isManagerScenario ? "manager-repo" : "work");
     const agents = join(paths.piAgent, "agents");
     await Promise.all([mkdir(cwd), mkdir(agents)]);
@@ -15025,6 +15065,11 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
         { flag: "wx" },
       );
     }
+    const recoveryFixture = recovery?.recoveryProvider({
+      leadModel: leadModel.split("/")[1],
+      agentModel: agentModel.split("/")[1],
+      label,
+    });
     provider = await startHerdrCoreProvider(
       [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
       isManagerScenario
@@ -15060,6 +15105,17 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
                 ],
               },
             });
+            const retainedProbe = Object.keys(retainedProbes).find((key) => text.includes(key));
+            if (last?.role === "user" && retainedProbe) {
+              assert.ok(names.includes("delegate_work"));
+              return call(
+                "delegate_work",
+                { branch: retainedProbes[retainedProbe], task: retainedProbe },
+                retainedProbe,
+              );
+            }
+            if (last?.role === "tool" && Object.hasOwn(retainedProbes, last.tool_call_id))
+              return reply("CORE_RETAINED_PROBE_COMPLETE");
             if (last?.role === "user" && text.includes(coreHierarchyTask)) {
               assert.ok(text.includes(`Project assignment for branch ${coreHierarchyBranch}:`));
               assert.ok(names.includes("delegate_agent"));
@@ -15179,7 +15235,7 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
               delta: { role: "assistant", content: "MANAGER_PROFILE_VERIFIED" },
             };
           }
-        : undefined,
+        : recoveryFixture?.complete,
     );
     await writeFile(
       join(paths.piAgent, "models.json"),
@@ -15282,6 +15338,44 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
       );
     }
     const rootId = randomUUID();
+    let rootExtension = extension;
+    if (isManagerScenario) {
+      // Cancel real delegate_work after the child claims startup and attests, before settlement.
+      rootExtension = join(paths.root, "retained-fixture.mjs");
+      await writeFile(
+        rootExtension,
+        `import herd from ${JSON.stringify(extension)};
+import {listCoordinatorStartupRecords, readLeadCoordinationState, supervisionRuntime} from ${JSON.stringify(join(repoRoot, "extension/supervision.ts"))};
+import {writeFileSync} from "node:fs";
+export default (pi) => {
+  const runtime = supervisionRuntime(${JSON.stringify({ backend: "core", endpoint: coreServer.endpoint, serverId: ctx.coreIdentity.coreId })});
+  herd(new Proxy(pi, {get(owner, key) {
+    if (key !== "registerTool") return Reflect.get(owner, key, owner);
+    return (tool) => owner.registerTool(tool.name !== "delegate_work" ? tool : {...tool, execute(id, params, incoming, update, ctx) {
+      if (params.task !== "CORE_RETAINED_CANCEL") return tool.execute(id, params, incoming, update, ctx);
+      const abort = new AbortController();
+      const signal = incoming ? AbortSignal.any([incoming, abort.signal]) : abort.signal;
+      const check = signal.throwIfAborted.bind(signal);
+      signal.throwIfAborted = () => {
+        check();
+        const candidate = listCoordinatorStartupRecords(runtime).records.find((record) =>
+          record.phase === "claimed" && record.branch === params.branch &&
+          record.core?.owner.session.id === ctx.sessionManager.getSessionId());
+        const attestation = candidate && readLeadCoordinationState(runtime, candidate.sessionId)?.startupAttestation;
+        if (attestation && attestation.launchId === candidate.launchId && attestation.coreExecution?.session.id === candidate.sessionId) {
+          writeFileSync(${JSON.stringify(retainedFault)}, JSON.stringify({candidate, attestation}) + "\\n", {flag: "wx", mode: 0o600});
+          abort.abort(new Error("Smoke cancellation at exact claimed readiness boundary"));
+        }
+        check();
+      };
+      return tool.execute(id, params, signal, update, ctx);
+    }});
+  }}));
+};
+`,
+        { flag: "wx", mode: 0o600 },
+      );
+    }
     const launch = {
       name: "smoke-lead",
       cwd,
@@ -15295,7 +15389,7 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
         rootId,
         "--no-extensions",
         "--extension",
-        extension,
+        rootExtension,
         ...(isManagerScenario ? [] : ["--no-skills"]),
         "--no-prompt-templates",
         "--no-context-files",
@@ -15306,7 +15400,9 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
         "--tools",
         isManagerScenario
           ? "+delegate_agent,+delegate_work,+list_staff,+start_coordinator,+message_staff,+load_skill"
-          : "+delegate_agent",
+          : recovery
+            ? "+delegate_agent,+list_agents,+steer_agent"
+            : "+delegate_agent",
       ],
       no_parent: true,
       no_notify: true,
@@ -15389,7 +15485,39 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
       });
     phase = "scenario";
     const finished = [];
-    if (readManagerEvidence) {
+    if (recovery) {
+      await recovery.runCoreRecovery({
+        relay,
+        launch,
+        target,
+        rootId,
+        helper,
+        provider,
+        fixture: recoveryFixture,
+        label,
+        wait: (stage, observe) =>
+          waitForEvidence(
+            ctx,
+            stage,
+            async () => {
+              provider.verify();
+              const value = await observe();
+              return { done: !!value, value };
+            },
+            { timeoutMs: 20000, stallMs: 20000, pollMs: 100 },
+          ),
+        session: (id) => exactIsolatedSession(ctx, id),
+        entries: sessionEntries,
+        mailboxStates: () => readSmokeMailboxStates(ctx),
+        readMailbox: readSmokeMailboxRecord,
+        settledChild: (owner, label) => herdrCoreChildEvidence(ctx, relay, owner, label),
+        record: (name, value) =>
+          writeFile(join(paths.root, name + ".json"), JSON.stringify(value) + "\n", {
+            flag: "wx",
+            mode: 0o600,
+          }),
+      });
+    } else if (readManagerEvidence) {
       requireSmokeEvidence(
         !(await exactIsolatedSession(ctx, rootId)),
         "Fresh Pi already has a session file",
@@ -15553,6 +15681,253 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
               recovery.piSessionFile === session.path,
           };
         },
+        timing,
+      );
+      const { readCoordinatorStartupRecord } = await import("../extension/supervision.ts");
+      const retainedResult = (manager, probe) =>
+        waitForEvidence(
+          ctx,
+          "core-assigned-lead-hierarchy",
+          async () => {
+            provider.verify();
+            const session = await exactIsolatedSession(ctx, manager.piSessionId);
+            if (
+              !session ||
+              !assistantResultForSession(session, probe, "CORE_RETAINED_PROBE_COMPLETE")
+            )
+              return { done: false };
+            const calls = sessionEntries(session.contents)
+              .flatMap(({ message }) => (message?.role === "assistant" ? message.content : []))
+              .filter(({ type, id }) => type === "toolCall" && id === probe);
+            const results = sessionEntries(session.contents)
+              .map(({ message }) => message)
+              .filter((message) => message?.role === "toolResult" && message.toolCallId === probe);
+            assert.equal(calls.length, 1);
+            assert.deepEqual(calls[0].arguments, { branch: retainedProbes[probe], task: probe });
+            assert.equal(results.length, 1);
+            assert.equal(results[0].toolName, "delegate_work");
+            return { done: true, value: results[0] };
+          },
+          timing,
+        );
+      const processInventory = () =>
+        relay(async (call) => {
+          const { terminals, hidden_finished } = await call("terminal.list", { all: true });
+          assert.ok(Array.isArray(terminals), "Core terminal inventory unavailable");
+          assert.equal(hidden_finished, 0, "Core terminal inventory omitted finished terminals");
+          const records = [];
+          for (const { address } of terminals) {
+            const { pid, created_ms, cwd, state, argv } = await call("terminal.get", {
+              terminal: address,
+            });
+            records.push({ address, pid, created_ms, cwd, state, argv });
+          }
+          return records.sort((a, b) => a.address.localeCompare(b.address));
+        });
+      const checkoutInventory = async () =>
+        (
+          await run("git", ["worktree", "list", "--porcelain", "-z"], {
+            cwd,
+            env: coreSmokeGitEnv(),
+          })
+        ).stdout
+          .split("\0")
+          .filter((entry) => entry.startsWith("worktree "));
+      const readRetained = (manager, branch, id) =>
+        readManagerEvidence((runtime) => ({
+          authority: readManagerDescriptorStatus(runtime, managerScopeKey),
+          assignment: readProjectAssignment(runtime, manager.repoKey, branch),
+          state: readLeadCoordinationState(runtime, id),
+          startup: readCoordinatorStartupRecord(runtime, id),
+          inbox: join(runtime.inbox, createHash("sha256").update(id).digest("hex")),
+        }));
+      const retainedSnapshot = async (manager, branch, execution) => {
+        const evidence = await readRetained(manager, branch, execution.session.id);
+        assert.equal(evidence.authority?.live, true);
+        assert.deepEqual(evidence.authority.descriptor, manager);
+        assert.equal(evidence.assignment?.id, execution.session.id);
+        assert.equal(evidence.assignment?.piSessionFile, execution.session.path);
+        assert.equal(evidence.assignment?.checkoutPath, execution.process.cwd);
+        assert.deepEqual(evidence.state?.startupAttestation?.coreExecution, execution);
+        const lead = await exactIsolatedSession(ctx, execution.session.id);
+        assert.equal(lead?.path, execution.session.path);
+        const processes = await processInventory();
+        const checkProcess = ({ process, session }, requireSavedArg) => {
+          const observed = processes.filter(({ address }) => address === process.address);
+          assert.equal(observed.length, 1);
+          assert.equal(observed[0].pid, process.pid);
+          assert.equal(observed[0].created_ms, process.created);
+          assert.equal(observed[0].cwd, process.cwd);
+          assert.equal(observed[0].state, "live");
+          if (requireSavedArg) {
+            const arg = observed[0].argv.indexOf("--session");
+            assert.ok(arg >= 0);
+            assert.equal(observed[0].argv[arg + 1], session.path);
+          }
+        };
+        checkProcess(execution, true);
+        checkProcess(manager.nativeIdentity.binding, false);
+        const checkouts = await checkoutInventory();
+        assert.ok(checkouts.includes("worktree " + execution.process.cwd));
+        const inbox = (await coreSmokeEntryExists(evidence.inbox))
+          ? await readdir(evidence.inbox)
+          : [];
+        assert.deepEqual(inbox, [], "Unexpected assignment inbox entry");
+        return { ...evidence, lead, processes, checkouts };
+      };
+      const reconcileRetained = async (manager, execution, probe, sendProbe, expectedReceipt) => {
+        const branch = retainedProbes[probe];
+        const before = await retainedSnapshot(manager, branch, execution);
+        await sendProbe(probe);
+        const result = await retainedResult(manager, probe);
+        assert.equal(result.isError, false);
+        const details = {
+          ok: expectedReceipt,
+          action: "delegate",
+          session: execution.session.id,
+          branch,
+          checkout: execution.process.cwd,
+          status: expectedReceipt ? "assignment_persisted" : "handoff_incomplete",
+        };
+        assert.deepEqual(result.details, details);
+        const text = messageText(result.content);
+        assert.match(text, /this call did not send the requested task or launch a Lead/i);
+        assert.match(
+          text,
+          expectedReceipt ? /Task acceptance is not verified/ : /Handoff remains unresolved/,
+        );
+        const after = await retainedSnapshot(manager, branch, execution);
+        assert.deepEqual(
+          after,
+          { ...before, startup: undefined },
+          "Reconciliation changed execution, checkout, authority or receipt history",
+        );
+        return {
+          details,
+          text,
+          unchangedTerminals: after.processes.length,
+          unchangedWorktrees: after.checkouts.length,
+        };
+      };
+      markStage(ctx, "core-assigned-lead-hierarchy");
+      const beforeProcesses = await processInventory();
+      const beforeCheckouts = await checkoutInventory();
+      await send("CORE_RETAINED_CANCEL");
+      const cancelled = await retainedResult(managerLease, "CORE_RETAINED_CANCEL");
+      assert.equal(cancelled.isError, true);
+      assert.match(
+        messageText(cancelled.content),
+        /checkout retained .*Smoke cancellation at exact claimed readiness boundary/,
+      );
+      const { candidate, attestation } = JSON.parse(await readFile(retainedFault, "utf8"));
+      const { execution } = candidate.core;
+      const claimed = await retainedSnapshot(managerLease, retainedBranch, execution);
+      assert.deepEqual(claimed.startup, candidate);
+      assert.deepEqual(claimed.state.startupAttestation, attestation);
+      assert.equal(attestation.launchId, candidate.launchId);
+      assert.equal(attestation.assignmentId, candidate.sessionId);
+      assert.equal(attestation.result, "verified");
+      assert.equal(candidate.phase, "claimed");
+      assert.equal(candidate.role, "assigned-lead");
+      assert.equal(candidate.branch, retainedBranch);
+      assert.equal(candidate.core.leaseId, managerLease.leaseId);
+      assert.deepEqual(candidate.core.owner, managerLease.nativeIdentity.binding);
+      assert.deepEqual(execution.server, candidate.core.owner.server);
+      assert.equal(candidate.canonicalRepoKey, managerScopeKey);
+      assert.equal(candidate.assignmentRepoKey, managerLease.repoKey);
+      assert.equal(candidate.sessionId, execution.session.id);
+      assert.equal(candidate.sessionFile, execution.session.path);
+      assert.equal(candidate.checkoutPath, execution.process.cwd);
+      assert.equal(candidate.definition, claimed.assignment.definition);
+      assert.equal(claimed.processes.length, beforeProcesses.length + 1);
+      assert.deepEqual(
+        claimed.processes.filter(({ address }) => address !== execution.process.address),
+        beforeProcesses,
+      );
+      assert.equal(claimed.checkouts.length, beforeCheckouts.length + 1);
+      assert.deepEqual(
+        claimed.checkouts.filter((entry) => entry !== "worktree " + execution.process.cwd),
+        beforeCheckouts,
+      );
+      const receiptScope = {
+        managerId: rootId,
+        leaseId: managerLease.leaseId,
+        branch: retainedBranch,
+      };
+      const assignmentEntries = (lead) =>
+        sessionEntries(lead.contents).filter(
+          ({ customType }) => customType === "pi-herdsman-project_assignment",
+        );
+      assert.equal(assignmentEntries(claimed.lead).length, 0);
+      const missing = await reconcileRetained(
+        managerLease,
+        execution,
+        "CORE_RETAINED_MISSING",
+        send,
+        false,
+      );
+
+      // Supply one saved-history receipt that differs only in the Manager lease; never deliver it to Pi.
+      const { appendFile } = await import("node:fs/promises");
+      const lastEntry = sessionEntries(claimed.lead.contents).at(-1);
+      const mismatchedReceipt = {
+        type: "custom_message",
+        customType: "pi-herdsman-project_assignment",
+        id: randomUUID().slice(0, 8),
+        parentId: lastEntry.id,
+        timestamp: new Date().toISOString(),
+        content: "Smoke fixture: receipt for a different Manager lease",
+        display: true,
+        details: {
+          id: candidate.sessionId,
+          leaseId: randomUUID(),
+          fromSessionId: rootId,
+          toSessionId: candidate.sessionId,
+          leadSessionId: candidate.sessionId,
+          branch: retainedBranch,
+        },
+      };
+      await appendFile(execution.session.path, JSON.stringify(mismatchedReceipt) + "\n");
+      const mismatchedLead = await exactIsolatedSession(ctx, candidate.sessionId);
+      assert.deepEqual(assignmentEntries(mismatchedLead), [mismatchedReceipt]);
+      assert.equal(coreProjectAssignmentReceipts(mismatchedLead, receiptScope).length, 0);
+      const mismatch = await reconcileRetained(
+        managerLease,
+        execution,
+        "CORE_RETAINED_MISMATCH",
+        send,
+        false,
+      );
+      const retainedTerminal = { terminal: execution.process.address };
+      const sameRetainedTerminal = (record) =>
+        record.address === execution.process.address &&
+        record.created_ms === execution.process.created &&
+        record.cwd === execution.process.cwd &&
+        record.argv[record.argv.indexOf("--session") + 1] === execution.session.path;
+      await sendCommand(
+        retainedTerminal,
+        async (call) => {
+          const record = await call("terminal.get", retainedTerminal);
+          return (
+            sameRetainedTerminal(record) &&
+            record.state === "live" &&
+            record.pid === execution.process.pid
+          );
+        },
+        "/quit",
+      );
+      await waitForEvidence(
+        ctx,
+        "core-assigned-lead-exit",
+        () =>
+          relay(async (call) => {
+            const record = await call("terminal.get", retainedTerminal);
+            assert.ok(sameRetainedTerminal(record));
+            if (record.state !== "finished") return { done: false };
+            assert.equal(record.exit_code, 0);
+            assert.equal(record.signal, null);
+            return { done: true };
+          }),
         timing,
       );
       const releaseReceipt = await sendCommand(terminal, ready, "/manager-leave");
@@ -15831,8 +16206,13 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
                   session: hierarchy.assignment.id,
                   status: "active",
                 },
+                {
+                  branch: retainedBranch,
+                  session: candidate.sessionId,
+                  status: "unknown",
+                },
               ]),
-            "Core Manager staff did not report the exact active Assigned Lead",
+            "Core Manager staff did not distinguish the exact active Assigned Lead from the retained assignment",
           );
           requireSmokeEvidence(
             ![hierarchy.parent, hierarchy.nested].some(
@@ -15844,6 +16224,18 @@ async function runHerdrCoreSmoke(args, installedDirectory) {
           return { done: true };
         },
         timing,
+      );
+      const persisted = await reconcileRetained(
+        started,
+        hierarchy.proof,
+        "CORE_RETAINED_PERSISTED",
+        sendManagerProbe,
+        true,
+      );
+      await writeFile(
+        join(paths.root, "retained-handoff.json"),
+        JSON.stringify({ missing, mismatch, persisted, retainedLeadExitVerified: true }) + "\n",
+        { flag: "wx", mode: 0o600 },
       );
       const leadProcess = hierarchy.proof.process;
       const leadTerminal = { terminal: leadProcess.address };
@@ -16187,6 +16579,24 @@ async function main() {
     if (process.env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR !== undefined)
       throw new Error("Installed smoke does not support checkout-source public summaries");
   }
+  if (args.scenario === "herdr-cross-backend") {
+    const { runCrossBackendSmoke } = await import("./herdr-cross-backend-smoke.mjs");
+    return runCrossBackendSmoke(args, {
+      repoRoot,
+      run,
+      createIsolation,
+      prepareHerdr,
+      herdr,
+      herdrCoreSource,
+      coreSmokeGitEnv,
+      shellCommand,
+      startParent,
+      createParentWorkspace,
+      waitForEvidence,
+      exactIsolatedSession,
+    });
+  }
+  if (args.scenario === "herdr-core-recovery") return runHerdrCoreSmoke(args);
   if (args.scenario === "herdr-core" || args.scenario === "herdr-core-supervision")
     return runHerdrCoreSmoke(args, installedDirectory);
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
