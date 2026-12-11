@@ -166,6 +166,7 @@ function classify(paths) {
     if (path === "scripts/smoke.mjs" || path === "scripts/smoke-faux.mjs") {
       tests = true;
       runtimeSmoke = true;
+      if (path === "scripts/smoke.mjs") packageCheck = true;
       if (path === "scripts/smoke-faux.mjs") peer = true;
       continue;
     }
@@ -630,7 +631,7 @@ if (process.argv[2] === "--self-test") {
   assert.deepEqual(classify(["scripts/smoke.mjs"]), {
     format: true,
     tests: true,
-    package: false,
+    package: true,
     container: "none",
     smoke: true,
     bootstrap: false,
