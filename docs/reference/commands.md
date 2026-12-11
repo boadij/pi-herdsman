@@ -141,9 +141,11 @@ a time and save or cancel.
 The default Lead mode applies only when a future ordinary Lead session has no
 persisted execution choice; changing it does not change the current session.
 `Start Manager automatically` and `Finish Agents near context limit` offer global and trusted-project
-choices within each setting. Project inheritance removes the stored property in
-`.pi/settings.json`; invalid or untrusted project settings do not prevent global
-controls from being used. [`Manage Git branches and remotes`](configuration.md#manager-git-management)
+choices within each setting, plus a [private repository scope](configuration.md#private-repository-preferences)
+for trusted Git repositories. Prefer private repository for personal changes
+shared by linked worktrees. Current project edits may change Git status.
+Inheritance removes the stored property in the chosen scope. Invalid or
+untrusted scoped settings do not prevent global controls from being used. [`Manage Git branches and remotes`](configuration.md#manager-git-management)
 and `Merge accepted branches` each offer global and verified repository choices.
 [`Push Git branches`](configuration.md#manager-git-push) requires a verified repository and separate approval. Repository permissions are stored
 in user-level Herdsman authorization, not project settings. They can be managed

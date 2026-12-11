@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lockSync } from "proper-lockfile";
+import { privateRepositoryRoot } from "./git.ts";
 import { claimProcessLock } from "./lock.ts";
 import { resolveClonePath } from "./repository-path.ts";
 import { herdsmanConfigPath, writeFileAtomically } from "./storage.ts";
@@ -552,7 +553,10 @@ function parseProjectSettings(content: string, path: string): Record<string, unk
 }
 
 function parseProjectOverrides(settings: Record<string, unknown>, path: string): ProjectOverrides {
-  const raw = settings.piHerdsman;
+  return parsePreferenceOverrides(settings.piHerdsman, path);
+}
+
+function parsePreferenceOverrides(raw: unknown, path: string): ProjectOverrides {
   if (raw === undefined) return {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     throw new Error(`Invalid ${path}: piHerdsman must be an object`);
@@ -571,7 +575,7 @@ function projectSettingsFile(ctx: ProjectContext): string {
   return join(ctx.cwd, ".pi", "settings.json");
 }
 
-function assertRegularProjectSettings(path: string): number | undefined {
+function assertRegularSettings(path: string): number | undefined {
   try {
     const stat = lstatSync(path);
     if (!stat.isFile())
@@ -583,7 +587,7 @@ function assertRegularProjectSettings(path: string): number | undefined {
   }
 }
 
-function acquireProjectSettingsLock(path: string): () => void {
+function acquireSettingsLock(path: string): () => void {
   for (let attempt = 0; ; attempt++) {
     try {
       return lockSync(path, { realpath: false });
@@ -620,13 +624,13 @@ export function updateProjectOverride(
     throw new Error(`Invalid project override value for ${key}`);
 
   const path = projectSettingsFile(ctx);
-  let mode = assertRegularProjectSettings(path);
+  let mode = assertRegularSettings(path);
   if (value === undefined && mode === undefined) return;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const release = acquireProjectSettingsLock(path);
+  const release = acquireSettingsLock(path);
   let changed = false;
   try {
-    mode = assertRegularProjectSettings(path) ?? 0o600;
+    mode = assertRegularSettings(path) ?? 0o600;
     let settings: Record<string, unknown> = {};
     try {
       settings = parseProjectSettings(readFileSync(path, "utf8"), path);
@@ -664,8 +668,75 @@ export function updateProjectOverride(
     throw new Error(`Project setting ${key} did not persist to ${path}`);
 }
 
+function privateConfigPath(root: string): string {
+  try {
+    if (!lstatSync(root).isDirectory())
+      throw new Error(`Invalid private repository settings directory ${root}`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return join(root, "config.json");
+}
+
+function readPrivateOverrides(root: string): ProjectOverrides {
+  const path = privateConfigPath(root);
+  if (assertRegularSettings(path) === undefined) return {};
+  try {
+    return parsePreferenceOverrides(parseProjectSettings(readFileSync(path, "utf8"), path), path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+}
+
+export function readPrivateRepositoryOverrides(ctx: ProjectContext) {
+  if (!ctx.isProjectTrusted()) return undefined;
+  const root = privateRepositoryRoot(ctx.cwd);
+  return root ? { root, overrides: readPrivateOverrides(root) } : undefined;
+}
+
+export function updatePrivateRepositoryOverride(
+  ctx: ProjectContext,
+  key: keyof ProjectOverrides,
+  value: boolean | undefined,
+  expectedRoot: string,
+): void {
+  if (key !== "autoActivateManager" && key !== "contextRetirement")
+    throw new Error(`Invalid private repository override key ${String(key)}`);
+  if (value !== undefined && typeof value !== "boolean")
+    throw new Error(`Invalid private repository override value for ${key}`);
+  const verifyRoot = () => {
+    if (!ctx.isProjectTrusted() || privateRepositoryRoot(ctx.cwd) !== expectedRoot)
+      throw new Error("Trusted private repository changed; reopen the selector.");
+  };
+  verifyRoot();
+  const path = privateConfigPath(expectedRoot);
+  if (value === undefined && assertRegularSettings(path) === undefined) return;
+  mkdirSync(expectedRoot, { recursive: true, mode: 0o700 });
+  privateConfigPath(expectedRoot);
+  const release = acquireSettingsLock(path);
+  try {
+    verifyRoot();
+    const overrides = readPrivateOverrides(expectedRoot);
+    if (overrides[key] === value) return;
+    if (value === undefined) delete overrides[key];
+    else overrides[key] = value;
+    if (Object.keys(overrides).length)
+      writeFileAtomically(path, `${JSON.stringify(overrides, null, 2)}\n`);
+    else unlinkSync(path);
+    if (readPrivateOverrides(expectedRoot)[key] !== value)
+      throw new Error(`Private repository setting ${key} did not persist to ${path}`);
+  } finally {
+    release();
+  }
+}
+
 export function readEffectiveConfig(ctx: ProjectContext): HerdsmanConfig {
-  return { ...readConfig(), ...readProjectOverrides(ctx) };
+  return {
+    ...readConfig(),
+    ...readProjectOverrides(ctx),
+    ...readPrivateRepositoryOverrides(ctx)?.overrides,
+  };
 }
 
 export function updateConfig<K extends ConfigKey>(
