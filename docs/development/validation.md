@@ -65,11 +65,13 @@ tarball itself; the portable audit rejects native output. The workflow summary
 records the Git SHA, observer records, compressed tarball bytes, and npm SHA-512
 integrity. Prepare jobs do not publish or move registry tags.
 
-Validate installs that exact tarball into an isolated prefix and checks its
-contents, Pi extension discovery and skills. Supported native runners also
+Shared preparation verifies the SHA-512 integrity on each runner, installs that
+exact tarball into an isolated prefix and checks its contents, Pi extension
+discovery and skills. Supported native runners also
 exercise Herdr TUI and Core against the installed package with pinned runtimes.
-The installed smoke lanes do not build or load the checkout bundle. Windows
-checks package compatibility without executing any of the observers. Report
+Native Release and Preview require that matrix to pass and recheck the same
+integrity before publishing. The installed smoke lanes do not build or load the
+checkout bundle. Windows checks package compatibility without executing any of the observers. Report
 hosted execution separately from build and inspection. The Linux hosts use GNU
 libc; this is not evidence for musl or older Linux distributions.
 
