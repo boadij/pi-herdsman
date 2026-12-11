@@ -4824,7 +4824,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         : undefined;
     },
     selectSupervisorTool: (destination) => {
-      selectedSupervisor = sessionKind?.kind === "ordinary" ? destination : undefined;
+      // No execution projection is available before session initialization.
+      if (!sessionKind) return;
+      selectedSupervisor = sessionKind.kind === "ordinary" ? destination : undefined;
       // Managed Leads already derive this capability from assignment verification.
       roleTransitions.reconcileRoleTools();
     },
