@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.58.7](https://github.com/boadij/pi-herdsman/compare/v0.58.6...v0.58.7) (2026-12-11)
+
+
+### Fixes
+
+* **chief:** preserve native model identity ([#1334](https://github.com/boadij/pi-herdsman/issues/1334)) ([6d44efa](https://github.com/boadij/pi-herdsman/commit/6d44efa145cb84bf13dbb22c912ba0549b87944b))
+* **lead:** preserve supervisor messaging across tool reconciliation ([#1336](https://github.com/boadij/pi-herdsman/issues/1336)) ([3c42aab](https://github.com/boadij/pi-herdsman/commit/3c42aab4a1d15064f220c2ef00888e22d50ec06f))
+
+
+### Other Changes
+
+* **deps:** update dependency @types/node to v22.20.8 ([#1328](https://github.com/boadij/pi-herdsman/issues/1328)) ([b737c1a](https://github.com/boadij/pi-herdsman/commit/b737c1a880b998ea90799395c263bc27f826a912))
+* **deps:** update dependency github-cli to v2.107.0 ([#1333](https://github.com/boadij/pi-herdsman/issues/1333)) ([80aa362](https://github.com/boadij/pi-herdsman/commit/80aa3622a365fe25c8a15494c7dfc7f34598fbb5))
+* **deps:** update dependency pi-bots to v0.8.0 ([#1335](https://github.com/boadij/pi-herdsman/issues/1335)) ([c2da4aa](https://github.com/boadij/pi-herdsman/commit/c2da4aa825c5544bac2d119df89d1fe8f9245bd2))
+* **deps:** update dependency typebox to v1.4.9 ([#1331](https://github.com/boadij/pi-herdsman/issues/1331)) ([8cab414](https://github.com/boadij/pi-herdsman/commit/8cab41438c2688b2db0925cd812f886f29a762ee))
+* **deps:** update pi runtime and sdk to v1.9.1 ([48259a2](https://github.com/boadij/pi-herdsman/commit/48259a27dbe9238f34dbabe6810ff6b9f0cf2d04))
+* **deps:** update pi runtime and sdk to v1.9.1 ([#1332](https://github.com/boadij/pi-herdsman/issues/1332)) ([24c66ad](https://github.com/boadij/pi-herdsman/commit/24c66adc84b87dca7f07bf725710702b2f89a7ce))
+
 ## [0.58.6](https://github.com/boadij/pi-herdsman/compare/v0.58.5...v0.58.6) (2026-12-09)
 
 
