@@ -1,6 +1,6 @@
 # Experimental Herdr Core
 
-On macOS with Pi 1.9.0, Core 0.1.23 and Herdr App 0.1.20, open a shell in the
+On macOS with Pi 1.9.1, Core 0.1.23 and Herdr App 0.1.20, open a shell in the
 App and run this from the trusted Herdsman development checkout:
 
 ```sh

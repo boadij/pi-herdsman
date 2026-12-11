@@ -2993,7 +2993,7 @@ test("active chief describes authoritative remote ask projection", async (t) => 
       {
         role: "system",
         content: "PREVIOUS LEAD PROMPT",
-        sections: { codemode: "STALE PROJECT SKILL CATALOG" },
+        sections: { codemode: "STALE PROJECT SKILL CATALOG", model: "PREVIOUS MODEL" },
         toolsAdded: [{ name: "read", description: "Read", parameters: {} }],
         timestamp: 1,
       },
@@ -3001,7 +3001,11 @@ test("active chief describes authoritative remote ask projection", async (t) => 
       {
         role: "system",
         content: "",
-        sections: { codemode: "<codemode>list_staff</codemode>", cwd: "PROJECT DIRECTORY" },
+        sections: {
+          codemode: "<codemode>list_staff</codemode>",
+          model: "<model>CURRENT MODEL</model>",
+          cwd: "PROJECT DIRECTORY",
+        },
         toolsAdded: [{ name: "codemode", description: "Code Mode", parameters: {} }],
         toolsRemoved: [{ name: "read" }],
         timestamp: 3,
@@ -3014,6 +3018,8 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   const effective = getCurrentSystemPrompt(projected.messages);
   assert.match(effective, /verified workspace-neutral Chief/);
   assert.match(effective, /<codemode>list_staff<\/codemode>/);
+  assert.match(effective, /<model>CURRENT MODEL<\/model>/);
+  assert.doesNotMatch(effective, /PREVIOUS MODEL/);
   assert.doesNotMatch(effective, /PREVIOUS LEAD PROMPT|STALE PROJECT SKILL CATALOG/);
   assert.doesNotMatch(effective, /PROJECT DIRECTORY/);
   const toolNames = getCurrentTools(projected.messages).map(({ name }) => name);
@@ -3032,7 +3038,7 @@ test("active chief describes authoritative remote ask projection", async (t) => 
   assert.ok(rejected.messages);
   assert.deepEqual(getCurrentTools(rejected.messages), []);
   const rejectedPrompt = getCurrentSystemPrompt(rejected.messages);
-  assert.doesNotMatch(rejectedPrompt, /PREVIOUS LEAD PROMPT|list_staff/);
+  assert.doesNotMatch(rejectedPrompt, /PREVIOUS LEAD PROMPT|list_staff|CURRENT MODEL/);
   const contractIndex = String(chiefPrompt).indexOf("## Chief role");
   const bodyIndex = String(chiefPrompt).indexOf("Custom Chief strategy");
   const globalIndex = String(chiefPrompt).indexOf("GLOBAL CHIEF INSTRUCTION SENTINEL");

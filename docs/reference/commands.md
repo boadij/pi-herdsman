@@ -231,8 +231,9 @@ For an active Lead or Manager, the expanded view uses the verified role-contract
 producer and current Pi system-prompt options for known context inputs; ordinary
 Lead execution profile text is shown separately. Chief uses its instruction
 producer, which includes applicable global user instructions and excludes
-ordinary project context. At request time, Chief also retains native Codemode
-discovery for the current tool loadout when available. Inactive Coordinator profiles are shown prospectively;
+ordinary project context. At request time, Chief also retains the native model
+identity and Codemode discovery for the current tool loadout when available.
+Inactive Coordinator profiles are shown prospectively;
 current active contracts are not substituted for them. Managed Lead previews place its append-only definition body and shared guidance
 before inherited context, followed by the verified runtime role section when
 active. Other session-dependent sections are identified as such. The preview

@@ -326,6 +326,7 @@ test("Pi exposes eligible skills to direct and Code Mode invocation", async (t) 
   tools = ["load_skill", "codemode"];
   assert.equal(await prompt(), undefined);
   assert.match(modelPrompt, /CHIEF PROMPT SENTINEL/);
+  assert.match(modelPrompt, /You are powered by the model .*provider: session-skill-loader-test/);
   assert.doesNotMatch(modelPrompt, /PROJECT CONTEXT SENTINEL/);
   assert.ok(codemodeSection.includes('- "user-guide":'));
   assert.ok(!codemodeSection.includes('- "guide":'));

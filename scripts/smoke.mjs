@@ -4488,6 +4488,7 @@ async function runTerminalFailureSmoke(ctx) {
     join(ctx.paths.piAgent, "settings.json"),
     JSON.stringify(
       {
+        radiusIntroShown: true,
         retry: {
           enabled: true,
           maxRetries: 1,
@@ -14888,6 +14889,11 @@ async function runHerdrCoreSmoke(args) {
     const paths = (ctx.paths = await createIsolation(
       process.platform === "linux" ? home : undefined,
     ));
+    await writeFile(
+      join(paths.piAgent, "settings.json"),
+      JSON.stringify({ radiusIntroShown: true }) + "\n",
+      { flag: "wx" },
+    );
     const isManagerScenario = args.scenario === "herdr-core-supervision";
     const cwd = join(paths.root, isManagerScenario ? "manager-repo" : "work");
     const agents = join(paths.piAgent, "agents");
@@ -16385,6 +16391,15 @@ async function main() {
       await writeFile(ctx.chiefTreeProbeExtension, chiefTreeProbeSource(ctx.chiefTreeResultFile), {
         flag: "wx",
       });
+    // The first-run Radius overlay intercepts interactive smoke prompts.
+    const settingsPath = join(paths.piAgent, "settings.json");
+    const settings = JSON.parse(
+      await readFile(settingsPath, "utf8").catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        return "{}";
+      }),
+    );
+    await writeFile(settingsPath, JSON.stringify({ ...settings, radiusIntroShown: true }) + "\n");
     await startNestedHerdr(
       paths,
       owned,
