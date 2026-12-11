@@ -35,7 +35,14 @@ import {
 } from "./compatibility.ts";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { fetchManagerGit, inspectManagerGit, switchManagerGit } from "./manager-git.ts";
+import {
+  branchManagerGit,
+  fetchManagerGit,
+  inspectManagerGit,
+  mergeManagerGit,
+  pushManagerGit,
+  switchManagerGit,
+} from "./manager-git.ts";
 import { acquireRepositoryMutationLock } from "./lead/project.ts";
 import { COORDINATOR_TARGET_PATTERN } from "./coordinator-target.ts";
 import {
@@ -204,6 +211,7 @@ import { fail, OperationError } from "./errors.ts";
 import {
   DEFAULT_STATUS_WIDGET_MAX_ROWS,
   effectiveManagerGitManagement,
+  isManagerGitPushPreapproved,
   readConfig,
   readEffectiveConfig,
   readProjectOverrides,
@@ -1930,7 +1938,9 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
       updateConfig: (
         key: string,
         value: unknown,
-        expectedManagerMergeEnabled?: import("./config.ts").ManagerMergeSetting,
+        expectedManagerMergeEnabled?:
+          | import("./config.ts").ManagerMergeSetting
+          | import("./config.ts").ManagerGitManagementSetting,
       ) => {
         updateConfig(key as any, value as any, expectedManagerMergeEnabled);
         if (key === "statusWidgetMaxRows") {
@@ -2357,14 +2367,16 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         },
         { additionalProperties: false },
       );
-      const gitRemote = Type.Optional(
-        Type.String({
-          minLength: 1,
-          description:
-            "Configured remote name; omit for the branch remote or sole configured remote",
-        }),
-      );
-      const gitBranch = Type.String({ minLength: 1, description: "Existing local branch name" });
+      const gitRemoteName = Type.String({
+        minLength: 1,
+        description: "Configured Git remote name (not a URL)",
+      });
+      const gitRemote = Type.Optional(gitRemoteName);
+      const gitBranch = Type.String({ minLength: 1, description: "Local branch name" });
+      const gitExpectedHead = Type.String({
+        minLength: 1,
+        description: "Exact full commit SHA to publish",
+      });
       const gitManageActions = Type.Union([
         Type.Object(
           { action: Type.Literal("fetch"), remote: gitRemote },
@@ -2374,19 +2386,59 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           { action: Type.Literal("switch"), branch: gitBranch },
           { additionalProperties: false },
         ),
+        Type.Object(
+          {
+            action: Type.Literal("branch"),
+            branch: gitBranch,
+            start_point: Type.Optional(gitRevision),
+          },
+          { additionalProperties: false },
+        ),
+        Type.Object(
+          { action: Type.Literal("merge"), commit: gitRevision },
+          { additionalProperties: false },
+        ),
+        Type.Object(
+          {
+            action: Type.Literal("push"),
+            remote: gitRemoteName,
+            branch: gitBranch,
+            expected_head: gitExpectedHead,
+          },
+          { additionalProperties: false },
+        ),
       ]);
       const gitManageParameters = Type.Object(
         {
-          action: Type.Union([Type.Literal("fetch"), Type.Literal("switch")]),
+          action: Type.Union([
+            Type.Literal("fetch"),
+            Type.Literal("switch"),
+            Type.Literal("branch"),
+            Type.Literal("merge"),
+            Type.Literal("push"),
+          ]),
           remote: gitRemote,
           branch: Type.Optional(gitBranch),
+          start_point: Type.Optional(gitRevision),
+          commit: Type.Optional(gitRevision),
+          expected_head: Type.Optional(gitExpectedHead),
         },
         { additionalProperties: false },
       );
-      const assertGitManagementEnabled = (repoKey: string) => {
-        if (!effectiveManagerGitManagement(readConfig(), repoKey))
+      const assertGitManagementEnabled = (repoKey: string, action: string) => {
+        if (action === "push") {
+          if (!isManagerGitPushPreapproved(repoKey))
+            throw new Error("Manager Git push is disabled; the user can enable Push Git branches for this repository in Manager settings");
+          return;
+        }
+        const policy = effectiveManagerGitManagement(readConfig(), repoKey);
+        if (!policy)
           throw new Error(
             "Manager Git management is disabled; the user can enable Manage Git branches and remotes in Manager settings",
+          );
+        if ((action === "branch" || action === "merge") && policy !== "full")
+          throw new Error(
+            "Branch creation and fast-forward merge require full local Git management permission",
           );
       };
       const gitResult = <T>(summary: string, details: T) => ({
@@ -2421,7 +2473,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         name: "git_manage",
         label: "manage Git",
         description:
-          "Manage Git in the verified Manager primary checkout with the user's Git management permission. Switch requires a clean checkout and an existing local branch name. Use fetch with an optional configured remote name to refresh remote-tracking refs without changing the checked-out branch or files.",
+          "Manage Git in the verified Manager primary checkout. fetch: refresh configured remote-tracking refs (optional remote, defaults to configured branch remote or sole remote). branch: create a new local branch (branch, optional start_point default HEAD), without switching. switch: select an existing local branch (branch). merge: fast-forward only from the current branch’s remote-tracking upstream or same-named counterpart (commit); never use for assigned Lead integration. switch and merge require a clean checkout and coordination with competing writers. push: publish the exact committed tip of the current branch (remote, branch, expected_head) to the same remote branch, without force; requires separate repository push permission. branch and merge require full local Git management permission. Use integrate_branch for accepting and finalizing assigned work.",
         parameters: gitManageParameters,
         execute: async (_id, params, signal, _update, ctx) => {
           if (!Value.Check(gitManageActions, params))
@@ -2429,7 +2481,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           const operationSignal =
             signal && ctx.signal ? AbortSignal.any([signal, ctx.signal]) : (signal ?? ctx.signal);
           const initial = await managerGitCheckout(ctx, operationSignal);
-          assertGitManagementEnabled(initial.repoKey);
+          assertGitManagementEnabled(initial.repoKey, params.action);
           if (params.action === "fetch") {
             const details = await fetchManagerGit(initial.checkoutPath, params, operationSignal);
             return gitResult(
@@ -2450,8 +2502,29 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
               current.checkoutPath !== initial.checkoutPath ||
               current.cwd !== initial.cwd
             )
-              throw new Error("Manager authority or primary checkout changed before branch switch");
-            assertGitManagementEnabled(current.repoKey);
+              throw new Error("Manager authority or primary checkout changed before Git mutation");
+            assertGitManagementEnabled(current.repoKey, params.action);
+            if (params.action === "branch") {
+              const details = await branchManagerGit(current.checkoutPath, params, operationSignal);
+              return gitResult(
+                details.created ? "Created the local branch." : "Branch creation was not verified.",
+                details,
+              );
+            }
+            if (params.action === "merge") {
+              const details = await mergeManagerGit(current.checkoutPath, params, operationSignal);
+              return gitResult(
+                details.merged ? "Fast-forward merge verified." : "Fast-forward was not verified.",
+                details,
+              );
+            }
+            if (params.action === "push") {
+              const details = await pushManagerGit(current.checkoutPath, params, operationSignal);
+              return gitResult(
+                details.pushed ? "Publication verified by Git." : "Publication was not verified successful.",
+                details,
+              );
+            }
             const details = await switchManagerGit(current.checkoutPath, params, operationSignal);
             return gitResult(
               details.switched
