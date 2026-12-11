@@ -536,11 +536,11 @@ deletes the Git branch or Pi conversation.
 
 Legacy Herdr Manager only. Read bounded Git evidence from the verified primary checkout.
 
-| Action    | Arguments                                                                       | Evidence                                                                                                                                    |
-| --------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `status`  | None                                                                            | Checkout branch and HEAD, dirtiness, upstream and ahead/behind counts when available, plus local refs, remote-tracking refs, and worktrees. |
-| `compare` | Required `base` and `head`                                                      | Resolved commit IDs, ancestry and divergence evidence, and change statistics from the merge base to `head` when available.                  |
-| `log`     | Optional `head` (default `HEAD`), `base`, and `limit` (default 20, range 1–100) | Commit IDs, dates, and subjects reachable from `head`, excluding commits reachable from `base` when supplied.                               |
+| Action    | Arguments                                                                       | Evidence                                                                                                                                                             |
+| --------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`  | None                                                                            | Checkout branch and HEAD, dirtiness, upstream and ahead/behind counts when available, plus local refs, remote-tracking refs, configured remote names, and worktrees. |
+| `compare` | Required `base` and `head`                                                      | Resolved commit IDs, ancestry and divergence evidence, and change statistics from the merge base to `head` when available.                                           |
+| `log`     | Optional `head` (default `HEAD`), `base`, and `limit` (default 20, range 1–100) | Commit IDs, dates, and subjects reachable from `head`, excluding commits reachable from `base` when supplied.                                                        |
 
 Remote-tracking refs are local observations, not proof of the remote's current
 state. Unavailable or truncated evidence is not proof of absence. Inspection
@@ -548,8 +548,18 @@ does not fetch or authorize a later mutation.
 
 ## `git_manage`
 
-Legacy Herdr Manager only. Both `switch` and `fetch` require the default-off, user-owned
+Legacy Herdr Manager only. `switch` and `fetch` require the default-off, user-owned
 [Manager Git management permission](configuration.md#manager-git-management).
+`branch` and `merge` require its full local management level; `push` requires
+[separate repository publication permission](configuration.md#manager-git-push).
+
+| Action   | Arguments                                            | Native behavior                                                                                                   |
+| -------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `branch` | `branch`, optional `start_point` (default `HEAD`)    | Create a local branch at a resolved commit without switching or replacing an existing branch.                     |
+| `switch` | `branch`                                             | Switch to an existing local branch in the clean primary checkout.                                                 |
+| `fetch`  | Optional configured `remote`                         | Refresh constrained remote-tracking refs.                                                                         |
+| `merge`  | `commit`                                             | Fast-forward only from the current branch's remote-tracking counterpart.                                          |
+| `push`   | `remote`, `branch`, `expected_head` (full commit ID) | Publish the current branch's exact committed tip to the same branch name on the configured remote, without force. |
 
 For `{ "action": "switch", "branch": "main" }`, Herdsman runs native Git in
 the Manager’s verified primary checkout and verifies the result. Specify an
@@ -572,6 +582,30 @@ Fetch updates only the selected remote's branch-tracking refs and downloads
 Git objects. It does not prune refs, update tags or local branches, or change
 the checkout. Successful fetch is not proof that every retained tracking ref
 still exists on the remote.
+
+For `branch`, specify a new local branch name and optionally a revision such as
+`main` or `origin/main`. Git refuses an existing branch; the operation does
+not switch the checkout or configure an upstream.
+
+For `merge`, specify the current branch's configured remote-tracking upstream
+or, if no upstream is configured, its same-named counterpart on a configured
+remote (for example `origin/main` when on `main`). A clean named primary checkout
+and no unfinished Git operation are required. Git fast-forwards or reports the
+already-contained revision without creating a merge commit. Divergence is refused.
+Use `integrate_branch` for accepted assigned Lead work instead.
+
+For `push`, specify a configured remote name, the current local branch and its
+exact expected full commit ID. A separate repository grant is required even if
+full local management is enabled. Git publishes only that commit to the same
+remote branch; it may create a missing remote branch. Native pre-push hooks and
+remote protections remain in effect. Force-push, implicit tags, remote deletion,
+arbitrary refspecs, recursive submodule pushes and multiple push destinations
+are not supported. Dirty working files are not included. Configured tracking
+mappings must remain within the selected remote's branch-tracking namespace;
+symbolic destinations and filesystem aliases are refused. No upstream
+configuration is changed. A result with `status: "unknown"` means publication
+could not be verified and may already have occurred; inspect remote state before
+retrying. A native rejection is reported separately.
 
 ## `integrate_branch`
 
@@ -596,10 +630,10 @@ name the branch already checked out in the verified primary checkout, and
 tool does not switch branches. New integration requires clean source and
 target worktrees.
 
-Branch switches and integrations share a repository mutation lock that
-serializes these cooperating Manager operations. Other Leads or Agents being
-present or active in the primary workspace does not itself block either
-operation. The lock does not grant exclusive filesystem access or prevent
+Branch creation, switching, fast-forward merges, publication and integration
+share a repository mutation lock that serializes cooperating Manager operations.
+The presence or activity of other Leads or Agents in the primary workspace does
+not itself block these operations. The lock does not grant exclusive filesystem access or prevent
 writes from other sessions, shells, or processes. The Manager is responsible
 for coordinating with competing writers before mutating a shared checkout.
 

@@ -1124,11 +1124,11 @@ export function decide(model, context) {
       }
       return fauxAssistantMessage("MANAGER_MERGE_INSPECTION_DONE");
     }
-    const switching = prompt.match(/^MANAGER_MERGE_SWITCH (\S+)$/);
-    if (switching) {
+    const gitAction = prompt.match(/^MANAGER_MERGE_GIT (.+)$/);
+    if (gitAction) {
       if (currentTurn(messages).some((message) => message.role === "toolResult"))
-        return fauxAssistantMessage("MANAGER_MERGE_SWITCH_DONE");
-      return call("git_manage", { action: "switch", branch: switching[1] });
+        return fauxAssistantMessage("MANAGER_MERGE_GIT_DONE");
+      return call("git_manage", JSON.parse(gitAction[1]));
     }
     const attempt = prompt.match(/^MANAGER_MERGE_ATTEMPT (\S+) (\S+) (\S+)$/);
     if (attempt) {

@@ -36,7 +36,7 @@ export function managerGitRunner(cwd: string, signal?: AbortSignal) {
   ) {
     throw new Error("Manager Git is unavailable with Git repository or configuration overrides");
   }
-  return async (args: string[], allowedCodes = [0], mode?: "fetch" | "capture-stderr") => {
+  return async (args: string[], allowedCodes = [0], mode?: "network" | "capture-stderr") => {
     signal?.throwIfAborted();
     return new Promise<{ stdout: string; stderr?: string; code: number }>((resolve, reject) => {
       const failure = "Git command failed, timed out or was cancelled";
@@ -84,7 +84,7 @@ export function managerGitRunner(cwd: string, signal?: AbortSignal) {
         }, 1_000);
       };
       const abort = () => stop(failure);
-      const timer = setTimeout(abort, mode === "fetch" ? 60_000 : 10_000);
+      const timer = setTimeout(abort, mode === "network" ? 60_000 : 10_000);
       signal?.addEventListener("abort", abort, { once: true });
       const collect = (chunk: Buffer, stderr: boolean) => {
         if (reason) return;

@@ -6660,6 +6660,24 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
         { action: "switch", branch: "main", remote: "origin" },
       ],
       [manageGit, { action: "fetch" }, { action: "fetch", branch: "main" }],
+      [manageGit, { action: "branch", branch: "topic" }, { action: "branch" }],
+      [manageGit, { action: "merge", commit: "origin/main" }, { action: "merge" }],
+      [
+        manageGit,
+        { action: "push", remote: "origin", branch: "main", expected_head: "1".repeat(40) },
+        { action: "push", remote: "origin", branch: "main" },
+      ],
+      [
+        manageGit,
+        { action: "push", remote: "origin", branch: "main", expected_head: "1".repeat(40) },
+        {
+          action: "push",
+          remote: "origin",
+          branch: "main",
+          expected_head: "1".repeat(40),
+          force: true,
+        },
+      ],
     ] as const) {
       assertPortableToolSchema(tool);
       assert.equal(Value.Check(tool.parameters, valid), true);
@@ -6793,6 +6811,13 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
     );
     const { readConfig, updateConfig } = await import("./config.ts");
     const previousPermission = readConfig().managerGitManagementEnabled;
+    const previousPush = readConfig().managerGitPushPreapprovedRepos;
+    const pushRequest = {
+      action: "push",
+      remote: "origin",
+      branch: "-invalid",
+      expected_head: "1".repeat(40),
+    };
     const lockPath =
       projectAssignmentPath(
         supervisionRuntime(),
@@ -6800,6 +6825,43 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
         "__integration__",
       ) + ".lock";
     try {
+      updateConfig("managerGitManagementEnabled", true);
+      await assert.rejects(
+        manageGit.execute(
+          "limited",
+          { action: "branch", branch: "-invalid" },
+          undefined,
+          undefined,
+          context,
+        ),
+        /require full local Git management/,
+      );
+      await assert.rejects(
+        manageGit.execute(
+          "limited",
+          { action: "merge", commit: "origin/main" },
+          undefined,
+          undefined,
+          context,
+        ),
+        /require full local Git management/,
+      );
+      updateConfig("managerGitManagementEnabled", "full");
+      await assert.rejects(
+        manageGit.execute("push-disabled", pushRequest, undefined, undefined, context),
+        /Manager Git push is disabled/,
+      );
+      const repo = realFs.realpathSync(process.cwd());
+      updateConfig("managerGitPushPreapprovedRepos", [repo]);
+      onWorkspaceGet = () => {
+        if (realFs.existsSync(lockPath)) updateConfig("managerGitPushPreapprovedRepos", []);
+      };
+      await assert.rejects(
+        manageGit.execute("push-revoked", pushRequest, undefined, undefined, context),
+        /Manager Git push is disabled/,
+      );
+      assert.equal(realFs.existsSync(lockPath), false);
+      onWorkspaceGet = undefined;
       updateConfig("managerGitManagementEnabled", true);
       const mergeLock = acquireProcessLock(lockPath, { name: "integration test lock" });
       try {
@@ -6842,7 +6904,11 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
       assert.equal(realFs.existsSync(lockPath), false);
     } finally {
       onWorkspaceGet = undefined;
-      updateConfig("managerGitManagementEnabled", previousPermission ? true : undefined);
+      updateConfig("managerGitManagementEnabled", previousPermission || undefined);
+      updateConfig(
+        "managerGitPushPreapprovedRepos",
+        previousPush.length ? previousPush : undefined,
+      );
     }
     managerGitDir = realFs.realpathSync(tmpdir());
     try {

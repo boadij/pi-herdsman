@@ -160,7 +160,7 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/native/herdr-core-observer/`: Rust helper with macOS and Linux implementations for process identity and socket peer verification, plus shared clean Pi exec and same-connection RPC relay.
 - `scripts/build.mjs`: Portable package build and private immutable Core development builds that bundle the platform-native observer.
 - `.github/workflows/npm-prepare.yml`, `scripts/package-observers.mjs`, and `scripts/package-audit.mjs`: Shared npm preparation, native observer provenance and assembly, and portable/native package audits.
-- `extension/manager-git.ts`: Manager Git bootstrap, checkout verification, inspection, and constrained fetch.
+- `extension/manager-git.ts`: Manager Git bootstrap, checkout verification, inspection, and constrained native Git mutations.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.
 - `extension/mailbox.ts`: Durable mailbox protocol and record persistence.

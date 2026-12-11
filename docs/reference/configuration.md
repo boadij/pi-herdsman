@@ -100,6 +100,7 @@ schema is:
   "worktreeRemovalPreapprovedRepos": ["/verified/repository"],
   "managerGitManagementEnabled": false,
   "managerGitManagementOverrides": {},
+  "managerGitPushPreapprovedRepos": [],
   "managerMergeEnabled": false,
   "managerMergeOverrides": { "/verified/repository": true }
 }
@@ -126,8 +127,9 @@ An absent file means these defaults:
 | `inlineAttachmentLimitBytes`             | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `mailboxPayloadLimitBytes`               | `131072` (128 KiB) | integer from 1024 (1 KiB) through 1048576 (1 MiB)                             |
 | `worktreeRemovalPreapprovedRepos`        |               `[]` | exact verified repository identities explicitly opted in by an active Manager |
-| `managerGitManagementEnabled`            |            `false` | Allow Managers to switch branches and fetch configured remotes                |
-| `managerGitManagementOverrides`          |               `{}` | map of verified repository identities to boolean Git management permissions   |
+| `managerGitManagementEnabled`            |            `false` | `false`, `true` (switch/fetch), or `"full"` (also branch/merge)               |
+| `managerGitManagementOverrides`          |               `{}` | map of verified repository identities to the same Git management settings     |
+| `managerGitPushPreapprovedRepos`         |               `[]` | exact verified repository identities approved for Git push                    |
 | `managerMergeEnabled`                    |            `false` | `false`, `true` (fast-forward only), or `"divergent"`                         |
 | `managerMergeOverrides`                  |               `{}` | map of verified repository identities to the same three policy values         |
 
@@ -303,14 +305,30 @@ affect discovery, delivery, and pending messages.
 ### Manager Git management
 
 In Manager settings, **Manage Git branches and remotes** controls whether a
-verified legacy Herdr Manager may use [`git_manage`](staff.md#git_manage) to switch branches
-and fetch configured remotes. It defaults to off. A user-owned
+verified legacy Herdr Manager may use [`git_manage`](staff.md#git_manage).
+It defaults to off (`false`). Switch and fetch only (`true`) permits switching to existing
+local branches and refreshing configured remote-tracking refs. Full local
+Git management (`"full"`) also allows branch creation and fast-forward
+merges from the current branch's remote-tracking counterpart. A user-owned
 `managerGitManagementOverrides` entry for the verified repository takes
 precedence over `managerGitManagementEnabled`; remove the entry to inherit the
-global setting. Granting permission in the settings UI requires interactive
-confirmation. Project `.pi/settings.json` cannot grant it, and local merge
-permission does not imply it. Read-only Git inspection does not require this
-permission.
+global setting. Increasing authority in the settings UI requires interactive
+confirmation. Existing switch/fetch grants do not authorize branch creation
+or merge until full management is explicitly enabled. Project
+`.pi/settings.json` cannot grant this permission; assignment integration and
+publication are separately controlled. Read-only Git inspection does not
+require this permission.
+
+### Manager Git push
+
+**Push Git branches** in Manager settings is an independent, default-off
+repository grant for legacy Herdr Managers. It authorizes non-force publication
+of the exact committed tip of the current primary branch to a configured remote.
+Approval is stored in
+the user-owned `managerGitPushPreapprovedRepos` list, never in project settings.
+Enabling it requires interactive confirmation for the verified repository;
+there is no global push grant. Full local Git management and assignment
+integration permissions do not authorize push.
 
 ### Manager local merge
 
