@@ -692,6 +692,69 @@ export async function workspacePresentationProvenance(
     }),
   );
 }
+export function managedProjectEvidence(
+  pi: Pick<ExtensionAPI, "exec">,
+  observeCore?: typeof observeManagedCoreSession,
+): NonNullable<AgentControllerOptions["managedProjectEvidence"]> {
+  return async (ctx, workspaceId, projectAssignmentId) => {
+    const resolve = async () => {
+      let runtime: ReturnType<typeof createSupervisionRuntime>;
+      let repoKey: string;
+      let checkoutPath: string | undefined;
+      if (observeCore) {
+        const binding = await observeCore(ctx);
+        if (coreWorkspace(binding.server.id, projectAssignmentId) !== workspaceId)
+          throw new Error("Core project assignment does not match the verified workspace");
+        const repo = await gitRepositoryScope(pi, binding.process.cwd, ctx.signal);
+        if (repo.isPrimary || repo.checkoutPath !== binding.process.cwd)
+          throw new Error("Managed Agent is outside its assigned linked checkout");
+        checkoutPath = repo.checkoutPath;
+        repoKey = repo.canonicalRepoKey;
+        runtime = createSupervisionRuntime({
+          backend: "core",
+          endpoint: binding.server.endpoint,
+          serverId: binding.server.id,
+        });
+      } else {
+        ({ repoKey } = await worktreeGroupScope(pi, ctx, workspaceId, ctx.signal));
+        runtime = createSupervisionRuntime();
+      }
+      const matches = findProjectAssignmentBySession(runtime, repoKey, projectAssignmentId);
+      if (matches.length > 1)
+        throw new Error("Multiple project assignments match the Agent session");
+      const assignment = matches[0];
+      if (!assignment || (checkoutPath && assignment.checkoutPath !== checkoutPath)) return;
+      return { assignment, runtime };
+    };
+    const evidence = await resolve();
+    if (!evidence) return;
+    const { assignment, runtime } = evidence;
+    const lockPath =
+      projectAssignmentPath(runtime, assignment.repoKey, assignment.branch) + ".lock";
+    return {
+      assignment,
+      revalidate: async (operation) => {
+        const lease = acquireProcessLock(lockPath, { name: "project assignment lock" });
+        try {
+          const current = await resolve();
+          if (
+            !current ||
+            current.assignment.id !== assignment.id ||
+            (observeCore &&
+              (current.runtime.root !== runtime.root ||
+                current.assignment.repoKey !== assignment.repoKey ||
+                current.assignment.branch !== assignment.branch))
+          )
+            throw new Error("Project assignment changed during Agent startup; retry delegation");
+          await operation();
+        } finally {
+          lease.release();
+        }
+      },
+    };
+  };
+}
+
 type TestProjectAssignmentLockHooks = {
   afterAcquired?: (repoKey: string, branch: string) => Promise<void>;
   afterOccupied?: (repoKey: string, branch: string) => Promise<void>;
@@ -1152,42 +1215,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           chiefLeaseIsHeld,
         }),
     },
-    managedProjectEvidence: async (ctx, workspaceId, projectAssignmentId) => {
-      const resolve = async () => {
-        const scope = await worktreeGroupScope(pi, ctx, workspaceId, ctx.signal);
-        const matches = findProjectAssignmentBySession(
-          supervisionRuntime(),
-          scope.repoKey,
-          projectAssignmentId,
-        );
-        if (matches.length > 1)
-          throw new Error("Multiple project assignments match the Agent session");
-        return matches[0];
-      };
-      const assignment = await resolve();
-      if (!assignment) return undefined;
-      return {
-        assignment,
-        revalidate: async (operation: () => Promise<void> | void) => {
-          const lease = acquireProcessLock(
-            `${projectAssignmentPath(
-              supervisionRuntime(),
-              assignment.repoKey,
-              assignment.branch,
-            )}.lock`,
-            { name: "project assignment lock" },
-          );
-          try {
-            const current = await resolve();
-            if (!current || current.id !== assignment.id)
-              throw new Error("Project assignment changed during Agent startup; retry delegation");
-            await operation();
-          } finally {
-            lease.release();
-          }
-        },
-      };
-    },
+    managedProjectEvidence: managedProjectEvidence(
+      pi,
+      terminalAdmission ? observeManagedCoreSession : undefined,
+    ),
     persistedTranscriptReady: (state) =>
       controllerPersistedTranscriptReady(state, (path) => {
         const file = statSync(path, { throwIfNoEntry: false });

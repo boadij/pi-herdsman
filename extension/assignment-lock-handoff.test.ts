@@ -276,6 +276,113 @@ function setCoreEnvironment(t: import("node:test").TestContext) {
   );
 }
 
+test("managed project evidence requires the verified Core checkout or unchanged TUI topology", async (t) => {
+  const { managedProjectEvidence } = await import("./index.ts");
+  const storage = await import("./supervision.ts");
+  const id = support.LEAD_SESSION_ID;
+  const branch = "project-evidence";
+  const fixture = support.realFs.realpathSync.native(
+    support.realFs.mkdtempSync(join(support.testTmpRoot, "managed-project-")),
+  );
+  t.after(() => support.realFs.rmSync(fixture, { recursive: true, force: true }));
+  const repoKey = join(fixture, "common");
+  const checkoutPath = join(fixture, "checkout");
+  const gitDir = join(fixture, "git-dir");
+  for (const path of [repoKey, checkoutPath, gitDir]) support.realFs.mkdirSync(path);
+  const ctx = { ...support.fakeContext(), cwd: checkoutPath };
+  const assignment = { version: 2 as const, id, repoKey, branch, checkoutPath, text: "Project" };
+  for (const backend of ["core", "tui"]) {
+    await t.test(backend, async (t) => {
+      support.setLeadEnvironment();
+      const endpoint = join(fixture, "core.sock");
+      const runtime =
+        backend === "core"
+          ? storage.supervisionRuntime({ backend: "core", endpoint, serverId: coreId })
+          : storage.supervisionRuntime();
+      const workspace = backend === "core" ? realCore.coreWorkspace(coreId, id) : support.WORKSPACE;
+      storage.writeProjectAssignment(runtime, assignment);
+      t.after(() => storage.removeProjectAssignment(runtime, repoKey, branch));
+      let membership = workspace;
+      const resolve = managedProjectEvidence(
+        {
+          async exec(command, args) {
+            if (backend === "core") {
+              assert.equal(command, "git");
+              const paths = {
+                "--show-toplevel": checkoutPath,
+                "--git-dir": gitDir,
+                "--git-common-dir": repoKey,
+              };
+              const stdout = paths[args[2] as keyof typeof paths];
+              assert.ok(stdout);
+              return { code: 0, stdout, stderr: "", killed: false, truncated: false };
+            }
+            assert.equal(command, "herdr");
+            assert.deepEqual(args, ["worktree", "list", "--workspace", workspace]);
+            return {
+              code: 0,
+              stderr: "",
+              killed: false,
+              truncated: false,
+              stdout: JSON.stringify({
+                id: 1,
+                result: {
+                  source: {
+                    repo_key: repoKey,
+                    repo_name: "project",
+                    source_workspace_id: "primary",
+                  },
+                  worktrees: [{ open_workspace_id: membership }],
+                },
+              }),
+            };
+          },
+        },
+        backend === "core"
+          ? async () => ({
+              server: {
+                id: coreId,
+                endpoint,
+                socket: "socket",
+                pid: 1,
+                birth: "core",
+                peer: "1:1",
+              },
+              process: {
+                argv: [],
+                cwd: checkoutPath,
+                address: "t2",
+                birth: "pi",
+                created: 1,
+                pid: process.pid,
+              },
+              session: {
+                id: ctx.sessionManager.getSessionId(),
+                path: ctx.sessionManager.getSessionFile()!,
+              },
+            })
+          : undefined,
+      );
+      const evidence = await resolve(ctx, workspace, id);
+      assert.deepEqual(evidence?.assignment, assignment);
+      const publish = mock.fn();
+      await evidence!.revalidate(publish);
+      assert.equal(publish.mock.callCount(), 1);
+      if (backend === "core") {
+        await assert.rejects(resolve(ctx, "wrong-workspace", id), /verified workspace/);
+        storage.writeProjectAssignment(runtime, { ...assignment, checkoutPath: gitDir });
+        assert.equal(await resolve(ctx, workspace, id), undefined);
+        await assert.rejects(evidence!.revalidate(publish), /assignment changed/);
+      } else {
+        membership = "different-workspace";
+        await assert.rejects(resolve(ctx, workspace, id), /topology changed/);
+        await assert.rejects(evidence!.revalidate(publish), /topology changed/);
+      }
+      assert.equal(publish.mock.callCount(), 1);
+    });
+  }
+});
+
 test("ordinary Core admission holds the exact session lock and projects fresh delegation", async (t) => {
   setCoreEnvironment(t);
   const { readConfig, updateConfig } = await import("./config.ts");
