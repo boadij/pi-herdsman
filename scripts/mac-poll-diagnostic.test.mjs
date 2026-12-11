@@ -48,12 +48,16 @@ test(
     const file = join(cwd, "index.js");
     await writeFile(file, "fixture");
     await symlink(file, join(cwd, "alias.js"));
+    const abort = new AbortController();
+    // The passive probe can outlive its stdout without keeping Node alive; only the test waits.
+    const watchdog = setTimeout(() => abort.abort(), 2000);
+    t.after(() => clearTimeout(watchdog));
     assert.equal(
       await classifyCandidateArgument(
         { argv: ["pi", "--extension", "alias.js"], cwd },
         file,
         [],
-        new AbortController().signal,
+        abort.signal,
       ),
       "candidateArgumentSameFileDifferentSpelling",
     );
