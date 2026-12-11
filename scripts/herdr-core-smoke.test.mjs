@@ -1,12 +1,25 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { test } from "node:test";
 import install, { coreHierarchyTask, decide, herdrCoreParentTask } from "./smoke-faux.mjs";
 import {
   herdrCoreCompletion,
   herdrCoreEndpoint,
+  installedHerdrCoreSmokeArtifacts,
   publicSmokeSummaryDirectory,
   writeHerdrCorePublicSummary,
   herdrCoreFailureReason,
@@ -25,6 +38,71 @@ import {
   parseSmokeArgs,
   coreManagerDescriptorMatches,
 } from "./smoke.mjs";
+
+test("installed Core smoke refuses unsupported lanes and invalid input before provisioning", () => {
+  for (const [args, directory, summary, expected] of [
+    [["herdr-core"], ".", undefined, /requires herdr-core --simulated/u],
+    [["herdr-core-supervision", "--simulated"], ".", undefined, /requires herdr-core --simulated/u],
+    [["herdr-core", "--simulated"], ".", "", /does not support checkout-source public summaries/u],
+    [
+      ["herdr-core", "--simulated"],
+      "",
+      undefined,
+      /SETUP_FAIL\nstage: herdr-core-preflight[\s\S]*at installedHerdrCoreSmokeArtifacts/u,
+    ],
+  ]) {
+    const env = { ...process.env, PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR: directory };
+    delete env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR;
+    if (summary !== undefined) env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR = summary;
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("./smoke.mjs", import.meta.url)), ...args],
+      {
+        env,
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stdout + result.stderr, /private Core smoke evidence retained/u);
+  }
+});
+
+test(
+  "installed Core artifacts must be regular files under the trusted package root",
+  {
+    skip: !["darwin", "linux"].includes(process.platform),
+  },
+  async (t) => {
+    const directory = mkdtempSync(join(realpathSync(userInfo().homedir), ".smoke-package-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const dist = join(directory, "dist");
+    const extension = join(dist, "index.js");
+    const helper = join(dist, `herdr-core-observer-${process.platform}-${process.arch}`);
+    const manifest = join(directory, "package.json");
+    mkdirSync(dist, { mode: 0o700 });
+    writeFileSync(manifest, '{"name":"pi-herdsman"}');
+    writeFileSync(extension, "");
+    await assert.rejects(installedHerdrCoreSmokeArtifacts(directory), { code: "ENOENT" });
+    writeFileSync(helper, "", { mode: 0o700 });
+    assert.deepEqual(await installedHerdrCoreSmokeArtifacts(directory), { extension, helper });
+    await assert.rejects(installedHerdrCoreSmokeArtifacts(directory + "/."), /canonical absolute/u);
+    chmodSync(helper, 0o722);
+    await assert.rejects(
+      installedHerdrCoreSmokeArtifacts(directory),
+      /executable path is not trusted/u,
+    );
+    chmodSync(helper, 0o700);
+    rmSync(extension);
+    symlinkSync(manifest, extension);
+    await assert.rejects(
+      installedHerdrCoreSmokeArtifacts(directory),
+      /trusted regular package files/u,
+    );
+  },
+);
 
 test("Core supervision parent uses the nested Agent script", () => {
   const model = "herdr-core-supervision-parent";

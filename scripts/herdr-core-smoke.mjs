@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstat, open, realpath, writeFile } from "node:fs/promises";
+import { lstat, open, readFile, realpath, writeFile } from "node:fs/promises";
 import { release, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -271,6 +271,26 @@ export async function writeHerdrCorePublicSummary(directory, { scenario, revisio
     flag: "wx",
     mode: 0o600,
   });
+}
+
+export async function installedHerdrCoreSmokeArtifacts(directory) {
+  if (!isAbsolute(directory) || (await realpath(directory)) !== directory)
+    throw new Error("Installed Core smoke requires a canonical absolute package directory");
+  const extension = join(directory, "dist", "index.js");
+  const manifest = join(directory, "package.json");
+  const helper = join(
+    dirname(extension),
+    `herdr-core-observer-${process.platform}-${process.arch}`,
+  );
+  await trustedExecutable(helper);
+  for (const path of [manifest, extension]) {
+    const st = await lstat(path);
+    if (!st.isFile() || (st.uid !== process.getuid() && st.uid !== 0) || st.mode & 0o022)
+      throw new Error("Installed Core smoke requires trusted regular package files");
+  }
+  if (JSON.parse(await readFile(manifest, "utf8"))?.name !== packageMetadata.name)
+    throw new Error("Installed Core smoke requires a pi-herdsman package");
+  return { extension, helper };
 }
 
 async function trustedExecutable(path) {
