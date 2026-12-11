@@ -75,21 +75,82 @@ test("startup joins only the exact generation, launch, receipt and installed rea
   for (const part of ["witness", "receipt", "state", "ready", "pane"]) {
     assert.equal(matchesMacStartup({ ...evidence, [part]: undefined }), false, part);
   }
-  const diagnostic = macPollDiagnostic(
-    () => ({ kind: "present", birth: pane.birth, uid: pane.uid }),
-    () => "candidateArgumentPairAbsent",
-    2,
-    true,
-  );
-  diagnostic.after(pane.paneId, undefined, [record]);
-  await setImmediate();
-  diagnostic.after(pane.paneId, diagnostic.before(pane.paneId), [record]);
-  await setImmediate();
-  diagnostic.noteStartup(0, () => evidence);
-  await setImmediate();
-  diagnostic.noteStartup(1, () => ({ ...evidence, witness: { ...witness, birth: "2:0" } }));
-  await setImmediate();
-  assert.deepEqual(diagnostic.stop().startup, { joined: 1, joinedCandidateArgumentPairAbsent: 1 });
+  for (const variant of ["exact", "wrong generation", "ambiguous pane"]) {
+    const calls = [];
+    const diagnostic = macPollDiagnostic(
+      (pid, detail) => {
+        calls.push([pid, detail]);
+        const birth = pid === 23 ? "1:0" : variant === "wrong generation" ? "3:0" : "2:0";
+        return { kind: "present", birth, uid: 501 };
+      },
+      () => "candidateArgumentPairAbsent",
+      2,
+      true,
+    );
+    async function poll(paneId, pid) {
+      diagnostic.after(paneId, diagnostic.before(paneId), [{ pid, name: "node" }]);
+      await setImmediate();
+    }
+    await poll(pane.paneId, 23); // No receipt yet; still unresolved.
+    diagnostic.noteStartup(0, () => evidence);
+    await setImmediate();
+    await poll(pane.paneId, 23);
+    await poll(pane.paneId, 23);
+    await poll("scout", 24); // Scout starts before Next but has no matching owner receipt.
+    await poll("scout", 24);
+    const next = {
+      paneId: variant === "ambiguous pane" ? pane.paneId : "next",
+      runId: "next-run",
+      agentLabel: "next",
+    };
+    diagnostic.noteStartup(1, () => ({
+      ...evidence,
+      witness: {
+        ...witness,
+        ...next,
+        pid: 25,
+        birth: "2:0",
+        piSessionId: "next-child",
+        piSessionFile: "/next",
+      },
+      state: {
+        ...state,
+        ...next,
+        piSessionId: "next-child",
+        piSessionFile: "/next",
+        completedRequestId: "next-request",
+      },
+      ready: { ...ready, ...next },
+      receipt: {
+        ...receipt,
+        agent: "next",
+        session_id: "next-child",
+        session_path: "/next",
+        request_id: "next-request",
+      },
+    }));
+    await setImmediate();
+    await poll("scout", 25); // Matching PID alone cannot claim the slot.
+    await poll("next", 24); // Matching pane alone cannot claim the slot.
+    await poll("next", 25);
+    await poll("next", 25);
+    const joined = variant === "exact" ? 2 : variant === "wrong generation" ? 1 : 0;
+    assert.deepEqual(
+      calls,
+      [
+        [23, "instance"],
+        [23, "execution"],
+        ...(variant === "ambiguous pane" ? [] : [[25, "instance"]]),
+        ...(joined === 2 ? [[25, "execution"]] : []),
+      ],
+      variant,
+    );
+    assert.deepEqual(
+      diagnostic.stop().startup,
+      { joined, joinedCandidateArgumentPairAbsent: joined },
+      variant,
+    );
+  }
 });
 
 const record = { pid: 23, name: "node" };

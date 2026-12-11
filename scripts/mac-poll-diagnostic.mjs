@@ -150,11 +150,13 @@ export function macPollDiagnostic(sample, classify, slots, startupEnabled = fals
   const counts = {};
   const session = Array(slots).fill("unavailable");
   const startup = Array.from({ length: slots }, () => ({}));
-  function matchingPanes({ pid, birth, uid }) {
-    return [...panes.entries()].filter(
-      ([, pane]) =>
-        pane.pid === pid && pane.observed?.birth === birth && pane.observed?.uid === uid,
-    );
+  function uniqueTarget(paneId, pid) {
+    const candidates = startup
+      .map(({ target }) => target)
+      .filter((target) => target && (target.paneId === paneId || target.pid === pid));
+    return candidates.length === 1 && candidates[0].paneId === paneId && candidates[0].pid === pid
+      ? candidates[0]
+      : undefined;
   }
   let startupCounts;
   function record(kind) {
@@ -181,20 +183,17 @@ export function macPollDiagnostic(sample, classify, slots, startupEnabled = fals
     },
     noteStartup(slot, read) {
       const entry = startup[slot];
-      if (abort.signal.aborted || entry.reading || entry.joined) return;
-      if (![...panes.values()].some((pane) => pane.observed)) return;
+      if (!startupEnabled || abort.signal.aborted || entry.reading || entry.target) return;
       entry.reading = true;
       setImmediate(async () => {
         try {
           if (abort.signal.aborted) return;
           const evidence = await read(abort.signal);
           if (!evidence || abort.signal.aborted) return;
-          const { pid, birth, uid } = evidence.witness;
-          const candidates = matchingPanes({ pid, birth, uid });
-          if (candidates.length !== 1) return;
-          const [paneId, pane] = candidates[0];
-          if (matchesMacStartup({ ...evidence, pane: { paneId, pid, birth, uid } }))
-            entry.joined = { pid, birth, uid, status: pane.status };
+          // Target the poll with exact startup/assignment evidence, not pane arrival order.
+          const { paneId, pid, birth, uid } = evidence.witness;
+          const target = { paneId, pid, birth, uid };
+          if (matchesMacStartup({ ...evidence, pane: target })) entry.target = target;
         } catch {
           // Missing or incomplete files are not evidence.
         } finally {
@@ -238,10 +237,15 @@ export function macPollDiagnostic(sample, classify, slots, startupEnabled = fals
         );
       });
       if (candidates?.length !== 1) return;
-      const entry = { pid: candidates[0].pid, status: "pending" };
+      const pid = candidates[0].pid;
+      const target = startupEnabled ? uniqueTarget(pane, pid) : undefined;
+      if (startupEnabled && !target) return;
+      const entry = { pid, status: "pending" };
       panes.set(pane, entry);
       background(entry, "instance", (before) => {
         if (before?.kind !== "present") entry.status = "unavailable";
+        else if (target && (target.birth !== before.birth || target.uid !== before.uid))
+          entry.status = "generationUnverified";
         else {
           entry.before = before;
           entry.status = "armed";
@@ -254,9 +258,14 @@ export function macPollDiagnostic(sample, classify, slots, startupEnabled = fals
         for (const { status } of panes.values())
           record(status === "armed" || status === "pending" ? "unavailable" : status);
         if (startupEnabled) {
-          const joins = startup
-            .map(({ joined }) => joined)
-            .filter((joined) => joined && matchingPanes(joined).length === 1);
+          const joins = [...panes].flatMap(([paneId, pane]) => {
+            const target = uniqueTarget(paneId, pane.pid);
+            return target &&
+              pane.observed?.birth === target.birth &&
+              pane.observed.uid === target.uid
+              ? [pane]
+              : [];
+          });
           startupCounts = {
             joined: joins.length,
             joinedCandidateArgumentPairAbsent: joins.filter(
