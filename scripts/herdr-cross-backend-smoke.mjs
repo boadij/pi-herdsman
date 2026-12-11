@@ -313,9 +313,10 @@ export async function runCrossBackendSmoke(args, harness) {
       tuiSocket,
       tArgv,
     });
+    // Recent reads can scroll an idle alternate-screen editor; observe the live viewport.
     const tuiScreen = async (id = pane) =>
       (
-        await run("herdr", ["pane", "read", id, "--source", "recent-unwrapped", "--lines", "65"], {
+        await run("herdr", ["pane", "read", id, "--source", "visible"], {
           env: parent.env,
           ...control,
         })
