@@ -20,6 +20,7 @@ import {
   herdrCoreCompletion,
   herdrCoreEndpoint,
   installedHerdrCoreSmokeArtifacts,
+  installedSmokePackage,
   publicSmokeSummaryDirectory,
   writeHerdrCorePublicSummary,
   herdrCoreFailureReason,
@@ -39,10 +40,22 @@ import {
   coreManagerDescriptorMatches,
 } from "./smoke.mjs";
 
-test("installed Core smoke refuses unsupported lanes and invalid input before provisioning", () => {
+test("installed smoke refuses unsupported lanes and invalid input before provisioning", () => {
   for (const [args, directory, summary, expected] of [
-    [["herdr-core"], ".", undefined, /requires herdr-core --simulated/u],
-    [["herdr-core-supervision", "--simulated"], ".", undefined, /requires herdr-core --simulated/u],
+    [["herdr-tui"], ".", undefined, /requires herdr-core or herdr-tui with --simulated/u],
+    [
+      ["herdr-tui", "--simulated"],
+      "",
+      undefined,
+      /SETUP FAIL\nstage: preflight-build[\s\S]*at installedSmokePackage/u,
+    ],
+    [["herdr-core"], ".", undefined, /requires herdr-core or herdr-tui with --simulated/u],
+    [
+      ["herdr-core-supervision", "--simulated"],
+      ".",
+      undefined,
+      /requires herdr-core or herdr-tui with --simulated/u,
+    ],
     [["herdr-core", "--simulated"], ".", "", /does not support checkout-source public summaries/u],
     [
       ["herdr-core", "--simulated"],
@@ -83,8 +96,15 @@ test(
     const helper = join(dist, `herdr-core-observer-${process.platform}-${process.arch}`);
     const manifest = join(directory, "package.json");
     mkdirSync(dist, { mode: 0o700 });
-    writeFileSync(manifest, '{"name":"pi-herdsman"}');
+    writeFileSync(manifest, '{"name":"pi-herdsman","version":"0.0.0-test"}');
     writeFileSync(extension, "");
+    assert.deepEqual(await installedSmokePackage(directory), {
+      extension,
+      packageId: "pi-herdsman@0.0.0-test",
+    });
+    chmodSync(dist, 0o722);
+    await assert.rejects(installedSmokePackage(directory), /trusted regular package files/u);
+    chmodSync(dist, 0o700);
     await assert.rejects(installedHerdrCoreSmokeArtifacts(directory), { code: "ENOENT" });
     writeFileSync(helper, "", { mode: 0o700 });
     assert.deepEqual(await installedHerdrCoreSmokeArtifacts(directory), { extension, helper });

@@ -288,36 +288,45 @@ export async function writeHerdrCorePublicSummary(
   });
 }
 
-export async function installedHerdrCoreSmokeArtifacts(directory) {
+export async function installedSmokePackage(directory) {
   if (!isAbsolute(directory) || (await realpath(directory)) !== directory)
-    throw new Error("Installed Core smoke requires a canonical absolute package directory");
+    throw new Error("Installed smoke requires a canonical absolute package directory");
   const extension = join(directory, "dist", "index.js");
   const manifest = join(directory, "package.json");
+  for (const path of [manifest, extension])
+    await trustedPath(path, false, "Installed smoke requires trusted regular package files");
+  const { name, version } = JSON.parse(await readFile(manifest, "utf8"));
+  if (name !== packageMetadata.name || typeof version !== "string" || !version)
+    throw new Error("Installed smoke requires a versioned pi-herdsman package");
+  return { extension, packageId: name + "@" + version };
+}
+
+export async function installedHerdrCoreSmokeArtifacts(directory) {
+  const { extension } = await installedSmokePackage(directory);
   const helper = join(
     dirname(extension),
-    `herdr-core-observer-${process.platform}-${process.arch}`,
+    "herdr-core-observer-" + process.platform + "-" + process.arch,
   );
   await trustedExecutable(helper);
-  for (const path of [manifest, extension]) {
-    const st = await lstat(path);
-    if (!st.isFile() || (st.uid !== process.getuid() && st.uid !== 0) || st.mode & 0o022)
-      throw new Error("Installed Core smoke requires trusted regular package files");
-  }
-  if (JSON.parse(await readFile(manifest, "utf8"))?.name !== packageMetadata.name)
-    throw new Error("Installed Core smoke requires a pi-herdsman package");
   return { extension, helper };
 }
 
-async function trustedExecutable(path) {
+function trustedExecutable(path) {
+  return trustedPath(path, true, "Core smoke executable path is not trusted");
+}
+
+async function trustedPath(path, executable, error) {
   const uid = process.getuid();
   for (let at = path; ; at = dirname(at)) {
     const st = await lstat(at);
     if (
       (st.uid !== uid && st.uid !== 0) ||
       st.mode & 0o022 ||
-      !(at === path ? st.isFile() && st.mode & 0o111 && !(st.mode & 0o6000) : st.isDirectory())
+      !(at === path
+        ? st.isFile() && (!executable || (st.mode & 0o111 && !(st.mode & 0o6000)))
+        : st.isDirectory())
     )
-      throw new Error("Core smoke executable path is not trusted");
+      throw new Error(error);
     if (dirname(at) === at) return path;
   }
 }

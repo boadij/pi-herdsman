@@ -148,9 +148,7 @@ function classify(paths) {
       path === "scripts/check.d.mts" ||
       path === "scripts/check-progress.mjs" ||
       path === "scripts/check-hang.mjs" ||
-      path === "scripts/test-env.mjs" ||
-      path === ".github/workflows/release.yml" ||
-      path === ".github/workflows/preview.yml"
+      path === "scripts/test-env.mjs"
     ) {
       tests = true;
       continue;
@@ -179,6 +177,17 @@ function classify(paths) {
       smoke();
       runtimeSmoke = true;
       peer = true;
+      continue;
+    }
+
+    if (
+      path === ".github/workflows/release.yml" ||
+      path === ".github/workflows/preview.yml" ||
+      path === ".github/workflows/npm-prepare.yml" ||
+      path === "scripts/package-observers.mjs"
+    ) {
+      tests = true;
+      packageCheck = true;
       continue;
     }
 
@@ -523,7 +532,7 @@ if (process.argv[2] === "--self-test") {
   assert.deepEqual(classify([".github/workflows/release.yml"]), {
     format: true,
     tests: true,
-    package: false,
+    package: true,
     container: "none",
     smoke: false,
     bootstrap: false,
@@ -777,9 +786,14 @@ if (process.argv[2] === "--self-test") {
     "scripts/check.d.mts",
     "scripts/check-progress.mjs",
     "scripts/worktree-hook.test.mjs",
-    ".github/workflows/preview.yml",
   ])
     expectOnly(path, { format: true, tests: true });
+  for (const path of [
+    ".github/workflows/preview.yml",
+    ".github/workflows/npm-prepare.yml",
+    "scripts/package-observers.mjs",
+  ])
+    expectOnly(path, { format: true, tests: true, package: true });
   expectOnly("scripts/smoke-faux.mjs", {
     format: true,
     tests: true,

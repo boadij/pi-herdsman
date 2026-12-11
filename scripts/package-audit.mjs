@@ -2,20 +2,65 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
+import assert from "node:assert/strict";
+import { nativeFiles, verifyObservers } from "./package-observers.mjs";
 import { discoverAndLoadExtensions, loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 
 const root = process.cwd();
 const normalize = (path) => path.replace(/^package\//u, "");
 const npmExecPath = process.env.npm_execpath;
 if (!npmExecPath) throw new Error("package audit must run through npm");
-const packed = JSON.parse(
-  execFileSync(process.execPath, [npmExecPath, "pack", "--dry-run", "--json", "--ignore-scripts"], {
-    cwd: root,
-    encoding: "utf8",
-  }),
-);
-const files = packed[0]?.files ?? [];
-const peerBridge = readFileSync(resolve(root, "dist/peer-bridge.js"), "utf8");
+const [mode, sha, tarball, installed] = process.argv.slice(2);
+assert(mode === undefined || (mode === "--native" && sha), "expected --native SHA [tarball]");
+const unpacked = tarball && mkdtempSync(resolve(tmpdir(), "pi-herdsman-packed-audit-"));
+if (unpacked) process.on("exit", () => rmSync(unpacked, { recursive: true, force: true }));
+const contentRoot = unpacked ? resolve(unpacked, "package") : root;
+// GNU tar interprets Windows drive-letter archive paths as remote hosts.
+const archive = tarball && readFileSync(resolve(tarball));
+const packed = unpacked
+  ? []
+  : JSON.parse(
+      execFileSync(
+        process.execPath,
+        [npmExecPath, "pack", "--dry-run", "--json", "--ignore-scripts"],
+        {
+          cwd: root,
+          encoding: "utf8",
+        },
+      ),
+    );
+const files = unpacked
+  ? execFileSync("tar", ["-tzf", "-"], { input: archive, encoding: "utf8" })
+      .trimEnd()
+      .split("\n")
+      .map((path) => {
+        assert.match(path, /^package\/[a-zA-Z0-9._/-]+$/u);
+        assert(
+          path.split("/").every((part) => part && part !== "." && part !== ".."),
+          "invalid tar entry path",
+        );
+        return { path };
+      })
+  : (packed[0]?.files ?? []);
+if (unpacked) {
+  assert.equal(new Set(files.map(({ path }) => path)).size, files.length, "duplicate tar entries");
+  const types = execFileSync("tar", ["-tvzf", "-"], { input: archive, encoding: "utf8" })
+    .trimEnd()
+    .split("\n");
+  assert(
+    types.length === files.length && types.every((line) => line.startsWith("-")),
+    "expected regular tar entries",
+  );
+  for (const name of nativeFiles.filter((name) => name !== "herdr-core-observers.json")) {
+    const path = "package/dist/" + name;
+    assert(
+      types.some((line) => line.startsWith("-rwxr-xr-x") && line.endsWith(" " + path)),
+      "expected archived executable mode: " + path,
+    );
+  }
+  execFileSync("tar", ["-xzf", "-", "-C", unpacked], { input: archive });
+}
+const peerBridge = readFileSync(resolve(contentRoot, "dist/peer-bridge.js"), "utf8");
 if (peerBridge.includes("@earendil-works/pi-coding-agent"))
   throw new Error("standalone peer endpoint must not import the Pi SDK");
 const allowed = /^(?:package\.json|README\.md|CHANGELOG\.md|LICENSE|docs\/|dist\/|skills\/)/u;
@@ -56,7 +101,9 @@ const expectedDist = new Set([
   "dist/peer-bridge.js",
   "dist/peer-bridge.js.map",
   ...expectedDefinitions,
+  ...(mode ? nativeFiles.map((name) => "dist/" + name) : []),
 ]);
+if (mode) verifyObservers(resolve(contentRoot, "dist"), sha, process.platform !== "win32");
 for (const path of expectedRoot)
   if (!files.some((entry) => normalize(entry.path) === path)) {
     console.error(`missing package path: ${path}`);
@@ -105,10 +152,15 @@ for (const entry of files) {
     process.exitCode = 1;
     continue;
   }
-  const absolute = resolve(root, path);
+  const absolute = resolve(contentRoot, path);
   const data = readFileSync(absolute);
-  if (data.includes(0)) continue;
+  const nativeObserver =
+    mode &&
+    nativeFiles.includes(path.slice("dist/".length)) &&
+    path.startsWith("dist/herdr-core-observer-");
+  if (data.includes(0) && !nativeObserver) continue;
   let text = data.toString("utf8");
+  if (nativeObserver) text = text.replace(/[^ -~]+/gu, "\n");
   if (path === "docs/guides/container-deployment.md") {
     const documentedExamples = documentedContainerHomePathExamples.get(path);
     if (homedir() === "/home/herdsman" && documentedExamples)
@@ -128,11 +180,26 @@ for (const entry of files) {
 }
 
 if (process.exitCode) process.exit(process.exitCode);
+if (unpacked) {
+  console.log(`packed native audit passed: ${files.length} files`);
+  if (!installed) process.exit(0);
+  for (const { path } of files) {
+    const relative = normalize(path);
+    assert(
+      readFileSync(resolve(installed, relative)).equals(
+        readFileSync(resolve(contentRoot, relative)),
+      ),
+      "installed bytes differ: " + relative,
+    );
+  }
+  if (process.platform !== "win32") verifyObservers(resolve(installed, "dist"), sha);
+}
+const loadRoot = installed ? resolve(installed) : root;
 
 const isolated = mkdtempSync(resolve(tmpdir(), "pi-herdsman-package-audit-"));
 
 try {
-  const { extensions, errors } = await discoverAndLoadExtensions([root], isolated, isolated);
+  const { extensions, errors } = await discoverAndLoadExtensions([loadRoot], isolated, isolated);
 
   if (errors.length)
     throw new Error(
@@ -142,7 +209,7 @@ try {
       ].join("\n"),
     );
 
-  const expectedEntry = resolve(root, "dist/index.js");
+  const expectedEntry = resolve(loadRoot, "dist/index.js");
   const loadedEntries = extensions.map(({ resolvedPath }) => resolvedPath);
 
   if (loadedEntries.length !== 1 || loadedEntries[0] !== expectedEntry)
@@ -151,7 +218,7 @@ try {
     );
 
   const { skills, diagnostics } = loadSkillsFromDir({
-    dir: resolve(root, "skills"),
+    dir: resolve(loadRoot, "skills"),
     source: "path",
   });
   if (diagnostics.length)
@@ -169,7 +236,7 @@ try {
     skills.length !== expectedSkills.length ||
     expectedSkills.some(
       ([name, path]) =>
-        !skills.some((skill) => skill.name === name && skill.filePath === resolve(root, path)),
+        !skills.some((skill) => skill.name === name && skill.filePath === resolve(loadRoot, path)),
     )
   )
     throw new Error(

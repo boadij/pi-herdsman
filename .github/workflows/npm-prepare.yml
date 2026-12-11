@@ -1,0 +1,147 @@
+name: Prepare npm package
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      preview-pr:
+        type: string
+        default: ""
+      validate:
+        type: boolean
+        default: false
+    outputs:
+      integrity:
+        value: ${{ jobs.pack.outputs.integrity }}
+
+permissions:
+  contents: read
+
+jobs:
+  observers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Build locked observer on its target
+        env:
+          SHA: ${{ inputs.sha }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test "$(node -p 'process.platform + "-" + process.arch')" = "$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          test "$(rustc --version | cut -d ' ' -f2)" = "$RUSTUP_TOOLCHAIN"
+          cargo fetch --locked --manifest-path extension/native/herdr-core-observer/Cargo.toml
+          staging=$(mktemp -d "$RUNNER_TEMP/observer.XXXXXX")
+          touch "$staging/index.js"
+          export CARGO_ENCODED_RUSTFLAGS
+          CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s' "--remap-path-prefix=$PWD=/source" "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo")
+          sh scripts/build-herdr-core-observer.sh "$staging"
+          rm -- "$staging/index.js"
+          node scripts/package-observers.mjs record "$SHA" "$staging"
+          echo "OBSERVER_ARTIFACT=$staging" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: observer-${{ matrix.target }}
+          path: ${{ env.OBSERVER_ARTIFACT }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  pack:
+    needs: observers
+    runs-on: ubuntu-24.04
+    outputs:
+      integrity: ${{ steps.pack.outputs.integrity }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm install -g npm@11.21.0
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: observer-*
+          path: ${{ runner.temp }}/observers
+      - id: pack
+        name: Assemble, pack once, and audit exact tarball
+        env:
+          SHA: ${{ inputs.sha }}
+          PR: ${{ inputs.preview-pr }}
+          VALIDATE: ${{ inputs.validate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(node -p "require('./package.json').name")" = pi-herdsman
+          if [ -n "$PR" ]; then
+            [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+            VERSION="0.0.0-pr.$PR.g${SHA:0:12}"
+            npm --no-git-tag-version version "$VERSION"
+            npm pkg set previewSourceSha="$SHA"
+          fi
+          if [ "$VALIDATE" = true ]; then npm run validate; else node scripts/build.mjs; fi
+          for artifact in "$RUNNER_TEMP"/observers/observer-*; do
+            mv -T -- "$artifact" "${artifact%/*}/${artifact##*/observer-}"
+          done
+          node scripts/package-observers.mjs assemble "$SHA" "$RUNNER_TEMP/observers" dist
+          mkdir "$RUNNER_TEMP/npm-package"
+          pack=$(npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/npm-package")
+          version=$(node -p "require('./package.json').version")
+          name="pi-herdsman-$version.tgz"
+          jq -e --arg version "$version" --arg name "$name" '
+            length == 1 and (.[0] | .name == "pi-herdsman" and .version == $version and .filename == $name)
+          ' <<< "$pack" >/dev/null
+          tarball="$RUNNER_TEMP/npm-package/$name"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          test "$(jq -er '.[0].integrity' <<< "$pack")" = "$integrity"
+          npm run package:audit -- --native "$SHA" "$tarball"
+          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+          {
+            echo '### npm package preparation'
+            echo "- Source: $SHA"
+            echo "- Tarball: $name"
+            echo "- Compressed bytes: $(wc -c < "$tarball" | tr -d ' ')"
+            echo "- Integrity: $integrity"
+            echo '~~~json'
+            cat dist/herdr-core-observers.json
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package/*.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
