@@ -1,9 +1,16 @@
 mod activation;
+#[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "linux")]
+mod linux;
 
-use darwin::{absolute_c_path, cwd, executable, instance, peer, process_args, uid};
+#[cfg(target_os = "macos")]
+use darwin as platform;
+#[cfg(target_os = "linux")]
+use linux as platform;
+
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::{offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
@@ -17,94 +24,95 @@ const MAX_ARGC: usize = 4096;
 const SUN_PATH_OFFSET: usize = offset_of!(libc::sockaddr_un, sun_path);
 const SUN_PATH_CAPACITY: usize = size_of::<libc::sockaddr_un>() - SUN_PATH_OFFSET;
 
-fn counted_args(buf: &[u8]) -> Option<(usize, &[u8])> {
-    if buf.len() > MAX_ARGS_BYTES {
-        return None;
-    }
-    let (count, body) = buf.split_first_chunk::<4>()?;
-    let count = i32::from_ne_bytes(*count) as usize;
-    if !(1..=MAX_ARGC).contains(&count) {
-        return None;
-    }
-    let path_len = absolute_c_path(body)?.len();
-    // shortcut: use the target 64-bit Darwin exec-path alignment, not an open-ended NUL scan.
-    let (padding, args) = body.get(path_len..)?.split_at_checked(8 - path_len % 8)?;
-    if padding.iter().any(|&b| b != 0) || *args.first()? == 0 {
-        return None;
-    }
-    let end = args
-        .iter()
-        .enumerate()
-        .filter(|&(_, &byte)| byte == 0)
-        .nth(count - 1)?
-        .0;
-    Some((count, &args[..=end]))
+struct ProcessInstance {
+    pid: i32,
+    birth: String,
+    uid: u32,
+    tty: Option<u32>,
+    #[cfg(target_os = "macos")]
+    parent: u32,
 }
 
-fn birth(info: &libc::proc_bsdinfo) -> (u64, u64, u32) {
-    (info.pbi_start_tvsec, info.pbi_start_tvusec, info.pbi_uid)
+impl ProcessInstance {
+    fn same_generation(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.birth == other.birth && self.uid == other.uid
+    }
+
+    fn same_terminal(&self, other: &Self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.parent != other.parent {
+            return false;
+        }
+        self.same_generation(other) && self.tty == other.tty
+    }
+}
+
+struct Execution {
+    exe: Vec<u8>,
+    cwd: Vec<u8>,
+    count: usize,
+    argv: Vec<u8>,
+}
+
+fn uid() -> u32 {
+    // SAFETY: no preconditions.
+    unsafe { libc::getuid() }
+}
+
+fn same_user(owner: u32) -> bool {
+    // SAFETY: no preconditions.
+    owner == uid() && owner == unsafe { libc::geteuid() }
 }
 
 fn observe(pid: i32, execution: bool) -> io::Result<()> {
-    let Some(before) = instance(pid) else {
-        let mut out = io::stdout().lock();
-        if darwin::gone(pid) {
+    let (process, before) = match platform::Process::open(pid) {
+        Ok(pair) => pair,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+            let mut out = io::stdout().lock();
             out.write_all(b"gone\0")?;
+            return out.flush();
         }
-        return out.flush();
+        Err(_) => return Ok(()),
     };
-    let details = (execution && before.pbi_uid == uid() && before.pbi_uid == darwin::euid())
-        .then(|| {
-            Some((
-                executable(pid, None)?,
-                cwd(pid)?,
-                process_args(pid, MAX_ARGS_BYTES)?,
-            ))
-        })
-        .flatten();
-    if !instance(pid).is_some_and(|after| birth(&before) == birth(&after)) {
+    let details = execution.then(|| process.execution(&before)).flatten();
+    // Keep Darwin's identity-only result when optional execution details are unavailable.
+    #[cfg(target_os = "linux")]
+    if execution && details.is_none() {
+        return Ok(());
+    }
+    if !process
+        .instance()
+        .is_some_and(|after| before.same_generation(&after))
+    {
         return Ok(());
     }
     let mut out = io::stdout().lock();
-    let (sec, usec, owner) = birth(&before);
-    write!(out, "present\0{sec}:{usec}\0{owner}\0")?;
-    if let Some((exe, cwd, args)) = details {
-        if let Some((count, argv)) = counted_args(&args) {
-            out.write_all(&exe)?;
-            out.write_all(b"\0")?;
-            out.write_all(&cwd)?;
-            write!(out, "\0{count}\0")?;
-            out.write_all(argv)?;
-        }
+    write!(out, "present\0{}\0{}\0", before.birth, before.uid)?;
+    if let Some(Execution {
+        exe,
+        cwd,
+        count,
+        argv,
+    }) = details
+    {
+        out.write_all(&exe)?;
+        out.write_all(b"\0")?;
+        out.write_all(&cwd)?;
+        write!(out, "\0{count}\0")?;
+        out.write_all(&argv)?;
     }
     out.flush()
 }
 
 fn observe_terminal(pid: i32) -> Option<()> {
-    // Darwin sys/proc_info.h: the process has a controlling terminal.
-    const PROC_FLAG_CONTROLT: u32 = 0x80;
-    let before = instance(pid)?;
-    if before.pbi_uid != uid()
-        || before.pbi_flags & PROC_FLAG_CONTROLT == 0
-        || before.e_tdev == u32::MAX
-    {
+    let (process, before) = platform::Process::open(pid).ok()?;
+    let tty = before.tty?;
+    if before.uid != uid() || !before.same_terminal(&process.instance()?) {
         return None;
     }
-    let after = instance(pid)?;
-    if !same_instance(&before, &after)
-        || after.pbi_flags & PROC_FLAG_CONTROLT == 0
-        || before.e_tdev != after.e_tdev
-    {
-        return None;
-    }
-    let (sec, usec, owner) = birth(&before);
     let mut out = io::stdout().lock();
-    write!(out, "present\0{sec}:{usec}\0{owner}\0{}\0", before.e_tdev).ok()?;
+    write!(out, "present\0{}\0{}\0{tty}\0", before.birth, before.uid).ok()?;
     out.flush().ok()
-}
-
-fn same_instance(a: &libc::proc_bsdinfo, b: &libc::proc_bsdinfo) -> bool {
-    a.pbi_pid == b.pbi_pid && a.pbi_ppid == b.pbi_ppid && birth(a) == birth(b)
 }
 
 fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
@@ -121,36 +129,32 @@ fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool>
     Ok(true)
 }
 
-fn relay(path: &OsStr, core: &OsStr) -> Option<()> {
+fn relay(path: &OsStr, core: &OsStr) -> Result<(), ExitCode> {
     if !path.as_bytes().starts_with(b"/") || path.len() >= SUN_PATH_CAPACITY {
-        return None;
+        return Err(ExitCode::FAILURE);
     }
+    let failed = |_| ExitCode::FAILURE;
     // std owns a single CLOEXEC descriptor. All checks, reads and writes borrow it.
-    let stream = UnixStream::connect(path).ok()?;
-    darwin::no_sigpipe(&stream).ok()?;
-    let initial = peer(&stream)?;
-    if executable(initial.pid(), Some(initial))?.as_slice() != core.as_bytes() {
-        return None;
-    }
+    let stream = UnixStream::connect(path).map_err(failed)?;
+    let (peer, identity) = platform::Peer::verify(&stream, core)?;
     let mut output = io::stdout().lock();
-    writeln!(output, "{}:{}", initial.pid(), initial.version()).ok()?;
-    output.flush().ok()?;
+    writeln!(output, "{identity}").map_err(failed)?;
+    output.flush().map_err(failed)?;
     let mut input = io::stdin().lock();
     let mut reply = BufReader::new(&stream);
     let mut line = Vec::new();
-    while read_frame(&mut input, &mut line).ok()? {
-        let current = peer(&stream)?;
-        if current != initial {
-            return None;
+    while read_frame(&mut input, &mut line).map_err(failed)? {
+        if !peer.revalidate(&stream, core) {
+            return Err(ExitCode::FAILURE);
         }
-        (&stream).write_all(&line).ok()?;
-        if !read_frame(&mut reply, &mut line).ok()? || peer(&stream)? != initial {
-            return None;
+        (&stream).write_all(&line).map_err(failed)?;
+        if !read_frame(&mut reply, &mut line).map_err(failed)? || !peer.revalidate(&stream, core) {
+            return Err(ExitCode::FAILURE);
         }
-        output.write_all(&line).ok()?;
-        output.flush().ok()?;
+        output.write_all(&line).map_err(failed)?;
+        output.flush().map_err(failed)?;
     }
-    Some(())
+    Ok(())
 }
 
 // Core merges launch overrides. Keep the approved profile and terminal context, not server credentials.
@@ -213,15 +217,13 @@ fn clean_pi(pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
     None
 }
 
-fn run() -> Option<()> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    match args.as_slice() {
+fn run(args: &[OsString]) -> Option<()> {
+    match args {
         [mode, lock, id, pi, args @ ..] if mode == "restore-pi-lead" => {
             activation::publish(Path::new(lock), id.to_str()?).ok()?;
             clean_pi(pi, args)
         }
         [mode, pi, args @ ..] if mode == "clean-pi-agent" => clean_pi(pi, args),
-        [mode, path, core] if mode == "relay" => relay(path, core),
         [value, mode] if mode == "instance" || mode == "execution" || mode == "terminal" => {
             if !matches!(value.as_bytes().first(), Some(b'1'..=b'9')) {
                 return None;
@@ -238,7 +240,13 @@ fn run() -> Option<()> {
 }
 
 fn main() -> ExitCode {
-    if run().is_some() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, path, core] = args.as_slice()
+        && mode == "relay"
+    {
+        return relay(path, core).err().unwrap_or(ExitCode::SUCCESS);
+    }
+    if run(&args).is_some() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -248,28 +256,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_counted_arguments_are_returned() {
-        fn parse(n: i32, bytes: &[u8]) -> Option<(usize, Vec<u8>)> {
-            let buf = [n.to_ne_bytes().as_slice(), bytes].concat();
-            counted_args(&buf).map(|(count, bytes)| (count, bytes.to_vec()))
-        }
-        let body = b"/pi\0\0\0\0\0/pi with space\0\0A=\"B\"\0SECRET=value\0";
-        assert_eq!(
-            parse(3, body),
-            Some((3, b"/pi with space\0\0A=\"B\"\0".to_vec()))
-        );
-        for (n, bytes) in [
-            (1, &b"/pi\0\0/pi\0"[..]),
-            (1, b"/pi\0/pi"),
-            (2, b"/pi\0\0\0\0\0\0/pi\0"),
-            (4097, body),
-            (0, body),
-        ] {
-            assert_eq!(parse(n, bytes), None);
-        }
-    }
 
     #[test]
     fn incomplete_overlong_or_nul_frames_fail_closed() {

@@ -38,12 +38,13 @@ test(
     const cargo = join(root, "cargo-fixture");
     writeFileSync(
       cargo,
-      '#!/bin/sh\nset -eu\nfor target do :; done\nmkdir "$target/release"\nprintf fixture > "$target/release/herdr-core-observer-macos"\n',
+      '#!/bin/sh\nset -eu\nfor target do :; done\nmkdir "$target/release"\nprintf fixture > "$target/release/herdr-core-observer"\n',
       { mode: 0o700 },
     );
     const env = {
       ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
-      CARGO: cargo,
+      npm_config_cache: join(root, "npm-cache"),
+      CARGO: join(root, "unexpected-cargo"),
       HERDR_ENV: "",
       HC_TERMINAL_ID: "",
       HC_TERMINAL_SOCKET: "",
@@ -59,30 +60,34 @@ test(
       }).trim();
     run("npm", ["run", "build"]);
     const entry = join(root, "dist", "index.js");
-    assert.equal(realpathSync(entry), join(realpathSync(root), "dist", "index.js"));
-    assert.equal(existsSync(join(root, "dist", "herdr-core-observer-macos")), false);
-    if (process.platform === "darwin") {
+    const portableEntry = join(realpathSync(root), "dist", "index.js");
+    const helper = `herdr-core-observer-${process.platform}-${process.arch}`;
+    assert.equal(realpathSync(entry), portableEntry);
+    assert.equal(existsSync(join(root, "dist", helper)), false);
+    if (["darwin", "linux"].includes(process.platform) && ["arm64", "x64"].includes(process.arch)) {
       const coreEnv = {
         ...env,
-        HERDR_ENV: "",
         HC_TERMINAL_ID: "t1",
         HC_TERMINAL_SOCKET: "/fixture.sock",
       };
-      run("npm", ["run", "build"], coreEnv);
+      run("npm", ["run", "build", "--", "--core"], { ...env, CARGO: cargo });
       const normal = realpathSync(entry);
-      assert.notEqual(normal, join(realpathSync(root), "dist", "index.js"));
+      assert.notEqual(normal, portableEntry);
       const normalDirectory = dirname(normal);
       assert.equal(dirname(normalDirectory), join(realpathSync(root), ".core-build"));
-      const observer = join(normalDirectory, "herdr-core-observer-macos");
+      const observer = join(normalDirectory, helper);
+      assert.equal(statSync(observer).mode & 0o777, 0o755);
       assert.equal(readFileSync(observer, "utf8"), "fixture");
       const original = statSync(normal).ino;
-      run("npm", ["run", "build"], coreEnv);
+      run("npm", ["run", "build"], { ...coreEnv, CARGO: cargo });
       assert.notEqual(realpathSync(entry), normal);
       assert.equal(statSync(normal).ino, original);
       assert.equal(readFileSync(observer, "utf8"), "fixture");
       run("npm", ["run", "prepack"], coreEnv);
-      assert.equal(realpathSync(entry), join(realpathSync(root), "dist", "index.js"));
-      assert.equal(existsSync(join(root, "dist", "herdr-core-observer-macos")), false);
+      assert.equal(realpathSync(entry), portableEntry);
+      run(process.execPath, ["scripts/build.mjs"], { ...coreEnv, npm_lifecycle_event: "" });
+      assert.equal(realpathSync(entry), portableEntry);
+      assert.equal(existsSync(join(root, "dist", helper)), false);
       assert.equal(statSync(normal).ino, original);
     }
   },
