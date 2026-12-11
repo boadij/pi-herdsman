@@ -410,6 +410,8 @@ const SMOKE_SAFE_CODES = new Set([
   "request-size-refused",
   "pane_not_found",
   "fixture-handler-error",
+  "manager-descriptor-missing-live-lease",
+  "manager-descriptor-present-lease-missing",
   "observation error",
   "waiting-for-result",
   "useful-evidence",
