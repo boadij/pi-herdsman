@@ -40,11 +40,18 @@ export type HerdsmanConfig = {
   inlineAttachmentLimitBytes: number;
   mailboxPayloadLimitBytes: number;
   worktreeRemovalPreapprovedRepos: string[];
-  managerGitManagementEnabled: boolean;
-  managerGitManagementOverrides: Record<string, boolean>;
+  managerGitManagementEnabled: ManagerGitManagementSetting;
+  managerGitManagementOverrides: Record<string, ManagerGitManagementSetting>;
+  managerGitPushPreapprovedRepos: string[];
   managerMergeEnabled: ManagerMergeSetting;
   managerMergeOverrides: Record<string, ManagerMergeSetting>;
 };
+
+export type ManagerGitManagementSetting = boolean | "full";
+
+function validManagerGitManagementSetting(value: unknown): value is ManagerGitManagementSetting {
+  return typeof value === "boolean" || value === "full";
+}
 
 export type ManagerMergeSetting = boolean | "divergent";
 
@@ -72,6 +79,7 @@ export const DEFAULT_CONFIG: HerdsmanConfig = {
   worktreeRemovalPreapprovedRepos: [],
   managerGitManagementEnabled: false,
   managerGitManagementOverrides: {},
+  managerGitPushPreapprovedRepos: [],
   managerMergeEnabled: false,
   managerMergeOverrides: {},
 };
@@ -120,6 +128,7 @@ const CONFIG_KEYS = new Set<ConfigKey>([
   "worktreeRemovalPreapprovedRepos",
   "managerGitManagementEnabled",
   "managerGitManagementOverrides",
+  "managerGitPushPreapprovedRepos",
   "managerMergeEnabled",
   "managerMergeOverrides",
 ]);
@@ -181,8 +190,12 @@ function validRepositoryOverrides<T>(
   );
 }
 
-function isBoolean(value: unknown): value is boolean {
-  return typeof value === "boolean";
+function validGitPushRepos(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every(validRepoIdentity) &&
+    new Set(value).size === value.length
+  );
 }
 
 function parseRawConfig(content: string): Partial<HerdsmanConfig> {
@@ -258,7 +271,6 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
   for (const key of [
     "managerGitBootstrapWithoutConfirmation",
     "chiefGitBootstrapWithoutConfirmation",
-    "managerGitManagementEnabled",
   ] as const) {
     if (key in record) {
       const value = record[key];
@@ -271,8 +283,18 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
       throw new Error("Invalid Pi Herdsman config field managerMergeEnabled");
     result.managerMergeEnabled = record.managerMergeEnabled;
   }
+  if ("managerGitManagementEnabled" in record) {
+    if (!validManagerGitManagementSetting(record.managerGitManagementEnabled))
+      throw new Error("Invalid Pi Herdsman config field managerGitManagementEnabled");
+    result.managerGitManagementEnabled = record.managerGitManagementEnabled;
+  }
+  if ("managerGitPushPreapprovedRepos" in record) {
+    if (!validGitPushRepos(record.managerGitPushPreapprovedRepos))
+      throw new Error("Invalid Pi Herdsman config field managerGitPushPreapprovedRepos");
+    result.managerGitPushPreapprovedRepos = record.managerGitPushPreapprovedRepos;
+  }
   if ("managerGitManagementOverrides" in record) {
-    if (!validRepositoryOverrides(record.managerGitManagementOverrides, isBoolean))
+    if (!validRepositoryOverrides(record.managerGitManagementOverrides, validManagerGitManagementSetting))
       throw new Error("Invalid Pi Herdsman config field managerGitManagementOverrides");
     result.managerGitManagementOverrides = record.managerGitManagementOverrides;
   }
@@ -333,7 +355,10 @@ export function effectiveMergePolicy(
   };
 }
 
-export function effectiveManagerGitManagement(config: HerdsmanConfig, repoKey: string): boolean {
+export function effectiveManagerGitManagement(
+  config: HerdsmanConfig,
+  repoKey: string,
+): ManagerGitManagementSetting {
   if (!validRepoIdentity(repoKey)) throw new Error("A verified repository identity is required");
   const overrides = config.managerGitManagementOverrides;
   return Object.hasOwn(overrides, repoKey)
@@ -343,13 +368,16 @@ export function effectiveManagerGitManagement(config: HerdsmanConfig, repoKey: s
 
 export function setManagerGitManagementOverride(
   repoKey: string,
-  enabled: boolean | undefined,
+  enabled: ManagerGitManagementSetting | undefined,
   expected: {
-    global: boolean;
-    override: boolean | undefined;
+    global: ManagerGitManagementSetting;
+    override: ManagerGitManagementSetting | undefined;
   },
 ): void {
-  if (!validRepoIdentity(repoKey) || (enabled !== undefined && !isBoolean(enabled)))
+  if (
+    !validRepoIdentity(repoKey) ||
+    (enabled !== undefined && !validManagerGitManagementSetting(enabled))
+  )
     throw new Error(
       "A verified repository identity and optional Git management permission are required",
     );
@@ -425,7 +453,25 @@ export function setManagerMergeOverride(
   }
 }
 
+export function isManagerGitPushPreapproved(repoKey: string): boolean {
+  return validRepoIdentity(repoKey) && readConfig().managerGitPushPreapprovedRepos.includes(repoKey);
+}
+
+export function setManagerGitPushPreapproved(repoKey: string, enabled: boolean, expected: boolean) {
+  if (!validRepoIdentity(repoKey)) throw new Error("A verified repository identity is required");
+  setRepositoryPreapproval("managerGitPushPreapprovedRepos", repoKey, enabled, expected);
+}
+
 export function setWorktreeRemovalPreapproved(
+  repoKey: string,
+  enabled: boolean,
+  expected?: boolean,
+): void {
+  setRepositoryPreapproval("worktreeRemovalPreapprovedRepos", repoKey, enabled, expected);
+}
+
+function setRepositoryPreapproval(
+  key: "worktreeRemovalPreapprovedRepos" | "managerGitPushPreapprovedRepos",
   repoKey: string,
   enabled: boolean,
   expected?: boolean,
@@ -438,13 +484,17 @@ export function setWorktreeRemovalPreapproved(
   });
   try {
     const current = readRawConfig();
-    const repos = new Set(current.worktreeRemovalPreapprovedRepos ?? []);
+    const repos = new Set(current[key] ?? []);
     if (expected !== undefined && repos.has(repoKey) !== expected)
-      throw new Error("Removal policy changed before saving the setting");
+      throw new Error(
+        key === "worktreeRemovalPreapprovedRepos"
+          ? "Removal policy changed before saving the setting"
+          : "Git push permission changed before saving the setting",
+      );
     if (enabled) repos.add(repoKey);
     else repos.delete(repoKey);
-    if (repos.size) current.worktreeRemovalPreapprovedRepos = [...repos];
-    else delete current.worktreeRemovalPreapprovedRepos;
+    if (repos.size) current[key] = [...repos];
+    else delete current[key];
     if (Object.keys(current).length)
       writeFileAtomically(path, `${JSON.stringify(current, null, 2)}\n`);
     else {
@@ -472,6 +522,7 @@ function readRawConfig(): Partial<HerdsmanConfig> {
 export function readConfig(): HerdsmanConfig {
   const config = { ...DEFAULT_CONFIG, ...readRawConfig() };
   config.managerGitManagementOverrides = { ...config.managerGitManagementOverrides };
+  config.managerGitPushPreapprovedRepos = [...config.managerGitPushPreapprovedRepos];
   config.managerMergeOverrides = { ...config.managerMergeOverrides };
   return config;
 }
@@ -615,7 +666,7 @@ export function readEffectiveConfig(ctx: ProjectContext): HerdsmanConfig {
 export function updateConfig<K extends ConfigKey>(
   key: K,
   value: HerdsmanConfig[K] | undefined,
-  expectedPolicy?: ManagerMergeSetting,
+  expectedPolicy?: ManagerMergeSetting | ManagerGitManagementSetting,
 ): void {
   const path = herdsmanConfigPath();
   const release = claimProcessLock(`${path}.lock`, {
@@ -660,15 +711,21 @@ export function updateConfig<K extends ConfigKey>(
         throw new Error("Invalid Pi Herdsman config field allowedAgentModels");
       if (
         (key === "managerGitBootstrapWithoutConfirmation" ||
-          key === "chiefGitBootstrapWithoutConfirmation" ||
-          key === "managerGitManagementEnabled") &&
+          key === "chiefGitBootstrapWithoutConfirmation") &&
         typeof value !== "boolean"
       )
         throw new Error(`Invalid Pi Herdsman config field ${key}`);
       if (key === "managerMergeEnabled" && !validManagerMergeSetting(value))
         throw new Error("Invalid Pi Herdsman config field managerMergeEnabled");
-      if (key === "managerGitManagementOverrides" && !validRepositoryOverrides(value, isBoolean))
+      if (key === "managerGitManagementEnabled" && !validManagerGitManagementSetting(value))
+        throw new Error("Invalid Pi Herdsman config field managerGitManagementEnabled");
+      if (
+        key === "managerGitManagementOverrides" &&
+        !validRepositoryOverrides(value, validManagerGitManagementSetting)
+      )
         throw new Error("Invalid Pi Herdsman config field managerGitManagementOverrides");
+      if (key === "managerGitPushPreapprovedRepos" && !validGitPushRepos(value))
+        throw new Error("Invalid Pi Herdsman config field managerGitPushPreapprovedRepos");
       if (
         key === "managerMergeOverrides" &&
         !validRepositoryOverrides(value, validManagerMergeSetting)
