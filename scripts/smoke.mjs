@@ -4045,12 +4045,19 @@ async function startCandidate(ctx) {
     env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
   });
   const simulatedCore = ctx.scenario === "herdr-tui" && ctx.simulated;
+  const observationStartedAt = Date.now();
   const started = await waitForEvidence(
     ctx,
     "candidate-start",
     async () => {
       const observed = await tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
       const observationError = candidateStartObservationError(observed, paneId);
+      if (!observed.ok && ctx.installedMacProcessObservations)
+        retainInstalledMacObservation(
+          ctx.installedMacProcessObservations.root,
+          null,
+          Date.now() - observationStartedAt,
+        );
       if (observationError) return observationError;
       const matches = candidateProcess(
         observed.value,
@@ -4065,6 +4072,12 @@ async function startCandidate(ctx) {
         ctx.herdrStateExtension,
         "candidate-start",
       );
+      if (ctx.installedMacProcessObservations)
+        retainInstalledMacObservation(
+          ctx.installedMacProcessObservations.root,
+          inspection.records,
+          Date.now() - observationStartedAt,
+        );
       if (matches.length > 0 && ctx.scenario === "herdr-tui")
         ctx.coreCandidateStartRecords = sanitizedProcessRecords(inspection.records);
       const root =
@@ -6617,6 +6630,9 @@ export async function inspectPaneProcesses(
               integrationExtensionArgMatch:
                 Array.isArray(proc.argv) && hasExtensionArg(proc.argv, integration),
               cmdlinePresent: typeof proc.cmdline === "string",
+              supportedInvocation: supportedPiInvocation(proc),
+              candidateExtensionCmdlineMatch:
+                typeof proc.cmdline === "string" && commandLineHasPath(proc.cmdline, extension),
             }
           : {}),
       };
@@ -6638,7 +6654,39 @@ export async function bestEffortProcessDiagnostics(...args) {
   }
 }
 
-async function inspectCandidateProcesses(ctx) {
+// Store only the time range of each fixed observation class, never process data.
+export function retainInstalledMacObservation(summary, records, elapsedMs) {
+  const classes = new Set(
+    records === null
+      ? ["observationError"]
+      : records.length === 0
+        ? ["noDescendantPanes"]
+        : records.map((record) => {
+            if (record.error === "no foreground process records") return "noForegroundRecords";
+            if (record.error) return "observationError";
+            if (record.processMatch)
+              return Number.isSafeInteger(record.pid) && record.pid > 0 ? "matched" : "invalidPid";
+            if (!record.argvPresent && !record.cmdlinePresent)
+              return record.processName === "node" || record.processName === "pi"
+                ? "piOrNodeWithoutArguments"
+                : "otherWithoutArguments";
+            if (!record.supportedInvocation) return "invocationMismatch";
+            return (
+              record.argvPresent
+                ? record.candidateExtensionArgMatch
+                : record.candidateExtensionCmdlineMatch
+            )
+              ? "integrationArgumentMismatch"
+              : "candidateArgumentMismatch";
+          }),
+  );
+  for (const kind of classes) {
+    const range = (summary[kind] ??= { firstMs: elapsedMs, lastMs: elapsedMs });
+    range.lastMs = elapsedMs;
+  }
+}
+
+async function inspectCandidateProcesses(ctx, reportArguments = false) {
   const listed = await tryNestedCommand(ctx, ["pane", "list"]);
   if (!listed.ok) throw observationFailure(listed.error);
   const inspection = await inspectPaneProcesses(
@@ -6651,6 +6699,7 @@ async function inspectCandidateProcesses(ctx) {
     },
     ctx.candidateExtension,
     ctx.herdrStateExtension,
+    reportArguments ? "core-gate" : undefined,
   );
   const unresolved = inspection.records
     .filter((record) => record.error)
@@ -7617,8 +7666,22 @@ async function runCoreSmoke(ctx) {
     ctx,
     "core-delegation",
     async () => {
-      const inspection = await inspectCandidateProcesses(ctx);
-      retainCoreObservation(ctx, inspection.records, Date.now() - startedAt);
+      const macObservations = ctx.installedMacProcessObservations;
+      const inspection = await inspectCandidateProcesses(ctx, Boolean(macObservations)).catch(
+        (error) => {
+          if (macObservations && error?.code === "SMOKE_OBSERVATION")
+            retainInstalledMacObservation(
+              macObservations.descendants,
+              null,
+              Date.now() - startedAt,
+            );
+          throw error;
+        },
+      );
+      const elapsedMs = Date.now() - startedAt;
+      if (macObservations)
+        retainInstalledMacObservation(macObservations.descendants, inspection.records, elapsedMs);
+      retainCoreObservation(ctx, inspection.records, elapsedMs);
       for (const item of inspection.verified) {
         observed.set(`${item.paneId}\0${item.pid}`, item);
       }
@@ -7673,7 +7736,10 @@ async function runCoreSmoke(ctx) {
         if (assistantResult) ctx.assistantResult = assistantResult;
       }
       const paneCount = distinctPaneCount([...observed.values()]);
-      if (session && ctx.assistantResult) ctx.lastVerified = "scenario_session_result_observed";
+      if (session && ctx.assistantResult) {
+        ctx.lastVerified = "scenario_session_result_observed";
+        if (macObservations) macObservations.rootCompletionFirstMs ??= Date.now() - startedAt;
+      }
       const scenarioReady = !!ctx.assistantResult && paneCount >= 2 && !!ctx.coreRootProcess;
       const provenanceObservation =
         ctx.simulated && scenarioReady ? await coreObservationProvenance(ctx) : undefined;
@@ -13571,6 +13637,9 @@ export async function collectDiagnostics(
         ? diagnostics.processes.filter((record) => record.processMatch).length
         : null,
       rootSessionObserved: !diagnostics.rootSession?.error,
+      ...(ctx.installedMacProcessObservations
+        ? { installedMacProcessObservations: ctx.installedMacProcessObservations }
+        : {}),
       ...(diagnostics.coreDelegation
         ? {
             coreDelegation: sanitizedCoreDelegation(diagnostics.coreDelegation),
@@ -16594,6 +16663,10 @@ async function main() {
   const ctx = {
     repoRoot,
     candidateExtension: installed?.extension ?? join(repoRoot, "dist", "index.js"),
+    installedMacProcessObservations:
+      installed && scenario === "herdr-tui" && process.platform === "darwin"
+        ? { root: {}, descendants: {}, rootCompletionFirstMs: null }
+        : undefined,
     herdrStateExtension: paths.herdrStateExtension,
     ...(scenario === "chief-tree" || scenario === "supervisor-agent"
       ? {

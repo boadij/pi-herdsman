@@ -845,6 +845,11 @@ export function retainCoreObservation(
   records: readonly OpenRecord[],
   elapsedMs: number,
 ): void;
+export function retainInstalledMacObservation(
+  summary: OpenRecord,
+  records: readonly OpenRecord[] | null,
+  elapsedMs: number,
+): void;
 export function assertDescendantVisibility(
   labels: readonly unknown[],
   seen: { has(label: unknown): unknown },
