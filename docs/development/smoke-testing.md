@@ -32,7 +32,7 @@ Run the harness from an ordinary repository shell:
 
 ```sh
 npm run smoke
-npm run smoke -- core
+npm run smoke -- herdr-tui
 npm run smoke -- continuation
 npm run smoke -- chief-tree
 npm run smoke -- chief-manager --simulated
@@ -41,7 +41,7 @@ npm run smoke -- manager-recovery
 npm run smoke -- terminal-failure
 ```
 
-`npm run smoke` runs the default live `core` scenario. The runner builds the
+`npm run smoke` runs the default live `herdr-tui` scenario. The runner builds the
 current candidate, creates isolated Herdr and Pi configuration/session state,
 starts an owned named headless Herdr server, and creates an owned parent
 workspace before launching the disposable nested session. It routes commands
@@ -63,7 +63,7 @@ The harness also supports an opt-in Pi-native faux provider for these bounded
 scenarios:
 
 ```sh
-npm run smoke -- core --simulated
+npm run smoke -- herdr-tui --simulated
 npm run smoke -- continuation --simulated
 npm run smoke -- chief-tree --simulated
 npm run smoke -- chief-manager --simulated
@@ -101,15 +101,15 @@ Simulated runs do not require model credentials or inference, but retain runtime
 compatibility checks, build, isolation, Herdr setup, and cleanup. They are
 integration checks, not replacements for real-model acceptance.
 
-[`core-app --simulated`](../../scripts/core-app-smoke.md) runs ordinary Pi in a
-private native Core server on supported macOS installations. The companion
-`core-manager-tui --simulated` scenario checks interactive Manager activation,
+[`herdr-core --simulated`](../../scripts/herdr-core-smoke.md) runs ordinary Pi in a
+private native Core server with the pinned installations on macOS or Linux. The companion
+`herdr-core-supervision --simulated` scenario checks interactive Manager activation,
 exact live authority, and normal release in a fresh repository. It also checks
 Chief and Chief-started Manager skill loading and exact Agent settlement, and
 refuses project evidence outside the Manager's direct Agent evidence scope.
 Ambiguous runs retain the private lane without further authority queries or
 terminal input.
-The Core App scenario covers basic,
+The ordinary Herdr Core scenario covers basic,
 repeated, overlapping and nested delegation without App or the normal Pi
 profile. Real-model mode refuses before launch until the harness can use
 credentials without risking writes to the normal profile.
@@ -186,7 +186,7 @@ replacement as described by [ADR 0016](../adr/0016-consume-project-messages-afte
 this scenario does not establish universal exactly-once transport or tool
 side effects.
 
-The available scenarios are `core` (nested delegation and candidate-extension
+The available scenarios are `herdr-tui` (nested delegation and candidate-extension
 propagation), `continuation` (persisted Pi-session continuation across managed
 generations), `chief-tree` (current Chief/session_tree behavior),
 `chief-manager` (Chief starts and recovers a Manager and shuts down staff),
@@ -270,7 +270,7 @@ override. Live smoke uses real provider credentials and usage. Live scenarios ma
 evidence of a pass. It does not replace or reconfigure the installed
 Herdsman, copy normal Pi settings or extensions, or run as part of
 `npm run validate`. Run selected scenarios according to the change being
-verified; `npm run smoke` defaults to `core`.
+verified; `npm run smoke` defaults to `herdr-tui`.
 
 ## Peer federation acceptance
 

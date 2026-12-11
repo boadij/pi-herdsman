@@ -1,19 +1,21 @@
 import { spawn } from "node:child_process";
-import { lstat, open, realpath } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { lstat, open, realpath, writeFile } from "node:fs/promises";
+import { release, userInfo } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
-import { CORE_VERSION, coreRpc } from "../extension/herdr-core-process.ts";
+import { coreRpc } from "../extension/herdr-core-process.ts";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { coreAppParallelTask, decide } from "./smoke-faux.mjs";
+import { herdrCoreParallelTask, decide } from "./smoke-faux.mjs";
 import packageMetadata from "../package.json" with { type: "json" };
 
+const runtime = packageMetadata.piHerdsman.runtime;
+
 // Only the Core smoke fixture uses this wire adapter; Pi still runs its real provider client.
-export function coreAppCompletion({ model, messages, tools }, models) {
+export function herdrCoreCompletion({ model, messages, tools }, models) {
   if (!models.includes(model) || !Array.isArray(messages)) throw new Error("Unexpected request");
   const lastMessage = messages.at(-1);
   const lastUserText =
@@ -75,7 +77,7 @@ export function coreAppCompletion({ model, messages, tools }, models) {
   return { delta, finish: calls.length ? "tool_calls" : "stop" };
 }
 
-const CORE_APP_HANDLER_STAGES = new Set([
+const HERDR_CORE_HANDLER_STAGES = new Set([
   "request-read",
   "body-parse",
   "request-validation",
@@ -84,11 +86,11 @@ const CORE_APP_HANDLER_STAGES = new Set([
   "response-write",
 ]);
 
-export function isCoreAppHandlerStage(stage) {
-  return CORE_APP_HANDLER_STAGES.has(stage);
+export function isHerdrCoreHandlerStage(stage) {
+  return HERDR_CORE_HANDLER_STAGES.has(stage);
 }
 
-export function coreAppFailureReason(error) {
+export function herdrCoreFailureReason(error) {
   const message = typeof error?.message === "string" ? error.message : "";
   if (message.startsWith("Unexpected request") || message === "Unexpected message role")
     return "request-validation-refused";
@@ -97,7 +99,7 @@ export function coreAppFailureReason(error) {
   return "fixture-handler-error";
 }
 
-export async function startCoreAppProvider(models, fixture) {
+export async function startHerdrCoreProvider(models, fixture) {
   const token = randomUUID();
   let failure;
   const requests = new Map();
@@ -118,12 +120,12 @@ export async function startCoreAppProvider(models, fixture) {
       handlerStage = "body-parse";
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       handlerStage = "fixture-completion";
-      const { delta, finish } = fixture?.(body) ?? coreAppCompletion(body, models);
+      const { delta, finish } = fixture?.(body) ?? herdrCoreCompletion(body, models);
       requests.set(body.model, (requests.get(body.model) ?? 0) + 1);
       // shortcut: fixed dwell, use a bounded rendezvous if launches exceed this on supported hosts.
       if (
-        body.model === "core-app-agent" &&
-        JSON.stringify(body.messages.at(-1)).includes(coreAppParallelTask)
+        body.model === "herdr-core-agent" &&
+        JSON.stringify(body.messages.at(-1)).includes(herdrCoreParallelTask)
       )
         await delay(8000);
       handlerStage = "response-construction";
@@ -146,7 +148,7 @@ export async function startCoreAppProvider(models, fixture) {
       for (const chunk of responseChunks) response.write(chunk);
       response.end("data: [DONE]\n\n");
     } catch (error) {
-      const reason = coreAppFailureReason(error);
+      const reason = herdrCoreFailureReason(error);
       const stage =
         reason === "request-size-refused"
           ? "request-read"
@@ -155,7 +157,7 @@ export async function startCoreAppProvider(models, fixture) {
             : handlerStage;
       failure ??= {
         error,
-        handlerStage: isCoreAppHandlerStage(stage) ? stage : "fixture-completion",
+        handlerStage: isHerdrCoreHandlerStage(stage) ? stage : "fixture-completion",
       };
       response.writeHead(400).end();
     }
@@ -175,7 +177,7 @@ export async function startCoreAppProvider(models, fixture) {
         const refusal = new Error("Loopback provider refused the smoke request", {
           cause: failure.error,
         });
-        refusal.reason = coreAppFailureReason(failure.error);
+        refusal.reason = herdrCoreFailureReason(failure.error);
         refusal.handlerStage = failure.handlerStage;
         throw refusal;
       }
@@ -187,19 +189,88 @@ export async function startCoreAppProvider(models, fixture) {
   };
 }
 
-export async function coreAppExecutables() {
+export async function herdrCoreExecutables() {
   const uid = process.getuid?.();
-  if (process.platform !== "darwin" || !uid) throw new Error("Core smoke requires non-root macOS");
-  const home = await realpath(homedir());
-  const [core, pi] = await Promise.all(
-    [".local/share/herdr-core/current/Contents/MacOS/herdr-core", ".local/share/pi/current/pi"].map(
-      async (relative) => trustedExecutable(await realpath(join(home, relative))),
-    ),
-  );
-  const version = packageMetadata.piHerdsman.runtime.pi;
-  if (pi !== join(home, ".local/share/pi/versions", version, "pi"))
-    throw new Error(`Core smoke requires the supported Pi ${version} installation`);
-  return { core, pi, home };
+  const platform = process.platform;
+  if (!uid || !["darwin", "linux"].includes(platform))
+    throw new Error("Core smoke requires non-root macOS or Linux");
+  const home = await realpath(userInfo().homedir);
+  const { resolveTrustedCoreInstallations } = await import("../extension/core-installation.ts");
+  return {
+    ...resolveTrustedCoreInstallations({ home, uid, platform, piVersion: runtime.pi }),
+    home,
+  };
+}
+
+export function herdrCoreEndpoint(root, platform) {
+  const endpoint = join(root, "hc.sock");
+  // Leave one byte for the terminating NUL in sockaddr_un.sun_path.
+  if (Buffer.byteLength(endpoint) >= (platform === "darwin" ? 104 : 108))
+    throw new Error("Isolated Core socket path exceeds the platform limit");
+  return endpoint;
+}
+
+export async function publicSmokeSummaryDirectory(directory) {
+  if (directory === undefined) return;
+  const stat = isAbsolute(directory) && (await lstat(directory));
+  if (
+    !stat ||
+    !stat.isDirectory() ||
+    stat.uid !== process.getuid?.() ||
+    stat.mode & 0o022 ||
+    (await realpath(directory)) !== directory
+  )
+    throw new Error(
+      "Public smoke summary directory must be canonical, owned, and not writable by others",
+    );
+  return directory;
+}
+
+export async function writeHerdrCorePublicSummary(directory, { scenario, revision, pi, core }) {
+  const contracts = {
+    "herdr-core": [
+      "Exact Agent results and settlement",
+      "Basic, repeated, parallel and nested delegation verified",
+    ],
+    "herdr-core-supervision": [
+      "Exact Chief and Manager activation, delegation and release",
+      "Fresh activation, persistence, profile prompts, Coordinator Agent settlement and normal release verified",
+    ],
+  };
+  const kernel = release();
+  if (
+    !Object.hasOwn(contracts, scenario) ||
+    typeof revision !== "string" ||
+    !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(revision) ||
+    ![pi, core, kernel].every(
+      (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,127}$/.test(value),
+    )
+  )
+    throw new Error("Invalid public Core smoke provenance");
+  const [expected, observed] = contracts[scenario];
+  const summary =
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        sourceSha: revision,
+        runtime: { pi, herdrCore: core },
+        platform: { os: process.platform, arch: process.arch, kernel },
+        scenario,
+        stage: "cleanup-verified",
+        expected,
+        observed,
+        cleanup:
+          "Verified terminal exits and isolated server/socket absence; private evidence retained",
+      },
+      null,
+      2,
+    ) + "\n";
+  if (Buffer.byteLength(summary) > 4096)
+    throw new Error("Public Core smoke summary exceeds its limit");
+  await writeFile(join(await publicSmokeSummaryDirectory(directory), scenario + ".json"), summary, {
+    flag: "wx",
+    mode: 0o600,
+  });
 }
 
 async function trustedExecutable(path) {
@@ -216,8 +287,8 @@ async function trustedExecutable(path) {
   }
 }
 
-export async function startCoreAppServer(paths, core, home) {
-  const endpoint = join(paths.root, "hc.sock");
+export async function startHerdrCoreServer(paths, core, home) {
+  const endpoint = herdrCoreEndpoint(paths.root, process.platform);
   const env = {
     HOME: home,
     PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -226,8 +297,9 @@ export async function startCoreAppServer(paths, core, home) {
     XDG_CONFIG_HOME: paths.xdgConfig,
     HC_SESSION: "smoke",
     HC_SOCKET: endpoint,
-    // Core 0.1.23's parent-bound direct serve avoids any launchd job or ambient Core.
-    HC_LAUNCHD_DIRECT: String(process.pid),
+    ...(process.platform === "darwin"
+      ? { HC_LAUNCHD_DIRECT: String(process.pid) } // Direct serve avoids launchd on macOS.
+      : { XDG_RUNTIME_DIR: paths.root }),
   };
   const log = await open(join(paths.root, "core.log"), "wx", 0o600);
   try {
@@ -260,7 +332,7 @@ export async function startCoreAppServer(paths, core, home) {
   }
 }
 
-export async function coreAppRelay(helper, core, { endpoint, child }) {
+export async function herdrCoreRelay(helper, core, { endpoint, child }) {
   await trustedExecutable(helper);
   let binding;
   const relay = async (use) => {
@@ -295,8 +367,8 @@ export async function coreAppRelay(helper, core, { endpoint, child }) {
         status.core?.id !== id ||
         !/^[a-f0-9]{32}$/.test(id) ||
         hello.generation !== 1 ||
-        hello.version !== CORE_VERSION ||
-        status.version !== CORE_VERSION ||
+        hello.version !== runtime.herdrCore.version ||
+        status.version !== runtime.herdrCore.version ||
         (binding &&
           (binding.peer !== peer ||
             binding.id !== id ||
@@ -329,7 +401,7 @@ export async function coreAppRelay(helper, core, { endpoint, child }) {
   return relay;
 }
 
-export function verifyCoreAppIdentity(identity) {
+export function verifyHerdrCoreIdentity(identity) {
   if (
     typeof identity?.coreId !== "string" ||
     !/^[a-f0-9]{32}$/.test(identity.coreId) ||
@@ -343,11 +415,11 @@ export function verifyCoreAppIdentity(identity) {
   return identity;
 }
 
-export function sanitizeCoreAppPublicText(value, endpoint) {
+export function sanitizeHerdrCorePublicText(value, endpoint) {
   return String(value).replaceAll(endpoint, "<core-endpoint>");
 }
 
-export function verifyCoreAppLead(terminal, launch, target, requireForeground = true) {
+export function verifyHerdrCoreLead(terminal, launch, target, requireForeground = true) {
   if (
     typeof terminal?.address !== "string" ||
     !/^t[0-9a-z]+$/.test(terminal.address) ||

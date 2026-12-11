@@ -294,10 +294,11 @@ closed for missing or unsuccessful required jobs. Local `npm run validate`
 remains unchanged and does not replace hosted integration acceptance.
 
 Simulated acceptance uses real Pi, Herdsman, and Herdr processes without model
-credentials. It does not verify real-model decisions. CI runs `core`,
-`continuation`, `chief-tree`, `supervisor-agent`, `terminal-failure`,
-`agent-terminal-failure`, `manager-handoff`, `agent-crash-recovery`, and
-`deep-chain`.
+credentials. It does not verify real-model decisions. The Herdr TUI job runs
+`herdr-tui`, `continuation`, `chief-tree`, `supervisor-agent`, `terminal-failure`,
+`agent-terminal-failure`, `manager-handoff`, `agent-crash-recovery`, and `deep-chain`.
+The separate Herdr Core job runs `herdr-core` and `herdr-core-supervision` and
+uploads only their bounded [public success summaries](../../scripts/herdr-core-smoke.md).
 `manager-merge` is also supported but deliberately opt-in, not part of CI.
 
 `npm run validate` remains unchanged and does not run smoke. Manual/live smoke
@@ -306,7 +307,7 @@ acceptance, choose an isolated smoke scenario according to the change:
 
 ```sh
 npm run smoke
-npm run smoke -- core
+npm run smoke -- herdr-tui
 npm run smoke -- continuation
 npm run smoke -- chief-tree
 npm run smoke -- supervisor-agent
@@ -322,7 +323,7 @@ real Pi transcript; the simulated scenarios require those delivered results
 and correlated tool evidence. Without that flag, smoke remains live-model
 acceptance and uses the configured `pi-herdsman.smoke-model` or a one-run
 `--model` override.
-`npm run smoke` defaults to live `core`. The runner creates its own isolated
+`npm run smoke` defaults to live `herdr-tui`. The runner creates its own isolated
 Herdr server and workspace, so smoke can run from an ordinary repository
 shell, including one already inside Herdr. See [Smoke testing](smoke-testing.md)
 for setup, scope, and isolation. Smoke is opt-in and not part of

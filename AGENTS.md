@@ -247,7 +247,7 @@ simulated smoke scenario first when it covers the behavior. Pi, Herdsman, and
 Herdr still run for real; only model decisions are scripted:
 
 ```sh
-npm run smoke -- core --simulated
+npm run smoke -- herdr-tui --simulated
 npm run smoke -- continuation --simulated
 npm run smoke -- chief-tree --simulated
 npm run smoke -- terminal-failure --simulated

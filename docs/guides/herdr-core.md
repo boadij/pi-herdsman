@@ -139,7 +139,7 @@ Normal-profile delegation was exercised; Scout inspector and Generalist CPA
 extension registration were not verified. Do not infer registration from a
 managed startup record or from the absence of a filtered tool.
 
-See the [isolated simulated smoke](../../scripts/core-app-smoke.md) for
+See the [isolated simulated smoke](../../scripts/herdr-core-smoke.md) for
 launch-through-settlement verification without real-model inference. The
 isolated Core smoke refuses real-model mode before launch: it cannot safely
 reuse normal-profile authentication without risking changes to it.

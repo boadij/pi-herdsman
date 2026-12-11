@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import install, { decide } from "./smoke-faux.mjs";
 import {
-  coreAppCompletion,
-  coreAppFailureReason,
-  startCoreAppProvider,
-  sanitizeCoreAppPublicText,
-  verifyCoreAppIdentity,
-  verifyCoreAppLead,
-} from "./core-app-smoke.mjs";
+  herdrCoreCompletion,
+  herdrCoreEndpoint,
+  publicSmokeSummaryDirectory,
+  writeHerdrCorePublicSummary,
+  herdrCoreFailureReason,
+  startHerdrCoreProvider,
+  sanitizeHerdrCorePublicText,
+  verifyHerdrCoreIdentity,
+  verifyHerdrCoreLead,
+} from "./herdr-core-smoke.mjs";
 import {
   coreManagerScreenIndicators,
   parseCoreManagerErrorLine,
@@ -22,9 +25,62 @@ import {
   coreManagerDescriptorMatches,
 } from "./smoke.mjs";
 
+test("Core fixture enforces platform socket byte limits", () => {
+  for (const [platform, max] of [
+    ["darwin", 103],
+    ["linux", 107],
+  ]) {
+    const root = "/" + "a".repeat(max - "/hc.sock".length - 1);
+    assert.equal(Buffer.byteLength(herdrCoreEndpoint(root, platform)), max);
+    assert.throws(() => herdrCoreEndpoint(root + "é", platform), /platform limit/);
+  }
+});
+
+test(
+  "Core public evidence is bounded, exclusive, and excludes private fields",
+  {
+    skip: process.getuid === undefined,
+  },
+  async () => {
+    const directory = mkdtempSync(join(realpathSync(tmpdir()), "phs-summary-"));
+    const input = {
+      scenario: "herdr-core-supervision",
+      revision: "a".repeat(40),
+      pi: "1.9.0",
+      core: "0.1.23",
+      privatePath: "/private/test-fixture",
+      requests: ["must not publish"],
+    };
+    try {
+      assert.equal(await publicSmokeSummaryDirectory(undefined), undefined);
+      await assert.rejects(publicSmokeSummaryDirectory("relative"), /canonical/);
+      chmodSync(directory, 0o770);
+      await assert.rejects(publicSmokeSummaryDirectory(directory), /not writable by others/);
+      chmodSync(directory, 0o700);
+      await assert.rejects(
+        writeHerdrCorePublicSummary(directory, { ...input, revision: null }),
+        /provenance/,
+      );
+      await writeHerdrCorePublicSummary(directory, input);
+      const path = join(directory, input.scenario + ".json");
+      const content = readFileSync(path, "utf8");
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+      assert.ok(Buffer.byteLength(content) <= 4096);
+      assert.doesNotMatch(content, /privatePath|must not publish|test-fixture/);
+      const { sourceSha, stage } = JSON.parse(content);
+      assert.equal(sourceSha, input.revision);
+      assert.equal(stage, "cleanup-verified");
+      await assert.rejects(writeHerdrCorePublicSummary(directory, input), { code: "EEXIST" });
+      assert.equal(readFileSync(path, "utf8"), content);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
 const user = (content) => ({ role: "user", content });
-const lead = (...messages) => decide("core-app-lead", { messages });
-const agent = (...messages) => decide("core-app-agent", { messages });
+const lead = (...messages) => decide("herdr-core-lead", { messages });
+const agent = (...messages) => decide("herdr-core-agent", { messages });
 
 test("Core Manager descriptor identity matches the persisted Core binding shape", () => {
   const expected = {
@@ -99,7 +155,7 @@ test("Smoke diagnostics redact error, cause, stack, and every stalled progress s
   error.code = "SMOKE_STALLED";
   error.stack = `Error: ${secret}\n    at usefulStage (C:\\Users\\alice\\repo\\smoke.mjs:4:2)\n    at ignored (http://127.0.0.1:8123/private)`;
   error.smoke = {
-    stage: "core-app-delegate",
+    stage: "herdr-core-delegate",
     elapsedMs: 1200,
     inactiveMs: 400,
     lastProgress: { phase: "waiting-for-result", sessionId: "private-session", text: secret },
@@ -117,7 +173,7 @@ test("Smoke diagnostics redact error, cause, stack, and every stalled progress s
     "private-session",
   ])
     assert.equal(diagnostic.includes(privatePart), false, privatePart);
-  assert.match(diagnostic, /stage: core-app-delegate/u);
+  assert.match(diagnostic, /stage: herdr-core-delegate/u);
   assert.match(diagnostic, /waiting-for-result/u);
   assert.match(diagnostic, /useful-evidence/u);
   assert.match(diagnostic, /<redacted>/u);
@@ -132,24 +188,27 @@ test("Smoke diagnostics reject private-looking stage identifiers", () => {
 });
 
 test("Loopback refusal exposes a bounded reason while sanitizing its nested cause", () => {
-  assert.equal(coreAppFailureReason(new Error("Unexpected request")), "request-validation-refused");
   assert.equal(
-    coreAppFailureReason(new Error("Uncorrelated tool result: mismatch")),
+    herdrCoreFailureReason(new Error("Unexpected request")),
+    "request-validation-refused",
+  );
+  assert.equal(
+    herdrCoreFailureReason(new Error("Uncorrelated tool result: mismatch")),
     "request-correlation-refused",
   );
   assert.equal(
-    coreAppFailureReason(new Error("Provider request too large")),
+    herdrCoreFailureReason(new Error("Provider request too large")),
     "request-size-refused",
   );
-  assert.equal(coreAppFailureReason(new Error("network unavailable")), "fixture-handler-error");
+  assert.equal(herdrCoreFailureReason(new Error("network unavailable")), "fixture-handler-error");
   for (const [message, reason] of [
     ["Uncorrelated tool result: mismatch", "request-correlation-refused"],
     ["Provider request too large", "request-size-refused"],
   ]) {
     const distinguishable = new Error("Loopback provider refused the smoke request");
-    distinguishable.reason = coreAppFailureReason(new Error(message));
+    distinguishable.reason = herdrCoreFailureReason(new Error(message));
     assert.ok(
-      formatSmokeFailure(distinguishable, "core-app-provider").includes(`reason: ${reason}`),
+      formatSmokeFailure(distinguishable, "herdr-core-provider").includes(`reason: ${reason}`),
     );
   }
   const refusal = new Error("Loopback provider refused the smoke request", {
@@ -157,15 +216,15 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
       "Unexpected request in /Users/alice/private C:\\Users\\alice\\prompt.txt token abcdefghijklmnopqrstuvwxyz123456",
     ),
   });
-  refusal.reason = coreAppFailureReason(refusal.cause);
-  const diagnostic = formatSmokeFailure(refusal, "core-app-provider");
+  refusal.reason = herdrCoreFailureReason(refusal.cause);
+  const diagnostic = formatSmokeFailure(refusal, "herdr-core-provider");
   assert.match(diagnostic, /reason: request-validation-refused/u);
   assert.doesNotMatch(
     diagnostic,
     /Unexpected request|Users\\alice|private|prompt.txt|abcdefghijklmnopqrstuvwxyz/u,
   );
   const report = sanitizedFailureEvidence(
-    { scenario: "core-app", simulated: true, stage: "core-app-provider" },
+    { scenario: "herdr-core", simulated: true, stage: "herdr-core-provider" },
     { error: refusal },
     "FAIL",
     "PASS",
@@ -189,7 +248,7 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
     ],
     [oversizedContent, "request-size-refused", "request-read"],
   ]) {
-    const provider = await startCoreAppProvider(["known"]);
+    const provider = await startHerdrCoreProvider(["known"]);
     t.after(() => provider.close());
     const response = await fetch(provider.config.baseUrl + "/chat/completions", {
       method: "POST",
@@ -200,7 +259,7 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
     assert.throws(
       () => provider.verify(),
       (error) => {
-        const diagnostic = formatSmokeFailure(error, "core-app-provider");
+        const diagnostic = formatSmokeFailure(error, "herdr-core-provider");
         assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));
         assert.match(diagnostic, new RegExp(`reason: ${reason}`, "u"));
         assert.ok(diagnostic.length <= 8192);
@@ -216,13 +275,13 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
   const refusal = new Error("Loopback provider refused the smoke request", { cause: synthetic });
   refusal.reason = "fixture-handler-error";
   refusal.handlerStage = "response-write";
-  const diagnostic = formatSmokeFailure(refusal, "core-app-provider");
+  const diagnostic = formatSmokeFailure(refusal, "herdr-core-provider");
   assert.match(diagnostic, /handler stage: response-write/u);
   assert.match(diagnostic, /reason: fixture-handler-error/u);
   assert.ok(diagnostic.length <= 8192);
   assert.deepEqual(
     sanitizedFailureEvidence(
-      { scenario: "core-app", simulated: true, stage: "core-app-provider" },
+      { scenario: "herdr-core", simulated: true, stage: "herdr-core-provider" },
       { error: refusal },
       "FAIL",
       "PASS",
@@ -239,7 +298,7 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
     assert.equal(diagnostic.includes(secret), false, secret);
   refusal.handlerStage = "PRIVATE_PROMPT";
   assert.doesNotMatch(
-    formatSmokeFailure(refusal, "core-app-provider"),
+    formatSmokeFailure(refusal, "herdr-core-provider"),
     /handler stage: PRIVATE_PROMPT/u,
   );
 });
@@ -249,7 +308,7 @@ test("Smoke diagnostics redact unknown text and enforce a total output budget", 
   error.code = "SMOKE_STALLED";
   error.reason = "request-validation-refused";
   error.smoke = {
-    stage: "core-app-delegate",
+    stage: "herdr-core-delegate",
     elapsedMs: 1,
     inactiveMs: 1,
     lastProgress: {
@@ -485,28 +544,29 @@ test("Core Manager diagnostics retain only bounded indicator labels", () => {
   );
 });
 
-test("Core App is an explicit opt-in", () => {
-  assert.equal(parseSmokeArgs([]).scenario, "core");
-  assert.equal(parseSmokeArgs(["core", "--simulated"]).scenario, "core");
+test("Herdr Core is an explicit opt-in", () => {
+  assert.equal(parseSmokeArgs([]).scenario, "herdr-tui");
+  assert.equal(parseSmokeArgs(["herdr-tui", "--simulated"]).scenario, "herdr-tui");
   for (const flags of [[], ["--simulated"]]) {
-    assert.equal(parseSmokeArgs(["core-app", ...flags]).scenario, "core-app");
+    assert.equal(parseSmokeArgs(["herdr-core", ...flags]).scenario, "herdr-core");
   }
-  assert.throws(
-    () => parseSmokeArgs(["core-manager", "--simulated"]),
-    /unknown smoke scenario: core-manager/u,
+  for (const oldName of ["core", "core-app", "core-manager-tui", "core-manager"])
+    assert.throws(() => parseSmokeArgs([oldName, "--simulated"]), /unknown smoke scenario/u);
+  assert.equal(
+    parseSmokeArgs(["herdr-core-supervision", "--simulated"]).scenario,
+    "herdr-core-supervision",
   );
-  assert.equal(parseSmokeArgs(["core-manager-tui", "--simulated"]).scenario, "core-manager-tui");
 });
 
 test("Core Manager readiness turn returns exact READY without tools", () => {
-  const { delta, finish } = coreAppCompletion(
+  const { delta, finish } = herdrCoreCompletion(
     { model: "core-manager-lead", messages: [user("CORE_MANAGER_READINESS_TURN")], tools: [] },
     ["core-manager-lead"],
   );
   assert.deepEqual(delta, { role: "assistant", content: "READY" });
   assert.equal(finish, "stop");
   assert.deepEqual(
-    coreAppCompletion(
+    herdrCoreCompletion(
       {
         model: "core-manager-lead",
         messages: [
@@ -520,20 +580,20 @@ test("Core Manager readiness turn returns exact READY without tools", () => {
   );
 });
 
-test("Core App wire adapter preserves call IDs and fails closed on unknown tools", () => {
-  const model = "core-app-lead";
-  const request = { model, messages: [user("CORE_APP_SMOKE delegate")] };
-  assert.throws(() => coreAppCompletion(request, [model]), /unavailable tool/u);
+test("Herdr Core wire adapter preserves call IDs and fails closed on unknown tools", () => {
+  const model = "herdr-core-lead";
+  const request = { model, messages: [user("HERDR_CORE_SMOKE delegate")] };
+  assert.throws(() => herdrCoreCompletion(request, [model]), /unavailable tool/u);
   const tools = [{ function: { name: "delegate_agent" } }];
-  const { delta, finish } = coreAppCompletion({ ...request, tools }, [model]);
+  const { delta, finish } = herdrCoreCompletion({ ...request, tools }, [model]);
   const [call] = delta.tool_calls;
   assert.equal(finish, "tool_calls");
   assert.equal(call.function.name, "delegate_agent");
-  assert.equal(JSON.parse(call.function.arguments).label, "smoke-core-app-agent");
+  assert.equal(JSON.parse(call.function.arguments).label, "smoke-herdr-core-agent");
   request.messages.push(delta, { role: "tool", content: "accepted", tool_call_id: call.id });
-  assert.equal(coreAppCompletion(request, [model]).finish, "stop");
+  assert.equal(herdrCoreCompletion(request, [model]).finish, "stop");
   request.messages.at(-1).tool_call_id = "other";
-  assert.throws(() => coreAppCompletion(request, [model]), /Uncorrelated tool result/u);
+  assert.throws(() => herdrCoreCompletion(request, [model]), /Uncorrelated tool result/u);
 });
 
 test("Core runtime evidence requires exact hello and connected endpoint identity", () => {
@@ -543,21 +603,21 @@ test("Core runtime evidence requires exact hello and connected endpoint identity
     version: "0.1.23",
     endpoint: "/private/smoke/hc.sock",
   };
-  assert.deepEqual(verifyCoreAppIdentity(identity), identity);
+  assert.deepEqual(verifyHerdrCoreIdentity(identity), identity);
   for (const invalid of [
     { ...identity, coreId: "path-derived" },
     { ...identity, generation: undefined },
     { ...identity, version: "" },
     { ...identity, endpoint: "" },
   ])
-    assert.throws(() => verifyCoreAppIdentity(invalid), /runtime identity not proven/u);
+    assert.throws(() => verifyHerdrCoreIdentity(invalid), /runtime identity not proven/u);
   assert.equal(
-    sanitizeCoreAppPublicText("failed at " + identity.endpoint, identity.endpoint),
+    sanitizeHerdrCorePublicText("failed at " + identity.endpoint, identity.endpoint),
     "failed at <core-endpoint>",
   );
 });
 
-test("Core App lead verification refuses a changed terminal generation", () => {
+test("Herdr Core lead verification refuses a changed terminal generation", () => {
   const launch = { name: "smoke-lead", cwd: "/isolated", argv: ["/pi"] };
   const target = { address: "t1", pid: 10, created_ms: 20 };
   const terminal = {
@@ -568,13 +628,13 @@ test("Core App lead verification refuses a changed terminal generation", () => {
     state: "live",
     foreground: { pid: 10, cwd: launch.cwd },
   };
-  assert.equal(verifyCoreAppLead(terminal, launch, target), true);
+  assert.equal(verifyHerdrCoreLead(terminal, launch, target), true);
   assert.throws(
-    () => verifyCoreAppLead({ ...terminal, created_ms: 21 }, launch, target),
+    () => verifyHerdrCoreLead({ ...terminal, created_ms: 21 }, launch, target),
     /identity not proven/u,
   );
   assert.equal(
-    verifyCoreAppLead(
+    verifyHerdrCoreLead(
       { ...terminal, foreground: { ...terminal.foreground, pid: 11 } },
       launch,
       target,
@@ -583,27 +643,27 @@ test("Core App lead verification refuses a changed terminal generation", () => {
   );
 });
 
-test("Core App script delegates once, waits, and requires a correlated result", () => {
-  const start = user("CORE_APP_SMOKE delegate");
+test("Herdr Core script delegates once, waits, and requires a correlated result", () => {
+  const start = user("HERDR_CORE_SMOKE delegate");
   const delegation = lead(start);
   const call = delegation.content[0];
   assert.equal(call.name, "delegate_agent");
   assert.deepEqual(call.arguments, {
-    definition: "smoke-core-app-agent",
-    label: "smoke-core-app-agent",
-    task: "CORE_APP_SMOKE: Return exactly CORE_APP_AGENT_COMPLETED.",
+    definition: "smoke-herdr-core-agent",
+    label: "smoke-herdr-core-agent",
+    task: "HERDR_CORE_SMOKE: Return exactly HERDR_CORE_AGENT_COMPLETED.",
   });
-  assert.equal(agent(user(call.arguments.task)).content[0].text, "CORE_APP_AGENT_COMPLETED");
+  assert.equal(agent(user(call.arguments.task)).content[0].text, "HERDR_CORE_AGENT_COMPLETED");
   assert.throws(() => agent(start), /exact smoke task/u);
   const accepted = { role: "toolResult", toolName: call.name, toolCallId: call.id };
   assert.equal(lead(start, delegation, accepted).content[0].type, "text");
   const handoff = user(
-    "Agent result · agent=smoke-core-app-agent · definition=smoke-core-app-agent · status=completed\n\n" +
-      "Result ref: result:smoke-core-app-agent#1\n\nCORE_APP_AGENT_COMPLETED\n\nDelegation status: resolved.",
+    "Agent result · agent=smoke-herdr-core-agent · definition=smoke-herdr-core-agent · status=completed\n\n" +
+      "Result ref: result:smoke-herdr-core-agent#1\n\nHERDR_CORE_AGENT_COMPLETED\n\nDelegation status: resolved.",
   );
   assert.equal(
     lead(start, delegation, accepted, handoff).content[0].text,
-    "CORE_APP_LEAD_COMPLETED",
+    "HERDR_CORE_LEAD_COMPLETED",
   );
   assert.throws(
     () => lead(start, delegation, { ...accepted, toolCallId: "other" }, handoff),
@@ -633,14 +693,14 @@ test("Core App script delegates once, waits, and requires a correlated result", 
       truncated: false,
     },
   };
-  assert.throws(() => lead(start, delegation, refusal), /Core App delegation refused/u);
+  assert.throws(() => lead(start, delegation, refusal), /Herdr Core delegation refused/u);
 });
 
 test(
-  "Core App faux provider uses pinned Pi and dwells only on the leaf",
+  "Herdr Core faux provider uses pinned Pi and dwells only on the leaf",
   { timeout: 22_000 },
   async (t) => {
-    const profile = mkdtempSync(join(tmpdir(), "core-app-provider-"));
+    const profile = mkdtempSync(join(tmpdir(), "herdr-core-provider-"));
     const env = {
       PI_CODING_AGENT_DIR: profile,
       PI_HERDSMAN_CORE_PI: process.execPath,
@@ -668,7 +728,7 @@ test(
           getSessionId: () => "scratch-session",
           getSessionFile: () => join(profile, "scratch.jsonl"),
         },
-        model: { provider: "smoke-faux", id: "core-app-lead" },
+        model: { provider: "smoke-faux", id: "herdr-core-lead" },
       },
     );
     const observed = JSON.parse(
@@ -679,11 +739,11 @@ test(
     );
     assert.equal(observed.sessionId, "scratch-session");
     assert.equal(observed.sessionFile, join(profile, "scratch.jsonl"));
-    assert.equal(observed.model, "core-app-lead");
+    assert.equal(observed.model, "herdr-core-lead");
     assert.equal(observed.pid, process.pid);
-    const model = provider.getModels().find(({ id }) => id === "core-app-lead");
+    const model = provider.getModels().find(({ id }) => id === "herdr-core-lead");
     const response = await provider
-      .stream(model, { messages: [user("CORE_APP_SMOKE delegate")] })
+      .stream(model, { messages: [user("HERDR_CORE_SMOKE delegate")] })
       .result();
     assert.equal(response.content[0]?.name, "delegate_agent", response.errorMessage);
     const provenance = JSON.parse(
@@ -691,14 +751,18 @@ test(
     );
     assert.equal(provenance.piVersion, process.versions.node);
 
-    const leaf = provider.getModels().find(({ id }) => id === "core-app-agent");
+    const leaf = provider.getModels().find(({ id }) => id === "herdr-core-agent");
     const started = performance.now();
     const completion = await provider
       .stream(leaf, {
-        messages: [user("CORE_APP_SMOKE: Return exactly CORE_APP_AGENT_COMPLETED.")],
+        messages: [user("HERDR_CORE_SMOKE: Return exactly HERDR_CORE_AGENT_COMPLETED.")],
       })
       .result();
-    assert.equal(completion.content[0]?.text, "CORE_APP_AGENT_COMPLETED", completion.errorMessage);
+    assert.equal(
+      completion.content[0]?.text,
+      "HERDR_CORE_AGENT_COMPLETED",
+      completion.errorMessage,
+    );
     assert.ok(performance.now() - started >= 14_900, "leaf result must wait for App observation");
   },
 );

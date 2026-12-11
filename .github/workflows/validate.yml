@@ -296,8 +296,8 @@ jobs:
           docker run --rm -i --network none --user herdsman
           --entrypoint /bin/sh herdsman-cli-arm64 -s < docker/cli-smoke.sh
 
-  smoke:
-    name: Simulated smoke
+  smoke-herdr-tui:
+    name: Herdr TUI smoke
     needs: scope
     if: ${{ needs.scope.outputs.smoke == 'true' }}
     runs-on: ubuntu-latest
@@ -318,7 +318,8 @@ jobs:
         run: |
           expected=$(node -p "require('./package.json').devDependencies['@earendil-works/pi-coding-agent']")
           test "$(node_modules/.bin/pi --version)" = "$expected"
-      - name: Verify Herdr release checksums
+      - &verify-herdr-release
+        name: Verify Herdr release checksums
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -337,7 +338,8 @@ jobs:
                 [$release.assets[] | select(.name == ("herdr-" + $pin.key)) | .digest]
                   == ["sha256:" + $pin.value])
             ' >/dev/null
-      - name: Install verified Herdr
+      - &install-herdr
+        name: Install verified Herdr
         shell: bash
         run: |
           set -euo pipefail
@@ -357,7 +359,6 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/herdr"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Simulated runtime acceptance
-        id: acceptance
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
@@ -365,7 +366,7 @@ jobs:
           set -euo pipefail
 
           for scenario in \
-            core \
+            herdr-tui \
             continuation \
             chief-tree \
             chief-manager \
@@ -380,14 +381,6 @@ jobs:
             npm run smoke -- "$scenario" --simulated
             echo "::endgroup::"
           done
-      - name: Upload sanitized failure evidence
-        if: ${{ failure() && steps.acceptance.outcome == 'failure' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: simulated-smoke-failure
-          path: ${{ runner.temp }}/pi-herdsman-smoke-evidence-*/result.json
-          if-no-files-found: warn
-          retention-days: 3
       - name: Upload sanitized Manager delegation success evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -395,6 +388,94 @@ jobs:
           name: simulated-manager-delegation-success
           path: ${{ runner.temp }}/pi-herdsman-smoke-success-*/chief-manager.json
           if-no-files-found: ignore
+          retention-days: 3
+
+  smoke-herdr-core:
+    name: Herdr Core native smoke
+    needs: scope
+    if: ${{ needs.scope.outputs.smoke == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.scope.outputs.node_version }}
+          package-manager-cache: false
+      - run: npm ci
+      - *verify-herdr-release
+      - *install-herdr
+      - name: Install verified native Pi and Herdr Core
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          staging=$(mktemp -d "$RUNNER_TEMP/native-runtime.XXXXXX")
+          trap 'rm -rf -- "$staging"' EXIT
+          fetch_archive() {
+            local base=$1 version=$2 pin=$3 name sha
+            name=$(jq -er '.name | select(test("^[a-zA-Z0-9._-]+[.]tar[.]gz$"))' <<< "$pin")
+            sha=$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' <<< "$pin")
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
+              "$base/$version/$name" -o "$staging/$name"
+            printf '%s  %s\n' "$sha" "$staging/$name" | sha256sum -c -
+            tar -xzf "$staging/$name" -C "$staging"
+          }
+
+          pi_version=$(jq -er '.piHerdsman.runtime.pi | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' package.json)
+          core_version=$(jq -er '.piHerdsman.runtime.herdrCore.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' package.json)
+          pi_pin=$(jq -ec '.piHerdsman.runtime.piArchives["linux-x64"]' package.json)
+          core_pin=$(jq -ec '.piHerdsman.runtime.herdrCore.archives["linux-x64"]' package.json)
+
+          fetch_archive https://github.com/earendil-works/pi/releases/download "v$pi_version" "$pi_pin"
+          fetch_archive https://releases.herdr.dev/core "$core_version" "$core_pin"
+
+          pi_home="$HOME/.local/share/pi"
+          core_bin="$HOME/.local/bin/herdr-core"
+          mkdir -p "$pi_home/versions" "$(dirname "$core_bin")"
+          mv -T --no-clobber "$staging/pi" "$pi_home/versions/$pi_version"
+          test ! -e "$staging/pi"
+          test ! -L "$staging/pi"
+          ln -sT "versions/$pi_version" "$pi_home/current"
+          [[ ! -e "$core_bin" && ! -L "$core_bin" ]]
+          install -m 0755 "$staging/herdr-core" "$core_bin"
+          test "$("$pi_home/current/pi" --version)" = "$pi_version"
+          test "$("$core_bin" --version)" = "hc $core_version"
+      - name: Fetch locked Rust dependencies and test the Linux observer
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          test "$(rustc --version | cut -d ' ' -f2)" = "$RUSTUP_TOOLCHAIN"
+          manifest=extension/native/herdr-core-observer/Cargo.toml
+          cargo fetch --locked --manifest-path "$manifest"
+          cargo test --offline --locked --manifest-path "$manifest"
+      - name: Simulated native runtime acceptance
+        shell: bash
+        env:
+          PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
+        run: |
+          mkdir -m 0700 -- "$PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR"
+          for scenario in herdr-core herdr-core-supervision; do
+            echo "::group::Simulated smoke: $scenario"
+            npm run smoke -- "$scenario" --simulated
+            echo "::endgroup::"
+            summary="$PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR/$scenario.json"
+            [[ -f "$summary" && ! -L "$summary" && -O "$summary" && -s "$summary" ]]
+            test "$(stat -c '%a' "$summary")" = 600
+            test "$(stat -c '%s' "$summary")" -le 4096
+          done
+      - name: Upload sanitized native success summaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: herdr-core-smoke-success
+          path: |
+            ${{ runner.temp }}/herdr-core-public-summaries/herdr-core.json
+            ${{ runner.temp }}/herdr-core-public-summaries/herdr-core-supervision.json
+          if-no-files-found: error
           retention-days: 3
 
   peer-federation:
@@ -462,7 +543,8 @@ jobs:
         package,
         container,
         container-arm64,
-        smoke,
+        smoke-herdr-tui,
+        smoke-herdr-core,
         windows-bootstrap,
         peer-federation,
         quality,
@@ -480,8 +562,10 @@ jobs:
       CONTAINER_REQUIRED: ${{ needs.scope.outputs.container != 'none' }}
       CONTAINER_ARM64_RESULT: ${{ needs.container-arm64.result }}
       CONTAINER_ARM64_REQUIRED: ${{ needs.scope.outputs.container == 'smoke' }}
-      SMOKE_REQUIRED: ${{ needs.scope.outputs.smoke }}
-      SMOKE_RESULT: ${{ needs.smoke.result }}
+      SMOKE_TUI_REQUIRED: ${{ needs.scope.outputs.smoke }}
+      SMOKE_TUI_RESULT: ${{ needs.smoke-herdr-tui.result }}
+      SMOKE_CORE_REQUIRED: ${{ needs.scope.outputs.smoke }}
+      SMOKE_CORE_RESULT: ${{ needs.smoke-herdr-core.result }}
       BOOTSTRAP_REQUIRED: ${{ needs.scope.outputs.bootstrap }}
       WINDOWS_BOOTSTRAP_RESULT: ${{ needs.windows-bootstrap.result }}
       PEER_REQUIRED: ${{ needs.scope.outputs.peer }}
@@ -509,7 +593,8 @@ jobs:
           required_result "$PACKAGE_REQUIRED" "$PACKAGE_RESULT" "Package"
           required_result "$CONTAINER_REQUIRED" "$CONTAINER_RESULT" "Container"
           required_result "$CONTAINER_ARM64_REQUIRED" "$CONTAINER_ARM64_RESULT" "Container CLI smoke (ARM64)"
-          required_result "$SMOKE_REQUIRED" "$SMOKE_RESULT" "Simulated smoke"
+          required_result "$SMOKE_TUI_REQUIRED" "$SMOKE_TUI_RESULT" "Herdr TUI smoke"
+          required_result "$SMOKE_CORE_REQUIRED" "$SMOKE_CORE_RESULT" "Herdr Core native smoke"
           required_result "$BOOTSTRAP_REQUIRED" "$WINDOWS_BOOTSTRAP_RESULT" "Windows bootstrap"
           required_result "$PEER_REQUIRED" "$PEER_RESULT" "Peer federation"
           required_result "$QUALITY_REQUIRED" "$QUALITY_RESULT" "Static quality"

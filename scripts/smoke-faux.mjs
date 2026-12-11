@@ -106,9 +106,9 @@ export function roleSwitchingProbe(messages) {
 const MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED = "MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED";
 
 const modelIds = [
-  "core",
-  "core-app-lead",
-  "core-app-agent",
+  "herdr-tui",
+  "herdr-core-lead",
+  "herdr-core-agent",
   "continuation",
   "continuation-first",
   "active-stop",
@@ -852,46 +852,46 @@ function agentCrashRecoveryDecision(model, context) {
   throw new Error(`Unexpected recovery model: ${model}`);
 }
 
-export const coreAppCases = [
-  { prompt: "CORE_APP_SMOKE delegate", labels: ["smoke-core-app-agent"] },
-  { prompt: "CORE_APP_SMOKE repeat", labels: ["smoke-core-app-repeat"] },
+export const herdrCoreCases = [
+  { prompt: "HERDR_CORE_SMOKE delegate", labels: ["smoke-herdr-core-agent"] },
+  { prompt: "HERDR_CORE_SMOKE repeat", labels: ["smoke-herdr-core-repeat"] },
   {
-    prompt: "CORE_APP_SMOKE parallel",
-    labels: ["smoke-core-app-left", "smoke-core-app-right"],
+    prompt: "HERDR_CORE_SMOKE parallel",
+    labels: ["smoke-herdr-core-left", "smoke-herdr-core-right"],
     parallel: true,
   },
-  { prompt: "CORE_APP_SMOKE nested", labels: ["smoke-core-app-parent"], nested: true },
+  { prompt: "HERDR_CORE_SMOKE nested", labels: ["smoke-herdr-core-parent"], nested: true },
 ];
-export const coreAppLeafTask = "CORE_APP_SMOKE: Return exactly CORE_APP_AGENT_COMPLETED.";
-export const coreAppParallelTask =
-  "CORE_APP_SMOKE parallel: Return exactly CORE_APP_AGENT_COMPLETED.";
-const coreAppParentTask = "CORE_APP_SMOKE: Delegate the nested leaf and wait for its result.";
+export const herdrCoreLeafTask = "HERDR_CORE_SMOKE: Return exactly HERDR_CORE_AGENT_COMPLETED.";
+export const herdrCoreParallelTask =
+  "HERDR_CORE_SMOKE parallel: Return exactly HERDR_CORE_AGENT_COMPLETED.";
+const herdrCoreParentTask = "HERDR_CORE_SMOKE: Delegate the nested leaf and wait for its result.";
 
-function coreAppDecision(model, messages, prompt) {
-  if (model === "core-app-agent") {
+function herdrCoreDecision(model, messages, prompt) {
+  if (model === "herdr-core-agent") {
     const nestedTask =
       prompt.startsWith(
         "Task:\n" +
-          coreAppLeafTask +
+          herdrCoreLeafTask +
           "\n\nThe owner work assignment supplied as evidence is context only;",
-      ) && prompt.includes("\n" + coreAppParentTask + "\n</file>");
-    if (![coreAppLeafTask, coreAppParallelTask].includes(prompt) && !nestedTask)
-      throw new Error("Core App Agent did not receive the exact smoke task");
-    return fauxAssistantMessage("CORE_APP_AGENT_COMPLETED");
+      ) && prompt.includes("\n" + herdrCoreParentTask + "\n</file>");
+    if (![herdrCoreLeafTask, herdrCoreParallelTask].includes(prompt) && !nestedTask)
+      throw new Error("Herdr Core Agent did not receive the exact smoke task");
+    return fauxAssistantMessage("HERDR_CORE_AGENT_COMPLETED");
   }
-  const parent = model === "core-app-parent";
+  const parent = model === "herdr-core-parent";
   const start = messages.findLastIndex(
     (message) =>
       message.role === "user" &&
       (parent
-        ? text(message) === coreAppParentTask
-        : coreAppCases.some((item) => item.prompt === text(message))),
+        ? text(message) === herdrCoreParentTask
+        : herdrCoreCases.some((item) => item.prompt === text(message))),
   );
-  if (start < 0) throw new Error("Unexpected Core App Lead prompt");
+  if (start < 0) throw new Error("Unexpected Herdr Core Lead prompt");
   const turn = messages.slice(start);
   const { labels, nested, parallel } = parent
-    ? { labels: ["smoke-core-app-leaf"] }
-    : coreAppCases.find((item) => item.prompt === text(turn[0]));
+    ? { labels: ["smoke-herdr-core-leaf"] }
+    : herdrCoreCases.find((item) => item.prompt === text(turn[0]));
   let done = true;
   for (const label of labels) {
     const delegated = correlatedCall(turn, "delegate_agent", label);
@@ -899,10 +899,10 @@ function coreAppDecision(model, messages, prompt) {
       delegated?.result.details?.ok === false ||
       text(delegated?.result).startsWith("Agent delegate failed.")
     )
-      throw new Error("Core App delegation refused");
+      throw new Error("Herdr Core delegation refused");
     const handoff = deliveredAgentResult(turn, "delegate_agent", label);
-    if (handoff && (!semanticResultRef(handoff) || !/^CORE_APP_AGENT_COMPLETED$/mu.test(handoff)))
-      throw new Error("Core App Lead did not receive the expected Agent result");
+    if (handoff && (!semanticResultRef(handoff) || !/^HERDR_CORE_AGENT_COMPLETED$/mu.test(handoff)))
+      throw new Error("Herdr Core Lead did not receive the expected Agent result");
     done &&= !!handoff;
     if (delegated) continue;
     if (
@@ -917,23 +917,23 @@ function coreAppDecision(model, messages, prompt) {
           ),
       )
     )
-      throw new Error("Uncorrelated Core App delegation; refusing to retry");
+      throw new Error("Uncorrelated Herdr Core delegation; refusing to retry");
     return call("delegate_agent", {
-      definition: nested ? "smoke-core-app-parent" : "smoke-core-app-agent",
+      definition: nested ? "smoke-herdr-core-parent" : "smoke-herdr-core-agent",
       label,
-      task: nested ? coreAppParentTask : parallel ? coreAppParallelTask : coreAppLeafTask,
+      task: nested ? herdrCoreParentTask : parallel ? herdrCoreParallelTask : herdrCoreLeafTask,
     });
   }
   return done
-    ? fauxAssistantMessage(parent ? "CORE_APP_AGENT_COMPLETED" : "CORE_APP_LEAD_COMPLETED")
-    : waitForResult("Waiting for the Core App Agent result.");
+    ? fauxAssistantMessage(parent ? "HERDR_CORE_AGENT_COMPLETED" : "HERDR_CORE_LEAD_COMPLETED")
+    : waitForResult("Waiting for the Herdr Core Agent result.");
 }
 
 export function decide(model, context) {
   const messages = context.messages;
   const prompt = text(lastUser(messages));
-  if (["core-app-lead", "core-app-agent", "core-app-parent"].includes(model))
-    return coreAppDecision(model, messages, prompt);
+  if (["herdr-core-lead", "herdr-core-agent", "herdr-core-parent"].includes(model))
+    return herdrCoreDecision(model, messages, prompt);
   if (
     model === "chief-manager" &&
     typeof context.sessionId === "string" &&
@@ -1743,7 +1743,7 @@ export function decide(model, context) {
       return fauxAssistantMessage("PI_HERDSMAN_SUPERVISOR_AGENT_STARTUP");
     throw new Error(`Unexpected supervisor-agent transcript (${latest?.role ?? "empty"})`);
   }
-  if (model === "core") return coreDecision(context);
+  if (model === "herdr-tui") return coreDecision(context);
   if (isContinuationModel(model)) return continuationDecision(messages);
   if (model === "active-stop") return activeStopDecision(messages);
   if (model === "deep-chain") return deepChainDecision(context);
@@ -1920,9 +1920,10 @@ export default function install(pi) {
     if (!recordedSessions.has(currentSessionId)) {
       let piPackage;
       try {
-        if (model.id === "core-app-lead" || model.id === "core-app-agent") {
+        if (model.id === "herdr-core-lead" || model.id === "herdr-core-agent") {
           const executable = process.env.PI_HERDSMAN_CORE_PI;
-          if (!executable || !isAbsolute(executable)) throw new Error("Missing pinned Core App Pi");
+          if (!executable || !isAbsolute(executable))
+            throw new Error("Missing pinned Herdr Core Pi");
           // The clean Core launcher intentionally does not put Pi on PATH.
           piPackage = piPackageFromExecutingCli(undefined, executable);
         } else piPackage = piPackageFromExecutingCli();
@@ -1964,7 +1965,7 @@ export default function install(pi) {
         (provenance.hasManagerIdentity || provenance.hasChiefIdentity)
       )
         throw new Error("Provider request contains contradictory role identities");
-      if (model.id === "core" && !process.env.PI_HERDSMAN_AGENT_DEFINITION) {
+      if (model.id === "herdr-tui" && !process.env.PI_HERDSMAN_AGENT_DEFINITION) {
         if (!provenance.hasRoleSection || !provenance.hasLeadIdentity)
           throw new Error("Provider request omitted the Lead role contract");
         if (provenance.hasManagerIdentity || provenance.hasChiefIdentity)
@@ -2113,7 +2114,7 @@ export default function install(pi) {
         _options?.signal,
       ).then(() => answer);
     // Give the observer time to see the smoke leaf before App closes its pane on exit.
-    if (model.id === "core-app-agent") return delay(15_000, answer, { signal: _options?.signal });
+    if (model.id === "herdr-core-agent") return delay(15_000, answer, { signal: _options?.signal });
     if (model.id === "active-stop") {
       const prompt = text(lastUser(context.messages));
       if (
@@ -2171,7 +2172,7 @@ export default function install(pi) {
         sessionId,
         pid: process.pid,
         chiefManagerModel,
-        ...(ctx.model?.id === "core-app-lead" || ctx.model?.id === "core-app-agent"
+        ...(ctx.model?.id === "herdr-core-lead" || ctx.model?.id === "herdr-core-agent"
           ? { sessionFile: ctx.sessionManager.getSessionFile(), model: ctx.model.id }
           : {}),
         ...(isContinuationModel(ctx.model?.id)

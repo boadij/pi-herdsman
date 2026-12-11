@@ -9,8 +9,9 @@ type WaitObservation = {
 };
 type WaitOptions = { timeoutMs: number; stallMs: number; pollMs?: number };
 type Scenario =
-  | "core"
-  | "core-app"
+  | "herdr-tui"
+  | "herdr-core"
+  | "herdr-core-supervision"
   | "continuation"
   | "chief-tree"
   | "role-switching"
@@ -791,7 +792,7 @@ export function managerRecoveryResumeDiagnostics(
   result: { isError: unknown; details: unknown; content: unknown } | null;
 }[];
 export function initialPromptForScenario(
-  scenario: "core",
+  scenario: "herdr-tui",
   ctx: { expectedPackage?: string },
 ): string;
 export function initialPromptForScenario(
