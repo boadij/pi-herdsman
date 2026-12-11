@@ -4326,14 +4326,25 @@ test("Manager descriptor status distinguishes live, incomplete, and absent autho
       );
     }
     unlinkSync(path);
-    assert.throws(
-      () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
-      /Unable to verify Manager descriptor/,
-    );
+    assert.throws(() => readManagerDescriptorStatus(runtime, canonicalRepoKey), {
+      message: "Unable to verify Manager descriptor",
+      reason: "manager-descriptor-missing-live-lease",
+    });
   } finally {
     lease.release();
   }
   assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
+  try {
+    writeFileSync(managerDescriptorPath(canonicalRepoKey), JSON.stringify(lease.descriptor), {
+      mode: 0o600,
+    });
+    assert.throws(() => readManagerDescriptorStatus(runtime, canonicalRepoKey), {
+      message: "Unable to verify Manager descriptor",
+      reason: "manager-descriptor-present-lease-missing",
+    });
+  } finally {
+    unlinkSync(managerDescriptorPath(canonicalRepoKey));
+  }
 });
 
 test("project assignments are scoped by repository and branch, strict, and removable", () => {

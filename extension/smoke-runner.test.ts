@@ -716,6 +716,25 @@ test("manager bootstrap timeout omits raw session evidence", () => {
   assert.doesNotMatch(output, /PRIVATE/);
 });
 
+test("Core Chief descriptor failure reports only allowlisted reasons and frames", () => {
+  for (const reason of [
+    "manager-descriptor-missing-live-lease",
+    "manager-descriptor-present-lease-missing",
+    "PRIVATE-SESSION-ID",
+  ]) {
+    const error = Object.assign(
+      new Error("/private/descriptor.json", { cause: new Error("PRIVATE-CLAIM-ID") }),
+      { reason },
+    );
+    error.stack =
+      "Error: /private/descriptor.json\n    at readManagerDescriptorAtPath (/private/source.ts:1:1)";
+    const output = formatSmokeFailure(error, "core-chief-profile");
+    assert.ok(output.includes("at readManagerDescriptorAtPath"));
+    assert.ok(output.includes(reason.startsWith("manager-") ? reason : "unclassified"));
+    assert.doesNotMatch(output, /PRIVATE|\/private/);
+  }
+});
+
 test("core failure retains bounded process observation without raw errors", () => {
   const evidence = sanitizedFailureEvidence(
     { scenario: "herdr-tui" },

@@ -3402,11 +3402,14 @@ function readManagerDescriptorAtPath(
     inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
     content = readFileSync(path, "utf8");
   } catch (error) {
+    const failure = new Error("Unable to verify Manager descriptor", { cause: error });
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      let live: boolean;
       try {
         const status = readManagerLockStatus(lockPath);
         if (!status) return undefined;
-        if (onPendingPublication && status.live) {
+        live = status.live;
+        if (onPendingPublication && live) {
           onPendingPublication(status.claim);
           return undefined;
         }
@@ -3415,8 +3418,9 @@ function readManagerDescriptorAtPath(
           cause: lockError,
         });
       }
+      if (live) throw Object.assign(failure, { reason: "manager-descriptor-missing-live-lease" });
     }
-    throw new Error("Unable to verify Manager descriptor", { cause: error });
+    throw failure;
   }
   let descriptor: unknown;
   try {
@@ -3426,14 +3430,19 @@ function readManagerDescriptorAtPath(
   }
   if (!validManagerDescriptor(descriptor) || descriptor.canonicalRepoKey !== canonicalRepoKey)
     throw new Error("Unable to verify Manager descriptor");
-  let status: NonNullable<ReturnType<typeof readManagerLockStatus>>;
+  let status: ReturnType<typeof readManagerLockStatus>;
   try {
-    const observed = readManagerLockStatus(lockPath);
-    if (!observed) throw new Error("Manager supervision lease is missing");
-    status = observed;
+    status = readManagerLockStatus(lockPath);
   } catch (error) {
     throw new Error("Unable to verify Manager descriptor", { cause: error });
   }
+  if (!status)
+    throw Object.assign(
+      new Error("Unable to verify Manager descriptor", {
+        cause: new Error("Manager supervision lease is missing"),
+      }),
+      { reason: "manager-descriptor-present-lease-missing" },
+    );
   if (status.claim.pid !== descriptor.claim.pid || status.claim.id !== descriptor.claim.id) {
     if (onPendingPublication && status.live) {
       onPendingPublication(status.claim);
