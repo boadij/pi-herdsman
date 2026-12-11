@@ -15,6 +15,8 @@ assert(mode === undefined || (mode === "--native" && sha), "expected --native SH
 const unpacked = tarball && mkdtempSync(resolve(tmpdir(), "pi-herdsman-packed-audit-"));
 if (unpacked) process.on("exit", () => rmSync(unpacked, { recursive: true, force: true }));
 const contentRoot = unpacked ? resolve(unpacked, "package") : root;
+// GNU tar interprets Windows drive-letter archive paths as remote hosts.
+const archive = tarball && readFileSync(resolve(tarball));
 const packed = unpacked
   ? []
   : JSON.parse(
@@ -28,7 +30,7 @@ const packed = unpacked
       ),
     );
 const files = unpacked
-  ? execFileSync("tar", ["-tzf", resolve(tarball)], { encoding: "utf8" })
+  ? execFileSync("tar", ["-tzf", "-"], { input: archive, encoding: "utf8" })
       .trimEnd()
       .split("\n")
       .map((path) => {
@@ -42,7 +44,7 @@ const files = unpacked
   : (packed[0]?.files ?? []);
 if (unpacked) {
   assert.equal(new Set(files.map(({ path }) => path)).size, files.length, "duplicate tar entries");
-  const types = execFileSync("tar", ["-tvzf", resolve(tarball)], { encoding: "utf8" })
+  const types = execFileSync("tar", ["-tvzf", "-"], { input: archive, encoding: "utf8" })
     .trimEnd()
     .split("\n");
   assert(
@@ -56,7 +58,7 @@ if (unpacked) {
       "expected archived executable mode: " + path,
     );
   }
-  execFileSync("tar", ["-xzf", resolve(tarball), "-C", unpacked]);
+  execFileSync("tar", ["-xzf", "-", "-C", unpacked], { input: archive });
 }
 const peerBridge = readFileSync(resolve(contentRoot, "dist/peer-bridge.js"), "utf8");
 if (peerBridge.includes("@earendil-works/pi-coding-agent"))
