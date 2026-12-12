@@ -2878,9 +2878,12 @@ async function readMacStartupJson(path, limit) {
   }
 }
 
-export function macAssignment(entries, ownerId, label) {
+export function macAssignment(entries, ownerId, label, trace) {
   const { identity } = coreDelegationEdge(entries, label);
-  if (!identity || !ownerId) return;
+  if (!identity || !ownerId) {
+    trace?.add("delegation_unavailable");
+    return;
+  }
   const accepted = entries.filter(
     (entry) =>
       entry.type === "custom" &&
@@ -2888,10 +2891,14 @@ export function macAssignment(entries, ownerId, label) {
       entry.data?.owner_session_id === ownerId &&
       entry.data?.agent === label,
   );
-  if (accepted.length !== 1) return;
+  if (accepted.length !== 1) {
+    trace?.add(accepted.length ? "receipt_ambiguous" : "receipt_missing");
+    return;
+  }
   const receipt = accepted[0].data;
   if (receipt.session_id === identity.piSessionId && receipt.request_id === identity.requestId)
     return receipt;
+  trace?.add("receipt_mismatch");
 }
 
 export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
@@ -6924,9 +6931,11 @@ export async function bestEffortProcessDiagnostics(...args) {
   }
 }
 
-async function verifyCandidatePane(ctx, paneId, info) {
-  const proc = macCandidate(info?.process_info, paneId);
-  if (!ctx.macStartup || !proc) return;
+async function verifyCandidatePane(ctx, paneId, info, trace) {
+  if (!ctx.macStartup) return;
+  const proc = macCandidate(info?.process_info, paneId, trace);
+  if (!proc) return;
+  trace?.add("foreground_eligible");
   const { pid } = proc;
   const dir = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
   const witness = await readMacStartupJson(join(dir, "smoke-mac-startup-" + pid + ".json"), 8192);
@@ -6934,8 +6943,11 @@ async function verifyCandidatePane(ctx, paneId, info) {
     !witness ||
     typeof witness.piSessionFile !== "string" ||
     !isSessionDescendant(ctx.paths.piSessions, witness.piSessionFile)
-  )
+  ) {
+    trace?.add(witness ? "witness_session" : "witness_missing");
     return;
+  }
+  trace?.add("witness_present");
   const managed = ctx.scenario === "herdr-tui" && paneId !== ctx.rootPaneId;
   let receipt, state, ready;
   if (managed) {
@@ -6943,28 +6955,45 @@ async function verifyCandidatePane(ctx, paneId, info) {
     if (
       !["smoke-core-implementer", "smoke-core-next", "smoke-core-scout"].includes(label) ||
       typeof witness.mailbox !== "string"
-    )
+    ) {
+      trace?.add("witness_launch");
       return;
+    }
+    trace?.add(
+      label === "smoke-core-scout" ? "scout" : label === "smoke-core-next" ? "next" : "implementer",
+    );
     const root = await rootSessionSnapshot(ctx);
-    if (!root) return;
+    if (!root) {
+      trace?.add("root_session_missing");
+      return;
+    }
     const entries = sessionEntries(root.contents);
     const ownerId = entries.find((entry) => entry.type === "session")?.id;
     if (label === "smoke-core-scout") {
-      const parent = macAssignment(entries, ownerId, "smoke-core-implementer");
-      if (!parent || parent.session_id !== witness.ownerSessionId) return;
+      const parent = macAssignment(entries, ownerId, "smoke-core-implementer", trace);
+      if (!parent || parent.session_id !== witness.ownerSessionId) {
+        trace?.add("parent_assignment");
+        return;
+      }
       const session = await exactIsolatedSession(ctx, parent.session_id);
-      if (!session || session.path !== parent.session_path) return;
-      receipt = macAssignment(sessionEntries(session.contents), session.id, label);
-    } else receipt = macAssignment(entries, ownerId, label);
+      if (!session || session.path !== parent.session_path) {
+        trace?.add("parent_session");
+        return;
+      }
+      receipt = macAssignment(sessionEntries(session.contents), session.id, label, trace);
+    } else receipt = macAssignment(entries, ownerId, label, trace);
     if (!receipt) return;
+    trace?.add("receipt_present");
     const name = basename(witness.mailbox);
     const mailbox = join(dir, "mailboxes-v5", name);
     if (
       !/^[0-9a-f]{32}$/.test(name) ||
       mailbox !== witness.mailbox ||
       !(await lstat(mailbox)).isDirectory()
-    )
+    ) {
+      trace?.add("mailbox_invalid");
       return;
+    }
     [state, ready] = await Promise.all(
       ["state.json", "startup.json"].map((file) => readMacStartupJson(join(mailbox, file), 65536)),
     );
@@ -6974,8 +7003,14 @@ async function verifyCandidatePane(ctx, paneId, info) {
     tryNestedCommand(ctx, ["agent", "list"]),
     tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]),
   ]);
-  if (!listing.ok || !current.ok || macCandidate(current.value?.process_info, paneId)?.pid !== pid)
+  if (
+    !listing.ok ||
+    !current.ok ||
+    macCandidate(current.value?.process_info, paneId, trace)?.pid !== pid
+  ) {
+    trace?.add(!listing.ok ? "listing_unavailable" : "foreground_recheck");
     return;
+  }
   const { stdout } = await run(ctx.macStartup.helper, [String(pid), "execution"], {
     encoding: "buffer",
     env: {},
@@ -6983,7 +7018,10 @@ async function verifyCandidatePane(ctx, paneId, info) {
     killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024 + 8192,
   }).catch(() => ({}));
-  if (!stdout) return;
+  if (!stdout) {
+    trace?.add("execution_helper_failed");
+    return;
+  }
   const live = parseCoreProcessSnapshot(stdout, "execution", "darwin");
   if (
     matchesMacStartup({
@@ -6996,14 +7034,25 @@ async function verifyCandidatePane(ctx, paneId, info) {
       state,
       ready,
       receipt,
+      trace,
     })
-  )
+  ) {
+    trace?.add("startup_verified");
     proc[verifiedMacStartup] = true;
+  }
 }
 
 async function observeCandidatePane(ctx, paneId) {
+  const traces = ctx.macAcceptance;
+  if (traces && !traces.has(paneId) && traces.size < 8) traces.set(paneId, new Set());
+  const trace = traces?.get(paneId);
   const result = await tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
-  if (result.ok) await verifyCandidatePane(ctx, paneId, result.value);
+  if (result.ok)
+    await verifyCandidatePane(ctx, paneId, result.value, trace).catch((error) => {
+      trace?.add("verification_error");
+      throw error;
+    });
+  else trace?.add("process_info_unavailable");
   return result;
 }
 
@@ -7986,6 +8035,8 @@ export function retainCoreObservation(ctx, records, elapsedMs) {
 }
 
 async function runCoreSmoke(ctx) {
+  // Retain only fixed acceptance categories per descendant; never print pane keys.
+  if (ctx.macStartup) ctx.macAcceptance = new Map();
   const marker = `PI_HERDSMAN_SMOKE_OK ${ctx.expectedPackage}`;
   const observed = new Map();
   const startedAt = Date.now();
@@ -7998,12 +8049,20 @@ async function runCoreSmoke(ctx) {
       retainCoreObservation(ctx, inspection.records, elapsedMs);
       for (const item of inspection.verified) {
         const key = `${item.paneId}\0${item.pid}`;
-        if (ctx.macStartup && !observed.has(key))
+        if (ctx.macStartup && !observed.has(key)) {
+          const trace = ctx.macAcceptance.get(item.paneId);
+          trace?.add(item.processMatchSource);
+          trace?.add("verified");
           await writeFile(
             join(ctx.paths.piAgent, "pi-herdsman", "runtime", `mac-agent-${item.pid}-observed`),
             "observed\n",
             { flag: "wx", mode: 0o600 },
-          );
+          ).catch((error) => {
+            trace?.add("ack_failed");
+            throw error;
+          });
+          trace?.add("ack_published");
+        }
         observed.set(key, item);
       }
       if (inspection.verified.length) ctx.lastVerified = "agent_process_observed";
@@ -17440,6 +17499,10 @@ async function main() {
     console.error(
       `smoke ${scenario}: ${classifySmokeFailure(phase, error).replace("_", " ")}\n${formatSmokeFailure(error, ctx.stage)}`,
     );
+    if (ctx.macAcceptance)
+      console.error(
+        `macOS acceptance: ${JSON.stringify(Array.from(ctx.macAcceptance.values(), (trace) => [...trace]))}`,
+      );
     if (scenario === "manager-bootstrap") {
       try {
         ctx.managerBootstrapFailureDiagnostics = await captureManagerBootstrapFailure(ctx);

@@ -439,6 +439,8 @@ function rootAgentPrompt(messages, marker) {
   return messages.find((message) => message.role === "user" && text(message).includes(marker));
 }
 
+const waitingForScout = "Waiting for the scout's completed handoff.";
+
 function coreDecision(context) {
   const messages = context.messages;
   const latest = messages.at(-1);
@@ -516,8 +518,7 @@ function coreDecision(context) {
       }
       return call("attach_handoff", { files: [ref] });
     }
-    if (correlatedCall(messages, "delegate_agent"))
-      return waitForResult("Waiting for the scout's completed handoff.");
+    if (correlatedCall(messages, "delegate_agent")) return waitForResult(waitingForScout);
     return call("delegate_agent", {
       definition: "scout",
       label: "smoke-core-scout",
@@ -1930,7 +1931,7 @@ export async function waitForSmokeObservation(directory, filename, signal) {
 
 export async function finishMacAgentResponse(directory, answer, signal) {
   // Fast Agents can settle before the observer can join the live process to the owner's receipt.
-  if (answer.stopReason === "stop")
+  if (answer.stopReason === "stop" && text(answer) !== waitingForScout)
     await waitForSmokeObservation(directory, `mac-agent-${process.pid}-observed`, signal);
   return answer;
 }

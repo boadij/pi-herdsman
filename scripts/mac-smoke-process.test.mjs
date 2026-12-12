@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { finishMacAgentResponse } from "./smoke-faux.mjs";
+import { decide, finishMacAgentResponse } from "./smoke-faux.mjs";
 import { macCandidate, matchesMacStartup } from "./mac-smoke-process.mjs";
 import { macAssignment } from "./smoke.mjs";
 
@@ -33,17 +33,31 @@ test("nested Scout requires one accepted assignment from its own delegating sess
   const receipt = { type: "custom", customType: "pi-herdsman-agent-accepted-assignment", data };
   assert.equal(macAssignment([...entries, receipt], "implementer", label), data);
   assert.equal(macAssignment([...entries, receipt], "root", label), undefined);
-  for (const extra of [
-    [],
-    [receipt, receipt],
-    [{ ...receipt, data: { ...data, request_id: "other" } }],
-  ])
-    assert.equal(macAssignment([...entries, ...extra], "implementer", label), undefined);
+  for (const [extra, reason] of [
+    [[], "receipt_missing"],
+    [[receipt, receipt], "receipt_ambiguous"],
+    [[{ ...receipt, data: { ...data, request_id: "other" } }], "receipt_mismatch"],
+  ]) {
+    const trace = new Set();
+    assert.equal(macAssignment([...entries, ...extra], "implementer", label, trace), undefined);
+    assert.deepEqual([...trace], [reason]);
+  }
 });
 
 test("only final macOS Agent answers wait for their own live observation or abort", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mac-agent-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  const waiting = decide("herdr-tui", {
+    messages: [
+      { role: "user", content: "SMOKE_CORE_IMPLEMENTER: delegate one scout." },
+      ...["notify_owner", "delegate_agent"].flatMap((name) => [
+        { role: "assistant", content: [{ type: "toolCall", id: name, name }] },
+        { role: "toolResult", toolName: name, toolCallId: name, content: "accepted" },
+      ]),
+    ],
+  });
+  assert.equal(waiting.stopReason, "stop");
+  assert.equal(await finishMacAgentResponse(dir, waiting, AbortSignal.abort()), waiting);
   const tool = { stopReason: "toolUse" };
   assert.equal(await finishMacAgentResponse(dir, tool), tool);
   const answer = { stopReason: "stop" };
@@ -60,12 +74,25 @@ test("only final macOS Agent answers wait for their own live observation or abor
 
 test("only a unique foreground Pi without external arguments can use startup proof", () => {
   const proc = { pid: 23, name: "node" };
+  const trace = new Set();
   const candidate = (...rows) =>
-    macCandidate({ pane_id: "pane", foreground_processes: rows }, "pane");
+    macCandidate({ pane_id: "pane", foreground_processes: rows }, "pane", trace);
   assert.equal(candidate(proc), proc);
   for (const extra of [{ argv: [] }, { cmdline: "other" }, { pid: 0 }, { name: "shell" }])
     assert.equal(candidate({ ...proc, ...extra }), undefined);
   assert.equal(candidate(proc, { ...proc, pid: 24 }), undefined);
+  assert.equal(candidate({ ...proc, argv: ["private"], cmdline: "private" }), undefined);
+  assert.deepEqual(
+    [...trace],
+    [
+      "argv_only",
+      "cmdline_only",
+      "foreground_invalid_pid",
+      "foreground_missing",
+      "foreground_ambiguous",
+      "argv_and_cmdline",
+    ],
+  );
 });
 
 test("startup joins only the exact generation, launch, receipt and installed readiness", () => {
@@ -129,8 +156,25 @@ test("startup joins only the exact generation, launch, receipt and installed rea
     smokeRun: "fresh",
   };
   assert.equal(matchesMacStartup(evidence), true);
+  for (const [reason, change] of [
+    ["generation_unavailable", { witness: { ...witness, instance: "invalid" } }],
+    ["generation_mismatch", { live: { ...live, birth: "2:0" } }],
+    ["execution_unknown", { live: { kind: "unknown" } }],
+    ["execution_gone", { live: { kind: "gone" } }],
+    ["generation_only", { live: { ...live, execution: undefined } }],
+    ["executable", { node: "/private" }],
+    ["argv_title", { live: { ...live, execution: { exe: "/node", argv: ["private"] } } }],
+    ["argv_tail", { live: { ...live, execution: { exe: "/node", argv: ["pi", "private"] } } }],
+    ["agent_session", { agents: [] }],
+    ["assignment_session", { receipt: { ...receipt, session_path: "/private" } }],
+    ["readiness", { ready: { ...ready, status: "failed" } }],
+    ["installed_build", { ready: { ...ready, build: {} } }],
+  ]) {
+    const trace = new Set();
+    assert.equal(matchesMacStartup({ ...evidence, ...change, trace }), false);
+    assert.deepEqual([...trace], [reason]);
+  }
   for (const [part, field, wrong] of [
-    ["live", "birth", "2:0"],
     ["live", "uid", 502],
     ["pane", "pid", 24],
     ["pane", "paneId", "other"],
@@ -138,8 +182,6 @@ test("startup joins only the exact generation, launch, receipt and installed rea
     ["witness", "runId", "old"],
     ["witness", "piSessionId", "other"],
     ["receipt", "request_id", "other"],
-    ["receipt", "session_path", "/other"],
-    ["ready", "status", "failed"],
     ["ready", "build", { ...build, sha256: "b".repeat(64) }],
   ]) {
     assert.equal(
