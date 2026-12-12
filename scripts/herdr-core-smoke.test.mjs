@@ -35,7 +35,7 @@ import {
   coreProjectAssignmentReceipts,
   parseCoreManagerErrorLine,
   formatSmokeFailure,
-  initialCoreDeclaration,
+  initialCoreEvidence,
   sanitizedFailureEvidence,
   observeCoreManagerActivation,
   parseSmokeArgs,
@@ -572,12 +572,18 @@ test("Core declaration evidence requires the initial Lead request and its exact 
     content: "PRIVATE_PROMPT",
     toolsAdded: [{ name: "delegate_agent" }],
   };
+  const id = "PRIVATE_ID";
+  const initialCoreDeclaration = async (...args) =>
+    (await initialCoreEvidence(...args))?.declaration ?? "unknown";
   const read =
     (...messages) =>
     async () => ({
+      id,
       contents: [
-        { type: "session", cwd },
-        ...messages.map((message) => ({ type: "message", message })),
+        { type: "session", cwd, id },
+        ...messages.map((message) =>
+          message.type === "custom" ? message : { type: "message", message },
+        ),
       ]
         .map((entry) => JSON.stringify(entry))
         .join("\n"),
@@ -598,6 +604,110 @@ test("Core declaration evidence requires the initial Lead request and its exact 
     "unknown",
   );
   assert.equal(await initialCoreDeclaration(error, read(system, turn), "other"), "unknown");
+  const custom = (customType, data) => ({ type: "custom", customType, data });
+  const checkpoint = custom("pi-herdsman-lead-execution", {
+    sessionId: id,
+    mode: "flexible",
+    leadTools: [],
+  });
+  const sections = {
+    pi_herdsman_lead_execution: "PRIVATE_PROFILE",
+    agent_definitions: "PRIVATE_ROSTER",
+  };
+  const start = { ...system, timestamp: 1, sections };
+  const state = custom("pi_herdsman_state_error", { error: "PRIVATE_STATE" });
+  const assistantError = { role: "assistant", stopReason: "error" };
+  const good = await initialCoreEvidence(
+    error,
+    read(checkpoint, start, turn, assistantError, state),
+    cwd,
+  );
+  assert.deepEqual(good, {
+    declaration: "present",
+    checkpoint: "flexible",
+    profile: "present",
+    roster: "present",
+    beforeCheckpoint: [],
+    beforeUser: [],
+    afterUser: [],
+  });
+  const definition = (message) => custom("pi_herdsman_definition_error", { error: message });
+  const failed = await initialCoreEvidence(
+    error,
+    read(
+      definition("Error: Cannot resolve private repository for PRIVATE_PATH: PRIVATE_DETAIL"),
+      checkpoint,
+      definition("Error: lead definition flexible-lead not found"),
+      definition("PRIVATE_ERROR"),
+      state,
+      state,
+      custom("pi_herdsman_role_error", {}),
+      start,
+      {
+        role: "system",
+        timestamp: 2,
+        toolsRemoved: system.toolsAdded,
+        sections: { pi_herdsman_lead_execution: null, agent_definitions: null },
+      },
+      turn,
+    ),
+    cwd,
+  );
+  assert.deepEqual(failed, {
+    declaration: "absent",
+    checkpoint: "flexible",
+    profile: "absent",
+    roster: "absent",
+    beforeCheckpoint: ["definition-git"],
+    beforeUser: ["definition-git", "definition-missing", "definition-other", "state", "role"],
+    afterUser: [],
+  });
+  const report = (coreEvidence) =>
+    formatSmokeFailure(
+      { ...error, coreEvidence, handlerStage: "fixture-completion" },
+      "herdr-core-delegate",
+    );
+  assert.match(
+    report(good),
+    /Lead checkpoint: flexible\nprofile section: present\nroster section: present\nerrors before user entry: none\n  of which before checkpoint: none\nerrors after user entry: none/u,
+  );
+  assert.match(
+    report(failed),
+    /errors before user entry: definition-git,definition-missing,definition-other,role,state/u,
+  );
+  const later = await initialCoreEvidence(
+    error,
+    read(checkpoint, start, definition("PRIVATE_ERROR"), turn, state, assistantError),
+    cwd,
+  );
+  assert.deepEqual(later, { ...good, beforeUser: ["definition-other"], afterUser: ["state"] });
+  assert.match(
+    report(later),
+    /errors before user entry: definition-other\n  of which before checkpoint: none\nerrors after user entry: state/u,
+  );
+  assert.match(report(failed), /of which before checkpoint: definition-git\n/u);
+  assert.doesNotMatch(report(failed), /PRIVATE_/u);
+  const malformed = await initialCoreEvidence(
+    error,
+    read({ ...start, sections: "PRIVATE_SECTIONS" }, turn),
+    cwd,
+  );
+  assert.equal(malformed.profile, "unknown");
+  assert.equal(malformed.roster, "unknown");
+  assert.match(report(malformed), /of which before checkpoint: unknown/u);
+  const mismatched = await read(checkpoint, start, turn)();
+  assert.equal(
+    await initialCoreEvidence(error, async () => ({ ...mismatched, id: "other" }), cwd),
+    undefined,
+  );
+  for (const checkpoints of [
+    [checkpoint, checkpoint],
+    [{ ...checkpoint, data: { sessionId: "other", mode: "flexible" } }],
+  ])
+    assert.equal(
+      (await initialCoreEvidence(error, read(...checkpoints, start, turn), cwd)).checkpoint,
+      "unknown",
+    );
   assert.equal(
     await initialCoreDeclaration(
       error,
@@ -671,7 +781,15 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
         if (catalog) {
           assert.match(diagnostic, new RegExp("request catalog: " + catalog, "u"));
           assert.equal(error.cause.initialLead, true);
-          error.declaration = "PRIVATE_DECLARATION";
+          error.coreEvidence = {
+            declaration: "PRIVATE_DECLARATION",
+            checkpoint: "PRIVATE_MODE",
+            profile: "PRIVATE_PROFILE",
+            roster: "PRIVATE_ROSTER",
+            beforeCheckpoint: ["PRIVATE_ERROR"],
+            beforeUser: ["PRIVATE_ERROR"],
+            afterUser: ["PRIVATE_ERROR"],
+          };
           error.catalog = "PRIVATE_CATALOG";
           const detail = formatSmokeFailure(error, "herdr-core-delegate");
           assert.match(detail, /request catalog: unknown/u);

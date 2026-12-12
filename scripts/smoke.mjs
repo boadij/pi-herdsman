@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { getCurrentTools } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { constants, lstatSync } from "node:fs";
 import {
@@ -722,10 +722,42 @@ export function formatSmokeFailure(error, stage) {
       const catalog = ["absent", "null", "empty", "wrong"].includes(error.catalog)
         ? error.catalog
         : "unknown";
-      const declaration = ["present", "absent"].includes(error.declaration)
-        ? error.declaration
-        : "unknown";
-      detail = "\nrequest catalog: " + catalog + "\nPi delegate_agent declaration: " + declaration;
+      const evidence = error.coreEvidence;
+      const presence = (value) => (["present", "absent"].includes(value) ? value : "unknown");
+      detail =
+        "\nrequest catalog: " +
+        catalog +
+        "\nPi delegate_agent declaration: " +
+        presence(evidence?.declaration);
+      if (evidence) {
+        const checkpoint = ["flexible", "orchestrate", "absent"].includes(evidence.checkpoint)
+          ? evidence.checkpoint
+          : "unknown";
+        const categories = [
+          "definition-git",
+          "definition-missing",
+          "definition-other",
+          "role",
+          "state",
+        ];
+        const errors = (codes) =>
+          Array.isArray(codes) && codes.every((code) => categories.includes(code))
+            ? categories.filter((code) => codes.includes(code)).join(",") || "none"
+            : "unknown";
+        detail +=
+          "\nLead checkpoint: " +
+          checkpoint +
+          "\nprofile section: " +
+          presence(evidence.profile) +
+          "\nroster section: " +
+          presence(evidence.roster) +
+          "\nerrors before user entry: " +
+          errors(evidence.beforeUser) +
+          "\n  of which before checkpoint: " +
+          errors(evidence.beforeCheckpoint) +
+          "\nerrors after user entry: " +
+          errors(evidence.afterUser);
+      }
     }
     return `stage: ${safeStage}${handlerStage}\nreason: ${reason}${detail}`.slice(
       0,
@@ -3611,11 +3643,11 @@ async function coreNestedDelegationDiagnostics(ctx, rootContents) {
 }
 
 // Only the first ordinary Lead turn has a unique, history-free request here.
-export async function initialCoreDeclaration(error, readLead, cwd) {
+export async function initialCoreEvidence(error, readLead, cwd) {
   if (error.reason !== "fixture-tool-unavailable" || error.cause?.initialLead !== true)
-    return "unknown";
+    return undefined;
   try {
-    const { contents } = await readLead();
+    const { contents, id } = await readLead();
     const [header, ...entries] = contents
       .trimEnd()
       .split(/\r?\n/u)
@@ -3623,9 +3655,12 @@ export async function initialCoreDeclaration(error, readLead, cwd) {
     if (
       header.type !== "session" ||
       header.cwd !== cwd ||
+      typeof id !== "string" ||
+      !id ||
+      header.id !== id ||
       entries.some((entry) => !entry.type || entry.type === "session")
     )
-      return "unknown";
+      return undefined;
     const messages = entries
       .filter((entry) => entry.type === "message")
       .map((entry) => entry.message);
@@ -3640,7 +3675,7 @@ export async function initialCoreDeclaration(error, readLead, cwd) {
         .slice(first + 1)
         .some((message) => message.role !== "assistant" || message.stopReason !== "error")
     )
-      return "unknown";
+      return undefined;
     const systems = messages.slice(0, first);
     for (const message of systems) {
       for (const delta of [message.toolsAdded, message.toolsRemoved]) {
@@ -3648,14 +3683,78 @@ export async function initialCoreDeclaration(error, readLead, cwd) {
           delta !== undefined &&
           (!Array.isArray(delta) || delta.some((tool) => typeof tool?.name !== "string"))
         )
-          return "unknown";
+          return undefined;
       }
     }
-    return getCurrentTools(systems).some((tool) => tool.name === "delegate_agent")
-      ? "present"
-      : "absent";
+    const current = getCurrentSystemMessage(
+      systems.map((message) => ({ ...message, content: "" })),
+    );
+    const section = (value) => {
+      if (
+        !current ||
+        systems.some(
+          ({ sections }) =>
+            sections !== undefined &&
+            (!sections || typeof sections !== "object" || Array.isArray(sections)),
+        )
+      )
+        return "unknown";
+      if (value === undefined) return "absent";
+      return typeof value === "string" && value.trim() ? "present" : "unknown";
+    };
+    // Pi appends before_agent_start errors before the user entry, alongside startup errors.
+    const beforeUser = new Set();
+    const afterUser = new Set();
+    let errors = beforeUser;
+    let checkpoint = "absent";
+    let beforeCheckpoint;
+    for (const entry of entries) {
+      if (entry.type === "message" && entry.message === user) errors = afterUser;
+      if (entry.type === "message" && entry.message.role === "assistant") break;
+      if (entry.type !== "custom") continue;
+      const { customType, data } = entry;
+      if (customType === "pi-herdsman-lead-execution") {
+        const unique = errors === beforeUser && checkpoint === "absent";
+        checkpoint = "unknown";
+        beforeCheckpoint = undefined;
+        if (unique) {
+          try {
+            const { sessionLeadExecutionState } = await import("../extension/lead-runtime.ts");
+            checkpoint = sessionLeadExecutionState([entry], id)?.mode ?? "unknown";
+            if (checkpoint !== "unknown") beforeCheckpoint = [...beforeUser];
+          } catch {
+            // An invalid checkpoint must not suppress the independent Pi declaration.
+          }
+        }
+      }
+      if (customType === "pi_herdsman_role_error") errors.add("role");
+      if (customType === "pi_herdsman_state_error") errors.add("state");
+      if (customType === "pi_herdsman_definition_error") {
+        const text = typeof data?.error === "string" ? data.error : "";
+        if (
+          /^Error: (?:Cannot resolve private repository |Invalid Git common-directory result for )/u.test(
+            text,
+          )
+        )
+          errors.add("definition-git");
+        else if (/^Error: lead definition (?:flexible|orchestrator)-lead not found$/u.test(text))
+          errors.add("definition-missing");
+        else errors.add("definition-other");
+      }
+    }
+    return {
+      declaration: current?.toolsAdded?.some((tool) => tool.name === "delegate_agent")
+        ? "present"
+        : "absent",
+      checkpoint,
+      profile: section(current?.sections?.pi_herdsman_lead_execution),
+      roster: section(current?.sections?.agent_definitions),
+      beforeCheckpoint,
+      beforeUser: [...beforeUser],
+      afterUser: [...afterUser],
+    };
   } catch {
-    return "unknown";
+    return undefined;
   }
 }
 
@@ -16954,7 +17053,7 @@ export default (pi) => {
               provider.verify();
             } catch (error) {
               if (index === 0 && !provider.requests.has("herdr-core-lead"))
-                error.declaration = await initialCoreDeclaration(
+                error.coreEvidence = await initialCoreEvidence(
                   error,
                   () => exactIsolatedSession(ctx, rootId),
                   cwd,
