@@ -56,6 +56,7 @@ const {
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
+  hasAccountManagerSession,
   sameChiefDescriptor,
   sameManagerDescriptor,
   writeProjectAssignment,
@@ -142,6 +143,63 @@ import type {
 const socket = () => join(mkdtempSync(join(tmpdir(), "supervision-test-")), "sock");
 const id = () => randomUUID();
 const BUILD = { version: "0.18.0", sha256: "a".repeat(64) } as const;
+
+test("Core supervision requires exact native identity; legacy still requires and hashes its Herdr socket", () => {
+  const previous = process.env.HERDR_SOCKET_PATH;
+  delete process.env.HERDR_SOCKET_PATH;
+  try {
+    const coreIdentity = {
+      backend: "core" as const,
+      endpoint: "/verified/core/socket",
+      serverId: "a".repeat(32),
+    };
+    assert.doesNotThrow(() => supervisionRuntime(coreIdentity));
+    assert.throws(() => supervisionRuntime(), /HERDR_SOCKET_PATH is required/);
+    assert.throws(() =>
+      supervisionRuntime({ backend: "core", endpoint: "", serverId: "a".repeat(32) }),
+    );
+    assert.throws(() =>
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "unverified",
+      }),
+    );
+    assert.throws(() =>
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "a".repeat(32),
+        extra: true,
+      } as any),
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous;
+  }
+  const socket = "/verified/herdr/socket";
+  process.env.HERDR_SOCKET_PATH = socket;
+  try {
+    const legacy = supervisionRuntime();
+    assert.equal(legacy.root, supervisionRuntime(socket).root);
+    assert.equal(legacy.root, supervisionRuntime({ backend: "herdr", socket }).root);
+    assert.notEqual(
+      legacy.root,
+      supervisionRuntime({ backend: "herdr", socket: `${socket}-other` }).root,
+    );
+    assert.notEqual(
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "a".repeat(32),
+      }).root,
+      legacy.root,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous;
+  }
+});
 
 test("sender environment validation and annotation reject malformed metadata and escape controls", () => {
   const environment = {
@@ -1489,6 +1547,52 @@ test("lead coordination state is strict, private, bounded, and atomic", () => {
   );
   writeFileSync(path, JSON.stringify({ ...value, piSessionId: "other" }));
   assert.throws(() => readLeadCoordinationState(runtime, "lead"), /Unable to read/);
+});
+
+test("Core Manager readiness binds native proof to the configured session", () => {
+  const runtime = supervisionRuntime(socket());
+  const sessionId = id();
+  const value = {
+    ...state(sessionId),
+    role: "manager" as const,
+    startupAttestation: {
+      kind: "model_restore" as const,
+      assignmentId: sessionId,
+      generation: "",
+      result: "verified" as const,
+      launchId: id(),
+      launchConfiguration: "a".repeat(64),
+      coreExecution: {
+        server: {
+          endpoint: socket(),
+          id: "a".repeat(32),
+          socket: "file",
+          pid: 1,
+          birth: "birth",
+          peer: "peer",
+        },
+        process: { address: "t1", birth: "birth", created: 1, cwd: tmpdir(), pid: 2 },
+        session: { id: sessionId, path: join(tmpdir(), "session.jsonl") },
+      },
+    },
+  };
+  value.startupAttestation.generation = value.instanceId;
+  writeLeadCoordinationState(runtime, value);
+  assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  const { coreExecution } = value.startupAttestation;
+  for (const invalid of [
+    { ...value.startupAttestation, launchConfiguration: undefined },
+    {
+      ...value.startupAttestation,
+      coreExecution: { ...coreExecution, session: { ...coreExecution.session, id: id() } },
+    },
+  ]) {
+    assert.throws(
+      () => writeLeadCoordinationState(runtime, { ...value, startupAttestation: invalid }),
+      /Invalid lead coordination state/,
+    );
+    assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  }
 });
 
 test("Coordinator startup authorization is one-shot and exact; readiness matches only the claimed launch", (t) => {
@@ -3380,6 +3484,8 @@ test("Manager authority and startup serialize across local sockets; discovery st
   assert.equal(managerDescriptorPath(canonicalRepoKey), path);
   const startup = claimManagerStartupLock(canonicalRepoKey);
   const lease = claimManagerLease(identity, local);
+  assert.deepEqual(readManagerDescriptor(local, canonicalRepoKey), lease.descriptor);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(path, "utf8")), "nativeIdentity"), false);
   const otherStartup = claimManagerStartupLock(otherRepoKey);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherRepoKey }, foreign);
   const recovery = {
@@ -3411,6 +3517,103 @@ test("Manager authority and startup serialize across local sockets; discovery st
     startup.release();
   }
   assert.equal(readManagerDescriptorStatus(foreign, canonicalRepoKey), undefined);
+});
+
+test("Manager leases preserve legacy descriptors and validate Core native identity without Herdr fields", () => {
+  const runtime = supervisionRuntime(socket());
+  const canonicalRepoKey = join(tmpdir(), id());
+  const binding = {
+    server: {
+      endpoint: join(tmpdir(), "core.sock"),
+      id: "a".repeat(32),
+      socket: "1:2",
+      pid: 123,
+      birth: "server-birth",
+      peer: "123:456",
+    },
+    process: {
+      address: "t1",
+      created: 1,
+      pid: 456,
+      birth: "process-birth",
+      cwd: tmpdir(),
+    },
+    session: { id: id(), path: join(tmpdir(), "session.jsonl") },
+  };
+  const identity = {
+    build: BUILD,
+    piSessionId: binding.session.id,
+    piSessionFile: binding.session.path,
+    nativeIdentity: { backend: "core" as const, binding },
+    repoKey: canonicalRepoKey,
+    canonicalRepoKey,
+  };
+  assert.throws(
+    () =>
+      claimManagerLease(
+        {
+          ...identity,
+          nativeIdentity: {
+            backend: "core",
+            binding: { ...binding, process: { ...binding.process, pid: 0 } },
+          },
+        },
+        runtime,
+      ),
+    /Invalid Manager identity/,
+  );
+  assert.throws(
+    () => claimManagerLease({ ...identity, piSessionId: id() }, runtime),
+    /Invalid Manager identity/,
+  );
+  const argvBearingIdentity = {
+    ...identity,
+    nativeIdentity: {
+      ...identity.nativeIdentity,
+      binding: { ...binding, process: { ...binding.process, argv: ["pi"] } },
+    },
+  };
+  assert.throws(() => claimManagerLease(argvBearingIdentity, runtime), /Invalid Manager identity/);
+  const lease = claimManagerLease(identity, runtime);
+  try {
+    assert.deepEqual(lease.descriptor.nativeIdentity, { backend: "core", binding });
+    assert.equal("paneId" in lease.descriptor, false);
+    assert.equal("tabId" in lease.descriptor, false);
+    assert.equal("workspaceId" in lease.descriptor, false);
+    assert.deepEqual(readManagerDescriptor(runtime, canonicalRepoKey), lease.descriptor);
+    assert.ok(sameManagerDescriptor(lease.descriptor, { ...lease.descriptor }));
+    assert.equal(
+      sameManagerDescriptor(lease.descriptor, {
+        ...lease.descriptor,
+        nativeIdentity: {
+          ...lease.descriptor.nativeIdentity,
+          binding: { ...binding, process: { ...binding.process, pid: 999 } },
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(listManagerDescriptors(runtime), [lease.descriptor]);
+    const path = managerDescriptorPath(canonicalRepoKey);
+    const original = readFileSync(path, "utf8");
+    try {
+      const descriptor = JSON.parse(original);
+      assert.equal(Object.hasOwn(descriptor.nativeIdentity.binding.process, "argv"), false);
+      descriptor.nativeIdentity.binding.process.argv = ["pi", "synthetic private argument"];
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live, true);
+      assert.equal(hasAccountManagerSession(identity.piSessionId, identity.piSessionFile), true);
+      descriptor.nativeIdentity.binding.process.pid = 0;
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.throws(
+        () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
+        /Unable to verify Manager descriptor/,
+      );
+    } finally {
+      writeFileSync(path, original);
+    }
+  } finally {
+    lease.release();
+  }
 });
 
 test("Manager authority spans profiles and repository aliases, but discovery and recovery stay profile scoped", async (t) => {
@@ -3520,6 +3723,9 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   );
   assert.throws(() => readManagerDescriptorStatus(second, canonicalRepoKey), /another Pi profile/);
   assert.deepEqual(listManagerDescriptors(second, true), []);
+  assert.equal(hasAccountManagerSession(identity.piSessionId, "/not-the-same-path"), true);
+  assert.equal(hasAccountManagerSession(id(), identity.piSessionFile), true);
+  assert.equal(hasAccountManagerSession(id(), "/not-the-same-path"), false);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherKey }, second);
   t.after(other.release);
   const otherStartup = claimManagerStartupLock(otherKey);
@@ -4024,7 +4230,11 @@ test("Manager leases are exclusive per physical repository and fail closed on st
       claimManagerLease({ ...identity, workspaceId: "third", piSessionId: id() }, runtime),
     );
     assert.deepEqual(
-      new Set(listManagerDescriptors(runtime).map((record) => record.workspaceId)),
+      new Set(
+        listManagerDescriptors(runtime)
+          .filter((record) => "workspaceId" in record)
+          .map((record) => record.workspaceId),
+      ),
       new Set(["root", "other"]),
     );
     assert.deepEqual(readManagerDescriptor(runtime, identity.canonicalRepoKey), first.descriptor);
@@ -4042,7 +4252,9 @@ test("Manager leases are exclusive per physical repository and fail closed on st
       /generation changed/,
     );
     assert.equal(
-      listManagerDescriptors(runtime).some((record) => record.workspaceId === "root"),
+      listManagerDescriptors(runtime).some(
+        (record) => "workspaceId" in record && record.workspaceId === "root",
+      ),
       false,
     );
     assert.throws(() => listManagerDescriptors(runtime, true), /generation changed/);
@@ -4114,14 +4326,25 @@ test("Manager descriptor status distinguishes live, incomplete, and absent autho
       );
     }
     unlinkSync(path);
-    assert.throws(
-      () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
-      /Unable to verify Manager descriptor/,
-    );
+    assert.throws(() => readManagerDescriptorStatus(runtime, canonicalRepoKey), {
+      message: "Unable to verify Manager descriptor",
+      reason: "manager-descriptor-missing-live-lease",
+    });
   } finally {
     lease.release();
   }
   assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
+  try {
+    writeFileSync(managerDescriptorPath(canonicalRepoKey), JSON.stringify(lease.descriptor), {
+      mode: 0o600,
+    });
+    assert.throws(() => readManagerDescriptorStatus(runtime, canonicalRepoKey), {
+      message: "Unable to verify Manager descriptor",
+      reason: "manager-descriptor-present-lease-missing",
+    });
+  } finally {
+    unlinkSync(managerDescriptorPath(canonicalRepoKey));
+  }
 });
 
 test("project assignments are scoped by repository and branch, strict, and removable", () => {
@@ -4527,6 +4750,143 @@ test("global assignment authority finds cross-socket matches and serializes the 
     removeProjectAssignment(two, "repo-two", "racing");
   }
   assert.equal(globalProjectAssignmentSnapshot().get(assignmentId), undefined);
+});
+
+test("fresh assignment publication protects physical checkouts across runtimes", async (t) => {
+  for (const [first, second, incomplete] of [
+    ["core", "herdr", false],
+    ["herdr", "core", false],
+    ["core", "herdr", true],
+  ] as const) {
+    const name = incomplete ? "incomplete foreign inventory" : `${first} → ${second}`;
+    await t.test(name, async (t) => {
+      const directory = mkdtempSync(join(tmpdir(), "assignment-checkouts-"));
+      process.env.PI_CODING_AGENT_DIR = join(directory, "profile");
+      t.after(() => {
+        process.env.PI_CODING_AGENT_DIR = PI_AGENT_ROOT;
+        rmSync(directory, { recursive: true, force: true });
+      });
+      const endpoint = join(directory, "sock");
+      const runtimes = {
+        core: supervisionRuntime({ backend: "core", endpoint, serverId: "a".repeat(32) }),
+        herdr: supervisionRuntime({ backend: "herdr", socket: endpoint }),
+      };
+      assert.notEqual(runtimes.core.root, runtimes.herdr.root);
+      const git = (cwd: string, ...args: string[]) => {
+        const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      git(directory, "init", "--quiet");
+      git(
+        directory,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "initial",
+      );
+      const repoKey = realFs.realpathSync.native(join(directory, ".git"));
+      const assignment = (branch: string) => {
+        const checkoutPath = join(dirname(repoKey), branch);
+        git(directory, "worktree", "add", "--quiet", "-b", branch, checkoutPath);
+        return { version: 2 as const, id: id(), repoKey, branch, checkoutPath, text: "task" };
+      };
+      const incumbent = assignment("original");
+      const unrelated = assignment("independent");
+      await writeProjectAssignmentAfter(runtimes[first], undefined, incumbent);
+      const removedRepo = join(dirname(repoKey), "removed-repo");
+      mkdirSync(removedRepo);
+      git(removedRepo, "init", "--quiet");
+      const historical = {
+        ...incumbent,
+        id: id(),
+        repoKey: realFs.realpathSync.native(join(removedRepo, ".git")),
+        checkoutPath: removedRepo,
+      };
+      await writeProjectAssignmentAfter(runtimes[first], undefined, historical);
+      const historicalPath = projectAssignmentPath(
+        runtimes[first],
+        historical.repoKey,
+        historical.branch,
+      );
+      const historicalBytes = readFileSync(historicalPath);
+      rmSync(removedRepo, { recursive: true });
+
+      await writeProjectAssignmentAfter(runtimes[second], undefined, unrelated);
+      assert.deepEqual(
+        readProjectAssignment(runtimes[second], repoKey, unrelated.branch),
+        unrelated,
+      );
+      await assert.rejects(
+        writeProjectAssignmentAfter(runtimes[first], undefined, { ...incumbent, id: id() }),
+        /resume it with resume_work/,
+      );
+
+      const incumbentPath = projectAssignmentPath(runtimes[first], repoKey, incumbent.branch);
+      const unrelatedPath = projectAssignmentPath(runtimes[second], repoKey, unrelated.branch);
+      const incumbentBytes = readFileSync(incumbentPath);
+      const unrelatedBytes = readFileSync(unrelatedPath);
+      if (incomplete) {
+        const unclaimed = assignment("unclaimed");
+        symlinkSync(
+          join(directory, "missing-target"),
+          removedRepo,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        await assert.rejects(writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed), {
+          code: "ENOENT",
+        });
+        unlinkSync(removedRepo);
+        const broken = projectAssignmentPath(runtimes[first], repoKey, unclaimed.branch);
+        writeProjectAssignment(runtimes[first], { ...unclaimed, checkoutPath: undefined });
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed),
+          /Project assignment directory is unavailable/,
+        );
+        writeFileSync(broken, "{broken", "utf8");
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed),
+          /Unable to read project assignment/,
+        );
+        assert.equal(readFileSync(broken, "utf8"), "{broken");
+        assert.equal(readProjectAssignment(runtimes[second], repoKey, unclaimed.branch), undefined);
+      } else {
+        const alias = join(dirname(repoKey), "alias");
+        symlinkSync(
+          incumbent.checkoutPath,
+          alias,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        git(incumbent.checkoutPath, "branch", "-m", "renamed");
+        const repoAlias = join(dirname(repoKey), "git-alias");
+        symlinkSync(repoKey, repoAlias, process.platform === "win32" ? "junction" : "dir");
+        const challenger = {
+          ...incumbent,
+          id: id(),
+          repoKey: repoAlias,
+          branch: "renamed",
+          checkoutPath: alias,
+        };
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, challenger),
+          /Checkout is already claimed by managed assignment original/,
+        );
+        assert.equal(
+          readProjectAssignment(runtimes[second], repoAlias, challenger.branch),
+          undefined,
+        );
+      }
+      assert.deepEqual(readFileSync(incumbentPath), incumbentBytes);
+      assert.deepEqual(readFileSync(unrelatedPath), unrelatedBytes);
+      assert.deepEqual(readFileSync(historicalPath), historicalBytes);
+    });
+  }
 });
 
 test("final assignment publication serializes replacement and rejects prior invalidation", () => {
@@ -5705,33 +6065,6 @@ test("global authority wait handles release, cancellation, and timeout without r
   } finally {
     holder.release();
   }
-});
-
-test("assignment compare-and-write creates only when the target is absent", async () => {
-  const runtime = supervisionRuntime(socket());
-  const assignment = {
-    version: 2 as const,
-    id: id(),
-    repoKey: "create-only",
-    branch: "feature",
-    text: "task",
-  };
-  await writeProjectAssignmentAfter(runtime, undefined, assignment);
-  assert.deepEqual(
-    readProjectAssignment(runtime, assignment.repoKey, assignment.branch),
-    assignment,
-  );
-  await assert.rejects(
-    writeProjectAssignmentAfter(runtime, undefined, {
-      ...assignment,
-      id: id(),
-    }),
-    /resume it with resume_work/,
-  );
-  assert.deepEqual(
-    readProjectAssignment(runtime, assignment.repoKey, assignment.branch),
-    assignment,
-  );
 });
 
 test("pending retirements preserve exact generations and reject conflicting storage", () => {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -22,6 +23,21 @@ const previewWorkflow = readFileSync(resolve(".github/workflows/preview.yml"), "
   "\n",
 );
 
+test("native package preparation requires installed acceptance before publication", () => {
+  const preparation = readFileSync(resolve(".github/workflows/npm-prepare.yml"), "utf8").replaceAll(
+    "\r\n",
+    "\n",
+  );
+  for (const caller of [workflow, previewWorkflow]) {
+    assert.ok(caller.includes("uses: ./.github/workflows/npm-prepare.yml"));
+  }
+  assert.ok(previewWorkflow.includes("needs.prepare-native.result == 'success'"));
+  assert.ok(preparation.includes("package-installed:\n    needs: pack"));
+  assert.ok(preparation.includes("INTEGRITY: ${{ needs.pack.outputs.integrity }}"));
+  assert.ok(preparation.includes('test "${{ needs.package-installed.result }}" = success'));
+  assert.doesNotMatch(preparation, /continue-on-error|id-token: write/);
+});
+
 test("release publication recovers with exact identity and independent publishers", () => {
   const [resolve, npm, container, manifest] = workflow.split(/^  (?:npm|container|manifest):\n/m);
   assert.match(resolve, /group: release\n  cancel-in-progress: false\n  queue: max/);
@@ -43,11 +59,19 @@ test("release publication recovers with exact identity and independent publisher
   assert.doesNotMatch(resolve, /releases\/latest/);
   assert.doesNotMatch(workflow, /continue-on-error|setup-qemu|always\(\)/);
 
+  assert.match(
+    container,
+    /^    needs: resolve\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
+  );
+  assert.ok(
+    npm.startsWith(`    needs: [resolve, prepare-npm]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' &&
+      (needs.resolve.outputs.native == 'false' ||
+       (needs.resolve.outputs.native == 'true' && needs.prepare-npm.result == 'success'))
+`),
+  );
   for (const publisher of [npm, container]) {
-    assert.match(
-      publisher,
-      /^    needs: resolve\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
-    );
     assert.match(
       publisher,
       /ref: \$\{\{ needs\.resolve\.outputs\.sha \}\}\n +persist-credentials: false/,
@@ -194,6 +218,27 @@ test(
         run({ METADATA: conflicting }, 5, [versions, metadata]);
         run({ VERSIONS: "[]", METADATA: conflicting }, 23, published);
       }
+      const nativeBytes = "native candidate";
+      const nativeIntegrity = "sha512-" + createHash("sha512").update(nativeBytes).digest("base64");
+      mkdirSync(resolve(dir, "npm-package"));
+      writeFileSync(resolve(dir, "npm-package", name + "-" + version + ".tgz"), nativeBytes);
+      const native = {
+        NATIVE: "true",
+        PREPARED_INTEGRITY: nativeIntegrity,
+        METADATA: JSON.stringify({
+          ...record,
+          gitHead: undefined,
+          dist: { integrity: nativeIntegrity },
+        }),
+      };
+      run(native, 0, [versions, metadata, retag]);
+      run({ ...native, VERSIONS: "[]" }, 0, [
+        versions,
+        /^publish .*npm-package.* --tag latest --registry /,
+        metadata,
+        retag,
+      ]);
+      run({ ...native, VERSIONS: "[]", PREPARED_INTEGRITY: sri }, 1, [versions]);
       run({ VERSIONS: "[null]" }, 5, [versions]);
       run({ VERSIONS_STATUS: "1" }, 1, [versions]);
       run({ METADATA: JSON.stringify({ ...record, gitHead: undefined }) }, 0, [
@@ -345,7 +390,7 @@ test("PR preview publication isolates publish credentials from PR code", () => {
   assert.match(previewWorkflow, /TAG="pr-\$PR"/);
   assert.match(
     previewWorkflow,
-    /prepare:[\s\S]*outputs:\s*\n\s+sha:\s*\$\{\{\s*steps\.target\.outputs\.sha\s*\}\}\s*\n\s*steps:/,
+    /prepare:[\s\S]*outputs:\s*\n\s+sha:\s*\$\{\{\s*steps\.target\.outputs\.sha\s*\}\}\s*\n\s*native:[^\n]+\n\s*steps:/,
   );
 
   assert.match(previewWorkflow, /npm run release:check -- --tag "pr-\$PR"/);

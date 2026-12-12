@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { CoreSessionProof } from "./herdr-core.ts";
 import {
   acquireProcessLock,
   coordinatorAdmissionClaimIsCurrent,
@@ -42,7 +43,7 @@ import {
   type RequiredEvidence,
   type ResultBinding,
 } from "./storage.ts";
-import { readPiSessionHeaderId } from "./herdr.ts";
+import { readAssignmentSessionCheckout, readPiSessionHeaderId } from "./herdr.ts";
 import { isRuntimeBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import type { ExtensionActions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -193,9 +194,10 @@ export type ChiefDescriptor = {
   claim: ProcessLockClaim;
   piSessionId: string;
   piSessionFile?: string;
-  paneId: string;
+  paneId?: string;
   tabId?: string;
-  workspaceId: string;
+  workspaceId?: string;
+  nativeIdentity?: { backend: "core"; binding: CoreSessionProof };
   createdAt: number;
 };
 
@@ -603,7 +605,12 @@ export function coordinationMessageDigest(record: ChiefMessageRecord): string {
 
 /** The live Pi-history predicate shared by inbox draining and receipt tests. */
 export function coordinationMessageDelivered(
-  record: ChiefMessageRecord,
+  record:
+    | ChiefMessageRecord
+    | (Pick<
+        ChiefMessageRecord,
+        "id" | "leaseId" | "fromSessionId" | "toSessionId" | "leadSessionId" | "branch"
+      > & { kind: "project_assignment" }),
   sessionId: string,
   entries: readonly unknown[],
 ): boolean {
@@ -1570,9 +1577,37 @@ function canonicalProfileDirectory(path = resolve(nodeOnlyAgentDir())): string {
   }
 }
 
-export function supervisionRuntime(socket = socketPath()): SupervisionRuntime {
-  if (!socket) throw new Error("HERDR_SOCKET_PATH is required");
-  const runtimeHash = createHash("sha256").update(socket).digest("hex");
+export type SupervisionRuntimeIdentity =
+  | { backend: "herdr"; socket: string }
+  | { backend: "core"; endpoint: string; serverId: string };
+
+export function supervisionRuntime(
+  selected: string | SupervisionRuntimeIdentity = socketPath()!,
+): SupervisionRuntime {
+  if (
+    (typeof selected === "string" && !selected) ||
+    (typeof selected !== "string" &&
+      (!selected ||
+        (selected.backend === "core" &&
+          (Object.keys(selected).sort().join() !== "backend,endpoint,serverId" ||
+            !isAbsolute(selected.endpoint) ||
+            !/^[a-f0-9]{32}$/.test(selected.serverId))) ||
+        (selected.backend === "herdr" &&
+          (Object.keys(selected).sort().join() !== "backend,socket" || !selected.socket)) ||
+        (selected.backend !== "core" && selected.backend !== "herdr")))
+  )
+    throw new Error("A verified terminal runtime identity is required");
+  const runtimeHash =
+    typeof selected === "string"
+      ? createHash("sha256").update(selected).digest("hex")
+      : selected.backend === "herdr"
+        ? createHash("sha256").update(selected.socket).digest("hex")
+        : createHash("sha256")
+            .update("core\0")
+            .update(selected.endpoint)
+            .update("\0")
+            .update(selected.serverId)
+            .digest("hex");
   const runtimeRoot = join(herdsmanDataRoot(), "runtime");
   const root = join(runtimeRoot, "supervision-v2", runtimeHash);
   const profile = canonicalProfileDirectory();
@@ -2002,8 +2037,16 @@ export function hasCurrentCoordinatorPresence(presence: CoordinatorPresence): bo
 function validDescriptor(value: unknown): value is ChiefDescriptor {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  const keys = ["version", "leaseId", "claim", "piSessionId", "paneId", "workspaceId", "createdAt"];
-  const optional = ["tabId", "piSessionFile", "build"];
+  const core = Object.hasOwn(record, "nativeIdentity");
+  const keys = [
+    "version",
+    "leaseId",
+    "claim",
+    "piSessionId",
+    "createdAt",
+    ...(core ? ["nativeIdentity"] : ["paneId", "workspaceId"]),
+  ];
+  const optional = ["piSessionFile", "build", ...(!core ? ["tabId"] : [])];
   return (
     Object.keys(record).every((key) => keys.includes(key) || optional.includes(key)) &&
     Object.keys(record).length >= keys.length &&
@@ -2020,16 +2063,17 @@ function validDescriptor(value: unknown): value is ChiefDescriptor {
     record.piSessionId.length <= 512 &&
     (record.piSessionFile === undefined ||
       (typeof record.piSessionFile === "string" && record.piSessionFile.length > 0)) &&
-    typeof record.paneId === "string" &&
-    record.paneId.length > 0 &&
-    record.paneId.length <= 512 &&
-    (record.tabId === undefined ||
-      (typeof record.tabId === "string" &&
-        record.tabId.length > 0 &&
-        record.tabId.length <= 512)) &&
-    typeof record.workspaceId === "string" &&
-    record.workspaceId.length > 0 &&
-    record.workspaceId.length <= 512 &&
+    (core
+      ? validChiefCoreIdentity(
+          record.nativeIdentity,
+          record.piSessionId,
+          record.piSessionFile,
+          record.claim.pid,
+          true,
+        )
+      : validNativeIdentity(record.paneId) &&
+        (record.tabId === undefined || validNativeIdentity(record.tabId)) &&
+        validNativeIdentity(record.workspaceId)) &&
     typeof record.createdAt === "number" &&
     Number.isInteger(record.createdAt) &&
     record.createdAt >= 0
@@ -2101,11 +2145,34 @@ export function sameChiefDescriptor(actual: ChiefDescriptor, expected: ChiefDesc
     actual.paneId === expected.paneId &&
     actual.tabId === expected.tabId &&
     actual.workspaceId === expected.workspaceId &&
+    isDeepStrictEqual(actual.nativeIdentity, expected.nativeIdentity) &&
     actual.createdAt === expected.createdAt
   );
 }
 
-export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
+function validChiefCoreIdentity(
+  value: unknown,
+  session: unknown,
+  file: unknown,
+  pid: number,
+  readExisting = false,
+) {
+  const identity = value as ChiefDescriptor["nativeIdentity"];
+  return (
+    !!identity &&
+    Object.keys(identity).sort().join() === "backend,binding" &&
+    identity.backend === "core" &&
+    validCoreSessionProof(identity.binding, readExisting) &&
+    identity.binding.session.id === session &&
+    identity.binding.session.path === file &&
+    identity.binding.process.pid === pid
+  );
+}
+
+export function claimChiefLease(
+  identity: ChiefIdentity,
+  runtime = supervisionRuntime(),
+): ChiefLease {
   if (
     !identity ||
     !isRuntimeBuild(identity.build) ||
@@ -2114,21 +2181,25 @@ export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
     identity.piSessionId.length > 512 ||
     (identity.piSessionFile !== undefined &&
       (typeof identity.piSessionFile !== "string" || !identity.piSessionFile)) ||
-    typeof identity.paneId !== "string" ||
-    !identity.paneId ||
-    identity.paneId.length > 512 ||
-    (identity.tabId !== undefined &&
-      (typeof identity.tabId !== "string" || !identity.tabId || identity.tabId.length > 512)) ||
-    typeof identity.workspaceId !== "string" ||
-    !identity.workspaceId ||
-    identity.workspaceId.length > 512 ||
+    (identity.nativeIdentity
+      ? !validChiefCoreIdentity(
+          identity.nativeIdentity,
+          identity.piSessionId,
+          identity.piSessionFile,
+          process.pid,
+        ) ||
+        identity.paneId !== undefined ||
+        identity.tabId !== undefined ||
+        identity.workspaceId !== undefined
+      : !validNativeIdentity(identity.paneId) ||
+        !validNativeIdentity(identity.workspaceId) ||
+        (identity.tabId !== undefined && !validNativeIdentity(identity.tabId))) ||
     (identity.createdAt !== undefined &&
       (typeof identity.createdAt !== "number" ||
         !Number.isInteger(identity.createdAt) ||
         identity.createdAt < 0))
   )
     throw new Error("Invalid Chief identity");
-  const runtime = supervisionRuntime();
   mkdirSync(runtime.root, { recursive: true, mode: 0o700 });
   chmodSync(runtime.root, 0o700);
   mkdirSync(runtime.inbox, { recursive: true, mode: 0o700 });
@@ -2143,9 +2214,13 @@ export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
     claim: lease.claim,
     piSessionId: identity.piSessionId,
     ...(identity.piSessionFile !== undefined ? { piSessionFile: identity.piSessionFile } : {}),
-    paneId: identity.paneId,
-    ...(identity.tabId ? { tabId: identity.tabId } : {}),
-    workspaceId: identity.workspaceId,
+    ...(identity.nativeIdentity
+      ? { nativeIdentity: identity.nativeIdentity }
+      : {
+          paneId: identity.paneId,
+          ...(identity.tabId ? { tabId: identity.tabId } : {}),
+          workspaceId: identity.workspaceId,
+        }),
     createdAt: identity.createdAt ?? Date.now(),
   };
   try {
@@ -2175,32 +2250,61 @@ export function claimChiefLease(identity: ChiefIdentity): ChiefLease {
   };
 }
 
-export type ManagerDescriptor = {
+type ManagerDescriptorBase = {
   version: 1;
   build?: RuntimeBuild;
   leaseId: string;
   claim: ProcessLockClaim;
   piSessionId: string;
   piSessionFile?: string;
-  paneId: string;
-  tabId: string;
-  workspaceId: string;
   socketKey: string;
   profileKey: string;
   repoKey: string;
   canonicalRepoKey: string;
   createdAt: number;
 };
-export type ManagerIdentity = Pick<
-  ManagerDescriptor,
-  | "piSessionId"
-  | "piSessionFile"
-  | "paneId"
-  | "tabId"
-  | "workspaceId"
-  | "repoKey"
-  | "canonicalRepoKey"
-> & { build: RuntimeBuild; createdAt?: number };
+/** Missing nativeIdentity is the unchanged, valid Herdr descriptor format. */
+export type ManagerDescriptor =
+  | (ManagerDescriptorBase & {
+      nativeIdentity?: never;
+      paneId: string;
+      tabId: string;
+      workspaceId: string;
+    })
+  | (ManagerDescriptorBase & { nativeIdentity: { backend: "core"; binding: CoreSessionProof } });
+export type ManagerIdentity =
+  | (Pick<
+      ManagerDescriptorBase,
+      "piSessionId" | "piSessionFile" | "repoKey" | "canonicalRepoKey"
+    > & {
+      build: RuntimeBuild;
+      createdAt?: number;
+      paneId: string;
+      tabId: string;
+      workspaceId: string;
+    })
+  | (Pick<
+      ManagerDescriptorBase,
+      "piSessionId" | "piSessionFile" | "repoKey" | "canonicalRepoKey"
+    > & {
+      build: RuntimeBuild;
+      createdAt?: number;
+      nativeIdentity: { backend: "core"; binding: CoreSessionProof };
+    });
+
+export function isHerdrManagerDescriptor(
+  descriptor: ManagerDescriptor,
+): descriptor is Extract<ManagerDescriptor, { paneId: string }> {
+  return !("nativeIdentity" in descriptor);
+}
+
+export function requireHerdrManagerPlacement(
+  descriptor: ManagerDescriptor,
+): Extract<ManagerDescriptor, { paneId: string }> {
+  if (!isHerdrManagerDescriptor(descriptor))
+    throw new Error("Verified Herdr Manager placement is unavailable");
+  return descriptor;
+}
 export type ManagerLease = {
   descriptor: ManagerDescriptor;
   runtime: SupervisionRuntime;
@@ -2380,27 +2484,38 @@ export type CoordinatorStartAttempt = Readonly<
     role: "manager" | "lead" | "assigned-lead";
     canonicalRepoKey?: string;
     checkoutPath: string;
-    workspaceId: string;
-    paneId: string;
     createdAt: number;
     leadMode?: "flexible" | "orchestrate";
     definition?: string;
     recoverySessionFile?: string;
     assignmentRepoKey?: string;
     branch?: string;
-    tabId: string;
     admission: ProcessLockClaim;
     launchId: string;
     sessionFile: string;
-    terminalId: string;
   } & (
-    | { phase: "pending" }
-    | { phase: "claimed" }
+    | { core?: never; workspaceId: string; paneId: string; tabId: string; terminalId: string }
     | {
-        phase: "failed";
-        failure: CoordinatorStartupFailure;
+        core: {
+          owner: CoreSessionProof;
+          leaseId: string;
+          execution?: CoreSessionProof;
+          ordinaryRestore?: CoreSessionProof;
+        };
+        workspaceId?: never;
+        paneId?: never;
+        tabId?: never;
+        terminalId?: never;
       }
-  )
+  ) &
+    (
+      | { phase: "pending" }
+      | { phase: "claimed" }
+      | {
+          phase: "failed";
+          failure: CoordinatorStartupFailure;
+        }
+    )
 >;
 
 /** Version 1 startup evidence cannot authorize a launch. */
@@ -2807,14 +2922,30 @@ function validHistoricalCoordinatorStartIntent(
 
 function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStartAttempt {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const { version, launchId, sessionFile, terminalId, phase, failure, ...identity } =
+  const { version, launchId, sessionFile, terminalId, core, phase, failure, ...identity } =
     value as Record<string, unknown>;
   return (
     version === 2 &&
     validLaunchId(launchId) &&
     launchId !== identity.sessionId &&
     validCanonicalRepoKey(sessionFile) &&
-    validNativeIdentity(terminalId) &&
+    (core === undefined
+      ? validNativeIdentity(terminalId) &&
+        validNativeIdentity(identity.workspaceId) &&
+        validNativeIdentity(identity.paneId) &&
+        validNativeIdentity(identity.tabId)
+      : terminalId === undefined &&
+        identity.workspaceId === undefined &&
+        identity.paneId === undefined &&
+        identity.tabId === undefined &&
+        (identity.role === "lead"
+          ? (core as { ordinaryRestore?: unknown }).ordinaryRestore !== undefined &&
+            identity.definition === undefined &&
+            identity.leadMode === undefined
+          : (core as { ordinaryRestore?: unknown }).ordinaryRestore === undefined &&
+            isDefinitionName(identity.definition)) &&
+        identity.recoverySessionFile === undefined &&
+        validCoreCoordinatorIdentity(core, phase, identity, sessionFile)) &&
     ((phase === "failed" && validCoordinatorStartupFailure(failure)) ||
       ((phase === "pending" || phase === "claimed") && !Object.hasOwn(value, "failure"))) &&
     Object.keys(identity).every((key) =>
@@ -2845,9 +2976,6 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
     (identity.role === "assigned-lead" ||
       (identity.assignmentRepoKey === undefined && identity.branch === undefined)) &&
     validCanonicalRepoKey(identity.checkoutPath) &&
-    validNativeIdentity(identity.workspaceId) &&
-    validNativeIdentity(identity.paneId) &&
-    validNativeIdentity(identity.tabId) &&
     (identity.leadMode === undefined ||
       identity.leadMode === "flexible" ||
       identity.leadMode === "orchestrate") &&
@@ -2858,6 +2986,45 @@ function validCoordinatorStartAttempt(value: unknown): value is CoordinatorStart
     isProcessLockClaim(identity.admission) &&
     (identity.recoverySessionFile === undefined ||
       (identity.role === "manager" && identity.recoverySessionFile === sessionFile))
+  );
+}
+
+function validCoreCoordinatorIdentity(
+  value: unknown,
+  phase: unknown,
+  identity: Record<string, unknown>,
+  sessionFile: unknown,
+): boolean {
+  if (!value || typeof value !== "object") return false;
+  const { owner, leaseId, execution, ordinaryRestore } = value as Record<string, unknown>;
+  return (
+    Object.keys(value).every((key) =>
+      ["owner", "leaseId", "execution", "ordinaryRestore"].includes(key),
+    ) &&
+    validCoreSessionProof(owner) &&
+    validNativeIdentity(leaseId) &&
+    (ordinaryRestore === undefined ||
+      (validCoreSessionProof(ordinaryRestore) &&
+        isDeepStrictEqual(ordinaryRestore.server, owner.server) &&
+        ordinaryRestore.session.id === identity.sessionId &&
+        ordinaryRestore.session.path === sessionFile &&
+        ordinaryRestore.process.cwd === identity.checkoutPath &&
+        ordinaryRestore.process.address !== owner.process.address)) &&
+    owner.session.id !== identity.sessionId &&
+    owner.session.path !== sessionFile &&
+    isProcessLockClaim(identity.admission) &&
+    owner.process.pid === identity.admission.pid &&
+    (ordinaryRestore === undefined || leaseId === identity.admission.id) &&
+    (execution === undefined
+      ? phase !== "claimed"
+      : phase !== "pending" &&
+        validCoreSessionProof(execution) &&
+        isDeepStrictEqual(execution.server, owner.server) &&
+        execution.session.id === identity.sessionId &&
+        execution.session.path === sessionFile &&
+        execution.process.cwd === identity.checkoutPath &&
+        execution.process.address !== owner.process.address &&
+        (!ordinaryRestore || execution.process.address !== ordinaryRestore.process.address))
   );
 }
 
@@ -2953,7 +3120,16 @@ function coordinatorStartAttemptIsFresh(attempt: CoordinatorStartAttempt): boole
 
 function coordinatorStartAdmissionIsCurrent(attempt: CoordinatorStartAttempt): boolean {
   try {
-    return coordinatorAdmissionClaimIsCurrent(attempt.admission);
+    const server = attempt.core?.owner.server;
+    return coordinatorAdmissionClaimIsCurrent(
+      attempt.admission,
+      undefined,
+      server && {
+        backend: "core",
+        endpoint: server.endpoint,
+        serverId: server.id,
+      },
+    );
   } catch (error) {
     if (
       error instanceof Error &&
@@ -2999,6 +3175,7 @@ export function writeCoordinatorStartAttempt(
 export function claimCoordinatorStartAttempt(
   runtime: SupervisionRuntime,
   expected: PendingCoordinatorStartAttempt,
+  execution?: CoreSessionProof,
 ): ClaimedCoordinatorStartAttempt {
   const path = coordinatorStartAttemptPath(runtime, expected.sessionId);
   return withManagerLifecycleLock(path, () => {
@@ -3008,7 +3185,12 @@ export function claimCoordinatorStartAttempt(
     // Observe (do not acquire) the launcher-held admission lock.
     if (!coordinatorStartAttemptIsFresh(current) || !coordinatorStartAdmissionIsCurrent(current))
       throw new Error("Coordinator startup attempt no longer has current admission");
-    const claimed = { ...current, phase: "claimed" as const };
+    const claimed =
+      current.core && execution
+        ? { ...current, core: { ...current.core, execution }, phase: "claimed" as const }
+        : { ...current, phase: "claimed" as const };
+    if ((!current.core && execution) || !validCoordinatorStartAttempt(claimed))
+      throw new Error("Coordinator startup claim lacks matching native execution evidence");
     publishManagerLifecycleRecord(path, claimed);
     return claimed;
   });
@@ -3056,23 +3238,82 @@ export function settleCoordinatorStartAttempt(
   return settleCoordinatorStartupRecord(runtime, expected);
 }
 
+// Existing argv-bearing records can still reserve authority; only the narrow proof may be written.
+export const ORDINARY_CORE_EXECUTION_ENTRY = "pi-herdsman-ordinary-core-execution";
+
+export function readOrdinaryCoreExecution(
+  entries: readonly unknown[],
+  sessionId: string,
+): CoreSessionProof | undefined {
+  let proof: CoreSessionProof | undefined;
+  for (const candidate of entries as readonly any[]) {
+    if (candidate?.type !== "custom" || candidate.customType !== ORDINARY_CORE_EXECUTION_ENTRY)
+      continue;
+    if (!validCoreSessionProof(candidate.data) || candidate.data.session.id !== sessionId)
+      throw new Error("Invalid saved ordinary Core execution proof");
+    proof = candidate.data;
+  }
+  return proof;
+}
+
+function validCoreSessionProof(value: unknown, readExisting = false): value is CoreSessionProof {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const binding = value as Record<string, unknown>;
+  if (Object.keys(binding).sort().join() !== "process,server,session") return false;
+  const server = binding.server as Record<string, unknown> | null;
+  const process = binding.process as Record<string, unknown> | null;
+  const session = binding.session as Record<string, unknown> | null;
+  return (
+    !!server &&
+    !!process &&
+    !!session &&
+    Object.keys(server).sort().join() === "birth,endpoint,id,peer,pid,socket" &&
+    typeof server.endpoint === "string" &&
+    isAbsolute(server.endpoint) &&
+    typeof server.id === "string" &&
+    /^[a-f0-9]{32}$/.test(server.id) &&
+    validNativeIdentity(server.socket) &&
+    Number.isSafeInteger(server.pid) &&
+    (server.pid as number) > 0 &&
+    validNativeIdentity(server.birth) &&
+    validNativeIdentity(server.peer) &&
+    (Object.keys(process).sort().join() === "address,birth,created,cwd,pid" ||
+      (readExisting &&
+        Object.keys(process).sort().join() === "address,argv,birth,created,cwd,pid" &&
+        Array.isArray(process.argv) &&
+        process.argv.every((arg) => typeof arg === "string"))) &&
+    validNativeIdentity(process.address) &&
+    Number.isSafeInteger(process.created) &&
+    (process.created as number) >= 0 &&
+    Number.isSafeInteger(process.pid) &&
+    (process.pid as number) > 0 &&
+    validNativeIdentity(process.birth) &&
+    typeof process.cwd === "string" &&
+    isAbsolute(process.cwd) &&
+    Object.keys(session).sort().join() === "id,path" &&
+    validSession(session.id) &&
+    typeof session.path === "string" &&
+    isAbsolute(session.path)
+  );
+}
+
 function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  const keys = [
+  const common = [
     "version",
     "leaseId",
     "claim",
     "piSessionId",
-    "paneId",
-    "tabId",
-    "workspaceId",
     "repoKey",
     "canonicalRepoKey",
     "socketKey",
     "profileKey",
     "createdAt",
   ];
+  const legacy = ["paneId", "tabId", "workspaceId"];
+  const core = Object.hasOwn(r, "nativeIdentity");
+  const keys = [...common, ...(core ? ["nativeIdentity"] : legacy)];
   return (
     Object.keys(r).every(
       (key) => keys.includes(key) || key === "piSessionFile" || key === "build",
@@ -3085,9 +3326,18 @@ function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
     validSession(r.piSessionId) &&
     (r.piSessionFile === undefined ||
       (typeof r.piSessionFile === "string" && r.piSessionFile.length > 0)) &&
-    validNativeIdentity(r.paneId) &&
-    validNativeIdentity(r.tabId) &&
-    validNativeIdentity(r.workspaceId) &&
+    (core
+      ? !!r.nativeIdentity &&
+        typeof r.nativeIdentity === "object" &&
+        !Array.isArray(r.nativeIdentity) &&
+        Object.keys(r.nativeIdentity).sort().join() === "backend,binding" &&
+        (r.nativeIdentity as Record<string, unknown>).backend === "core" &&
+        validCoreSessionProof((r.nativeIdentity as Record<string, unknown>).binding, true) &&
+        (r.nativeIdentity as { binding: CoreSessionProof }).binding.session.id === r.piSessionId &&
+        (r.nativeIdentity as { binding: CoreSessionProof }).binding.session.path === r.piSessionFile
+      : validNativeIdentity(r.paneId) &&
+        validNativeIdentity(r.tabId) &&
+        validNativeIdentity(r.workspaceId)) &&
     validNativeIdentity(r.repoKey) &&
     validCanonicalRepoKey(r.canonicalRepoKey) &&
     validNativeIdentity(r.socketKey) &&
@@ -3110,9 +3360,13 @@ export function sameManagerDescriptor(
     actual.claim.id === expected.claim.id &&
     actual.piSessionId === expected.piSessionId &&
     actual.piSessionFile === expected.piSessionFile &&
-    actual.paneId === expected.paneId &&
-    actual.tabId === expected.tabId &&
-    actual.workspaceId === expected.workspaceId &&
+    ("nativeIdentity" in actual
+      ? "nativeIdentity" in expected &&
+        isDeepStrictEqual(actual.nativeIdentity, expected.nativeIdentity)
+      : !("nativeIdentity" in expected) &&
+        actual.paneId === expected.paneId &&
+        actual.tabId === expected.tabId &&
+        actual.workspaceId === expected.workspaceId) &&
     actual.socketKey === expected.socketKey &&
     actual.profileKey === expected.profileKey &&
     actual.repoKey === expected.repoKey &&
@@ -3148,11 +3402,14 @@ function readManagerDescriptorAtPath(
     inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
     content = readFileSync(path, "utf8");
   } catch (error) {
+    const failure = new Error("Unable to verify Manager descriptor", { cause: error });
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      let live: boolean;
       try {
         const status = readManagerLockStatus(lockPath);
         if (!status) return undefined;
-        if (onPendingPublication && status.live) {
+        live = status.live;
+        if (onPendingPublication && live) {
           onPendingPublication(status.claim);
           return undefined;
         }
@@ -3161,8 +3418,9 @@ function readManagerDescriptorAtPath(
           cause: lockError,
         });
       }
+      if (live) throw Object.assign(failure, { reason: "manager-descriptor-missing-live-lease" });
     }
-    throw new Error("Unable to verify Manager descriptor", { cause: error });
+    throw failure;
   }
   let descriptor: unknown;
   try {
@@ -3172,14 +3430,19 @@ function readManagerDescriptorAtPath(
   }
   if (!validManagerDescriptor(descriptor) || descriptor.canonicalRepoKey !== canonicalRepoKey)
     throw new Error("Unable to verify Manager descriptor");
-  let status: NonNullable<ReturnType<typeof readManagerLockStatus>>;
+  let status: ReturnType<typeof readManagerLockStatus>;
   try {
-    const observed = readManagerLockStatus(lockPath);
-    if (!observed) throw new Error("Manager supervision lease is missing");
-    status = observed;
+    status = readManagerLockStatus(lockPath);
   } catch (error) {
     throw new Error("Unable to verify Manager descriptor", { cause: error });
   }
+  if (!status)
+    throw Object.assign(
+      new Error("Unable to verify Manager descriptor", {
+        cause: new Error("Manager supervision lease is missing"),
+      }),
+      { reason: "manager-descriptor-present-lease-missing" },
+    );
   if (status.claim.pid !== descriptor.claim.pid || status.claim.id !== descriptor.claim.id) {
     if (onPendingPublication && status.live) {
       onPendingPublication(status.claim);
@@ -3225,6 +3488,27 @@ function managerDescriptorEntries(directory: string): string[] {
   }
 }
 
+function readAccountManagerDescriptor(directory: string, entry: string): ManagerDescriptor {
+  const path = join(directory, entry);
+  inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
+  const candidate: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (
+    !validManagerDescriptor(candidate) ||
+    managerIdentityPath(directory, candidate.canonicalRepoKey) !== path
+  )
+    throw new Error("Invalid Manager descriptor");
+  return candidate;
+}
+
+// A descriptor can exclude an ordinary session, never confer Manager authority here.
+export function hasAccountManagerSession(id: string, path: string): boolean {
+  const directory = managerAuthorityDirectory();
+  return managerDescriptorEntries(directory).some((entry) => {
+    const descriptor = readAccountManagerDescriptor(directory, entry);
+    return descriptor.piSessionId === id || descriptor.piSessionFile === path;
+  });
+}
+
 export function listManagerDescriptors(
   runtime = supervisionRuntime(),
   strict = false,
@@ -3233,13 +3517,7 @@ export function listManagerDescriptors(
   return managerDescriptorEntries(directory).flatMap((entry) => {
     try {
       const path = join(directory, entry);
-      inspectManagerAuthorityRecord(path, CHIEF_DESCRIPTOR_MAX_BYTES, false);
-      const candidate: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (
-        !validManagerDescriptor(candidate) ||
-        managerIdentityPath(directory, candidate.canonicalRepoKey) !== path
-      )
-        throw new Error("Invalid Manager descriptor");
+      const candidate = readAccountManagerDescriptor(directory, entry);
       if (
         candidate.profileKey !== runtime.managerProfileKey ||
         candidate.socketKey !== basename(runtime.root)
@@ -3264,9 +3542,14 @@ export function claimManagerLease(
     !validSession(identity.piSessionId) ||
     (identity.piSessionFile !== undefined &&
       (typeof identity.piSessionFile !== "string" || !identity.piSessionFile)) ||
-    !validNativeIdentity(identity.paneId) ||
-    !validNativeIdentity(identity.tabId) ||
-    !validNativeIdentity(identity.workspaceId) ||
+    ("nativeIdentity" in identity
+      ? identity.nativeIdentity.backend !== "core" ||
+        !validCoreSessionProof(identity.nativeIdentity.binding) ||
+        identity.nativeIdentity.binding.session.id !== identity.piSessionId ||
+        identity.nativeIdentity.binding.session.path !== identity.piSessionFile
+      : !validNativeIdentity(identity.paneId) ||
+        !validNativeIdentity(identity.tabId) ||
+        !validNativeIdentity(identity.workspaceId)) ||
     !validNativeIdentity(identity.repoKey) ||
     !validCanonicalRepoKey(identity.canonicalRepoKey) ||
     (identity.createdAt !== undefined &&
@@ -3285,9 +3568,9 @@ export function claimManagerLease(
     claim: lease.claim,
     piSessionId: identity.piSessionId,
     ...(identity.piSessionFile !== undefined ? { piSessionFile: identity.piSessionFile } : {}),
-    paneId: identity.paneId,
-    tabId: identity.tabId,
-    workspaceId: identity.workspaceId,
+    ...("nativeIdentity" in identity
+      ? { nativeIdentity: identity.nativeIdentity }
+      : { paneId: identity.paneId, tabId: identity.tabId, workspaceId: identity.workspaceId }),
     socketKey: basename(runtime.root),
     profileKey: runtime.managerProfileKey,
     repoKey: identity.repoKey,
@@ -3448,6 +3731,7 @@ export function writeProjectAssignmentAfter(
             ? "Project assignment changed before required evidence was updated"
             : `Work already exists on ${assignment.branch}; resume it with resume_work.`,
         );
+      if (!expected) assertUnclaimedProjectCheckout(assignment);
       writeProjectAssignmentUnlocked(runtime, assignment);
     },
     signal,
@@ -3858,6 +4142,54 @@ function scanGlobalProjectAssignments(): Map<string, GlobalProjectAssignment[]> 
     }
   }
   return bySession;
+}
+
+// Unlike sameDirectory, a failed observation must not prove that two claims are distinct.
+function projectDirectoryIdentity(
+  path: string | undefined,
+  allowAbsent = false,
+): string | undefined {
+  if (!path || !isAbsolute(path)) throw new Error("Project assignment directory is unavailable");
+  let canonical: string;
+  try {
+    canonical = realpathSync.native(path);
+  } catch (error) {
+    if (!allowAbsent || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // ENOENT can also mean a dangling symlink at the recorded path or one of its parents.
+    for (let entry = path; ; entry = dirname(entry)) {
+      if (lstatSync(entry, { throwIfNoEntry: false })) {
+        if (entry !== path && statSync(entry).isDirectory()) return undefined;
+        break;
+      }
+      if (entry === dirname(entry)) break;
+    }
+    throw error;
+  }
+  const stat = statSync(canonical, { bigint: true });
+  if (!stat.isDirectory()) throw new Error("Project assignment path is not a directory");
+  return stat.dev && stat.ino ? `${stat.dev}:${stat.ino}` : canonical;
+}
+
+function assertUnclaimedProjectCheckout(candidate: ProjectAssignment): void {
+  const repository = projectDirectoryIdentity(candidate.repoKey);
+  const checkout = projectDirectoryIdentity(candidate.checkoutPath);
+  for (const claims of scanGlobalProjectAssignments().values()) {
+    for (const { assignment } of claims) {
+      if (projectDirectoryIdentity(assignment.repoKey, true) !== repository) continue;
+      const saved = readAssignmentSessionCheckout(assignment);
+      if (saved.status === "conflict")
+        throw new Error("Conflicting project assignment checkout provenance");
+      const claimed = projectDirectoryIdentity(
+        assignment.checkoutPath ?? (saved.status === "verified" ? saved.cwd : undefined),
+      );
+      if (saved.status === "verified" && projectDirectoryIdentity(saved.cwd) !== claimed)
+        throw new Error("Conflicting project assignment checkout provenance");
+      if (checkout === claimed)
+        throw new Error(
+          `Checkout is already claimed by managed assignment ${assignment.branch}; resume that work instead.`,
+        );
+    }
+  }
 }
 
 /** The full O(N) scan and caller's final synchronous action share the authority lock. */
@@ -4302,6 +4634,7 @@ export type LeadStartupAttestation = {
   result: "verified" | "definition_override" | "no_saved_model";
   launchConfiguration?: string;
   launchId?: string;
+  coreExecution?: CoreSessionProof;
 };
 
 export type CoordinatorState = {
@@ -4485,9 +4818,11 @@ export type SupervisedManager = {
   instanceId?: string;
   displayName: string;
   project: string;
-  workspaceId: string;
-  paneId: string;
-  tabId: string;
+  workspaceId?: string;
+  paneId?: string;
+  tabId?: string;
+  nativeIdentity?: ManagerDescriptor["nativeIdentity"];
+  leaseId?: string;
   runtimeState: RuntimeState;
   agentCounts: { active: number; blocked: number; total: number };
   leadCounts: { active: number; blocked: number; total: number };
@@ -4553,6 +4888,7 @@ export type ProjectWorkSnapshot = Readonly<{
   branch: string;
   session: string;
   status: ProjectWorkStatus;
+  startup?: string;
   runtimeState?: RuntimeState;
   task?: string;
   issue?: string;
@@ -4735,10 +5071,18 @@ function validLeadState(value: unknown): value is CoordinatorState {
           "result",
           "launchConfiguration",
           "launchId",
+          "coreExecution",
         ].includes(key),
       ) &&
       ((attestation as LeadStartupAttestation).launchId === undefined ||
         validLaunchId((attestation as LeadStartupAttestation).launchId)) &&
+      ((attestation as LeadStartupAttestation).coreExecution === undefined ||
+        ((r.role === "lead" ||
+          (r.role === "manager" &&
+            typeof (attestation as LeadStartupAttestation).launchConfiguration === "string")) &&
+          validLaunchId((attestation as LeadStartupAttestation).launchId) &&
+          validCoreSessionProof((attestation as LeadStartupAttestation).coreExecution) &&
+          (attestation as LeadStartupAttestation).coreExecution!.session.id === r.piSessionId)) &&
       (attestation as any).kind === "model_restore" &&
       (attestation as any).assignmentId === r.piSessionId &&
       (attestation as any).generation === r.instanceId &&

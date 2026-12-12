@@ -130,19 +130,20 @@ verify the relevant source and correct it. Reviewers check affected entries.
 Group routine tests by area rather than enumerating every test file.
 
 - `extension/index.ts`: Pi extension composition, shared registration (including Chief project tools), and runtime selection.
-- `extension/chief-project.ts`: Chief repository preparation, Manager and ordinary Lead startup in existing workspaces, and exact Manager recovery, including unsettled launch reservations.
-- `extension/coordinator-session.ts`: Native exact-session reservation and assigned Lead definition binding before dispatch.
+- `extension/chief-project.ts`: Chief repository preparation, legacy workspace startup and exact Manager recovery, and fresh Core Manager startup and retained readiness settlement under repository-scoped launch guards.
+- `extension/pi-session.ts`: Native exact Pi session reservation before dispatch.
+- `extension/coordinator-session.ts`: Coordinator session directory and assigned Lead definition binding before dispatch.
 - `extension/coordinator-startup.ts`: Coordinator invocation flag codec, shared startup evidence reconciliation, exact readiness/absence checks, and authorized settlement.
 - `extension/workspace-lifecycle.ts`: Chief workspace opening, verified reuse, and native renaming.
 - `extension/project-discovery.ts`: Shared read-only Chief environment discovery for the ambient snapshot and explicit tool, including verified checkout associations and Manager status.
 - `extension/manager-recovery.ts`: Shared read-only validation of saved Manager Pi sessions for exact recovery and discovery.
 - `extension/agent-controller.ts`: Shared owner-side Agent delegation, control, recovery, and result lifecycle.
 - `extension/managed-agent-runtime.ts`: Managed-Agent request, result, context, metadata, and nested-delegation runtime.
-- `extension/lead-runtime.ts`: Lead lifecycle, role composition, supervision, project integration wiring, and Manager activation and persisted-role restoration.
+- `extension/lead-runtime.ts`: Shared legacy and Core Lead initialization, profile, and lifecycle; role composition, project integration wiring, and legacy supervisory activation and restoration.
 - `extension/lead/commands.ts`: Lead command menus, settings UI, and command dispatch.
 - `extension/lead/shutdown.ts`: Verified role-relative hierarchy shutdown, admission exclusion, child-first traversal, and settlement reporting.
 - `extension/git.ts`: Bounded Manager Git command runner.
-- `extension/git-worktree.ts`: Bounded native Git worktree inventory observation and NUL-framed parsing.
+- `extension/git-worktree.ts`: Bounded native Git worktree inventory observation, NUL-framed parsing, and caller-directed linked-worktree provisioning with exact checkout verification.
 - `extension/lead/project.ts`: Managed project work operations, explicit-target integration and guarded finalization, exact child-first Coordinator stop, and Git worktree inspection.
 - `extension/lead/coordination.ts`: Lead coordination, peer messaging, and session discovery.
 - `extension/agent-definitions.ts`: Category-aware definition discovery, layering, validation, edit targets, and launch arguments.
@@ -151,6 +152,14 @@ Group routine tests by area rather than enumerating every test file.
 - `extension/coordinators/`: Bundled Coordinator profiles in `leads/`, `managers/`, and `chief.md`.
 - `extension/coordinator-target.ts`: Coordinator target identity and session bindings.
 - `extension/herdr.ts`: Herdr topology, verified Git checkout identity, workspace and pane preparation, and process launch and ownership.
+- `extension/terminal-backend.ts`: Prepared Agent invocation and execution verification contracts.
+- `extension/herdr-core-execution.ts`: Experimental Core adapter for fresh-owner execution, managed admission, supervised Coordinator launch, and exact readiness settlement for supervised launches and ordinary Lead restore.
+- `extension/herdr-core.ts`: Experimental Herdr Core admission, exact Pi session binding, Agent launch, and natural settlement verification.
+- `extension/herdr-core-process.ts`: TypeScript adapter for native process observations and Core RPC over the helper’s verified connection.
+- `extension/core-installation.ts`: Shared resolution and trust checks for installed native Pi and Herdr Core executables.
+- `extension/native/herdr-core-observer/`: Rust helper with macOS and Linux implementations for process identity and socket peer verification, plus shared clean Pi exec and same-connection RPC relay.
+- `scripts/build.mjs`: Portable package build and private immutable Core development builds that bundle the platform-native observer.
+- `.github/workflows/npm-prepare.yml`, `scripts/package-observers.mjs`, and `scripts/package-audit.mjs`: Shared npm preparation and installed acceptance, native observer provenance and assembly, and portable/native package audits.
 - `extension/manager-git.ts`: Manager Git bootstrap, checkout verification, inspection, and constrained native Git mutations.
 - `extension/repository.ts`: Repository source validation, local directory preparation, and native Git clone verification.
 - `extension/repository-path.ts`: Safe clone destination path and segment validation.
@@ -241,7 +250,7 @@ simulated smoke scenario first when it covers the behavior. Pi, Herdsman, and
 Herdr still run for real; only model decisions are scripted:
 
 ```sh
-npm run smoke -- core --simulated
+npm run smoke -- herdr-tui --simulated
 npm run smoke -- continuation --simulated
 npm run smoke -- chief-tree --simulated
 npm run smoke -- terminal-failure --simulated

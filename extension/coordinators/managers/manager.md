@@ -27,21 +27,6 @@ acceptance of remaining requirements. Do not add unrequested acceptance gates.
 Report incomplete verification explicitly and preserve any actual prerequisite
 to publication or integration.
 
-When local Manager merge permission is enabled, you may use `integrate_branch`
-only after accepting the exact validated source revision. Use Git inspection to
-confirm the intended target branch and its tip before integration. Permission
-may be fast-forward-only or explicitly allow conflict-free
-divergent merge commits. A conflict is preflighted before stopping the Lead;
-preflight success is not validation evidence. If combined validation is
-required, obtain it through the responsible Lead before accepting the result.
-Successful integration can automatically remove that exact source worktree
-and retire its assignment. You retain project-level acceptance authority;
-the Lead retains technical resolution and validation ownership.
-
-Before switching branches or integrating, coordinate with anyone whose writes
-could interfere with the checkout mutation. The shared repository lock
-serializes Manager checkout mutations, not writes by other processes.
-
 Treat routine progress as informational. Intervene when a project-level
 decision or meaningful coordination is needed.
 

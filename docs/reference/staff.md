@@ -2,19 +2,20 @@
 
 [Documentation index](../README.md) · [Coordination](../concepts/coordination.md)
 
-Staff tools are available to active Chief and Manager sessions. Both roles can
+Staff tools are available to active Chief and Manager sessions. Under legacy Herdr, both roles can
 use `list_staff`, `inspect_staff`, and `message_staff`; `read_staff_transcript`
 requires valid saved conversation history. An initialized Coordinator can be
 listed, inspected, and messaged by its supervisor before its first prompt.
 The status widget uses the same live roster. Disabling peer communication
 does not affect staff discovery or hierarchical messaging. Manager and Chief
 have the same direct-report observation and communication capabilities.
-Manager additionally has
+The legacy Herdr Manager additionally has
 the branch-based project operations `delegate_work`, `resume_work`,
 `stop_lead`, `remove_worktree`, and `integrate_branch`, plus the repository Git
 tools `git_inspect` and `git_manage`. Chief instead has
 [repository, workspace, and Coordinator lifecycle tools](#chief-project-lifecycle),
 which grant no control over a Manager's assigned Leads or owned Agents.
+Core Manager project tools are limited to `list_staff` and fresh `delegate_work`.
 
 Managers select assigned Leads by the original assignment `branch`; ordinary
 supervised Leads and Chief's actionable direct reports use the stable `target`
@@ -37,6 +38,12 @@ eligibility is uncertain. Presentation labels are not targets.
 ## Chief project lifecycle
 
 These sequential tools require current, verified Chief authority when called.
+
+The table below describes legacy Herdr placement. With [experimental Herdr Core](../guides/herdr-core.md),
+Chief can use `start_coordinator` with `role: "manager"`, the exact canonical
+primary Git `checkout` path (trusted in the current Pi profile), and optional
+`definition`. A Core Chief can list and message its verified Core Managers;
+workspace operations, ordinary Lead startup, and Manager recovery are not available.
 
 | Tool                 | Parameters                                                                                  | Behavior                                                                        |
 | -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
@@ -527,7 +534,7 @@ deletes the Git branch or Pi conversation.
 
 ## `git_inspect`
 
-Manager only. Read bounded Git evidence from the verified primary checkout.
+Legacy Herdr Manager only. Read bounded Git evidence from the verified primary checkout.
 
 | Action    | Arguments                                                                       | Evidence                                                                                                                                                             |
 | --------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -541,7 +548,7 @@ does not fetch or authorize a later mutation.
 
 ## `git_manage`
 
-Manager only. `switch` and `fetch` require the default-off, user-owned
+Legacy Herdr Manager only. `switch` and `fetch` require the default-off, user-owned
 [Manager Git management permission](configuration.md#manager-git-management).
 `branch` and `merge` require its full local management level; `push` requires
 [separate repository publication permission](configuration.md#manager-git-push).
@@ -624,9 +631,9 @@ tool does not switch branches. New integration requires clean source and
 target worktrees.
 
 Branch creation, switching, fast-forward merges, publication and integration
-share a repository mutation lock that serializes cooperating Manager operations. Other Leads or Agents being
-present or active in the primary workspace does not itself block either
-operation. The lock does not grant exclusive filesystem access or prevent
+share a repository mutation lock that serializes cooperating Manager operations.
+The presence or activity of other Leads or Agents in the primary workspace does
+not itself block these operations. The lock does not grant exclusive filesystem access or prevent
 writes from other sessions, shells, or processes. The Manager is responsible
 for coordinating with competing writers before mutating a shared checkout.
 

@@ -180,6 +180,9 @@ export async function reconcileCoordinatorStartup(
   if (record.role === "manager" || record.role === undefined)
     return unresolved("Manager startup requires repository-scoped launch reconciliation.");
 
+  if (record.version === 2 && record.core)
+    return unresolved("Core startup requires exact native execution reconciliation.");
+
   const hasAdmission = () =>
     options.mode === "preview" || coordinatorAdmissionClaimIsCurrent(options.admission);
   let failure = "Cannot read startup evidence or verify current admission.";

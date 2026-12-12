@@ -51,7 +51,7 @@ import {
   writeProjectAssignment,
   writeProjectMessage,
 } from "./supervision.ts";
-import { worktreeGroupScope } from "./herdr.ts";
+import { legacyAgentExecution, worktreeGroupScope } from "./herdr.ts";
 import support from "./support.ts";
 
 test("local header activity follows Pi lifecycle and session-scoped prompts", async () => {
@@ -220,7 +220,6 @@ test("Agent status observer publishes freshness and invalidates old refreshes", 
             resolveSnapshot = resolve;
           }),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -270,7 +269,6 @@ test("Agent status observer requires TUI mode and UI availability", async (t) =>
       };
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -313,7 +311,6 @@ test("clearing status before same-session restart prevents Chief fallback", asyn
   runtime.configure({
     loadSnapshot: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -393,7 +390,6 @@ async function descendantStatusRuntime(t: TestContext) {
       return snapshot;
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -531,7 +527,6 @@ test("Agent status observer retains unavailable with pending starts", async (t) 
       throw new Error("unavailable");
     },
     pendingStartEntries: () => [pending],
-    hasPendingStart: () => true,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -595,7 +590,6 @@ test("Agent status reconciles active startup only for the pending request", asyn
       unavailable: false,
     }),
     pendingStartEntries: () => (cleared ? [] : [pending]),
-    hasPendingStart: () => !cleared,
     clearPendingStart: (label, expected) => {
       assert.equal(label, pending.label);
       assert.equal(expected, pending);
@@ -1507,6 +1501,7 @@ test("manager and chief root generations set launch owner without changing owner
     const controller = createAgentController(
       pi.pi as never,
       {
+        legacyTerminal: legacyAgentExecution(pi.pi as never),
         scope: { kind: "root" },
         rootDelegationPolicy: () => "all",
         rootDelegationGeneration: () => ({
@@ -6896,7 +6891,7 @@ test("supervisor turns do not enter Lead herd-run tracking", async () => {
   assert.equal(settledResults, 1);
 });
 
-test("Lead keeps the startup model catalog when the live Pi scope changes", async (t) => {
+test("Lead projects the current model catalog without restarting the session", async (t) => {
   const { readConfig, updateConfig } = await import("./config.ts");
   const prior = readConfig();
   setLeadEnvironment();
@@ -6924,7 +6919,9 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
     assert.doesNotMatch(initial!, /test\/second/);
 
     ctx.scopedModels = scoped(second);
-    assert.equal(await prompt(), initial);
+    const refreshed = await prompt();
+    assert.match(refreshed!, /test\/second/);
+    assert.doesNotMatch(refreshed!, /test\/first/);
     const live = await registeredAgentTool(pi, "list").execute(
       "list-model-catalog",
       {},
@@ -6936,15 +6933,12 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
       live.details.agent_models.map(({ model }: { model: string }) => model),
       ["test/second"],
     );
-    await pi.events.get("session_start")![0](undefined, ctx);
-    const refreshed = await prompt();
-    assert.match(refreshed!, /test\/second/);
-
+    updateConfig("allowedAgentModels", ["test/first"]);
+    assert.equal(await prompt(), initial);
     updateConfig("allowAgentModelOverrides", false);
-    await pi.events.get("session_start")![0](undefined, ctx);
     assert.equal(await prompt(), undefined);
     updateConfig("allowAgentModelOverrides", true);
-    assert.equal(await prompt(), refreshed);
+    assert.equal(await prompt(), initial);
   } finally {
     await pi.events.get("session_shutdown")?.[0](undefined, ctx);
     updateConfig("allowAgentModelOverrides", prior.allowAgentModelOverrides);

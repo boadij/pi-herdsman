@@ -1,8 +1,9 @@
-import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -10,6 +11,63 @@ import {
   getCurrentTools,
   getCurrentSystemPrompt,
 } from "@earendil-works/pi-ai";
+
+// Pi changes its OS title before loading extensions. Verify the retained invocation and
+// an actual Herdsman registration here; never persist the command line or environment.
+function recordMacStartup(pi, dir, piSessionId, piSessionFile) {
+  const {
+    HERDR_PANE_ID: paneId,
+    PI_HERDSMAN_RUN_ID: runId,
+    PI_HERDSMAN_OWNER_SESSION_ID: ownerSessionId,
+    PI_HERDSMAN_LABEL: agentLabel,
+    PI_HERDSMAN_WORKSPACE_ID: workspaceId,
+    PI_HERDSMAN_MAILBOX: mailbox,
+  } = process.env;
+  if (!paneId || !piSessionId || !piSessionFile) return;
+  const { helper, smokeRun, candidate, integration, cli } = JSON.parse(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR, "smoke-mac-startup.json"), "utf8"),
+  );
+  const extensions = process.argv.flatMap((arg, i) =>
+    arg === "--extension" ? [process.argv[i + 1]] : [],
+  );
+  if (
+    realpathSync(process.argv[1]) !== cli ||
+    ![candidate, integration].every(
+      (path) => extensions.filter((arg) => arg === path).length === 1,
+    ) ||
+    ![...pi.getAllTools(), ...pi.getCommands()].some((item) => item.sourceInfo?.path === candidate)
+  )
+    return;
+  const sha256 = createHash("sha256").update(readFileSync(candidate)).digest("hex");
+  const pid = process.pid;
+  const instance = execFileSync(helper, [String(pid), "instance"], {
+    env: {},
+    timeout: 1000,
+    killSignal: "SIGKILL",
+    maxBuffer: 512,
+    encoding: "utf8",
+  });
+  writeFileSync(
+    join(dir, "smoke-mac-startup-" + pid + ".json"),
+    JSON.stringify({
+      smokeRun,
+      pid,
+      node: realpathSync(process.execPath),
+      instance,
+      paneId,
+      runId,
+      ownerSessionId,
+      agentLabel,
+      workspaceId,
+      mailbox,
+      piSessionId,
+      piSessionFile,
+      sha256,
+    }),
+    { flag: "wx", mode: 0o600 },
+  );
+  if (runId) return dir;
+}
 
 export function matchesProjectMessageContent(actual, expected) {
   return (
@@ -105,7 +163,9 @@ export function roleSwitchingProbe(messages) {
 const MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED = "MANAGER_HANDOFF_SUPERVISOR_TOOL_NOT_OFFERED";
 
 const modelIds = [
-  "core",
+  "herdr-tui",
+  "herdr-core-lead",
+  "herdr-core-agent",
   "continuation",
   "continuation-first",
   "active-stop",
@@ -135,7 +195,7 @@ const modelIds = [
   "federated-peer-source",
 ];
 
-function piPackageFromExecutingCli(entryPoint = process.argv[1]) {
+function piPackageFromExecutingCli(entryPoint = process.argv[1], executable = "pi") {
   if (entryPoint) {
     try {
       let directory = dirname(realpathSync(entryPoint));
@@ -150,7 +210,9 @@ function piPackageFromExecutingCli(entryPoint = process.argv[1]) {
       }
     } catch {}
   }
-  const version = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim().replace(/^v/u, "");
+  const version = execFileSync(executable, ["--version"], { encoding: "utf8", timeout: 5000 })
+    .trim()
+    .replace(/^v/u, "");
   if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(version))
     throw new Error("Could not resolve Pi package metadata from executing CLI");
   return { name: "@earendil-works/pi-coding-agent", version };
@@ -378,6 +440,8 @@ function rootAgentPrompt(messages, marker) {
   return messages.find((message) => message.role === "user" && text(message).includes(marker));
 }
 
+const waitingForScout = "Waiting for the scout's completed handoff.";
+
 function coreDecision(context) {
   const messages = context.messages;
   const latest = messages.at(-1);
@@ -455,8 +519,7 @@ function coreDecision(context) {
       }
       return call("attach_handoff", { files: [ref] });
     }
-    if (correlatedCall(messages, "delegate_agent"))
-      return waitForResult("Waiting for the scout's completed handoff.");
+    if (correlatedCall(messages, "delegate_agent")) return waitForResult(waitingForScout);
     return call("delegate_agent", {
       definition: "scout",
       label: "smoke-core-scout",
@@ -848,9 +911,103 @@ function agentCrashRecoveryDecision(model, context) {
   throw new Error(`Unexpected recovery model: ${model}`);
 }
 
+export const herdrCoreCases = [
+  { prompt: "HERDR_CORE_SMOKE delegate", labels: ["smoke-herdr-core-agent"] },
+  { prompt: "HERDR_CORE_SMOKE repeat", labels: ["smoke-herdr-core-repeat"] },
+  {
+    prompt: "HERDR_CORE_SMOKE parallel",
+    labels: ["smoke-herdr-core-left", "smoke-herdr-core-right"],
+    parallel: true,
+  },
+  { prompt: "HERDR_CORE_SMOKE nested", labels: ["smoke-herdr-core-parent"], nested: true },
+];
+export const herdrCoreLeafTask = "HERDR_CORE_SMOKE: Return exactly HERDR_CORE_AGENT_COMPLETED.";
+export const herdrCoreParallelTask =
+  "HERDR_CORE_SMOKE parallel: Return exactly HERDR_CORE_AGENT_COMPLETED.";
+export const coreHierarchyTask = "CORE_ASSIGNED_LEAD_NESTED_PROBE: Make no file changes.";
+export const herdrCoreParentTask =
+  "HERDR_CORE_SMOKE: Delegate the nested leaf and wait for its result.";
+
+function herdrCoreDecision(model, messages, prompt) {
+  if (model === "herdr-core-agent") {
+    const nestedTask =
+      prompt.startsWith(
+        "Task:\n" +
+          herdrCoreLeafTask +
+          "\n\nThe owner work assignment supplied as evidence is context only;",
+      ) && prompt.includes("\n" + herdrCoreParentTask + "\n</file>");
+    if (![herdrCoreLeafTask, herdrCoreParallelTask].includes(prompt) && !nestedTask)
+      throw new Error("Herdr Core Agent did not receive the exact smoke task");
+    return fauxAssistantMessage("HERDR_CORE_AGENT_COMPLETED");
+  }
+  const assignedParent = model === "herdr-core-supervision-parent";
+  const parent = assignedParent || model === "herdr-core-parent";
+  const parentTask = assignedParent
+    ? (content) =>
+        content.startsWith(`Task:\n${herdrCoreParentTask}\n\n<file `) &&
+        content.includes(`\n${coreHierarchyTask}\n</file>`)
+    : (content) => content === herdrCoreParentTask;
+  const start = messages.findLastIndex(
+    (message) =>
+      message.role === "user" &&
+      (parent
+        ? parentTask(text(message))
+        : herdrCoreCases.some((item) => item.prompt === text(message))),
+  );
+  if (start < 0) throw new Error("Unexpected Herdr Core Lead prompt");
+  const turn = messages.slice(start);
+  const { labels, nested, parallel } = parent
+    ? { labels: ["smoke-herdr-core-leaf"] }
+    : herdrCoreCases.find((item) => item.prompt === text(turn[0]));
+  let done = true;
+  for (const label of labels) {
+    const delegated = correlatedCall(turn, "delegate_agent", label);
+    if (
+      delegated?.result.details?.ok === false ||
+      text(delegated?.result).startsWith("Agent delegate failed.")
+    )
+      throw new Error("Herdr Core delegation refused");
+    const handoff = deliveredAgentResult(turn, "delegate_agent", label);
+    if (handoff && (!semanticResultRef(handoff) || !/^HERDR_CORE_AGENT_COMPLETED$/mu.test(handoff)))
+      throw new Error("Herdr Core Lead did not receive the expected Agent result");
+    done &&= !!handoff;
+    if (delegated) continue;
+    if (
+      turn.some(
+        (message) =>
+          message.role === "assistant" &&
+          message.content?.some(
+            (part) =>
+              part.type === "toolCall" &&
+              part.name === "delegate_agent" &&
+              part.arguments?.label === label,
+          ),
+      )
+    )
+      throw new Error("Uncorrelated Herdr Core delegation; refusing to retry");
+    return call("delegate_agent", {
+      definition: nested ? "smoke-herdr-core-parent" : "smoke-herdr-core-agent",
+      label,
+      task: nested ? herdrCoreParentTask : parallel ? herdrCoreParallelTask : herdrCoreLeafTask,
+    });
+  }
+  return done
+    ? fauxAssistantMessage(parent ? "HERDR_CORE_AGENT_COMPLETED" : "HERDR_CORE_LEAD_COMPLETED")
+    : waitForResult("Waiting for the Herdr Core Agent result.");
+}
+
 export function decide(model, context) {
   const messages = context.messages;
   const prompt = text(lastUser(messages));
+  if (
+    [
+      "herdr-core-lead",
+      "herdr-core-agent",
+      "herdr-core-parent",
+      "herdr-core-supervision-parent",
+    ].includes(model)
+  )
+    return herdrCoreDecision(model, messages, prompt);
   if (
     model === "chief-manager" &&
     typeof context.sessionId === "string" &&
@@ -1695,7 +1852,7 @@ export function decide(model, context) {
       return fauxAssistantMessage("PI_HERDSMAN_SUPERVISOR_AGENT_STARTUP");
     throw new Error(`Unexpected supervisor-agent transcript (${latest?.role ?? "empty"})`);
   }
-  if (model === "core") return coreDecision(context);
+  if (model === "herdr-tui") return coreDecision(context);
   if (isContinuationModel(model)) return continuationDecision(messages);
   if (model === "active-stop") return activeStopDecision(messages);
   if (model === "deep-chain") return deepChainDecision(context);
@@ -1773,6 +1930,13 @@ export async function waitForSmokeObservation(directory, filename, signal) {
   }
 }
 
+export async function finishMacAgentResponse(directory, answer, signal) {
+  // Fast Agents can settle before the observer can join the live process to the owner's receipt.
+  if (answer.stopReason === "stop" && text(answer) !== waitingForScout)
+    await waitForSmokeObservation(directory, `mac-agent-${process.pid}-observed`, signal);
+  return answer;
+}
+
 export function waitForContinuationObservation(directory, signal) {
   return waitForSmokeObservation(directory, "continuation-first-observed", signal);
 }
@@ -1784,6 +1948,7 @@ export function waitForContinuationSecondObservation(directory, signal) {
 export default function install(pi) {
   let terminalErrorRequests = 0;
   let sessionId;
+  let macAgentStartupDir;
   const logPeerCoreLifecycle = (event) => {
     if (process.env.PEER_FEDERATION_CORE_DIAGNOSTICS !== "1") return;
     appendFileSync(
@@ -1872,7 +2037,13 @@ export default function install(pi) {
     if (!recordedSessions.has(currentSessionId)) {
       let piPackage;
       try {
-        piPackage = piPackageFromExecutingCli();
+        if (model.id === "herdr-core-lead" || model.id === "herdr-core-agent") {
+          const executable = process.env.PI_HERDSMAN_CORE_PI;
+          if (!executable || !isAbsolute(executable))
+            throw new Error("Missing pinned Herdr Core Pi");
+          // The clean Core launcher intentionally does not put Pi on PATH.
+          piPackage = piPackageFromExecutingCli(undefined, executable);
+        } else piPackage = piPackageFromExecutingCli();
       } catch (error) {
         throw new Error("Could not resolve Pi package metadata", {
           cause: error,
@@ -1911,7 +2082,7 @@ export default function install(pi) {
         (provenance.hasManagerIdentity || provenance.hasChiefIdentity)
       )
         throw new Error("Provider request contains contradictory role identities");
-      if (model.id === "core" && !process.env.PI_HERDSMAN_AGENT_DEFINITION) {
+      if (model.id === "herdr-tui" && !process.env.PI_HERDSMAN_AGENT_DEFINITION) {
         if (!provenance.hasRoleSection || !provenance.hasLeadIdentity)
           throw new Error("Provider request omitted the Lead role contract");
         if (provenance.hasManagerIdentity || provenance.hasChiefIdentity)
@@ -2068,6 +2239,10 @@ export default function install(pi) {
         "continuation-second-observed",
         _options?.signal,
       ).then(() => answer);
+    if (model.id === "herdr-tui" && macAgentStartupDir)
+      return finishMacAgentResponse(macAgentStartupDir, answer, _options?.signal);
+    // Give the observer time to see the smoke leaf before App closes its pane on exit.
+    if (model.id === "herdr-core-agent") return delay(15_000, answer, { signal: _options?.signal });
     if (model.id === "active-stop") {
       const prompt = text(lastUser(context.messages));
       if (
@@ -2110,7 +2285,7 @@ export default function install(pi) {
   }
   faux.setResponses([response]);
   pi.registerProvider(faux.provider);
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId();
     const chiefManagerModel = !ctx.model
       ? "missing"
@@ -2118,12 +2293,28 @@ export default function install(pi) {
         ? "selected"
         : "other";
     const evidenceDir = join(process.env.PI_CODING_AGENT_DIR, "pi-herdsman", "runtime");
+    mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
+    if (process.platform === "darwin" && event.reason === "startup") {
+      try {
+        macAgentStartupDir = recordMacStartup(
+          pi,
+          evidenceDir,
+          sessionId,
+          ctx.sessionManager.getSessionFile(),
+        );
+      } catch {
+        // Missing configuration or proof never authorizes a match.
+      }
+    }
     appendFileSync(
       join(evidenceDir, "smoke-faux-session-start.jsonl"),
       `${JSON.stringify({
         sessionId,
         pid: process.pid,
         chiefManagerModel,
+        ...(ctx.model?.id === "herdr-core-lead" || ctx.model?.id === "herdr-core-agent"
+          ? { sessionFile: ctx.sessionManager.getSessionFile(), model: ctx.model.id }
+          : {}),
         ...(isContinuationModel(ctx.model?.id)
           ? {
               model: ctx.model.provider + "/" + ctx.model.id,

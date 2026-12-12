@@ -5,6 +5,8 @@ node_modules
 *repomix*
 .backlog/
 dist/
+.core-lead/
+.core-build/
 *.tgz
 .env*
 .npmrc

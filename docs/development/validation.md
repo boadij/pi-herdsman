@@ -50,6 +50,31 @@ When reviewing staged work, also run as appropriate:
 git diff HEAD --check
 ```
 
+## npm package preparation
+
+The normal build, prepack hook, and container seed are portable and Rust-free.
+The shared Validate, Release and Preview preparation workflow builds the four
+native observers on Darwin and Linux arm64 and x64 with locked Rust dependencies.
+It checks out the same exact Git commit for the JavaScript build and every
+observer. Preview changes only the package version and adds `previewSourceSha`.
+
+Preparation verifies the observer filename, executable header, SHA-256, source
+commit and mode, restores mode `0755` after artifact transport, and assembles one
+`pi-herdsman` tarball with lifecycle scripts disabled. The native audit verifies the
+tarball itself; the portable audit rejects native output. The workflow summary
+records the Git SHA, observer records, compressed tarball bytes, and npm SHA-512
+integrity. Prepare jobs do not publish or move registry tags.
+
+Shared preparation verifies the SHA-512 integrity on each runner, installs that
+exact tarball into an isolated prefix and checks its contents, Pi extension
+discovery and skills. Supported native runners also
+exercise Herdr TUI and Core against the installed package with pinned runtimes.
+Native Release and Preview require that matrix to pass and recheck the same
+integrity before publishing. The installed smoke lanes do not build or load the
+checkout bundle. Windows checks package compatibility without executing any of the observers. Report
+hosted execution separately from build and inspection. The Linux hosts use GNU
+libc; this is not evidence for musl or older Linux distributions.
+
 ## What `npm run check` does
 
 The repository check command runs the complete Node test set in one isolated
@@ -58,8 +83,8 @@ strips types while loading the source, and the test runner discovers the
 `.test.ts` files automatically.
 
 CI can partition the suite with Node's native `--test-shard=index/total` option
-via `npm run check -- --test-shard=index/total`. Windows validation runs two
-shards on independent runners. Each shard has the same 360-second watchdog,
+via `npm run check -- --test-shard=index/total`. macOS and Windows each run
+two shards on independent runners. Each shard has the same 360-second watchdog,
 progress reporting, and cleanup behavior as the full check. A single shard is
 partial verification; every required shard must pass the aggregate CI gate.
 
@@ -179,6 +204,12 @@ A fresh worktree may not contain `node_modules`.
 Before running local validation, ensure dependencies are installed in that
 worktree. If `node_modules` is absent, run `npm ci` from that checkout.
 
+On macOS, the native Core observer test also uses Cargo to build locked Rust
+fixtures. Cargo can fetch missing dependencies by default. To use an existing
+cache without network access, set `CARGO_NET_OFFLINE=true` when running the
+tests. Set `CARGO` and `RUSTC` to absolute paths to an installed toolchain to
+bypass toolchain shims.
+
 ### Optional setup for newly created worktrees
 
 The repository includes a `post-checkout` hook that runs `npm ci` synchronously
@@ -288,10 +319,12 @@ closed for missing or unsuccessful required jobs. Local `npm run validate`
 remains unchanged and does not replace hosted integration acceptance.
 
 Simulated acceptance uses real Pi, Herdsman, and Herdr processes without model
-credentials. It does not verify real-model decisions. CI runs `core`,
-`continuation`, `chief-tree`, `supervisor-agent`, `terminal-failure`,
-`agent-terminal-failure`, `manager-handoff`, `agent-crash-recovery`, and
-`deep-chain`.
+credentials. It does not verify real-model decisions. The Herdr TUI job runs
+`herdr-tui`, `continuation`, `chief-tree`, `supervisor-agent`, `terminal-failure`,
+`agent-terminal-failure`, `manager-handoff`, `agent-crash-recovery`, and `deep-chain`.
+The separate Herdr Core job runs `herdr-core`, `herdr-core-supervision`,
+`herdr-cross-backend`, and `herdr-core-recovery` and uploads only their bounded
+[public success summaries](../../scripts/herdr-core-smoke.md).
 `manager-merge` is also supported but deliberately opt-in, not part of CI.
 
 `npm run validate` remains unchanged and does not run smoke. Manual/live smoke
@@ -300,7 +333,7 @@ acceptance, choose an isolated smoke scenario according to the change:
 
 ```sh
 npm run smoke
-npm run smoke -- core
+npm run smoke -- herdr-tui
 npm run smoke -- continuation
 npm run smoke -- chief-tree
 npm run smoke -- supervisor-agent
@@ -316,7 +349,7 @@ real Pi transcript; the simulated scenarios require those delivered results
 and correlated tool evidence. Without that flag, smoke remains live-model
 acceptance and uses the configured `pi-herdsman.smoke-model` or a one-run
 `--model` override.
-`npm run smoke` defaults to live `core`. The runner creates its own isolated
+`npm run smoke` defaults to live `herdr-tui`. The runner creates its own isolated
 Herdr server and workspace, so smoke can run from an ordinary repository
 shell, including one already inside Herdr. See [Smoke testing](smoke-testing.md)
 for setup, scope, and isolation. Smoke is opt-in and not part of

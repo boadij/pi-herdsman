@@ -30,6 +30,7 @@ jobs:
       tag: ${{ steps.target.outputs.tag }}
       version: ${{ steps.target.outputs.version }}
       sha: ${{ steps.target.outputs.sha }}
+      native: ${{ steps.target.outputs.native }}
     steps:
       - id: source
         uses: actions/checkout@v7
@@ -98,11 +99,23 @@ jobs:
             echo "tag=$TAG"
             echo "version=$VERSION"
             echo "sha=$TAG_SHA"
+            if [ -f scripts/package-observers.mjs ]; then echo native=true; else echo native=false; fi
           } >> "$GITHUB_OUTPUT"
 
-  npm:
+  prepare-npm:
     needs: resolve
-    if: ${{ !cancelled() && needs.resolve.outputs.publish == 'true' }}
+    if: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.native == 'true' }}
+    uses: ./.github/workflows/npm-prepare.yml
+    with:
+      sha: ${{ needs.resolve.outputs.sha }}
+      validate: true
+
+  npm:
+    needs: [resolve, prepare-npm]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' &&
+      (needs.resolve.outputs.native == 'false' ||
+       (needs.resolve.outputs.native == 'true' && needs.prepare-npm.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -123,12 +136,20 @@ jobs:
           package-manager-cache: false
       - run: npm install -g npm@11.21.0
 
+      - uses: actions/download-artifact@v8
+        if: needs.prepare-npm.result == 'success'
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+
       - name: Reconcile npm release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve.outputs.version }}
           TAG: ${{ needs.resolve.outputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
+          NATIVE: ${{ needs.resolve.outputs.native }}
+          PREPARED_INTEGRITY: ${{ needs.prepare-npm.outputs.integrity }}
         run: |
           set -euo pipefail
           PACKAGE=pi-herdsman
@@ -157,6 +178,13 @@ jobs:
             test -f "$TARBALL"
           }
 
+          prepared_release() {
+            TARBALL="$RUNNER_TEMP/npm-package/$PACKAGE-$VERSION.tgz"
+            test -f "$TARBALL"
+            INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+            test "$INTEGRITY" = "$PREPARED_INTEGRITY"
+          }
+
           latest_release() {
             local latest
             latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name') || return
@@ -177,10 +205,14 @@ jobs:
           if [ "$PRESENT" = true ]; then
             METADATA=$(release_metadata)
             if ! jq -e 'has("gitHead")' <<<"$METADATA" >/dev/null; then
-              npm ci
-              npm run build
-              npm run package:audit
-              pack_release
+              if [ "${NATIVE:-false}" = true ]; then
+                prepared_release
+              else
+                npm ci
+                npm run build
+                npm run package:audit
+                pack_release
+              fi
               if [ "$(jq -er '.dist.integrity' <<<"$METADATA")" != "$INTEGRITY" ]; then
                 echo "Cannot reproduce $PACKAGE@$VERSION integrity; maintainer verification required" >&2
                 exit 1
@@ -188,9 +220,13 @@ jobs:
             fi
             echo "$PACKAGE@$VERSION is already verified; skipping npm publish"
           else
-            npm ci
-            npm run validate
-            pack_release
+            if [ "${NATIVE:-false}" = true ]; then
+              prepared_release
+            else
+              npm ci
+              npm run validate
+              pack_release
+            fi
             LATEST=$(latest_release)
             DIST_TAG=backfill
             if [ "$TAG" = "$LATEST" ]; then DIST_TAG=latest; fi

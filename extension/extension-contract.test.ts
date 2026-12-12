@@ -365,6 +365,7 @@ async function assertLiveDelegateSchema(
     { model: true, cwd: true },
     { model: true, cwd: true },
     { model: true, cwd: true, changeScope: true },
+    { model: true, cwd: true, changeAllowlist: true },
     { model: false, cwd: true },
     { model: true, cwd: true },
     { model: true, cwd: false, hideTool: true },
@@ -389,7 +390,15 @@ async function assertLiveDelegateSchema(
     },
   } as ExtensionContext["modelRegistry"];
   try {
-    for (const { cwd, model, fail, changeScope, hideTool, switchSession } of states) {
+    for (const {
+      cwd,
+      model,
+      fail,
+      changeScope,
+      changeAllowlist,
+      hideTool,
+      switchSession,
+    } of states) {
       const toolHidden = scope === "delegating-agent" && hideTool;
       const delegateActive = scope !== "empty-root" && !toolHidden;
       pi.pi.setActiveTools(
@@ -406,6 +415,7 @@ async function assertLiveDelegateSchema(
         JSON.stringify({
           allowAgentModelOverrides: model,
           allowAgentCwdOverride: cwd,
+          allowedAgentModels: changeAllowlist ? ["vendor/outside-scope"] : [],
         }),
       );
       const previous = latest("delegate_agent");
@@ -439,7 +449,8 @@ async function assertLiveDelegateSchema(
       assert.ok(!("thinking" in continuation.parameters.properties));
       const projected = sections.agent_models;
       const eligible = model && delegateActive && !(switchSession && scope === "delegating-agent");
-      const saved = switchSession ? emptySnapshot : snapshot;
+      const saved =
+        scope === "delegating-agent" ? (switchSession ? emptySnapshot : snapshot) : undefined;
       assert.equal(catalogReads - readsBeforePrompt, Number(eligible && saved === undefined));
       if (eligible && fail) {
         assert.ok(
@@ -454,14 +465,15 @@ async function assertLiveDelegateSchema(
       else if (saved !== undefined) assert.equal(projected, saved);
       else assert.ok(projected);
 
-      // Listing remains live and must not alter either session's snapshot.
+      // Listing remains live for both root and nested owners.
       const listed = await latest("list_agents").execute("list", {}, undefined, undefined, {
         ...turnContext,
         sessionManager: context.sessionManager,
       });
       assert.ok(listed.details.ok, JSON.stringify(listed.details));
       assert.equal("agent_models" in listed.details, model);
-      if (model) assert.equal(listed.details.agent_models.length, changeScope ? 0 : 1);
+      if (model)
+        assert.equal(listed.details.agent_models.length, changeScope || changeAllowlist ? 0 : 1);
       if (eligible && !fail && saved === undefined) {
         assert.deepEqual(JSON.parse(projected.split("\n\n")[0]), listed.details.agent_models);
         if (switchSession) emptySnapshot = projected;
@@ -1627,6 +1639,51 @@ test("flat command handlers reject obsolete syntax and preserve argument complet
   setLeadEnvironment();
 });
 
+test("Core Manager menu and command use only the shared role transition", async () => {
+  const { createLeadCommandRuntime, openHerdsmanMenu } = await import("./lead/commands.ts");
+  const context = fakeContext() as any;
+  const menus: Array<{ title: string; items: readonly any[] }> = [];
+  await openHerdsmanMenu(
+    context,
+    {
+      build: HERDSMAN_BUILD,
+      coreManager: true,
+      roleActive: (role: string) => role === "manager",
+      selectMenu: async (_ctx: any, title: string, items: readonly any[]) => {
+        menus.push({ title, items });
+        return undefined;
+      },
+    },
+    { manager: async () => {} },
+  );
+  assert.deepEqual(
+    menus[0]!.items.map(({ value }) => value),
+    ["manager"],
+  );
+  assert.equal(menus[0]!.items[0]!.description, "Active");
+  assert.doesNotMatch(menus[0]!.items[0]!.help, /message_chief/);
+  assert.match(menus[0]!.items[0]!.help, /recovery.*forced termination.*unavailable/);
+  const transitions: unknown[] = [];
+  const runtime = createLeadCommandRuntime({
+    coreManager: true,
+    roleActive: () => false,
+    switchRole: async (_ctx: any, target: unknown) => transitions.push(target),
+  } as any);
+  context.ui.notify = () => {};
+  await runtime.runRoleCommand("manager", "open", context);
+  assert.deepEqual(transitions, [{ role: "manager" }]);
+  const failed = createLeadCommandRuntime({
+    coreManager: true,
+    roleActive: () => false,
+    switchRole: async () => {
+      throw new Error("Core Manager requires exact native session admission");
+    },
+  } as any);
+  const notices: string[] = [];
+  context.ui.notify = (message: string) => notices.push(message);
+  await failed.runRoleCommand("manager", "open", context);
+  assert.match(notices[0]!, /exact native session admission/);
+});
 test("managed agents receive no peer tool and Chiefs expose only staff actively", async () => {
   const mailbox = setAgentEnvironment("peer-exclusion-agent");
   const managed = fakePi();

@@ -9,7 +9,11 @@ type WaitObservation = {
 };
 type WaitOptions = { timeoutMs: number; stallMs: number; pollMs?: number };
 type Scenario =
-  | "core"
+  | "herdr-tui"
+  | "herdr-core"
+  | "herdr-core-supervision"
+  | "herdr-core-recovery"
+  | "herdr-cross-backend"
   | "continuation"
   | "chief-tree"
   | "role-switching"
@@ -218,6 +222,11 @@ export function waitForEvidence<T>(
   inspect: () => T | Promise<T>,
   options: { timeoutMs: number; stallMs: number; pollMs?: number },
 ): Promise<T>;
+export function macAssignment(
+  entries: OpenRecord[],
+  ownerId: string,
+  label: string,
+): OpenRecord | undefined;
 export function assertCoreRequiredAgentDidNotFail(
   ctx: OpenRecord,
   entries: OpenRecord[],
@@ -618,6 +627,7 @@ export function startParent(
   paths: OpenRecord,
   owned: unknown,
   options?: {
+    baseEnv?: Env;
     spawnProcess?: (...args: unknown[]) => unknown;
     tryHerdrCommand?: (...args: unknown[]) => Promise<unknown>;
     wait?: (
@@ -658,6 +668,12 @@ export function nestedPaneText(
   source: string,
   execute?: Command,
 ): Promise<string>;
+export function submitFreshPaneCommand(
+  ctx: OpenRecord,
+  paneId: string,
+  command: string,
+  execute?: Command,
+): Promise<void>;
 export function submitPaneCommand(
   ctx: OpenRecord,
   paneId: string,
@@ -790,7 +806,7 @@ export function managerRecoveryResumeDiagnostics(
   result: { isError: unknown; details: unknown; content: unknown } | null;
 }[];
 export function initialPromptForScenario(
-  scenario: "core",
+  scenario: "herdr-tui",
   ctx: { expectedPackage?: string },
 ): string;
 export function initialPromptForScenario(
@@ -840,6 +856,7 @@ export function retainCoreObservation(
   records: readonly OpenRecord[],
   elapsedMs: number,
 ): void;
+
 export function assertDescendantVisibility(
   labels: readonly unknown[],
   seen: { has(label: unknown): unknown },

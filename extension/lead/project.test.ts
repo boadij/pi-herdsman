@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -3113,3 +3114,289 @@ test("sender environment capture keeps cwd on Git failures and accepts only a un
   );
   assert.equal(await captureSenderEnvironment(pi, { ...ctx, cwd: "x" }), undefined);
 });
+
+test(
+  "Core Manager provisions native checkout and publishes exact assignment before dispatch",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { readLeadCoordinationState, writeCoordinatorStartAttempt } =
+      await import("../supervision.ts");
+    const dir = realFs.realpathSync.native(realFs.mkdtempSync(join(tmpdir(), "core-project-")));
+    t.after(() => realFs.rmSync(dir, { recursive: true, force: true }));
+    const git = (args: string[], cwd = dir) => {
+      const child = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
+      });
+      if (child.error) throw child.error;
+      return {
+        stdout: child.stdout,
+        stderr: child.stderr,
+        code: child.status,
+        killed: !!child.signal,
+      };
+    };
+    assert.equal(git(["init", "-q"]).code, 0);
+    assert.equal(
+      git([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+        "--allow-empty",
+      ]).code,
+      0,
+    );
+    const repoKey = join(dir, ".git");
+    const native = {
+      backend: "core" as const,
+      endpoint: join(dir, "core.sock"),
+      serverId: "a".repeat(32),
+    };
+    const runtime = supervisionRuntime(native);
+    const ctx = { ...fakeContext(), cwd: dir };
+    const owner = {
+      session: { id: ctx.sessionManager.getSessionId(), path: join(dir, "manager.jsonl") },
+      process: { address: "t1", cwd: dir, pid: process.pid, birth: "manager", created: 1 },
+      server: {
+        endpoint: native.endpoint,
+        id: native.serverId,
+        socket: "socket",
+        pid: 1,
+        birth: "core",
+        peer: "1:1",
+      },
+    };
+    const lease = claimManagerLease(
+      {
+        build: HERDSMAN_BUILD,
+        canonicalRepoKey: repoKey,
+        repoKey,
+        piSessionId: owner.session.id,
+        piSessionFile: owner.session.path,
+        nativeIdentity: { backend: "core", binding: owner },
+      },
+      runtime,
+    );
+    t.after(() => {
+      lease.release();
+      realFs.rmSync(runtime.root, { recursive: true, force: true });
+    });
+    let dispatches = 0;
+    let handedOff = false;
+    let live = true;
+    let loseReply = false;
+    let failHandoff = false;
+    let checkoutPath: string | undefined;
+    let branch = "project/core-assignment";
+    let expectedComparison: string | undefined;
+    let failComparisonLookup = false;
+    const sampledBase = git(["rev-parse", "HEAD"]).stdout.trim();
+    let advanceHead = true;
+    type Host = Parameters<typeof createLeadProjectRuntime>[0];
+    const launchCoreAssignedLead: NonNullable<Host["launchCoreAssignedLead"]> = async (
+      _ctx,
+      _runtime,
+      intent,
+      input,
+    ) => {
+      const assignment = readProjectAssignment(runtime, repoKey, branch)!;
+      assert.equal(intent.sessionFile, assignment.piSessionFile);
+      assert.equal(intent.checkoutPath, assignment.checkoutPath);
+      assert.equal(intent.sessionId, assignment.id);
+      assert.ok(coordinatorAdmissionClaimIsCurrent(intent.admission, undefined, native));
+      assert.equal(SessionManager.open(intent.sessionFile).getSessionId(), intent.sessionId);
+      assert.equal(git(["branch", "--show-current"], intent.checkoutPath).stdout.trim(), branch);
+      if (dispatches === 0) {
+        assert.notEqual(git(["rev-parse", "HEAD"]).stdout.trim(), sampledBase);
+        assert.equal(git(["rev-parse", "HEAD"], intent.checkoutPath).stdout.trim(), sampledBase);
+      }
+      const comparison = git(["config", "--local", "--get-all", `branch.${branch}.herdsman-base`]);
+      assert.equal(comparison.code, expectedComparison === undefined ? 1 : 0);
+      assert.equal(comparison.stdout.trim(), expectedComparison ?? "");
+      checkoutPath = intent.checkoutPath;
+      t.after(() => realFs.rmSync(intent.checkoutPath, { recursive: true, force: true }));
+      input.withAuthority(() => {
+        dispatches++;
+        if (loseReply) writeCoordinatorStartAttempt(runtime, intent);
+      });
+      if (loseReply) throw new Error("lost native launch response");
+      return async () => true;
+    };
+    const project = createLeadProjectRuntime({
+      pi: {
+        exec: async (command: string, args: string[], options: { cwd: string }) => {
+          assert.equal(command, "git");
+          if (failComparisonLookup && args[0] === "for-each-ref")
+            return { code: 128, stdout: "", stderr: "lookup unavailable", killed: false };
+          const result = git(args, options.cwd);
+          if (advanceHead && args.at(-1) === "HEAD^{commit}") {
+            advanceHead = false;
+            assert.equal(
+              git([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "advanced",
+                "--allow-empty",
+              ]).code,
+              0,
+            );
+          }
+          return result;
+        },
+        getThinkingLevel: () => "off",
+      },
+      leadRuntime: { managerLease: lease },
+      managerLease: () => lease,
+      activeRole: () => "manager",
+      currentManager: async () => lease.descriptor,
+      supervisionRuntime: () => runtime,
+      sameManagerDescriptor: (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b),
+      withProjectWorkLock: async (_key: string, op: () => unknown) => op(),
+      withProjectAssignmentLock: async (_repo: string, _branch: string, op: () => unknown) => op(),
+      listProjectAssignments: (_runtime: unknown, key: string) => {
+        const assignment = readProjectAssignment(runtime, key, branch);
+        return assignment ? [assignment] : [];
+      },
+      readProjectAssignment,
+      readLeadCoordinationState,
+      observeCoreAssignedLead: async () => live,
+      messageLimits: async () => ({ inline: { bytes: 10000 }, mailbox: { bytes: 10000 } }),
+      resolveMessageFiles: () => [],
+      requiredFiles: () => [],
+      prepareMessageInput: (text: string) => ({ text, resultBindings: [] }),
+      runHerdr: () => assert.fail("Core project must not call legacy Herdr"),
+      writeChiefMessage: (record: { toSessionId: string; branch: string }) => {
+        assert.equal(record.branch, branch);
+        assert.equal(record.toSessionId, readProjectAssignment(runtime, repoKey, branch)?.id);
+        if (failHandoff) throw new Error("handoff publication failed");
+        handedOff = true;
+      },
+      launchCoreAssignedLead,
+      HERDSMAN_BUILD,
+      HERDSMAN_EXTENSION_PATH,
+      leadCoordinationTools: [],
+    } as unknown as Host);
+    const start = (base?: string) =>
+      project.executeStaff(
+        "project",
+        { action: "delegate", branch, task: "Do the work.", ...(base ? { base } : {}) },
+        undefined,
+        undefined,
+        ctx,
+      );
+    const assertDuplicateRefused = async (expectedDispatches: number) => {
+      const assignment = readProjectAssignment(runtime, repoKey, branch)!;
+      assert.ok(assignment);
+      const startup = readCoordinatorStartAttempt(runtime, assignment.id);
+      await assert.rejects(
+        start,
+        /Core assignment already exists; .*No Lead was launched and no task was sent/,
+      );
+      assert.equal(dispatches, expectedDispatches);
+      assert.deepEqual(readProjectAssignment(runtime, repoKey, branch), assignment);
+      assert.deepEqual(readCoordinatorStartAttempt(runtime, assignment.id), startup);
+    };
+    const output = await start();
+    assert.equal(output.details.status, "ready");
+    assert.equal(output.details.checkout, checkoutPath);
+    assert.equal(handedOff, true);
+    await assertDuplicateRefused(1);
+    const status = () =>
+      project.executeStaff("status", { action: "list" }, undefined, undefined, ctx);
+    assert.equal((await status()).details.work[0].status, "active");
+    live = false;
+    assert.equal((await status()).details.work[0].status, "unknown");
+    await assert.rejects(
+      () => project.executeStaff("stop", { action: "stop", branch }, undefined, undefined, ctx),
+      /only fresh delegation/,
+    );
+    branch = "project/incomplete-handoff";
+    failHandoff = true;
+    handedOff = false;
+    const incomplete = await start();
+    const assigned = readProjectAssignment(runtime, repoKey, branch)!;
+    assert.deepEqual(incomplete.details, {
+      ok: false,
+      action: "delegate",
+      status: "handoff_incomplete",
+      session: assigned.id,
+      branch,
+      checkout: assigned.checkoutPath,
+    });
+    const [notice] = incomplete.content;
+    assert.equal(notice?.type, "text");
+    assert.match(notice.text, /Startup verified.*handoff publication failed/);
+    assert.equal(SessionManager.open(assigned.piSessionFile!).getSessionId(), assigned.id);
+    assert.equal(git(["branch", "--show-current"], assigned.checkoutPath).stdout.trim(), branch);
+    assert.equal(readCoordinatorStartAttempt(runtime, assigned.id), undefined);
+    assert.equal(handedOff, false);
+    await assertDuplicateRefused(2);
+    branch = "project/ambiguous";
+    loseReply = true;
+    await assert.rejects(start, /checkout retained.*lost native launch response/);
+    const retained = readProjectAssignment(runtime, repoKey, branch)!;
+    assert.equal(readCoordinatorStartAttempt(runtime, retained.id)?.phase, "pending");
+    assert.equal(git(["branch", "--show-current"], retained.checkoutPath).stdout.trim(), branch);
+    assert.equal(handedOff, false);
+    await assertDuplicateRefused(3);
+
+    await t.test("Core comparison metadata shares fresh branch and commit policy", async () => {
+      loseReply = failHandoff = false;
+      const base = git(["symbolic-ref", "HEAD"]).stdout.trim();
+      assert.ok(base.startsWith("refs/heads/"));
+      assert.equal(
+        git([
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "-qm",
+          "new tip",
+          "--allow-empty",
+        ]).code,
+        0,
+      );
+      const sha = git(["rev-parse", "HEAD"]).stdout.trim();
+      // Only the primary branch points to the new tip until the first delegation.
+      for (const [name, explicit, target] of [
+        ["unique-commit", sha, base],
+        ["ambiguous-commit", sha, undefined],
+        ["explicit", base, base],
+        ["existing", base, "refs/heads/existing-comparison"],
+        ["lookup-failure", base, undefined],
+      ] as const) {
+        branch = `project/comparison-${name}`;
+        expectedComparison = target;
+        if (name === "existing") {
+          assert.equal(
+            git(["config", "--local", `branch.${branch}.herdsman-base`, target]).code,
+            0,
+          );
+        }
+        failComparisonLookup = name === "lookup-failure";
+        const result = await start(explicit);
+        assert.equal(result.details.status, "ready");
+        assert.equal(
+          result.details.comparison_warning,
+          failComparisonLookup ? "Could not initialize the branch comparison target." : undefined,
+        );
+      }
+    });
+  },
+);

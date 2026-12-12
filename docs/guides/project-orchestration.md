@@ -128,7 +128,7 @@ completion, failure and delivery semantics.
 
 ## Inspect and manage Git state
 
-Use [`git_inspect`](../reference/staff.md#git_inspect) to check the Manager's
+With a legacy Herdr Manager, use [`git_inspect`](../reference/staff.md#git_inspect) to check the Manager's
 primary checkout, compare revisions, or read a bounded commit log. These
 observations use local refs. With
 [Git management permission](../reference/configuration.md#manager-git-management),

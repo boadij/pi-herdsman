@@ -535,7 +535,7 @@ See [Staff tools](staff.md#remove_worktree) for the result contract.
 
 ### Local integration
 
-Local branch integration is exposed to an authorized Manager through the
+Local branch integration is exposed to an authorized legacy Herdr Manager through the
 `integrate_branch` staff tool, not a `/manager` slash command or Manager overview
 action. Its separate opt-in is available in Settings and in the verified
 Manager's repository permissions (`Inherit / Off / Fast-forward only /

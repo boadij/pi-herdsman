@@ -1,3 +1,4 @@
+import { legacyAgentExecution } from "./herdr.ts";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
@@ -7,7 +8,7 @@ import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "
 import { basename, dirname, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
-import { test, type TestContext } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
 import { Value } from "typebox/value";
 import type { RequestRecord, ManagedAgentState } from "./mailbox.ts";
 import { OperationError } from "./errors.ts";
@@ -3594,6 +3595,14 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
   }
 });
 
+// Startup scenarios share the file's private profile, but not durable assignments.
+afterEach(() => {
+  const root = join(PI_AGENT_ROOT, "pi-herdsman", "runtime", "supervision-v2");
+  if (!realFs.existsSync(root)) return;
+  for (const runtime of realFs.readdirSync(root))
+    realFs.rmSync(join(root, runtime, "assignments"), { recursive: true, force: true });
+});
+
 async function runManagerStartupScenario(
   mode:
     | "success"
@@ -7142,6 +7151,7 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
   resetAgentMailbox(mailbox);
   let discovered = false;
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -7219,6 +7229,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const grandchildMailbox = agentMailboxPath(WORKSPACE, "immediate-child");
   const nestedContext = fakeContext();
   const nested = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
     scope: {
       kind: "managed-agent",
@@ -7232,6 +7243,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   let nestedResult: Promise<Record<string, unknown>> | undefined;
   let quiesced: Promise<void> | undefined;
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
     scope: { kind: "root" },
     rootDelegationPolicy: () => "all",
@@ -11032,6 +11044,37 @@ test("public assignment normalizes invalid and unknown session sources", async (
   }
 });
 
+test("legacy continuation does not reopen a Core result's exact Pi session", async (t) => {
+  setLeadEnvironment();
+  const id = randomUUID();
+  const path = join(testTmpRoot, id + ".jsonl");
+  realFs.writeFileSync(path, "{}", "utf8");
+  nativeSessions.set(id, { id, path, cwd: "/tmp" });
+  const pi = fakePi();
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    nativeSessions.delete(id);
+    realFs.rmSync(path, { force: true });
+  });
+  const receipt = ownershipResult(id, LEAD_SESSION_ID, { path });
+  Object.assign(receipt.details, { workspaceId: "core-" + "a".repeat(32) + "-" + LEAD_SESSION_ID });
+  const context = fakeContext([receipt]);
+  registerExtension!(pi.pi as never);
+  await pi.events.get("session_start")![0](undefined, context);
+  const result = await agentTool(pi, "continue").execute(
+    "id",
+    { session: path, task: "resume the saved session" },
+    undefined,
+    undefined,
+    context,
+  );
+  assert.match(result.details.error.message, /Legacy Herdr cannot continue this execution/);
+  assert.equal(
+    pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
+    false,
+  );
+});
+
 test("session assignment rejects the controller's active session", async () => {
   setLeadEnvironment();
   nativeSessions.clear();
@@ -13736,6 +13779,7 @@ test("listing and transcript action retain distinct transcript-readiness callbac
     ),
   });
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -13813,7 +13857,13 @@ test("root assignments fail closed when delegation authority callbacks are missi
       }),
     } as Record<string, unknown>;
     delete options[missing];
-    const controller = createAgentController(pi.pi as never, options as any);
+    const controller = createAgentController(
+      pi.pi as never,
+      {
+        ...options,
+        legacyTerminal: legacyAgentExecution(pi.pi as never),
+      } as any,
+    );
     for (const params of [
       { action: "delegate", definition: "agent", task: "must reject" },
       {
@@ -13864,13 +13914,12 @@ test("root discovery fails closed without policy and preserves explicit unrestri
     reportWatcherError: () => undefined,
   };
   const discover = async (rootDelegationPolicy?: () => "all") => {
-    const controller = createAgentController(
-      fakePi().pi as never,
-      {
-        ...baseOptions,
-        rootDelegationPolicy,
-      } as any,
-    );
+    const pi = fakePi().pi as never;
+    const controller = createAgentController(pi, {
+      legacyTerminal: legacyAgentExecution(pi),
+      ...baseOptions,
+      rootDelegationPolicy,
+    } as any);
     return controller.action(context, { action: "list" } as any);
   };
   assert.deepEqual(
@@ -13900,6 +13949,7 @@ test("read_evidence revalidates project authority at execution and denies stale 
   const controller = createAgentController(
     pi.pi as never,
     {
+      legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -13965,6 +14015,7 @@ test("root read_evidence reads same-root published results without project assig
   const controller = createAgentController(
     pi.pi as never,
     {
+      legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -14066,6 +14117,7 @@ test("root assignments reject stale ownership and unauthorized cross-directory r
   const controller = createAgentController(
     pi.pi as never,
     {
+      legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       rootDelegationPolicy: () => "all",
       rootDelegationGeneration: () => generation,

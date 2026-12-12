@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import { execFile, spawn, spawnSync } from "node:child_process";
+import { constants, lstatSync } from "node:fs";
 import {
   access,
   copyFile,
@@ -11,7 +13,6 @@ import {
   readdir,
   realpath,
   rm,
-  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -19,9 +20,33 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, promisify } from "node:util";
+import { isDeepStrictEqual, parseArgs, promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
-import { matchesProjectMessageContent } from "./smoke-faux.mjs";
+import {
+  herdrCoreCases,
+  herdrCoreLeafTask,
+  herdrCoreParentTask,
+  coreHierarchyTask,
+  matchesProjectMessageContent,
+} from "./smoke-faux.mjs";
+import {
+  isHerdrCoreHandlerStage,
+  herdrCoreExecutables,
+  installedHerdrCoreSmokeArtifacts,
+  installedSmokePackage,
+  herdrCoreRelay,
+  publicSmokeSummaryDirectory,
+  writeHerdrCorePublicSummary,
+  startHerdrCoreProvider,
+  startHerdrCoreServer,
+  sanitizeHerdrCorePublicText,
+  verifyHerdrCoreIdentity,
+  verifyHerdrCoreLead,
+} from "./herdr-core-smoke.mjs";
+import { macCandidate, matchesMacStartup, verifiedMacStartup } from "./mac-smoke-process.mjs";
+import { parseCoreProcessSnapshot } from "../extension/herdr-core-process.ts";
+import packageMetadata from "../package.json" with { type: "json" };
+import { preparePiAuth, resolveConfiguredSmokeModel } from "./live-smoke-pi.ts";
 import {
   correlatedOwnedAgentQuestion,
   correlatedOwnerMessage,
@@ -34,6 +59,20 @@ import {
 
 export { matchesProjectMessageContent };
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  chiefLeaseIsHeld,
+  coordinationMessageDelivered,
+  listCoordinatorStartupRecords,
+  managerDescriptorPath,
+  readCoordinatorDefinitionBinding,
+  readLeadCoordinationState,
+  readProjectAssignment,
+  readChiefDescriptor,
+  readManagerDescriptorStatus,
+  readManagerRecoveryReference,
+  supervisionRuntime,
+} from "../extension/supervision.ts";
+import { readManagerLockStatus } from "../extension/lock.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,8 +88,94 @@ const worktreePi = join(
 export function worktreePiCommand(args) {
   return [process.execPath, worktreePi, ...args];
 }
+
+export function coreManagerDescriptorMatches(status, expected) {
+  const descriptor = status?.descriptor;
+  const binding = descriptor?.nativeIdentity?.binding;
+  return (
+    status?.live === true &&
+    descriptor.piSessionId === expected.piSessionId &&
+    descriptor.canonicalRepoKey === expected.canonicalRepoKey &&
+    descriptor.nativeIdentity.backend === "core" &&
+    binding.server.id === expected.coreIdentity.coreId &&
+    binding.server.endpoint === expected.coreIdentity.endpoint &&
+    binding.session.id === expected.piSessionId &&
+    binding.session.path === expected.sessionFile &&
+    binding.process.pid === expected.process.pid &&
+    binding.process.address === expected.process.address &&
+    binding.process.created === expected.process.created
+  );
+}
+
+export function coreProfileManagerObserver({ chief, cwd, repoKey, started }) {
+  let pending;
+  let published = started;
+  return ({ path, readStatus, readLock, readStartup }) => {
+    // Only the missing-file probe may enter the gap path. Strict reader errors carry no claim.
+    try {
+      lstatSync(path);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      const lock = readLock(path + ".lock");
+      if (!lock) {
+        requireSmokeEvidence(
+          started || (!pending && !published),
+          "Manager disappeared during startup",
+        );
+        if (started)
+          requireSmokeEvidence(readStatus() === undefined, "Manager reappeared during shutdown");
+        return { done: !!started };
+      }
+      if (started) {
+        requireSmokeEvidence(
+          lock.live && isDeepStrictEqual(lock.claim, started.claim),
+          "Manager shutdown lock changed",
+        );
+        return { done: false };
+      }
+      const { records, problems } = readStartup();
+      const [attempt] = records;
+      const execution = attempt?.core?.execution;
+      requireSmokeEvidence(
+        !published &&
+          lock?.live &&
+          problems.length === 0 &&
+          records.length === 1 &&
+          attempt.role === "manager" &&
+          attempt.phase === "claimed" &&
+          attempt.canonicalRepoKey === repoKey &&
+          attempt.checkoutPath === cwd &&
+          attempt.core?.leaseId === chief.leaseId &&
+          isDeepStrictEqual(attempt.core.owner, chief.nativeIdentity?.binding) &&
+          execution?.process.pid === lock.claim.pid &&
+          (!pending || isDeepStrictEqual(pending, { attempt, claim: lock.claim })),
+        "Unverified Manager startup lock",
+      );
+      pending = { attempt, claim: lock.claim };
+      return { done: false, execution };
+    }
+    const status = readStatus();
+    requireSmokeEvidence(status?.live, "Manager profile authority unavailable");
+    const child = status.descriptor;
+    requireSmokeEvidence(
+      child.nativeIdentity?.binding.process.pid === child.claim.pid &&
+        (!published || isDeepStrictEqual(child, published)) &&
+        (!pending ||
+          (isDeepStrictEqual(child.claim, pending.claim) &&
+            isDeepStrictEqual(child.nativeIdentity.binding, pending.attempt.core.execution))),
+      "Manager profile authority changed",
+    );
+    published = child;
+    return { done: !started, value: child };
+  };
+}
+
 const scenarioNames = [
-  "core",
+  "herdr-tui",
+  "herdr-core",
+  "herdr-core-supervision",
+  "herdr-core-recovery",
+  "herdr-cross-backend",
   "continuation",
   "chief-tree",
   "role-switching",
@@ -66,7 +191,6 @@ const scenarioNames = [
   "agent-crash-recovery",
   "deep-chain",
 ];
-const SMOKE_MODEL_KEY = "pi-herdsman.smoke-model";
 const MAX_SOCKET_PATH_BYTES = 100;
 const MAX_SESSION_BYTES = 8 * 1024 * 1024;
 const MAX_CHIEF_TREE_RESULT_BYTES = 16 * 1024;
@@ -101,7 +225,7 @@ const MANAGED_AGENT_IDENTITY_KEYS = [
 
 export function parseScenario(args) {
   if (args.length > 1) throw new Error(`unexpected smoke argument: ${args[1]}`);
-  const scenario = args[0] ?? "core";
+  const scenario = args[0] ?? "herdr-tui";
   if (!scenarioNames.includes(scenario)) throw new Error(`unknown smoke scenario: ${scenario}`);
   return scenario;
 }
@@ -294,16 +418,346 @@ export async function captureManagerLeadDiagnostics(ctx, paneId, readPane = nest
   }
 }
 
-export function formatSmokeFailure(error, stage) {
-  const name = typeof error?.name === "string" ? error.name : typeof error;
-  const message = typeof error?.message === "string" ? error.message : String(error);
-  if (error?.code === "SMOKE_STALLED" || error?.code === "SMOKE_TIMEOUT") {
-    const smoke = error.smoke ?? {};
-    if (smoke.stage === "manager-bootstrap-correlated-child")
-      return `${name}: ${message}\nstage: ${smoke.stage}\nkind: ${error.code === "SMOKE_STALLED" ? "STALLED" : "TIMEOUT"}\nelapsed: ${smoke.elapsedMs ?? "unknown"}ms\ninactive: ${smoke.inactiveMs ?? "unknown"}ms\nmanager bootstrap delegation: ${JSON.stringify(managerBootstrapDelegationProjection(smoke.lastProgress))}`;
-    return `${name}: ${message}\nstage: ${smoke.stage ?? stage ?? "not recorded"}\nkind: ${error.code === "SMOKE_STALLED" ? "STALLED" : "TIMEOUT"}\nelapsed: ${smoke.elapsedMs ?? "unknown"}ms\ninactive: ${smoke.inactiveMs ?? "unknown"}ms\nlast progress: ${JSON.stringify(smoke.lastProgress ?? null)}\nlast evidence: ${JSON.stringify(smoke.lastEvidence ?? null)}\nlast observation error: ${smoke.lastObservationError ?? "none"}`;
+export async function observeCoreManagerActivation({ verifyProvider, readStatus, readScreen }) {
+  const errors = [];
+  let status;
+  let screenText;
+  try {
+    await verifyProvider();
+  } catch {
+    return {
+      status,
+      descriptor: "unknown",
+      indicators: null,
+      errors: ["provider-verification-failed"],
+    };
   }
-  return `stage: ${stage ?? "not recorded"}\nerror: ${name}: ${message}`;
+  try {
+    status = await readStatus();
+    if (
+      status !== undefined &&
+      (!status ||
+        typeof status !== "object" ||
+        typeof status.live !== "boolean" ||
+        !status.descriptor ||
+        typeof status.descriptor !== "object")
+    ) {
+      status = undefined;
+      errors.push("manager-status-malformed");
+    }
+  } catch {
+    return {
+      status,
+      descriptor: "unknown",
+      indicators: null,
+      errors: ["manager-status-unavailable"],
+    };
+  }
+  try {
+    const screen = await readScreen();
+    if (typeof screen?.text !== "string") errors.push("terminal-read-missing-text");
+    else screenText = screen.text;
+  } catch {
+    errors.push("terminal-read-failed");
+  }
+  const indicators = screenText === undefined ? null : coreManagerScreenIndicators(screenText);
+  return {
+    status,
+    descriptor: errors.length ? "unknown" : status?.live ? "live" : status ? "not-live" : "absent",
+    indicators,
+    errors,
+  };
+}
+
+const SMOKE_DIAGNOSTIC_LIMIT = 8192;
+const SMOKE_SAFE_CODES = new Set([
+  "request-validation-refused",
+  "request-correlation-refused",
+  "request-size-refused",
+  "pane_not_found",
+  "agent-task-mismatch",
+  "lead-prompt-mismatch",
+  "delegation-refused",
+  "agent-result-mismatch",
+  "delegation-uncorrelated",
+  "fixture-tool-unavailable",
+  "fixture-response-invalid",
+  "agent-not-completed",
+  "fixture-assertion",
+  "fixture-syntax-error",
+  "fixture-type-error",
+  "fixture-handler-error",
+  "routing-mismatch",
+  "pi-not-found",
+  "pi-executable-mismatch",
+  "pi-version-mismatch",
+  "shell-identity-mismatch",
+  "manager-descriptor-missing-live-lease",
+  "manager-descriptor-present-lease-missing",
+  "observation error",
+  "waiting-for-result",
+  "useful-evidence",
+  "absent",
+  "error",
+  "success",
+  "completed",
+  "failed",
+  "pending",
+  "unknown",
+  "none",
+]);
+const SMOKE_STAGE_LABELS = new Set([
+  "active-stop-agent-ready",
+  "active-stop-cleanup",
+  "active-stop-closure-proof",
+  "active-stop-confirmation",
+  "active-stop-continuation",
+  "active-stop-no-replay-before-continuation",
+  "active-stop-pane-removed",
+  "active-stop-root-ready",
+  "agent-terminal-failure-result",
+  "agent-terminal-failure-retired",
+  "agent-terminal-failure-root-agent",
+  "assignment-absence-reconciliation",
+  "candidate-start",
+  "chief-manager-activation",
+  "chief-manager-delegate-first",
+  "chief-tree-branch",
+  "chief-tree-branch-load",
+  "chief-tree-branch-tree-snapshot",
+  "chief-tree-follow-up",
+  "chief-tree-selection",
+  "chief-tree-selection-move",
+  "chief-tree-startup",
+  "continuation-execution-settings",
+  "continuation-first-cleanup",
+  "continuation-first-generation",
+  "continuation-first-result",
+  "continuation-follow-up",
+  "continuation-remove-overrides",
+  "continuation-second-generation",
+  "herdr-core-admission",
+  "herdr-core-delegate",
+  "herdr-core-lead-dispatch",
+  "herdr-core-lead-exit",
+  "herdr-core-lead-quit",
+  "herdr-core-preflight",
+  "herdr-core-provider",
+  "preflight-build",
+  "isolation",
+  "herdr-core-prompt-dispatch",
+  "herdr-core-server",
+  "herdr-core-server-exit",
+  "herdr-core-server-stop",
+  "herdr-core-supervision-cleanup",
+  "herdr-core-public-summary",
+  "core-recovery-idle",
+  "core-recovery-exit",
+  "core-recovery-historical-settlement",
+  "core-recovery-historical-status",
+  "core-recovery-launcher-session",
+  "core-recovery-restore",
+  "core-recovery-live-start",
+  "core-recovery-steer-ack",
+  "core-recovery-steer-receiver",
+  "core-recovery-live-settlement",
+  "core-delegation",
+  "core-assigned-lead-hierarchy",
+  "core-assigned-lead-staff",
+  "core-assigned-lead-exit",
+  "core-chief-project-result",
+  "core-chief-fresh",
+  "core-chief-profile",
+  "core-chief-profile-startup",
+  "core-chief-profile-shutdown",
+  "core-manager-activation",
+  "core-manager-lead-identity",
+  "core-manager-ordinary-lead-admission",
+  "core-manager-readonly-preflight",
+  "core-manager-ready-turn",
+  "core-manager-release",
+  "crash-recovery-accepted-generations",
+  "crash-recovery-final-result",
+  "crash-recovery-initial-owner-ready",
+  "crash-recovery-new-generation",
+  "crash-recovery-outcome",
+  "crash-recovery-owner-reopened",
+  "crash-recovery-parent-steer-result",
+  "crash-recovery-ready",
+  "crash-recovery-restored-controller-list",
+  "crash-recovery-server-stopped",
+  "crash-recovery-stop-receipt-persisted",
+  "deep-chain-delegation",
+  "descendant-cleanup",
+  "executor-loss-verification",
+  "fresh-delegation",
+  "fresh-session-identity",
+  "graceful-close",
+  "graceful-close-validation",
+  "graceful-resume",
+  "graceful-resume-placement",
+  "graceful-resume-validation",
+  "initial-assignment-validation",
+  "initial-topology-validation",
+  "lead-context-seed",
+  "lead-ready-handshake",
+  "manager-away-before-project-message",
+  "manager-bootstrap-active",
+  "manager-bootstrap-command",
+  "manager-bootstrap-confirmation-visible",
+  "manager-bootstrap-correlated-child",
+  "manager-bootstrap-first-delegation",
+  "manager-bootstrap-fresh-herdr-topology",
+  "manager-bootstrap-fresh-session",
+  "manager-bootstrap-herdr-identity",
+  "manager-handoff-assignment",
+  "manager-handoff-consumed",
+  "manager-handoff-delivered",
+  "manager-handoff-manager-absent",
+  "manager-handoff-reentered",
+  "manager-handoff-retained",
+  "manager-handoff-root-agent",
+  "manager-handoff-native-setup",
+  "manager-handoff-native-shell-discovery",
+  "manager-leave-command-submission",
+  "manager-leave-output-wait",
+  "manager-merge-assignment",
+  "manager-merge-complete",
+  "manager-merge-lead-source",
+  "manager-merge-ordinary-lead-setup",
+  "manager-merge-ordinary-lead-pane",
+  "manager-merge-ordinary-lead-launch",
+  "manager-merge-ordinary-lead-active",
+  "manager-merge-root-agent",
+  "manager-mode-active-wait",
+  "manager-mode-command",
+  "manager-removal-approval-pending",
+  "manager-removal-approval-request",
+  "manager-removal-approval-safety-refusal",
+  "manager-removal-approval-ui",
+  "manager-removal-assignment-retired",
+  "manager-removal-cancel",
+  "manager-removal-cancelled",
+  "manager-removal-clean-confirmation-dialog",
+  "manager-removal-clean-pending-approval",
+  "manager-removal-clean-pending-request",
+  "manager-removal-clean-pending-result",
+  "manager-removal-confirmation-dialog",
+  "manager-removal-guarded-executor",
+  "manager-removal-pending-request",
+  "manager-removal-pending-result",
+  "manager-removal-preauthorization",
+  "manager-removal-preauthorization-required",
+  "manager-removal-reload",
+  "manager-removal-reload-restored-session",
+  "manager-turnover-leave",
+  "manager-turnover-reenter",
+  "missing-worktree",
+  "nested-herdr-ready",
+  "post-leave-validation",
+  "project-message-delivery",
+  "resume-manager-turnover-leave",
+  "resume-manager-turnover-reenter",
+  "retired-assignment-resume-rejected",
+  "supervisor-agent-chief-tool-snapshot",
+  "supervisor-agent-lead-before-snapshot",
+  "supervisor-agent-lead-tool-snapshot",
+  "supervisor-agent-result-delivery",
+  "supervisor-agent-startup",
+  "terminal-failure-assignment",
+  "terminal-failure-delegation",
+  "terminal-failure-manager-start",
+  "terminal-failure-report",
+  "terminal-failure-root-session",
+  "terminal-failure-settlement-and-report",
+  ...scenarioNames,
+]);
+const SMOKE_ERROR_NAMES = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+]);
+const SMOKE_SAFE_ERROR_CODES = new Set(["SMOKE_STALLED", "SMOKE_TIMEOUT", "pane_not_found"]);
+
+function smokeDiagnosticValue(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "<omitted>";
+  const safe = {};
+  if (Object.hasOwn(value, "pane")) safe.pane = "<redacted>";
+  for (const field of ["reason", "phase", "resultState", "status"]) {
+    if (Object.hasOwn(value, field) && SMOKE_SAFE_CODES.has(value[field]))
+      safe[field] = value[field];
+  }
+  return safe;
+}
+
+function smokeErrorLabel(value, fallback) {
+  return SMOKE_STAGE_LABELS.has(value) ? value : fallback;
+}
+
+function smokeErrorCause(error, depth = 0) {
+  if (!error || depth > 3) return "";
+  const reason = SMOKE_SAFE_CODES.has(error.reason) ? ` [${error.reason}]` : "";
+  const name = SMOKE_ERROR_NAMES.has(error.name) ? error.name : "Error";
+  const current = `${name}${reason}`;
+  const cause = smokeErrorCause(error.cause, depth + 1);
+  return cause ? `${current}; caused by ${cause}` : current;
+}
+
+export function formatSmokeFailure(error, stage) {
+  const cause = smokeErrorCause(error) || "Error: <unavailable>";
+  const smoke = error?.smoke ?? {};
+  const safeStage = smokeErrorLabel(smoke.stage, smokeErrorLabel(stage, "not recorded"));
+  const handlerStage = isHerdrCoreHandlerStage(error?.handlerStage)
+    ? `\nhandler stage: ${error.handlerStage}`
+    : "";
+  if (handlerStage) {
+    const reason = SMOKE_SAFE_CODES.has(error.reason) ? error.reason : "unclassified";
+    let detail = "";
+    if (reason === "fixture-tool-unavailable") {
+      const catalog = ["absent", "null", "empty", "wrong"].includes(error.catalog)
+        ? error.catalog
+        : "unknown";
+      const declaration = ["present", "absent"].includes(error.declaration)
+        ? error.declaration
+        : "unknown";
+      detail = "\nrequest catalog: " + catalog + "\nPi delegate_agent declaration: " + declaration;
+    }
+    return `stage: ${safeStage}${handlerStage}\nreason: ${reason}${detail}`.slice(
+      0,
+      SMOKE_DIAGNOSTIC_LIMIT,
+    );
+  }
+  if (error?.code === "SMOKE_STALLED" || error?.code === "SMOKE_TIMEOUT") {
+    const reason = SMOKE_SAFE_CODES.has(error.reason) ? `\nreason: ${error.reason}` : "";
+    const common = `${cause}\nstage: ${safeStage}${handlerStage}\nkind: ${error.code === "SMOKE_STALLED" ? "STALLED" : "TIMEOUT"}${reason}\nelapsed: ${Number.isFinite(smoke.elapsedMs) ? Math.max(0, smoke.elapsedMs) : "unknown"}ms\ninactive: ${Number.isFinite(smoke.inactiveMs) ? Math.max(0, smoke.inactiveMs) : "unknown"}ms`;
+    if (smoke.stage === "manager-bootstrap-correlated-child")
+      return `${common}\nmanager bootstrap delegation: ${JSON.stringify(managerBootstrapDelegationProjection(smoke.lastProgress))}`.slice(
+        0,
+        SMOKE_DIAGNOSTIC_LIMIT,
+      );
+    return `${common}\nlast progress: ${JSON.stringify(smokeDiagnosticValue(smoke.lastProgress ?? null))}\nlast evidence: ${JSON.stringify(smokeDiagnosticValue(smoke.lastEvidence ?? null))}\nlast observation error: ${smoke.lastObservationError == null ? "none" : "<redacted>"}`.slice(
+      0,
+      SMOKE_DIAGNOSTIC_LIMIT,
+    );
+  }
+  const stack =
+    typeof error?.stack === "string"
+      ? error.stack
+          .split("\n")
+          .slice(1, 13)
+          .map((line) => {
+            const match = line.match(/\bat ([A-Za-z_$][\w.$-]{0,79})/u);
+            return match ? `at ${match[1]}` : "at <omitted>";
+          })
+          .join("\n")
+      : "";
+  const diagnostic = `stage: ${safeStage}${handlerStage}\nerror: ${cause}${error?.reason ? `\nreason: ${SMOKE_SAFE_CODES.has(error.reason) ? error.reason : "unclassified"}` : ""}${stack ? "\n" + stack : ""}`;
+  return diagnostic.slice(0, SMOKE_DIAGNOSTIC_LIMIT);
 }
 
 export function managerBootstrapDelegationProjection(progress = {}) {
@@ -350,6 +804,136 @@ export function managerBootstrapDelegationState(contents, branch) {
 
 function markStage(ctx, stage) {
   ctx.stage = stage;
+}
+
+function stripTuiAnsiAndControls(text) {
+  const characters = Array.from(text);
+  let result = "";
+  for (let index = 0; index < characters.length; index++) {
+    const code = characters[index].codePointAt(0);
+    if (code === 0x1b) {
+      const next = characters[index + 1];
+      if (next === "[") {
+        index += 2;
+        while (index < characters.length) {
+          const current = characters[index].codePointAt(0);
+          if (current >= 0x40 && current <= 0x7e) break;
+          index++;
+        }
+      } else if (next === "]") {
+        index += 2;
+        while (index < characters.length) {
+          if (characters[index].codePointAt(0) === 0x07) break;
+          if (characters[index] === "\u001b" && characters[index + 1] === "\\") {
+            index++;
+            break;
+          }
+          index++;
+        }
+      }
+      continue;
+    }
+    if ((code < 0x20 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)) continue;
+    result += characters[index];
+  }
+  return result;
+}
+
+export function parseCoreManagerErrorLine(text) {
+  const line = stripTuiAnsiAndControls(String(text))
+    .split(/[\r\n]/u)
+    .find((candidate) => /(?:Error:|failed|Manager unavailable:)/iu.test(candidate));
+  if (!line) return undefined;
+  return line
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/giu, "<uuid>")
+    .replace(/\b(?:Bearer\s+)?[A-Za-z0-9_-]{20,}\b/gu, "<token>")
+    .replace(/~[\\/][^\r\n]*/gu, "<home-relative-path>")
+    .replace(/\/(?:[^/\r\n]+\/)+[^\r\n]*/gu, "<absolute-path>")
+    .replace(/\b[A-Za-z]:\\[^\r\n]*/gu, "<absolute-path>")
+    .replaceAll(homedir(), "<user-home>")
+    .slice(0, 240);
+}
+
+export function coreManagerScreenIndicators(text) {
+  const screen = String(text);
+  const surfacedLine = parseCoreManagerErrorLine(screen);
+  const surfacedError = screen.match(
+    /Error:\s*([A-Za-z_$][\w.$]*(?:Error|Exception))\s*:\s*([^\r\n]*)/u,
+  );
+  const redactErrorMessage = (value) =>
+    value
+      .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/giu, "<uuid>")
+      .replace(/\b(?:Bearer\s+)?[A-Za-z0-9_-]{24,}\b/gu, "<token>")
+      .replace(/~[\\/][^\r\n]*/gu, "<home-relative-path>")
+      .replace(/\/(?:[^/\r\n]+\/)+[^\r\n]*/gu, "<absolute-path>")
+      .replace(/\b[A-Za-z]:\\[^\r\n]*/gu, "<absolute-path>")
+      .replaceAll(homedir(), "<user-home>")
+      .slice(0, 240);
+  const knownErrors = [
+    ["HERDR_SOCKET_PATH is required", "socket-path-required", "HERDR_SOCKET_PATH is required"],
+    [
+      "/manager requires",
+      "manager-requirement",
+      "/manager requires a valid Lead session and repository",
+    ],
+    [
+      "This project already has an active Manager",
+      "manager-conflict",
+      "This project already has an active Manager",
+    ],
+    [
+      "Manager repository could not be verified",
+      "repository-unverified",
+      "Manager repository could not be verified",
+    ],
+    [
+      "Manager identity changed during activation",
+      "manager-identity-changed",
+      "Manager identity changed during activation",
+    ],
+    [
+      "Manager coordination state could not be persisted",
+      "coordination-persist-failed",
+      "Manager coordination state could not be persisted",
+    ],
+  ];
+  const knownError = knownErrors.find(([needle]) => screen.includes(needle));
+  const hasError = screen.includes("Error:") || screen.includes("failed");
+  return {
+    transitionError: knownError
+      ? {
+          category: knownError[1],
+          name: surfacedError?.[1] ?? null,
+          message: surfacedError ? redactErrorMessage(surfacedError[2]) : knownError[2],
+          ...(surfacedLine ? { surfacedLine } : {}),
+        }
+      : hasError
+        ? {
+            category: "unclassified",
+            name: surfacedError?.[1] ?? null,
+            message: surfacedError
+              ? redactErrorMessage(surfacedError[2])
+              : "Unclassified role transition error",
+            ...(surfacedLine ? { surfacedLine } : {}),
+          }
+        : null,
+    commandFeedback: [
+      ...(screen.includes("Manager mode active.") ? ["manager-activated"] : []),
+      ...(screen.includes("Manager mode is already active.") ? ["manager-already-active"] : []),
+      ...(screen.includes("Manager unavailable:") ? ["manager-unavailable"] : []),
+      ...(screen.includes("This project already has an active Manager")
+        ? ["manager-conflict"]
+        : []),
+    ],
+    transition: [
+      ...(screen.includes("HERDR_SOCKET_PATH is required") ? ["socket-path-required"] : []),
+      ...(screen.includes("/manager requires") ? ["manager-requirement-error"] : []),
+      ...(screen.includes("Manager mode is not active") ? ["manager-not-active"] : []),
+      ...(hasError ? ["transition-error"] : []),
+    ],
+    managerActive:
+      screen.includes("Manager mode active.") || screen.includes("Manager mode is already active."),
+  };
 }
 
 function smokeWaitError(
@@ -459,18 +1043,7 @@ export async function resolveSmokeModel(override, execute = run) {
     if (!model) throw new Error("smoke --model must not be empty");
     return model;
   }
-  try {
-    const { stdout } = await execute("git", ["config", "--get", SMOKE_MODEL_KEY], {
-      cwd: repoRoot,
-    });
-    const model = stdout.trim();
-    if (model) return model;
-  } catch (error) {
-    if (error?.code !== 1) throw error;
-  }
-  throw new Error(
-    `smoke model is not configured; run: git config --local ${SMOKE_MODEL_KEY} 'provider/model:thinking' or pass --model`,
-  );
+  return resolveConfiguredSmokeModel(repoRoot, execute);
 }
 
 export function selectSmokeModel(args, execute = run) {
@@ -2380,6 +2953,41 @@ export async function observeTerminalOwnerMessage(ctx, identity, receipt, toolNa
   }
 }
 
+async function readMacStartupJson(path, limit) {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!file) return;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > limit) return;
+    const bytes = Buffer.alloc(stat.size + 1);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead === stat.size) return JSON.parse(bytes.toString("utf8", 0, bytesRead));
+  } finally {
+    await file.close();
+  }
+}
+
+export function macAssignment(entries, ownerId, label) {
+  const { identity } = coreDelegationEdge(entries, label);
+  if (!identity || !ownerId) return;
+  const accepted = entries.filter(
+    (entry) =>
+      entry.type === "custom" &&
+      entry.customType === "pi-herdsman-agent-accepted-assignment" &&
+      entry.data?.owner_session_id === ownerId &&
+      entry.data?.agent === label,
+  );
+  if (accepted.length !== 1) return;
+  const receipt = accepted[0].data;
+  if (receipt.session_id === identity.piSessionId && receipt.request_id === identity.requestId)
+    return receipt;
+}
+
 export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
   for (const role of ["implementer", "next"]) {
     const agentLabel = `smoke-core-${role}`;
@@ -3002,6 +3610,55 @@ async function coreNestedDelegationDiagnostics(ctx, rootContents) {
   };
 }
 
+// Only the first ordinary Lead turn has a unique, history-free request here.
+export async function initialCoreDeclaration(error, readLead, cwd) {
+  if (error.reason !== "fixture-tool-unavailable" || error.cause?.initialLead !== true)
+    return "unknown";
+  try {
+    const { contents } = await readLead();
+    const [header, ...entries] = contents
+      .trimEnd()
+      .split(/\r?\n/u)
+      .map((line) => JSON.parse(line));
+    if (
+      header.type !== "session" ||
+      header.cwd !== cwd ||
+      entries.some((entry) => !entry.type || entry.type === "session")
+    )
+      return "unknown";
+    const messages = entries
+      .filter((entry) => entry.type === "message")
+      .map((entry) => entry.message);
+    const first = messages.findIndex((message) => message.role !== "system");
+    const user = messages[first];
+    if (
+      first < 1 ||
+      user.role !== "user" ||
+      messageText(user.content) !== herdrCoreCases[0].prompt ||
+      messages.length > first + 2 ||
+      messages
+        .slice(first + 1)
+        .some((message) => message.role !== "assistant" || message.stopReason !== "error")
+    )
+      return "unknown";
+    const systems = messages.slice(0, first);
+    for (const message of systems) {
+      for (const delta of [message.toolsAdded, message.toolsRemoved]) {
+        if (
+          delta !== undefined &&
+          (!Array.isArray(delta) || delta.some((tool) => typeof tool?.name !== "string"))
+        )
+          return "unknown";
+      }
+    }
+    return getCurrentTools(systems).some((tool) => tool.name === "delegate_agent")
+      ? "present"
+      : "absent";
+  } catch {
+    return "unknown";
+  }
+}
+
 function summarizeSession(contents) {
   const entries = sessionEntries(contents);
   const header = entries.find((entry) => entry.type === "session");
@@ -3174,11 +3831,16 @@ export async function preflight(pkg, runCommand = run) {
 export async function startParent(
   paths,
   owned,
-  { spawnProcess = spawn, tryHerdrCommand = tryHerdr, wait = waitForEvidence } = {},
+  {
+    spawnProcess = spawn,
+    tryHerdrCommand = tryHerdr,
+    wait = waitForEvidence,
+    baseEnv = process.env,
+  } = {},
 ) {
   const name = `phs-${randomUUID().slice(0, 12)}`;
   nestedHerdrApiSocketPath(paths, name);
-  const env = parentControlEnv(process.env, paths, name);
+  const env = parentControlEnv(baseEnv, paths, name);
   const server = spawnProcess("herdr", ["--session", name, "server"], {
     env,
     stdio: ["ignore", "ignore", "pipe"],
@@ -3259,8 +3921,8 @@ async function preflightParent(pkg, parentEnv) {
   return { herdrClientVersion };
 }
 
-async function createIsolation() {
-  const root = await mkdtemp(join(await realpath("/tmp"), "phs-"));
+async function createIsolation(parent = "/tmp") {
+  const root = await mkdtemp(join(await realpath(parent), "phs-"));
   const paths = {
     root,
     xdgConfig: join(root, "xdg-config"),
@@ -3289,39 +3951,11 @@ async function createIsolation() {
   }
 }
 
-async function linkIfPresent(source, target) {
-  try {
-    await symlink(source, target);
-    return true;
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-export async function preparePi(paths, model, execute = run) {
-  const sourceAgentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+export function preparePi(paths, model, execute = run) {
   const env = isolatedEnv(process.env, paths);
-  const authArgs = ["auth", "check", "--model", model, "--no-refresh"];
-  try {
-    await execute("pi", authArgs, {
-      env,
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    return "ambient";
-  } catch {
-    if (!(await linkIfPresent(join(sourceAgentDir, "auth.json"), paths.authLink)))
-      throw new Error("Pi auth check failed and no current auth.json is available");
-    try {
-      await execute("pi", authArgs, {
-        env,
-        stdio: ["ignore", "ignore", "ignore"],
-      });
-      return "auth.json symlink";
-    } catch {
-      throw new Error("Pi auth check failed with ambient credentials and auth.json");
-    }
-  }
+  return preparePiAuth(paths.authLink, model, (args) =>
+    execute("pi", args, { env, stdio: ["ignore", "ignore", "ignore"] }),
+  );
 }
 
 export async function prepareFauxAgentOverlays(paths, extensionPath, names, execution = "") {
@@ -3336,13 +3970,14 @@ export async function prepareFauxAgentOverlays(paths, extensionPath, names, exec
   }
 }
 
-async function prepareHerdr(paths) {
+async function prepareHerdr(paths, baseEnv = process.env) {
+  const env = isolatedEnv(baseEnv, paths);
   await run("herdr", ["config", "check"], {
-    env: isolatedEnv(process.env, paths),
+    env,
     stdio: ["ignore", "ignore", "pipe"],
   });
   await run("herdr", ["integration", "install", "pi"], {
-    env: isolatedEnv(process.env, paths),
+    env,
     stdio: ["ignore", "ignore", "pipe"],
   });
   await access(paths.herdrStateExtension);
@@ -3542,7 +4177,7 @@ export function requireNestedHerdrServer(status, sessionName, baseline) {
 }
 
 async function startCandidate(ctx) {
-  assert.equal(ctx.candidateExtension, join(ctx.repoRoot, "dist", "index.js"));
+  assert.ok(isAbsolute(ctx.candidateExtension), "candidate extension path must be absolute");
   assert.equal(
     ctx.herdrStateExtension,
     join(ctx.paths.piAgent, "extensions", "herdr-agent-state.ts"),
@@ -3602,12 +4237,13 @@ async function startCandidate(ctx) {
   await run("herdr", ["pane", "run", paneId, rootCandidateCommand(candidateCommand)], {
     env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
   });
-  const simulatedCore = ctx.scenario === "core" && ctx.simulated;
+  const simulatedCore = ctx.scenario === "herdr-tui" && ctx.simulated;
+
   const started = await waitForEvidence(
     ctx,
     "candidate-start",
     async () => {
-      const observed = await tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+      const observed = await observeCandidatePane(ctx, paneId);
       const observationError = candidateStartObservationError(observed, paneId);
       if (observationError) return observationError;
       const matches = candidateProcess(
@@ -3623,7 +4259,8 @@ async function startCandidate(ctx) {
         ctx.herdrStateExtension,
         "candidate-start",
       );
-      if (matches.length > 0 && ctx.scenario === "core")
+
+      if (matches.length > 0 && ctx.scenario === "herdr-tui")
         ctx.coreCandidateStartRecords = sanitizedProcessRecords(inspection.records);
       const root =
         matches.length === 1 && Number.isSafeInteger(matches[0].pid) && matches[0].pid > 0
@@ -4681,7 +5318,7 @@ async function smokeRootManagerLease(ctx, managerPath) {
       sessionEntries(session.contents)[0]?.id === descriptor.piSessionId,
     "Manager lease does not match the exact fixture session",
   );
-  const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", ctx.rootPaneId]);
+  const info = await managerCandidatePane(ctx, ctx.rootPaneId);
   const foreground = info.process_info?.foreground_processes ?? [];
   if (ctx.smokeRootManagerPid === undefined) {
     const processes = candidateProcess(info, ctx.candidateExtension, ctx.herdrStateExtension);
@@ -4826,7 +5463,7 @@ async function runManagerHandoffSmoke(ctx) {
       let errorCategory = "none";
       let processProof = null;
       try {
-        const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", lead.pane_id]);
+        const info = await managerCandidatePane(ctx, lead.pane_id);
         const processes = candidateProcess(info, ctx.candidateExtension, ctx.herdrStateExtension);
         processCount = processes.length;
         if (processes.length) {
@@ -4966,7 +5603,7 @@ async function runManagerHandoffSmoke(ctx) {
     "smoke-faux-provenance.jsonl",
   );
   const leadProcessPid = async () => {
-    const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", lead.pane_id]);
+    const info = await managerCandidatePane(ctx, lead.pane_id);
     const processes = candidateProcess(info, ctx.candidateExtension, ctx.herdrStateExtension);
     const provenance = (await readFile(provenancePath, "utf8"))
       .split(/\r?\n/)
@@ -5231,12 +5868,7 @@ async function runManagerHandoffSmoke(ctx) {
   const resumedSession = await isolatedSessionDetails(ctx, resumedLead);
   assert.equal(resumedSession?.path, stoppedSession.path);
   await assertSavedDefinition(resumedSession);
-  const resumedPane = await nestedCommand(ctx, [
-    "pane",
-    "process-info",
-    "--pane",
-    resumedLead.pane_id,
-  ]);
+  const resumedPane = await managerCandidatePane(ctx, resumedLead.pane_id);
   const processes = candidateProcess(resumedPane, ctx.candidateExtension, ctx.herdrStateExtension);
   assert.equal(processes.length, 1);
   assert.notEqual(processes[0].pid, initialLeadPid);
@@ -5407,7 +6039,7 @@ async function runManagerHandoffSmoke(ctx) {
       ].includes(proof)
         ? proof
         : "shell-identity-mismatch";
-      throw new Error("Native continuation shell discovery failed: " + reason);
+      throw Object.assign(new Error("Native continuation shell discovery failed"), { reason });
     }
     return { done: await shellReady() };
   });
@@ -5625,7 +6257,28 @@ async function managerMergeCheckoutState(path) {
   };
 }
 
+// A fresh macOS PTY can still be in canonical mode and reject a long command.
+export async function submitFreshPaneCommand(ctx, paneId, command, execute = run) {
+  const marker = "__PI_HERDSMAN_READY_" + randomUUID() + "__";
+  await submitPaneCommand(ctx, paneId, "echo " + marker, execute);
+  await nestedPaneInput(
+    ctx,
+    [
+      "pane",
+      "wait-output",
+      paneId,
+      "--regex",
+      "^" + marker + "$",
+      "--timeout",
+      String(OBSERVATION_TIMEOUT_MS),
+    ],
+    execute,
+  );
+  await submitPaneCommand(ctx, paneId, command, execute);
+}
+
 async function startManagerMergeOrdinaryLead(ctx) {
+  markStage(ctx, "manager-merge-ordinary-lead-setup");
   const gate = join(ctx.paths.root, "manager-merge-ordinary-lead");
   const { pane } = await nestedCommand(ctx, [
     "pane",
@@ -5638,9 +6291,11 @@ async function startManagerMergeOrdinaryLead(ctx) {
     ctx.primaryCheckoutPath,
     "--no-focus",
   ]);
+  markStage(ctx, "manager-merge-ordinary-lead-pane");
   assert.ok(pane?.pane_id && pane.pane_id !== ctx.rootPaneId);
   assert.equal(pane.workspace_id, ctx.rootWorkspaceId);
   assert.equal(resolve(pane.cwd), resolve(ctx.primaryCheckoutPath));
+  markStage(ctx, "manager-merge-ordinary-lead-launch");
   const prompt = "MANAGER_MERGE_HOLD_ORDINARY_LEAD";
   const args = [
     ...candidateArgs({ ...ctx, model: "smoke-faux/manager-merge-ordinary-lead" }),
@@ -5648,7 +6303,7 @@ async function startManagerMergeOrdinaryLead(ctx) {
     "bash",
     prompt,
   ];
-  await submitPaneCommand(
+  await submitFreshPaneCommand(
     ctx,
     pane.pane_id,
     rootCandidateCommand(["env", `SMOKE_MANAGER_MERGE_GATE=${gate}`, ...worktreePiCommand(args)]),
@@ -6162,7 +6817,7 @@ export function managerRecoveryResumeDiagnostics(contents, prompt) {
 
 export function initialPromptForScenario(scenario, ctx) {
   switch (scenario) {
-    case "core":
+    case "herdr-tui":
       return corePrompt(ctx.expectedPackage);
     case "continuation":
       return continuationPrompt();
@@ -6198,7 +6853,7 @@ export function initialPromptForScenario(scenario, ctx) {
 export async function runScenario(ctx, scenario) {
   markStage(ctx, scenario);
   switch (scenario) {
-    case "core":
+    case "herdr-tui":
       return runCoreSmoke(ctx);
     case "continuation":
       return runContinuationSmoke(ctx);
@@ -6279,6 +6934,7 @@ function supportedPiInvocation(proc) {
 }
 
 function candidateProcessMatch(proc, extension, integration) {
+  if (proc[verifiedMacStartup]) return "mac-startup";
   if (Array.isArray(proc.argv)) {
     if (
       supportedPiInvocation(proc) &&
@@ -6387,6 +7043,9 @@ export async function inspectPaneProcesses(
               integrationExtensionArgMatch:
                 Array.isArray(proc.argv) && hasExtensionArg(proc.argv, integration),
               cmdlinePresent: typeof proc.cmdline === "string",
+              supportedInvocation: supportedPiInvocation(proc),
+              candidateExtensionCmdlineMatch:
+                typeof proc.cmdline === "string" && commandLineHasPath(proc.cmdline, extension),
             }
           : {}),
       };
@@ -6408,19 +7067,109 @@ export async function bestEffortProcessDiagnostics(...args) {
   }
 }
 
-async function inspectCandidateProcesses(ctx) {
+async function verifyCandidatePane(ctx, paneId, info) {
+  const proc = macCandidate(info?.process_info, paneId);
+  if (!ctx.macStartup || !proc) return;
+  const { pid } = proc;
+  const dir = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
+  const witness = await readMacStartupJson(join(dir, "smoke-mac-startup-" + pid + ".json"), 8192);
+  if (
+    !witness ||
+    typeof witness.piSessionFile !== "string" ||
+    !isSessionDescendant(ctx.paths.piSessions, witness.piSessionFile)
+  )
+    return;
+  const managed = ctx.scenario === "herdr-tui" && paneId !== ctx.rootPaneId;
+  let receipt, state, ready;
+  if (managed) {
+    const label = witness.agentLabel;
+    if (
+      !["smoke-core-implementer", "smoke-core-next", "smoke-core-scout"].includes(label) ||
+      typeof witness.mailbox !== "string"
+    )
+      return;
+    const root = await rootSessionSnapshot(ctx);
+    if (!root) return;
+    const entries = sessionEntries(root.contents);
+    const ownerId = entries.find((entry) => entry.type === "session")?.id;
+    if (label === "smoke-core-scout") {
+      const parent = macAssignment(entries, ownerId, "smoke-core-implementer");
+      if (!parent || parent.session_id !== witness.ownerSessionId) return;
+      const session = await exactIsolatedSession(ctx, parent.session_id);
+      if (!session || session.path !== parent.session_path) return;
+      receipt = macAssignment(sessionEntries(session.contents), session.id, label);
+    } else receipt = macAssignment(entries, ownerId, label);
+    if (!receipt) return;
+    const name = basename(witness.mailbox);
+    const mailbox = join(dir, "mailboxes-v5", name);
+    if (
+      !/^[0-9a-f]{32}$/.test(name) ||
+      mailbox !== witness.mailbox ||
+      !(await lstat(mailbox)).isDirectory()
+    )
+      return;
+    [state, ready] = await Promise.all(
+      ["state.json", "startup.json"].map((file) => readMacStartupJson(join(mailbox, file), 65536)),
+    );
+  }
+  // The startup sample precedes both observations. Recheck the same generation afterwards.
+  const [listing, current] = await Promise.all([
+    tryNestedCommand(ctx, ["agent", "list"]),
+    tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]),
+  ]);
+  if (!listing.ok || !current.ok || macCandidate(current.value?.process_info, paneId)?.pid !== pid)
+    return;
+  const { stdout } = await run(ctx.macStartup.helper, [String(pid), "execution"], {
+    encoding: "buffer",
+    env: {},
+    timeout: 1000,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024 + 8192,
+  }).catch(() => ({}));
+  if (!stdout) return;
+  const live = parseCoreProcessSnapshot(stdout, "execution", "darwin");
+  if (
+    matchesMacStartup({
+      ...ctx.macStartup,
+      witness,
+      pane: { paneId, pid },
+      agents: listing.value.agents,
+      live,
+      managed,
+      state,
+      ready,
+      receipt,
+    })
+  )
+    proc[verifiedMacStartup] = true;
+}
+
+async function observeCandidatePane(ctx, paneId) {
+  const result = await tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+  if (result.ok) await verifyCandidatePane(ctx, paneId, result.value);
+  return result;
+}
+
+async function managerCandidatePane(ctx, paneId) {
+  const info = await nestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+  await verifyCandidatePane(ctx, paneId, info);
+  return info;
+}
+
+async function inspectCandidateProcesses(ctx, reportArguments = false) {
   const listed = await tryNestedCommand(ctx, ["pane", "list"]);
   if (!listed.ok) throw observationFailure(listed.error);
   const inspection = await inspectPaneProcesses(
     listedPanes(listed.value),
     ctx.rootPaneId,
     async (paneId) => {
-      const result = await tryNestedCommand(ctx, ["pane", "process-info", "--pane", paneId]);
+      const result = await observeCandidatePane(ctx, paneId);
       if (!result.ok) throw observationFailure(result.error);
       return result.value;
     },
     ctx.candidateExtension,
     ctx.herdrStateExtension,
+    reportArguments ? "core-gate" : undefined,
   );
   const unresolved = inspection.records
     .filter((record) => record.error)
@@ -7183,7 +7932,9 @@ function isolatedSessionRoots(ctx) {
     ctx.paths.piSessions,
     // Chief reserves the exact child session through Pi's SDK default,
     // which is inside the isolated agent directory, not the CLI override.
-    ...(ctx.scenario === "chief-manager" ? [join(ctx.paths.piAgent, "sessions")] : []),
+    ...(["chief-manager", "herdr-core-supervision"].includes(ctx.scenario)
+      ? [join(ctx.paths.piAgent, "sessions")]
+      : []),
   ];
 }
 
@@ -7385,10 +8136,18 @@ async function runCoreSmoke(ctx) {
     ctx,
     "core-delegation",
     async () => {
-      const inspection = await inspectCandidateProcesses(ctx);
-      retainCoreObservation(ctx, inspection.records, Date.now() - startedAt);
+      const inspection = await inspectCandidateProcesses(ctx, !!ctx.macStartup);
+      const elapsedMs = Date.now() - startedAt;
+      retainCoreObservation(ctx, inspection.records, elapsedMs);
       for (const item of inspection.verified) {
-        observed.set(`${item.paneId}\0${item.pid}`, item);
+        const key = `${item.paneId}\0${item.pid}`;
+        if (ctx.macStartup && !observed.has(key))
+          await writeFile(
+            join(ctx.paths.piAgent, "pi-herdsman", "runtime", `mac-agent-${item.pid}-observed`),
+            "observed\n",
+            { flag: "wx", mode: 0o600 },
+          );
+        observed.set(key, item);
       }
       if (inspection.verified.length) ctx.lastVerified = "agent_process_observed";
       if (!ctx.simulated) {
@@ -7441,7 +8200,9 @@ async function runCoreSmoke(ctx) {
         if (assistantResult) ctx.assistantResult = assistantResult;
       }
       const paneCount = distinctPaneCount([...observed.values()]);
-      if (session && ctx.assistantResult) ctx.lastVerified = "scenario_session_result_observed";
+      if (session && ctx.assistantResult) {
+        ctx.lastVerified = "scenario_session_result_observed";
+      }
       const scenarioReady = !!ctx.assistantResult && paneCount >= 2 && !!ctx.coreRootProcess;
       const provenanceObservation =
         ctx.simulated && scenarioReady ? await coreObservationProvenance(ctx) : undefined;
@@ -7545,7 +8306,7 @@ async function runCoreSmoke(ctx) {
         sessionId,
         pane.paneId,
         pane.processes,
-        "core",
+        "herdr-tui",
         expectedAgentDefinitions,
         ctx.expectedPiVersion,
       );
@@ -7628,7 +8389,7 @@ async function runCoreSmoke(ctx) {
     );
     ctx.coreHandoffEvidence = sanitizedCoreHandoff(handoff);
     const evidenceArtifact = await preserveFailureEvidence({
-      scenario: "core",
+      scenario: "herdr-tui",
       mode: ctx.simulated ? "simulated" : "live",
       capturedBeforeCleanup: true,
       coreHandoff: ctx.coreHandoffEvidence,
@@ -13079,7 +13840,7 @@ export async function collectDiagnostics(
   } catch (error) {
     diagnostics.rootSession = { error: error.message };
   }
-  if (ctx.scenario === "core") {
+  if (ctx.scenario === "herdr-tui") {
     try {
       if (rootSession.status === "fulfilled" && rootSession.value) {
         const coreEvidence = await coreNestedDelegationDiagnostics(ctx, rootSession.value.contents);
@@ -13339,6 +14100,7 @@ export async function collectDiagnostics(
         ? diagnostics.processes.filter((record) => record.processMatch).length
         : null,
       rootSessionObserved: !diagnostics.rootSession?.error,
+
       ...(diagnostics.coreDelegation
         ? {
             coreDelegation: sanitizedCoreDelegation(diagnostics.coreDelegation),
@@ -13962,7 +14724,9 @@ function sanitizedProcessRecords(records) {
     parentPid: pid(record?.parentPid),
     processName: ["pi", "node", "other"].includes(record?.processName) ? record.processName : null,
     processMatch: record?.processMatch === true,
-    processMatchSource: ["argv", "cmdline", "process-title"].includes(record?.processMatchSource)
+    processMatchSource: ["argv", "cmdline", "process-title", "mac-startup"].includes(
+      record?.processMatchSource,
+    )
       ? record.processMatchSource
       : null,
     ...(["candidate-start", "core-gate"].includes(record?.stage)
@@ -13996,7 +14760,7 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
   const observationError = (value) =>
     value == null ? null : value === "no foreground process records" ? value : "observation error";
   const coreObservation =
-    ctx.scenario === "core" && smoke?.stage === "core-delegation"
+    ctx.scenario === "herdr-tui" && smoke?.stage === "core-delegation"
       ? {
           verifiedProcesses: Array.isArray(smoke.lastProgress?.verifiedProcesses)
             ? smoke.lastProgress.verifiedProcesses.slice(0, 40).map((key) => {
@@ -14205,10 +14969,33 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
     mode: ctx.simulated ? "simulated" : "live",
     outcome,
     stage: ctx.stage ?? "setup",
-    errorCode:
-      typeof failure?.error?.code === "string" ? failure.error.code.slice(0, 80) : undefined,
+    errorCode: SMOKE_SAFE_ERROR_CODES.has(failure?.error?.code)
+      ? failure.error.code
+      : failure?.error?.code === undefined
+        ? undefined
+        : "unclassified",
+    ...(typeof failure?.error?.reason === "string"
+      ? {
+          errorReason: SMOKE_SAFE_CODES.has(failure.error.reason)
+            ? failure.error.reason
+            : "unclassified",
+        }
+      : {}),
+    ...(isHerdrCoreHandlerStage(failure?.error?.handlerStage)
+      ? { errorHandlerStage: failure.error.handlerStage }
+      : {}),
+    ...(failure?.error?.cause
+      ? {
+          errorCause: {
+            name: SMOKE_ERROR_NAMES.has(failure.error.cause.name)
+              ? failure.error.cause.name
+              : "Error",
+            message: "<redacted>",
+          },
+        }
+      : {}),
     ...(terminalFailureProgress ? { terminalFailureProgress } : {}),
-    ...(ctx.scenario === "core" &&
+    ...(ctx.scenario === "herdr-tui" &&
     ctx.coreRequiredAgentFailure?.terminalOutcome === "failed" &&
     ["implementer", "next"].includes(ctx.coreRequiredAgentFailure.role)
       ? {
@@ -14293,7 +15080,7 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
           managerBootstrapFailureDiagnostics: ctx.managerBootstrapFailureDiagnostics,
         }
       : {}),
-    ...(ctx.scenario === "core" && diagnostics?.coreDelegation
+    ...(ctx.scenario === "herdr-tui" && diagnostics?.coreDelegation
       ? { coreDelegation: sanitizedCoreDelegation(diagnostics.coreDelegation) }
       : {}),
     ...(ctx.chiefManagerTurn ? { chiefManagerTurn: ctx.chiefManagerTurn } : {}),
@@ -14304,7 +15091,7 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
     processesVerified: ctx.coreProcessEvidence?.length ?? 0,
     sessionStartObserved: ctx.sessionStartObserved ?? false,
     firstRequestObserved: ctx.firstRequestObserved ?? false,
-    ...(ctx.scenario === "core" && ctx.simulated && ctx.coreRootProvenance
+    ...(ctx.scenario === "herdr-tui" && ctx.simulated && ctx.coreRootProvenance
       ? { rootProvenance: ctx.coreRootProvenance }
       : {}),
     firstRequestVerified: ctx.firstRequestVerified ?? false,
@@ -14402,6 +15189,7 @@ export async function reportFinalFailureEvidence(artifact, output = console.log)
     const safeErrorCodes = [
       "SMOKE_STALLED",
       "SMOKE_TIMEOUT",
+      "pane_not_found",
       "COMMAND_FAILED",
       "TIMEOUT",
       "ENOENT",
@@ -14497,16 +15285,1924 @@ export async function retainScenarioFailureEvidence(ctx, evidence, save = preser
   }
 }
 
+async function herdrCoreChildEvidence(ctx, relay, owner, label) {
+  const entries = sessionEntries(owner.contents);
+  assertNoFailedAgentDelegation(owner.contents, label);
+  const edge = coreDelegationEdge(entries, label);
+  requireSmokeEvidence(
+    edge.delegation !== "ambiguous",
+    "Duplicate Herdr Core delegation: " + label,
+  );
+  const receipts = correlatedAgentReceipts(entries, edge.identity, owner.id);
+  requireSmokeEvidence(receipts.length <= 1, "Duplicated Herdr Core result: " + label);
+  const receipt = receipts[0]?.details;
+  if (!receipt) return null;
+  requireSmokeEvidence(
+    receipt.status === "completed" && receipt.agentLabel === label,
+    "Unexpected Herdr Core result: " + label,
+  );
+  const settlement = entries.filter(
+    (entry) =>
+      entry.customType === "pi_herdsman_core_settled" &&
+      entry.data?.runId === receipt.runId &&
+      entry.data?.requestId === receipt.requestId &&
+      entry.data?.address === receipt.paneId,
+  );
+  if (!settlement.length) return null;
+  const session = await exactIsolatedSession(ctx, receipt.piSessionId);
+  const childEntries = session && sessionEntries(session.contents);
+  requireSmokeEvidence(
+    settlement.length === 1 &&
+      session?.path === receipt.piSessionFile &&
+      entries.filter(
+        (entry) =>
+          entry.customType === "pi-herdsman-agent-accepted-assignment" &&
+          entry.data?.owner_session_id === owner.id &&
+          entry.data?.session_id === receipt.piSessionId &&
+          entry.data?.session_path === session.path &&
+          entry.data?.request_id === receipt.requestId &&
+          entry.data?.agent === label &&
+          entry.data?.definition === receipt.agentDefinition,
+      ).length === 1,
+    "Core child assignment did not correlate to the verified settlement: " + label,
+  );
+  requireSmokeEvidence(
+    typeof receipt.paneId === "string" && /^t[0-9a-z]+$/.test(receipt.paneId),
+    "Invalid Core settlement address",
+  );
+  const terminal = await relay((call) => call("terminal.get", { terminal: receipt.paneId }));
+  const sessionArg = terminal.argv?.indexOf("--session") ?? -1;
+  requireSmokeEvidence(
+    terminal.address === receipt.paneId &&
+      terminal.state === "finished" &&
+      terminal.exit_code === 0 &&
+      terminal.signal === null &&
+      terminal.cwd === childEntries[0]?.cwd &&
+      Number.isSafeInteger(terminal.created_ms) &&
+      Number.isSafeInteger(terminal.finished_ms) &&
+      terminal.created_ms < terminal.finished_ms &&
+      sessionArg >= 0 &&
+      terminal.argv[sessionArg + 1] === session.path,
+    "Core child native exit evidence did not match the settled assignment: " + label,
+  );
+  return {
+    label,
+    address: terminal.address,
+    sessionId: session.id,
+    ownerId: owner.id,
+    resultIdentity: { ...edge.identity, runId: receipt.runId, paneId: terminal.address },
+    requestId: receipt.requestId,
+    runId: receipt.runId,
+    createdMs: terminal.created_ms,
+    finishedMs: terminal.finished_ms,
+  };
+}
+
+function coreSmokeGitEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+}
+
+async function herdrCoreSource() {
+  const options = { cwd: repoRoot, env: { ...coreSmokeGitEnv(), GIT_OPTIONAL_LOCKS: "0" } };
+  const status = await run(
+    "git",
+    ["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"],
+    options,
+  );
+  const head = await run("git", ["rev-parse", "HEAD"], options);
+  return { head: head.stdout.trim(), trackedChanges: !!status.stdout };
+}
+
+async function coreSmokeEntryExists(path) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+const coreHierarchyBranch = "smoke-core-hierarchy";
+const coreHierarchyProbe = "CORE_CHIEF_STARTED_MANAGER_ASSIGN";
+const coreHierarchyStaffProbe = "CORE_CHIEF_STARTED_MANAGER_STAFF";
+const coreHierarchyParent = "smoke-herdr-core-parent";
+
+export function coreProjectAssignmentReceipts(session, { managerId, leaseId, branch }) {
+  const expected = {
+    kind: "project_assignment",
+    id: session.id,
+    leaseId,
+    fromSessionId: managerId,
+    toSessionId: session.id,
+    leadSessionId: session.id,
+    branch,
+  };
+  return sessionEntries(session.contents).filter(
+    (entry) =>
+      entry.type === "custom_message" &&
+      entry.details?.toSessionId === session.id &&
+      coordinationMessageDelivered(expected, session.id, [entry]),
+  );
+}
+
+async function runHerdrCoreSmoke(args, installedDirectory) {
+  const ctx = { scenario: args.scenario, simulated: args.simulated };
+  const timing = { timeoutMs: 90_000, stallMs: 60_000 };
+  let provider;
+  let coreServer;
+  let readManagerStatus;
+  let readManagerRecovery;
+  let readManagerEvidence;
+  let phase = "setup";
+  markStage(ctx, "herdr-core-preflight");
+  try {
+    const model = await selectSmokeModel(args);
+    if (!args.simulated)
+      throw new Error(
+        "Core live smoke refused: managed Pi has no verified read-only access to the configured model credentials",
+      );
+    const summaryDirectory = await publicSmokeSummaryDirectory(
+      process.env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR,
+    );
+    const installed =
+      installedDirectory === undefined
+        ? undefined
+        : await installedHerdrCoreSmokeArtifacts(installedDirectory);
+    const source = installed ? null : await herdrCoreSource();
+    if (summaryDirectory && source?.trackedChanges)
+      throw new Error("Public Core smoke summary requires clean tracked sources");
+    const runtime = packageMetadata.piHerdsman.runtime;
+    const coreVersion = runtime.herdrCore?.version;
+    if (!coreVersion) throw new Error("Missing pinned Herdr Core runtime version");
+    const { core, pi, home } = await herdrCoreExecutables();
+    const { stdout } = await run(pi, ["--version"], { timeout: OBSERVATION_TIMEOUT_MS });
+    const piVersion = stdout.trim();
+    requireSmokeEvidence(
+      piVersion === runtime.pi,
+      "Native Pi version does not match the runtime pin",
+    );
+    const paths = (ctx.paths = await createIsolation(
+      process.platform === "linux" ? home : undefined,
+    ));
+    const recovery =
+      args.scenario === "herdr-core-recovery"
+        ? await import("./herdr-core-recovery-smoke.mjs")
+        : undefined;
+    await writeFile(
+      join(paths.piAgent, "settings.json"),
+      JSON.stringify({
+        radiusIntroShown: true,
+        ...(recovery && { lastChangelogVersion: piVersion }),
+      }) + "\n",
+      { flag: "wx" },
+    );
+    if (recovery) {
+      const directory = join(paths.piAgent, "pi-herdsman");
+      await mkdir(directory);
+      await writeFile(join(directory, "config.json"), '{"defaultLeadExecution":"orchestrate"}\n', {
+        flag: "wx",
+      });
+    }
+    const isManagerScenario = args.scenario === "herdr-core-supervision";
+    const retainedBranch = "smoke-core-retained";
+    const retainedFault = join(paths.root, "retained-fault.json");
+    const retainedProbes = {
+      CORE_RETAINED_CANCEL: retainedBranch,
+      CORE_RETAINED_MISSING: retainedBranch,
+      CORE_RETAINED_MISMATCH: retainedBranch,
+      CORE_RETAINED_PERSISTED: coreHierarchyBranch,
+    };
+    const cwd = join(paths.root, isManagerScenario ? "manager-repo" : "work");
+    const agents = join(paths.piAgent, "agents");
+    await Promise.all([mkdir(cwd), mkdir(agents)]);
+    if (isManagerScenario) {
+      const gitOptions = { cwd, env: coreSmokeGitEnv() };
+      await run("git", ["init", "--template=", "-b", "main"], gitOptions);
+      await run(
+        "git",
+        [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "commit.gpgSign=false",
+          "-c",
+          "user.name=Core smoke",
+          "-c",
+          "user.email=core-smoke@invalid",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "Core Manager smoke",
+        ],
+        gitOptions,
+      );
+      new ProjectTrustStore(paths.piAgent).set(cwd, true);
+    }
+    const leadModel = model + "-lead";
+    const agentModel = model + "-agent";
+    const label = "smoke-herdr-core-agent";
+    const parentModel = model + "-parent";
+    const managerMarker = "CUSTOM_CORE_MANAGER_PROFILE_SMOKE";
+    if (isManagerScenario) {
+      const profiles = join(paths.piAgent, "coordinators", "managers");
+      await mkdir(profiles, { recursive: true });
+      await writeFile(
+        join(dirname(profiles), "chief.md"),
+        `---\nname: chief\ntools: [codemode]\nagents: [${label}]\n---\n`,
+        { flag: "wx" },
+      );
+      const skill = join(paths.piAgent, "skills", "core-owner-probe");
+      await mkdir(skill, { recursive: true });
+      await writeFile(
+        join(skill, "SKILL.md"),
+        "---\nname: core-owner-probe\ndescription: Check Core Coordinator skill access.\n---\nCORE_OWNER_SKILL_MARKER\n",
+        { flag: "wx" },
+      );
+      await writeFile(join(profiles, "manager.md"), `---\nname: manager\n---\n${managerMarker}\n`, {
+        flag: "wx",
+      });
+      await writeFile(
+        join(profiles, "smoke-manager.md"),
+        `---\nname: smoke-manager\nmodel: ${leadModel}\ntools: [codemode]\nagents: [${label}]\n---\nCUSTOM_CHIEF_STARTED_MANAGER_SMOKE\n`,
+        { flag: "wx" },
+      );
+    }
+    const recoveryFixture = recovery?.recoveryProvider({
+      leadModel: leadModel.split("/")[1],
+      agentModel: agentModel.split("/")[1],
+      label,
+    });
+    let finalProjectResult;
+    provider = await startHerdrCoreProvider(
+      [leadModel, agentModel, parentModel].map((model) => model.split("/")[1]),
+      isManagerScenario
+        ? ({ model, messages, tools }) => {
+            if (model === parentModel.split("/")[1]) return undefined;
+            if (model === agentModel.split("/")[1])
+              return {
+                finish: "stop",
+                delta: { role: "assistant", content: "HERDR_CORE_AGENT_COMPLETED" },
+              };
+            const prompt = JSON.stringify(
+              messages.filter(({ role }) => role === "system" || role === "developer"),
+            );
+            const last = messages.at(-1);
+            const text = JSON.stringify(last?.content) ?? "";
+            assert.doesNotMatch(
+              (tools ?? []).map(({ function: tool }) => tool.name).join(" "),
+              /\b(?:remove_worktree|integrate_branch|resume_work|git_inspect|git_manage)\b/,
+            );
+            const names = (tools ?? []).map(({ function: tool }) => tool.name);
+            const reply = (content) => ({ finish: "stop", delta: { role: "assistant", content } });
+            const call = (name, args, id = "smoke-" + name) => ({
+              finish: "tool_calls",
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id,
+                    type: "function",
+                    function: { name, arguments: JSON.stringify(args) },
+                  },
+                ],
+              },
+            });
+            const retainedProbe = Object.keys(retainedProbes).find((key) => text.includes(key));
+            if (last?.role === "user" && retainedProbe) {
+              assert.ok(names.includes("delegate_work"));
+              return call(
+                "delegate_work",
+                { branch: retainedProbes[retainedProbe], task: retainedProbe },
+                retainedProbe,
+              );
+            }
+            if (last?.role === "tool" && Object.hasOwn(retainedProbes, last.tool_call_id))
+              return reply("CORE_RETAINED_PROBE_COMPLETE");
+            if (last?.role === "user" && text.includes(coreHierarchyTask)) {
+              assert.ok(text.includes(`Project assignment for branch ${coreHierarchyBranch}:`));
+              assert.ok(names.includes("delegate_agent"));
+              assert.ok(!names.includes("delegate_work"));
+              return call(
+                "delegate_agent",
+                {
+                  definition: coreHierarchyParent,
+                  label: coreHierarchyParent,
+                  task: herdrCoreParentTask,
+                },
+                "smoke-assigned-lead-delegate",
+              );
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-assigned-lead-delegate")
+              return reply("CORE_ASSIGNED_LEAD_WAITING");
+            if (last?.role === "user" && text.includes(coreHierarchyProbe)) {
+              assert.match(prompt, /CUSTOM_CHIEF_STARTED_MANAGER_SMOKE/);
+              assert.ok(names.includes("delegate_work"));
+              return call("delegate_work", {
+                task: coreHierarchyTask,
+                branch: coreHierarchyBranch,
+              });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-delegate_work") {
+              assert.equal(JSON.parse(last.content).status, "ready");
+              return reply("CORE_ASSIGNED_LEAD_ACCEPTED");
+            }
+            if (last?.role === "user" && text.includes("CORE_REPORT_FINAL_PROJECT_RESULT")) {
+              assert.ok(finalProjectResult && names.includes("message_chief"));
+              return call("message_chief", { message: finalProjectResult });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-message_chief")
+              return reply("CORE_FINAL_PROJECT_RESULT_SENT");
+            if (last?.role === "user" && finalProjectResult && text.includes(finalProjectResult))
+              return reply("CORE_FINAL_PROJECT_RESULT_RECEIVED");
+            if (last?.role === "user" && text.includes(coreHierarchyStaffProbe)) {
+              assert.ok(names.includes("list_staff"));
+              return call("list_staff", {});
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-list_staff")
+              return reply("CORE_ASSIGNED_LEAD_STAFF_OBSERVED");
+            if (
+              last?.role === "user" &&
+              text.includes(`Herd settled for assignment ${coreHierarchyBranch}`)
+            )
+              return reply("CORE_ASSIGNED_LEAD_REPORT_RECEIVED");
+            if (
+              last?.role === "user" &&
+              text.includes(`Agent result · agent=${coreHierarchyParent} ·`)
+            )
+              return reply("CORE_ASSIGNED_LEAD_HERD_SETTLED");
+            if (last?.role === "user" && text.includes("Agent result · agent="))
+              return reply("CORE_COORDINATOR_AGENT_SETTLED");
+            if (
+              last?.role === "user" &&
+              text.includes("Each unresolved unit of work has one executor")
+            )
+              return reply("CORE_COORDINATOR_AGENT_WAITING");
+            if (last?.role === "tool" && last.tool_call_id === "smoke-ineligible") {
+              assert.match(text, /unavailable|not found|not allowed/i);
+              return reply("READY");
+            }
+            if (last?.role === "user" && text.includes("CORE_COORDINATOR_REF_PROBE"))
+              return call("delegate_agent", {
+                definition: label,
+                label: "smoke-project-ref-refused",
+                task: herdrCoreLeafTask,
+                files: ["evidence:unavailable-project-evidence"],
+              });
+            if (last?.role === "user" && text.includes("CORE_COORDINATOR_AGENT_PROBE")) {
+              assert.ok(names.includes("delegate_agent"));
+              assert.ok(names.includes("load_skill"));
+              assert.ok(!names.includes("resume_agent"));
+              return call("load_skill", { name: "core-owner-probe" });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-load_skill") {
+              assert.match(text, /CORE_OWNER_SKILL_MARKER/);
+              return call("delegate_agent", { definition: label, label, task: herdrCoreLeafTask });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-delegate_agent") {
+              if (text.includes("Evidence reference")) {
+                assert.match(text, /not available in the accepted evidence scope/);
+                return reply("CORE_COORDINATOR_REF_REFUSED");
+              }
+              return reply("CORE_COORDINATOR_AGENT_STARTED");
+            }
+            if (last?.role === "user" && text.includes("CORE_CHIEF_PROFILE_SMOKE")) {
+              assert.match(prompt, /## Chief role/);
+              assert.doesNotMatch(
+                prompt,
+                /CUSTOM_CORE_MANAGER_PROFILE_SMOKE|resume_manager|open_workspace/,
+              );
+              assert.ok(tools.some(({ function: tool }) => tool.name === "start_coordinator"));
+              return call("start_coordinator", {
+                role: "manager",
+                checkout: cwd,
+                definition: "smoke-manager",
+              });
+            }
+            if (last?.role === "tool" && last.tool_call_id === "smoke-start_coordinator") {
+              assert.equal(JSON.parse(last.content).status, "started");
+              return { finish: "stop", delta: { role: "assistant", content: "MANAGER_STARTED" } };
+            }
+            assert.match(prompt, /they are not direct human requests or approvals/);
+            assert.match(prompt, /Supervision is event-driven/);
+            assert.match(prompt, /Authority flows through the responsible direct supervisor/);
+            assert.match(prompt, /For external outcomes required by your authorized work/);
+            assert.doesNotMatch(
+              prompt,
+              /\b(?:remove_worktree|integrate_branch|resume_work|git_inspect|git_manage)\b/,
+            );
+            if (text.includes("CORE_MANAGER_READINESS_TURN")) {
+              assert.match(prompt, /CUSTOM_CORE_MANAGER_PROFILE_SMOKE/);
+              assert.ok(!names.includes("delegate_agent"));
+              assert.doesNotMatch(prompt, /\bmessage_chief\b/);
+              return call(
+                "delegate_agent",
+                { definition: label, label: "smoke-ineligible", task: herdrCoreLeafTask },
+                "smoke-ineligible",
+              );
+            }
+            assert.ok(text.includes("CORE_CHIEF_STARTED_MANAGER_TURN"));
+            assert.match(prompt, /CUSTOM_CHIEF_STARTED_MANAGER_SMOKE/);
+            assert.match(prompt, /Use message_chief for material upward coordination/);
+            return {
+              finish: "stop",
+              delta: { role: "assistant", content: "MANAGER_PROFILE_VERIFIED" },
+            };
+          }
+        : recoveryFixture?.complete,
+    );
+    await writeFile(
+      join(paths.piAgent, "models.json"),
+      JSON.stringify({ providers: { "smoke-faux": provider.config } }),
+      { flag: "wx" },
+    );
+    await writeFile(
+      join(agents, label + ".md"),
+      "---\nname: " +
+        label +
+        "\ndescription: Isolated deterministic smoke leaf\nmodel: " +
+        agentModel +
+        "\ntools: []\nagents: []\nnoExtensions: true\n---\n",
+      { flag: "wx" },
+    );
+    await writeFile(
+      join(agents, "smoke-herdr-core-parent.md"),
+      "---\nname: smoke-herdr-core-parent\ndescription: Isolated deterministic smoke parent\nmodel: " +
+        parentModel +
+        "\nnoTools: true\ntools: [+agent]\nagents: [" +
+        label +
+        "]\nnoExtensions: true\n---\n",
+      { flag: "wx" },
+    );
+    const revision = source && !source.trackedChanges ? source.head : null;
+    let extension, helper;
+    if (installed) {
+      ({ extension, helper } = installed);
+    } else {
+      await writeFile(join(paths.root, "source.json"), JSON.stringify(source) + "\n", {
+        flag: "wx",
+      });
+      await run("npm", ["run", "build", "--", "--core"], { cwd: repoRoot, timeout: 300_000 });
+      extension = await realpath(join(repoRoot, "dist", "index.js"));
+      requireSmokeEvidence(
+        isSessionDescendant(join(repoRoot, ".core-build"), extension),
+        "Core smoke needs the ordinary immutable build",
+      );
+      helper = join(dirname(extension), `herdr-core-observer-${process.platform}-${process.arch}`);
+    }
+    coreServer = await startHerdrCoreServer(paths, core, home);
+    await waitForEvidence(ctx, "herdr-core-server", coreServer.ready, {
+      timeoutMs: 10_000,
+      stallMs: 10_000,
+    });
+    const relay = await herdrCoreRelay(helper, core, coreServer);
+    let managerScopeKey;
+    let managerLease;
+    if (isManagerScenario) {
+      markStage(ctx, "core-manager-readonly-preflight");
+      managerScopeKey = (
+        await run("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+          cwd,
+          env: coreSmokeGitEnv(),
+        })
+      ).stdout.trim();
+      ctx.managerScenario = {
+        revision,
+        node: process.version,
+        pi: packageMetadata.piHerdsman.runtime.pi,
+        core: coreVersion,
+        canonicalRepoKey: managerScopeKey,
+        executionMode: "tui",
+        authorityBeforeActivation: "not-yet-verified",
+      };
+      requireSmokeEvidence(
+        (await realpath(cwd)) === cwd,
+        "Manager smoke repository path is not canonical",
+      );
+      readManagerEvidence = (read) =>
+        relay(async (call) => {
+          const coreStatus = await call("server.status");
+          const previous = process.env.PI_CODING_AGENT_DIR;
+          process.env.PI_CODING_AGENT_DIR = paths.piAgent;
+          try {
+            const runtime = supervisionRuntime({
+              backend: "core",
+              endpoint: coreServer.endpoint,
+              serverId: coreStatus.core.id,
+            });
+            return read(runtime, managerScopeKey);
+          } finally {
+            if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+            else process.env.PI_CODING_AGENT_DIR = previous;
+          }
+        });
+      readManagerStatus = () => readManagerEvidence(readManagerDescriptorStatus);
+      readManagerRecovery = () => readManagerEvidence(readManagerRecoveryReference);
+      requireSmokeEvidence(
+        !(await readManagerStatus()),
+        "Fresh Manager smoke repository already has an authority claim; retaining evidence",
+      );
+      ctx.managerScenario.authorityBeforeActivation = "none";
+      ctx.coreIdentity = verifyHerdrCoreIdentity(relay.identity());
+      ctx.managerScenario.coreIdentity = ctx.coreIdentity;
+      await writeFile(
+        join(paths.root, "manager-preflight.json"),
+        JSON.stringify({ canonicalRepoKey: managerScopeKey, authority: "none" }) + "\n",
+        { flag: "wx" },
+      );
+    }
+    const rootId = randomUUID();
+    let rootExtension = extension;
+    if (isManagerScenario) {
+      // Cancel real delegate_work after the child claims startup and attests, before settlement.
+      rootExtension = join(paths.root, "retained-fixture.mjs");
+      await writeFile(
+        rootExtension,
+        `import herd from ${JSON.stringify(extension)};
+import {listCoordinatorStartupRecords, readLeadCoordinationState, supervisionRuntime} from ${JSON.stringify(join(repoRoot, "extension/supervision.ts"))};
+import {writeFileSync} from "node:fs";
+export default (pi) => {
+  const runtime = supervisionRuntime(${JSON.stringify({ backend: "core", endpoint: coreServer.endpoint, serverId: ctx.coreIdentity.coreId })});
+  herd(new Proxy(pi, {get(owner, key) {
+    if (key !== "registerTool") return Reflect.get(owner, key, owner);
+    return (tool) => owner.registerTool(tool.name !== "delegate_work" ? tool : {...tool, execute(id, params, incoming, update, ctx) {
+      if (params.task !== "CORE_RETAINED_CANCEL") return tool.execute(id, params, incoming, update, ctx);
+      const abort = new AbortController();
+      const signal = incoming ? AbortSignal.any([incoming, abort.signal]) : abort.signal;
+      const check = signal.throwIfAborted.bind(signal);
+      signal.throwIfAborted = () => {
+        check();
+        const candidate = listCoordinatorStartupRecords(runtime).records.find((record) =>
+          record.phase === "claimed" && record.branch === params.branch &&
+          record.core?.owner.session.id === ctx.sessionManager.getSessionId());
+        const attestation = candidate && readLeadCoordinationState(runtime, candidate.sessionId)?.startupAttestation;
+        if (attestation && attestation.launchId === candidate.launchId && attestation.coreExecution?.session.id === candidate.sessionId) {
+          writeFileSync(${JSON.stringify(retainedFault)}, JSON.stringify({candidate, attestation}) + "\\n", {flag: "wx", mode: 0o600});
+          abort.abort(new Error("Smoke cancellation at exact claimed readiness boundary"));
+        }
+        check();
+      };
+      return tool.execute(id, params, signal, update, ctx);
+    }});
+  }}));
+};
+`,
+        { flag: "wx", mode: 0o600 },
+      );
+    }
+    const launch = {
+      name: "smoke-lead",
+      cwd,
+      argv: [
+        pi,
+        "--agent-dir",
+        paths.piAgent,
+        "--session-dir",
+        paths.piSessions,
+        "--session-id",
+        rootId,
+        "--no-extensions",
+        "--extension",
+        rootExtension,
+        ...(isManagerScenario ? [] : ["--no-skills"]),
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--model",
+        leadModel + ":off",
+        "--no-tools",
+        "--tools",
+        isManagerScenario
+          ? "+delegate_agent,+delegate_work,+list_staff,+start_coordinator,+message_staff,+load_skill"
+          : recovery
+            ? "+delegate_agent,+list_agents,+steer_agent"
+            : "+delegate_agent",
+      ],
+      no_parent: true,
+      no_notify: true,
+      keep: false,
+      rm: false,
+      wait: false,
+      env: { PI_OFFLINE: "1", LANG: "en_US.UTF-8" },
+    };
+    phase = "admission";
+    markStage(ctx, "herdr-core-lead-dispatch");
+    const target = await relay(async (call) => {
+      const terminal = await call("terminal.run", launch);
+      verifyHerdrCoreLead(terminal, launch, undefined, false);
+      return { address: terminal.address, pid: terminal.pid, created_ms: terminal.created_ms };
+    });
+    await writeFile(join(paths.root, "lead.json"), JSON.stringify({ ...target, rootId }), {
+      flag: "wx",
+    });
+    const terminal = { terminal: target.address };
+    if (ctx.managerScenario) {
+      ctx.managerScenario.rootId = rootId;
+      ctx.managerScenario.rootTerminal = target.address;
+      ctx.managerScenario.outcome = "in-progress";
+    }
+    const ready = async (call) =>
+      verifyHerdrCoreLead(await call("terminal.get", terminal), launch, target, true);
+    if (isManagerScenario) {
+      await waitForEvidence(
+        ctx,
+        "core-manager-lead-identity",
+        () => relay(async (call) => ({ done: await ready(call) })),
+        timing,
+      );
+      await waitForEvidence(
+        ctx,
+        "core-manager-ordinary-lead-admission",
+        async () => {
+          const screen = await relay((call) => call("terminal.read", { ...terminal, lines: 30 }));
+          return { done: screen.text.includes("Core ordinary Lead binding verified.") };
+        },
+        timing,
+      );
+    } else {
+      await waitForEvidence(
+        ctx,
+        "herdr-core-admission",
+        () =>
+          relay(async (call) => {
+            if (!(await ready(call))) return { done: false };
+            const screen = await call("terminal.read", { ...terminal, lines: 30 });
+            return { done: screen.text.includes("Core ordinary Lead binding verified.") };
+          }),
+        { timeoutMs: 20_000, stallMs: 20_000 },
+      );
+    }
+    const send = async (prompt) =>
+      relay(async (call) => {
+        requireSmokeEvidence(await ready(call), "Lead identity changed before input");
+        const result = await call("terminal.send", { ...terminal, text: prompt });
+        requireSmokeEvidence(
+          Number.isSafeInteger(result?.turn) && result.turn >= 0,
+          "Core input dispatch receipt invalid; refusing to retry",
+        );
+      });
+    const sendCommand = async (target, verifyReady, command) =>
+      relay(async (call) => {
+        requireSmokeEvidence(
+          await verifyReady(call),
+          "Terminal identity changed before command input",
+        );
+        const result = await call("terminal.keys", {
+          terminal: target.terminal,
+          keys: [...command, "enter"],
+        });
+        requireSmokeEvidence(
+          Number.isSafeInteger(result?.turn) && result.turn >= 0,
+          "Core command key dispatch receipt invalid; refusing to retry",
+        );
+        return { turn: result.turn };
+      });
+    phase = "scenario";
+    const finished = [];
+    if (recovery) {
+      await recovery.runCoreRecovery({
+        relay,
+        launch,
+        target,
+        rootId,
+        helper,
+        provider,
+        fixture: recoveryFixture,
+        label,
+        wait: (stage, observe) =>
+          waitForEvidence(
+            ctx,
+            stage,
+            async () => {
+              provider.verify();
+              const value = await observe();
+              return { done: !!value, value };
+            },
+            { timeoutMs: 20000, stallMs: 20000, pollMs: 100 },
+          ),
+        session: (id) => exactIsolatedSession(ctx, id),
+        entries: sessionEntries,
+        mailboxStates: () => readSmokeMailboxStates(ctx),
+        readMailbox: readSmokeMailboxRecord,
+        settledChild: (owner, label) => herdrCoreChildEvidence(ctx, relay, owner, label),
+        record: (name, value) =>
+          writeFile(join(paths.root, name + ".json"), JSON.stringify(value) + "\n", {
+            flag: "wx",
+            mode: 0o600,
+          }),
+      });
+    } else if (readManagerEvidence) {
+      requireSmokeEvidence(
+        !(await exactIsolatedSession(ctx, rootId)),
+        "Fresh Pi already has a session file",
+      );
+      const readChief = () =>
+        readManagerEvidence((runtime) =>
+          chiefLeaseIsHeld(runtime) ? readChiefDescriptor(runtime.descriptor) : undefined,
+        );
+      markStage(ctx, "core-chief-fresh");
+      requireSmokeEvidence(!(await readChief()), "Private Core runtime already has a Chief");
+      await sendCommand(terminal, ready, "/chief");
+      await waitForEvidence(
+        ctx,
+        "core-chief-fresh",
+        async () => {
+          const chief = await readChief();
+          if (!chief) return { done: false };
+          const binding = chief.nativeIdentity?.binding;
+          requireSmokeEvidence(
+            chief.piSessionId === rootId &&
+              binding?.server.id === ctx.coreIdentity.coreId &&
+              binding.process.pid === target.pid &&
+              binding.process.address === target.address &&
+              binding.process.created === target.created_ms &&
+              !(await exactIsolatedSession(ctx, rootId)),
+            "Fresh Chief authority must match the test-owned execution without a session file",
+          );
+          const screen = await relay((call) => call("terminal.read", { ...terminal, lines: 30 }));
+          return { done: screen.text.includes("Chief mode active.") };
+        },
+        timing,
+      );
+      const leaveChief = async (stage) => {
+        await sendCommand(terminal, ready, "/chief-leave");
+        const confirmReady = async (call) =>
+          (await ready(call)) &&
+          (await call("terminal.read", { ...terminal, lines: 30 })).text.includes(
+            "Leave chief mode?",
+          );
+        await waitForEvidence(
+          ctx,
+          stage,
+          () => relay(async (call) => ({ done: await confirmReady(call) })),
+          timing,
+        );
+        await sendCommand(terminal, confirmReady, "y");
+        await waitForEvidence(ctx, stage, async () => ({ done: !(await readChief()) }), timing);
+      };
+      await leaveChief("core-chief-fresh");
+      ctx.managerScenario.freshChief = "exact-live-lease-without-session-file-and-normal-release";
+      ctx.managerScenario.readinessBarrier = {
+        coreAdmission: "verified",
+        sessionId: rootId,
+        coreId: ctx.coreIdentity.coreId,
+        terminal: target.address,
+        pid: target.pid,
+        readyTurn: "not-started",
+      };
+      ctx.managerScenario.activationDispatched = true;
+      const receipt = await sendCommand(terminal, ready, "/manager");
+      ctx.managerScenario.commandReceipt = {
+        dispatch: "terminal.keys",
+        turn: receipt.turn,
+        exactlyOnce: true,
+      };
+      ctx.managerScenario.activationObservations = [];
+      let activationObservationNumber = 0;
+      await waitForEvidence(
+        ctx,
+        "core-manager-activation",
+        async () => {
+          const result = await observeCoreManagerActivation({
+            verifyProvider: () => provider.verify(),
+            readStatus: readManagerStatus,
+            readScreen: () => relay((call) => call("terminal.read", { ...terminal, lines: 200 })),
+          });
+          const observation = {
+            state: ++activationObservationNumber,
+            commandReceipt: ctx.managerScenario.commandReceipt,
+            descriptor: result.descriptor,
+            indicators: result.indicators,
+            ...(result.indicators?.transitionError?.surfacedLine
+              ? { surfacedErrorLine: result.indicators.transitionError.surfacedLine }
+              : {}),
+            ...(result.errors.length ? { observationErrors: result.errors } : {}),
+          };
+          ctx.managerScenario.activationObservations.push(observation);
+          ctx.managerScenario.activationObservations =
+            ctx.managerScenario.activationObservations.slice(-32);
+          if (result.errors.length)
+            throw new Error(
+              "Core Manager activation observation unavailable: " + result.errors.join(", "),
+            );
+          const status = result.status;
+          if (!status) {
+            if (observation.indicators?.transitionError)
+              throw new Error(
+                "Core Manager activation surfaced " +
+                  observation.indicators.transitionError.category +
+                  (observation.indicators.transitionError.name
+                    ? " (" + observation.indicators.transitionError.name + ")"
+                    : "") +
+                  ": " +
+                  observation.indicators.transitionError.message,
+              );
+            return { done: false };
+          }
+          if (!result.indicators?.commandFeedback.includes("manager-activated"))
+            return { done: false };
+          requireSmokeEvidence(
+            coreManagerDescriptorMatches(status, {
+              piSessionId: rootId,
+              canonicalRepoKey: managerScopeKey,
+              sessionFile: status.descriptor.piSessionFile,
+              coreIdentity: ctx.coreIdentity,
+              process: { pid: target.pid, address: target.address, created: target.created_ms },
+            }),
+            "Manager authority does not match the test-owned Core session and repository",
+          );
+          managerLease = status.descriptor;
+          requireSmokeEvidence(
+            dirname(managerLease.piSessionFile) === paths.piSessions &&
+              managerLease.piSessionFile.endsWith(`_${rootId}.jsonl`) &&
+              !(await exactIsolatedSession(ctx, rootId)) &&
+              !(await readManagerRecovery()),
+            "Fresh Manager must have an exact intended session path and no durable recovery evidence",
+          );
+          Object.assign(ctx.managerScenario, {
+            activation: "verified-live",
+            leaseId: managerLease.leaseId,
+            managerSessionId: rootId,
+            sessionFile: managerLease.piSessionFile,
+          });
+          await writeFile(
+            join(paths.root, "manager-active.json"),
+            JSON.stringify({
+              canonicalRepoKey: managerScopeKey,
+              leaseId: managerLease.leaseId,
+              piSessionId: rootId,
+              sessionFile: managerLease.piSessionFile,
+            }) + "\n",
+            { flag: "wx" },
+          );
+          return { done: true };
+        },
+        timing,
+      );
+      await send("CORE_MANAGER_READINESS_TURN");
+      await waitForEvidence(
+        ctx,
+        "core-manager-ready-turn",
+        async () => {
+          provider.verify();
+          const session = await exactIsolatedSession(ctx, rootId);
+          const recovery = await readManagerRecovery();
+          return {
+            done:
+              session?.path === managerLease.piSessionFile &&
+              !!assistantResultForSession(session, "CORE_MANAGER_READINESS_TURN", "READY") &&
+              recovery?.piSessionId === rootId &&
+              recovery.piSessionFile === session.path,
+          };
+        },
+        timing,
+      );
+      const { readCoordinatorStartupRecord } = await import("../extension/supervision.ts");
+      const retainedResult = (manager, probe) =>
+        waitForEvidence(
+          ctx,
+          "core-assigned-lead-hierarchy",
+          async () => {
+            provider.verify();
+            const session = await exactIsolatedSession(ctx, manager.piSessionId);
+            if (
+              !session ||
+              !assistantResultForSession(session, probe, "CORE_RETAINED_PROBE_COMPLETE")
+            )
+              return { done: false };
+            const calls = sessionEntries(session.contents)
+              .flatMap(({ message }) => (message?.role === "assistant" ? message.content : []))
+              .filter(({ type, id }) => type === "toolCall" && id === probe);
+            const results = sessionEntries(session.contents)
+              .map(({ message }) => message)
+              .filter((message) => message?.role === "toolResult" && message.toolCallId === probe);
+            assert.equal(calls.length, 1);
+            assert.deepEqual(calls[0].arguments, { branch: retainedProbes[probe], task: probe });
+            assert.equal(results.length, 1);
+            assert.equal(results[0].toolName, "delegate_work");
+            return { done: true, value: results[0] };
+          },
+          timing,
+        );
+      const processInventory = () =>
+        relay(async (call) => {
+          const { terminals, hidden_finished } = await call("terminal.list", { all: true });
+          assert.ok(Array.isArray(terminals), "Core terminal inventory unavailable");
+          assert.equal(hidden_finished, 0, "Core terminal inventory omitted finished terminals");
+          const records = [];
+          for (const { address } of terminals) {
+            const { pid, created_ms, cwd, state, argv } = await call("terminal.get", {
+              terminal: address,
+            });
+            records.push({ address, pid, created_ms, cwd, state, argv });
+          }
+          return records.sort((a, b) => a.address.localeCompare(b.address));
+        });
+      const checkoutInventory = async () =>
+        (
+          await run("git", ["worktree", "list", "--porcelain", "-z"], {
+            cwd,
+            env: coreSmokeGitEnv(),
+          })
+        ).stdout
+          .split("\0")
+          .filter((entry) => entry.startsWith("worktree "));
+      const readRetained = (manager, branch, id) =>
+        readManagerEvidence((runtime) => ({
+          authority: readManagerDescriptorStatus(runtime, managerScopeKey),
+          assignment: readProjectAssignment(runtime, manager.repoKey, branch),
+          state: readLeadCoordinationState(runtime, id),
+          startup: readCoordinatorStartupRecord(runtime, id),
+          inbox: join(runtime.inbox, createHash("sha256").update(id).digest("hex")),
+        }));
+      const retainedSnapshot = async (manager, branch, execution) => {
+        const evidence = await readRetained(manager, branch, execution.session.id);
+        assert.equal(evidence.authority?.live, true);
+        assert.deepEqual(evidence.authority.descriptor, manager);
+        assert.equal(evidence.assignment?.id, execution.session.id);
+        assert.equal(evidence.assignment?.piSessionFile, execution.session.path);
+        assert.equal(evidence.assignment?.checkoutPath, execution.process.cwd);
+        assert.deepEqual(evidence.state?.startupAttestation?.coreExecution, execution);
+        const lead = await exactIsolatedSession(ctx, execution.session.id);
+        assert.equal(lead?.path, execution.session.path);
+        const processes = await processInventory();
+        const checkProcess = ({ process, session }, requireSavedArg) => {
+          const observed = processes.filter(({ address }) => address === process.address);
+          assert.equal(observed.length, 1);
+          assert.equal(observed[0].pid, process.pid);
+          assert.equal(observed[0].created_ms, process.created);
+          assert.equal(observed[0].cwd, process.cwd);
+          assert.equal(observed[0].state, "live");
+          if (requireSavedArg) {
+            const arg = observed[0].argv.indexOf("--session");
+            assert.ok(arg >= 0);
+            assert.equal(observed[0].argv[arg + 1], session.path);
+          }
+        };
+        checkProcess(execution, true);
+        checkProcess(manager.nativeIdentity.binding, false);
+        const checkouts = await checkoutInventory();
+        assert.ok(checkouts.includes("worktree " + execution.process.cwd));
+        const inbox = (await coreSmokeEntryExists(evidence.inbox))
+          ? await readdir(evidence.inbox)
+          : [];
+        assert.deepEqual(inbox, [], "Unexpected assignment inbox entry");
+        return { ...evidence, lead, processes, checkouts };
+      };
+      const reconcileRetained = async (manager, execution, probe, sendProbe, expectedReceipt) => {
+        const branch = retainedProbes[probe];
+        const before = await retainedSnapshot(manager, branch, execution);
+        await sendProbe(probe);
+        const result = await retainedResult(manager, probe);
+        assert.equal(result.isError, false);
+        const details = {
+          ok: expectedReceipt,
+          action: "delegate",
+          session: execution.session.id,
+          branch,
+          checkout: execution.process.cwd,
+          status: expectedReceipt ? "assignment_persisted" : "handoff_incomplete",
+        };
+        assert.deepEqual(result.details, details);
+        const text = messageText(result.content);
+        assert.match(text, /this call did not send the requested task or launch a Lead/i);
+        assert.match(
+          text,
+          expectedReceipt ? /Task acceptance is not verified/ : /Handoff remains unresolved/,
+        );
+        const after = await retainedSnapshot(manager, branch, execution);
+        assert.deepEqual(
+          after,
+          { ...before, startup: undefined },
+          "Reconciliation changed execution, checkout, authority or receipt history",
+        );
+        return {
+          details,
+          text,
+          unchangedTerminals: after.processes.length,
+          unchangedWorktrees: after.checkouts.length,
+        };
+      };
+      markStage(ctx, "core-assigned-lead-hierarchy");
+      const beforeProcesses = await processInventory();
+      const beforeCheckouts = await checkoutInventory();
+      await send("CORE_RETAINED_CANCEL");
+      const cancelled = await retainedResult(managerLease, "CORE_RETAINED_CANCEL");
+      assert.equal(cancelled.isError, true);
+      assert.match(
+        messageText(cancelled.content),
+        /checkout retained .*Smoke cancellation at exact claimed readiness boundary/,
+      );
+      const { candidate, attestation } = JSON.parse(await readFile(retainedFault, "utf8"));
+      const { execution } = candidate.core;
+      const claimed = await retainedSnapshot(managerLease, retainedBranch, execution);
+      assert.deepEqual(claimed.startup, candidate);
+      assert.deepEqual(claimed.state.startupAttestation, attestation);
+      assert.equal(attestation.launchId, candidate.launchId);
+      assert.equal(attestation.assignmentId, candidate.sessionId);
+      assert.equal(attestation.result, "verified");
+      assert.equal(candidate.phase, "claimed");
+      assert.equal(candidate.role, "assigned-lead");
+      assert.equal(candidate.branch, retainedBranch);
+      assert.equal(candidate.core.leaseId, managerLease.leaseId);
+      assert.deepEqual(candidate.core.owner, managerLease.nativeIdentity.binding);
+      assert.deepEqual(execution.server, candidate.core.owner.server);
+      assert.equal(candidate.canonicalRepoKey, managerScopeKey);
+      assert.equal(candidate.assignmentRepoKey, managerLease.repoKey);
+      assert.equal(candidate.sessionId, execution.session.id);
+      assert.equal(candidate.sessionFile, execution.session.path);
+      assert.equal(candidate.checkoutPath, execution.process.cwd);
+      assert.equal(candidate.definition, claimed.assignment.definition);
+      assert.equal(claimed.processes.length, beforeProcesses.length + 1);
+      assert.deepEqual(
+        claimed.processes.filter(({ address }) => address !== execution.process.address),
+        beforeProcesses,
+      );
+      assert.equal(claimed.checkouts.length, beforeCheckouts.length + 1);
+      assert.deepEqual(
+        claimed.checkouts.filter((entry) => entry !== "worktree " + execution.process.cwd),
+        beforeCheckouts,
+      );
+      const receiptScope = {
+        managerId: rootId,
+        leaseId: managerLease.leaseId,
+        branch: retainedBranch,
+      };
+      const assignmentEntries = (lead) =>
+        sessionEntries(lead.contents).filter(
+          ({ customType }) => customType === "pi-herdsman-project_assignment",
+        );
+      assert.equal(assignmentEntries(claimed.lead).length, 0);
+      const missing = await reconcileRetained(
+        managerLease,
+        execution,
+        "CORE_RETAINED_MISSING",
+        send,
+        false,
+      );
+
+      // Supply one saved-history receipt that differs only in the Manager lease; never deliver it to Pi.
+      const { appendFile } = await import("node:fs/promises");
+      const lastEntry = sessionEntries(claimed.lead.contents).at(-1);
+      const mismatchedReceipt = {
+        type: "custom_message",
+        customType: "pi-herdsman-project_assignment",
+        id: randomUUID().slice(0, 8),
+        parentId: lastEntry.id,
+        timestamp: new Date().toISOString(),
+        content: "Smoke fixture: receipt for a different Manager lease",
+        display: true,
+        details: {
+          id: candidate.sessionId,
+          leaseId: randomUUID(),
+          fromSessionId: rootId,
+          toSessionId: candidate.sessionId,
+          leadSessionId: candidate.sessionId,
+          branch: retainedBranch,
+        },
+      };
+      await appendFile(execution.session.path, JSON.stringify(mismatchedReceipt) + "\n");
+      const mismatchedLead = await exactIsolatedSession(ctx, candidate.sessionId);
+      assert.deepEqual(assignmentEntries(mismatchedLead), [mismatchedReceipt]);
+      assert.equal(coreProjectAssignmentReceipts(mismatchedLead, receiptScope).length, 0);
+      const mismatch = await reconcileRetained(
+        managerLease,
+        execution,
+        "CORE_RETAINED_MISMATCH",
+        send,
+        false,
+      );
+      const retainedTerminal = { terminal: execution.process.address };
+      const sameRetainedTerminal = (record) =>
+        record.address === execution.process.address &&
+        record.created_ms === execution.process.created &&
+        record.cwd === execution.process.cwd &&
+        record.argv[record.argv.indexOf("--session") + 1] === execution.session.path;
+      await sendCommand(
+        retainedTerminal,
+        async (call) => {
+          const record = await call("terminal.get", retainedTerminal);
+          return (
+            sameRetainedTerminal(record) &&
+            record.state === "live" &&
+            record.pid === execution.process.pid
+          );
+        },
+        "/quit",
+      );
+      await waitForEvidence(
+        ctx,
+        "core-assigned-lead-exit",
+        () =>
+          relay(async (call) => {
+            const record = await call("terminal.get", retainedTerminal);
+            assert.ok(sameRetainedTerminal(record));
+            if (record.state !== "finished") return { done: false };
+            assert.equal(record.exit_code, 0);
+            assert.equal(record.signal, null);
+            return { done: true };
+          }),
+        timing,
+      );
+      const releaseReceipt = await sendCommand(terminal, ready, "/manager-leave");
+      ctx.managerScenario.releaseCommandReceipt = {
+        dispatch: "terminal.keys",
+        turn: releaseReceipt.turn,
+        exactlyOnce: true,
+      };
+      await waitForEvidence(
+        ctx,
+        "core-manager-release",
+        async () => ({ done: !(await readManagerStatus()) && !(await readManagerRecovery()) }),
+        timing,
+      );
+      await sendCommand(terminal, ready, "/chief");
+      const profileChief = await waitForEvidence(
+        ctx,
+        "core-chief-profile",
+        async () => {
+          const chief = await readChief();
+          return { done: chief?.piSessionId === rootId, value: chief };
+        },
+        timing,
+      );
+      const agentProbe = "CORE_COORDINATOR_AGENT_PROBE";
+      const waitForCoordinatorAgent = (ownerId) =>
+        waitForEvidence(
+          ctx,
+          "core-coordinator-agent",
+          async () => {
+            provider.verify();
+            const owner = await exactIsolatedSession(ctx, ownerId);
+            return { done: !!owner && !!(await herdrCoreChildEvidence(ctx, relay, owner, label)) };
+          },
+          timing,
+        );
+      await send(agentProbe);
+      await waitForCoordinatorAgent(rootId);
+      const observeProfile = (observe) =>
+        readManagerEvidence((runtime, key) =>
+          observe({
+            path: managerDescriptorPath(key),
+            readStatus: () => readManagerDescriptorStatus(runtime, key),
+            readLock: readManagerLockStatus,
+            readStartup: () => {
+              const owner = profileChief.nativeIdentity?.binding;
+              requireSmokeEvidence(
+                chiefLeaseIsHeld(runtime) &&
+                  isDeepStrictEqual(readChiefDescriptor(runtime.descriptor), profileChief) &&
+                  owner?.server.id === ctx.coreIdentity.coreId &&
+                  owner.server.endpoint === ctx.coreIdentity.endpoint &&
+                  owner.process.pid === target.pid &&
+                  owner.process.address === target.address &&
+                  owner.process.created === target.created_ms,
+                "Manager startup Chief identity changed",
+              );
+              return listCoordinatorStartupRecords(runtime);
+            },
+          }),
+        );
+      const startup = coreProfileManagerObserver({
+        chief: profileChief,
+        cwd,
+        repoKey: managerScopeKey,
+      });
+      await send("CORE_CHIEF_PROFILE_SMOKE");
+      const started = await waitForEvidence(
+        ctx,
+        "core-chief-profile-startup",
+        async () => {
+          provider.verify();
+          const chief = await exactIsolatedSession(ctx, rootId);
+          const { value: child, execution } = await observeProfile(startup);
+          if (execution) {
+            const { address, pid, created } = execution.process;
+            const current = await relay((call) => call("terminal.get", { terminal: address }));
+            const sessionArg = current.argv?.indexOf("--session") ?? -1;
+            requireSmokeEvidence(
+              current.state === "live" &&
+                current.address === address &&
+                current.pid === pid &&
+                current.created_ms === created &&
+                current.cwd === cwd &&
+                sessionArg >= 0 &&
+                current.argv.lastIndexOf("--session") === sessionArg &&
+                current.argv[sessionArg + 1] === execution.session.path,
+              "Manager startup execution changed",
+            );
+          }
+          if (
+            !child ||
+            !chief ||
+            !assistantResultForSession(chief, "CORE_CHIEF_PROFILE_SMOKE", "MANAGER_STARTED")
+          )
+            return { done: false };
+          const session = await exactIsolatedSession(ctx, child.piSessionId);
+          requireSmokeEvidence(
+            session?.path === child.piSessionFile &&
+              child.piSessionId !== rootId &&
+              child.nativeIdentity?.binding.process.cwd === cwd,
+            "Chief did not start an exact test-owned Manager session",
+          );
+          return { done: true, value: child };
+        },
+        timing,
+      );
+      const childTerminal = { terminal: started.nativeIdentity.binding.process.address };
+      const childReady = async (call) => {
+        const observed = await call("terminal.get", childTerminal);
+        return (
+          observed.state === "live" &&
+          observed.cwd === cwd &&
+          coreManagerDescriptorMatches(
+            { live: true, descriptor: started },
+            {
+              piSessionId: started.piSessionId,
+              canonicalRepoKey: managerScopeKey,
+              sessionFile: started.piSessionFile,
+              coreIdentity: ctx.coreIdentity,
+              process: {
+                pid: observed.pid,
+                address: observed.address,
+                created: observed.created_ms,
+              },
+            },
+          )
+        );
+      };
+      await relay(async (call) => {
+        requireSmokeEvidence(
+          await childReady(call),
+          "Chief-started Manager identity changed before input",
+        );
+        const result = await call("terminal.send", {
+          ...childTerminal,
+          text: "CORE_CHIEF_STARTED_MANAGER_TURN",
+        });
+        requireSmokeEvidence(
+          Number.isSafeInteger(result?.turn) && result.turn >= 0,
+          "Manager input dispatch receipt invalid",
+        );
+      });
+      await waitForEvidence(
+        ctx,
+        "core-chief-profile",
+        async () => {
+          provider.verify();
+          const session = await exactIsolatedSession(ctx, started.piSessionId);
+          return {
+            done:
+              !!session &&
+              !!assistantResultForSession(
+                session,
+                "CORE_CHIEF_STARTED_MANAGER_TURN",
+                "MANAGER_PROFILE_VERIFIED",
+              ),
+          };
+        },
+        timing,
+      );
+      const sendManagerProbe = (text) =>
+        relay(async (call) => {
+          requireSmokeEvidence(
+            await childReady(call),
+            "Manager identity changed before Agent probe",
+          );
+          await call("terminal.send", { ...childTerminal, text });
+        });
+      const refProbe = "CORE_COORDINATOR_REF_PROBE";
+      await sendManagerProbe(refProbe);
+      await waitForEvidence(
+        ctx,
+        "core-coordinator-agent",
+        async () => {
+          provider.verify();
+          const owner = await exactIsolatedSession(ctx, started.piSessionId);
+          return {
+            done:
+              !!owner &&
+              !!assistantResultForSession(owner, refProbe, "CORE_COORDINATOR_REF_REFUSED"),
+          };
+        },
+        timing,
+      );
+      await sendManagerProbe(agentProbe);
+      await waitForCoordinatorAgent(started.piSessionId);
+
+      const readHierarchy = () =>
+        readManagerEvidence((runtime) => {
+          const assignment = readProjectAssignment(runtime, started.repoKey, coreHierarchyBranch);
+          const state = assignment && readLeadCoordinationState(runtime, assignment.id);
+          return { assignment, state };
+        });
+      markStage(ctx, "core-assigned-lead-hierarchy");
+      await sendManagerProbe(coreHierarchyProbe);
+      const hierarchy = await waitForEvidence(
+        ctx,
+        "core-assigned-lead-hierarchy",
+        async () => {
+          provider.verify();
+          const manager = await exactIsolatedSession(ctx, started.piSessionId);
+          if (!manager) return { done: false };
+          assertNoFailedProjectDelegation(manager.contents, coreHierarchyBranch);
+          const accepted = staffDelegateResults(manager.contents).filter(
+            (row) => row.branch === coreHierarchyBranch,
+          );
+          requireSmokeEvidence(accepted.length <= 1, "Duplicate Core project delegation");
+          if (!accepted.length) return { done: false };
+          const { assignment, state } = await readHierarchy();
+          const proof = state?.startupAttestation?.coreExecution;
+          const lead = assignment && (await exactIsolatedSession(ctx, assignment.id));
+          const leadEntries = lead ? sessionEntries(lead.contents) : [];
+          const definition = lead && readCoordinatorDefinitionBinding(leadEntries, lead.id);
+          requireSmokeEvidence(
+            assignment &&
+              accepted[0].status === "ready" &&
+              accepted[0].session === assignment.id &&
+              accepted[0].checkout === assignment.checkoutPath &&
+              assignment.definition === "managed-lead" &&
+              definition?.name === assignment.definition &&
+              definition.category === "lead" &&
+              state?.role === "lead" &&
+              state.startupAttestation?.assignmentId === assignment.id &&
+              proof?.server.id === ctx.coreIdentity.coreId &&
+              proof.server.endpoint === ctx.coreIdentity.endpoint &&
+              proof.session.id === assignment.id &&
+              proof.session.path === assignment.piSessionFile &&
+              proof.process.cwd === assignment.checkoutPath &&
+              lead?.path === assignment.piSessionFile &&
+              leadEntries[0]?.cwd === assignment.checkoutPath &&
+              ![rootId, started.piSessionId].includes(lead.id),
+            "Core project startup did not match the durable Assigned Lead identity",
+          );
+          const receipts = coreProjectAssignmentReceipts(lead, {
+            managerId: started.piSessionId,
+            leaseId: started.leaseId,
+            branch: coreHierarchyBranch,
+          });
+          requireSmokeEvidence(receipts.length <= 1, "Duplicate Core project assignment receipt");
+          if (!receipts.length) return { done: false };
+          const parent = await herdrCoreChildEvidence(ctx, relay, lead, coreHierarchyParent);
+          if (!parent) return { done: false };
+          const parentSession = await exactIsolatedSession(ctx, parent.sessionId);
+          const nested = await herdrCoreChildEvidence(
+            ctx,
+            relay,
+            parentSession,
+            "smoke-herdr-core-leaf",
+          );
+          requireSmokeEvidence(
+            nested &&
+              nested.finishedMs <= parent.finishedMs &&
+              new Set([rootId, manager.id, lead.id, parent.sessionId, nested.sessionId]).size ===
+                5 &&
+              !correlatedAgentReceipts(
+                sessionEntries(lead.contents),
+                nested.resultIdentity,
+                lead.id,
+              ).length,
+            "Core nested Agent did not settle once to its direct parent before parent exit",
+          );
+          const reports = leadEntries.filter(
+            ({ type, customType, data }) =>
+              type === "custom" &&
+              customType === "pi-herdsman-herd-run" &&
+              data?.sessionId === lead.id &&
+              data.phase === "report_sent" &&
+              data.kind === "herd_settlement",
+          );
+          requireSmokeEvidence(reports.length <= 1, "Duplicate Assigned Lead settlement report");
+          if (!reports.length) return { done: false };
+          const delivered = sessionEntries(manager.contents).filter(
+            ({ type, customType, details }) =>
+              type === "custom_message" &&
+              customType === "pi-herdsman-project_message" &&
+              details?.id === reports[0].data.reportId &&
+              details.fromSessionId === lead.id &&
+              details.repoKey === assignment.repoKey &&
+              details.branch === coreHierarchyBranch &&
+              details.kind === "herd_settlement",
+          );
+          requireSmokeEvidence(
+            delivered.length <= 1,
+            "Duplicate Manager settlement report receipt",
+          );
+          return {
+            done: delivered.length === 1,
+            value: { assignment, proof, parent, nested, reportId: reports[0].data.reportId },
+          };
+        },
+        timing,
+      );
+      markStage(ctx, "core-assigned-lead-staff");
+      await sendManagerProbe(coreHierarchyStaffProbe);
+      await waitForEvidence(
+        ctx,
+        "core-assigned-lead-staff",
+        async () => {
+          provider.verify();
+          const manager = await exactIsolatedSession(ctx, started.piSessionId);
+          if (
+            !manager ||
+            !assistantResultForSession(
+              manager,
+              coreHierarchyStaffProbe,
+              "CORE_ASSIGNED_LEAD_STAFF_OBSERVED",
+            )
+          )
+            return { done: false };
+          const entries = sessionEntries(manager.contents);
+          const staff = entries.filter(
+            ({ message }) =>
+              message?.role === "toolResult" &&
+              message.toolName === "list_staff" &&
+              message.toolCallId === "smoke-list_staff" &&
+              !message.isError,
+          );
+          requireSmokeEvidence(
+            staff.length === 1 &&
+              staff[0].message.details?.ok === true &&
+              isDeepStrictEqual(staff[0].message.details.work, [
+                {
+                  branch: coreHierarchyBranch,
+                  session: hierarchy.assignment.id,
+                  status: "active",
+                },
+                {
+                  branch: retainedBranch,
+                  session: candidate.sessionId,
+                  status: "unknown",
+                },
+              ]),
+            "Core Manager staff did not distinguish the exact active Assigned Lead from the retained assignment",
+          );
+          requireSmokeEvidence(
+            ![hierarchy.parent, hierarchy.nested].some(
+              ({ resultIdentity }) =>
+                correlatedAgentReceipts(entries, resultIdentity, manager.id).length,
+            ),
+            "Assigned Lead Agent results leaked to the Manager",
+          );
+          return { done: true };
+        },
+        timing,
+      );
+      const persisted = await reconcileRetained(
+        started,
+        hierarchy.proof,
+        "CORE_RETAINED_PERSISTED",
+        sendManagerProbe,
+        true,
+      );
+      await writeFile(
+        join(paths.root, "retained-handoff.json"),
+        JSON.stringify({ missing, mismatch, persisted, retainedLeadExitVerified: true }) + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+      const leadProcess = hierarchy.proof.process;
+      const leadTerminal = { terminal: leadProcess.address };
+      const sameLeadTerminal = (terminal) => {
+        const arg = terminal.argv?.indexOf("--session") ?? -1;
+        return (
+          terminal.address === leadProcess.address &&
+          terminal.created_ms === leadProcess.created &&
+          terminal.cwd === leadProcess.cwd &&
+          arg >= 0 &&
+          terminal.argv[arg + 1] === hierarchy.proof.session.path
+        );
+      };
+      markStage(ctx, "core-assigned-lead-exit");
+      await sendCommand(
+        leadTerminal,
+        async (call) => {
+          const terminal = await call("terminal.get", leadTerminal);
+          return (
+            sameLeadTerminal(terminal) &&
+            terminal.state === "live" &&
+            terminal.pid === leadProcess.pid
+          );
+        },
+        "/quit",
+      );
+      await waitForEvidence(
+        ctx,
+        "core-assigned-lead-exit",
+        async () => {
+          provider.verify();
+          const terminal = await relay((call) => call("terminal.get", leadTerminal));
+          requireSmokeEvidence(
+            sameLeadTerminal(terminal),
+            "Assigned Lead terminal identity changed",
+          );
+          if (terminal.state !== "finished") return { done: false };
+          requireSmokeEvidence(
+            terminal.exit_code === 0 && terminal.signal === null,
+            "Assigned Lead did not exit cleanly",
+          );
+          requireSmokeEvidence(
+            isDeepStrictEqual((await readHierarchy()).assignment, hierarchy.assignment),
+            "Assigned Lead exit changed the durable assignment",
+          );
+          return { done: true };
+        },
+        timing,
+      );
+      finalProjectResult = `Project ${coreHierarchyBranch} completed; Assigned Lead ${hierarchy.assignment.id} settlement ${hierarchy.reportId}.`;
+      markStage(ctx, "core-chief-project-result");
+      await sendManagerProbe("CORE_REPORT_FINAL_PROJECT_RESULT");
+      await waitForEvidence(
+        ctx,
+        "core-chief-project-result",
+        async () => {
+          provider.verify();
+          const manager = await exactIsolatedSession(ctx, started.piSessionId);
+          const chief = await exactIsolatedSession(ctx, rootId);
+          if (!manager || !chief) return { done: false };
+          const sent = sessionEntries(manager.contents).filter(
+            ({ message }) =>
+              message?.role === "toolResult" &&
+              message.toolName === "message_chief" &&
+              message.toolCallId === "smoke-message_chief",
+          );
+          if (!sent.length) return { done: false };
+          const id = sent[0].message.details?.id;
+          requireSmokeEvidence(
+            sent.length === 1 &&
+              !sent[0].message.isError &&
+              typeof id === "string" &&
+              id.length > 0,
+            "Manager did not queue exactly one final project result for Chief",
+          );
+          const expected = {
+            kind: "manager_message",
+            id,
+            leaseId: started.leaseId,
+            fromSessionId: started.piSessionId,
+            leadSessionId: started.piSessionId,
+            toSessionId: rootId,
+          };
+          const delivered = sessionEntries(chief.contents).filter(
+            (entry) =>
+              entry.type === "custom_message" &&
+              entry.details?.toSessionId === rootId &&
+              coordinationMessageDelivered(expected, chief.id, [entry]) &&
+              String(entry.content).includes(finalProjectResult),
+          );
+          requireSmokeEvidence(
+            delivered.length <= 1,
+            "Duplicate Chief final project result receipt",
+          );
+          return { done: delivered.length === 1 };
+        },
+        timing,
+      );
+      markStage(ctx, "core-chief-profile-shutdown");
+      const beforeQuit = await readManagerStatus();
+      requireSmokeEvidence(
+        beforeQuit?.live && isDeepStrictEqual(beforeQuit.descriptor, started),
+        "Chief-started Manager lease changed before quit",
+      );
+      await sendCommand(childTerminal, childReady, "/quit");
+      const shutdown = coreProfileManagerObserver({ started });
+      await waitForEvidence(
+        ctx,
+        "core-chief-profile-shutdown",
+        () => observeProfile(shutdown),
+        timing,
+      );
+      await leaveChief("core-chief-profile");
+      Object.assign(ctx.managerScenario, {
+        release: "exact-owned-lease-absent-after-manager-leave",
+        outcome: "passed",
+      });
+      await writeFile(
+        join(paths.root, "manager-scenario.json"),
+        JSON.stringify(
+          {
+            revision,
+            pi: packageMetadata.piHerdsman.runtime.pi,
+            core: coreVersion,
+            rootId,
+            rootTerminal: target.address,
+            coreIdentity: verifyHerdrCoreIdentity(ctx.coreIdentity),
+            repo: managerScopeKey,
+            leaseId: managerLease.leaseId,
+            executionMode: "tui",
+            freshChief: ctx.managerScenario.freshChief,
+            recoveryPublishedOnFirstTurn: true,
+            providerProfiles: ["manual Manager", "Chief-started Manager"],
+            coordinatorAgentOwners: [rootId, started.piSessionId],
+            readinessBarrier: ctx.managerScenario.readinessBarrier,
+            commandReceipt: ctx.managerScenario.commandReceipt,
+            activation: "verified-live",
+            transitionObservations: ctx.managerScenario.activationObservations,
+            releaseCommandReceipt: ctx.managerScenario.releaseCommandReceipt,
+            release: "exact-owned-lease-absent-after-manager-leave",
+          },
+          null,
+          2,
+        ) + "\n",
+        { flag: "wx" },
+      );
+      phase = "cleanup";
+      markStage(ctx, "herdr-core-supervision-cleanup");
+      await waitForEvidence(
+        ctx,
+        "herdr-core-supervision-cleanup",
+        () =>
+          relay(async (call) => {
+            const observed = await call("terminal.get", childTerminal);
+            const expected = started.nativeIdentity.binding.process;
+            requireSmokeEvidence(
+              observed.pid === expected.pid &&
+                observed.address === expected.address &&
+                observed.created_ms === expected.created &&
+                observed.cwd === cwd,
+              "Chief-started Manager terminal identity changed before cleanup verification",
+            );
+            if (observed.state !== "finished") return { done: false };
+            requireSmokeEvidence(
+              observed.exit_code === 0 && observed.signal === null,
+              "Chief-started Manager did not exit naturally",
+            );
+            return { done: true };
+          }),
+        { timeoutMs: 15_000, stallMs: 15_000 },
+      );
+      requireSmokeEvidence(
+        !(await readManagerStatus()),
+        "Manager authority remains after normal release",
+      );
+      await readManagerEvidence(async (runtime) => {
+        for (const record of [runtime.lock, runtime.descriptor]) {
+          requireSmokeEvidence(
+            !(await coreSmokeEntryExists(record)),
+            "Chief authority record remains after normal release",
+          );
+        }
+      });
+    } else {
+      for (const [index, scenario] of herdrCoreCases.entries()) {
+        markStage(ctx, "herdr-core-prompt-dispatch");
+        await send(scenario.prompt);
+        await waitForEvidence(
+          ctx,
+          "herdr-core-" + scenario.prompt.split(" ").at(-1),
+          async () => {
+            try {
+              provider.verify();
+            } catch (error) {
+              if (index === 0 && !provider.requests.has("herdr-core-lead"))
+                error.declaration = await initialCoreDeclaration(
+                  error,
+                  () => exactIsolatedSession(ctx, rootId),
+                  cwd,
+                );
+              throw error;
+            }
+            const session = await exactIsolatedSession(ctx, rootId);
+            if (!session) return { done: false };
+            requireSmokeEvidence(
+              sessionEntries(session.contents)[0]?.cwd === cwd,
+              "Lead session cwd mismatch",
+            );
+            const children = await Promise.all(
+              scenario.labels.map((label) => herdrCoreChildEvidence(ctx, relay, session, label)),
+            );
+            const herd = sessionEntries(session.contents).filter(
+              (entry) => entry.type === "custom" && entry.customType === "pi-herdsman-herd-run",
+            );
+            requireSmokeEvidence(
+              !herd.some(({ data }) => data?.phase === "report_pending"),
+              "Ordinary Core tracked a supervisory report",
+            );
+            const runs = herd.filter(({ data }) => data?.phase === "finished");
+            const ready =
+              children.every(Boolean) &&
+              !!assistantResultForSession(session, scenario.prompt, "HERDR_CORE_LEAD_COMPLETED") &&
+              runs.length === index + 1 &&
+              herd.some(
+                ({ data }) =>
+                  data?.phase === "started" &&
+                  data.sessionId === rootId &&
+                  data.reportId === runs.at(-1)?.data?.reportId,
+              );
+            if (!ready)
+              return {
+                done: false,
+                progress: {
+                  bytes: session.contents.length,
+                  children: children.filter(Boolean).length,
+                },
+              };
+            if (scenario.parallel) {
+              const [a, b] = children;
+              requireSmokeEvidence(
+                Math.max(a.createdMs, b.createdMs) < Math.min(a.finishedMs, b.finishedMs),
+                "Parallel native executions did not overlap",
+              );
+            }
+            if (scenario.nested) {
+              const [parent] = children;
+              const parentSession = await exactIsolatedSession(ctx, parent.sessionId);
+              const leaf = await herdrCoreChildEvidence(
+                ctx,
+                relay,
+                parentSession,
+                "smoke-herdr-core-leaf",
+              );
+              requireSmokeEvidence(
+                leaf && leaf.finishedMs <= parent.finishedMs,
+                "Nested leaf did not settle to its parent before parent exit",
+              );
+              requireSmokeEvidence(
+                !sessionEntries(session.contents).some(
+                  (entry) =>
+                    entry.customType === "pi-herdsman-agent-result" &&
+                    entry.details?.requestId === leaf.requestId,
+                ),
+                "Nested leaf result leaked to the root",
+              );
+              children.push(leaf);
+            }
+            finished.push(...children);
+            return { done: true };
+          },
+          timing,
+        );
+      }
+      for (const field of ["sessionId", "requestId", "runId", "address"])
+        requireSmokeEvidence(
+          new Set(finished.map((item) => item[field])).size === 6,
+          "Core smoke child identity was reused: " + field,
+        );
+      requireSmokeEvidence(
+        provider.requests.size === 3,
+        "Missing real Pi provider requests for all simulated roles",
+      );
+      const provenance = {
+        revision,
+        pi: packageMetadata.piHerdsman.runtime.pi,
+        core: coreVersion,
+        rootId,
+        rootTerminal: target.address,
+        children: finished,
+        requests: Object.fromEntries(provider.requests),
+      };
+      await writeFile(
+        join(paths.root, "scenario.json"),
+        JSON.stringify(provenance, null, 2) + "\n",
+        {
+          flag: "wx",
+        },
+      );
+    }
+    phase = "cleanup";
+    markStage(ctx, "herdr-core-lead-quit");
+    await send("/quit");
+    await waitForEvidence(
+      ctx,
+      "herdr-core-lead-exit",
+      () =>
+        relay(async (call) => {
+          const current = await call("terminal.get", terminal);
+          verifyHerdrCoreLead(current, launch, target, false);
+          if (current.state !== "finished") return { done: false };
+          requireSmokeEvidence(
+            current.exit_code === 0 && current.signal === null,
+            "Isolated Lead did not exit naturally",
+          );
+          return { done: true };
+        }),
+      { timeoutMs: 15000, stallMs: 15000 },
+    );
+    markStage(ctx, "herdr-core-server-stop");
+    await relay((call) => call("server.stop"));
+    await waitForEvidence(
+      ctx,
+      "herdr-core-server-exit",
+      async () => ({
+        done: coreServer.child.exitCode === 0 && !(await coreSmokeEntryExists(coreServer.endpoint)),
+      }),
+      { timeoutMs: 10000, stallMs: 10000 },
+    );
+    await writeFile(
+      join(paths.root, "cleanup.json"),
+      JSON.stringify({ leadExitCode: 0, coreExitCode: 0 }) + "\n",
+      { flag: "wx" },
+    );
+    if (summaryDirectory) {
+      phase = "summary";
+      markStage(ctx, "herdr-core-public-summary");
+      const finalSource = await herdrCoreSource();
+      if (finalSource.trackedChanges || finalSource.head !== revision)
+        throw new Error("Tracked source changed during Core smoke");
+      await writeHerdrCorePublicSummary(summaryDirectory, {
+        scenario: args.scenario,
+        revision,
+        pi: piVersion,
+        core: coreVersion,
+      });
+    }
+    console.log("smoke " + args.scenario + ": PASS");
+  } catch (error) {
+    const outcome =
+      phase === "cleanup"
+        ? "CLEANUP_FAIL"
+        : phase === "admission"
+          ? "ADMISSION_FAIL"
+          : phase === "summary"
+            ? "EVIDENCE_FAIL"
+            : classifySmokeFailure(phase, error);
+    const diagnostic = sanitizeHerdrCorePublicText(
+      "smoke " + args.scenario + ": " + outcome + "\n" + formatSmokeFailure(error, ctx.stage),
+      coreServer?.endpoint ?? "<no-endpoint>",
+    );
+    console.error(diagnostic);
+    process.exitCode = 1;
+    if (ctx.paths) {
+      if (ctx.managerScenario)
+        await writeFile(
+          join(ctx.paths.root, "scenario.json"),
+          JSON.stringify(
+            {
+              ...ctx.managerScenario,
+              outcome: "failed",
+              failedStage: ctx.stage,
+              ...(ctx.coreIdentity ? { coreIdentity: ctx.coreIdentity } : {}),
+              failure: sanitizeHerdrCorePublicText(
+                formatSmokeFailure(error, ctx.stage),
+                coreServer?.endpoint ?? "<no-endpoint>",
+              ),
+            },
+            null,
+            2,
+          ) + "\n",
+          { flag: "wx" },
+        ).catch(reportFailureEvidenceWriteError);
+      await writeFile(join(ctx.paths.root, "failure.txt"), diagnostic + "\n", { flag: "wx" }).catch(
+        reportFailureEvidenceWriteError,
+      );
+    }
+  } finally {
+    provider?.close();
+    // If dispatch or settlement was ambiguous, do not stop the terminal or its server.
+    coreServer?.child.unref();
+    if (ctx.paths) console.log("private Core smoke evidence retained at " + ctx.paths.root);
+  }
+}
+
 async function main() {
   const args = parseSmokeArgs(process.argv.slice(2));
+  const installedDirectory = process.env.PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR;
+  if (installedDirectory !== undefined) {
+    if (!["herdr-core", "herdr-tui"].includes(args.scenario) || !args.simulated)
+      throw new Error(
+        "PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR requires herdr-core or herdr-tui with --simulated",
+      );
+    if (process.env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR !== undefined)
+      throw new Error("Installed smoke does not support checkout-source public summaries");
+  }
+  if (args.scenario === "herdr-cross-backend") {
+    const { runCrossBackendSmoke } = await import("./herdr-cross-backend-smoke.mjs");
+    return runCrossBackendSmoke(args, {
+      repoRoot,
+      run,
+      createIsolation,
+      prepareHerdr,
+      herdr,
+      herdrCoreSource,
+      coreSmokeGitEnv,
+      shellCommand,
+      startParent,
+      createParentWorkspace,
+      waitForEvidence,
+      exactIsolatedSession,
+    });
+  }
+  if (args.scenario === "herdr-core-recovery") return runHerdrCoreSmoke(args);
+  if (args.scenario === "herdr-core" || args.scenario === "herdr-core-supervision")
+    return runHerdrCoreSmoke(args, installedDirectory);
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
   const scenario = args.scenario;
+  const macStartup =
+    process.platform === "darwin" &&
+    args.simulated &&
+    ((installedDirectory !== undefined && scenario === "herdr-tui") ||
+      ["manager-handoff", "manager-merge"].includes(scenario));
   let preflightEvidence;
   let model;
+  let installed;
   try {
+    if (installedDirectory !== undefined)
+      installed = await installedSmokePackage(installedDirectory);
     preflightEvidence = await preflight(pkg);
     model = await selectSmokeModel(args);
-    await run("npm", ["run", "build"], { cwd: repoRoot });
+    if (!installed) {
+      await run("npm", ["run", "build"], { cwd: repoRoot });
+      if (macStartup) await run("sh", ["scripts/build-herdr-core-observer.sh"], { cwd: repoRoot });
+    }
   } catch (error) {
     console.error(`smoke ${scenario}: SETUP FAIL\n${formatSmokeFailure(error, "preflight-build")}`);
     try {
@@ -14559,7 +17255,8 @@ async function main() {
   const owned = {};
   const ctx = {
     repoRoot,
-    candidateExtension: join(repoRoot, "dist", "index.js"),
+    candidateExtension: installed?.extension ?? join(repoRoot, "dist", "index.js"),
+
     herdrStateExtension: paths.herdrStateExtension,
     ...(scenario === "chief-tree" || scenario === "supervisor-agent"
       ? {
@@ -14580,19 +17277,21 @@ async function main() {
     managerRecoveryDiagnostics: args.managerRecoveryDiagnostics,
     managerExternalRemoval: args.managerExternalRemoval,
     managerRemovalAcceptance: args.managerRemovalAcceptance,
-    expectedPackage: `${pkg.name}@${pkg.version}`,
+    expectedPackage: installed?.packageId ?? `${pkg.name}@${pkg.version}`,
     scenario,
     owned,
     expectedPiVersion: preflightEvidence.piVersion,
     preflight: preflightEvidence,
   };
+
   ctx.initialPrompt = initialPromptForScenario(scenario, ctx);
   let failure;
   let phase = "setup";
   let evidence;
   try {
-    ctx.rootCwd =
-      scenario === "manager-bootstrap"
+    ctx.rootCwd = installed
+      ? paths.root
+      : scenario === "manager-bootstrap"
         ? join(paths.root, "manager-bootstrap-project")
         : scenario === "agent-crash-recovery"
           ? join(paths.root, "crash-recovery-project")
@@ -14607,6 +17306,8 @@ async function main() {
                 scenario === "supervisor-agent"
               ? await prepareManagerRepository(paths)
               : repoRoot;
+    if (installed)
+      await copyFile(join(installedDirectory, "package.json"), join(ctx.rootCwd, "package.json"));
     if (scenario === "manager-bootstrap") await mkdir(ctx.rootCwd);
     if (scenario === "agent-crash-recovery" || scenario === "deep-chain")
       await mkdir(ctx.rootCwd, { recursive: true });
@@ -14634,11 +17335,38 @@ async function main() {
     ctx.parentEnv = { ...parent.env, HERDR_WORKSPACE_ID: ctx.rootWorkspaceId };
     if (ctx.simulatedProviderExtension) {
       await copyFile(join(repoRoot, "scripts", "smoke-faux.mjs"), ctx.simulatedProviderExtension);
-      if (scenario === "core" || scenario === "continuation" || scenario === "active-stop")
+      if (macStartup) {
+        const { helper } = await installedHerdrCoreSmokeArtifacts(installedDirectory ?? repoRoot);
+        const build = {
+          version: installed?.packageId.split("@").at(-1) ?? pkg.version,
+          sha256: createHash("sha256")
+            .update(await readFile(ctx.candidateExtension))
+            .digest("hex"),
+        };
+        ctx.macStartup = {
+          helper,
+          build,
+          smokeRun: randomUUID(),
+          node: await realpath(process.execPath),
+          uid: process.getuid(),
+        };
+        await writeFile(
+          join(paths.piAgent, "smoke-mac-startup.json"),
+          JSON.stringify({
+            helper,
+            smokeRun: ctx.macStartup.smokeRun,
+            candidate: ctx.candidateExtension,
+            integration: ctx.herdrStateExtension,
+            cli: await realpath(worktreePi),
+          }),
+          { flag: "wx", mode: 0o600 },
+        );
+      }
+      if (scenario === "herdr-tui" || scenario === "continuation" || scenario === "active-stop")
         await prepareFauxAgentOverlays(
           paths,
           ctx.simulatedProviderExtension,
-          scenario === "core" ? ["implementer", "scout"] : ["implementer"],
+          scenario === "herdr-tui" ? ["implementer", "scout"] : ["implementer"],
           scenario === "continuation"
             ? "model: smoke-faux/continuation-first\nthinking: low\n"
             : "",
@@ -14841,7 +17569,7 @@ async function main() {
     await runScenario(ctx, scenario);
     if (
       ctx.simulated &&
-      ["core", "continuation", "chief-tree", "role-switching", "terminal-failure"].includes(
+      ["herdr-tui", "continuation", "chief-tree", "role-switching", "terminal-failure"].includes(
         scenario,
       )
     ) {
@@ -14873,7 +17601,7 @@ async function main() {
     console.log(`herdr server: ${ctx.nestedServerVersion}`);
     console.log(`model: ${ctx.model}`);
     console.log(`candidate: ${ctx.candidateExtension}`);
-    if (scenario === "core") {
+    if (scenario === "herdr-tui") {
       console.log(`descendant panes: ${ctx.descendantCount}`);
       console.log(`process evidence: ${JSON.stringify(ctx.coreProcessEvidence)}`);
       console.log(`package result: ${ctx.expectedPackage}`);
@@ -15028,7 +17756,7 @@ async function main() {
           "utf8",
         );
         ctx.firstRequestObserved = provenance.trim().length > 0;
-        if (ctx.scenario === "core" && ctx.simulated)
+        if (ctx.scenario === "herdr-tui" && ctx.simulated)
           ctx.coreRootProvenance = rootFailureProvenance(provenance, ctx.coreRootSessionId);
       } catch {}
       evidence = sanitizedFailureEvidence(
@@ -15052,6 +17780,7 @@ async function main() {
       "PENDING",
     ).parentOwnership;
     const cleanupError = await cleanup(paths, owned, ctx);
+
     if (cleanupError) {
       console.error("cleanup: FAIL");
       process.exitCode = 1;
