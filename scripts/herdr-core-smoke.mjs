@@ -90,12 +90,28 @@ export function isHerdrCoreHandlerStage(stage) {
   return HERDR_CORE_HANDLER_STAGES.has(stage);
 }
 
-export function herdrCoreFailureReason(error) {
+export function herdrCoreFailureReason(error, stage) {
   const message = typeof error?.message === "string" ? error.message : "";
   if (message.startsWith("Unexpected request") || message === "Unexpected message role")
     return "request-validation-refused";
   if (message.startsWith("Uncorrelated tool result")) return "request-correlation-refused";
   if (message === "Provider request too large") return "request-size-refused";
+  if (message === "Herdr Core Agent did not receive the exact smoke task")
+    return "agent-task-mismatch";
+  if (message === "Unexpected Herdr Core Lead prompt") return "lead-prompt-mismatch";
+  if (message === "Herdr Core delegation refused") return "delegation-refused";
+  if (message === "Herdr Core Lead did not receive the expected Agent result")
+    return "agent-result-mismatch";
+  if (message === "Uncorrelated Herdr Core delegation; refusing to retry")
+    return "delegation-uncorrelated";
+  if (message === "Faux decision selected an unavailable tool") return "fixture-tool-unavailable";
+  if (message === "Unexpected faux response") return "fixture-response-invalid";
+  if (/^Agent [\w-]+ did not complete successfully:/u.test(message)) return "agent-not-completed";
+  if (stage === "fixture-completion") {
+    if (error?.code === "ERR_ASSERTION") return "fixture-assertion";
+    if (error instanceof SyntaxError) return "fixture-syntax-error";
+    if (error instanceof TypeError) return "fixture-type-error";
+  }
   return "fixture-handler-error";
 }
 
@@ -148,7 +164,7 @@ export async function startHerdrCoreProvider(models, fixture) {
       for (const chunk of responseChunks) response.write(chunk);
       response.end("data: [DONE]\n\n");
     } catch (error) {
-      const reason = herdrCoreFailureReason(error);
+      const reason = herdrCoreFailureReason(error, handlerStage);
       const stage =
         reason === "request-size-refused"
           ? "request-read"
@@ -157,6 +173,7 @@ export async function startHerdrCoreProvider(models, fixture) {
             : handlerStage;
       failure ??= {
         error,
+        reason,
         handlerStage: isHerdrCoreHandlerStage(stage) ? stage : "fixture-completion",
       };
       response.writeHead(400).end();
@@ -177,7 +194,7 @@ export async function startHerdrCoreProvider(models, fixture) {
         const refusal = new Error("Loopback provider refused the smoke request", {
           cause: failure.error,
         });
-        refusal.reason = herdrCoreFailureReason(failure.error);
+        refusal.reason = failure.reason;
         refusal.handlerStage = failure.handlerStage;
         throw refusal;
       }

@@ -368,6 +368,13 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
   for (const [message, reason] of [
     ["Uncorrelated tool result: mismatch", "request-correlation-refused"],
     ["Provider request too large", "request-size-refused"],
+    ["Herdr Core Agent did not receive the exact smoke task", "agent-task-mismatch"],
+    ["Unexpected Herdr Core Lead prompt", "lead-prompt-mismatch"],
+    ["Herdr Core delegation refused", "delegation-refused"],
+    ["Herdr Core Lead did not receive the expected Agent result", "agent-result-mismatch"],
+    ["Uncorrelated Herdr Core delegation; refusing to retry", "delegation-uncorrelated"],
+    ["Faux decision selected an unavailable tool", "fixture-tool-unavailable"],
+    ["Unexpected faux response", "fixture-response-invalid"],
   ]) {
     const distinguishable = new Error("Loopback provider refused the smoke request");
     distinguishable.reason = herdrCoreFailureReason(new Error(message));
@@ -402,9 +409,33 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
 });
 
 test("Loopback handler diagnostics retain only allowlisted stage and reason codes", async (t) => {
+  const model = "herdr-core-lead";
+  const messages = [user("HERDR_CORE_SMOKE delegate")];
+  const tools = [{ function: { name: "delegate_agent" } }];
+  const { delta } = herdrCoreCompletion({ model, messages, tools }, [model]);
+  const result = { role: "tool", tool_call_id: delta.tool_calls[0].id, content: "accepted" };
+  const failed = user("Agent result · agent=smoke-herdr-core-agent · status=failed PRIVATE_RESULT");
   const oversizedContent = "PRIVATE_OVERSIZED_CONTENT".repeat(Math.ceil((1024 * 1024 + 1) / 25));
-  for (const [body, reason, handlerStage] of [
+  for (const [body, reason, handlerStage, fixture] of [
     ["{", "fixture-handler-error", "body-parse"],
+    [JSON.stringify({ model, messages }), "fixture-tool-unavailable", "fixture-completion"],
+    [
+      JSON.stringify({ model, messages: [...messages, delta, result, failed] }),
+      "agent-not-completed",
+      "fixture-completion",
+    ],
+    ["{}", "fixture-assertion", "fixture-completion", () => assert.fail("PRIVATE_ASSERTION")],
+    [
+      JSON.stringify({
+        model,
+        messages: [
+          { role: "assistant", tool_calls: [{ function: { arguments: "PRIVATE_JSON" } }] },
+        ],
+      }),
+      "fixture-syntax-error",
+      "fixture-completion",
+    ],
+    [JSON.stringify({ model, messages: [null] }), "fixture-type-error", "fixture-completion"],
     [
       JSON.stringify({ model: "unknown", messages: [] }),
       "request-validation-refused",
@@ -412,7 +443,7 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
     ],
     [oversizedContent, "request-size-refused", "request-read"],
   ]) {
-    const provider = await startHerdrCoreProvider(["known"]);
+    const provider = await startHerdrCoreProvider([model], fixture);
     t.after(() => provider.close());
     const response = await fetch(provider.config.baseUrl + "/chat/completions", {
       method: "POST",
@@ -427,7 +458,7 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
         assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));
         assert.match(diagnostic, new RegExp(`reason: ${reason}`, "u"));
         assert.ok(diagnostic.length <= 8192);
-        assert.equal(diagnostic.includes("PRIVATE_OVERSIZED_CONTENT"), false);
+        assert.doesNotMatch(diagnostic, /PRIVATE_/u);
         return true;
       },
     );
