@@ -495,6 +495,8 @@ const SMOKE_SAFE_CODES = new Set([
   "manager-descriptor-missing-live-lease",
   "manager-descriptor-present-lease-missing",
   "observation error",
+  "lead-turn-pending",
+  "manager-delivery-check",
   "waiting-for-result",
   "useful-evidence",
   "absent",
@@ -617,6 +619,7 @@ const SMOKE_STAGE_LABELS = new Set([
   "manager-handoff-reentered",
   "manager-handoff-retained",
   "manager-handoff-root-agent",
+  "manager-handoff-native-delivered",
   "manager-handoff-native-setup",
   "manager-handoff-native-shell-discovery",
   "manager-leave-command-submission",
@@ -6250,11 +6253,21 @@ async function runManagerHandoffSmoke(ctx) {
     if (diagnostics.supervisorResultState === "error")
       throw new Error("Native Lead message_manager failed");
     const newContents = session.contents.slice(beforeQuit.contents.length);
-    if (
-      diagnostics.supervisorResultState !== "success" ||
-      !leadReadyCompleted(newContents, nativeMarker)
-    )
-      return { done: false, progress: { successfulToolCall: false } };
+    const resultState = diagnostics.supervisorResultState;
+    if (resultState !== "success" || !leadReadyCompleted(newContents, nativeMarker))
+      return {
+        done: false,
+        progress: { successfulToolCall: false },
+        evidence: {
+          phase: "lead-turn-pending",
+          resultState:
+            resultState === "missing"
+              ? "absent"
+              : resultState === "not_observed"
+                ? "unknown"
+                : resultState,
+        },
+      };
     const calls = entries.flatMap(({ message }) =>
       (Array.isArray(message?.content) ? message.content : []).filter(
         (part) =>
@@ -6283,7 +6296,11 @@ async function runManagerHandoffSmoke(ctx) {
         managerHandoffDeliveredEntry(line, repoKey, branch, leadSessionId, messageId, nativeMarker),
       );
     assert.ok(delivered.length <= 1, "native Lead message was delivered more than once");
-    return { done: delivered.length === 1, progress: { successfulToolCall: true } };
+    return {
+      done: delivered.length === 1,
+      progress: { successfulToolCall: true },
+      evidence: { phase: "manager-delivery-check", resultState },
+    };
   });
   const provenance = sessionEntries(await readFile(provenancePath, "utf8")).slice(
     beforeProvenanceCount,

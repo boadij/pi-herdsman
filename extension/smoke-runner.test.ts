@@ -716,6 +716,22 @@ test("manager bootstrap timeout omits raw session evidence", () => {
   assert.doesNotMatch(output, /PRIVATE/);
 });
 
+test("native handoff stalls distinguish Lead result from completed turn awaiting Manager delivery", () => {
+  for (const phase of ["lead-turn-pending", "manager-delivery-check"]) {
+    const output = formatSmokeFailure({
+      code: "SMOKE_STALLED",
+      smoke: {
+        stage: "manager-handoff-native-delivered",
+        lastEvidence: { resultState: "success", phase, marker: "PRIVATE" },
+      },
+    });
+    assert.match(output, /stage: manager-handoff-native-delivered/);
+    assert.ok(output.includes('"phase":"' + phase + '"'));
+    assert.match(output, /"resultState":"success"/);
+    assert.doesNotMatch(output, /PRIVATE/);
+  }
+});
+
 test("Manager diagnostics identify the failed check without leaking command data", () => {
   for (const stage of [
     "manager-merge-ordinary-lead-launch",
