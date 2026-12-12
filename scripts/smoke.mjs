@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { getCurrentTools } from "@earendil-works/pi-ai";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, lstatSync } from "node:fs";
 import {
   access,
   copyFile,
@@ -62,6 +62,8 @@ import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-age
 import {
   chiefLeaseIsHeld,
   coordinationMessageDelivered,
+  listCoordinatorStartupRecords,
+  managerDescriptorPath,
   readCoordinatorDefinitionBinding,
   readLeadCoordinationState,
   readProjectAssignment,
@@ -70,6 +72,7 @@ import {
   readManagerRecoveryReference,
   supervisionRuntime,
 } from "../extension/supervision.ts";
+import { readManagerLockStatus } from "../extension/lock.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -103,6 +106,70 @@ export function coreManagerDescriptorMatches(status, expected) {
     binding.process.created === expected.process.created
   );
 }
+
+export function coreProfileManagerObserver({ chief, cwd, repoKey, started }) {
+  let pending;
+  let published = started;
+  return ({ path, readStatus, readLock, readStartup }) => {
+    // Only the missing-file probe may enter the gap path. Strict reader errors carry no claim.
+    try {
+      lstatSync(path);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      const lock = readLock(path + ".lock");
+      if (!lock) {
+        requireSmokeEvidence(
+          started || (!pending && !published),
+          "Manager disappeared during startup",
+        );
+        if (started)
+          requireSmokeEvidence(readStatus() === undefined, "Manager reappeared during shutdown");
+        return { done: !!started };
+      }
+      if (started) {
+        requireSmokeEvidence(
+          lock.live && isDeepStrictEqual(lock.claim, started.claim),
+          "Manager shutdown lock changed",
+        );
+        return { done: false };
+      }
+      const { records, problems } = readStartup();
+      const [attempt] = records;
+      const execution = attempt?.core?.execution;
+      requireSmokeEvidence(
+        !published &&
+          lock?.live &&
+          problems.length === 0 &&
+          records.length === 1 &&
+          attempt.role === "manager" &&
+          attempt.phase === "claimed" &&
+          attempt.canonicalRepoKey === repoKey &&
+          attempt.checkoutPath === cwd &&
+          attempt.core?.leaseId === chief.leaseId &&
+          isDeepStrictEqual(attempt.core.owner, chief.nativeIdentity?.binding) &&
+          execution?.process.pid === lock.claim.pid &&
+          (!pending || isDeepStrictEqual(pending, { attempt, claim: lock.claim })),
+        "Unverified Manager startup lock",
+      );
+      pending = { attempt, claim: lock.claim };
+      return { done: false, execution };
+    }
+    const status = readStatus();
+    requireSmokeEvidence(status?.live, "Manager profile authority unavailable");
+    const child = status.descriptor;
+    requireSmokeEvidence(
+      child.nativeIdentity?.binding.process.pid === child.claim.pid &&
+        (!published || isDeepStrictEqual(child, published)) &&
+        (!pending ||
+          (isDeepStrictEqual(child.claim, pending.claim) &&
+            isDeepStrictEqual(child.nativeIdentity.binding, pending.attempt.core.execution))),
+      "Manager profile authority changed",
+    );
+    published = child;
+    return { done: !started, value: child };
+  };
+}
+
 const scenarioNames = [
   "herdr-tui",
   "herdr-core",
@@ -501,6 +568,8 @@ const SMOKE_STAGE_LABELS = new Set([
   "core-chief-project-result",
   "core-chief-fresh",
   "core-chief-profile",
+  "core-chief-profile-startup",
+  "core-chief-profile-shutdown",
   "core-manager-activation",
   "core-manager-lead-identity",
   "core-manager-ordinary-lead-admission",
@@ -16349,10 +16418,13 @@ export default (pi) => {
         timing,
       );
       await sendCommand(terminal, ready, "/chief");
-      await waitForEvidence(
+      const profileChief = await waitForEvidence(
         ctx,
         "core-chief-profile",
-        async () => ({ done: (await readChief())?.piSessionId === rootId }),
+        async () => {
+          const chief = await readChief();
+          return { done: chief?.piSessionId === rootId, value: chief };
+        },
         timing,
       );
       const agentProbe = "CORE_COORDINATOR_AGENT_PROBE";
@@ -16369,21 +16441,63 @@ export default (pi) => {
         );
       await send(agentProbe);
       await waitForCoordinatorAgent(rootId);
+      const observeProfile = (observe) =>
+        readManagerEvidence((runtime, key) =>
+          observe({
+            path: managerDescriptorPath(key),
+            readStatus: () => readManagerDescriptorStatus(runtime, key),
+            readLock: readManagerLockStatus,
+            readStartup: () => {
+              const owner = profileChief.nativeIdentity?.binding;
+              requireSmokeEvidence(
+                chiefLeaseIsHeld(runtime) &&
+                  isDeepStrictEqual(readChiefDescriptor(runtime.descriptor), profileChief) &&
+                  owner?.server.id === ctx.coreIdentity.coreId &&
+                  owner.server.endpoint === ctx.coreIdentity.endpoint &&
+                  owner.process.pid === target.pid &&
+                  owner.process.address === target.address &&
+                  owner.process.created === target.created_ms,
+                "Manager startup Chief identity changed",
+              );
+              return listCoordinatorStartupRecords(runtime);
+            },
+          }),
+        );
+      const startup = coreProfileManagerObserver({
+        chief: profileChief,
+        cwd,
+        repoKey: managerScopeKey,
+      });
       await send("CORE_CHIEF_PROFILE_SMOKE");
       const started = await waitForEvidence(
         ctx,
-        "core-chief-profile",
+        "core-chief-profile-startup",
         async () => {
           provider.verify();
           const chief = await exactIsolatedSession(ctx, rootId);
-          const status = await readManagerStatus();
+          const { value: child, execution } = await observeProfile(startup);
+          if (execution) {
+            const { address, pid, created } = execution.process;
+            const current = await relay((call) => call("terminal.get", { terminal: address }));
+            const sessionArg = current.argv?.indexOf("--session") ?? -1;
+            requireSmokeEvidence(
+              current.state === "live" &&
+                current.address === address &&
+                current.pid === pid &&
+                current.created_ms === created &&
+                current.cwd === cwd &&
+                sessionArg >= 0 &&
+                current.argv.lastIndexOf("--session") === sessionArg &&
+                current.argv[sessionArg + 1] === execution.session.path,
+              "Manager startup execution changed",
+            );
+          }
           if (
-            !status ||
+            !child ||
             !chief ||
             !assistantResultForSession(chief, "CORE_CHIEF_PROFILE_SMOKE", "MANAGER_STARTED")
           )
             return { done: false };
-          const child = status.descriptor;
           const session = await exactIsolatedSession(ctx, child.piSessionId);
           requireSmokeEvidence(
             session?.path === child.piSessionFile &&
@@ -16743,15 +16857,18 @@ export default (pi) => {
         },
         timing,
       );
+      markStage(ctx, "core-chief-profile-shutdown");
+      const beforeQuit = await readManagerStatus();
       requireSmokeEvidence(
-        (await readManagerStatus())?.descriptor.leaseId === started.leaseId,
+        beforeQuit?.live && isDeepStrictEqual(beforeQuit.descriptor, started),
         "Chief-started Manager lease changed before quit",
       );
       await sendCommand(childTerminal, childReady, "/quit");
+      const shutdown = coreProfileManagerObserver({ started });
       await waitForEvidence(
         ctx,
-        "core-chief-profile",
-        async () => ({ done: !(await readManagerStatus()) }),
+        "core-chief-profile-shutdown",
+        () => observeProfile(shutdown),
         timing,
       );
       await leaveChief("core-chief-profile");

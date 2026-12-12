@@ -40,7 +40,152 @@ import {
   observeCoreManagerActivation,
   parseSmokeArgs,
   coreManagerDescriptorMatches,
+  coreProfileManagerObserver,
+  waitForEvidence,
 } from "./smoke.mjs";
+
+test("Core profile waits only for the claimed Manager publication and exact release", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "core-profile-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "manager.json");
+  const claim = { pid: 42, id: "generation" };
+  const execution = { process: { pid: 42 } };
+  const owner = { session: { id: "chief" } };
+  const chief = { leaseId: "chief-lease", nativeIdentity: { binding: owner } };
+  const attempt = {
+    phase: "claimed",
+    role: "manager",
+    canonicalRepoKey: "repo",
+    checkoutPath: "/checkout",
+    core: { owner, leaseId: chief.leaseId, execution },
+  };
+  const started = { claim, leaseId: "manager-lease", nativeIdentity: { binding: execution } };
+  const published = { live: true, descriptor: started };
+  const gap = Object.assign(new Error("missing"), {
+    reason: "manager-descriptor-missing-live-lease",
+  });
+  const present = { path: import.meta.filename, readStatus: () => published };
+  const reads = {
+    path,
+    readStatus() {
+      assert.fail("A live gap must not be reclassified by another read");
+    },
+    readLock: () => ({ live: true, claim }),
+    readStartup: () => ({ records: [attempt], problems: [] }),
+  };
+  for (const stage of ["core-chief-profile-startup", "core-chief-profile-shutdown"])
+    assert.ok(formatSmokeFailure(gap, stage).includes("stage: " + stage));
+  const startup = () => coreProfileManagerObserver({ chief, cwd: "/checkout", repoKey: "repo" });
+  const start = startup();
+  const stop = coreProfileManagerObserver({ started });
+  const absent = { path, readStatus: () => undefined, readLock: () => undefined };
+  assert.equal(start(absent).done, false);
+  assert.deepEqual(start(reads), { done: false, execution });
+  assert.throws(() => start(absent));
+  assert.deepEqual(start(present), { done: true, value: started });
+  assert.throws(() => start(reads));
+  assert.equal(stop(present).done, false);
+  assert.equal(stop(reads).done, false);
+  assert.throws(() => stop({ ...absent, readStatus: () => published }));
+  assert.throws(
+    () =>
+      stop({
+        ...absent,
+        readStatus() {
+          throw gap;
+        },
+      }),
+    gap,
+  );
+  assert.throws(() => stop({ ...present, readStatus: () => undefined }));
+  assert.equal(stop(absent).done, true);
+
+  for (const observe of [startup(), stop]) {
+    assert.equal(observe(reads).done, false);
+    // A strict read observing B must not be attributed to A sampled before or after it.
+    let lockReads = 0;
+    assert.throws(
+      () =>
+        observe({
+          ...reads,
+          ...present,
+          readStatus() {
+            throw gap;
+          },
+          readLock() {
+            lockReads++;
+            return reads.readLock();
+          },
+        }),
+      gap,
+    );
+    assert.equal(lockReads, 0);
+    assert.throws(
+      () =>
+        observe({
+          ...reads,
+          readLock(lockPath) {
+            assert.equal(lockPath, path + ".lock");
+            return ++lockReads === 1
+              ? { live: true, claim: { ...claim, id: "B" } }
+              : reads.readLock();
+          },
+        }),
+      /Manager .*lock/u,
+    );
+    assert.equal(lockReads, 1);
+    for (const lock of [
+      { live: false, claim },
+      { live: true, claim: { ...claim, pid: 43 } },
+      { live: true, claim: { ...claim, id: "other" } },
+    ])
+      assert.throws(() => observe({ ...reads, readLock: () => lock }));
+    for (const error of [
+      new Error("Manager process-lock generation changed"),
+      new SyntaxError("malformed"),
+    ])
+      assert.throws(
+        () =>
+          observe({
+            ...present,
+            readStatus() {
+              throw error;
+            },
+          }),
+        error,
+      );
+    for (const status of [
+      { ...published, live: false },
+      { live: true, descriptor: { ...started, claim: { ...claim, id: "other" } } },
+      {
+        live: true,
+        descriptor: { ...started, nativeIdentity: { binding: { ...execution, other: true } } },
+      },
+    ])
+      assert.throws(() => observe({ ...present, readStatus: () => status }));
+    await assert.rejects(
+      waitForEvidence({}, "profile", () => observe(reads), {
+        timeoutMs: 20,
+        stallMs: 100,
+        pollMs: 1,
+      }),
+      { code: "SMOKE_TIMEOUT" },
+    );
+  }
+  for (const records of [
+    [],
+    [attempt, attempt],
+    [{ ...attempt, role: "assigned-lead" }],
+    [{ ...attempt, canonicalRepoKey: "other" }],
+    [{ ...attempt, phase: "pending" }],
+    [{ ...attempt, core: { ...attempt.core, leaseId: "other" } }],
+    [{ ...attempt, core: { ...attempt.core, owner: {} } }],
+  ])
+    assert.throws(() => startup()({ ...reads, readStartup: () => ({ records, problems: [] }) }));
+  assert.throws(() =>
+    startup()({ ...reads, readStartup: () => ({ records: [attempt], problems: [{}] }) }),
+  );
+});
 
 test("installed smoke refuses unsupported lanes and invalid input before provisioning", () => {
   for (const [args, directory, summary, expected] of [
