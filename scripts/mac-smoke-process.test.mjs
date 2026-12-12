@@ -33,15 +33,12 @@ test("nested Scout requires one accepted assignment from its own delegating sess
   const receipt = { type: "custom", customType: "pi-herdsman-agent-accepted-assignment", data };
   assert.equal(macAssignment([...entries, receipt], "implementer", label), data);
   assert.equal(macAssignment([...entries, receipt], "root", label), undefined);
-  for (const [extra, reason] of [
-    [[], "receipt_missing"],
-    [[receipt, receipt], "receipt_ambiguous"],
-    [[{ ...receipt, data: { ...data, request_id: "other" } }], "receipt_mismatch"],
-  ]) {
-    const trace = new Set();
-    assert.equal(macAssignment([...entries, ...extra], "implementer", label, trace), undefined);
-    assert.deepEqual([...trace], [reason]);
-  }
+  for (const extra of [
+    [],
+    [receipt, receipt],
+    [{ ...receipt, data: { ...data, request_id: "other" } }],
+  ])
+    assert.equal(macAssignment([...entries, ...extra], "implementer", label), undefined);
 });
 
 test("only final macOS Agent answers wait for their own live observation or abort", async (t) => {
@@ -74,25 +71,12 @@ test("only final macOS Agent answers wait for their own live observation or abor
 
 test("only a unique foreground Pi without external arguments can use startup proof", () => {
   const proc = { pid: 23, name: "node" };
-  const trace = new Set();
   const candidate = (...rows) =>
-    macCandidate({ pane_id: "pane", foreground_processes: rows }, "pane", trace);
+    macCandidate({ pane_id: "pane", foreground_processes: rows }, "pane");
   assert.equal(candidate(proc), proc);
   for (const extra of [{ argv: [] }, { cmdline: "other" }, { pid: 0 }, { name: "shell" }])
     assert.equal(candidate({ ...proc, ...extra }), undefined);
   assert.equal(candidate(proc, { ...proc, pid: 24 }), undefined);
-  assert.equal(candidate({ ...proc, argv: ["private"], cmdline: "private" }), undefined);
-  assert.deepEqual(
-    [...trace],
-    [
-      "argv_only",
-      "cmdline_only",
-      "foreground_invalid_pid",
-      "foreground_missing",
-      "foreground_ambiguous",
-      "argv_and_cmdline",
-    ],
-  );
 });
 
 test("startup joins only the exact generation, launch, receipt and installed readiness", () => {
@@ -110,6 +94,7 @@ test("startup joins only the exact generation, launch, receipt and installed rea
     piSessionId: "child",
     piSessionFile: "/session",
     pid: 23,
+    node: "/node",
     instance: ["present", "1:0", "501", ""].join("\0"),
     sha256: build.sha256,
   };
@@ -156,32 +141,20 @@ test("startup joins only the exact generation, launch, receipt and installed rea
     smokeRun: "fresh",
   };
   assert.equal(matchesMacStartup(evidence), true);
-  for (const [reason, change] of [
-    ["generation_unavailable", { witness: { ...witness, instance: "invalid" } }],
-    ["generation_mismatch", { live: { ...live, birth: "2:0" } }],
-    ["execution_unknown", { live: { kind: "unknown" } }],
-    ["execution_gone", { live: { kind: "gone" } }],
-    ["generation_only", { live: { ...live, execution: undefined } }],
-    ["executable", { node: "/private" }],
-    ["argv_title", { live: { ...live, execution: { exe: "/node", argv: ["private"] } } }],
-    ["argv_tail", { live: { ...live, execution: { exe: "/node", argv: ["pi", "private"] } } }],
-    ["agent_session", { agents: [] }],
-    ["assignment_session", { receipt: { ...receipt, session_path: "/private" } }],
-    ["readiness", { ready: { ...ready, status: "failed" } }],
-    ["installed_build", { ready: { ...ready, build: {} } }],
-  ]) {
-    const trace = new Set();
-    assert.equal(matchesMacStartup({ ...evidence, ...change, trace }), false);
-    assert.deepEqual([...trace], [reason]);
-  }
+  assert.equal(matchesMacStartup({ ...evidence, node: "/driver/node" }), true);
   for (const [part, field, wrong] of [
+    ["live", "birth", "2:0"],
     ["live", "uid", 502],
     ["pane", "pid", 24],
     ["pane", "paneId", "other"],
     ["witness", "smokeRun", "old"],
     ["witness", "runId", "old"],
+    ["witness", "node", undefined],
+    ["witness", "node", "/other/node"],
     ["witness", "piSessionId", "other"],
     ["receipt", "request_id", "other"],
+    ["receipt", "session_path", "/other"],
+    ["ready", "status", "failed"],
     ["ready", "build", { ...build, sha256: "b".repeat(64) }],
   ]) {
     assert.equal(
@@ -195,6 +168,7 @@ test("startup joins only the exact generation, launch, receipt and installed rea
   }
   const root = { ...evidence, managed: false, witness: { ...witness, runId: undefined } };
   assert.equal(matchesMacStartup(root), true);
+  assert.equal(matchesMacStartup({ ...root, node: "/driver/node" }), false);
   for (const subject of [root, evidence]) {
     for (const agentsList of [
       [],

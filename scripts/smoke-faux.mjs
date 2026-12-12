@@ -52,6 +52,7 @@ function recordMacStartup(pi, dir, piSessionId, piSessionFile) {
     JSON.stringify({
       smokeRun,
       pid,
+      node: realpathSync(process.execPath),
       instance,
       paneId,
       runId,
