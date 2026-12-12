@@ -83,7 +83,9 @@ jobs:
           - os: ubuntu-latest
             shard: ""
           - os: macos-latest
-            shard: ""
+            shard: "1/2"
+          - os: macos-latest
+            shard: "2/2"
           - os: windows-latest
             shard: "1/2"
           - os: windows-latest
