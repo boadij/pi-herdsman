@@ -2147,11 +2147,13 @@ export function resolveLeadProfile(
   name: string,
   resolve: LeadRuntimeOptions["commandHost"]["resolveDefinition"],
   validateAgentReferences = true,
+  traceGit = false,
 ): AgentDefinition {
   const definition = resolve("lead", name, {
     ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
     onWarning: (message) => notifyDefinitionWarning(ctx, message),
     ...(!validateAgentReferences ? { validateAgentReferences: false } : {}),
+    ...(traceGit ? { traceGit } : {}),
   });
   return {
     ...definition,
@@ -2177,6 +2179,7 @@ export function leadProfileDelegationPolicy(
   ctx: ExtensionContext,
   profile: AgentDefinition,
   definitions?: AgentDefinition[],
+  traceGit = false,
 ): RootDelegationPolicy {
   const agents = profile.frontmatter.agents;
   if (agents?.length === 0) return new Set<string>();
@@ -2184,6 +2187,7 @@ export function leadProfileDelegationPolicy(
     profile,
     definitions ??
       discoverAgentDefinitions({
+        traceGit,
         ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
         onWarning: (message) => notifyDefinitionWarning(ctx, message),
       }),
@@ -2450,7 +2454,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     decision?: InitialDelegation,
   ): RootDelegationPolicy => {
     try {
-      const policy = leadProfileDelegationPolicy(ctx, definition);
+      const policy = leadProfileDelegationPolicy(
+        ctx,
+        definition,
+        undefined,
+        process.platform === "darwin" && !!decision,
+      );
       if (decision) decision.reason = policy === "all" || policy.size ? "allowed" : "policy";
       reportedDelegationFailureSessionId = undefined;
       reportedDelegationFailures.clear();
@@ -4707,6 +4716,11 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     )
       return binding.name;
   };
+  const initialDiagnosticSession = () =>
+    !!diagnosticSession &&
+    !initialDecisionTaken &&
+    sessionKind?.kind === "ordinary" &&
+    sessionKind.sessionId === diagnosticSession;
   const resolveExecutionDefinition = (
     ctx: ExtensionContext,
     mode: LeadExecutionMode,
@@ -4721,6 +4735,9 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       name,
       options.commandHost.resolveDefinition,
       !(sessionKind?.kind === "ordinary" && binding === undefined && mode === "flexible"),
+      process.platform === "darwin" &&
+        initialDiagnosticSession() &&
+        ctx.sessionManager.getSessionId() === diagnosticSession,
     );
   };
   const managedLeadDefinition = (ctx: ExtensionContext): AgentDefinition =>
@@ -5190,12 +5207,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       if (!sessionKind) return;
       selectedSupervisor = sessionKind.kind === "ordinary" ? destination : undefined;
       // Inherited projection evaluates policy again without applying it.
-      if (
-        diagnosticSession &&
-        !initialDecisionTaken &&
-        sessionKind.kind === "ordinary" &&
-        sessionKind.sessionId === diagnosticSession
-      ) {
+      if (initialDiagnosticSession()) {
         initialDecisionTaken = true;
         initialDecision = { reason: "unknown" };
       } else initialDecision = undefined;

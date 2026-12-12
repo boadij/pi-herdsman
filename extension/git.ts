@@ -1,7 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { devNull } from "node:os";
+import { devNull, tmpdir } from "node:os";
 
 export const gitInventoryLimit = 100;
 export const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -175,6 +176,9 @@ export class RepositoryDiscoveryError extends Error {
     | "git-overrides"
     | "git-output"
     | "git-timeout"
+    | "git-timeout-trace-start"
+    | "git-timeout-trace-exit"
+    | "git-timeout-trace-unobserved"
     | "git-buffer"
     | "git-signal"
     | "git-exit"
@@ -187,7 +191,47 @@ export class RepositoryDiscoveryError extends Error {
   }
 }
 
-export function privateRepositoryRoot(projectRoot: string): string | undefined {
+function closeDiscoveryTrace(fd: number | undefined) {
+  try {
+    if (fd !== undefined) closeSync(fd);
+  } catch {
+    // Diagnostic cleanup must not replace the real Git result.
+  }
+}
+
+// Native Pi doesn't return extra spawnSync pipes. Unlink before Git can write any events.
+function openDiscoveryTrace(): number | undefined {
+  let fd: number | undefined;
+  try {
+    const path = join(tmpdir(), "herdsman-trace-" + randomUUID());
+    fd = openSync(path, "wx+", 0o600);
+    unlinkSync(path);
+    return fd;
+  } catch {
+    closeDiscoveryTrace(fd);
+    return undefined;
+  }
+}
+
+function timeoutReason(fd: number | undefined): RepositoryDiscoveryError["reason"] {
+  if (fd === undefined) return "git-timeout";
+  let started: string | undefined;
+  try {
+    const buffer = Buffer.alloc(8192);
+    const size = readSync(fd, buffer, 0, buffer.length, 0);
+    for (const line of buffer.toString("utf8", 0, size).split("\n")) {
+      if (!line) continue;
+      const { event, sid } = JSON.parse(line);
+      if (!started && event === "start" && typeof sid === "string") started = sid;
+      if (started && sid === started && event === "exit") return "git-timeout-trace-exit";
+    }
+  } catch {
+    // Missing or incomplete events cannot locate the stall.
+  }
+  return started ? "git-timeout-trace-start" : "git-timeout-trace-unobserved";
+}
+
+export function privateRepositoryRoot(projectRoot: string, traceGit = false): string | undefined {
   if (
     Object.keys(process.env).some((key) =>
       ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE"].includes(
@@ -199,6 +243,7 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
       "Cannot resolve private repository settings with Git repository overrides",
       "git-overrides",
     );
+  const trace = traceGit ? openDiscoveryTrace() : undefined;
   let output: string;
   try {
     output = execFileSync(
@@ -207,11 +252,15 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
       {
         cwd: projectRoot,
         // The catch below matches Git's English diagnostic.
-        env: { ...process.env, LC_ALL: "C" },
+        env: {
+          ...process.env,
+          LC_ALL: "C",
+          ...(trace === undefined ? {} : { GIT_TRACE2_EVENT: "3" }),
+        },
         encoding: "utf8",
         timeout: 2_000,
         maxBuffer: 8_192,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: trace === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", trace],
         windowsHide: true,
       },
     );
@@ -229,7 +278,7 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
     )
       return undefined;
     let reason: RepositoryDiscoveryError["reason"] = "git-unknown";
-    if (failure.code === "ETIMEDOUT") reason = "git-timeout";
+    if (failure.code === "ETIMEDOUT") reason = timeoutReason(trace);
     else if (failure.code === "ENOBUFS") reason = "git-buffer";
     else if (failure.signal) reason = "git-signal";
     else if (typeof failure.status === "number") reason = "git-exit";
@@ -245,6 +294,8 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
       reason,
       { cause: error },
     );
+  } finally {
+    closeDiscoveryTrace(trace);
   }
   const [inside, commonDir, ...extra] = output.trimEnd().split(/\r?\n/u);
   if (inside === "false") return undefined;

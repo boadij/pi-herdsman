@@ -700,6 +700,14 @@ test("Core declaration evidence requires the initial Lead request and its exact 
     initialCoreEvidence(error, read(checkpoint, absent, ...records), cwd);
   const denied = await observe(request, decision, assistantError);
   assert.deepEqual(denied.applied, applied);
+  for (const reason of [
+    "git-timeout-trace-start",
+    "git-timeout-trace-exit",
+    "git-timeout-trace-unobserved",
+  ]) {
+    const timedOut = await observe(request, { ...decision, data: { ...decision.data, reason } });
+    assert.ok(report(timedOut).includes(reason));
+  }
   assert.match(report(denied), /final delegation .*yes\/no\/no, git-exit/u);
   for (const records of [
     [decision, request],

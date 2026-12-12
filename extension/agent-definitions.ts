@@ -659,6 +659,7 @@ export type DiscoverAgentDefinitionsOptions = {
   onWarning?: (message: string) => void;
   usage?: "assigned-lead";
   validateAgentReferences?: boolean;
+  traceGit?: boolean;
 };
 
 function validateEffectiveAgentReferences(definitions: readonly AgentDefinition[]): void {
@@ -711,7 +712,9 @@ function discoverEffectiveDefinitions(
   targetName?: string,
 ): AgentDefinition[] {
   const projectRoot = options.projectRoot ? join(options.projectRoot, CONFIG_DIR_NAME) : undefined;
-  const privateRoot = options.projectRoot ? privateRepositoryRoot(options.projectRoot) : undefined;
+  const privateRoot = options.projectRoot
+    ? privateRepositoryRoot(options.projectRoot, options.traceGit)
+    : undefined;
   const globalRoot = getAgentDir();
   const bundled = readDefinitionLayer(BUNDLED_DEFINITION_ROOT, category, undefined, targetName);
   const project = projectRoot
