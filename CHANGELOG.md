@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.59.1](https://github.com/boadij/pi-herdsman/compare/v0.59.0...v0.59.1) (2026-12-12)
+
+
+### Other Changes
+
+* **deps:** update dependency pi-bots to v0.9.0 ([#1347](https://github.com/boadij/pi-herdsman/issues/1347)) ([175c0a5](https://github.com/boadij/pi-herdsman/commit/175c0a56507387e91faf7b608188f7299abd960c))
+* **deps:** update tailscale/tailscale docker tag to v1.106.5 ([#1346](https://github.com/boadij/pi-herdsman/issues/1346)) ([787ba62](https://github.com/boadij/pi-herdsman/commit/787ba62da2c9412b45c391f1514976f7f5b2e4e7))
+
 ## [0.59.0](https://github.com/boadij/pi-herdsman/compare/v0.58.7...v0.59.0) (2026-12-11)
 
 
