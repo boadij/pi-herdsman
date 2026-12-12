@@ -408,6 +408,28 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
   });
 });
 
+test("Later missing catalogs do not reuse first-turn Lead observations", async (t) => {
+  const model = "herdr-core-lead";
+  const provider = await startHerdrCoreProvider([model]);
+  t.after(() => provider.close());
+  for (const prompt of ["CORE_MANAGER_READINESS_TURN", "HERDR_CORE_SMOKE delegate"]) {
+    const response = await fetch(provider.config.baseUrl + "/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model, messages: [user(prompt)] }),
+    });
+    await response.text();
+  }
+  assert.throws(
+    () => provider.verify(),
+    (error) => {
+      const diagnostic = formatSmokeFailure(error, "herdr-core-delegate");
+      assert.match(diagnostic, /request catalog: missing/u);
+      assert.doesNotMatch(diagnostic, /startup|firstTurn/u);
+      return true;
+    },
+  );
+});
+
 test("Loopback handler diagnostics retain only allowlisted stage and reason codes", async (t) => {
   const model = "herdr-core-lead";
   const messages = [user("HERDR_CORE_SMOKE delegate")];
@@ -416,9 +438,19 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
   const result = { role: "tool", tool_call_id: delta.tool_calls[0].id, content: "accepted" };
   const failed = user("Agent result · agent=smoke-herdr-core-agent · status=failed PRIVATE_RESULT");
   const oversizedContent = "PRIVATE_OVERSIZED_CONTENT".repeat(Math.ceil((1024 * 1024 + 1) / 25));
-  for (const [body, reason, handlerStage, fixture] of [
+  for (const [body, reason, handlerStage, fixture, catalog] of [
     ["{", "fixture-handler-error", "body-parse"],
-    [JSON.stringify({ model, messages }), "fixture-tool-unavailable", "fixture-completion"],
+    ...[
+      [undefined, "missing"],
+      [[], "empty"],
+      [[{ function: { name: "PRIVATE_TOOL" } }], "wrong"],
+    ].map(([tools, catalog]) => [
+      JSON.stringify({ model, messages, tools }),
+      "fixture-tool-unavailable",
+      "fixture-completion",
+      undefined,
+      catalog,
+    ]),
     [
       JSON.stringify({ model, messages: [...messages, delta, result, failed] }),
       "agent-not-completed",
@@ -455,6 +487,20 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
       () => provider.verify(),
       (error) => {
         const diagnostic = formatSmokeFailure(error, "herdr-core-provider");
+        if (catalog) {
+          assert.match(diagnostic, new RegExp("request catalog: " + catalog, "u"));
+          assert.match(diagnostic, /startup delegate_agent: registered=unknown active=unknown/u);
+          error.catalog = "PRIVATE_CATALOG";
+          error.toolProbe = {
+            startup: { registered: true, active: false },
+            firstTurn: { registered: "PRIVATE_VALUE", active: true },
+          };
+          const detail = formatSmokeFailure(error, "herdr-core-delegate");
+          assert.match(detail, /request catalog: unknown/u);
+          assert.match(detail, /startup delegate_agent: registered=yes active=no/u);
+          assert.match(detail, /firstTurn delegate_agent: registered=unknown active=yes/u);
+          assert.doesNotMatch(detail, /PRIVATE_/u);
+        } else assert.doesNotMatch(diagnostic, /request catalog|firstTurn/u);
         assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));
         assert.match(diagnostic, new RegExp(`reason: ${reason}`, "u"));
         assert.ok(diagnostic.length <= 8192);

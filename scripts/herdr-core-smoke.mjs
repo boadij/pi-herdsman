@@ -64,7 +64,10 @@ export function herdrCoreCompletion({ model, messages, tools }, models) {
     if (part.type === "text") delta.content = (delta.content ?? "") + part.text;
     else if (part.type === "toolCall") {
       if (!tools?.some(({ function: fn }) => fn.name === part.name))
-        throw new Error("Faux decision selected an unavailable tool");
+        throw Object.assign(new Error("Faux decision selected an unavailable tool"), {
+          catalog: tools == null ? "missing" : tools.length === 0 ? "empty" : "wrong",
+          leadDelegate: model === "herdr-core-lead" && part.name === "delegate_agent",
+        });
       calls.push({
         index: calls.length,
         id: part.id,
@@ -173,6 +176,7 @@ export async function startHerdrCoreProvider(models, fixture) {
             : handlerStage;
       failure ??= {
         error,
+        firstLeadDelegate: error?.leadDelegate === true && !requests.has("herdr-core-lead"),
         reason,
         handlerStage: isHerdrCoreHandlerStage(stage) ? stage : "fixture-completion",
       };
@@ -195,6 +199,10 @@ export async function startHerdrCoreProvider(models, fixture) {
           cause: failure.error,
         });
         refusal.reason = failure.reason;
+        if (failure.reason === "fixture-tool-unavailable") {
+          refusal.catalog = failure.error.catalog;
+          refusal.firstLeadDelegate = failure.firstLeadDelegate;
+        }
         refusal.handlerStage = failure.handlerStage;
         throw refusal;
       }
