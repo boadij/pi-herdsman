@@ -65,6 +65,7 @@ function recordMacStartup(pi, dir, piSessionId, piSessionFile) {
     }),
     { flag: "wx", mode: 0o600 },
   );
+  if (runId) return dir;
 }
 
 export function matchesProjectMessageContent(actual, expected) {
@@ -1927,6 +1928,13 @@ export async function waitForSmokeObservation(directory, filename, signal) {
   }
 }
 
+export async function finishMacAgentResponse(directory, answer, signal) {
+  // Fast Agents can settle before the observer can join the live process to the owner's receipt.
+  if (answer.stopReason === "stop")
+    await waitForSmokeObservation(directory, `mac-agent-${process.pid}-observed`, signal);
+  return answer;
+}
+
 export function waitForContinuationObservation(directory, signal) {
   return waitForSmokeObservation(directory, "continuation-first-observed", signal);
 }
@@ -1938,6 +1946,7 @@ export function waitForContinuationSecondObservation(directory, signal) {
 export default function install(pi) {
   let terminalErrorRequests = 0;
   let sessionId;
+  let macAgentStartupDir;
   const logPeerCoreLifecycle = (event) => {
     if (process.env.PEER_FEDERATION_CORE_DIAGNOSTICS !== "1") return;
     appendFileSync(
@@ -2228,6 +2237,8 @@ export default function install(pi) {
         "continuation-second-observed",
         _options?.signal,
       ).then(() => answer);
+    if (model.id === "herdr-tui" && macAgentStartupDir)
+      return finishMacAgentResponse(macAgentStartupDir, answer, _options?.signal);
     // Give the observer time to see the smoke leaf before App closes its pane on exit.
     if (model.id === "herdr-core-agent") return delay(15_000, answer, { signal: _options?.signal });
     if (model.id === "active-stop") {
@@ -2283,7 +2294,12 @@ export default function install(pi) {
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
     if (process.platform === "darwin" && event.reason === "startup") {
       try {
-        recordMacStartup(pi, evidenceDir, sessionId, ctx.sessionManager.getSessionFile());
+        macAgentStartupDir = recordMacStartup(
+          pi,
+          evidenceDir,
+          sessionId,
+          ctx.sessionManager.getSessionFile(),
+        );
       } catch {
         // Missing configuration or proof never authorizes a match.
       }

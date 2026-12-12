@@ -7997,7 +7997,14 @@ async function runCoreSmoke(ctx) {
       const elapsedMs = Date.now() - startedAt;
       retainCoreObservation(ctx, inspection.records, elapsedMs);
       for (const item of inspection.verified) {
-        observed.set(`${item.paneId}\0${item.pid}`, item);
+        const key = `${item.paneId}\0${item.pid}`;
+        if (ctx.macStartup && !observed.has(key))
+          await writeFile(
+            join(ctx.paths.piAgent, "pi-herdsman", "runtime", `mac-agent-${item.pid}-observed`),
+            "observed\n",
+            { flag: "wx", mode: 0o600 },
+          );
+        observed.set(key, item);
       }
       if (inspection.verified.length) ctx.lastVerified = "agent_process_observed";
       if (!ctx.simulated) {

@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { finishMacAgentResponse } from "./smoke-faux.mjs";
 import { macCandidate, matchesMacStartup } from "./mac-smoke-process.mjs";
 import { macAssignment } from "./smoke.mjs";
 
@@ -34,6 +39,23 @@ test("nested Scout requires one accepted assignment from its own delegating sess
     [{ ...receipt, data: { ...data, request_id: "other" } }],
   ])
     assert.equal(macAssignment([...entries, ...extra], "implementer", label), undefined);
+});
+
+test("only final macOS Agent answers wait for their own live observation or abort", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "mac-agent-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tool = { stopReason: "toolUse" };
+  assert.equal(await finishMacAgentResponse(dir, tool), tool);
+  const answer = { stopReason: "stop" };
+  const controller = new AbortController();
+  const aborted = finishMacAgentResponse(dir, answer, controller.signal);
+  controller.abort();
+  await assert.rejects(aborted, { name: "AbortError" });
+  await writeFile(join(dir, `mac-agent-${process.pid + 1}-observed`), "observed");
+  const completion = finishMacAgentResponse(dir, answer);
+  assert.equal(await Promise.race([completion, delay(50, "pending")]), "pending");
+  await writeFile(join(dir, `mac-agent-${process.pid}-observed`), "observed");
+  assert.equal(await completion, answer);
 });
 
 test("only a unique foreground Pi without external arguments can use startup proof", () => {
