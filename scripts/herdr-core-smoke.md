@@ -16,6 +16,10 @@ directory under the canonical account home. The harness requires its Unix socket
 path to fit the platform limit. Scripted decisions use a per-run loopback-only
 provider and disposable Pi profile, with no real model credentials.
 
+On Intel Macs, the experimental Core smoke can fail intermittently when the
+provider request lacks `delegate_agent`. The cause remains unknown; a passing
+run does not rule out recurrence.
+
 The same Lead delegates twice independently, then starts overlapping Agents,
 then delegates through an intermediate parent. The harness correlates the
 assignment, exact native Pi sessions, owner receipts and clean native exits.

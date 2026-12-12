@@ -653,13 +653,6 @@ export function formatSmokeFailure(error, stage) {
         ? error.catalog
         : "unknown";
       detail = "\nrequest catalog: " + catalog;
-      if (error.firstLeadDelegate === true) {
-        const state = (value) => (value === true ? "yes" : value === false ? "no" : "unknown");
-        for (const phase of ["startup", "firstTurn"]) {
-          const sample = error.toolProbe?.[phase];
-          detail += `\n${phase} delegate_agent: registered=${state(sample?.registered)} active=${state(sample?.active)}`;
-        }
-      }
     }
     return `stage: ${safeStage}${handlerStage}\nreason: ${reason}${detail}`.slice(
       0,
@@ -2887,7 +2880,7 @@ export async function observeTerminalOwnerMessage(ctx, identity, receipt, toolNa
   }
 }
 
-async function readBoundedSmokeJson(path, limit) {
+async function readMacStartupJson(path, limit) {
   const file = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -6957,7 +6950,7 @@ async function verifyCandidatePane(ctx, paneId, info) {
   if (!ctx.macStartup || !proc) return;
   const { pid } = proc;
   const dir = join(ctx.paths.piAgent, "pi-herdsman", "runtime");
-  const witness = await readBoundedSmokeJson(join(dir, "smoke-mac-startup-" + pid + ".json"), 8192);
+  const witness = await readMacStartupJson(join(dir, "smoke-mac-startup-" + pid + ".json"), 8192);
   if (
     !witness ||
     typeof witness.piSessionFile !== "string" ||
@@ -6994,9 +6987,7 @@ async function verifyCandidatePane(ctx, paneId, info) {
     )
       return;
     [state, ready] = await Promise.all(
-      ["state.json", "startup.json"].map((file) =>
-        readBoundedSmokeJson(join(mailbox, file), 65536),
-      ),
+      ["state.json", "startup.json"].map((file) => readMacStartupJson(join(mailbox, file), 65536)),
     );
   }
   // The startup sample precedes both observations. Recheck the same generation afterwards.
@@ -15752,9 +15743,6 @@ export default (pi) => {
         "--no-extensions",
         "--extension",
         rootExtension,
-        ...(args.scenario === "herdr-core"
-          ? ["--extension", join(repoRoot, "scripts/herdr-core-tool-probe.mjs")]
-          : []),
         ...(isManagerScenario ? [] : ["--no-skills"]),
         "--no-prompt-templates",
         "--no-context-files",
@@ -16947,12 +16935,6 @@ export default (pi) => {
           : phase === "summary"
             ? "EVIDENCE_FAIL"
             : classifySmokeFailure(phase, error);
-    if (error?.firstLeadDelegate && ctx.paths) {
-      error.toolProbe = await readBoundedSmokeJson(
-        join(ctx.paths.piSessions, "core-tool-probe.json"),
-        512,
-      ).catch(() => undefined);
-    }
     const diagnostic = sanitizeHerdrCorePublicText(
       "smoke " + args.scenario + ": " + outcome + "\n" + formatSmokeFailure(error, ctx.stage),
       coreServer?.endpoint ?? "<no-endpoint>",

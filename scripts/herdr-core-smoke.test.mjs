@@ -408,28 +408,6 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
   });
 });
 
-test("Later missing catalogs do not reuse first-turn Lead observations", async (t) => {
-  const model = "herdr-core-lead";
-  const provider = await startHerdrCoreProvider([model]);
-  t.after(() => provider.close());
-  for (const prompt of ["CORE_MANAGER_READINESS_TURN", "HERDR_CORE_SMOKE delegate"]) {
-    const response = await fetch(provider.config.baseUrl + "/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model, messages: [user(prompt)] }),
-    });
-    await response.text();
-  }
-  assert.throws(
-    () => provider.verify(),
-    (error) => {
-      const diagnostic = formatSmokeFailure(error, "herdr-core-delegate");
-      assert.match(diagnostic, /request catalog: missing/u);
-      assert.doesNotMatch(diagnostic, /startup|firstTurn/u);
-      return true;
-    },
-  );
-});
-
 test("Loopback handler diagnostics retain only allowlisted stage and reason codes", async (t) => {
   const model = "herdr-core-lead";
   const messages = [user("HERDR_CORE_SMOKE delegate")];
@@ -489,18 +467,11 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
         const diagnostic = formatSmokeFailure(error, "herdr-core-provider");
         if (catalog) {
           assert.match(diagnostic, new RegExp("request catalog: " + catalog, "u"));
-          assert.match(diagnostic, /startup delegate_agent: registered=unknown active=unknown/u);
           error.catalog = "PRIVATE_CATALOG";
-          error.toolProbe = {
-            startup: { registered: true, active: false },
-            firstTurn: { registered: "PRIVATE_VALUE", active: true },
-          };
           const detail = formatSmokeFailure(error, "herdr-core-delegate");
           assert.match(detail, /request catalog: unknown/u);
-          assert.match(detail, /startup delegate_agent: registered=yes active=no/u);
-          assert.match(detail, /firstTurn delegate_agent: registered=unknown active=yes/u);
           assert.doesNotMatch(detail, /PRIVATE_/u);
-        } else assert.doesNotMatch(diagnostic, /request catalog|firstTurn/u);
+        } else assert.doesNotMatch(diagnostic, /request catalog/u);
         assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));
         assert.match(diagnostic, new RegExp(`reason: ${reason}`, "u"));
         assert.ok(diagnostic.length <= 8192);
