@@ -670,7 +670,7 @@ for mode in failure interrupt; do
     sleep 1
   done
   test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-  if [ "$mode" = failure ]; then docker logs "$name" 2>&1 | grep -q 'offline npm seed install failed with code 42'; fi
+  if [ "$mode" = failure ]; then docker logs "$name" 2>&1 | grep -F 'offline npm seed install failed with code 42' >/dev/null; fi
   docker rm "$name" >/dev/null
   # A package subsequently created while the marker is stale is never deleted.
   docker run --rm --network none --user herdsman -e HOME=/home/herdsman --entrypoint /bin/sh \
@@ -686,7 +686,7 @@ for mode in failure interrupt; do
     sleep 1
   done
   test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-  docker logs "$name" 2>&1 | grep -q 'unfinished npm seed'
+  docker logs "$name" 2>&1 | grep -F 'unfinished npm seed' >/dev/null
   docker rm "$name" >/dev/null
   docker run --rm --network none --entrypoint /bin/sh -v "$interrupted_home:/home/herdsman:ro" "$image" -c '
     test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/package.json)" = later
@@ -781,7 +781,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-docker logs "$name" 2>&1 | grep -q 'npm:pi-herdsman installation is invalid: missing dist/index.js'
+docker logs "$name" 2>&1 | grep -F 'npm:pi-herdsman installation is invalid: missing dist/index.js' >/dev/null
 docker rm "$name" >/dev/null
 docker run --rm --network none --entrypoint /bin/sh \
   -v "$damaged_home:/home/herdsman:ro" "$image" \
@@ -817,7 +817,7 @@ for target in package index dist bridge manifest npm node_modules; do
     sleep 1
   done
   test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-  docker logs "$name" 2>&1 | grep -q 'npm:pi-herdsman installation is invalid:'
+  docker logs "$name" 2>&1 | grep -F 'npm:pi-herdsman installation is invalid:' >/dev/null
   docker rm "$name" >/dev/null
   docker run --rm --network none --entrypoint /bin/sh \
     -v "$damaged_home:/home/herdsman:ro" "$image" -c 'test -e /home/herdsman/outside'
@@ -836,7 +836,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-docker logs "$name" 2>&1 | grep -q 'unfinished npm seed'
+docker logs "$name" 2>&1 | grep -F 'unfinished npm seed' >/dev/null
 docker rm "$name" >/dev/null
 docker run --rm --network none --user herdsman -e HOME=/home/herdsman \
   --entrypoint /bin/sh -v "$offline_home:/home/herdsman" "$image" -c '
@@ -1007,7 +1007,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 test "$(docker inspect -f '{{.State.ExitCode}}' "$name")" -ne 0
-docker logs "$name" 2>&1 | grep -q 'SSH_AUTHORIZED_KEYS is required on first start'
+docker logs "$name" 2>&1 | grep -F 'SSH_AUTHORIZED_KEYS is required on first start' >/dev/null
 docker rm "$name" >/dev/null
 
 if [ "$(uname -s)" = Darwin ]; then
