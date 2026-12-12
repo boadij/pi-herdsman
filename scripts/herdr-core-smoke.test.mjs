@@ -582,7 +582,9 @@ test("Core declaration evidence requires the initial Lead request and its exact 
       contents: [
         { type: "session", cwd, id },
         ...messages.map((message) =>
-          message.type === "custom" ? message : { type: "message", message },
+          message.type === "custom" || message.type === "message"
+            ? message
+            : { type: "message", message },
         ),
       ]
         .map((entry) => JSON.stringify(entry))
@@ -687,6 +689,38 @@ test("Core declaration evidence requires the initial Lead request and its exact 
   );
   assert.match(report(failed), /of which before checkpoint: definition-git\n/u);
   assert.doesNotMatch(report(failed), /PRIVATE_/u);
+  const applied = { registered: true, selected: false, active: false, reason: "git-exit" };
+  const decision = {
+    ...custom("pi_herdsman_initial_delegation", { sessionId: id, userId: "user", ...applied }),
+    parentId: "user",
+  };
+  const request = { type: "message", id: "user", message: turn };
+  const absent = { role: "system", sections };
+  const observe = (...records) =>
+    initialCoreEvidence(error, read(checkpoint, absent, ...records), cwd);
+  const denied = await observe(request, decision, assistantError);
+  assert.deepEqual(denied.applied, applied);
+  assert.match(report(denied), /final delegation .*yes\/no\/no, git-exit/u);
+  for (const records of [
+    [decision, request],
+    [request, decision, decision],
+    [request, assistantError, decision],
+    [request, decision, assistantError, decision],
+    [request, { ...decision, parentId: "other" }],
+    [request, { ...decision, id: "user" }],
+    ...[
+      { sessionId: "other" },
+      { userId: "other" },
+      { active: 0 },
+      { reason: "PRIVATE_ERROR" },
+    ].map((patch) => [request, { ...decision, data: { ...decision.data, ...patch } }]),
+  ]) {
+    const ambiguous = await observe(...records);
+    assert.equal(ambiguous.applied, undefined);
+    assert.match(report(ambiguous), /final delegation .*unknown/u);
+  }
+  for (const patch of [{ reason: "PRIVATE_ERROR" }, { active: "PRIVATE_PATH" }])
+    assert.doesNotMatch(report({ ...denied, applied: { ...applied, ...patch } }), /PRIVATE_/u);
   const malformed = await initialCoreEvidence(
     error,
     read({ ...start, sections: "PRIVATE_SECTIONS" }, turn),

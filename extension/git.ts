@@ -170,6 +170,23 @@ export async function resolveGitCommit(git: ManagerGitRunner, ref: string) {
   return { ref, sha: commits[0]! };
 }
 
+export class RepositoryDiscoveryError extends Error {
+  readonly reason:
+    | "git-overrides"
+    | "git-output"
+    | "git-timeout"
+    | "git-buffer"
+    | "git-signal"
+    | "git-exit"
+    | "git-spawn"
+    | "git-unknown";
+
+  constructor(message: string, reason: RepositoryDiscoveryError["reason"], options?: ErrorOptions) {
+    super(message, options);
+    this.reason = reason;
+  }
+}
+
 export function privateRepositoryRoot(projectRoot: string): string | undefined {
   if (
     Object.keys(process.env).some((key) =>
@@ -178,7 +195,10 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
       ),
     )
   )
-    throw new Error("Cannot resolve private repository settings with Git repository overrides");
+    throw new RepositoryDiscoveryError(
+      "Cannot resolve private repository settings with Git repository overrides",
+      "git-overrides",
+    );
   let output: string;
   try {
     output = execFileSync(
@@ -199,6 +219,7 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
     const failure = error as Error & {
       code?: string;
       status?: number | null;
+      signal?: string | null;
       stderr?: Buffer | string;
     };
     const diagnostic = failure.stderr?.toString() ?? "";
@@ -207,14 +228,30 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
       (failure.status === 128 && /not a git repository/u.test(diagnostic))
     )
       return undefined;
-    throw new Error(
+    let reason: RepositoryDiscoveryError["reason"] = "git-unknown";
+    if (failure.code === "ETIMEDOUT") reason = "git-timeout";
+    else if (failure.code === "ENOBUFS") reason = "git-buffer";
+    else if (failure.signal) reason = "git-signal";
+    else if (typeof failure.status === "number") reason = "git-exit";
+    else if (
+      failure.code &&
+      ["EACCES", "EPERM", "EAGAIN", "EMFILE", "ENFILE", "ENOMEM", "E2BIG", "ENOEXEC"].includes(
+        failure.code,
+      )
+    )
+      reason = "git-spawn";
+    throw new RepositoryDiscoveryError(
       `Cannot resolve private repository for ${projectRoot}: ${diagnostic.trimEnd() || failure.message}`,
+      reason,
       { cause: error },
     );
   }
   const [inside, commonDir, ...extra] = output.trimEnd().split(/\r?\n/u);
   if (inside === "false") return undefined;
   if (inside !== "true" || !commonDir || !isAbsolute(commonDir) || extra.length)
-    throw new Error(`Invalid Git common-directory result for ${projectRoot}`);
+    throw new RepositoryDiscoveryError(
+      `Invalid Git common-directory result for ${projectRoot}`,
+      "git-output",
+    );
   return join(realpathSync(commonDir), "pi-herdsman");
 }

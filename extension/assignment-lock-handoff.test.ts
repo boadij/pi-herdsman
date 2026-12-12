@@ -260,6 +260,7 @@ function setCoreEnvironment(t: import("node:test").TestContext) {
     ...Object.keys(process.env).filter((key) => key.startsWith("HERDR_")),
     "HC_TERMINAL_ID",
     "HC_TERMINAL_SOCKET",
+    "PI_HERDSMAN_INITIAL_LEAD_DIAGNOSTIC",
     "PI_SUBAGENT_CHILD",
     "PI_SUBAGENT_PARENT_SESSION",
   ];
@@ -422,6 +423,58 @@ test("ordinary Core admission holds the exact session lock and projects fresh de
   }
   assert.ok(!support.realFs.existsSync(realLock.sessionActivationLockPath(path)));
 });
+
+for (const missing of [false, true])
+  test(`ordinary Core initial decision is failure-only (missing: ${missing})`, async (t) => {
+    setCoreEnvironment(t);
+    const entries: unknown[] = [];
+    const cwd = support.realFs.mkdtempSync(join(support.testTmpRoot, "first-decision-"));
+    const ctx = { ...support.fakeContext(entries), cwd };
+    const id = ctx.sessionManager.getSessionId();
+    process.env.PI_HERDSMAN_INITIAL_LEAD_DIAGNOSTIC = id;
+    coreSession = { id, path: join(cwd, "session.jsonl") };
+    const lead = support.fakePi({ entries, allTools: [{ name: "delegate_agent" }] });
+    support.registerExtension!(lead.pi as never);
+    t.after(async () => {
+      await lead.events.get("session_shutdown")![0]!({}, ctx);
+      coreSession = undefined;
+    });
+    await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+    assert.deepEqual(lead.pi.getActiveTools(), ["delegate_agent"]);
+    if (missing) support.realFs.writeFileSync(join(cwd, ".git"), "invalid", { flag: "wx" });
+    for (const handler of lead.events.get("before_agent_start")!) await handler({}, ctx);
+    assert.deepEqual(lead.pi.getActiveTools(), missing ? [] : ["delegate_agent"]);
+    ctx.sessionManager.getLeafEntry = () => ({
+      type: "message",
+      id: "turn",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      message: { role: "user", content: "prompt", timestamp: 1 },
+    });
+    const project = lead.events.get("context_with_system")![0]!;
+    const toolsAdded = lead.pi.getActiveTools().map((name) => ({ name }));
+    await project({ messages: [{ role: "system", toolsAdded }] }, ctx);
+    await project({ messages: [] }, ctx);
+    assert.deepEqual(
+      entries.filter((entry: any) => entry.customType === "pi_herdsman_initial_delegation"),
+      missing
+        ? [
+            {
+              type: "custom",
+              customType: "pi_herdsman_initial_delegation",
+              data: {
+                sessionId: id,
+                userId: "turn",
+                registered: true,
+                selected: false,
+                active: false,
+                reason: "git-exit",
+              },
+            },
+          ]
+        : [],
+    );
+  });
 
 test("fresh Core Chief prepares its first roster without relaxing project tools", async (t) => {
   setCoreEnvironment(t);
