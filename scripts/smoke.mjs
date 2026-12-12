@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { constants } from "node:fs";
 import {
@@ -649,10 +650,13 @@ export function formatSmokeFailure(error, stage) {
     const reason = SMOKE_SAFE_CODES.has(error.reason) ? error.reason : "unclassified";
     let detail = "";
     if (reason === "fixture-tool-unavailable") {
-      const catalog = ["missing", "empty", "wrong"].includes(error.catalog)
+      const catalog = ["absent", "null", "empty", "wrong"].includes(error.catalog)
         ? error.catalog
         : "unknown";
-      detail = "\nrequest catalog: " + catalog;
+      const declaration = ["present", "absent"].includes(error.declaration)
+        ? error.declaration
+        : "unknown";
+      detail = "\nrequest catalog: " + catalog + "\nPi delegate_agent declaration: " + declaration;
     }
     return `stage: ${safeStage}${handlerStage}\nreason: ${reason}${detail}`.slice(
       0,
@@ -3535,6 +3539,55 @@ async function coreNestedDelegationDiagnostics(ctx, rootContents) {
     },
     coreHandoff: handoffEvidence,
   };
+}
+
+// Only the first ordinary Lead turn has a unique, history-free request here.
+export async function initialCoreDeclaration(error, readLead, cwd) {
+  if (error.reason !== "fixture-tool-unavailable" || error.cause?.initialLead !== true)
+    return "unknown";
+  try {
+    const { contents } = await readLead();
+    const [header, ...entries] = contents
+      .trimEnd()
+      .split(/\r?\n/u)
+      .map((line) => JSON.parse(line));
+    if (
+      header.type !== "session" ||
+      header.cwd !== cwd ||
+      entries.some((entry) => !entry.type || entry.type === "session")
+    )
+      return "unknown";
+    const messages = entries
+      .filter((entry) => entry.type === "message")
+      .map((entry) => entry.message);
+    const first = messages.findIndex((message) => message.role !== "system");
+    const user = messages[first];
+    if (
+      first < 1 ||
+      user.role !== "user" ||
+      messageText(user.content) !== herdrCoreCases[0].prompt ||
+      messages.length > first + 2 ||
+      messages
+        .slice(first + 1)
+        .some((message) => message.role !== "assistant" || message.stopReason !== "error")
+    )
+      return "unknown";
+    const systems = messages.slice(0, first);
+    for (const message of systems) {
+      for (const delta of [message.toolsAdded, message.toolsRemoved]) {
+        if (
+          delta !== undefined &&
+          (!Array.isArray(delta) || delta.some((tool) => typeof tool?.name !== "string"))
+        )
+          return "unknown";
+      }
+    }
+    return getCurrentTools(systems).some((tool) => tool.name === "delegate_agent")
+      ? "present"
+      : "absent";
+  } catch {
+    return "unknown";
+  }
 }
 
 function summarizeSession(contents) {
@@ -16780,7 +16833,17 @@ export default (pi) => {
           ctx,
           "herdr-core-" + scenario.prompt.split(" ").at(-1),
           async () => {
-            provider.verify();
+            try {
+              provider.verify();
+            } catch (error) {
+              if (index === 0 && !provider.requests.has("herdr-core-lead"))
+                error.declaration = await initialCoreDeclaration(
+                  error,
+                  () => exactIsolatedSession(ctx, rootId),
+                  cwd,
+                );
+              throw error;
+            }
             const session = await exactIsolatedSession(ctx, rootId);
             if (!session) return { done: false };
             requireSmokeEvidence(

@@ -35,6 +35,7 @@ import {
   coreProjectAssignmentReceipts,
   parseCoreManagerErrorLine,
   formatSmokeFailure,
+  initialCoreDeclaration,
   sanitizedFailureEvidence,
   observeCoreManagerActivation,
   parseSmokeArgs,
@@ -408,6 +409,62 @@ test("Loopback refusal exposes a bounded reason while sanitizing its nested caus
   });
 });
 
+test("Core declaration evidence requires the initial Lead request and its exact recorded turn", async () => {
+  const model = "herdr-core-lead";
+  const turn = user("HERDR_CORE_SMOKE delegate");
+  const failure = (messages) => {
+    try {
+      herdrCoreCompletion({ model, messages }, [model]);
+    } catch (cause) {
+      return { cause, reason: herdrCoreFailureReason(cause, "fixture-completion") };
+    }
+    assert.fail("expected unavailable tool");
+  };
+  const error = failure([turn]);
+  const cwd = "PRIVATE_CWD";
+  const system = {
+    role: "system",
+    content: "PRIVATE_PROMPT",
+    toolsAdded: [{ name: "delegate_agent" }],
+  };
+  const read =
+    (...messages) =>
+    async () => ({
+      contents: [
+        { type: "session", cwd },
+        ...messages.map((message) => ({ type: "message", message })),
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n"),
+    });
+  for (const [messages, expected] of [
+    [[system, turn], "present"],
+    [[system, { role: "system", toolsRemoved: system.toolsAdded }, turn], "absent"],
+    [[{ role: "system" }, turn], "absent"],
+    [[{ ...system, toolsAdded: [{}] }, turn], "unknown"],
+    [[turn], "unknown"],
+    [[system, user("PRIVATE_OTHER")], "unknown"],
+    [[system, turn, turn], "unknown"],
+    [[system, turn, system], "unknown"],
+  ])
+    assert.equal(await initialCoreDeclaration(error, read(...messages), cwd), expected);
+  assert.equal(
+    await initialCoreDeclaration(failure([turn, turn]), read(system, turn), cwd),
+    "unknown",
+  );
+  assert.equal(await initialCoreDeclaration(error, read(system, turn), "other"), "unknown");
+  assert.equal(
+    await initialCoreDeclaration(
+      error,
+      async () => {
+        throw new Error("PRIVATE_PATH");
+      },
+      cwd,
+    ),
+    "unknown",
+  );
+});
+
 test("Loopback handler diagnostics retain only allowlisted stage and reason codes", async (t) => {
   const model = "herdr-core-lead";
   const messages = [user("HERDR_CORE_SMOKE delegate")];
@@ -419,7 +476,8 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
   for (const [body, reason, handlerStage, fixture, catalog] of [
     ["{", "fixture-handler-error", "body-parse"],
     ...[
-      [undefined, "missing"],
+      [undefined, "absent"],
+      [null, "null"],
       [[], "empty"],
       [[{ function: { name: "PRIVATE_TOOL" } }], "wrong"],
     ].map(([tools, catalog]) => [
@@ -467,9 +525,12 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
         const diagnostic = formatSmokeFailure(error, "herdr-core-provider");
         if (catalog) {
           assert.match(diagnostic, new RegExp("request catalog: " + catalog, "u"));
+          assert.equal(error.cause.initialLead, true);
+          error.declaration = "PRIVATE_DECLARATION";
           error.catalog = "PRIVATE_CATALOG";
           const detail = formatSmokeFailure(error, "herdr-core-delegate");
           assert.match(detail, /request catalog: unknown/u);
+          assert.match(detail, /Pi delegate_agent declaration: unknown/u);
           assert.doesNotMatch(detail, /PRIVATE_/u);
         } else assert.doesNotMatch(diagnostic, /request catalog/u);
         assert.match(diagnostic, new RegExp(`handler stage: ${handlerStage}`, "u"));

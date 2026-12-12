@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { herdrCoreParallelTask, decide } from "./smoke-faux.mjs";
+import { herdrCoreCases, herdrCoreParallelTask, decide } from "./smoke-faux.mjs";
 import packageMetadata from "../package.json" with { type: "json" };
 
 const runtime = packageMetadata.piHerdsman.runtime;
@@ -65,7 +65,20 @@ export function herdrCoreCompletion({ model, messages, tools }, models) {
     else if (part.type === "toolCall") {
       if (!tools?.some(({ function: fn }) => fn.name === part.name))
         throw Object.assign(new Error("Faux decision selected an unavailable tool"), {
-          catalog: tools == null ? "missing" : tools.length === 0 ? "empty" : "wrong",
+          catalog:
+            tools === undefined
+              ? "absent"
+              : tools === null
+                ? "null"
+                : tools.length === 0
+                  ? "empty"
+                  : "wrong",
+          initialLead:
+            model === "herdr-core-lead" &&
+            part.name === "delegate_agent" &&
+            lastMessage?.role === "user" &&
+            lastUserText === herdrCoreCases[0].prompt &&
+            messages.slice(0, -1).every(({ role }) => role === "system" || role === "developer"),
         });
       calls.push({
         index: calls.length,
