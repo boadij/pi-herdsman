@@ -659,7 +659,7 @@ export type DiscoverAgentDefinitionsOptions = {
   onWarning?: (message: string) => void;
   usage?: "assigned-lead";
   validateAgentReferences?: boolean;
-  traceGit?: boolean;
+  traceGit?: () => string | undefined;
 };
 
 function validateEffectiveAgentReferences(definitions: readonly AgentDefinition[]): void {

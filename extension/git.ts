@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { devNull, tmpdir } from "node:os";
-import { trustedHelper } from "./herdr-core-process.ts";
 
 export const gitInventoryLimit = 100;
 export const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -202,8 +201,7 @@ function closeDiscoveryTrace(fd: number | undefined) {
 
 // Temporary macOS smoke probe. A unique unlinked vnode binds one synchronous
 // discovery child (read-only fd 3) to one trusted observer (stdout).
-function observeDiscovery() {
-  const helper = trustedHelper();
+function observeDiscovery(helper: string | undefined) {
   if (!helper) return;
   let result: number | undefined;
   let marker: number | undefined;
@@ -244,7 +242,10 @@ function timeoutReason(fd: number | undefined): RepositoryDiscoveryError["reason
   return "git-timeout-sample-unknown";
 }
 
-export function privateRepositoryRoot(projectRoot: string, traceGit = false): string | undefined {
+export function privateRepositoryRoot(
+  projectRoot: string,
+  traceGit?: () => string | undefined,
+): string | undefined {
   if (
     Object.keys(process.env).some((key) =>
       ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE"].includes(
@@ -256,7 +257,7 @@ export function privateRepositoryRoot(projectRoot: string, traceGit = false): st
       "Cannot resolve private repository settings with Git repository overrides",
       "git-overrides",
     );
-  const trace = traceGit ? observeDiscovery() : undefined;
+  const trace = traceGit ? observeDiscovery(traceGit()) : undefined;
   let output: string;
   try {
     output = execFileSync(

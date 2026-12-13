@@ -132,6 +132,7 @@ import {
   worktreeGroupScopeFromTopology,
   runHerdr,
 } from "./herdr.ts";
+import { trustedHelper } from "./herdr-core-process.ts";
 import { verifyCoreCoordinatorOwner } from "./herdr-core.ts";
 import {
   acquireCoordinatorAdmission,
@@ -2153,7 +2154,7 @@ export function resolveLeadProfile(
     ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
     onWarning: (message) => notifyDefinitionWarning(ctx, message),
     ...(!validateAgentReferences ? { validateAgentReferences: false } : {}),
-    ...(traceGit ? { traceGit } : {}),
+    ...(traceGit ? { traceGit: trustedHelper } : {}),
   });
   return {
     ...definition,
@@ -2187,7 +2188,7 @@ export function leadProfileDelegationPolicy(
     profile,
     definitions ??
       discoverAgentDefinitions({
-        traceGit,
+        traceGit: traceGit ? trustedHelper : undefined,
         ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
         onWarning: (message) => notifyDefinitionWarning(ctx, message),
       }),

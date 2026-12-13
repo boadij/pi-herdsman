@@ -7,9 +7,6 @@ import { mock, test } from "node:test";
 
 let sample: string | undefined;
 let resultFd: number | undefined;
-mock.module("./herdr-core-process.ts", {
-  namedExports: { trustedHelper: () => "/trusted/helper" },
-});
 let traceFd: number | undefined;
 const diagnostic = "fatal: detected dubious ownership in repository at '/repo'";
 mock.module("node:child_process", {
@@ -66,7 +63,11 @@ test("definition Git timeout evidence is private and scoped to the failing invoc
       traceFd = undefined;
       resultFd = undefined;
       assert.throws(
-        () => discoverAgentDefinitions({ projectRoot: process.cwd(), traceGit }),
+        () =>
+          discoverAgentDefinitions({
+            projectRoot: process.cwd(),
+            traceGit: traceGit ? () => "/trusted/helper" : undefined,
+          }),
         (error: unknown) =>
           error instanceof RepositoryDiscoveryError &&
           error.reason === reason &&
