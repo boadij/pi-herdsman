@@ -760,16 +760,6 @@ export function formatSmokeFailure(error, stage) {
           errors(evidence.beforeCheckpoint) +
           "\nerrors after user entry: " +
           errors(evidence.afterUser);
-        const applied = appliedDelegation(evidence.applied);
-        detail +=
-          "\nfinal delegation (registered/selected/active, policy): " +
-          (applied
-            ? [applied.registered, applied.selected, applied.active]
-                .map((value) => (value ? "yes" : "no"))
-                .join("/") +
-              ", " +
-              applied.reason
-            : "unknown");
       }
     }
     return `stage: ${safeStage}${handlerStage}\nreason: ${reason}${detail}`.slice(
@@ -3655,40 +3645,6 @@ async function coreNestedDelegationDiagnostics(ctx, rootContents) {
   };
 }
 
-function appliedDelegation(data) {
-  const reasons = [
-    "allowed",
-    "role",
-    "profile",
-    "session",
-    "admission",
-    "projection",
-    "policy",
-    "definition",
-    "git-overrides",
-    "git-output",
-    "git-timeout",
-    "git-timeout-sample-launcher",
-    "git-timeout-sample-git",
-    "git-timeout-sample-unknown",
-    "git-buffer",
-    "git-signal",
-    "git-exit",
-    "git-spawn",
-    "git-unknown",
-    "unknown",
-  ];
-  if (
-    !reasons.includes(data?.reason) ||
-    typeof data.registered !== "boolean" ||
-    typeof data.selected !== "boolean" ||
-    typeof data.active !== "boolean"
-  )
-    return undefined;
-  const { registered, selected, active, reason } = data;
-  return { registered, selected, active, reason };
-}
-
 // Only the first ordinary Lead turn has a unique, history-free request here.
 export async function initialCoreEvidence(error, readLead, cwd) {
   if (error.reason !== "fixture-tool-unavailable" || error.cause?.initialLead !== true)
@@ -3789,29 +3745,7 @@ export async function initialCoreEvidence(error, readLead, cwd) {
         else errors.add("definition-other");
       }
     }
-    const decisions = entries.filter(
-      (entry) => entry.type === "custom" && entry.customType === "pi_herdsman_initial_delegation",
-    );
-    const userIndex = entries.findIndex(
-      (entry) => entry.type === "message" && entry.message === user,
-    );
-    const userId = entries[userIndex].id;
-    const decision = decisions[0];
-    const applied =
-      decisions.length === 1 &&
-      decision === entries[userIndex + 1] &&
-      typeof userId === "string" &&
-      userId &&
-      decision.parentId === userId &&
-      decision.data?.userId === userId &&
-      decision.data?.sessionId === id &&
-      entries.filter((entry) => entry.id === userId).length === 1 &&
-      checkpoint !== "unknown" &&
-      checkpoint !== "absent"
-        ? appliedDelegation(decision.data)
-        : undefined;
     return {
-      ...(applied ? { applied } : {}),
       declaration: current?.toolsAdded?.some((tool) => tool.name === "delegate_agent")
         ? "present"
         : "absent",
@@ -16066,13 +16000,7 @@ export default (pi) => {
       keep: false,
       rm: false,
       wait: false,
-      env: {
-        PI_OFFLINE: "1",
-        LANG: "en_US.UTF-8",
-        ...(installed && args.scenario === "herdr-core"
-          ? { PI_HERDSMAN_INITIAL_LEAD_DIAGNOSTIC: rootId }
-          : {}),
-      },
+      env: { PI_OFFLINE: "1", LANG: "en_US.UTF-8" },
     };
     phase = "admission";
     markStage(ctx, "herdr-core-lead-dispatch");

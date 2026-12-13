@@ -31,81 +31,6 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-// Temporary installed-smoke observation. The only other child with our unlinked
-// stdout vnode on fd 3 is this invocation of Git, including across exec.
-#[repr(C)]
-struct VnodeFdInfo {
-    file_info: [u64; 3], // sys/proc_info.h: struct proc_fileinfo (24 bytes)
-    vnode: c::vnode_info,
-}
-
-fn discovery_marker(pid: c_int) -> Option<(u32, u64)> {
-    let mut info = MaybeUninit::<VnodeFdInfo>::zeroed();
-    let size = size_of::<VnodeFdInfo>() as c_int;
-    // SAFETY: PROC_PIDFDVNODEINFO (1); only read a complete SDK result.
-    let stat = unsafe {
-        if c::proc_pidfdinfo(pid, 3, 1, info.as_mut_ptr().cast(), size) != size {
-            return None;
-        }
-        info.assume_init().vnode.vi_stat
-    };
-    (stat.vst_nlink == 0 && same_user(stat.vst_uid)).then_some((stat.vst_dev, stat.vst_ino))
-}
-
-fn discovery_image(path: &[u8]) -> Option<u8> {
-    match path {
-        b"/usr/bin/git" => Some(b'L'),
-        b"/Library/Developer/CommandLineTools/usr/bin/git" => Some(b'G'),
-        path if path.strip_prefix(b"/Applications/Xcode")
-            .and_then(|part| part.strip_suffix(b".app/Contents/Developer/usr/bin/git"))
-            .is_some_and(|version| !version.contains(&b'/')) => Some(b'G'),
-        _ => None,
-    }
-}
-
-pub fn sample_discovery() -> Option<()> {
-    use std::os::unix::fs::MetadataExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use std::os::fd::AsFd;
-    let fd = io::stdout().as_fd().try_clone_to_owned().ok()?;
-    let file = std::fs::File::from(fd).metadata().ok()?;
-    if !file.is_file() || file.nlink() != 0 || !same_user(file.uid()) {
-        return None;
-    }
-    let marker = Some((file.dev() as u32, file.ino()));
-    let mut cancel = c::pollfd { fd: 0, events: c::POLLIN, revents: 0 };
-    let mut children = [0i32; 32];
-    // SAFETY: no borrowed pointers escape. EOF on stdin cancels the sole sample.
-    let (parent, count) = unsafe {
-        let parent = c::getppid();
-        if parent <= 1 || c::poll(&mut cancel, 1, 1850) != 0 || c::getppid() != parent {
-            return None;
-        }
-        (parent, c::proc_listchildpids(parent, children.as_mut_ptr().cast(), size_of_val(&children) as c_int))
-    };
-    if count <= 0 || count as usize >= children.len() {
-        return None;
-    }
-    let mut matches = children[..count as usize].iter().copied().filter(|&pid| {
-        pid > 0 && pid != std::process::id() as i32 && discovery_marker(pid) == marker
-    });
-    let pid = matches.next()?;
-    if matches.next().is_some() { return None; }
-    let generation = || {
-        let info = instance(pid)?;
-        (info.pbi_ppid == parent as u32 && same_user(info.pbi_uid))
-            .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-    };
-    let start = generation()?;
-    let image = executable(pid, None)?;
-    if discovery_marker(pid) != marker || executable(pid, None)? != image || generation()? != start {
-        return None;
-    }
-    let age = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().checked_sub(start.into())?;
-    if !(1_750_000..2_000_000).contains(&age) { return None; }
-    std::io::Write::write_all(&mut io::stdout(), &[discovery_image(&image)?]).ok()
-}
-
 pub fn gone(pid: c_int) -> bool {
     // SAFETY: signal 0 does not deliver a signal; the caller checks pid > 0.
     (unsafe { c::kill(pid, 0) == -1 })
@@ -360,15 +285,6 @@ fn counted_args(buf: &[u8]) -> Option<(usize, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn discovery_requires_a_recognized_image() {
-        assert_eq!(discovery_image(b"/usr/bin/git"), Some(b'L'));
-        assert_eq!(discovery_image(b"/Library/Developer/CommandLineTools/usr/bin/git"), Some(b'G'));
-        assert_eq!(discovery_image(b"/Applications/Xcode_16.4.app/Contents/Developer/usr/bin/git"), Some(b'G'));
-        assert_eq!(discovery_image(b"/other/usr/bin/git"), None);
-        assert_eq!(discovery_image(b"/usr/bin/xcrun"), None);
-    }
 
     #[test]
     fn only_counted_arguments_are_returned() {

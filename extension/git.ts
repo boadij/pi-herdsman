@@ -1,8 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { devNull, tmpdir } from "node:os";
+import { devNull } from "node:os";
 
 export const gitInventoryLimit = 100;
 export const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -171,81 +170,7 @@ export async function resolveGitCommit(git: ManagerGitRunner, ref: string) {
   return { ref, sha: commits[0]! };
 }
 
-export class RepositoryDiscoveryError extends Error {
-  readonly reason:
-    | "git-overrides"
-    | "git-output"
-    | "git-timeout"
-    | "git-timeout-sample-launcher"
-    | "git-timeout-sample-git"
-    | "git-timeout-sample-unknown"
-    | "git-buffer"
-    | "git-signal"
-    | "git-exit"
-    | "git-spawn"
-    | "git-unknown";
-
-  constructor(message: string, reason: RepositoryDiscoveryError["reason"], options?: ErrorOptions) {
-    super(message, options);
-    this.reason = reason;
-  }
-}
-
-function closeDiscoveryTrace(fd: number | undefined) {
-  try {
-    if (fd !== undefined) closeSync(fd);
-  } catch {
-    // Diagnostic cleanup must not replace the real Git result.
-  }
-}
-
-// Temporary macOS smoke probe. A unique unlinked vnode binds one synchronous
-// discovery child (read-only fd 3) to one trusted observer (stdout).
-function observeDiscovery(helper: string | undefined) {
-  if (!helper) return;
-  let result: number | undefined;
-  let marker: number | undefined;
-  try {
-    const path = join(tmpdir(), "herdsman-sample-" + randomUUID());
-    result = openSync(path, "wx+", 0o600);
-    try {
-      marker = openSync(path, "r");
-    } finally {
-      unlinkSync(path);
-    }
-    const child = spawn(helper, ["sample-discovery"], {
-      env: {},
-      stdio: ["pipe", result, "ignore"],
-    });
-    child.on("error", () => {
-      // A failed observation is not a Git failure.
-    });
-    return { result, marker, child };
-  } catch {
-    closeDiscoveryTrace(marker);
-    closeDiscoveryTrace(result);
-    return;
-  }
-}
-
-function timeoutReason(fd: number | undefined): RepositoryDiscoveryError["reason"] {
-  if (fd === undefined) return "git-timeout";
-  try {
-    const buffer = Buffer.alloc(2);
-    if (readSync(fd, buffer, 0, 2, 0) === 1) {
-      if (buffer[0] === "L".charCodeAt(0)) return "git-timeout-sample-launcher";
-      if (buffer[0] === "G".charCodeAt(0)) return "git-timeout-sample-git";
-    }
-  } catch {
-    // Missing or incomplete observations cannot locate the stall.
-  }
-  return "git-timeout-sample-unknown";
-}
-
-export function privateRepositoryRoot(
-  projectRoot: string,
-  traceGit?: () => string | undefined,
-): string | undefined {
+export function privateRepositoryRoot(projectRoot: string): string | undefined {
   if (
     Object.keys(process.env).some((key) =>
       ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE"].includes(
@@ -253,11 +178,7 @@ export function privateRepositoryRoot(
       ),
     )
   )
-    throw new RepositoryDiscoveryError(
-      "Cannot resolve private repository settings with Git repository overrides",
-      "git-overrides",
-    );
-  const trace = traceGit ? observeDiscovery(traceGit()) : undefined;
+    throw new Error("Cannot resolve private repository settings with Git repository overrides");
   let output: string;
   try {
     output = execFileSync(
@@ -266,17 +187,11 @@ export function privateRepositoryRoot(
       {
         cwd: projectRoot,
         // The catch below matches Git's English diagnostic.
-        env: {
-          ...process.env,
-          LC_ALL: "C",
-        },
+        env: { ...process.env, LC_ALL: "C" },
         encoding: "utf8",
         timeout: 2_000,
         maxBuffer: 8_192,
-        stdio:
-          trace === undefined
-            ? ["ignore", "pipe", "pipe"]
-            : ["ignore", "pipe", "pipe", trace.marker],
+        stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       },
     );
@@ -284,7 +199,6 @@ export function privateRepositoryRoot(
     const failure = error as Error & {
       code?: string;
       status?: number | null;
-      signal?: string | null;
       stderr?: Buffer | string;
     };
     const diagnostic = failure.stderr?.toString() ?? "";
@@ -293,34 +207,14 @@ export function privateRepositoryRoot(
       (failure.status === 128 && /not a git repository/u.test(diagnostic))
     )
       return undefined;
-    let reason: RepositoryDiscoveryError["reason"] = "git-unknown";
-    if (failure.code === "ETIMEDOUT") reason = timeoutReason(trace?.result);
-    else if (failure.code === "ENOBUFS") reason = "git-buffer";
-    else if (failure.signal) reason = "git-signal";
-    else if (typeof failure.status === "number") reason = "git-exit";
-    else if (
-      failure.code &&
-      ["EACCES", "EPERM", "EAGAIN", "EMFILE", "ENFILE", "ENOMEM", "E2BIG", "ENOEXEC"].includes(
-        failure.code,
-      )
-    )
-      reason = "git-spawn";
-    throw new RepositoryDiscoveryError(
+    throw new Error(
       `Cannot resolve private repository for ${projectRoot}: ${diagnostic.trimEnd() || failure.message}`,
-      reason,
       { cause: error },
     );
-  } finally {
-    trace?.child.stdin?.destroy();
-    closeDiscoveryTrace(trace?.marker);
-    closeDiscoveryTrace(trace?.result);
   }
   const [inside, commonDir, ...extra] = output.trimEnd().split(/\r?\n/u);
   if (inside === "false") return undefined;
   if (inside !== "true" || !commonDir || !isAbsolute(commonDir) || extra.length)
-    throw new RepositoryDiscoveryError(
-      `Invalid Git common-directory result for ${projectRoot}`,
-      "git-output",
-    );
+    throw new Error(`Invalid Git common-directory result for ${projectRoot}`);
   return join(realpathSync(commonDir), "pi-herdsman");
 }

@@ -27,7 +27,7 @@ import type {
   ExtensionContext,
   SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { clampThinkingLevel, getCurrentTools } from "@earendil-works/pi-ai";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import {
   getSelectListTheme,
   parseSessionEntries,
@@ -132,7 +132,6 @@ import {
   worktreeGroupScopeFromTopology,
   runHerdr,
 } from "./herdr.ts";
-import { trustedHelper } from "./herdr-core-process.ts";
 import { verifyCoreCoordinatorOwner } from "./herdr-core.ts";
 import {
   acquireCoordinatorAdmission,
@@ -214,7 +213,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { persistedTranscriptReady as controllerPersistedTranscriptReady } from "./agent-controller.ts";
-import { RepositoryDiscoveryError } from "./git.ts";
 import { ensureManagerGitRepository } from "./manager-git.ts";
 
 import {
@@ -233,26 +231,6 @@ type LeadIdentityHost = {
   leadController: Pick<ReturnType<typeof createAgentController>, "managedAgentSnapshots">;
 };
 
-type InitialDelegation = {
-  reason:
-    | RepositoryDiscoveryError["reason"]
-    | "definition"
-    | "profile"
-    | "session"
-    | "admission"
-    | "projection"
-    | "role"
-    | "policy"
-    | "allowed"
-    | "unknown";
-  registered?: boolean;
-  selected?: boolean;
-  active?: boolean;
-};
-
-const definitionFailure = (error: unknown) =>
-  error instanceof RepositoryDiscoveryError ? error.reason : "definition";
-
 type LeadTransitionHost = {
   isQuarantinedSession?(): boolean;
   runHerdr: typeof import("./herdr.ts").runHerdr;
@@ -267,7 +245,7 @@ type LeadTransitionHost = {
   claimChiefLease: typeof import("./supervision.ts").claimChiefLease;
   chiefTools: readonly string[];
   managerTools: readonly string[];
-  executionTools?(decision?: InitialDelegation): string[];
+  executionTools?(): string[];
   restoreLeadExecution?(ctx: ExtensionContext): Promise<void>;
   invalidateLeadCoordinationState: typeof import("./supervision.ts").invalidateLeadCoordinationState;
   enterChief(ctx: ExtensionContext, lease: ChiefLease, generation: number): void;
@@ -363,6 +341,7 @@ type LeadRoleTransitionHost = LeadTransitionHost & {
   commitSupervisoryProfile(profile: SupervisoryProfile | undefined): void;
   controllerScope: ControllerScope;
   coordinationHealthy(): boolean;
+  executionTools?(): string[];
   withSelectedSupervisor?(tools: string[]): string[];
   focusExistingChief(ctx: ExtensionContext): void;
   getLeadTools(): string[] | undefined;
@@ -2148,13 +2127,11 @@ export function resolveLeadProfile(
   name: string,
   resolve: LeadRuntimeOptions["commandHost"]["resolveDefinition"],
   validateAgentReferences = true,
-  traceGit = false,
 ): AgentDefinition {
   const definition = resolve("lead", name, {
     ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
     onWarning: (message) => notifyDefinitionWarning(ctx, message),
     ...(!validateAgentReferences ? { validateAgentReferences: false } : {}),
-    ...(traceGit ? { traceGit: trustedHelper } : {}),
   });
   return {
     ...definition,
@@ -2180,7 +2157,6 @@ export function leadProfileDelegationPolicy(
   ctx: ExtensionContext,
   profile: AgentDefinition,
   definitions?: AgentDefinition[],
-  traceGit = false,
 ): RootDelegationPolicy {
   const agents = profile.frontmatter.agents;
   if (agents?.length === 0) return new Set<string>();
@@ -2188,7 +2164,6 @@ export function leadProfileDelegationPolicy(
     profile,
     definitions ??
       discoverAgentDefinitions({
-        traceGit: traceGit ? trustedHelper : undefined,
         ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
         onWarning: (message) => notifyDefinitionWarning(ctx, message),
       }),
@@ -2238,9 +2213,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     description: "Herdsman supervised Coordinator launch intent",
   });
   const ordinaryTerminal = options.ordinaryTerminal;
-  const diagnosticSession = ordinaryTerminal && process.env.PI_HERDSMAN_INITIAL_LEAD_DIAGNOSTIC;
-  let initialDecision: InitialDelegation | undefined;
-  let initialDecisionTaken = false;
   let releaseTerminalAdmission: (() => void) | undefined;
   const hasOrdinaryTerminalAdmission = (ctx: ExtensionContext) =>
     !!releaseTerminalAdmission &&
@@ -2285,7 +2257,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         valid: false;
         managed: boolean;
         nativeOnly?: true;
-        failure?: InitialDelegation["reason"];
       }
     | undefined;
   let sessionKind: SessionKindEntry | undefined;
@@ -2452,22 +2423,14 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const leadDelegationPolicy = (
     ctx: ExtensionContext,
     definition: AgentDefinition,
-    decision?: InitialDelegation,
   ): RootDelegationPolicy => {
     try {
-      const policy = leadProfileDelegationPolicy(
-        ctx,
-        definition,
-        undefined,
-        process.platform === "darwin" && !!decision,
-      );
-      if (decision) decision.reason = policy === "all" || policy.size ? "allowed" : "policy";
+      const policy = leadProfileDelegationPolicy(ctx, definition);
       reportedDelegationFailureSessionId = undefined;
       reportedDelegationFailures.clear();
       return policy;
     } catch (error) {
       const sessionId = ctx.sessionManager.getSessionId();
-      if (decision) decision.reason = definitionFailure(error);
       if (reportedDelegationFailureSessionId !== sessionId) {
         reportedDelegationFailureSessionId = sessionId;
         reportedDelegationFailures.clear();
@@ -2522,41 +2485,27 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   };
   const activeRootRoleForPresentation = () =>
     verifiedActiveRootRole() as "lead" | "manager" | "chief" | undefined;
-  const rootDelegationPolicy = (decision?: InitialDelegation): RootDelegationPolicy => {
+  const rootDelegationPolicy = (): RootDelegationPolicy => {
     const role = verifiedActiveRootRole();
     if (!sessionKind || (sessionKind.kind === "managed" && managedLifecycle !== "assigned"))
       return new Set<string>();
     if (role === "lead") {
-      if (!leadExecution?.valid) {
-        if (decision) decision.reason = leadExecution?.failure ?? "profile";
-        return new Set<string>();
-      }
-      if (ordinaryTerminal) {
-        if (
-          !releaseTerminalAdmission ||
+      if (!leadExecution?.valid) return new Set<string>();
+      if (
+        ordinaryTerminal &&
+        (!releaseTerminalAdmission ||
           leadExecutionPending ||
-          !options.controllerServices.freshTerminal?.owner()
-        ) {
-          if (decision) decision.reason = "admission";
-          return new Set<string>();
-        }
-        if (
+          !options.controllerServices.freshTerminal?.owner() ||
           !leadToolState
             .projectLeadTools(leadToolState.getLeadTools() ?? [], leadExecution.definition)
-            .includes("delegate_agent")
-        ) {
-          if (decision) decision.reason = "projection";
-          return new Set<string>();
-        }
-      }
-      const ctx = leadRuntime.leadContext;
-      if (!ctx || sessionKind?.sessionId !== ctx.sessionManager.getSessionId()) {
-        if (decision) decision.reason = "session";
+            .includes("delegate_agent"))
+      )
         return new Set<string>();
-      }
-      return leadDelegationPolicy(ctx, leadExecution.definition, decision);
+      const ctx = leadRuntime.leadContext;
+      if (!ctx || sessionKind?.sessionId !== ctx.sessionManager.getSessionId())
+        return new Set<string>();
+      return leadDelegationPolicy(ctx, leadExecution.definition);
     }
-    if (decision && !role) decision.reason = "role";
     if (role === "manager" || role === "chief") {
       if (
         ordinaryTerminal &&
@@ -3166,12 +3115,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     enterChiefRole(leadRuntime, leadEntryEffects, ctx, lease, generation);
   const enterSuspended = (ctx?: ExtensionContext): void =>
     enterSuspendedRole(leadRuntime, leadEntryEffects, ctx);
-  const executionTools = (decision?: InitialDelegation): string[] => {
+  const executionTools = (): string[] => {
     const baseline = leadToolState.getLeadTools() ?? [];
     const restrict = (tools: readonly string[]) => {
       let policy: RootDelegationPolicy = new Set<string>();
       try {
-        policy = rootDelegationPolicy(decision);
+        policy = rootDelegationPolicy();
       } catch {}
       const ctx = leadRuntime.leadContext;
       return restrictLeadAgentTools(tools, policy, !!ctx && hasOwnedRootAgents(ctx));
@@ -3223,8 +3172,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       return tools;
     return leadToolState.appendRegisteredTools(tools, [`message_${selectedSupervisor}`]);
   };
-  const executionToolsWithSelectedSupervisor = (decision?: InitialDelegation): string[] =>
-    withSelectedSupervisor(executionTools(decision));
+  const executionToolsWithSelectedSupervisor = (): string[] =>
+    withSelectedSupervisor(executionTools());
   const activationGuard = (_sessionId: string, role: "Chief" | "Manager"): void => {
     if (ordinaryTerminal?.coordinatorRole === "manager" && role === "Chief")
       throw new Error("A launched Core Manager cannot activate Chief");
@@ -4717,11 +4666,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     )
       return binding.name;
   };
-  const initialDiagnosticSession = () =>
-    !!diagnosticSession &&
-    !initialDecisionTaken &&
-    sessionKind?.kind === "ordinary" &&
-    sessionKind.sessionId === diagnosticSession;
   const resolveExecutionDefinition = (
     ctx: ExtensionContext,
     mode: LeadExecutionMode,
@@ -4736,9 +4680,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       name,
       options.commandHost.resolveDefinition,
       !(sessionKind?.kind === "ordinary" && binding === undefined && mode === "flexible"),
-      process.platform === "darwin" &&
-        initialDiagnosticSession() &&
-        ctx.sessionManager.getSessionId() === diagnosticSession,
     );
   };
   const managedLeadDefinition = (ctx: ExtensionContext): AgentDefinition =>
@@ -4959,7 +4900,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         mode,
         valid: false,
         managed: false,
-        ...(diagnosticSession ? { failure: definitionFailure(error) } : {}),
         ...(nativeOnlyEligible ? { nativeOnly: true } : {}),
       };
       inheritedProjection = nativeOnlyEligible ? nativeInheritedProjectionFor(mode) : undefined;
@@ -5033,7 +4973,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         mode,
         valid: false,
         managed: false,
-        ...(diagnosticSession ? { failure: definitionFailure(error) } : {}),
         ...(nativeOnlyEligible ? { nativeOnly: true } : {}),
       };
       const canProjectNativeTools = verifiedNativeOnlyFlexibleExecution();
@@ -5207,12 +5146,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       // No execution projection is available before session initialization.
       if (!sessionKind) return;
       selectedSupervisor = sessionKind.kind === "ordinary" ? destination : undefined;
-      // Inherited projection evaluates policy again without applying it.
-      if (initialDiagnosticSession()) {
-        initialDecisionTaken = true;
-        initialDecision = { reason: "unknown" };
-      } else initialDecision = undefined;
-      roleTransitions.reconcileRoleTools(initialDecision);
+      // Managed Leads already derive this capability from assignment verification.
+      roleTransitions.reconcileRoleTools();
     },
     currentLeadRelativePolicy: () => {
       if (
@@ -5431,7 +5366,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   let chiefPrompt: { sessionId: string; content?: string } | undefined;
   pi.on("cache_warming_decision", () => (abortedRoleChangeRun ? { action: "stop" } : undefined));
   pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
-    initialDecision = undefined;
     chiefPrompt = undefined;
     if (options.agentEventOptions.isCurrentChief(ctx)) {
       chiefPrompt = { sessionId: ctx.sessionManager.getSessionId() };
@@ -5469,26 +5403,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     return event;
   });
   pi.on("context_with_system", (event, ctx) => {
-    const decision = initialDecision;
-    initialDecision = undefined;
-    if (decision) {
-      try {
-        const user = ctx.sessionManager.getLeafEntry();
-        if (
-          diagnosticSession === ctx.sessionManager.getSessionId() &&
-          user?.type === "message" &&
-          user.message.role === "user" &&
-          !getCurrentTools(event.messages).some((tool) => tool.name === "delegate_agent")
-        )
-          pi.appendEntry("pi_herdsman_initial_delegation", {
-            sessionId: diagnosticSession,
-            userId: user.id,
-            ...decision,
-          });
-      } catch {
-        // Missing diagnostics must not affect dispatch.
-      }
-    }
     const prepared = chiefPrompt;
     if (!prepared && !options.agentEventOptions.isCurrentChief(ctx)) return;
     const content =
@@ -12637,7 +12551,7 @@ Current role: ${actual}.`,
     if (state.chiefMode !== "inactive") await deactivateChief(ctx);
     else host.reconcileRoleTools();
   };
-  const reconcileRoleTools = (decision?: InitialDelegation): void => {
+  const reconcileRoleTools = (): void => {
     if (host.controllerScope?.kind !== "root") return;
     if (host.isQuarantinedSession?.()) {
       host.pi.setActiveTools([]);
@@ -12724,17 +12638,8 @@ Current role: ${actual}.`,
     const source = host.getLeadTools()
       ? [...host.getLeadTools()!]
       : host.normalizeBaseTools(current);
-    const next = host.executionTools?.(decision) ?? host.normalizeLeadTools(source);
+    const next = host.executionTools?.() ?? host.normalizeLeadTools(source);
     if (!sameToolSelection(current, next)) host.pi.setActiveTools(next);
-    if (decision) {
-      try {
-        decision.selected = next.includes("delegate_agent");
-        decision.active = host.pi.getActiveTools().includes("delegate_agent");
-        decision.registered = host.pi.getAllTools().some((tool) => tool.name === "delegate_agent");
-      } catch {
-        // Incomplete observations are reported as unknown.
-      }
-    }
     const projection = host.inheritedProjection?.();
     host.setInheritedProjection?.(
       !state.roleSuspended &&

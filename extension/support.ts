@@ -11,7 +11,6 @@ import {
   clampThinkingLevel,
   getCurrentSystemMessage,
   getCurrentSystemPrompt,
-  getCurrentTools,
 } from "@earendil-works/pi-ai";
 import {
   Theme as PiTheme,
@@ -642,7 +641,6 @@ mock.module("@earendil-works/pi-ai", {
   namedExports: {
     clampThinkingLevel,
     getCurrentSystemMessage,
-    getCurrentTools,
     contentText: (content: string | readonly { type: string; text: string }[], separator = "\n") =>
       typeof content === "string"
         ? content

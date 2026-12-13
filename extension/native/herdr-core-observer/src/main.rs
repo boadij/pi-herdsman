@@ -219,8 +219,6 @@ fn clean_pi(pi: &OsStr, args: &[std::ffi::OsString]) -> Option<()> {
 
 fn run(args: &[OsString]) -> Option<()> {
     match args {
-        #[cfg(target_os = "macos")]
-        [mode] if mode == "sample-discovery" => darwin::sample_discovery(),
         [mode, lock, id, pi, args @ ..] if mode == "restore-pi-lead" => {
             activation::publish(Path::new(lock), id.to_str()?).ok()?;
             clean_pi(pi, args)
