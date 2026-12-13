@@ -701,9 +701,9 @@ test("Core declaration evidence requires the initial Lead request and its exact 
   const denied = await observe(request, decision, assistantError);
   assert.deepEqual(denied.applied, applied);
   for (const reason of [
-    "git-timeout-trace-start",
-    "git-timeout-trace-exit",
-    "git-timeout-trace-unobserved",
+    "git-timeout-sample-launcher",
+    "git-timeout-sample-git",
+    "git-timeout-sample-unknown",
   ]) {
     const timedOut = await observe(request, { ...decision, data: { ...decision.data, reason } });
     assert.ok(report(timedOut).includes(reason));

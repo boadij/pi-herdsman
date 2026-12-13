@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { devNull, tmpdir } from "node:os";
+import { trustedHelper } from "./herdr-core-process.ts";
 
 export const gitInventoryLimit = 100;
 export const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -176,9 +177,9 @@ export class RepositoryDiscoveryError extends Error {
     | "git-overrides"
     | "git-output"
     | "git-timeout"
-    | "git-timeout-trace-start"
-    | "git-timeout-trace-exit"
-    | "git-timeout-trace-unobserved"
+    | "git-timeout-sample-launcher"
+    | "git-timeout-sample-git"
+    | "git-timeout-sample-unknown"
     | "git-buffer"
     | "git-signal"
     | "git-exit"
@@ -199,36 +200,48 @@ function closeDiscoveryTrace(fd: number | undefined) {
   }
 }
 
-// Native Pi doesn't return extra spawnSync pipes. Unlink before Git can write any events.
-function openDiscoveryTrace(): number | undefined {
-  let fd: number | undefined;
+// Temporary macOS smoke probe. A unique unlinked vnode binds one synchronous
+// discovery child (read-only fd 3) to one trusted observer (stdout).
+function observeDiscovery() {
+  const helper = trustedHelper();
+  if (!helper) return;
+  let result: number | undefined;
+  let marker: number | undefined;
   try {
-    const path = join(tmpdir(), "herdsman-trace-" + randomUUID());
-    fd = openSync(path, "wx+", 0o600);
-    unlinkSync(path);
-    return fd;
+    const path = join(tmpdir(), "herdsman-sample-" + randomUUID());
+    result = openSync(path, "wx+", 0o600);
+    try {
+      marker = openSync(path, "r");
+    } finally {
+      unlinkSync(path);
+    }
+    const child = spawn(helper, ["sample-discovery"], {
+      env: {},
+      stdio: ["pipe", result, "ignore"],
+    });
+    child.on("error", () => {
+      // A failed observation is not a Git failure.
+    });
+    return { result, marker, child };
   } catch {
-    closeDiscoveryTrace(fd);
-    return undefined;
+    closeDiscoveryTrace(marker);
+    closeDiscoveryTrace(result);
+    return;
   }
 }
 
 function timeoutReason(fd: number | undefined): RepositoryDiscoveryError["reason"] {
   if (fd === undefined) return "git-timeout";
-  let started: string | undefined;
   try {
-    const buffer = Buffer.alloc(8192);
-    const size = readSync(fd, buffer, 0, buffer.length, 0);
-    for (const line of buffer.toString("utf8", 0, size).split("\n")) {
-      if (!line) continue;
-      const { event, sid } = JSON.parse(line);
-      if (!started && event === "start" && typeof sid === "string") started = sid;
-      if (started && sid === started && event === "exit") return "git-timeout-trace-exit";
+    const buffer = Buffer.alloc(2);
+    if (readSync(fd, buffer, 0, 2, 0) === 1) {
+      if (buffer[0] === "L".charCodeAt(0)) return "git-timeout-sample-launcher";
+      if (buffer[0] === "G".charCodeAt(0)) return "git-timeout-sample-git";
     }
   } catch {
-    // Missing or incomplete events cannot locate the stall.
+    // Missing or incomplete observations cannot locate the stall.
   }
-  return started ? "git-timeout-trace-start" : "git-timeout-trace-unobserved";
+  return "git-timeout-sample-unknown";
 }
 
 export function privateRepositoryRoot(projectRoot: string, traceGit = false): string | undefined {
@@ -243,7 +256,7 @@ export function privateRepositoryRoot(projectRoot: string, traceGit = false): st
       "Cannot resolve private repository settings with Git repository overrides",
       "git-overrides",
     );
-  const trace = traceGit ? openDiscoveryTrace() : undefined;
+  const trace = traceGit ? observeDiscovery() : undefined;
   let output: string;
   try {
     output = execFileSync(
@@ -255,12 +268,14 @@ export function privateRepositoryRoot(projectRoot: string, traceGit = false): st
         env: {
           ...process.env,
           LC_ALL: "C",
-          ...(trace === undefined ? {} : { GIT_TRACE2_EVENT: "3" }),
         },
         encoding: "utf8",
         timeout: 2_000,
         maxBuffer: 8_192,
-        stdio: trace === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", trace],
+        stdio:
+          trace === undefined
+            ? ["ignore", "pipe", "pipe"]
+            : ["ignore", "pipe", "pipe", trace.marker],
         windowsHide: true,
       },
     );
@@ -278,7 +293,7 @@ export function privateRepositoryRoot(projectRoot: string, traceGit = false): st
     )
       return undefined;
     let reason: RepositoryDiscoveryError["reason"] = "git-unknown";
-    if (failure.code === "ETIMEDOUT") reason = timeoutReason(trace);
+    if (failure.code === "ETIMEDOUT") reason = timeoutReason(trace?.result);
     else if (failure.code === "ENOBUFS") reason = "git-buffer";
     else if (failure.signal) reason = "git-signal";
     else if (typeof failure.status === "number") reason = "git-exit";
@@ -295,7 +310,9 @@ export function privateRepositoryRoot(projectRoot: string, traceGit = false): st
       { cause: error },
     );
   } finally {
-    closeDiscoveryTrace(trace);
+    trace?.child.stdin?.destroy();
+    closeDiscoveryTrace(trace?.marker);
+    closeDiscoveryTrace(trace?.result);
   }
   const [inside, commonDir, ...extra] = output.trimEnd().split(/\r?\n/u);
   if (inside === "false") return undefined;
