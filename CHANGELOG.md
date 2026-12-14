@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.59.1](https://github.com/boadij/pi-herdsman/compare/v0.59.0...v0.59.1) (2026-12-14)
+
+
+### Other Changes
+
+* **deps:** update dependency pi-bots to v0.10.0 ([#1350](https://github.com/boadij/pi-herdsman/issues/1350)) ([1bbae13](https://github.com/boadij/pi-herdsman/commit/1bbae13b4eb810867965dba1063d6368e3e7c6f3))
+* **deps:** update dependency pi-bots to v0.11.0 ([#1352](https://github.com/boadij/pi-herdsman/issues/1352)) ([67d04dd](https://github.com/boadij/pi-herdsman/commit/67d04dda45ea2247fab738b012eca9d707c361c9))
+* **deps:** update dependency pi-bots to v0.9.0 ([#1347](https://github.com/boadij/pi-herdsman/issues/1347)) ([175c0a5](https://github.com/boadij/pi-herdsman/commit/175c0a56507387e91faf7b608188f7299abd960c))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.7 ([#1349](https://github.com/boadij/pi-herdsman/issues/1349)) ([04b9469](https://github.com/boadij/pi-herdsman/commit/04b9469fad3fe4552cbce7dc18aba5371d413aac))
+* **deps:** update tailscale/tailscale docker tag to v1.106.5 ([#1346](https://github.com/boadij/pi-herdsman/issues/1346)) ([787ba62](https://github.com/boadij/pi-herdsman/commit/787ba62da2c9412b45c391f1514976f7f5b2e4e7))
+
 ## [0.59.0](https://github.com/boadij/pi-herdsman/compare/v0.58.7...v0.59.0) (2026-12-11)
 
 
