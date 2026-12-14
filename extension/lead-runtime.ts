@@ -370,7 +370,7 @@ type LeadRoleTransitionHost = LeadTransitionHost & {
   activateChief(...args: ChiefActivationArgs): Promise<string>;
   invalidateManagerRemovalRequests?(ctx: ExtensionContext): void;
   captureInheritedTools?(): void;
-  inheritedProjection?():
+  inheritedProjection?(projected?: readonly string[]):
     | {
         mode: LeadExecutionMode;
         excluded: readonly string[];
@@ -3206,7 +3206,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     },
     normalizeBaseTools: leadToolState.normalizeBaseTools,
     captureInheritedTools,
-    inheritedProjection: () => {
+    inheritedProjection: (projected?: readonly string[]) => {
       if (
         sessionKind?.kind !== "ordinary" ||
         leadExecutionPending ||
@@ -3219,7 +3219,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           leadExecution.mode,
           leadExecution.definition,
           leadToolState.getLeadTools() ?? [],
-          executionTools(),
+          projected ?? executionTools(),
         );
       return verifiedNativeOnlyFlexibleExecution()
         ? nativeInheritedProjectionFor(leadExecution.mode)
@@ -12640,7 +12640,7 @@ Current role: ${actual}.`,
       : host.normalizeBaseTools(current);
     const next = host.executionTools?.() ?? host.normalizeLeadTools(source);
     if (!sameToolSelection(current, next)) host.pi.setActiveTools(next);
-    const projection = host.inheritedProjection?.();
+    const projection = host.inheritedProjection?.(next);
     host.setInheritedProjection?.(
       !state.roleSuspended &&
         projection !== undefined &&
