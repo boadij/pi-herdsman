@@ -82,7 +82,7 @@ jobs:
         include:
           - os: ubuntu-latest
             shard: ""
-          - os: macos-15
+          - os: macos-15-intel
             shard: ""
           - os: windows-latest
             shard: "1/2"
