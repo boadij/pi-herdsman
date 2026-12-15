@@ -124,14 +124,18 @@ test("accepted assignment history normalizes legacy and custom receipts and reje
       definition: "scout",
     },
   };
-  assert.deepEqual(ownedAssignmentChildren([custom, direct], owner, true), [
-    {
-      id: session,
-      path: realpathSync(path),
-      label: "scout",
-      definition: "scout",
-    },
-  ]);
+  const expected = [{ id: session, path: realpathSync(path), label: "scout", definition: "scout" }];
+  assert.deepEqual(ownedAssignmentChildren([custom, direct], owner, true), expected);
+  for (const toolName of [
+    "agent_delegate",
+    "agent_continue",
+    "continue_agent",
+    "resume_agent",
+    "delegate_agent",
+  ]) {
+    const entry = { ...direct, message: { ...direct.message, toolName } };
+    assert.deepEqual(ownedAssignmentChildren([entry], owner, true), expected, toolName);
+  }
   const laterPath = join(testTmpRoot, `accepted-history-later-${request}.jsonl`);
   writeFileSync(laterPath, "{}", "utf8");
   const laterCustom = {
@@ -12662,6 +12666,14 @@ test("lead steers a parent waiting for direct-child work without interrupting it
       context,
     );
     assert.ok(!noParentAssignment.details.agents[0].available_tools.includes("steer_agent"));
+    const idle = await agentTool(pi, "steer").execute(
+      "steer",
+      { agent: parent.agentLabel, message: "no assignment" },
+      undefined,
+      undefined,
+      context,
+    );
+    assert.equal(idle.details.error.category, "agent_busy");
     writeAgentState(parentMailbox, parent);
 
     const handoffRequestId = randomUUID();

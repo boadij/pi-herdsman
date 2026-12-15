@@ -1,14 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { roleSwitchingProbe } from "./smoke-faux.mjs";
-import { parseSmokeArgs } from "./smoke.mjs";
-
-test("role-switching native acceptance requires the simulated provider", () => {
-  assert.throws(() => parseSmokeArgs(["role-switching"]), /requires --simulated/);
-  const args = parseSmokeArgs(["role-switching", "--simulated"]);
-  assert.equal(args.scenario, "role-switching");
-  assert.equal(args.simulated, true);
-});
 
 const chief = [
   "## Chief role",

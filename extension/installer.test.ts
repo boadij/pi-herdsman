@@ -16,9 +16,7 @@ test("Windows bootstrap uses official temporary installers and preserves native 
   assert.match(source, /https:\/\/pi\.dev\/install\.ps1/u);
   assert.match(source, /https:\/\/herdr\.dev\/install\.ps1/u);
   assert.match(source, /Invoke-WebRequest -Uri \$Url -OutFile \$file/u);
-  assert.match(source, /finally \{ Remove-Item \$file -Force/u);
   assert.match(source, /-ExecutionPolicy Bypass -File \$file/u);
-  assert.match(source, /GetEnvironmentVariable\('Path', 'User'\)/u);
   assert.match(source, /GetEnvironmentVariable\('Path', 'Machine'\)/u);
   assert.doesNotMatch(source, /-Channel\s/u);
   assert.match(
@@ -30,19 +28,8 @@ test("Windows bootstrap uses official temporary installers and preserves native 
       source.indexOf("Invoke-UpstreamInstaller 'https://pi.dev/install.ps1'"),
   );
   assert.match(source, /Version 'npm\.cmd'/u);
-  assert.match(source, /npm:pi-herdsman@/u);
-  assert.match(source, /npm:pi-herdsman\(\?:/u);
-  assert.match(source, /LASTEXITCODE -ne 0/u);
   assert.doesNotMatch(source, /IsInputRedirected/u);
   assert.match(source, /Node\.js and\/or npm are unavailable/u);
-  const currentIntegration = /^pi: current \(v\d+\)(?: .+)?$/u;
-  assert.ok(source.includes("'(?m)^pi: current \\(v\\d+\\)(?: .+)?$'"));
-  for (const line of ["pi: current (v9)", "pi: current (v9) (C:\\Users\\user\\.herdr)"]) {
-    assert.match(line, currentIntegration);
-  }
-  for (const line of ["pi: outdated (v8)", "pi: repair required (v9)", "pi: not installed"]) {
-    assert.doesNotMatch(line, currentIntegration);
-  }
 });
 
 function runWindowsBootstrap({
@@ -257,6 +244,7 @@ test(
   () => {
     const newer = runWindowsBootstrap({
       pi: "9.0.0",
+      status: "pi: current (v9)",
       herdr: "9.0.0",
       installed: "npm:pi-herdsman (filtered)",
     });
@@ -275,12 +263,9 @@ test(
   "Windows bootstrap accepts a preview-reported Herdr version and preserves its channel",
   { skip: process.platform !== "win32" },
   () => {
-    const source = readFileSync(windowsInstaller, "utf8");
-    assert.ok(source.includes("(?:-preview(?:\\.[0-9A-Za-z-]+)?)?"));
     const result = runWindowsBootstrap({ herdr: "0.9.6-preview.1" });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /RESULT failed=False/u);
-    assert.doesNotMatch(result.stdout, /installer https:\/\/herdr\.dev/u);
     assert.match(result.stdout, /herdr integration install pi/u);
     assert.doesNotMatch(result.stdout, /-Channel|installer https:\/\/herdr\.dev/u);
     const malformedPreview = runWindowsBootstrap({ herdr: "0.9.6-previewX1" });

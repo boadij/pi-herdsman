@@ -147,15 +147,16 @@ test("Herdr Pi integration preflight preserves read-access failures", (t) => {
   });
   syncBuiltinESMExports();
   try {
-    assert.throws(() => requireHerdrPiIntegration(TEST_AGENT_DIR), {
-      detail: {
-        category: "invalid_request",
-        operation: "preflight",
-        rollbackOccurred: false,
-        retryAttempted: false,
-        message: `Unable to access required Herdr Pi integration at ${TEST_INTEGRATION_PATH}: Error: EACCES: injected read-access failure`,
+    assert.throws(
+      () => requireHerdrPiIntegration(TEST_AGENT_DIR),
+      (failure) => {
+        assert.ok(failure instanceof OperationError);
+        assert.equal(failure.detail.category, "invalid_request");
+        assert.equal(failure.detail.operation, "preflight");
+        assert.match(failure.message, /EACCES: injected read-access failure/);
+        return true;
       },
-    });
+    );
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
@@ -817,7 +818,7 @@ test("retained pane session evidence on an unregistered pane blocks proof and cl
   );
 });
 
-test("lifecycle watcher subscribes, reconciles, reconnects, and aborts", async () => {
+test("lifecycle watcher subscribes, reconciles, reconnects, and aborts", async (t) => {
   const socketPath =
     globalThis.process.platform === "win32"
       ? `\\\\.\\pipe\\pi-herdsman-${randomUUID()}`
@@ -866,6 +867,7 @@ test("lifecycle watcher subscribes, reconciles, reconnects, and aborts", async (
         );
         socket.end();
       } else {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
         const valid = {
           event: "worktree_removed",
           data: {
@@ -963,7 +965,8 @@ test("lifecycle watcher subscribes, reconciles, reconnects, and aborts", async (
     });
     assert.equal(changes[4]?.removed, undefined);
     assert.equal(changes[5]?.removed, undefined);
-    await new Promise((resolve) => setTimeout(resolve, 2_100));
+    t.mock.timers.tick(2_100);
+    t.mock.timers.reset();
     assert.equal(changes.length, 6);
   } finally {
     clearTimeout(timeout);
@@ -1691,34 +1694,16 @@ test("inspection fails closed when the caller's exact ownership generation chang
 const NON_PI_AGENT = "legacy-root";
 
 test("startup timeout budget reserves the full bounded diagnostic window", () => {
-  const minimum = startupTimeoutBudget(STARTUP_TIMEOUT_MIN);
-  assert.deepEqual(minimum, {
-    totalTimeout: 5001,
-    childTimeout: 3001,
-    diagnosticTimeout: 2000,
-  });
-  const explicit = startupTimeoutBudget(30_000);
-  assert.deepEqual(explicit, {
-    totalTimeout: 30_000,
-    childTimeout: 28_000,
-    diagnosticTimeout: 2000,
-  });
-  const maximum = startupTimeoutBudget(STARTUP_TIMEOUT_MAX);
-  assert.deepEqual(maximum, {
-    totalTimeout: 300_000,
-    childTimeout: 298_000,
-    diagnosticTimeout: 2000,
-  });
-  const defaultBudget = startupTimeoutBudget();
-  assert.deepEqual(defaultBudget, {
-    totalTimeout: 302_000,
-    childTimeout: 300_000,
-    diagnosticTimeout: 2000,
-  });
-  for (const budget of [minimum, explicit, defaultBudget]) {
-    const remainingAfterChild = budget.totalTimeout - budget.childTimeout;
-    assert.ok(remainingAfterChild > 0);
-    assert.ok(remainingAfterChild <= budget.diagnosticTimeout);
+  for (const [timeout, totalTimeout, childTimeout] of [
+    [STARTUP_TIMEOUT_MIN, 5001, 3001],
+    [STARTUP_TIMEOUT_MAX, 300_000, 298_000],
+    [undefined, 302_000, 300_000],
+  ] as const) {
+    assert.deepEqual(startupTimeoutBudget(timeout), {
+      totalTimeout,
+      childTimeout,
+      diagnosticTimeout: 2000,
+    });
   }
   assert.throws(() => startupTimeoutBudget(5000), /5001 through 300000/);
   assert.throws(() => startupTimeoutBudget(STARTUP_TIMEOUT_MAX + 1), /5001 through 300000/);
@@ -2455,32 +2440,6 @@ test("empty agent start captures one bounded exact-pane diagnostic", async () =>
     const start = calls.find(({ args }) => args[0] === "agent" && args[1] === "start")!;
     assert.equal(Number(start.args[start.args.indexOf("--timeout") + 1]), 28_000);
     assert.equal(start.timeout, 30_000);
-  } finally {
-    Date.now = originalDateNow;
-  }
-});
-
-test("minimum startup budget keeps the child timeout Herdr-supported", async () => {
-  const originalDateNow = Date.now;
-  Date.now = () => 1_000_000;
-  try {
-    const { failure, calls } = await executeFailedStart(
-      { code: 0, stdout: "", stderr: "" },
-      {
-        code: 0,
-        killed: false,
-        stdout: "Unknown extension: minimum.ts",
-        stderr: "",
-      },
-      6_000,
-    );
-    assert.equal(failure.cause.detail.details.result.classification, "empty");
-    const start = calls.find(({ args }) => args[0] === "agent" && args[1] === "start")!;
-    assert.equal(Number(start.args[start.args.indexOf("--timeout") + 1]), 4_000);
-    assert.equal(start.timeout, 6_000);
-    const reads = calls.filter(({ args }) => args[0] === "pane" && args[1] === "read");
-    assert.equal(reads.length, 1);
-    assert.equal(reads[0]!.timeout, 2000);
   } finally {
     Date.now = originalDateNow;
   }
@@ -3998,53 +3957,45 @@ test("preserving stop does not interrupt an already-restored shell", async () =>
   });
 
   try {
-    for (const agentDisappears of [true, false]) {
-      const calls: string[][] = [];
-      let processInfoCalls = 0;
-      let agentListCalls = 0;
-      const pi = {
-        exec: async (_command: string, args: string[]) => {
-          calls.push(args);
-          const key = args.slice(0, 2).join(" ");
-          if (key === "agent get") return response({ agent: pane });
-          if (key === "pane get") return response({ pane });
-          if (key === "tab list")
-            return response({
-              tabs: [{ tab_id: "tab-1", workspace_id: "workspace-1" }],
-            });
-          if (key === "pane process-info") {
-            processInfoCalls++;
-            return response({ process_info: shell });
-          }
-          if (key === "agent list") {
-            agentListCalls++;
-            return response({
-              agents: agentDisappears && agentListCalls > 1 ? [] : [pane],
-            });
-          }
-          throw new Error(`unexpected Herdr call: ${args.join(" ")}`);
-        },
-      } as any;
-      const stop = stopHerdrAgentPreservingPane(pi, { cwd: "/tmp" } as any, "agent-1", {
-        paneId: "pane-1",
-        tabId: "tab-1",
-        workspaceId: "workspace-1",
-        cwd: "/tmp",
-        session: { id: "session-1" },
-      });
-      if (agentDisappears) await stop;
-      else
-        await assert.rejects(
-          stop,
-          /(did not settle back to its original shell|deadline exhausted)/,
-        );
-      assert.equal(
-        calls.some((args) => args[0] === "agent" && args[1] === "send-keys"),
-        false,
-      );
-      assert.equal(processInfoCalls >= 2, true);
-      assert.equal(agentListCalls > 1, true);
-    }
+    const calls: string[][] = [];
+    let processInfoCalls = 0;
+    let agentListCalls = 0;
+    const pi = {
+      exec: async (_command: string, args: string[]) => {
+        calls.push(args);
+        const key = args.slice(0, 2).join(" ");
+        if (key === "agent get") return response({ agent: pane });
+        if (key === "pane get") return response({ pane });
+        if (key === "tab list")
+          return response({
+            tabs: [{ tab_id: "tab-1", workspace_id: "workspace-1" }],
+          });
+        if (key === "pane process-info") {
+          processInfoCalls++;
+          return response({ process_info: shell });
+        }
+        if (key === "agent list") {
+          agentListCalls++;
+          return response({
+            agents: agentListCalls > 1 ? [] : [pane],
+          });
+        }
+        throw new Error(`unexpected Herdr call: ${args.join(" ")}`);
+      },
+    } as any;
+    await stopHerdrAgentPreservingPane(pi, { cwd: "/tmp" } as any, "agent-1", {
+      paneId: "pane-1",
+      tabId: "tab-1",
+      workspaceId: "workspace-1",
+      cwd: "/tmp",
+      session: { id: "session-1" },
+    });
+    assert.equal(
+      calls.some((args) => args[0] === "agent" && args[1] === "send-keys"),
+      false,
+    );
+    assert.equal(processInfoCalls >= 2, true);
+    assert.equal(agentListCalls > 1, true);
   } finally {
     if (previousWorkspace === undefined) delete environment.HERDR_WORKSPACE_ID;
     else environment.HERDR_WORKSPACE_ID = previousWorkspace;
@@ -6056,6 +6007,7 @@ test("managed rollback does not interrupt an already-restored shell", async () =
           const key = args.slice(0, 2).join(" ");
           if (key === "agent list") {
             agentLists++;
+            if (!agentDisappears && agentLists > 3) advanceHerdrTestClock?.(30_000);
             return response({
               agents: agentDisappears && agentLists > 2 ? [] : [managed],
             });

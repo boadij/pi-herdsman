@@ -1771,138 +1771,58 @@ test("lead split-to-tab placement creates a dedicated agents tab", async () => {
   }
 });
 
-test("lead tab placement vetoes an ambiguous current-lead direct root", async () => {
+test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
   setLeadEnvironment();
-  writePlacementSetting("tab");
-  const parent = {
-    ...managedState("ambiguous-current-root"),
-    paneId: "ambiguous-current-root-pane",
-  };
-  const direct = {
-    ...managedState("ambiguous-current-sibling", undefined, {
-      paneId: "ambiguous-current-sibling-pane",
-      tabId: "ambiguous-current-sibling-tab",
-      piSessionId: "11111111-1111-4111-8111-111111111111",
-      piSessionFile: "/tmp/ambiguous-current-sibling.jsonl",
+  const caller = { paneId: "lead-pane", tabId: "lead-tab" };
+  process.env.HERDR_PANE_ID = caller.paneId;
+  const direct = managedState("direct-root");
+  const foreign = {
+    ...managedState("foreign-root", undefined, {
+      ...recoveryIdentity("foreign-root"),
+      piSessionId: randomUUID(),
     }),
+    ownerSessionId: randomUUID(),
   };
-  const callerPane = { paneId: "lead-pane", tabId: "lead-tab" };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const directMailbox = agentMailboxPath(WORKSPACE, direct.agentLabel);
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(directMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(directMailbox, direct);
-  registerNativeAgentSession(parent);
-  registerNativeAgentSession(direct);
-  const lifecycle = delegatedLifecycleExecutor(parent, [direct], "/tmp", callerPane);
-  const pi = fakePi({
-    exec: (command, args, options) => {
-      const result = lifecycle.exec(command, args, options);
-      if (command !== "herdr" || !isApiSnapshot(args)) return result;
-      const value = JSON.parse(result.stdout);
-      value.result.snapshot.agents.push(agentFromState(parent));
-      return { ...result, stdout: JSON.stringify(value) };
-    },
-  });
-  registerExtension!(pi.pi as never);
-  await pi.events.get("session_start")![0](undefined, fakeContext());
-  const childMailbox = agentMailboxPath(WORKSPACE, "ambiguous-current-child");
-  try {
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "ambiguous-current-start",
-        {
-          definition: "agent",
-          task: "reject ambiguous root reuse",
-        },
-        undefined,
-        undefined,
-        fakeContext(),
-      );
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    assert.equal(lifecycle.createdTabs(), 1);
-    assert.equal(
-      pi.calls.some((args) => args[0] === "pane" && args[1] === "split"),
-      false,
-    );
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const mailbox of [parentMailbox, directMailbox, childMailbox]) resetAgentMailbox(mailbox);
-    nativeSessions.delete(parent.piSessionId);
-    nativeSessions.delete(direct.piSessionId);
-    realFs.rmSync(join(PI_AGENT_ROOT, "pi-herdsman", "config.json"), {
-      force: true,
+  for (const state of [direct, foreign]) {
+    const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
+    resetAgentMailbox(mailbox);
+    writeAgentState(mailbox, state);
+    registerNativeAgentSession(state);
+    t.after(() => {
+      resetAgentMailbox(mailbox);
+      nativeSessions.delete(state.piSessionId);
     });
   }
-});
-
-test("lead tab placement vetoes ambiguous foreign-herd evidence", async () => {
-  setLeadEnvironment();
-  writePlacementSetting("tab");
-  const parent = {
-    ...managedState("ambiguous-foreign-parent"),
-    paneId: "ambiguous-foreign-parent-pane",
-  };
-  const foreign = {
-    ...managedState("ambiguous-foreign-agent", undefined, {
-      paneId: "ambiguous-foreign-agent-pane",
-      tabId: "ambiguous-foreign-agent-tab",
-      piSessionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
-      piSessionFile: "/tmp/ambiguous-foreign-agent.jsonl",
-    }),
-    ownerSessionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-  };
-  const callerPane = { paneId: "lead-pane", tabId: "lead-tab" };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const foreignMailbox = agentMailboxPath(WORKSPACE, foreign.agentLabel);
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(foreignMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(foreignMailbox, foreign);
-  registerNativeAgentSession(parent);
-  registerNativeAgentSession(foreign);
-  const lifecycle = delegatedLifecycleExecutor(parent, [foreign], "/tmp", callerPane);
+  const lifecycle = delegatedLifecycleExecutor(direct, [foreign], "/tmp", caller);
+  let duplicate: string | undefined;
   const pi = fakePi({
     exec: (command, args, options) => {
       const result = lifecycle.exec(command, args, options);
-      if (command !== "herdr" || !isApiSnapshot(args)) return result;
+      if (!duplicate || command !== "herdr" || !isApiSnapshot(args)) return result;
       const value = JSON.parse(result.stdout);
-      value.result.snapshot.agents.push(agentFromState(foreign));
+      const agents = value.result.snapshot.agents;
+      const match = agents.find((agent: any) => agent.pane_id === duplicate);
+      assert.ok(match);
+      agents.push(match);
       return { ...result, stdout: JSON.stringify(value) };
     },
   });
-  registerExtension!(pi.pi as never);
-  await pi.events.get("session_start")![0](undefined, fakeContext());
-  const childMailbox = agentMailboxPath(WORKSPACE, "ambiguous-foreign-child");
-  try {
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "ambiguous-foreign-start",
-        {
-          definition: "agent",
-          task: "reject foreign ambiguity",
-        },
-        undefined,
-        undefined,
-        fakeContext(),
-      );
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    assert.equal(lifecycle.createdTabs(), 1);
-    assert.equal(
-      pi.calls.some((args) => args[0] === "pane" && args[1] === "split"),
-      false,
-    );
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const mailbox of [parentMailbox, foreignMailbox, childMailbox]) resetAgentMailbox(mailbox);
-    nativeSessions.delete(parent.piSessionId);
-    nativeSessions.delete(foreign.piSessionId);
-    realFs.rmSync(join(PI_AGENT_ROOT, "pi-herdsman", "config.json"), {
-      force: true,
-    });
+  const controller = createAgentController(
+    pi.pi as never,
+    {
+      scope: { kind: "root" },
+      build: HERDSMAN_BUILD,
+      workspaceId: () => WORKSPACE,
+      snapshotDependencies: { runtimeForLabel: () => undefined, readRootOwners: () => [] },
+    } as any,
+  );
+  t.after(() => controller.abortSession());
+  const context = fakeContext() as any;
+  assert.equal(await controller.reusableLeadTab(context), "delegated-tab");
+  for (const state of [direct, foreign]) {
+    duplicate = state.paneId;
+    assert.equal(await controller.reusableLeadTab(context), undefined, state.agentLabel);
   }
 });
 
