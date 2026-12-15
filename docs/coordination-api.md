@@ -6,13 +6,13 @@ Herdsman exposes role-specific, operation-specific Pi tools. The runtime
 enforces eligibility and exact ownership; a tool or target name is not
 authority.
 
-| Interface | Use it for | Contract |
-| --- | --- | --- |
-| Agent | Delegate, resume, inspect and control owned Agents; owner questions and notifications | [Agent tools](reference/agent.md) |
-| Staff | Observe, inspect and message direct reports; Manager project work and Git operations; upward supervisor messages | [Staff tools](reference/staff.md) |
-| Chief | Repository/workspace preparation, Coordinator startup and recovery, hierarchy shutdown | [Chief tools](reference/chief.md) |
-| Peer | Discover and message eligible same-role sessions | [Peer tools](reference/peer.md) |
-| Evidence | Explicit files, result references and authorized reuse | [Evidence](reference/evidence.md) |
+| Interface | Use it for                                                                                                       | Contract                          |
+| --------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| Agent     | Delegate, resume, inspect and control owned Agents; owner questions and notifications                            | [Agent tools](reference/agent.md) |
+| Staff     | Observe, inspect and message direct reports; Manager project work and Git operations; upward supervisor messages | [Staff tools](reference/staff.md) |
+| Chief     | Repository/workspace preparation, Coordinator startup and recovery, hierarchy shutdown                           | [Chief tools](reference/chief.md) |
+| Peer      | Discover and message eligible same-role sessions                                                                 | [Peer tools](reference/peer.md)   |
+| Evidence  | Explicit files, result references and authorized reuse                                                           | [Evidence](reference/evidence.md) |
 
 ## Code-mode tool access
 

@@ -22,23 +22,23 @@ npm run smoke -- chief-manager --simulated
 npm run smoke -- manager-recovery
 ```
 
-| Scenario | Meaningful evidence |
-| --- | --- |
-| `core` | Nested delegation, candidate extension propagation and result delivery. |
-| `continuation` | Exact persisted Pi-session continuation across Agent generations. |
-| `chief-tree` | Chief activation and native session-tree restoration of Lead tools. |
-| `chief-manager --simulated` | Chief workspace/project preparation, Coordinator startup, exact Manager recovery, hierarchy shutdown and preserved work. |
-| `supervisor-agent --simulated` | Chief-owned Agent delegation, result delivery and role exit. |
-| `manager-bootstrap` | Live-only confirmed Git initialization and first assignment from a non-Git primary workspace. |
-| `manager-recovery` | Live-only delegation, review, stop/resume, turnover and pending messages, verified retirement and refusal to resume retired work. |
-| `manager-handoff --simulated` | Durable pending project message across Manager absence and role reentry. |
-| `manager-merge --simulated` | Actual Git integration, divergence handling and exact source-worktree/assignment retirement. Not an every-PR gate. |
-| `agent-crash-recovery --simulated` | Isolated Herdr restart, exact owner reopen, recovery receipt and new-generation continuation. |
-| `terminal-failure` | Assigned-Lead controlled terminal failure with partial output, preserved assignment and actionable report. |
-| `agent-terminal-failure --simulated` | Managed-Agent terminal failure reaches its exact owner without accepting partial text as success. |
-| `deep-chain --simulated` | Four nested Agent levels, depth policy, direct owner questions, results and rendered visibility. |
-| `role-switching --simulated` | Native role transitions, separate from interactive menu rendering. |
-| `active-stop --simulated` | Exact owned Agent stop and continuation evidence. |
+| Scenario                             | Meaningful evidence                                                                                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `core`                               | Nested delegation, candidate extension propagation and result delivery.                                                           |
+| `continuation`                       | Exact persisted Pi-session continuation across Agent generations.                                                                 |
+| `chief-tree`                         | Chief activation and native session-tree restoration of Lead tools.                                                               |
+| `chief-manager --simulated`          | Chief workspace/project preparation, Coordinator startup, exact Manager recovery, hierarchy shutdown and preserved work.          |
+| `supervisor-agent --simulated`       | Chief-owned Agent delegation, result delivery and role exit.                                                                      |
+| `manager-bootstrap`                  | Live-only confirmed Git initialization and first assignment from a non-Git primary workspace.                                     |
+| `manager-recovery`                   | Live-only delegation, review, stop/resume, turnover and pending messages, verified retirement and refusal to resume retired work. |
+| `manager-handoff --simulated`        | Durable pending project message across Manager absence and role reentry.                                                          |
+| `manager-merge --simulated`          | Actual Git integration, divergence handling and exact source-worktree/assignment retirement. Not an every-PR gate.                |
+| `agent-crash-recovery --simulated`   | Isolated Herdr restart, exact owner reopen, recovery receipt and new-generation continuation.                                     |
+| `terminal-failure`                   | Assigned-Lead controlled terminal failure with partial output, preserved assignment and actionable report.                        |
+| `agent-terminal-failure --simulated` | Managed-Agent terminal failure reaches its exact owner without accepting partial text as success.                                 |
+| `deep-chain --simulated`             | Four nested Agent levels, depth policy, direct owner questions, results and rendered visibility.                                  |
+| `role-switching --simulated`         | Native role transitions, separate from interactive menu rendering.                                                                |
+| `active-stop --simulated`            | Exact owned Agent stop and continuation evidence.                                                                                 |
 
 The default `npm run smoke` uses the real configured model for `core`; it is
 not an automatic part of `npm run validate`. Configure live inference once:
@@ -135,15 +135,15 @@ Run only checks affected by the change and not adequately covered by a
 scripted scenario or focused test. Use disposable profiles, sessions and
 checkouts. Record actual outcomes; this is not a permanent NOT RUN matrix.
 
-| Area | Check when affected |
-| --- | --- |
-| Menus and navigation | Compare visible controls with [Commands](../reference/commands.md); test cancellation, defaults, help, narrow widths and exact pane focus. |
+| Area                     | Check when affected                                                                                                                                                                                |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Menus and navigation     | Compare visible controls with [Commands](../reference/commands.md); test cancellation, defaults, help, narrow widths and exact pane focus.                                                         |
 | Definitions and settings | Inspect effective sources and edits in the correct scope. Verify trust, unchanged unrelated fields, removal of only the selected override, and effects on fresh versus continued/running sessions. |
-| Session identity | Fork, clone, restore and navigate disposable assigned Leads; verify no copied authority, preserved exact source identity, and correct unavailable/retired recovery. |
-| Tool policy | Check a disposable forbidden MCP tool in provider and active tool sets; verify actual dispatch denial. |
-| Model behavior | Exercise the actual instruction or capability being changed, including questions, dependent work and independent continuation. |
-| Supervision and recovery | Exercise an uncovered role/lease collision, exact restore, peer/supervisor boundary, retained-pane failure or distinct socket scope if that is the changed behavior. |
-| UI presentation | Verify real widget layout, selected rows, navigation, refresh and visible status at representative terminal widths. |
+| Session identity         | Fork, clone, restore and navigate disposable assigned Leads; verify no copied authority, preserved exact source identity, and correct unavailable/retired recovery.                                |
+| Tool policy              | Check a disposable forbidden MCP tool in provider and active tool sets; verify actual dispatch denial.                                                                                             |
+| Model behavior           | Exercise the actual instruction or capability being changed, including questions, dependent work and independent continuation.                                                                     |
+| Supervision and recovery | Exercise an uncovered role/lease collision, exact restore, peer/supervisor boundary, retained-pane failure or distinct socket scope if that is the changed behavior.                               |
+| UI presentation          | Verify real widget layout, selected rows, navigation, refresh and visible status at representative terminal widths.                                                                                |
 
 For a targeted tool-policy check, use
 `scripts/tool-policy-diagnostic.mjs --provider-tools-check` or

@@ -90,7 +90,6 @@ show how to use it, without executing the suggested actions:
 Use `/herdsman` to discover controls for your work. For command details, see
 [Commands](reference/commands.md).
 
-
 ## Companion extensions
 
 [pi-file](https://github.com/boadij/pi-file) turns pasted requirements and logs

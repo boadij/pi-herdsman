@@ -168,4 +168,3 @@ per-owner locks; shutdown holds those locks through cleanup of the selected
 Agent trees. Chief cannot start or continue its own Agents during `staff` or
 `all` shutdown, including while its graceful exit is pending. Excluded
 admissions return busy rather than being queued.
-

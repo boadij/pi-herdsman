@@ -53,20 +53,20 @@ edits and deletion may not remove already published copies.
 
 Paths are relative to `extension/` unless stated otherwise.
 
-| Area | Entry points |
-| --- | --- |
-| Extension and role selection | `index.ts`, `lead-runtime.ts` |
-| Agent execution and recovery | `agent-controller.ts`, `managed-agent-runtime.ts` |
+| Area                             | Entry points                                                                                                           |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Extension and role selection     | `index.ts`, `lead-runtime.ts`                                                                                          |
+| Agent execution and recovery     | `agent-controller.ts`, `managed-agent-runtime.ts`                                                                      |
 | Coordinator startup and recovery | `chief-project.ts`, `coordinator-session.ts`, `coordinator-startup.ts`, `coordinator-target.ts`, `manager-recovery.ts` |
-| Project discovery and work | `project-discovery.ts`, `workspace-lifecycle.ts`, `lead/project.ts`, `lead/shutdown.ts` |
-| Authority and assignment state | `supervision.ts`, `lock.ts` |
-| Definitions and config | `agent-definitions.ts`, `definition-identity.ts`, `config.ts`, `agents/`, `coordinators/` |
-| Herdr and Git | `herdr.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts` |
-| Durable handoff and evidence | `mailbox.ts`, `storage.ts`, `core.ts` |
-| Communication | `lead/coordination.ts`, `peer-transport.ts`, `peer-correspondence.ts`, `../bin/peer-bridge.ts` |
-| Presentation and commands | `presentation.ts`, `lead/commands.ts` |
-| Runtime compatibility | `compatibility.ts`, `upgrade-notice.ts`, `errors.ts` |
-| Tests | `*.test.ts`, `lead/*.test.ts`, `support.ts`, `../bin/*.test.ts`, `../scripts/*.test.mjs` |
+| Project discovery and work       | `project-discovery.ts`, `workspace-lifecycle.ts`, `lead/project.ts`, `lead/shutdown.ts`                                |
+| Authority and assignment state   | `supervision.ts`, `lock.ts`                                                                                            |
+| Definitions and config           | `agent-definitions.ts`, `definition-identity.ts`, `config.ts`, `agents/`, `coordinators/`                              |
+| Herdr and Git                    | `herdr.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts`                       |
+| Durable handoff and evidence     | `mailbox.ts`, `storage.ts`, `core.ts`                                                                                  |
+| Communication                    | `lead/coordination.ts`, `peer-transport.ts`, `peer-correspondence.ts`, `../bin/peer-bridge.ts`                         |
+| Presentation and commands        | `presentation.ts`, `lead/commands.ts`                                                                                  |
+| Runtime compatibility            | `compatibility.ts`, `upgrade-notice.ts`, `errors.ts`                                                                   |
+| Tests                            | `*.test.ts`, `lead/*.test.ts`, `support.ts`, `../bin/*.test.ts`, `../scripts/*.test.mjs`                               |
 
 Update affected map entries when responsibilities or paths change.
 

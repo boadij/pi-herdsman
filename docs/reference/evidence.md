@@ -34,12 +34,12 @@ The coordination request uses `files`:
 }
 ```
 
-| Situation | What to use |
-| --- | --- |
-| Review against a plan | Delegate with `files` |
-| Establish continuing project requirements | Manager's `delegate_work.files` |
-| Add continuing requirements | Eligible operation with `retain: true` |
-| Share a completed result | Pass the exact result reference through `files` |
+| Situation                                 | What to use                                     |
+| ----------------------------------------- | ----------------------------------------------- |
+| Review against a plan                     | Delegate with `files`                           |
+| Establish continuing project requirements | Manager's `delegate_work.files`                 |
+| Add continuing requirements               | Eligible operation with `retain: true`          |
+| Share a completed result                  | Pass the exact result reference through `files` |
 
 For example, attach `result:implementation#1` rather than guessing its backing
 path or mentioning it only in prose. Project reports are summary text, not

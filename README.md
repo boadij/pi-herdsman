@@ -16,7 +16,7 @@ terminal sessions, and Herdsman coordinates the work.
 
 [![Live demo: Manager, Lead and Agent orchestration](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
-*Live demonstration of a Manager → Lead → Agent workflow.*
+_Live demonstration of a Manager → Lead → Agent workflow._
 
 ## Get started
 
@@ -102,13 +102,13 @@ boundaries.
 
 ## Explore
 
-| I want to… | Read |
-| --- | --- |
-| Find a command or setting | [Commands](docs/reference/commands.md) · [Configuration](docs/reference/configuration.md) |
-| Share evidence and results | [Evidence](docs/reference/evidence.md) |
-| Connect sessions or machines | [Peer communication](docs/reference/peer.md) |
-| Integrate with Herdsman | [Coordination API](docs/coordination-api.md) |
-| Diagnose a problem | [Recovery](docs/guides/recovery.md) |
+| I want to…                   | Read                                                                                      |
+| ---------------------------- | ----------------------------------------------------------------------------------------- |
+| Find a command or setting    | [Commands](docs/reference/commands.md) · [Configuration](docs/reference/configuration.md) |
+| Share evidence and results   | [Evidence](docs/reference/evidence.md)                                                    |
+| Connect sessions or machines | [Peer communication](docs/reference/peer.md)                                              |
+| Integrate with Herdsman      | [Coordination API](docs/coordination-api.md)                                              |
+| Diagnose a problem           | [Recovery](docs/guides/recovery.md)                                                       |
 
 [Complete documentation](docs/README.md)
 

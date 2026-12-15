@@ -18,12 +18,12 @@ flowchart TD
     L2 -->|owns| A3[Agent]
 ```
 
-| Role | Responsibility |
-| --- | --- |
-| Agent | Execute one bounded assignment for its direct owner. |
-| Lead | Work directly or delegate and integrate Agent results. |
-| Manager | Coordinate independent, branch-scoped project assignments. |
-| Chief | Supervise Managers and eligible ordinary Leads in one Herdr runtime. |
+| Role    | Responsibility                                                       |
+| ------- | -------------------------------------------------------------------- |
+| Agent   | Execute one bounded assignment for its direct owner.                 |
+| Lead    | Work directly or delegate and integrate Agent results.               |
+| Manager | Coordinate independent, branch-scoped project assignments.           |
+| Chief   | Supervise Managers and eligible ordinary Leads in one Herdr runtime. |
 
 Chief and Manager are optional. A Lead and its recursively owned Agents form
 a **herd**. Reviews within that herd inform the Lead, not human or supervisor
@@ -71,12 +71,12 @@ dependent tasks remain ordered. No Agent can grant itself additional authority.
 
 ## Agent identity
 
-| Identity | Meaning |
-| --- | --- |
-| Agent definition | Configuration: model, tools, instructions, skills and extensions. |
-| Logical label | Stable name across sequential generations; exact live control target for the current generation only. |
-| Pi session | Durable conversation and continuation identity. |
-| Herdr identifiers | Physical execution, placement and cleanup evidence. |
+| Identity          | Meaning                                                                                               |
+| ----------------- | ----------------------------------------------------------------------------------------------------- |
+| Agent definition  | Configuration: model, tools, instructions, skills and extensions.                                     |
+| Logical label     | Stable name across sequential generations; exact live control target for the current generation only. |
+| Pi session        | Durable conversation and continuation identity.                                                       |
+| Herdr identifiers | Physical execution, placement and cleanup evidence.                                                   |
 
 Use the live `agent` value for currently available controls. Labels start
 with a lowercase letter, contain lowercase letters, digits, underscores or
@@ -124,12 +124,12 @@ staff discovery and recovery remain scoped to the current runtime/profile.
 
 ## Work assignments use a branch-scoped handle
 
-| Identity | What it identifies |
-| --- | --- |
+| Identity                       | What it identifies                  |
+| ------------------------------ | ----------------------------------- |
 | Repository and original branch | Manager's durable assignment handle |
-| Exact Pi session | Assigned Lead |
-| Verified linked checkout | Physical execution location |
-| Currently checked-out branch | Mutable Git state |
+| Exact Pi session               | Assigned Lead                       |
+| Verified linked checkout       | Physical execution location         |
+| Currently checked-out branch   | Mutable Git state                   |
 
 A Lead can switch branches without changing its assignment handle. Assignments
 survive Manager turnover, stopping Leads and closing workspaces. Lead
@@ -140,12 +140,12 @@ of physical absence. See [Assignment retirement](../reference/staff.md#assignmen
 
 ## Direct edges only
 
-| Direction | Interface | Boundary |
-| --- | --- | --- |
-| Down | Staff tools | Supervisor to verified direct report; project actions require assignment authority. |
-| Up | `message_manager`, `message_chief` | Coordinator to verified direct supervisor. |
-| Sideways | `message_peer` | Eligible Lead peers or Manager peers. |
-| Ownership | Agent controls, `notify_owner`, `await_owner`, `reply_agent` | Owner and directly owned Agent. |
+| Direction | Interface                                                    | Boundary                                                                            |
+| --------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Down      | Staff tools                                                  | Supervisor to verified direct report; project actions require assignment authority. |
+| Up        | `message_manager`, `message_chief`                           | Coordinator to verified direct supervisor.                                          |
+| Sideways  | `message_peer`                                               | Eligible Lead peers or Manager peers.                                               |
+| Ownership | Agent controls, `notify_owner`, `await_owner`, `reply_agent` | Owner and directly owned Agent.                                                     |
 
 Messages do not grant access or implicitly forward questions through the
 hierarchy. A question or shared file does not suspend unrelated work. Assigned
@@ -172,12 +172,12 @@ See [Commands](../reference/commands.md#herdsman-stats).
 
 ## System responsibilities
 
-| System | Owns |
-| --- | --- |
-| Pi | Conversations, turns, model interaction and session continuity |
+| System   | Owns                                                                |
+| -------- | ------------------------------------------------------------------- |
+| Pi       | Conversations, turns, model interaction and session continuity      |
 | Herdsman | Assignment ownership, coordination, authority and durable lifecycle |
-| Herdr | Processes, panes, tabs, workspaces and worktree topology |
-| Git | Branches, commits and repository state |
+| Herdr    | Processes, panes, tabs, workspaces and worktree topology            |
+| Git      | Branches, commits and repository state                              |
 
 Durable intent and ownership survive runtime change. Physical observations are
 revalidated; missing or conflicting evidence fails closed.
