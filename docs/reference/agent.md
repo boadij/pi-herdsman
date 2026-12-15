@@ -621,6 +621,10 @@ operation. While Pi is executing a model or tool operation, steering may remain
 queued until that operation reaches a safe boundary. Steering cannot stop a
 wedged tool.
 
+Steering is at-least-once at the Agent boundary: an Agent may apply a steer
+before its acknowledgement is recorded; retry can apply it again. Acceptance
+does not mean the current operation has observed the instruction.
+
 ## `interrupt_agent`
 
 ```json

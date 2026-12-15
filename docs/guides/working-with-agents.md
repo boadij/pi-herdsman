@@ -78,7 +78,16 @@ Include the implementation Agent's result as evidence.
 The Lead evaluates findings and requests corrections only when justified.
 Forward relevant files and exact result references instead of redoing completed
 work or assuming other sessions share the same history.
-See [Handoffs and files](handoffs.md).
+See [Share evidence](../reference/evidence.md#share-evidence).
+
+## Continue previous work
+
+A managed Agent generation handles one assignment. When its saved conversation
+is relevant, ask the owner to resume that exact eligible session using its
+result reference, session ID or path. Continuation creates a new generation
+with the saved context; it does not restart unfinished work automatically.
+Start a fresh Agent when the task is independent or context is no longer
+suitable. Fresh delegation needs explicit evidence, not assumed inheritance.
 
 ## Inspect, steer or recover work
 
@@ -88,4 +97,4 @@ to inspect sessions. A blocked Agent may need an answer from its owner.
 When the outcome is uncertain, consult [Recovery](recovery.md) before retrying.
 
 The precise Agent operations and authorization rules are in
-[Agent tools](../reference/agent.md) and [Lifecycle](../concepts/lifecycle.md).
+[Agent tools](../reference/agent.md) and [Agent states](../reference/agent-states.md).
