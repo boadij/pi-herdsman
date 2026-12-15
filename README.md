@@ -7,17 +7,20 @@
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue)](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml)
 [![License](https://img.shields.io/npm/l/pi-herdsman)](LICENSE)
 
-**The orchestration layer between [Pi](https://github.com/earendil-works/pi) and [herdr](https://github.com/herdrdev/herdr).**
+**One conversation. Many Agents.**
 
-Pi Herdsman lets your AI coding assistant delegate work to background Agents
-while your conversation stays interactive, or coordinate larger projects across
-independent, branch-based Leads. Pi handles model conversations, herdr manages
-terminal sessions and workspaces, and Herdsman coordinates delegation,
-ownership, and supervision.
+Delegate work to background coding Agents while you keep working. When a project
+grows, coordinate independent Leads across Git worktrees. [Pi](https://github.com/earendil-works/pi)
+handles the model conversation, [Herdr](https://github.com/herdrdev/herdr) handles
+terminal sessions, and Herdsman coordinates the work.
 
-## Quick start
+[![Live demo: Manager, Lead and Agent orchestration](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
-**Linux/macOS:**
+*Live demonstration of a Manager → Lead → Agent workflow.*
+
+## Get started
+
+**Linux/macOS** (Node.js 22.19+ and npm):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/boadij/pi-herdsman/main/install.sh | sh
@@ -29,59 +32,49 @@ curl -fsSL https://raw.githubusercontent.com/boadij/pi-herdsman/main/install.sh 
 irm https://raw.githubusercontent.com/boadij/pi-herdsman/main/install.ps1 | iex
 ```
 
-**Already using Pi and herdr?**
+**Already using Pi and Herdr?**
 
 ```sh
 pi install npm:pi-herdsman
 herdr integration install pi
 ```
 
-Start `herdr` in your project directory, then run `pi` in its pane. Try:
+Start `herdr` in your project directory, then run `pi` in its pane. Use
+`/login` if Pi needs model authentication. Try:
 
 ```text
 Use scout to identify this repository's main entry points.
 Explain how the application starts.
 ```
 
-The Agent works asynchronously and returns its result to your Pi conversation.
-Use `/herdsman` to discover controls. See [Getting started](docs/getting-started.md)
-for prerequisites and model login, [Recovery](docs/guides/recovery.md) for
-troubleshooting, or [Container deployment](docs/guides/container-deployment.md) for Docker Compose.
+Keep working while the Agent investigates. Its result returns to your Pi
+conversation. Use `/herdsman` to discover controls.
 
-## Recommended Pi extensions
+[Installation and first use](docs/getting-started.md) ·
+[Docker deployment](docs/guides/container-deployment.md)
 
-These companion extensions complement Pi Herdsman's orchestration capabilities:
+## Work at your own scale
 
-- [**pi-file**](https://github.com/boadij/pi-file) - Turn pasted requirements, logs and other text into Markdown files and embedded Pi context that can be shared with agents.
-- [**pi-bots**](https://github.com/boadij/pi-bots) - Turn Pi sessions into addressable bots. Send tasks to your Leads or Managers directly from GitHub issues, pull requests and discussions.
-
-Both extensions are preinstalled in fresh Pi Herdsman Docker environments and can also be installed independently in any compatible Pi environment.
-
-## What Pi Herdsman gives you
-
-- **Background Agents.** Delegate bounded work without blocking your conversation.
-- **Parallel and nested delegation.** Run independent work concurrently; permitted Agents can delegate their own subtasks.
-- **Project orchestration.** A Manager coordinates durable, branch-based work across independent Leads.
-- **Explicit authority.** Chief, Manager, Lead, and Agent responsibilities have distinct supervision and ownership boundaries.
-- **Peer communication.** Eligible sessions can exchange messages locally and, where supported, across connected machines.
-- **Usage visibility.** Inspect Pi-native token and cost records for owned Agents and, for an active Manager, assigned Leads.
-- **Your tools, your workflow.** Bring your own Agent definitions, Coordinator profiles, models, tools, skills, extensions, and development process.
-
-## From one Agent to a project
-
-A normal Pi session is a **Lead**. It can own Agents, including permitted
-nested Agents:
+### Delegate without waiting
 
 ```text
-You ↔ Lead
-      ├─ Agent
-      │  └─ Agent
-      └─ Agent
+Have scout trace the parser and researcher check the upstream API.
+Run them in parallel if their work is independent.
 ```
 
-For independent project work, an eligible Lead can enter **Manager** mode.
-The Manager assigns branch-based objectives to Leads, which direct their own
-Agent trees:
+A normal Pi session (a Lead) can work directly, delegate bounded tasks, or
+coordinate permitted nested Agents. [Work with Agents](docs/guides/working-with-agents.md).
+
+### Coordinate a project
+
+```text
+Implement the API on feat/api-change.
+Update the documentation on feat/docs.
+Run both independently where possible.
+```
+
+Use `/manager` in an eligible Lead to coordinate independent work across Git
+worktrees, with a Lead responsible for each assignment.
 
 ```text
 You ↔ Manager
@@ -89,74 +82,41 @@ You ↔ Manager
       └─ Lead → Agents
 ```
 
-An optional **Chief** supervises Managers and eligible ordinary Leads without
-an active project Manager. These roles define authority, not a mandatory task
-sequence. Project assignments remain durable across Manager turnover.
+[Coordinate project work](docs/guides/project-orchestration.md).
 
-Start with [Working with Agents](docs/guides/working-with-agents.md) for ordinary Pi work.
-Use [Project orchestration](docs/guides/project-orchestration.md) for branch-based work or
-[Chief supervision](docs/guides/chief-supervision.md) for multiple projects.
-[Coordination](docs/concepts/coordination.md) explains the authority boundaries.
+### Supervise multiple projects
 
-## Emergent agentic workflows
+An optional Chief supervises Managers and eligible ordinary Leads in the current
+Herdr runtime. [Chief supervision](docs/guides/chief-supervision.md).
 
-**Define the boundaries, not the workflow.**
+## Define the boundaries, not the workflow
 
-Fixed agent pipelines prescribe the next handoff. Pi Herdsman instead lets models
-decide how to split work, delegate to permitted Agents or Leads, and sequence or
-parallelize tasks as results arrive. The execution path emerges at runtime,
-while Herdsman enforces delegation permissions, ownership, project assignments,
-and supervision.
+No prescribed agent pipeline or mandatory handoff sequence. Choose models,
+tools, skills, extensions and specialized Agents. Let them determine how to
+approach the work while Herdsman enforces ownership, delegation and supervision
+boundaries.
 
-Specialize Agents by responsibility and compose their execution capabilities
-through models, instructions, tools, and Pi extensions. Reuse shared expertise
-as preloaded instructions or on-demand skills. Herdsman coordinates bounded
-work without owning domain-specific behavior. Bring your own definitions or
-workflows; see [Agent definitions](docs/guides/agent-definitions.md) and
-[Coordination](docs/concepts/coordination.md#emergent-workflows-explicit-boundaries).
+[Customize Agents](docs/guides/agent-definitions.md) ·
+[Customize Coordinators](docs/guides/customizing-coordinators.md) ·
+[Understand coordination](docs/concepts/coordination.md)
 
-## Demo
+## Explore
 
-_Advanced orchestration: a live Manager → Lead → Agent workflow._
+| I want to… | Read |
+| --- | --- |
+| Find a command or setting | [Commands](docs/reference/commands.md) · [Configuration](docs/reference/configuration.md) |
+| Share evidence and results | [Evidence](docs/reference/evidence.md) |
+| Connect sessions or machines | [Peer communication](docs/reference/peer.md) |
+| Integrate with Herdsman | [Coordination API](docs/coordination-api.md) |
+| Diagnose a problem | [Recovery](docs/guides/recovery.md) |
 
-[![Live demo](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
+[Complete documentation](docs/README.md)
 
-## Project status & roadmap
+Pi Herdsman is pre-1.0; releases may introduce breaking changes.
+See the [changelog](CHANGELOG.md) for migration guidance and
+[open issues](https://github.com/boadij/pi-herdsman/issues) for the roadmap.
 
-Pi Herdsman is pre-1.0. All capabilities above are available today.
-
-**Current federation limitations:** Independent discovery and initiation require
-an SSH route from the initiating machine; an existing correspondence allows
-replies without reverse SSH. Different Herdsman builds cannot yet exchange
-ordinary messages. See [Peer communication](docs/reference/peer.md).
-
-See [open issues](https://github.com/boadij/pi-herdsman/issues) for the roadmap.
-
-**Early-stage project:** Pre-1.0 releases may introduce breaking changes.
-See the [changelog](CHANGELOG.md) for release and migration guidance.
-
-## Choose your next step
-
-Browse the [documentation index](docs/README.md), or jump to:
-
-- **Start:** [Getting started](docs/getting-started.md)
-- **Work with Agents:** [Working with Agents](docs/guides/working-with-agents.md)
-- **Orchestrate:** [Project orchestration](docs/guides/project-orchestration.md) and [Chief supervision](docs/guides/chief-supervision.md)
-- **Customize:** [Agent definitions](docs/guides/agent-definitions.md)
-- **Integrate:** [Coordination API](docs/coordination-api.md) and [Peer communication](docs/reference/peer.md)
-- **Contribute:** [Contributing](CONTRIBUTING.md)
-
-## Community
-
-Questions, workflows, examples, and ideas are welcome in
-[GitHub Discussions](https://github.com/boadij/pi-herdsman/discussions).
-
-For reproducible bugs and concrete actionable work, use
-[GitHub Issues](https://github.com/boadij/pi-herdsman/issues).
-
-Thanks to everyone who improves Pi Herdsman through code, reports, and
-investigations. See [Community contributors](CONTRIBUTORS.md) for acknowledgments.
-
-## License
-
-[Apache License 2.0](LICENSE)
+[Discussions](https://github.com/boadij/pi-herdsman/discussions) ·
+[Contributing](https://github.com/boadij/pi-herdsman/blob/main/CONTRIBUTING.md) ·
+[Community contributors](https://github.com/boadij/pi-herdsman/blob/main/CONTRIBUTORS.md) ·
+[Apache 2.0](LICENSE)
