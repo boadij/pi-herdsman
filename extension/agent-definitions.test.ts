@@ -1647,6 +1647,10 @@ test("composes all definition layers with provenance and whole-array replacement
   const bundled = withPiAgentDir(global, () => discoverAgent("reviewer"));
   const projectPath = join(projectAgentDir, "reviewer.md");
   const globalPath = join(globalAgents, "reviewer.md");
+  writeFileSync(globalPath, "---\nname: reviewer\nthinking: high\nbodyMode: replace\n---\n");
+  const metadataOnly = withPiAgentDir(global, () => discoverAgent("reviewer"));
+  assert.equal(metadataOnly.body, bundled.body);
+
   writeFileSync(
     projectPath,
     '---\nname: reviewer\nmodel: project/model\nenabled: true\ntools: ["read", "grep"]\npermission: { project: allow }\nbodyMode: append\n---\nProject policy',
