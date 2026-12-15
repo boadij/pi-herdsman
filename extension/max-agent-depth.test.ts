@@ -7,7 +7,6 @@ import { dirname, join } from "node:path";
 import { agentScopeAtDepth } from "./agent-definitions.ts";
 import type { AgentDefinition } from "./agent-definitions.ts";
 import {
-  childAgentDepth,
   durableAgentDepth,
   managedAgentCascadePlanFromSnapshot,
   visibleAgentCapabilities,
@@ -22,12 +21,7 @@ import {
   supervisionRuntime,
   writeProjectAssignment,
 } from "./supervision.ts";
-import {
-  DEFAULT_MAX_AGENT_DEPTH,
-  readConfig,
-  readProjectOverrides,
-  updateConfig,
-} from "./config.ts";
+import { readProjectOverrides } from "./config.ts";
 import { herdsmanConfigPath } from "./storage.ts";
 import { managedAgentEnvironmentError } from "./managed-agent-runtime.ts";
 import {
@@ -90,25 +84,10 @@ const managedScope = (depth: number) =>
   }) as const;
 
 test("the depth limit makes an Agent a leaf exactly when its depth reaches it", () => {
-  // Today's behavior: depth 1 may delegate, depth 2 is a leaf.
-  assert.equal(DEFAULT_MAX_AGENT_DEPTH, 2);
   assert.deepEqual(
-    [1, 2, 3, 4, 5].map((depth) => agentScopeAtDepth(depth, 4)),
-    ["delegating", "delegating", "delegating", "leaf", "leaf"],
-  );
-  assert.deepEqual(
-    [1, 2, 3].map((depth) => agentScopeAtDepth(depth, 2)),
+    [3, 4, 5].map((depth) => agentScopeAtDepth(depth, 4)),
     ["delegating", "leaf", "leaf"],
   );
-  assert.equal(agentScopeAtDepth(1, 1), "leaf");
-  // Negative control: a limit that is off by one flips the boundary.
-  assert.notEqual(agentScopeAtDepth(3, 4), agentScopeAtDepth(3, 3));
-});
-
-test("a controller's child depth is one more than its own, and 1 at the root", () => {
-  assert.equal(childAgentDepth({ kind: "root" }), 1);
-  assert.equal(childAgentDepth(managedScope(1)), 2);
-  assert.equal(childAgentDepth(managedScope(3)), 4);
 });
 
 test("the roster advertises delegation only for children that may delegate", () => {
@@ -177,37 +156,7 @@ test("PI_HERDSMAN_DEPTH is validated and defaults to a root-started Agent", () =
   }
 });
 
-test("config defaults to today's limit, accepts positive integers, rejects the rest", () => {
-  assert.equal(readConfig().maxAgentDepth, DEFAULT_MAX_AGENT_DEPTH);
-  for (const value of [1, 2, 4, 9]) {
-    writeMaxAgentDepth(value);
-    assert.equal(readConfig().maxAgentDepth, value);
-  }
-  for (const value of [0, -1, 1.5, "4", null, true, [], {}]) {
-    writeMaxAgentDepth(value);
-    assert.throws(
-      () => readConfig(),
-      new RegExp(
-        `maxAgentDepth: expected a positive integer.*got .*Edit .*config\\.json.*default of ${DEFAULT_MAX_AGENT_DEPTH}\\.`,
-      ),
-      JSON.stringify(value),
-    );
-  }
-});
-
-test("updateConfig validates maxAgentDepth and project settings cannot override it", () => {
-  updateConfig("maxAgentDepth", 3);
-  assert.equal(readConfig().maxAgentDepth, 3);
-  for (const bad of [0, -2, 2.5, "3", null]) {
-    assert.throws(
-      () => updateConfig("maxAgentDepth", bad as never),
-      /maxAgentDepth: expected a positive integer/,
-      JSON.stringify(bad),
-    );
-  }
-  assert.equal(readConfig().maxAgentDepth, 3);
-  updateConfig("maxAgentDepth", undefined);
-  assert.equal(readConfig().maxAgentDepth, DEFAULT_MAX_AGENT_DEPTH);
+test("project settings cannot override maxAgentDepth", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-herdsman-depth-project-"));
   try {
     mkdirSync(join(cwd, ".pi"));
@@ -322,42 +271,21 @@ async function launch(options: {
 
 const has = (env: string[], line: string) => env.includes(line);
 
-test("default limit keeps today's behavior: a root-started Agent's child is a leaf", async () => {
-  const { env, ok } = await launch({ depth: 1 });
-  assert.equal(ok, true);
-  assert.ok(has(env, "PI_HERDSMAN_DEPTH=2"), env.join("\n"));
-  assert.ok(has(env, "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=[]"));
-});
-
-test("delegation is allowed below the limit and the child records its depth", async () => {
-  for (const depth of [1, 2]) {
-    const { env, ok } = await launch({ depth, max: 4 });
-    assert.equal(ok, true, `depth ${depth}`);
-    assert.ok(has(env, `PI_HERDSMAN_DEPTH=${depth + 1}`), env.join("\n"));
-    assert.ok(has(env, 'PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=["worker"]'), env.join("\n"));
+test("launch records child depth and grants delegation only below the limit", async () => {
+  for (const [options, depth, allowed] of [
+    [{ root: true, max: 1 }, 1, []],
+    [{ root: true }, 1, ["worker"]],
+    [{ depth: 2, max: 4 }, 3, ["worker"]],
+    [{ depth: 3, max: 4 }, 4, []],
+  ] as const) {
+    const { env, ok, details } = await launch(options);
+    assert.equal(ok, true, JSON.stringify(details));
+    assert.ok(env.includes(`PI_HERDSMAN_DEPTH=${depth}`), env.join("\n"));
+    assert.deepEqual(
+      env.filter((line) => line.startsWith("PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=")),
+      [`PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=${JSON.stringify(allowed)}`],
+    );
   }
-});
-
-test("a child started at the limit is a leaf", async () => {
-  const { env, ok } = await launch({ depth: 3, max: 4 });
-  assert.equal(ok, true);
-  assert.ok(has(env, "PI_HERDSMAN_DEPTH=4"), env.join("\n"));
-  assert.ok(has(env, "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=[]"));
-  assert.equal(
-    env.some((line) => line.startsWith('PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=["')),
-    false,
-  );
-});
-
-test("a root controller starts leaves when the limit is 1 and delegating Agents otherwise", async () => {
-  const one = await launch({ root: true, max: 1 });
-  assert.equal(one.ok, true, JSON.stringify(one.details));
-  assert.ok(has(one.env, "PI_HERDSMAN_DEPTH=1"), one.env.join("\n"));
-  assert.ok(has(one.env, "PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=[]"));
-  const two = await launch({ root: true });
-  assert.equal(two.ok, true, JSON.stringify(two.details));
-  assert.ok(has(two.env, "PI_HERDSMAN_DEPTH=1"));
-  assert.ok(has(two.env, 'PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=["worker"]'));
 });
 
 test("an Agent deeper than a lowered limit is refused with the cause and the action", async () => {

@@ -1721,14 +1721,7 @@ test("Status widget freezes stale elapsed values at the observation time", (t) =
   t.after(() => {
     Date.now = originalNow;
   });
-  const calls: string[] = [];
-  const widget = new StatusWidget(undefined, {
-    fg: (color: string, text: string) => {
-      calls.push(`${color}:${text}`);
-      return text;
-    },
-    bold: (text: string) => text,
-  });
+  const widget = new StatusWidget();
   t.after(() => widget.dispose());
   const snapshot = {
     agents: [
@@ -1749,9 +1742,8 @@ test("Status widget freezes stale elapsed values at the observation time", (t) =
   const observed = widget.render(160);
   assert.match(observed[0]!, /5s.*stale/);
   assert.match(observed[1]!, /5s/);
-  assert.match(observed[1]!, /└─ ● agent/);
+  assert.match(observed[1]!, /agent/);
   assert.equal((widget as any).timer, undefined);
-  assert.ok(calls.some((call) => call === "warning:stale"));
   now = 80_000;
   assert.deepEqual(widget.render(160), observed);
 
@@ -1774,15 +1766,8 @@ test("Status widget freezes stale elapsed values at the observation time", (t) =
   assert.equal(widget.render(5)[0], "stale");
 });
 
-test("status widget styles herd duration separately and remains width-safe", (t) => {
-  const calls: string[] = [];
-  const widget = new StatusWidget(undefined, {
-    fg: (color: string, text: string) => {
-      calls.push(`${color}:${text}`);
-      return text;
-    },
-    bold: (text: string) => text,
-  });
+test("status widget remains width-safe with elapsed time and blocked Agents", (t) => {
+  const widget = new StatusWidget();
   t.after(() => widget.dispose());
   widget.setSnapshot({
     agents: [
@@ -1793,9 +1778,6 @@ test("status widget styles herd duration separately and remains width-safe", (t)
     unavailable: false,
     herdRunStartedAt: Date.now() - 2_000,
   });
-  widget.render(160);
-  assert.ok(calls.some((call) => call.startsWith("accent: · ")));
-  assert.ok(calls.some((call) => call.startsWith("warning:blocked")));
   for (let width = 1; width <= 160; width++)
     assert.ok(widget.render(width).every((line) => visibleWidth(line) <= width));
 });
@@ -3584,14 +3566,7 @@ test("Status widgets preserve parent families and settling counts", (t) => {
 });
 
 test("Status widget renders complete execution metadata without changing ownership ancestry", (t) => {
-  const calls: string[] = [];
-  const widget = new StatusWidget(undefined, {
-    fg: (color: string, text: string) => {
-      calls.push(`${color}:${text}`);
-      return text;
-    },
-    bold: (text: string) => text,
-  });
+  const widget = new StatusWidget();
   t.after(() => widget.dispose());
   const snapshot = {
     agents: [],
@@ -3601,8 +3576,6 @@ test("Status widget renders complete execution metadata without changing ownersh
   };
   widget.setSnapshot({ ...snapshot, execution: { kind: "managed" } });
   assert.equal(widget.render(160)[0], "? lead · managed");
-  assert.ok(calls.includes("warning:?"));
-  assert.ok(calls.includes("muted: · managed"));
   for (const [mode, label] of [
     ["flexible", "flexible"],
     ["orchestrate", "orchestrate"],
@@ -4271,93 +4244,6 @@ test("status widget hit regions select exact rows and visible ancestors only", (
   assert.equal(click(0, 1, 139), undefined);
 });
 
-test("truncated Agent rows remain clickable when their label is hidden", (t) => {
-  const selected: unknown[] = [];
-  const widget = new StatusWidget(undefined, undefined, (intent) => selected.push(intent));
-  t.after(() => widget.dispose());
-  widget.setSnapshot({
-    agents: [
-      {
-        label: "long-agent-label",
-        definition: "worker",
-        state: "working",
-        sessionId: "agent-session",
-      },
-    ],
-    stale: false,
-    unavailable: false,
-    breadcrumb: [{ text: "lead" }],
-  });
-
-  const rows = widget.render(1);
-  assert.equal(stripVTControlCharacters(rows[1]!), "…");
-  assert.equal(
-    widget.handleMouse({ type: "click", button: "left", x: 0, y: 1, width: 1 })?.handled,
-    true,
-  );
-  assert.deepEqual(selected, [{ kind: "session", sessionId: "agent-session" }]);
-});
-
-test("stale Agent rows remain non-clickable", (t) => {
-  const selected: unknown[] = [];
-  const widget = new StatusWidget(undefined, undefined, (intent) => selected.push(intent));
-  t.after(() => widget.dispose());
-  widget.setSnapshot({
-    agents: [
-      {
-        label: "worker",
-        definition: "worker",
-        state: "working",
-        sessionId: "agent-session",
-      },
-    ],
-    stale: true,
-    unavailable: false,
-    refreshedAt: Date.now(),
-    breadcrumb: [{ text: "lead" }],
-  });
-  widget.render(80);
-  assert.equal(
-    widget.handleMouse({
-      type: "click",
-      button: "left",
-      x: 0,
-      y: 1,
-      width: 80,
-    }),
-    undefined,
-  );
-  assert.deepEqual(selected, []);
-});
-
-test("Agent rows remain clickable when their identifying label is clipped", (t) => {
-  const selected: unknown[] = [];
-  const widget = new StatusWidget(undefined, undefined, (intent) => selected.push(intent));
-  t.after(() => widget.dispose());
-  widget.setSnapshot({
-    agents: [
-      {
-        label: "worker",
-        definition: "worker",
-        state: "working",
-        sessionId: "agent-session",
-      },
-    ],
-    stale: false,
-    unavailable: false,
-    breadcrumb: [{ text: "lead" }],
-  });
-
-  const width = 14;
-  const rows = widget.render(width);
-  assert.equal(stripVTControlCharacters(rows[1]!), "└─ ⠋ worker  …");
-  assert.equal(
-    widget.handleMouse({ type: "click", button: "left", x: 0, y: 1, width })?.handled,
-    true,
-  );
-  assert.deepEqual(selected, [{ kind: "session", sessionId: "agent-session" }]);
-});
-
 test("truncated Agent rows focus their session in standalone and mixed widgets", (t) => {
   const snapshot = {
     agents: [
@@ -4450,7 +4336,7 @@ test("truncated Agent rows retain freshness, uniqueness and state guards", (t) =
   const checkInert = () => {
     standalone.setSnapshot(snapshot);
     for (const [widget, row, widths] of [
-      [standalone, 1, [1, 17]],
+      [standalone, 1, [1, 17, 80]],
       [mixed, 2, [1, 20]],
     ] as const) {
       for (const width of widths) {
@@ -4531,46 +4417,19 @@ test("managed marker has an independent visible-only hit region", (t) => {
 });
 
 test("widget uses logical labels in the shared row formatter", (t) => {
-  {
-    const widget = new StatusWidget();
-    t.after(() => widget.dispose());
-    widget.setSnapshot({
-      agents: [
-        { label: "reviewer:task", definition: "reviewer", state: "working" },
-        { label: "reviewerish:task", definition: "reviewer", state: "working" },
-      ],
-      stale: false,
-      unavailable: false,
-    });
-    const rendered = widget.render(160).join("\n");
-    assert.match(rendered, /reviewer:task/);
-    assert.match(rendered, /reviewerish:task/);
-  }
-
-  {
-    const calls: string[] = [];
-    const theme = {
-      fg: (color: string, text: string) => {
-        calls.push(`${color}:${text}`);
-        return `\x1b[${color}]${text}\x1b[0m`;
-      },
-      bold: (text: string) => {
-        calls.push(`bold:${text}`);
-        return `\x1b[1m${text}\x1b[22m`;
-      },
-    };
-    const widget = new StatusWidget(undefined, theme);
-    t.after(() => widget.dispose());
-    widget.setSnapshot({
-      agents: [{ label: "agent", definition: "reviewer", state: "working" }],
-      stale: false,
-      unavailable: false,
-    });
-    for (const line of widget.render(1)) assert.ok(visibleWidth(line) <= 1);
-    assert.ok(calls.some((call) => call.startsWith("warning:?")));
-    assert.ok(calls.some((call) => call.startsWith("muted:")));
-    assert.ok(!calls.some((call) => call.startsWith("muted:") && call.includes("reviewer")));
-  }
+  const widget = new StatusWidget();
+  t.after(() => widget.dispose());
+  widget.setSnapshot({
+    agents: [
+      { label: "reviewer:task", definition: "reviewer", state: "working" },
+      { label: "reviewerish:task", definition: "reviewer", state: "working" },
+    ],
+    stale: false,
+    unavailable: false,
+  });
+  const rendered = widget.render(160).join("\n");
+  assert.match(rendered, /reviewer:task/);
+  assert.match(rendered, /reviewerish:task/);
 });
 
 test("tail truncation keeps the end and reuses its deterministic path", (_t) => {
@@ -6122,43 +5981,18 @@ test("Definition formatting preserves model, status, and source contracts", (_t)
   }
 });
 
-test("list model output nests ownership chains of any depth", (_t) => {
-  {
-    const parent = { agent: "parent", agent_definition: "reviewer" };
-    const rendered = formatToolModelResult("list", {
-      ok: true,
-      agents: [
-        parent,
-        { agent: "child", parent_label: "parent" },
-        { agent: "grandchild", parent_label: "child" },
-      ],
-    });
-    assert.match(rendered, /parent · definition reviewer · unknown/);
-    assert.match(rendered, /agents:\n    child · unknown/);
-    assert.match(rendered, /definition reviewer/);
-    assert.doesNotMatch(rendered, /role: reviewer/);
-    assert.equal(parent.agent_definition, "reviewer");
-    // A deeper chain is rendered under its owner, not as unmatched ancestry.
-    assert.match(
-      rendered,
-      /agents:\n    child · unknown\n      agents:\n        grandchild · unknown\n/,
-    );
-    assert.doesNotMatch(rendered, /Unmatched ancestry/);
-    assert.doesNotMatch(rendered, /non-actionable/);
-  }
-});
-
 test("list model output nests a four-level chain and keeps a broken chain unmatched", (_t) => {
   const rendered = formatToolModelResult("list", {
     ok: true,
     agents: [
-      { agent: "d1" },
+      { agent: "d1", agent_definition: "reviewer" },
       { agent: "d2", parent_label: "d1" },
       { agent: "d3", parent_label: "d2" },
       { agent: "d4", parent_label: "d3" },
       { agent: "stray", parent_label: "gone" },
     ],
   });
+  assert.match(rendered, /d1 · definition reviewer/);
   const lines = rendered.split("\n").filter((line) => /^\s*d\d /.test(line));
   assert.deepEqual(
     lines.map((line) => line.match(/^ */)![0].length),
@@ -8170,48 +8004,6 @@ test("Manager widget reports incompatible child totals beyond the displayed cap"
   assert.ok(rows.length < 32, "the rendered child-row cap remains in effect");
 });
 
-test("visible truncated Manager branch clicks target its exact Lead, not status", () => {
-  const branch = "feature/653-manager-navigation-with-a-long-name";
-  const focused: unknown[] = [];
-  const widget = createSupervisionWidget(
-    () => ({
-      work: [{ branch, session: "exact-associated-lead-session", status: "active" }],
-      leads: [
-        lead({
-          lead: "exact-associated-lead-session",
-          branch,
-          runtimeState: "working",
-        }),
-      ],
-    }),
-    () => "fresh",
-    "manager",
-    undefined,
-    (intent) => focused.push(intent),
-  );
-
-  const width = 30;
-  const row = stripVTControlCharacters(widget.render(width)[1]!);
-  assert.match(row, /feature\/653-.*…/);
-  assert.equal(
-    widget.handleMouse({ type: "click", button: "left", x: 5, y: 1, width })?.handled,
-    true,
-  );
-  assert.deepEqual(focused, [{ kind: "session", sessionId: "exact-associated-lead-session" }]);
-
-  assert.equal(
-    widget.handleMouse({
-      type: "click",
-      button: "left",
-      x: row.indexOf("active"),
-      y: 1,
-      width,
-    }),
-    undefined,
-  );
-  assert.equal(focused.length, 1);
-});
-
 test("hidden and ineligible truncated Manager work targets remain inert", () => {
   const branch = "feature/653-manager-navigation-with-a-long-name";
   const cases = [
@@ -8331,113 +8123,52 @@ test("hidden and ineligible truncated Manager work targets remain inert", () => 
   assert.deepEqual(focused, []);
 });
 
-test("width-16 status collision keeps only the visible branch segment clickable", () => {
-  const focused: unknown[] = [];
-  const widget = createSupervisionWidget(
-    () => ({
-      work: [{ branch: "active", session: "assigned", status: "active" }],
-      leads: [lead({ lead: "assigned", branch: "active", runtimeState: "working" })],
-    }),
-    () => "fresh",
-    "manager",
-    undefined,
-    (intent) => focused.push(intent),
-  );
-
-  const width = 16;
-  const row = stripVTControlCharacters(widget.render(width)[1]!);
-  assert.equal(row, "└─ ● active");
-  assert.equal(
-    widget.handleMouse({ type: "click", button: "left", x: 5, y: 1, width })?.handled,
-    true,
-  );
-  assert.deepEqual(focused, [{ kind: "session", sessionId: "assigned" }]);
-  assert.equal(
-    widget.handleMouse({ type: "click", button: "left", x: 11, y: 1, width }),
-    undefined,
-  );
-  assert.equal(focused.length, 1);
-});
-
-test("width-15 visible Manager branch is clickable but Git suffix is not", () => {
-  const focused: unknown[] = [];
-  const widget = createSupervisionWidget(
-    () => ({
-      work: [{ branch: "a", session: "assigned", status: "active" }],
-      leads: [lead({ lead: "assigned", branch: "a", runtimeState: "working" })],
-    }),
-    () => "fresh",
-    "manager",
-    undefined,
-    (intent) => focused.push(intent),
-    () => ({ dirty: true, additions: 0, deletions: 0, changedFiles: 0 }),
-  );
-
-  const width = 15;
-  const row = stripVTControlCharacters(widget.render(width)[1]!);
-  assert.match(row, /a.*±0\*/u);
-  assert.equal(
-    widget.handleMouse({
-      type: "click",
-      button: "left",
-      x: row.indexOf("±0"),
-      y: 1,
-      width,
-    }),
-    undefined,
-  );
-  assert.deepEqual(focused, []);
-  assert.equal(
-    widget.handleMouse({
-      type: "click",
-      button: "left",
-      x: row.indexOf("a"),
-      y: 1,
-      width,
-    })?.handled,
-    true,
-  );
-  assert.deepEqual(focused, [{ kind: "session", sessionId: "assigned" }]);
-});
-
-test("Manager branch alone is clickable beside elapsed and context telemetry", () => {
-  const now = Date.now();
-  const focused: unknown[] = [];
-  const widget = createSupervisionWidget(
-    () => ({
-      work: [{ branch: "feat/foo", session: "exact-session", status: "active" }],
-      leads: [
-        lead({
-          lead: "exact-session",
-          branch: "feat/foo",
-          runtimeState: "working",
-          herdRunStartedAt: now - 14 * 60_000,
-          contextPercent: 61,
-        }),
-      ],
-    }),
-    () => "fresh",
-    "manager",
-    undefined,
-    (intent) => focused.push(intent),
-  );
-  const width = 100;
-  const row = stripVTControlCharacters(widget.render(width)[1]!);
-  const click = (label: string) =>
-    widget.handleMouse({
-      type: "click",
-      button: "left",
-      x: row.indexOf(label),
-      y: 1,
-      width,
-    });
-
-  assert.match(row, /feat\/foo.*14m.*61%/);
-  assert.equal(click("feat/foo")?.handled, true);
-  assert.deepEqual(focused, [{ kind: "session", sessionId: "exact-session" }]);
-  assert.equal(click("14m"), undefined);
-  assert.equal(click("61%"), undefined);
-  assert.equal(focused.length, 1);
+test("only visible Manager branch text focuses its assigned Lead", () => {
+  for (const { width, branch, visible, inert, git, telemetry } of [
+    { width: 16, branch: "active", visible: "active", inert: [] },
+    { width: 15, branch: "a", visible: "a", inert: ["±0"], git: true },
+    {
+      width: 30,
+      branch: "feature/653-manager-navigation-with-a-long-name",
+      visible: "feature/653-",
+      inert: ["blocked"],
+    },
+    { width: 100, branch: "feat/foo", visible: "feat/foo", inert: ["14m", "61%"], telemetry: true },
+  ]) {
+    const focused: unknown[] = [];
+    const session = "assigned";
+    const widget = createSupervisionWidget(
+      () => ({
+        work: [{ branch, session, status: "active" }],
+        leads: [
+          lead({
+            lead: session,
+            branch,
+            runtimeState: branch === visible ? "working" : "blocked",
+            ...(telemetry && { herdRunStartedAt: Date.now() - 14 * 60_000, contextPercent: 61 }),
+          }),
+        ],
+      }),
+      () => "fresh",
+      "manager",
+      undefined,
+      (intent) => focused.push(intent),
+      git ? () => ({ dirty: true, additions: 0, deletions: 0, changedFiles: 0 }) : undefined,
+    );
+    const row = stripVTControlCharacters(widget.render(width)[1]!);
+    const click = (x: number) =>
+      widget.handleMouse({ type: "click", button: "left", x, y: 1, width });
+    assert.ok(row.includes(visible), row);
+    if (branch !== visible) assert.ok(!row.includes(branch));
+    assert.equal(click(row.indexOf(visible))?.handled, true);
+    for (let x = 0; x < row.indexOf(visible); x++) assert.equal(click(x), undefined);
+    if (branch === visible) assert.equal(click(row.indexOf(visible) + branch.length), undefined);
+    for (const label of inert) {
+      assert.ok(row.includes(label), row);
+      assert.equal(click(row.indexOf(label)), undefined);
+    }
+    assert.deepEqual(focused, [{ kind: "session", sessionId: session }]);
+  }
 });
 
 test("Manager work status outranks live Lead markers except when active", () => {

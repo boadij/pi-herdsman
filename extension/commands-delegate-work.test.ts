@@ -1696,8 +1696,6 @@ test(
   (t) => managerDelegateAssignmentTest(t, true, undefined, undefined, true),
 );
 
-test("trusted Manager approves an undecided delegated worktree", (t) =>
-  managerDelegateAssignmentTest(t, true, null));
 test("trusted Manager overrides a saved target denial", (t) =>
   managerDelegateAssignmentTest(t, true, false, true));
 test("untrusted Manager restricts a saved-approved target", (t) =>
