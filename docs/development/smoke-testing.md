@@ -24,7 +24,7 @@ npm run smoke -- manager-recovery
 
 | Scenario                             | Meaningful evidence                                                                                                               |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `herdr-tui`                               | Nested delegation, candidate extension propagation and result delivery.                                                           |
+| `herdr-tui`                          | Nested delegation, candidate extension propagation and result delivery.                                                           |
 | `continuation`                       | Exact persisted Pi-session continuation across Agent generations.                                                                 |
 | `chief-tree`                         | Chief activation and native session-tree restoration of Lead tools.                                                               |
 | `chief-manager --simulated`          | Chief workspace/project preparation, Coordinator startup, exact Manager recovery, hierarchy shutdown and preserved work.          |
