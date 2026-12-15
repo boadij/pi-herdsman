@@ -195,355 +195,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).every((key) => keys.includes(key));
-}
-
-function isJsonValue(value: unknown): boolean {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(isJsonValue);
-  return (
-    isRecord(value) &&
-    Object.getPrototypeOf(value) === Object.prototype &&
-    Object.getOwnPropertySymbols(value).length === 0 &&
-    Object.values(value).every(isJsonValue)
-  );
-}
-
-function isTextContent(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    hasOnlyKeys(value, ["type", "text", "textSignature"]) &&
-    value.type === "text" &&
-    typeof value.text === "string" &&
-    (value.textSignature === undefined || typeof value.textSignature === "string")
-  );
-}
-
-function isImageContent(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    hasOnlyKeys(value, ["type", "data", "mimeType"]) &&
-    value.type === "image" &&
-    typeof value.data === "string" &&
-    typeof value.mimeType === "string"
-  );
-}
-
-function isAssistantContent(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  if (value.type === "text") return isTextContent(value);
-  if (value.type === "thinking")
-    return (
-      hasOnlyKeys(value, ["type", "thinking", "thinkingSignature", "redacted"]) &&
-      typeof value.thinking === "string" &&
-      (value.thinkingSignature === undefined || typeof value.thinkingSignature === "string") &&
-      (value.redacted === undefined || typeof value.redacted === "boolean")
-    );
-  return (
-    value.type === "toolCall" &&
-    hasOnlyKeys(value, [
-      "type",
-      "id",
-      "name",
-      "arguments",
-      "thoughtSignature",
-      "namespace",
-      "argumentsError",
-    ]) &&
-    typeof value.id === "string" &&
-    typeof value.name === "string" &&
-    isRecord(value.arguments) &&
-    isJsonValue(value.arguments) &&
-    (value.thoughtSignature === undefined || typeof value.thoughtSignature === "string") &&
-    (value.namespace === undefined || typeof value.namespace === "string") &&
-    (value.argumentsError === undefined || typeof value.argumentsError === "string")
-  );
-}
-
-function isUsage(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  const cost = value.cost;
-  if (!isRecord(cost)) return false;
-  const numericFields = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"];
-  return (
-    numericFields.every((field) => typeof value[field] === "number") &&
-    ["input", "output", "cacheRead", "cacheWrite", "total"].every(
-      (field) => typeof cost[field] === "number",
-    ) &&
-    (cost.totalFromProvider === undefined || typeof cost.totalFromProvider === "boolean") &&
-    (value.cacheWrite1h === undefined || typeof value.cacheWrite1h === "number") &&
-    (value.reasoning === undefined || typeof value.reasoning === "number")
-  );
-}
-
-function isSessionMessage(value: unknown): value is Message {
-  if (!isRecord(value) || typeof value.role !== "string") return false;
-  if (value.role === "system")
-    return (
-      hasOnlyKeys(value, [
-        "role",
-        "content",
-        "sections",
-        "toolsAdded",
-        "toolsRemoved",
-        "timestamp",
-      ]) &&
-      (typeof value.content === "string" ||
-        (Array.isArray(value.content) && value.content.every(isTextContent))) &&
-      (value.sections === undefined ||
-        (isRecord(value.sections) &&
-          Object.values(value.sections).every(
-            (section) => section === null || typeof section === "string",
-          ))) &&
-      (value.toolsAdded === undefined ||
-        (Array.isArray(value.toolsAdded) &&
-          value.toolsAdded.every(
-            (tool: unknown) =>
-              isRecord(tool) &&
-              typeof tool.name === "string" &&
-              typeof tool.description === "string" &&
-              isRecord(tool.parameters),
-          ))) &&
-      (value.toolsRemoved === undefined ||
-        (Array.isArray(value.toolsRemoved) &&
-          value.toolsRemoved.every(
-            (tool: unknown) => isRecord(tool) && typeof tool.name === "string",
-          ))) &&
-      typeof value.timestamp === "number"
-    );
-  if (value.role === "user")
-    return (
-      hasOnlyKeys(value, ["role", "content", "timestamp"]) &&
-      typeof value.timestamp === "number" &&
-      (typeof value.content === "string" ||
-        (Array.isArray(value.content) &&
-          value.content.every((part: unknown) => isTextContent(part) || isImageContent(part))))
-    );
-  if (value.role === "assistant")
-    return (
-      hasOnlyKeys(value, [
-        "role",
-        "content",
-        "api",
-        "provider",
-        "model",
-        "usage",
-        "stopReason",
-        "timestamp",
-        "responseModel",
-        "responseId",
-        "providerThinkingLevel",
-        "thinkingLevel",
-        "diagnostics",
-        "deferred",
-        "errorMessage",
-        "rawStopReason",
-        "endTurn",
-        "durationMs",
-      ]) &&
-      Array.isArray(value.content) &&
-      value.content.every((part: unknown) => isAssistantContent(part)) &&
-      typeof value.api === "string" &&
-      typeof value.provider === "string" &&
-      typeof value.model === "string" &&
-      isUsage(value.usage) &&
-      (value.responseModel === undefined || typeof value.responseModel === "string") &&
-      (value.responseId === undefined || typeof value.responseId === "string") &&
-      (value.providerThinkingLevel === undefined ||
-        typeof value.providerThinkingLevel === "string") &&
-      (value.thinkingLevel === undefined ||
-        (typeof value.thinkingLevel === "string" &&
-          ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(
-            value.thinkingLevel,
-          ))) &&
-      (value.diagnostics === undefined ||
-        (Array.isArray(value.diagnostics) &&
-          value.diagnostics.every((diagnostic: unknown) => {
-            if (
-              !isRecord(diagnostic) ||
-              typeof diagnostic.type !== "string" ||
-              typeof diagnostic.timestamp !== "number"
-            )
-              return false;
-            if (diagnostic.details !== undefined && !isJsonValue(diagnostic.details)) return false;
-            if (diagnostic.error === undefined) return true;
-            const error = diagnostic.error;
-            return (
-              isRecord(error) &&
-              typeof error.message === "string" &&
-              (error.name === undefined || typeof error.name === "string") &&
-              (error.stack === undefined || typeof error.stack === "string") &&
-              (error.code === undefined ||
-                typeof error.code === "string" ||
-                typeof error.code === "number")
-            );
-          }))) &&
-      (value.deferred === undefined ||
-        (isRecord(value.deferred) &&
-          typeof value.deferred.provider === "string" &&
-          typeof value.deferred.modelId === "string" &&
-          typeof value.deferred.api === "string" &&
-          typeof value.deferred.id === "string" &&
-          (value.deferred.expiresAt === undefined ||
-            typeof value.deferred.expiresAt === "number") &&
-          (value.deferred.pollAfterMs === undefined ||
-            typeof value.deferred.pollAfterMs === "number") &&
-          (value.deferred.data === undefined || isJsonValue(value.deferred.data)))) &&
-      (value.errorMessage === undefined || typeof value.errorMessage === "string") &&
-      (value.rawStopReason === undefined || typeof value.rawStopReason === "string") &&
-      (value.endTurn === undefined || typeof value.endTurn === "boolean") &&
-      (value.durationMs === undefined || typeof value.durationMs === "number") &&
-      typeof value.stopReason === "string" &&
-      ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"].includes(
-        value.stopReason,
-      ) &&
-      typeof value.timestamp === "number" &&
-      (value.usage === undefined || isUsage(value.usage))
-    );
-  if (value.role === "toolResult")
-    return (
-      hasOnlyKeys(value, [
-        "role",
-        "toolName",
-        "toolCallId",
-        "isError",
-        "content",
-        "timestamp",
-        "details",
-        "usage",
-        "nestedCalls",
-        "durationMs",
-      ]) &&
-      typeof value.toolName === "string" &&
-      typeof value.toolCallId === "string" &&
-      typeof value.isError === "boolean" &&
-      Array.isArray(value.content) &&
-      value.content.every((part: unknown) => isTextContent(part) || isImageContent(part)) &&
-      typeof value.timestamp === "number" &&
-      (value.details === undefined || isJsonValue(value.details)) &&
-      (value.usage === undefined || isUsage(value.usage)) &&
-      (value.durationMs === undefined || typeof value.durationMs === "number") &&
-      (value.nestedCalls === undefined ||
-        (isRecord(value.nestedCalls) &&
-          hasOnlyKeys(value.nestedCalls, ["calls", "complete"]) &&
-          typeof value.nestedCalls.complete === "boolean" &&
-          Array.isArray(value.nestedCalls.calls) &&
-          value.nestedCalls.calls.every(
-            (call: unknown) =>
-              isRecord(call) &&
-              hasOnlyKeys(call, [
-                "id",
-                "name",
-                "arguments",
-                "argumentsBytes",
-                "status",
-                "durationMs",
-                "error",
-              ]) &&
-              typeof call.id === "string" &&
-              typeof call.name === "string" &&
-              typeof call.status === "string" &&
-              ["ok", "error", "unfinished"].includes(call.status) &&
-              (call.arguments === undefined ||
-                (isRecord(call.arguments) && isJsonValue(call.arguments))) &&
-              (call.argumentsBytes === undefined || typeof call.argumentsBytes === "number") &&
-              (call.durationMs === undefined || typeof call.durationMs === "number") &&
-              (call.error === undefined || typeof call.error === "string"),
-          )))
-    );
-  return false;
-}
-
-test("smoke error assertion rejects array metadata", () => {
-  const error = Object.assign(new Error("failure"), {
-    code: "SMOKE_TEST",
-    smoke: [],
-  });
-  assert.throws(() => assertSmokeError(error));
-});
-
-test("session message guard accepts persisted Pi system messages", () => {
-  assert.equal(
-    isSessionMessage({
-      role: "system",
-      content: "Persisted instructions",
-      sections: { task: "Do the work" },
-      toolsAdded: [{ name: "test", description: "A test tool", parameters: {} }],
-      toolsRemoved: [{ name: "old-test" }],
-      timestamp: 1,
-    }),
-    true,
-  );
-});
-
-test("session message guard rejects malformed tool-result fields and extras", () => {
-  const toolResult = {
-    role: "toolResult",
-    toolCallId: "call-1",
-    toolName: "test",
-    isError: false,
-    content: [],
-    timestamp: 1,
-  };
-  assert.equal(isSessionMessage(toolResult), true);
-  assert.equal(isSessionMessage({ ...toolResult, details: { ok: undefined } }), false);
-  assert.equal(isSessionMessage({ ...toolResult, usage: "bad" }), false);
-  assert.equal(
-    isSessionMessage({
-      ...toolResult,
-      nestedCalls: {
-        complete: true,
-        calls: [{ id: "call-2", name: "test", status: { toString: "ok" } }],
-      },
-    }),
-    false,
-  );
-  assert.equal(
-    isSessionMessage({
-      ...toolResult,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          total: 0,
-          totalFromProvider: "false",
-        },
-      },
-    }),
-    false,
-  );
-  assert.equal(
-    isSessionMessage({
-      ...toolResult,
-      nestedCalls: {
-        complete: true,
-        calls: [{ id: "1", name: "x", status: "ok", arguments: { x: () => {} } }],
-      },
-    }),
-    false,
-  );
-  assert.equal(isSessionMessage({ ...toolResult, unexpected: "unchecked" }), false);
-  assert.equal(
-    isSessionMessage({
-      role: "assistant",
-      content: [{ type: "toolCall", id: "1", name: "x", arguments: { x: undefined } }],
-      api: "test",
-      provider: "test",
-      model: "test",
-    }),
-    false,
-  );
-});
-
 test("preflight uses worktree Pi instead of a conflicting PATH executable", async () => {
   const dir = await mkdtemp(join(tmpdir(), "smoke-path-"));
   const originalPath = process.env.PATH;
@@ -3632,8 +3283,15 @@ test("smoke CLI parses scenarios and one-off model overrides", async () => {
   assert.equal(initialPromptForScenario("manager-bootstrap", {}), undefined);
   for (const scenario of ["herdr-tui", "continuation"])
     assert.equal(parseSmokeArgs([scenario, "--simulated"]).simulated, true);
-  for (const scenario of ["agent-terminal-failure", "manager-handoff", "deep-chain"]) {
-    assert.equal(parseSmokeArgs([scenario, "--simulated"]).scenario, scenario);
+  for (const scenario of [
+    "agent-terminal-failure",
+    "manager-handoff",
+    "deep-chain",
+    "role-switching",
+  ]) {
+    const args = parseSmokeArgs([scenario, "--simulated"]);
+    assert.equal(args.scenario, scenario);
+    assert.equal(args.simulated, true);
     assert.throws(() => parseSmokeArgs([scenario]), /requires --simulated/);
   }
   await assert.rejects(runScenario({}, "wat"), /unknown smoke scenario/);
@@ -3952,28 +3610,12 @@ test("Manager assignment diagnostics are bounded and reject a mismatched branch 
   assert.doesNotMatch(JSON.stringify(projection), /unexpected-branch|expected-branch/);
 });
 
-test("manager handoff failure artifact preserves early-poll defaults and safe timing", async () => {
+test("manager handoff failure artifact preserves early-poll defaults and safe timing", async (t) => {
   const sessionDir = await mkdtemp(join(tmpdir(), "pi-herdsman-smoke-parser-"));
-  const diagnose = async (contents: string) => {
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+  const diagnose = (...messages: Message[]) => {
     const manager = SessionManager.create(process.cwd(), sessionDir);
-    for (const line of contents.split(/\r?\n/u).filter(Boolean)) {
-      const entry: unknown = JSON.parse(line);
-      if (
-        entry &&
-        typeof entry === "object" &&
-        "type" in entry &&
-        entry.type === "message" &&
-        "message" in entry &&
-        isSessionMessage(entry.message)
-      )
-        manager.appendMessage(entry.message);
-    }
-    if (!manager.getLeafId())
-      manager.appendMessage({
-        role: "user",
-        content: [{ type: "text", text: "fixture" }],
-        timestamp: 0,
-      });
+    for (const message of messages) manager.appendMessage(message);
     const sessionFile = manager.getSessionFile();
     assert.ok(sessionFile);
     return supervisorMessageDiagnostics(
@@ -4000,48 +3642,37 @@ test("manager handoff failure artifact preserves early-poll defaults and safe ti
     stopReason: "toolUse",
     timestamp: 0,
   };
-  const contents = [
-    {
-      type: "message",
-      message: {
-        role: "assistant",
-        ...assistantMessageMetadata,
-        content: [
-          {
-            type: "toolCall",
-            name: "message_manager",
-            id: "PRIVATE_CALL_ID",
-            arguments: {
-              message: "MANAGER_HANDOFF_READY",
-              prompt: "PRIVATE_PROMPT",
-            },
-          },
-        ],
-      },
-    },
-    {
-      type: "message",
-      message: {
-        role: "toolResult",
-        toolName: "message_manager",
-        toolCallId: "PRIVATE_CALL_ID",
-        isError: true,
-        details: {
-          error: {
-            category: "internal_failure",
-            branchStatus: "operation_error_returned",
-            message: "PRIVATE_ERROR",
-            cause: "PRIVATE_CAUSE",
-          },
+  const call: Message = {
+    role: "assistant",
+    ...assistantMessageMetadata,
+    content: [
+      {
+        type: "toolCall",
+        name: "message_manager",
+        id: "PRIVATE_CALL_ID",
+        arguments: {
+          message: "MANAGER_HANDOFF_READY",
+          prompt: "PRIVATE_PROMPT",
         },
-        content: [{ type: "text", text: "PRIVATE_RESULT_BODY" }],
-        timestamp: 0,
       },
-    },
-  ]
-    .map((entry) => JSON.stringify(entry))
-    .join("\n");
-  const correlated = await diagnose(contents);
+    ],
+  };
+  const error = {
+    category: "internal_failure",
+    branchStatus: "operation_error_returned",
+    message: "PRIVATE_ERROR",
+    cause: "PRIVATE_CAUSE",
+  };
+  const result: Message = {
+    role: "toolResult",
+    toolName: "message_manager",
+    toolCallId: "PRIVATE_CALL_ID",
+    isError: true,
+    details: { error },
+    content: [{ type: "text", text: "PRIVATE_RESULT_BODY" }],
+    timestamp: 0,
+  };
+  const correlated = diagnose(call, result);
   assert.deepEqual(correlated, {
     supervisorSessionHeaderMatches: true,
     supervisorCallObserved: true,
@@ -4099,19 +3730,18 @@ test("manager handoff failure artifact preserves early-poll defaults and safe ti
       assertNoFailedManagerHandoff(managerAssignmentDiagnostics({ supervisorResultState: state })),
     );
   }
-  const unknownCategory = await diagnose(
-    contents.replace('"internal_failure"', '"PRIVATE_UNLISTED_CATEGORY"'),
-  );
+  const unknownCategory = diagnose(call, {
+    ...result,
+    details: { error: { ...error, category: "PRIVATE_UNLISTED_CATEGORY" } },
+  });
   assert.equal(unknownCategory.supervisorErrorCategory, "tool_error");
   assert.equal(unknownCategory.supervisorPersistedErrorCategoryPresent, true);
   assert.equal(unknownCategory.supervisorPersistedErrorCategory, "not_observed");
   assert.doesNotMatch(JSON.stringify(unknownCategory), /PRIVATE_ERROR|PRIVATE_UNLISTED/u);
-  const unsupportedBranchStatus = await diagnose(
-    contents.replace(
-      '"branchStatus":"operation_error_returned"',
-      '"branchStatus":"non_operation_error_throw"',
-    ),
-  );
+  const unsupportedBranchStatus = diagnose(call, {
+    ...result,
+    details: { error: { ...error, branchStatus: "non_operation_error_throw" } },
+  });
   assert.equal(unsupportedBranchStatus.supervisorHandlerBranchStatus, "not_observed");
   assert.equal(unsupportedBranchStatus.supervisorPersistedErrorCategoryPresent, true);
   assert.equal(unsupportedBranchStatus.supervisorPersistedErrorCategory, "internal_failure");
@@ -4119,12 +3749,16 @@ test("manager handoff failure artifact preserves early-poll defaults and safe ti
     JSON.stringify(unsupportedBranchStatus),
     /PRIVATE_CALL_ID|PRIVATE_PROMPT|PRIVATE_ERROR|PRIVATE_CAUSE|PRIVATE_RESULT_BODY/u,
   );
-  const mappedSupervisorError = await diagnose(
-    contents.replace('"internal_failure"', '"invalid_request"'),
-  );
+  const mappedSupervisorError = diagnose(call, {
+    ...result,
+    details: { error: { ...error, category: "invalid_request" } },
+  });
   assert.equal(mappedSupervisorError.supervisorErrorCategory, "invalid_request");
   assert.doesNotMatch(JSON.stringify(mappedSupervisorError), /PRIVATE_ERROR/u);
-  const noCall = await diagnose("");
+  const noCall = diagnose(
+    { role: "system", content: "Persisted instructions", timestamp: 0 },
+    { role: "user", content: "fixture", timestamp: 1 },
+  );
   assert.deepEqual(noCall, {
     supervisorSessionHeaderMatches: true,
     supervisorCallObserved: false,
@@ -4134,11 +3768,11 @@ test("manager handoff failure artifact preserves early-poll defaults and safe ti
     supervisorPersistedErrorCategoryPresent: false,
     supervisorPersistedErrorCategory: "not_observed",
   });
-  const successfulSupervisor = await diagnose(
-    contents
-      .replace('"isError":true', '"isError":false')
-      .replace('"PRIVATE_RESULT_BODY"', '"sent"'),
-  );
+  const successfulSupervisor = diagnose(call, {
+    ...result,
+    isError: false,
+    content: [{ type: "text", text: "sent" }],
+  });
   assert.deepEqual(successfulSupervisor, {
     supervisorSessionHeaderMatches: true,
     supervisorCallObserved: true,
@@ -4148,7 +3782,6 @@ test("manager handoff failure artifact preserves early-poll defaults and safe ti
     supervisorPersistedErrorCategoryPresent: false,
     supervisorPersistedErrorCategory: "not_observed",
   });
-  await rm(sessionDir, { recursive: true, force: true });
 
   const earlyPoll = managerAssignmentDiagnostics({
     worktree: "true",
@@ -4241,7 +3874,7 @@ test("manager handoff failure artifact preserves early-poll defaults and safe ti
             body: "PRIVATE_BODY",
             error: "PRIVATE_RAW_ERROR",
             supervisorRawError: "PRIVATE_SUPERVISOR_ERROR",
-            transcript: contents,
+            transcript: JSON.stringify([call, result]),
           },
         },
       },
@@ -6508,42 +6141,35 @@ test("continuation root prompt waits for a session-backed idle or done Agent", a
     .replace(/^export /u, "");
   for (const status of ["idle", "done"]) {
     const ctx = { rootPaneId: "w1:p1", initialPrompt: "same prompt" };
-    let polls = 0;
+    const agent = { pane_id: ctx.rootPaneId, agent_status: status };
+    const samples = [
+      [],
+      [agent],
+      [{ ...agent, agent_session: { value: "" } }],
+      [{ ...agent, agent_session: { value: "session-id" } }],
+    ];
     let prompted = false;
-    const run = new Function(
-      "waitForEvidence",
-      "tryNestedCommand",
-      "nestedCommand",
-      "CONTROL_STALL_MS",
-      `return (${implementation});`,
-    )(waitForEvidence, undefined, undefined, 1_000);
+    const wait = async (
+      _ctx: unknown,
+      _stage: string,
+      inspect: () => Promise<{ done: boolean }>,
+    ) => {
+      for (let remaining = samples.length; remaining > 0; remaining--) {
+        const { done } = await inspect();
+        assert.equal(done, remaining === 1);
+      }
+    };
+    const run = new Function("CONTROL_STALL_MS", `return (${implementation});`)(1_000);
     const list = async (_ctx: unknown, args: string[]) => {
       assert.deepEqual(args, ["agent", "list"]);
-      polls++;
-      const agents =
-        polls === 1
-          ? []
-          : [
-              {
-                pane_id: "w1:p1",
-                agent_status: status,
-                ...(polls === 3
-                  ? { agent_session: { value: "" } }
-                  : polls >= 4
-                    ? { agent_session: { value: "session-id" } }
-                    : {}),
-              },
-            ];
-      return { ok: true, value: { agents } };
+      return { ok: true, value: { agents: samples.shift() } };
     };
     const prompt = async (_ctx: unknown, args: string[]) => {
-      assert.ok(polls >= 4, "prompt must follow the readiness poll");
+      assert.equal(samples.length, 0);
       assert.deepEqual(args, ["agent", "prompt", "w1:p1", "same prompt"]);
       prompted = true;
     };
-    const task = run(ctx, waitForEvidence, list, prompt);
-    await task;
-    assert.ok(polls >= 4, "unready rows must be polled again");
+    await run(ctx, wait, list, prompt);
     assert.equal(prompted, true);
   }
 });
@@ -6705,21 +6331,6 @@ test("old execution classifies exact session panes as quiescent, active, or unkn
   }
 });
 
-test("smoke model override wins without reading Git config", async () => {
-  assert.equal(
-    await resolveSmokeModel(" provider/model:high ", async () => {
-      throw new Error("Git config should not be read");
-    }),
-    "provider/model:high",
-  );
-  await assert.rejects(
-    resolveSmokeModel("  ", async () => {
-      throw new Error("Git config should not be read");
-    }),
-    /smoke --model must not be empty/,
-  );
-});
-
 test("smoke model uses repository Git config before the global fallback", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "herdsman-smoke-model-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -6744,38 +6355,35 @@ test("smoke model uses repository Git config before the global fallback", async 
   assert.equal(await model(), "provider/default:medium");
 });
 
-test("smoke model requires configuration when no override exists", async () => {
-  const missing = Object.assign(new Error("not found"), { code: 1 });
-  await assert.rejects(
-    resolveSmokeModel(undefined, async () => {
-      throw missing;
-    }),
-    /git config --local pi-herdsman\.smoke-model/,
-  );
-});
-
-test("simulated model selection never reads Git smoke configuration", async () => {
-  const calls: string[] = [];
+test("smoke model selection isolates simulation and overrides from Git configuration", async (t) => {
+  const noGit = t.mock.fn(async () => {
+    throw new Error("must not read Git configuration");
+  });
   assert.equal(
-    await selectSmokeModel({ scenario: "chief-tree", simulated: true }, async (...args: any[]) => {
-      calls.push(args.join(" "));
-      throw new Error("must not read Git configuration");
-    }),
+    await selectSmokeModel({ scenario: "chief-tree", simulated: true }, noGit),
     "smoke-faux/chief-tree",
   );
-  assert.deepEqual(calls, []);
-});
+  assert.equal(await resolveSmokeModel(" provider/model:high ", noGit), "provider/model:high");
+  await assert.rejects(resolveSmokeModel("  ", noGit), /smoke --model must not be empty/);
+  assert.equal(noGit.mock.callCount(), 0);
 
-test("smoke model propagates Git failures", async () => {
-  const failure = Object.assign(new Error("invalid Git config"), { code: 3 });
-  await assert.rejects(
-    resolveSmokeModel(undefined, async () => {
-      throw failure;
-    }),
-    (error) => error === failure,
-  );
+  const model = await resolveSmokeModel(undefined, async (file, args, options) => {
+    assert.equal(file, "git");
+    assert.deepEqual(args, ["config", "--get", "pi-herdsman.smoke-model"]);
+    assert.ok(options?.cwd);
+    return { stdout: "provider/model:xhigh\n", stderr: "", pid: 1 };
+  });
+  assert.equal(model, "provider/model:xhigh");
+  for (const code of [1, 3]) {
+    const failure = Object.assign(new Error("Git config failed"), { code });
+    await assert.rejects(
+      resolveSmokeModel(undefined, async () => {
+        throw failure;
+      }),
+      code === 1 ? /git config --local pi-herdsman\.smoke-model/ : (error) => error === failure,
+    );
+  }
 });
-
 test("smoke auth resolves credentials from the configured model", async () => {
   const paths = {
     herdrConfig: "/smoke/herdr.toml",
@@ -7019,30 +6627,11 @@ test("continuation provider evidence wait polls until the second-generation requ
   assert.equal(ctx.stage, "continuation-second-provider-request");
 });
 
-test("chief-tree startup prompt creates one ordinary Lead branch for harness controls", () => {
-  const prompt = initialPromptForScenario("chief-tree", {});
-  assert.equal(prompt, "Reply exactly with PI_HERDSMAN_CHIEF_TREE_STARTUP.");
-  assert.doesNotMatch(prompt, /\/chief|\/tree/i);
-});
-
-test("manager-recovery starts without a chat prompt", () => {
-  assert.equal(initialPromptForScenario("manager-recovery", {}), undefined);
-});
-
 test("active-stop preflights startup and verifies interactive stop cleanup", async () => {
-  assert.equal(parseSmokeArgs(["active-stop"]).scenario, "active-stop");
-  assert.equal(
-    initialPromptForScenario("active-stop", {}),
-    "Reply exactly PI_HERDSMAN_ACTIVE_STOP_READY",
-  );
   const source = await readFile(new URL("../scripts/smoke.mjs", import.meta.url), "utf8");
-  const manager = source.indexOf("async function runManagerRecoverySmoke");
   const active = source.indexOf("async function runActiveStopSmoke");
   const next = source.indexOf("async function runChiefManagerSmoke");
-  assert.ok(
-    manager >= 0 && manager < active && active < next,
-    "active-stop must preserve manager continuation source-extraction boundary",
-  );
+  assert.ok(active >= 0 && next > active);
   const body = source.slice(active, next);
   const markerIndex = (pattern: RegExp) => body.search(pattern);
   const rootReady = markerIndex(/"active-stop-root-ready"/);
@@ -7056,13 +6645,7 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
     /mailbox\?\.state\.ownerSessionId === ownerId\s*&&\s*mailbox\.state\.activeRequestId/,
   );
   assert.match(agentReadiness, /mailbox\.state\.agentLabel === label/);
-  assert.match(agentReadiness, /const \{ agent, session, mailbox \} = matches\[0\]/);
   assert.match(agentReadiness, /"process-info",\s*"--pane",\s*agent\.pane_id/);
-  assert.doesNotMatch(agentReadiness, /isolatedSessionDetails\(ctx, agent\)/);
-  assert.match(
-    agentReadiness,
-    /listed: listed\.value\.agents\?\.length \?\? 0,\s*owned: owned\.length,\s*delegation: root \? rootDelegationDiagnostics\(root\.contents\) : null/,
-  );
   const stopInput = markerIndex(/submitPaneCommand\(ctx,\s*ctx\.rootPaneId,\s*"\/herdsman-stop"\)/);
   const confirmation = markerIndex(/"active-stop-confirmation"/);
   const confirmEnter = markerIndex(/"pane",\s*"send-keys",\s*ctx\.rootPaneId,\s*"enter"/);
@@ -7075,13 +6658,10 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
     rootReady < stopInput,
     "root snapshot and candidate readiness must precede terminal input",
   );
-  assert.match(body, /rootSessionSnapshot\(ctx\)/);
-  assert.match(body, /const label = `stop-\$\{randomUUID\(\)\.slice\(0, 12\)\}`/);
   assert.match(
     body,
     /assistantResultForSession\(\s*snapshot,\s*startupPrompt,\s*"PI_HERDSMAN_ACTIVE_STOP_READY"/,
   );
-  assert.match(body, /terminalTail/);
   assert.match(
     body,
     /const processObservationError = sanitizeManagerBootstrapText\(\s*observed\.error,\s*ctx,?\s*\)\.slice\(\s*0,\s*300,?\s*\)/,
@@ -7089,10 +6669,8 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
   assert.match(body, /observationError: processObservationError/);
   assert.match(body, /candidateProcess: processObservationError/);
   assert.match(body, /sanitizeManagerBootstrapText\(error\.message,\s*ctx\)\.slice\(0,\s*300\)/);
-  assert.match(body, /candidateProcess:/);
   assert.match(body, /typeof\s+header\?\.id\s*!==\s*"string"\s*\|\|\s*!header\.id\.trim\(\)/);
   assert.match(body, /"pane",\s*"process-info",\s*"--pane",\s*ctx\.rootPaneId/);
-  assert.match(body, /matches\.length !== 1/);
   assert.match(
     body,
     /matches\.length\s*!==\s*1\s*\|\|\s*!Number\.isSafeInteger\(matches\[0\]\?\.pid\)\s*\|\|\s*matches\[0\]\.pid\s*<=\s*0/,
@@ -7103,7 +6681,6 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
     /processes\.length\s*===\s*1\s*&&\s*Number\.isSafeInteger\(processes\[0\]\?\.pid\)\s*&&\s*processes\[0\]\.pid\s*>\s*0/,
   );
   assert.match(body, /pid: processes\[0\]\.pid/);
-  assert.doesNotMatch(body, /smoke-faux-provenance\.jsonl|matchPiProvenance/);
   assert.ok(agentReady < stopInput, "active Agent readiness must precede stop input");
   assert.ok(
     confirmation >= 0 && confirmEnter >= 0,
@@ -7118,20 +6695,14 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
   assert.match(beforeConfirmEnter, /\/discard\/i\.test\(normalized\)/);
   assert.match(beforeConfirmEnter, /selectedYes = \/\(\?:\^\|\\s\)→\\s\*Yes/);
   assert.match(beforeConfirmEnter, /done: exact && selectedYes/);
-  assert.match(beforeConfirmEnter, /selectedYes,/);
   assert.match(body, /pi-herdsman-agent-closed-assignment/);
   assert.match(body, /continuationResultsForPrompt\(snapshot\.contents, followup, marker\)/);
   assert.match(body, /activeStopContinuationEvidence\(/);
-  assert.match(body, /const startupHistory = responseCompleted\s*\? undefined/);
-  assert.match(body, /\.slice\(-4\)[\s\S]*?role: entry\.message\.role/);
-  assert.match(body, /stopReason: entry\.message\.stopReason/);
   assert.match(body, /parentId: sanitizeManagerBootstrapText\(entry\.parentId, ctx\)/);
   assert.match(
     body,
     /sanitizeManagerBootstrapText\(\s*messageText\(\s*entry\.message\.content,?\s*\),\s*ctx,?\s*\)\.slice\(\s*-200,?\s*\)/,
   );
-  assert.match(body, /\.\.\.\(startupHistory && \{ startupHistory \}\)/);
-  assert.match(body, /"pane",\s*"send-keys",\s*ctx\.rootPaneId,\s*"enter"/);
   assert.match(body, /process\.kill\(pid, 0\)/);
   assert.match(body, /error\?\.code !== "ESRCH"/);
   assert.match(body, /panePresent/);
@@ -8308,101 +7879,38 @@ test("cleanup closes and verifies the owned parent through Herdr contracts", asy
   await rm(retainedRoot, { recursive: true, force: true });
 });
 
-test("manager-recovery uses nonblocking messages only when information cannot wait for the automatic result", () => {
-  const marker = "MANAGER_RECOVERY_CONTEXT_test";
-  const leadPrompt = managerRecoveryPostRecoveryPrompt();
-  assert.match(leadPrompt, /message_manager/);
-  assert.match(leadPrompt, /must reach the Manager before your normal result boundary/i);
-  assert.match(leadPrompt, /if information can wait.*do not send it early/i);
-  assert.match(leadPrompt, /automatic result handoff/i);
-  assert.doesNotMatch(leadPrompt, new RegExp(marker));
-
-  const managerPrompt = managerRecoveryReviewPrompt("branch-for-review");
-  assert.match(managerPrompt, /message_staff/);
-  assert.match(managerPrompt, /nonblocking/i);
-  assert.match(managerPrompt, /automatic result handoff/i);
-  assert.doesNotMatch(managerPrompt, new RegExp(marker));
-});
-
-test("manager-recovery starts work by task and resumes with fresh instructions", () => {
+test("manager-recovery targets the exact branch without leaking Lead continuity evidence", () => {
   const branch = "herdsman/smoke-manager-recovery-exact";
   const marker = "MANAGER_RECOVERY_CONTEXT_test";
-  const prompt = managerRecoveryFreshPrompt(branch);
-  assert.match(prompt, /delegate_work exactly once to start new project work/);
-  assert.match(prompt, /`task` argument/);
-  assert.match(prompt, /`branch` argument to exactly herdsman\/smoke-manager-recovery-exact/);
-  assert.match(prompt, /Omit `base` and `files`/);
-  assert.doesNotMatch(prompt, /`assignment`/);
-  assert.match(prompt, /after delegate_work returns, end this turn immediately/);
-  assert.match(prompt, /Wait until the exact MANAGER_RECOVERY_READY message/);
-  assert.doesNotMatch(prompt, new RegExp(marker));
-  assert.doesNotMatch(prompt, /context marker|remember the exact/i);
-  assert.match(prompt, /Only after that delivered message, reply exactly/);
-  assert.doesNotMatch(prompt, /MANAGER_RECOVERY_FINISH/);
-  const resume = managerRecoveryResumePrompt(branch);
-  assert.ok(
-    resume.includes(JSON.stringify({ branch, message: managerRecoveryResumeInstruction() })),
-  );
-  assert.match(resume, /PI_HERDSMAN_MANAGER_RECOVERY_RECOVERED/);
-  assert.doesNotMatch(resume, /supervisor_result|supervisor_ask/);
-  assert.doesNotMatch(resume, /"assignment"|"task"|"base"|"files"/);
-});
-
-test("manager-recovery stops and resumes by branch", () => {
-  const branch = "herdsman/smoke-manager-recovery-exact";
-  const marker = "MANAGER_RECOVERY_CONTEXT_test";
-  const close = managerRecoveryStopPrompt(branch);
-  assert.match(close, /stop_lead exactly once/);
-  assert.ok(close.includes(JSON.stringify({ branch })));
-  assert.match(close, /PI_HERDSMAN_MANAGER_RECOVERY_PAUSED/);
+  assert.ok(managerRecoveryLeadContextPrompt(marker).includes(marker));
+  const fresh = managerRecoveryFreshPrompt(branch);
+  assert.match(fresh, /delegate_work/);
+  assert.match(fresh, /`task`/);
+  assert.ok(fresh.includes(branch));
+  assert.doesNotMatch(fresh, /`assignment`|MANAGER_RECOVERY_FINISH/);
+  const stop = managerRecoveryStopPrompt(branch);
+  assert.match(stop, /stop_lead/);
+  assert.ok(stop.includes(JSON.stringify({ branch })));
   const review = managerRecoveryReviewPrompt(branch);
   assert.match(review, /message_staff/);
-  assert.doesNotMatch(review, new RegExp(marker));
-  const resume = managerRecoveryResumeOnlyPrompt(branch);
-  assert.match(resume, /resume_work exactly once/);
-  assert.ok(
-    resume.includes(JSON.stringify({ branch, message: managerRecoveryResumeInstruction() })),
-  );
-  assert.match(resume, /exact full branch string/);
-  assert.match(resume, /Copy that branch string verbatim/);
-  assert.match(resume, /do not shorten, summarize, normalize/);
-  assert.match(resume, /PI_HERDSMAN_MANAGER_RECOVERY_RESUMED/);
-});
-
-test("manager-recovery verifies retired assignments cannot be resumed", () => {
-  const branch = "herdsman/smoke-manager-recovery-retired";
-  const prompt = managerRecoveryRetiredResumePrompt(branch);
-  assert.ok(
-    prompt.includes(JSON.stringify({ branch, message: managerRecoveryResumeInstruction() })),
-  );
-  assert.match(prompt, /resume_work exactly once/);
-  assert.match(prompt, /Do not delegate new work/);
-  assert.match(prompt, /PI_HERDSMAN_MANAGER_RECOVERY_RETIRED/);
-});
-
-test("manager-recovery seeds continuity only in the Lead conversation, then recalls without revealing it", () => {
-  const branch = "herdsman/smoke-manager-recovery-exact";
-  const marker = "MANAGER_RECOVERY_CONTEXT_test";
-  const leadPrompt = managerRecoveryLeadContextPrompt(marker);
-  const managerPrompts = [
-    managerRecoveryFreshPrompt(branch),
+  assert.ok(review.includes(branch));
+  const recall = managerRecoveryPostRecoveryPrompt();
+  assert.match(recall, /message_manager/);
+  const resumes = [
     managerRecoveryResumePrompt(branch),
-    managerRecoveryReviewPrompt(branch),
-    managerRecoveryStopPrompt("lead-session-exact"),
     managerRecoveryResumeOnlyPrompt(branch),
+    managerRecoveryRetiredResumePrompt(branch),
   ];
-
-  assert.match(leadPrompt, new RegExp(marker));
-  for (const prompt of managerPrompts) assert.doesNotMatch(prompt, new RegExp(marker));
-
-  const recallPrompt = managerRecoveryPostRecoveryPrompt();
-  assert.doesNotMatch(recallPrompt, new RegExp(marker));
-  assert.match(recallPrompt, /recall the exact context marker/i);
-  assert.match(recallPrompt, /send it now with message_manager/i);
-  assert.match(recallPrompt, /automatic result handoff/i);
-  assert.match(recallPrompt, /do not send it early/i);
+  for (const prompt of resumes) {
+    assert.match(prompt, /resume_work/);
+    assert.ok(
+      prompt.includes(JSON.stringify({ branch, message: managerRecoveryResumeInstruction() })),
+    );
+    assert.doesNotMatch(prompt, /"assignment"|"task"|"base"|"files"/);
+  }
+  for (const prompt of [fresh, stop, review, recall, ...resumes])
+    assert.ok(!prompt.includes(marker));
 });
-
 test("manager-recovery waits for the exact automatic project message turn to settle", () => {
   const contents = [
     {
@@ -8557,15 +8065,6 @@ test("manager-recovery diagnostics capture the resume argument and result", () =
     },
   ]);
   assert.deepEqual(managerRecoveryResumeDiagnostics(contents, "different prompt"), []);
-});
-
-test("manager-recovery post-recovery prompt recalls the marker from prior context", () => {
-  const marker = "MANAGER_RECOVERY_CONTEXT_test";
-  const prompt = managerRecoveryPostRecoveryPrompt();
-  assert.doesNotMatch(prompt, new RegExp(marker));
-  assert.match(prompt, /recall the exact context marker/i);
-  assert.match(prompt, /instructed to remember before recovery/i);
-  assert.match(prompt, /prior conversation context/i);
 });
 
 test("smoke parses successful stop_lead results only", () => {

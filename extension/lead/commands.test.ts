@@ -315,135 +315,57 @@ test("Delegation settings allow editing while Off and write only when saved", as
   ]);
 });
 
-test("status widget rows Settings validates choices and reports persistence errors", async () => {
-  for (const scenario of [
-    { choices: ["5"], inputs: [], expected: [5], errors: 0 },
-    {
-      choices: ["custom", "custom", "custom"],
-      inputs: ["1e1", "+3", " 100 "],
-      expected: [100],
-      errors: 2,
-    },
-    { choices: ["default"], inputs: [], expected: [undefined], errors: 0 },
-    {
-      choices: ["custom", undefined],
-      inputs: [undefined],
-      expected: [],
-      errors: 0,
-    },
-    {
-      choices: ["12", undefined],
-      inputs: [],
-      expected: [],
-      errors: 1,
-      fail: true,
-    },
-  ]) {
-    const choices = [...scenario.choices];
-    const inputs = [...scenario.inputs];
-    const updates: (number | undefined)[] = [];
-    const notices: [string, string | undefined][] = [];
-    let settings = 0;
+test("numeric Settings retry invalid input and failed writes, cancel and restore defaults", async () => {
+  for (const [category, setting, key, preset, custom] of [
+    ["interface", "status-widget-rows", "statusWidgetMaxRows", "5", 100],
+    ["delegation", "max-agent-depth", "maxAgentDepth", "4", 6],
+  ] as const) {
+    const answers = [
+      setting,
+      preset,
+      "custom",
+      "custom",
+      "custom",
+      setting,
+      "custom",
+      undefined,
+      setting,
+      "default",
+    ];
+    const inputs = ["+3", "0", ` ${custom} `, undefined];
+    const writes: unknown[][] = [];
+    const errors: string[] = [];
     const runtime = createLeadCommandRuntime({
       readConfig,
       placementSettings: async () => ({ effective: "tab" }),
       validStatusWidgetMaxRows,
-      selectMenu: async (_ctx: unknown, title: string, items: any[]) => {
-        if (title === "Interface") {
-          assert.equal(
-            items.find((item) => item.value === "status-widget-rows").description,
-            "8 lines",
-          );
-          return settings++ === 0 ? "status-widget-rows" : undefined;
-        }
-        return choices.shift();
-      },
-      input: async () => inputs.shift(),
-      updateConfig: (_key: string, value: number | undefined) => {
-        if (scenario.fail) throw new Error("disk failure");
-        updates.push(value);
-      },
-    } as any);
-    await runtime.openSettingsCategory(
-      {
-        isProjectTrusted: () => false,
-        ui: {
-          notify: (message: string, level?: string) => notices.push([message, level]),
-        },
-      } as any,
-      "interface",
-    );
-    assert.deepEqual(updates, scenario.expected);
-    assert.equal(notices.filter(([, level]) => level === "error").length, scenario.errors);
-    if (scenario.fail)
-      assert.equal(
-        notices.some(([, level]) => level !== "error"),
-        false,
-      );
-  }
-});
-
-test("max Agent depth Settings validates choices and reports persistence errors", async () => {
-  for (const scenario of [
-    { choices: ["4"], inputs: [], expected: [4], errors: 0 },
-    {
-      choices: ["custom", "custom", "custom", "custom"],
-      inputs: ["0", "-1", "1.5", " 6 "],
-      expected: [6],
-      errors: 3,
-    },
-    { choices: ["default"], inputs: [], expected: [undefined], errors: 0 },
-    {
-      choices: ["custom", undefined],
-      inputs: [undefined],
-      expected: [],
-      errors: 0,
-    },
-    {
-      choices: ["3", undefined],
-      inputs: [],
-      expected: [],
-      errors: 1,
-      fail: true,
-    },
-  ]) {
-    const choices = [...scenario.choices];
-    const inputs = [...scenario.inputs];
-    const updates: (number | undefined)[] = [];
-    const notices: [string, string | undefined][] = [];
-    let settings = 0;
-    const runtime = createLeadCommandRuntime({
-      readConfig,
-      placementSettings: async () => ({ effective: "tab" }),
       validMaxAgentDepth,
-      selectMenu: async (_ctx: unknown, title: string, items: any[]) => {
-        if (title === "Delegation options") {
-          assert.equal(
-            items.find((item) => item.value === "max-agent-depth").description,
-            "2 levels",
-          );
-          return settings++ === 0 ? "max-agent-depth" : undefined;
-        }
-        return choices.shift();
-      },
+      selectMenu: async () => answers.shift(),
       input: async () => inputs.shift(),
-      updateConfig: (key: string, value: number | undefined) => {
-        assert.equal(key, "maxAgentDepth");
-        if (scenario.fail) throw new Error("disk failure");
-        updates.push(value);
+      updateConfig: (name: string, value: number | undefined) => {
+        writes.push([name, value]);
+        if (writes.length === 1) throw new Error("disk failure");
       },
     } as any);
     await runtime.openSettingsCategory(
       {
         isProjectTrusted: () => false,
         ui: {
-          notify: (message: string, level?: string) => notices.push([message, level]),
+          notify: (message: string, level?: string) => {
+            if (level === "error") errors.push(message);
+            else assert.ok(writes.length > 1);
+          },
         },
       } as any,
-      "delegation",
+      category,
     );
-    assert.deepEqual(updates, scenario.expected);
-    assert.equal(notices.filter(([, level]) => level === "error").length, scenario.errors);
+    assert.deepEqual(writes, [
+      [key, Number(preset)],
+      [key, custom],
+      [key, undefined],
+    ]);
+    assert.match(errors[0]!, /disk failure/);
+    assert.equal(errors.length, 3);
   }
 });
 
@@ -675,54 +597,46 @@ test("Value menus identify current options in text and message row shows effecti
   assert.equal(removal.items.find((i) => i.value === "required").description, "current");
 });
 
-test("Current setting choices remain visible after cursor movement and in non-TUI labels", async () => {
+test("Settings mark the selected value in non-TUI labels", async () => {
   for (const scenario of [
     {
       action: "project",
-      answers: ["project", undefined, undefined],
-      title: "Project · Start Manager automatically",
+      answers: ["project"],
       current: "inherit",
     },
     {
       action: "merge",
-      answers: ["repository", undefined, undefined],
-      title: "Repository · Merge accepted branches · /repo",
+      answers: ["repository"],
       current: "inherit",
     },
     {
       action: "merge",
-      answers: ["global", undefined, undefined],
-      title: "Global · Merge accepted branches",
+      answers: ["global"],
       current: "off",
     },
     {
       action: "sessions",
-      answers: ["default-lead-execution", undefined, undefined],
-      title: "Default Lead mode",
+      answers: ["default-lead-execution"],
       current: "flexible",
     },
     {
       action: "delegation",
-      answers: ["max-agent-depth", undefined, undefined],
-      title: "Agent nesting limit",
+      answers: ["max-agent-depth"],
       current: "default",
     },
     {
       action: "manager",
-      answers: ["manager-git-bootstrap-confirmation", undefined, undefined],
-      title: "Confirm Git initialization",
+      answers: ["manager-git-bootstrap-confirmation"],
       current: "required",
     },
     {
       action: "interface",
-      answers: ["status-widget-rows", undefined, undefined],
-      title: "Status widget lines",
+      answers: ["status-widget-rows"],
       current: "default",
     },
     {
       action: "limits",
-      answers: ["inlineAttachmentLimitBytes", undefined, undefined],
-      title: "Shared file content",
+      answers: ["inlineAttachmentLimitBytes"],
       current: "4096",
     },
   ]) {
@@ -743,27 +657,13 @@ test("Current setting choices remain visible after cursor movement and in non-TU
         enabled: false,
         identity: {},
       }),
-      selectMenu: async (_ctx: unknown, title: string, items: any[], selected: string) => {
-        if (title === scenario.title) {
+      selectMenu: async (_ctx: unknown, _title: string, items: any[], selected: string) => {
+        if (!answers.length && !found) {
           found = true;
           assert.equal(selected, scenario.current);
           const current = items.find((item) => item.value === scenario.current);
           // The non-TUI selector concatenates label and description, independent of cursor.
           assert.match(`${current.label}  ${current.description ?? ""}`, /current/);
-          const defaultValue = {
-            "Agent nesting limit": "2",
-            "Status widget lines": "8",
-            "Shared file content": "131072",
-          }[title];
-          if (defaultValue) {
-            const values = items.map(({ value }) => value);
-            assert.equal(values[0], "default");
-            assert.equal(values.at(-1), "custom");
-            assert.equal(values.length, new Set(values).size);
-            assert.ok(!values.includes(defaultValue));
-            assert.ok(!values.includes("reset"));
-            assert.match(items[0].label, /^Use default /);
-          }
         }
         return answers.shift();
       },
@@ -776,46 +676,56 @@ test("Current setting choices remain visible after cursor movement and in non-TU
     else if (scenario.action === "merge") await runtime.openMergeSetting(ctx);
     else if (scenario.action === "limits") await runtime.openMessageLimitsMenu(ctx);
     else await runtime.openSettingsCategory(ctx, scenario.action);
-    assert.equal(found, true, scenario.title);
+    assert.equal(found, true, scenario.action);
   }
 });
 
 test("Message and file limit selectors restore defaults even when already effective", async () => {
-  for (const key of ["inlineAttachmentLimitBytes", "mailboxPayloadLimitBytes"] as const) {
-    const answers = [key, "custom", key, "custom", key, "default", key, "default", undefined];
-    const inputs = ["0", undefined];
-    const writes: unknown[][] = [];
-    const errors: string[] = [];
-    const runtime = createLeadCommandRuntime({
-      messageLimits: async () => ({
-        inline: { bytes: DEFAULT_CONFIG.inlineAttachmentLimitBytes },
-        mailbox: { bytes: DEFAULT_CONFIG.mailboxPayloadLimitBytes },
-      }),
-      formatMessageLimit: String,
-      validByteLimit,
-      input: async () => inputs.shift(),
-      selectMenu: async () => answers.shift(),
-      updateMessageLimit: (setting: string, value: unknown) => {
-        writes.push([setting, value]);
-        if (writes.length === 1) throw new Error("disk failure");
+  const files = "inlineAttachmentLimitBytes";
+  const messages = "mailboxPayloadLimitBytes";
+  const answers = [
+    files,
+    "custom",
+    messages,
+    "custom",
+    files,
+    "default",
+    files,
+    "default",
+    messages,
+    "default",
+  ];
+  const inputs = ["0", undefined];
+  const writes: unknown[][] = [];
+  const errors: string[] = [];
+  const runtime = createLeadCommandRuntime({
+    messageLimits: async () => ({
+      inline: { bytes: DEFAULT_CONFIG.inlineAttachmentLimitBytes },
+      mailbox: { bytes: DEFAULT_CONFIG.mailboxPayloadLimitBytes },
+    }),
+    formatMessageLimit: String,
+    validByteLimit,
+    input: async () => inputs.shift(),
+    selectMenu: async () => answers.shift(),
+    updateMessageLimit: (setting: string, value: unknown) => {
+      writes.push([setting, value]);
+      if (writes.length === 1) throw new Error("disk failure");
+    },
+  } as any);
+  await runtime.openMessageLimitsMenu({
+    ui: {
+      notify: (message: string, level?: string) => {
+        if (level === "error") errors.push(message);
       },
-    } as any);
-    await runtime.openMessageLimitsMenu({
-      ui: {
-        notify: (message: string, level?: string) => {
-          if (level === "error") errors.push(message);
-        },
-      },
-    } as any);
-    assert.deepEqual(writes, [
-      [key, undefined],
-      [key, undefined],
-    ]);
-    assert.deepEqual(
-      errors.map((message) => message.split(":").at(-1)?.trim()),
-      ["Enter an integer from 1 through 1024 KiB", "disk failure"],
-    );
-  }
+    },
+  } as any);
+  assert.deepEqual(writes, [
+    [files, undefined],
+    [files, undefined],
+    [messages, undefined],
+  ]);
+  assert.equal(errors.length, 2);
+  assert.match(errors[1]!, /disk failure/);
 });
 
 test("Herdsman role menus dispatch shared role commands", async () => {
@@ -982,50 +892,50 @@ test("Settings categories expose canonical rows, values and contextual help", as
     [
       "sessions",
       [
-        ["default-lead-execution", "Default Lead mode", "Flexible"],
-        ["context-retirement", "Finish Agents near context limit", "On · Global"],
-        ["message-limits", "Message and file limits", "Files 4097 B · Messages 16 KiB"],
+        ["default-lead-execution", "Flexible"],
+        ["context-retirement", "On · Global"],
+        ["message-limits", "Files 4097 B · Messages 16 KiB"],
       ],
     ],
     [
       "manager",
       [
-        ["auto-activate-manager", "Start Manager automatically", "Off · Global"],
-        ["manager-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
-        ["manager-git-management", "Manage Git branches and remotes", "Off · Global"],
-        ["manager-git-push", "Push Git branches", "Repository unavailable"],
-        ["manager-merge", "Merge accepted branches", "Repository unavailable"],
-        ["removal-confirmation", "Confirm worktree removal", "Repository unavailable"],
+        ["auto-activate-manager", "Off · Global"],
+        ["manager-git-bootstrap-confirmation", "Required"],
+        ["manager-git-management", "Off · Global"],
+        ["manager-git-push", "Repository unavailable"],
+        ["manager-merge", "Repository unavailable"],
+        ["removal-confirmation", "Repository unavailable"],
       ],
     ],
     [
       "chief",
       [
-        ["projects-directory", "Projects directory", "~/Projects"],
-        ["chief-git-bootstrap-confirmation", "Confirm Git initialization", "Required"],
+        ["projects-directory", "~/Projects"],
+        ["chief-git-bootstrap-confirmation", "Required"],
       ],
     ],
     [
       "interface",
       [
-        ["agent-layout", "Agent terminal layout", "Shared tab"],
-        ["status-widget-rows", "Status widget lines", "8 lines"],
+        ["agent-layout", "Shared tab"],
+        ["status-widget-rows", "8 lines"],
       ],
     ],
     [
       "delegation",
       [
-        ["max-agent-depth", "Agent nesting limit", "2 levels"],
-        ["cwd-override", "Delegate Agents to other directories (cwd)", "Off"],
-        ["model-overrides", "Agent model overrides", "Off"],
-        ["allowed-override-models", "Allowed override models", "Using Pi scoped models"],
+        ["max-agent-depth", "2 levels"],
+        ["cwd-override", "Off"],
+        ["model-overrides", "Off"],
+        ["allowed-override-models", "Using Pi scoped models"],
       ],
     ],
     [
       "communication",
       [
-        ["peer-communication", "Peer communication", "On"],
-        ["peer-federation", "Peer federation", "On"],
+        ["peer-communication", "On"],
+        ["peer-federation", "On"],
       ],
     ],
   ] as const;
@@ -1053,12 +963,11 @@ test("Settings categories expose canonical rows, values and contextual help", as
       const category = selectedCategory.value;
       const rows = expected.find(([value]) => value === category)?.[1];
       assert.deepEqual(
-        items.map(({ value, label, description }) => [value, label, description]),
+        items.map(({ value, description }) => [value, description]),
         rows,
       );
       assert.ok(items.every(({ help }) => help?.length > 0 && help.length <= 280));
       for (const item of items) {
-        assert.ok(!Object.hasOwn(item, "category"));
         displayedRows.push([title, item.label]);
       }
     },

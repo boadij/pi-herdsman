@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import fs from "node:fs";
+import { getEventListeners } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -105,7 +106,7 @@ test("managed state accepts paired optional launch identity only", (t) => {
     assert.throws(() => writeAgentState(path, invalid));
 });
 
-test("startup outcome is strict, transient, and independently awaited", async () => {
+test("startup outcome is strict, transient, and independently awaited", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "herdsman-startup-"));
   try {
     const ready = {
@@ -126,8 +127,18 @@ test("startup outcome is strict, transient, and independently awaited", async ()
     await assert.rejects(waitForStartupOutcome(directory, { timeoutMs: 100, signal }), {
       name: "AbortError",
     });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const controller = new AbortController();
+    const pending = waitForStartupOutcome(directory, {
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    t.mock.timers.tick(6_000);
+    assert.equal(await Promise.race([pending, "waiting"]), "waiting");
     writeAgentStartupOutcome(directory, ready);
-    assert.deepEqual(await waitForStartupOutcome(directory, { timeoutMs: 100 }), ready);
+    t.mock.timers.tick(250);
+    assert.deepEqual(await pending, ready);
+    assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
     assert.throws(() =>
       writeAgentStartupOutcome(directory, {
         ...ready,
@@ -233,6 +244,7 @@ test("V5 markers require canonical UUIDs and never contain task text", () => {
   const id = "44444444-4444-4444-8444-444444444444";
   assert.equal(controlMarker(id), `__PI_HERDSMAN_AGENT_V5__:${id}`);
   assert.equal(parseControlMarker(controlMarker(id)), id);
+  assert.equal(parseControlMarker(`__PI_HERDSMAN_WORKER_V3__:${id}`), undefined);
   assert.equal(parseControlMarker(`${controlMarker(id)} task`), undefined);
   assert.equal(parseControlMarker("__PI_HERDSMAN_AGENT_V5__:bad"), undefined);
   assert.equal(parseControlMarker("__PI_HERDSMAN_AGENT_V5__:"), undefined);

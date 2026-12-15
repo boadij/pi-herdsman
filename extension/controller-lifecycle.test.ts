@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, chmodSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { mock, test } from "node:test";
@@ -1765,138 +1766,58 @@ test("lead split-to-tab placement creates a dedicated agents tab", async () => {
   }
 });
 
-test("lead tab placement vetoes an ambiguous current-lead direct root", async () => {
+test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", async (t) => {
+  const { createAgentController } = await import("./agent-controller.ts");
   setLeadEnvironment();
-  writePlacementSetting("tab");
-  const parent = {
-    ...managedState("ambiguous-current-root"),
-    paneId: "ambiguous-current-root-pane",
-  };
-  const direct = {
-    ...managedState("ambiguous-current-sibling", undefined, {
-      paneId: "ambiguous-current-sibling-pane",
-      tabId: "ambiguous-current-sibling-tab",
-      piSessionId: "11111111-1111-4111-8111-111111111111",
-      piSessionFile: "/tmp/ambiguous-current-sibling.jsonl",
+  const caller = { paneId: "lead-pane", tabId: "lead-tab" };
+  process.env.HERDR_PANE_ID = caller.paneId;
+  const direct = managedState("direct-root");
+  const foreign = {
+    ...managedState("foreign-root", undefined, {
+      ...recoveryIdentity("foreign-root"),
+      piSessionId: randomUUID(),
     }),
+    ownerSessionId: randomUUID(),
   };
-  const callerPane = { paneId: "lead-pane", tabId: "lead-tab" };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const directMailbox = agentMailboxPath(WORKSPACE, direct.agentLabel);
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(directMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(directMailbox, direct);
-  registerNativeAgentSession(parent);
-  registerNativeAgentSession(direct);
-  const lifecycle = delegatedLifecycleExecutor(parent, [direct], "/tmp", callerPane);
-  const pi = fakePi({
-    exec: (command, args, options) => {
-      const result = lifecycle.exec(command, args, options);
-      if (command !== "herdr" || !isApiSnapshot(args)) return result;
-      const value = JSON.parse(result.stdout);
-      value.result.snapshot.agents.push(agentFromState(parent));
-      return { ...result, stdout: JSON.stringify(value) };
-    },
-  });
-  registerExtension!(pi.pi as never);
-  await pi.events.get("session_start")![0](undefined, fakeContext());
-  const childMailbox = agentMailboxPath(WORKSPACE, "ambiguous-current-child");
-  try {
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "ambiguous-current-start",
-        {
-          definition: "agent",
-          task: "reject ambiguous root reuse",
-        },
-        undefined,
-        undefined,
-        fakeContext(),
-      );
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    assert.equal(lifecycle.createdTabs(), 1);
-    assert.equal(
-      pi.calls.some((args) => args[0] === "pane" && args[1] === "split"),
-      false,
-    );
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const mailbox of [parentMailbox, directMailbox, childMailbox]) resetAgentMailbox(mailbox);
-    nativeSessions.delete(parent.piSessionId);
-    nativeSessions.delete(direct.piSessionId);
-    realFs.rmSync(join(PI_AGENT_ROOT, "pi-herdsman", "config.json"), {
-      force: true,
+  for (const state of [direct, foreign]) {
+    const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
+    resetAgentMailbox(mailbox);
+    writeAgentState(mailbox, state);
+    registerNativeAgentSession(state);
+    t.after(() => {
+      resetAgentMailbox(mailbox);
+      nativeSessions.delete(state.piSessionId);
     });
   }
-});
-
-test("lead tab placement vetoes ambiguous foreign-herd evidence", async () => {
-  setLeadEnvironment();
-  writePlacementSetting("tab");
-  const parent = {
-    ...managedState("ambiguous-foreign-parent"),
-    paneId: "ambiguous-foreign-parent-pane",
-  };
-  const foreign = {
-    ...managedState("ambiguous-foreign-agent", undefined, {
-      paneId: "ambiguous-foreign-agent-pane",
-      tabId: "ambiguous-foreign-agent-tab",
-      piSessionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
-      piSessionFile: "/tmp/ambiguous-foreign-agent.jsonl",
-    }),
-    ownerSessionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-  };
-  const callerPane = { paneId: "lead-pane", tabId: "lead-tab" };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const foreignMailbox = agentMailboxPath(WORKSPACE, foreign.agentLabel);
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(foreignMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(foreignMailbox, foreign);
-  registerNativeAgentSession(parent);
-  registerNativeAgentSession(foreign);
-  const lifecycle = delegatedLifecycleExecutor(parent, [foreign], "/tmp", callerPane);
+  const lifecycle = delegatedLifecycleExecutor(direct, [foreign], "/tmp", caller);
+  let duplicate: string | undefined;
   const pi = fakePi({
     exec: (command, args, options) => {
       const result = lifecycle.exec(command, args, options);
-      if (command !== "herdr" || !isApiSnapshot(args)) return result;
+      if (!duplicate || command !== "herdr" || !isApiSnapshot(args)) return result;
       const value = JSON.parse(result.stdout);
-      value.result.snapshot.agents.push(agentFromState(foreign));
+      const agents = value.result.snapshot.agents;
+      const match = agents.find((agent: any) => agent.pane_id === duplicate);
+      assert.ok(match);
+      agents.push(match);
       return { ...result, stdout: JSON.stringify(value) };
     },
   });
-  registerExtension!(pi.pi as never);
-  await pi.events.get("session_start")![0](undefined, fakeContext());
-  const childMailbox = agentMailboxPath(WORKSPACE, "ambiguous-foreign-child");
-  try {
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "ambiguous-foreign-start",
-        {
-          definition: "agent",
-          task: "reject foreign ambiguity",
-        },
-        undefined,
-        undefined,
-        fakeContext(),
-      );
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    assert.equal(lifecycle.createdTabs(), 1);
-    assert.equal(
-      pi.calls.some((args) => args[0] === "pane" && args[1] === "split"),
-      false,
-    );
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const mailbox of [parentMailbox, foreignMailbox, childMailbox]) resetAgentMailbox(mailbox);
-    nativeSessions.delete(parent.piSessionId);
-    nativeSessions.delete(foreign.piSessionId);
-    realFs.rmSync(join(PI_AGENT_ROOT, "pi-herdsman", "config.json"), {
-      force: true,
-    });
+  const controller = createAgentController(
+    pi.pi as never,
+    {
+      scope: { kind: "root" },
+      build: HERDSMAN_BUILD,
+      workspaceId: () => WORKSPACE,
+      snapshotDependencies: { runtimeForLabel: () => undefined, readRootOwners: () => [] },
+    } as any,
+  );
+  t.after(() => controller.abortSession());
+  const context = fakeContext() as any;
+  assert.equal(await controller.reusableLeadTab(context), "delegated-tab");
+  for (const state of [direct, foreign]) {
+    duplicate = state.paneId;
+    assert.equal(await controller.reusableLeadTab(context), undefined, state.agentLabel);
   }
 });
 
@@ -15465,107 +15386,145 @@ test("rejects an invalid generated collision label after releasing its claim", a
   }
 });
 
-test("assignment launch handles delayed official Pi session identity", async () => {
-  const expectedSession = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-  const cases = [
-    {
-      label: "delayed-session-agent",
-      task: "delayed identity",
-      session: (count: number) => (count < 3 ? null : expectedSession),
-      expectedCount: 4,
-      retry: false,
-    },
-    {
-      label: "null-session-agent",
-      task: "retry null identity",
-      session: (count: number) => (count === 1 ? null : expectedSession),
-      expectedCount: 3,
-      retry: true,
-    },
-  ];
-
-  for (const { label, task, session, expectedCount, retry } of cases) {
+for (const mode of ["delayed", "null", "missing", "aborted", "wrong-generation"]) {
+  test(`assignment launch settles official Pi session identity: ${mode}`, async (t) => {
     setLeadEnvironment();
-    const startup = startupExecutor(label, session, undefined, undefined, retry);
-    const pi = fakePi({ exec: startup.exec });
+    const label = `session-${mode}`;
+    const controller = new AbortController();
+    const succeeds = mode === "delayed" || mode === "null";
+    let elapsed = 0;
+    let advance: NodeJS.Immediate | undefined;
+    const startup = startupExecutor(
+      label,
+      (count) => {
+        if (mode === "wrong-generation" || (succeeds && count > (mode === "null" ? 1 : 2)))
+          return DEFAULT_PI_SESSION_ID;
+        if (mode === "aborted") {
+          advance = setImmediate(() => controller.abort());
+          return null;
+        }
+        if (elapsed === 0) {
+          t.mock.timers.enable({ apis: ["setTimeout"] });
+          // The controller imports its promise delay by name.
+          syncBuiltinESMExports();
+        }
+        elapsed += 250;
+        assert.ok(elapsed <= 3_000, "identity grace did not end");
+        advance = setImmediate(() => t.mock.timers.tick(250));
+        return null;
+      },
+      undefined,
+      undefined,
+      mode === "null",
+      undefined,
+      "/tmp",
+      AGENT_ID,
+      false,
+      true,
+    );
+    let started = false;
+    let stopped = false;
+    const pi = fakePi({
+      exec: (command, args, options) => {
+        if (options?.signal?.aborted) throw new Error("aborted executor signal");
+        if (command === "herdr" && isPreservePaneStop(args)) stopped = true;
+        if (command === "herdr" && args[0] === "pane" && args[1] === "process-info")
+          return {
+            stdout: JSON.stringify({
+              id: AGENT_ID,
+              result: {
+                process_info: {
+                  pane_id: "startup-pane",
+                  shell_pid: 123,
+                  foreground_process_group_id: started && !stopped ? 999 : 123,
+                  foreground_processes:
+                    started && !stopped
+                      ? [
+                          { pid: 123, argv0: "/bin/zsh" },
+                          { pid: 999, argv0: "/usr/local/bin/pi" },
+                        ]
+                      : [{ pid: 123, argv0: "/bin/zsh" }],
+                },
+              },
+            }),
+            stderr: "",
+            code: 0,
+          };
+        const result = startup.exec(command, args, options);
+        if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
+          started = true;
+          if (mode === "wrong-generation") {
+            const outcome = readAgentStartupOutcome(startup.mailbox);
+            assert.ok(outcome);
+            writeAgentStartupOutcome(startup.mailbox, { ...outcome, runId: randomUUID() });
+          }
+        }
+        return result;
+      },
+    });
     registerExtension!(pi.pi as never);
     seedLeadRole(fakeContext(pi.entries));
     await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries));
     try {
       const result = await registeredAgentTool(pi, "delegate").execute(
         "id",
-        { definition: "agent", label, task },
-        undefined,
+        { definition: "agent", label, task: mode },
+        controller.signal,
         undefined,
         fakeContext(pi.entries),
       );
-      assert.equal(result.details.ok, true, JSON.stringify(result.details));
-      assert.equal(startup.getCount(), expectedCount);
-      assert.equal(result.details.session_id, expectedSession);
-      if (!retry)
-        assert.equal(
-          pi.calls.some((args) => isPreservePaneStop(args)),
-          false,
+      if (succeeds) {
+        assert.ok(elapsed > 0);
+        assert.equal(result.details.ok, true, JSON.stringify(result.details));
+        assert.equal(result.details.session_id, DEFAULT_PI_SESSION_ID);
+        assert.equal(stopped, false);
+        return;
+      }
+      assert.equal(result.details.ok, false, JSON.stringify(result.details));
+      if (mode === "aborted") {
+        assert.equal(controller.signal.aborted, true);
+        assert.equal(result.details.error.category, "internal_failure");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(startup.getCount(), 1);
+      } else if (mode === "missing") {
+        assert.equal(result.details.error.category, "invalid_request");
+        assert.match(
+          result.details.error.message,
+          /official Pi integration did not report its session identity/,
         );
+        assert.equal(result.details.error.retryAttempted, true);
+      } else {
+        assert.equal(result.details.error.category, "target_not_found");
+        assert.match(result.details.error.message, /startup identity did not match/);
+      }
+      assert.equal(pi.calls.filter((args) => isPreservePaneStop(args)).length, 1);
+      assert.equal(pi.calls.filter((args) => isPaneClose(args) || isTabClose(args)).length, 1);
+      const firstCleanupIndex = pi.calls.findIndex((args) => isPreservePaneStop(args));
+      assert.equal(
+        pi.execOptions
+          .filter((_options, index) => {
+            if (index < firstCleanupIndex) return false;
+            const args = pi.calls[index];
+            return (
+              isPreservePaneStop(args) || isPaneClose(args) || isTabClose(args) || isHerdrList(args)
+            );
+          })
+          .some((options) => options.signal?.aborted === true),
+        false,
+      );
+      assert.equal(readAgentState(startup.mailbox), undefined);
     } finally {
+      clearImmediate(advance);
+      if (elapsed) {
+        t.mock.timers.reset();
+        syncBuiltinESMExports();
+      }
+      startup.stopMailboxConsumer();
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(startup.mailbox);
     }
-  }
-});
-
-test("managed startup accepts matching outcome after five seconds", async (t) => {
-  setLeadEnvironment();
-  const label = "delayed-mailbox-startup";
-  const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
-  const abort = new AbortController();
-  let delayedState: ManagedAgentState | undefined;
-  let restoreTimer: ReturnType<typeof setTimeout> | undefined;
-  const pi = fakePi({
-    exec: async (command, args, options) => {
-      const result = await startup.exec(command, args, options);
-      if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
-        delayedState = readAgentState(startup.mailbox);
-        const delayedOutcome = readAgentStartupOutcome(startup.mailbox);
-        assert.ok(delayedState);
-        assert.ok(delayedOutcome);
-        realFs.rmSync(startup.mailbox, { recursive: true, force: true });
-        if (!abort.signal.aborted)
-          restoreTimer = setTimeout(() => {
-            writeAgentState(startup.mailbox, delayedState!);
-            writeAgentStartupOutcome(startup.mailbox, delayedOutcome);
-          }, 6_000);
-      }
-      return result;
-    },
   });
-  registerExtension!(pi.pi as never);
-  seedLeadRole(fakeContext(pi.entries));
-  await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries));
-  let pending: ReturnType<ReturnType<typeof registeredAgentTool>["execute"]> | undefined;
-  try {
-    pending = registeredAgentTool(pi, "delegate").execute(
-      "id",
-      { definition: "agent", label, task: "wait for delayed mailbox state" },
-      abort.signal,
-      undefined,
-      fakeContext(pi.entries),
-    );
-    void pending.catch(() => {});
-    await t.waitFor(() => assert.ok(delayedState, "agent start did not run"), {
-      timeout: 5_000,
-    });
-    const result = await pending;
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-  } finally {
-    abort.abort();
-    if (restoreTimer) clearTimeout(restoreTimer);
-    if (pending) await pending.catch(() => {});
-    startup.stopMailboxConsumer();
-    pi.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(startup.mailbox);
-  }
-});
+}
 
 test("managed startup reports the validated child initialization stage", async () => {
   setLeadEnvironment();
@@ -16008,175 +15967,6 @@ test("empty early launch cleans exact resources and same-label retry creates one
   assert.equal(readAgentState(startup.mailbox)?.agentLabel, label);
   pi.events.get("session_shutdown")?.[0]();
   resetAgentMailbox(startup.mailbox);
-});
-
-test("assignment launch bounds missing official Pi session identity grace", async () => {
-  setLeadEnvironment();
-  const label = "agent";
-  const startup = startupExecutor(
-    label,
-    () => null,
-    undefined,
-    undefined,
-    false,
-    undefined,
-    "/tmp",
-    AGENT_ID,
-    false,
-    true,
-    true,
-  );
-  let started = false;
-  let stopped = false;
-  const pi = fakePi({
-    exec: (command, args, options) => {
-      if (command === "herdr" && isPreservePaneStop(args)) stopped = true;
-      if (command === "herdr" && args[0] === "pane" && args[1] === "process-info")
-        return {
-          stdout: JSON.stringify({
-            id: AGENT_ID,
-            result: {
-              process_info: {
-                pane_id: "startup-pane",
-                shell_pid: 123,
-                foreground_process_group_id: started && !stopped ? 999 : 123,
-                foreground_processes:
-                  started && !stopped
-                    ? [
-                        { pid: 123, argv0: "/bin/zsh" },
-                        { pid: 999, argv0: "/usr/local/bin/pi" },
-                      ]
-                    : [{ pid: 123, argv0: "/bin/zsh" }],
-              },
-            },
-          }),
-          stderr: "",
-          code: 0,
-        };
-      const result = startup.exec(command, args, options);
-      if (command === "herdr" && args[0] === "agent" && args[1] === "start") started = true;
-      return result;
-    },
-  });
-  registerExtension!(pi.pi as never);
-  seedLeadRole(fakeContext(pi.entries));
-  await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries));
-  const result = await registeredAgentTool(pi, "delegate").execute(
-    "id",
-    {
-      definition: "agent",
-      task: "missing identity",
-    },
-    undefined,
-    undefined,
-    fakeContext(pi.entries),
-  );
-  assert.equal(startup.getCount(), 11);
-  assert.equal(result.details.error.category, "invalid_request");
-  assert.match(
-    result.details.error.message,
-    /official Pi integration did not report its session identity/,
-  );
-  assert.equal(result.details.error.retryAttempted, true);
-  assert.equal(pi.calls.filter((args) => isPreservePaneStop(args)).length, 1);
-  assert.equal(pi.calls.filter((args) => isPaneClose(args) || isTabClose(args)).length, 1);
-  pi.events.get("session_shutdown")?.[0]();
-});
-
-test("assignment integration grace aborts without a later lookup or timer", async () => {
-  setLeadEnvironment();
-  const controller = new AbortController();
-  const label = "aborted-session-agent";
-  const startup = startupExecutor(
-    label,
-    () => null,
-    (count) => {
-      if (count === 1) setTimeout(() => controller.abort(), 10);
-    },
-    undefined,
-    false,
-    undefined,
-    "/tmp",
-    AGENT_ID,
-    false,
-    true,
-  );
-  let started = false;
-  let stopped = false;
-  const pi = fakePi({
-    exec: (command, args, options) => {
-      if (options?.signal?.aborted) throw new Error("aborted executor signal");
-      if (command === "herdr" && isPreservePaneStop(args)) stopped = true;
-      if (command === "herdr" && args[0] === "pane" && args[1] === "process-info")
-        return {
-          stdout: JSON.stringify({
-            id: AGENT_ID,
-            result: {
-              process_info: {
-                pane_id: "startup-pane",
-                shell_pid: 123,
-                foreground_process_group_id: started && !stopped ? 999 : 123,
-                foreground_processes:
-                  started && !stopped
-                    ? [
-                        { pid: 123, argv0: "/bin/zsh" },
-                        { pid: 999, argv0: "/usr/local/bin/pi" },
-                      ]
-                    : [{ pid: 123, argv0: "/bin/zsh" }],
-              },
-            },
-          }),
-          stderr: "",
-          code: 0,
-        };
-      const result = startup.exec(command, args, options);
-      if (command === "herdr" && args[0] === "agent" && args[1] === "start") started = true;
-      return result;
-    },
-  });
-  registerExtension!(pi.pi as never);
-  seedLeadRole(fakeContext(pi.entries));
-  await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries));
-  const startedAt = Date.now();
-  const result = await registeredAgentTool(pi, "delegate").execute(
-    "id",
-    { definition: "agent", label, task: "abort identity" },
-    controller.signal,
-    undefined,
-    fakeContext(pi.entries),
-  );
-  assert.ok(Date.now() - startedAt < 2500);
-  assert.equal(result.details.error.category, "internal_failure");
-  assert.equal(startup.getCount(), 1);
-  const cleanupCalls = pi.calls.filter(
-    (args) =>
-      isPreservePaneStop(args) || isPaneClose(args) || isTabClose(args) || isHerdrList(args),
-  );
-  assert.equal(
-    cleanupCalls.some((args) => isTabClose(args) || isPaneClose(args)),
-    true,
-  );
-  assert.equal(
-    cleanupCalls.some((args) => isPreservePaneStop(args)),
-    true,
-  );
-  const firstCleanupIndex = pi.calls.findIndex((args) => isPreservePaneStop(args));
-  assert.equal(
-    pi.execOptions
-      .filter((_options, index) => {
-        if (index < firstCleanupIndex) return false;
-        const args = pi.calls[index];
-        return (
-          isPreservePaneStop(args) || isPaneClose(args) || isTabClose(args) || isHerdrList(args)
-        );
-      })
-      .some((options) => options.signal?.aborted === true),
-    false,
-  );
-  assert.equal(readAgentState(startup.mailbox), undefined);
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(startup.getCount(), 1);
-  pi.events.get("session_shutdown")?.[0]();
 });
 
 test("missing child bootstrap initializer prevents managed readiness", async () => {

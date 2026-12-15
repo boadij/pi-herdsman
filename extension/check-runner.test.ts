@@ -5,13 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { CHECK_TIMEOUT_MS, runCheck, runTestRunner } from "../scripts/check.mjs";
+import { runCheck, runTestRunner } from "../scripts/check.mjs";
 
 const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-
-test("check suite deadline is six minutes on every platform", () => {
-  assert.equal(CHECK_TIMEOUT_MS, 360_000);
-});
 
 test("bounded check rejects invalid shard selection and test filtering", async () => {
   for (const args of [

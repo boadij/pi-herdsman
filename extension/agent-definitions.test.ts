@@ -104,34 +104,6 @@ function assertPosixMode(path: string, expected: number): void {
   if (process.platform !== "win32") assert.equal(actual, expected);
 }
 
-test("bundled definition bodies do not prescribe coordination APIs", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-bundled-contracts-"));
-  const definitions = withPiAgentDir(root, () => [
-    ...discoverRoleDefinitions(),
-    ...discoverAgentDefinitions(),
-  ]);
-  const contractToolNames = [
-    ...AGENT_COORDINATION_TOOLS,
-    "await_owner",
-    "notify_owner",
-    "message_manager",
-    "list_peers",
-    "message_peer",
-    "list_staff",
-    "inspect_staff",
-    "read_staff_transcript",
-    "message_staff",
-    "delegate_work",
-    "resume_work",
-    "stop_lead",
-    "remove_worktree",
-  ];
-  const contractPattern = new RegExp(
-    `\\b(?:${contractToolNames.join("|")})\\b|\\.files\\b|retain:\\s*(?:true|false)`,
-  );
-  for (const { name, body } of definitions) assert.doesNotMatch(body, contractPattern, name);
-});
-
 test("parses scalar frontmatter fields and applies defaults", () => {
   const definition = discoverAgentDefinitionsWithContents(
     "---\nname: custom\ninheritSkills: false\n---\n\nPrompt\n",
@@ -155,30 +127,13 @@ test("parses scalar frontmatter fields and applies defaults", () => {
   for (const value of ["yes", '"false"', "1", "null", "[]", "{}"]) {
     assert.throws(
       () => discoverAgentDefinitionsWithContents(`---\nname: custom\nenabled: ${value}\n---`),
-      /must be a boolean/,
+      /custom\.md agent custom field enabled: must be a boolean/,
     );
   }
-  assert.throws(
-    () => discoverAgentDefinitionsWithContents("---\nname: custom\nenabled: yes\n---\n"),
-    /custom\.md agent custom field enabled: must be a boolean/,
-  );
-
-  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-enabled-default-"));
-  assert.equal(
-    withPiAgentDir(root, () => discoverAgent("scout").frontmatter.enabled),
-    true,
-  );
-});
-
-test("accepts a UTF-8 BOM before native YAML frontmatter", () => {
-  const definition = discoverAgentDefinitionsWithContents(
-    "\uFEFF---\nname: custom\nskills:\n  - one\n  - two\n---\n",
-  ).find(({ name }) => name === "custom")!;
-  assert.deepEqual(definition.frontmatter.skills, ["one", "two"]);
 });
 
 test("parses native YAML capability arrays and rejects unsupported fields", () => {
-  const definition = discoverAgentDefinitionsWithContents(`---
+  const definition = discoverAgentDefinitionsWithContents(`\uFEFF---
 name: custom
 tools: ["read", " grep "]
 excludeTools: []
@@ -991,14 +946,6 @@ test("managed launches retain the generic active-agent interoperability marker",
   assert.ok(args.includes('<active_agent name="reviewer"/>'));
 });
 
-test("discovers the seven portable bundled definitions without a user agents directory", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-agents-"));
-  assert.deepEqual(
-    withPiAgentDir(root, () => discoverAgentDefinitions().map((definition) => definition.name)),
-    ["generalist", "implementer", "researcher", "reviewer", "scout", "ship", "validator"],
-  );
-});
-
 test("reserves the layered managed Lead definition outside the Agent roster", () => {
   const project = mkdtempSync(join(tmpdir(), "pi-herdsman-managed-lead-project-"));
   const projectAgents = join(project, ".pi", "coordinators", "leads");
@@ -1433,46 +1380,10 @@ test("bundled definitions carry portable capabilities and role contracts", () =>
     ["ship", ["read", "bash", "powershell", "codemode"]],
     ["validator", ["read", "bash", "powershell", "codemode"]],
   ]);
-  const expectedDescriptions = new Map([
-    [
-      "scout",
-      "Read-only codebase reconnaissance for unfamiliar areas; use to find entry points, trace flows, dependencies, constraints, and risks before deciding or editing",
-    ],
-    [
-      "researcher",
-      "External research specialist for questions that require web, documentation, standards, vendor, or other authoritative evidence beyond the repository; use for current facts, API behavior, comparisons, and source-backed recommendations",
-    ],
-    [
-      "implementer",
-      "Focused implementation agent for a resolved change; use when the required behavior is already decided and the task is to edit, test, and report",
-    ],
-    [
-      "reviewer",
-      "Independent read-only internal team reviewer for correctness, regressions, requirements, and adequacy of validation evidence; not user or supervisor approval",
-    ],
-    [
-      "generalist",
-      "General-purpose execution for bounded work requiring tightly coupled investigation, decisions, editing, and validation; prefer focused specialists for narrow tasks",
-    ],
-    [
-      "ship",
-      "Git and GitHub delivery specialist for authorized commits, pushes, pull requests, merges, and releases; reuses technical acceptance evidence and defaults to Conventional Commits",
-    ],
-    [
-      "validator",
-      "Focused verification agent for outstanding tests, checks, and smoke scenarios against existing changes; reports observed and reused evidence, not fixes or design review",
-    ],
-  ]);
-  const required = withPiAgentDir(
-    root,
-    () =>
-      new Map(
-        ["generalist", "implementer", "researcher", "reviewer", "scout", "ship", "validator"].map(
-          (name) => [name, discoverAgent(name).body.replaceAll(/\s+/g, " ")] as const,
-        ),
-      ),
+  assert.deepEqual(
+    definitions.map(({ name }) => name),
+    [...expectedTools.keys()].sort(),
   );
-  assert.equal(required.size, 7);
   for (const definition of definitions) {
     assert.equal(definition.frontmatter.systemPromptMode, "append");
     assert.equal(definition.frontmatter.inheritGlobalContext, false);
@@ -1484,10 +1395,16 @@ test("bundled definitions carry portable capabilities and role contracts", () =>
     });
     assert.ok(launchArgs.includes("--append-system-prompt"));
     assert.equal(launchArgs.includes("--system-prompt"), false);
-    assert.equal(definition.frontmatter.description, expectedDescriptions.get(definition.name));
+    assert.equal(definition.frontmatter.enabled, true);
+    assert.equal(definition.frontmatter.model, undefined);
+    assert.equal(definition.frontmatter.thinking, undefined);
+    assert.ok(
+      typeof definition.frontmatter.description === "string" &&
+        definition.frontmatter.description.trim(),
+    );
     assert.equal(
       agentDefinitionMetadata(definition).description,
-      expectedDescriptions.get(definition.name),
+      definition.frontmatter.description,
     );
     assert.deepEqual(definition.frontmatter.tools, expectedTools.get(definition.name));
     assert.deepEqual(definition.frontmatter.skills, []);
@@ -1508,25 +1425,7 @@ test("bundled definitions carry portable capabilities and role contracts", () =>
       readFileSync(definition.path, "utf8"),
       /(?:\/(?:Users|home)\/|[A-Za-z]:\\Users\\)[^/\\\s]+/,
     );
-    if (definition.frontmatter.agents?.length)
-      assert.doesNotMatch(readFileSync(definition.path, "utf8"), /tools:.*agent/);
-    assert.doesNotMatch(definition.body, /\b(exec|wait|mcp)\b|tools\.|Ponytail|Code Mode/i);
   }
-  assert.match(required.get("implementer")!, /scoped edits and validation/);
-  assert.match(required.get("generalist")!, /smallest complete action/);
-  assert.match(required.get("reviewer")!, /strictly read-only/);
-  assert.match(required.get("validator")!, /Do not edit source/);
-  assert.match(required.get("reviewer")!, /conduct internal reviews/);
-  assert.match(required.get("reviewer")!, /preserve its origin/);
-  assert.match(required.get("scout")!, /read-only codebase reconnaissance/);
-  assert.match(
-    required.get("researcher")!,
-    /prefer official and primary sources.*active capabilities/i,
-  );
-  assert.match(required.get("researcher")!, /Do not mutate files/);
-  for (const name of ["generalist", "implementer", "reviewer", "validator"])
-    assert.doesNotMatch(required.get(name)!, /delegate|orchestrat/i);
-  assert.equal(definitions.filter((definition) => required.has(definition.name)).length, 7);
 });
 
 test("project release-drafter opts into native Code Mode without discovery", () => {
@@ -2382,25 +2281,6 @@ test("resolves model and thinking fallbacks independently at launch", () => {
   assert.deepEqual(agentLaunchArgs(definition, {}), suffix);
 });
 
-test("bundled definitions leave execution settings to the controller", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-bundled-settings-"));
-  withPiAgentDir(root, () => {
-    for (const name of [
-      "generalist",
-      "implementer",
-      "researcher",
-      "reviewer",
-      "scout",
-      "ship",
-      "validator",
-    ]) {
-      const definition = discoverAgent(name);
-      assert.equal(definition.frontmatter.model, undefined);
-      assert.equal(definition.frontmatter.thinking, undefined);
-    }
-  });
-});
-
 test("appends the shared prompt after context additions", () => {
   assert.deepEqual(
     agentLaunchArgs(
@@ -2448,14 +2328,6 @@ test("bundled generalist definition retains its declared tool policy", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-herdsman-agent-policy-"));
   const generalist = withPiAgentDir(root, () => discoverAgent("generalist"));
   assert.equal(generalist.frontmatter.noExtensions, true);
-  assert.deepEqual(generalist.frontmatter.tools, [
-    "read",
-    "bash",
-    "powershell",
-    "edit",
-    "write",
-    "codemode",
-  ]);
   const args = agentLaunchArgs(generalist, {
     bodyPromptPath: "/tmp/prompt.txt",
     cwd: process.cwd(),

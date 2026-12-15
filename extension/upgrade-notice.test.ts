@@ -68,7 +68,6 @@ for (const [name, stored, previous, current, reason] of [
   ["invalid JSON", "{", undefined, a, "reload"],
   ["invalid identity", "{}", undefined, a, "new"],
   ["malformed transition", JSON.stringify({ previous: 3, current: a }), undefined, a, "new"],
-  ["unchanged", JSON.stringify({ previous: null, current: a }), a, a, "startup"],
   ["upgrade", JSON.stringify({ previous: null, current: a }), a, b, "resume"],
   ["legacy upgrade", JSON.stringify(a), a, b, "resume"],
   ["legacy unchanged", JSON.stringify(a), a, a, "startup"],

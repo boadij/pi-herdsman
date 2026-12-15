@@ -46,7 +46,6 @@ import {
   listCoordinationMessagePaths,
   managerDescriptorPath,
   claimManagerLease,
-  requireHerdrManagerPlacement,
   removeChiefMessage,
   readChiefMessage,
   readProjectAssignment,
@@ -102,270 +101,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-test("Manager Required evidence route removes persisted evidence and cancellation preserves it", async (t) => {
-  const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
-  setLeadEnvironment();
-  const socket = join(tmpdir(), `manager-evidence-ui-${randomUUID()}.sock`);
-  process.env.HERDR_SOCKET_PATH = socket;
-  const runtimeStorage = supervisionRuntime(socket);
-  t.after(() => {
-    rmSync(runtimeStorage.root, { recursive: true, force: true });
-    delete process.env.HERDR_SOCKET_PATH;
-    setLeadEnvironment();
-  });
-  class Container {
-    addChild() {}
-    clear() {}
-    render() {
-      return [];
-    }
-  }
-  class SelectList {
-    selectedIndex = 0;
-    onSelect?: (item: any) => void;
-    readonly items: any[];
-    constructor(items: any[]) {
-      this.items = items;
-    }
-    setSelectedIndex(index: number) {
-      this.selectedIndex = index;
-    }
-    handleInput(data: string) {
-      if (data === "\r") this.onSelect?.(this.items[this.selectedIndex]);
-    }
-  }
-  class Text {
-    constructor(..._args: any[]) {}
-  }
-  class DynamicBorder {
-    constructor(..._args: any[]) {}
-  }
-  const fixtureDir = mkdtempSync(join(tmpdir(), "manager-evidence-route-"));
-  t.after(() => rmSync(fixtureDir, { recursive: true, force: true }));
-  const baselineSnapshotPath = join(fixtureDir, "baseline-review.md");
-  const snapshotPath = join(fixtureDir, "required-review.md");
-  const assignmentId = randomUUID();
-  const evidenceId1 = randomUUID();
-  const evidenceId2 = randomUUID();
-  const snapshotBytes = "immutable evidence snapshot\n";
-  writeFileSync(baselineSnapshotPath, "baseline snapshot\n");
-  writeFileSync(snapshotPath, snapshotBytes);
-  const acceptedAgentStatePath = join(fixtureDir, "accepted-agent.jsonl");
-  const acceptedAgentStateBytes = `${JSON.stringify({ assignment: assignmentId, acceptedEvidence: [evidenceId2] })}\n`;
-  writeFileSync(acceptedAgentStatePath, acceptedAgentStateBytes);
-  const assignment = {
-    version: 2 as const,
-    id: assignmentId,
-    repoKey: "repo-ui",
-    branch: "feature/ui-evidence",
-    text: "work",
-    requiredEvidence: [
-      {
-        id: evidenceId1,
-        name: "shared.md",
-        sourceAssignmentId: assignmentId,
-        path: baselineSnapshotPath,
-        sha256: createHash("sha256").update("baseline snapshot\n").digest("hex"),
-      },
-      {
-        id: evidenceId2,
-        name: "shared.md",
-        sourceAssignmentId: assignmentId,
-        path: snapshotPath,
-        sha256: createHash("sha256").update(snapshotBytes).digest("hex"),
-      },
-    ],
-  };
-  writeProjectAssignment(runtimeStorage, assignment);
-  const managerLease = claimManagerLease(
-    {
-      build: HERDSMAN_BUILD,
-      piSessionId: "manager-ui",
-      paneId: "manager-ui-pane",
-      tabId: "manager-ui-tab",
-      repoKey: assignment.repoKey,
-      canonicalRepoKey: join(tmpdir(), "mock-manager-repo"),
-      workspaceId: WORKSPACE,
-    },
-    runtimeStorage,
-  );
-  t.after(() => managerLease.release());
-  const manager = requireHerdrManagerPlacement(managerLease.descriptor);
-  const projectRuntime = createLeadProjectRuntime({
-    leadRuntime: { roleSuspended: false } as any,
-    activeRole: () => "manager",
-    currentManager: async () => manager,
-    managerLease: () => ({ descriptor: manager }),
-    sameManagerDescriptor: (left: any, right: any) =>
-      left.piSessionId === right.piSessionId && left.leaseId === right.leaseId,
-    worktreeGroupScope: async () => ({
-      repoKey: manager.repoKey,
-      primaryWorkspaceId: manager.workspaceId,
-    }),
-    supervisionRuntime: () => runtimeStorage,
-    readProjectAssignment,
-    listProjectAssignments,
-    withProjectAssignmentLock: async (
-      _repo: string,
-      _branch: string,
-      operation: () => Promise<unknown>,
-    ) => operation(),
-    writeProjectAssignment,
-    resolveMessageFiles: () => [],
-  } as any);
-  const snapshot = {
-    workspaces: [],
-    project: "ui-project",
-    work: [{ branch: assignment.branch, session: "lead-ui", status: "active" }],
-    leads: [],
-  };
-  const state = {
-    chiefMode: "inactive",
-    controllerRole: "manager",
-    roleSuspended: false,
-    managerLease: undefined,
-    chiefLease: undefined,
-    leadContext: undefined,
-    chiefModeGeneration: 0,
-    sessionGeneration: 0,
-    chiefActivationRollback: false,
-    instanceId: "ui-test",
-  };
-  const runtime = createLeadSupervisionRuntime({
-    activeRole: () => "manager",
-    state,
-    pi: {},
-    herdrSessionSnapshot: async () => ({
-      agents: [],
-      panes: [],
-      workspaces: [],
-    }),
-    managedAgentSnapshots: async () => ({ agents: [] }),
-    loadSnapshot: async () => snapshot,
-    managerSupervisionItems: (value: any) =>
-      value.work.map((work: any) => ({ kind: "work", work })),
-    presentationReports: () => [],
-    orderedSupervisionLeads: () => [],
-    formatSupervisionNotification: () => "",
-    tui: {
-      Container,
-      SelectList,
-      Text,
-      DynamicBorder,
-      matchesKey: () => false,
-      Key: { ctrl: () => "" },
-    },
-  } as any);
-  const ctx = fakeContext() as any;
-  ctx.mode = "tui";
-  const notices: string[] = [];
-  ctx.ui.notify = (message: string) => notices.push(message);
-  let component: any;
-  let customCalls = 0;
-  const menuTitles: string[] = [];
-  const removals: Array<{ branch: string; id: string; assignment: unknown }> = [];
-  const runRoute = async (confirmation: "confirm" | "cancel") => {
-    customCalls = 0;
-    await runtime.refresh(ctx);
-    ctx.ui.custom = (factory: any) => {
-      customCalls++;
-      if (customCalls > 1) return Promise.resolve(undefined);
-      return new Promise((resolve) => {
-        component = factory(
-          { requestRender: () => undefined },
-          {
-            fg: (_color: string, text: string) => text,
-            bold: (text: string) => text,
-          },
-          tuiMenuKeybindings,
-          resolve,
-        );
-        setImmediate(() => component.handleInput("\r"));
-      });
-    };
-    const menuChoices = ["required-evidence", evidenceId2, "remove", confirmation];
-    let choice = 0;
-    await runtime.openOverview(ctx, {
-      focusLead: async () => undefined,
-      stopProjectLead: async () => undefined,
-      activateProjectLead: async () => undefined,
-      removeWorktree: async () => {
-        throw new Error("unexpected worktree removal");
-      },
-      inspectRequiredEvidence: (branch: string, context: any) =>
-        projectRuntime.inspectRequiredEvidence(branch, context),
-      removeRequiredEvidence: async (branch: string, id: string, selected: unknown) => {
-        removals.push({ branch, id, assignment: selected });
-        await projectRuntime.removeRequiredEvidence(branch, id, selected as any, ctx);
-      },
-      selectMenu: async (_ctx: unknown, title: string, items: readonly any[]) => {
-        menuTitles.push(title);
-        if (title === assignment.branch) {
-          assert.ok(items.some((item) => item.value === "required-evidence"));
-          assert.equal(
-            items.some((item) => item.value === "focus"),
-            false,
-            "Focus is unavailable when the assigned work item has no live Lead",
-          );
-        }
-        if (title.startsWith("Retained evidence ·")) {
-          assert.deepEqual(
-            items.map((item) => item.value),
-            [evidenceId1, evidenceId2],
-          );
-          assert.ok(
-            items[1].label.includes(`${evidenceId2} · shared.md · project ${assignmentId}`),
-          );
-        }
-        if (title === `${evidenceId2}\nshared.md\nOrigin: project assignment ${assignmentId}`)
-          assert.ok(items.some((item) => item.value === "remove"));
-        return menuChoices[choice++];
-      },
-    } as any);
-  };
-
-  const beforeCancel = readProjectAssignment(runtimeStorage, assignment.repoKey, assignment.branch);
-  await runRoute("cancel");
-  assert.deepEqual(
-    readProjectAssignment(runtimeStorage, assignment.repoKey, assignment.branch),
-    beforeCancel,
-    "cancel preserves the persisted ProjectAssignment",
-  );
-  assert.deepEqual(readFileSync(baselineSnapshotPath, "utf8"), "baseline snapshot\n");
-  assert.deepEqual(readFileSync(snapshotPath, "utf8"), snapshotBytes);
-  assert.deepEqual(readFileSync(acceptedAgentStatePath, "utf8"), acceptedAgentStateBytes);
-  assert.deepEqual(notices, []);
-  assert.deepEqual(removals, []);
-
-  menuTitles.length = 0;
-  await runRoute("confirm");
-  assert.deepEqual(notices, [
-    "Required evidence removed. Existing Agent assignments and snapshots are unchanged.",
-  ]);
-  assert.deepEqual(menuTitles, [
-    "feature/ui-evidence",
-    "Retained evidence · feature/ui-evidence",
-    `${evidenceId2}\nshared.md\nOrigin: project assignment ${assignmentId}`,
-    `Remove required evidence ${evidenceId2}?`,
-  ]);
-  assert.deepEqual(removals, [
-    { branch: assignment.branch, id: evidenceId2, assignment: beforeCancel },
-  ]);
-  const afterConfirm = readProjectAssignment(runtimeStorage, assignment.repoKey, assignment.branch);
-  assert.equal(afterConfirm?.id, beforeCancel?.id);
-  assert.equal(afterConfirm?.branch, beforeCancel?.branch);
-  assert.deepEqual(
-    afterConfirm?.requiredEvidence?.map(({ id }) => id),
-    [evidenceId1],
-  );
-  assert.deepEqual(readFileSync(baselineSnapshotPath, "utf8"), "baseline snapshot\n");
-  assert.deepEqual(readFileSync(snapshotPath, "utf8"), snapshotBytes);
-  assert.deepEqual(readFileSync(acceptedAgentStatePath, "utf8"), acceptedAgentStateBytes);
-  assert.ok(
-    menuTitles.some((title) => title.startsWith(`Remove required evidence ${evidenceId2}?`)),
-  );
-});
-
 test("registered Manager command removes persisted required evidence through the production bridge", async (t) => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "evidence-manager-pane";
@@ -377,23 +112,28 @@ test("registered Manager command removes persisted required evidence through the
   const evidenceId = randomUUID();
   const fixtureDir = mkdtempSync(join(tmpdir(), "manager-evidence-bridge-"));
   const repoKey = fixtureDir;
-  const snapshotPath = join(fixtureDir, "required.md");
-  writeFileSync(snapshotPath, "required evidence\n");
+  const branch = "feature/evidence-bridge";
+  const requiredEvidence = [randomUUID(), evidenceId].map((id) => {
+    const path = join(fixtureDir, id);
+    writeFileSync(path, id);
+    return {
+      id,
+      name: "required.md",
+      sourceAssignmentId: assignmentId,
+      path,
+      sha256: createHash("sha256").update(id).digest("hex"),
+    };
+  });
+  const accepted = join(fixtureDir, "accepted-agent.jsonl");
+  const state = JSON.stringify({ assignment: assignmentId, acceptedEvidence: [evidenceId] });
+  writeFileSync(accepted, state);
   writeProjectAssignment(storage, {
     version: 2,
     id: assignmentId,
     repoKey,
-    branch: "feature/evidence-bridge",
+    branch,
     text: "work",
-    requiredEvidence: [
-      {
-        id: evidenceId,
-        name: "required.md",
-        sourceAssignmentId: assignmentId,
-        path: snapshotPath,
-        sha256: createHash("sha256").update("required evidence\n").digest("hex"),
-      },
-    ],
+    requiredEvidence,
   });
   const respond = (result: unknown) => ({
     stdout: JSON.stringify({ id: AGENT_ID, result }),
@@ -445,7 +185,7 @@ test("registered Manager command removes persisted required evidence through the
   context.sessionManager.getSessionId = () => LEAD_SESSION_ID;
   context.mode = "rpc";
   context.hasUI = true;
-  const selected: string[] = [];
+  const choices: string[] = [];
   context.ui.custom = async (factory: any) => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -460,33 +200,13 @@ test("registered Manager command removes persisted required evidence through the
         resolve,
       );
       const inspect = async () => {
-        if (selected.length === 0)
-          await t.waitFor(() =>
-            assert.match(component.render(120).join("\n"), /Pi Herdsman · project/),
-          );
-        const rendered = component.render(120).join("\n");
-        if (
-          notices?.includes(
-            "Required evidence removed. Existing Agent assignments and snapshots are unchanged.",
-          ) &&
-          (rendered.includes("Pi Herdsman · project") ||
-            rendered.includes("Pi Herdsman · unavailable"))
-        ) {
+        const choice = choices.shift();
+        if (!choice) {
           setImmediate(() => component.handleInput("\u001b"));
           return;
         }
-        const choice = rendered.includes("Pi Herdsman · project")
-          ? "feature/evidence-bridge"
-          : rendered.includes("Remove requirement")
-            ? "Remove requirement"
-            : rendered.includes(evidenceId)
-              ? evidenceId
-              : rendered.includes("Retained evidence")
-                ? "Retained evidence"
-                : undefined;
-        assert.ok(choice, `unexpected menu:\n${rendered}`);
-        assert.ok(rendered.includes(choice), `expected ${choice} in menu:\n${rendered}`);
-        selected.push(choice);
+        if (choice === branch)
+          await t.waitFor(() => assert.ok(component.render(200).join("\n").includes(branch)));
         setImmediate(() => {
           try {
             selectTuiItem(component, choice);
@@ -518,27 +238,22 @@ test("registered Manager command removes persisted required evidence through the
     notices.join("\n"),
   );
   context.mode = "tui";
-  await pi.commandOptions.get("manager").handler("", context);
+  const persisted = () => readProjectAssignment(storage, repoKey, branch);
+  const before = persisted();
   assert.deepEqual(
-    selected.slice(0, 5),
-    [
-      "feature/evidence-bridge",
-      "Retained evidence",
-      evidenceId,
-      "Remove requirement",
-      "Remove requirement",
-    ],
-    notices.join("\n"),
+    before?.requiredEvidence?.map(({ id }) => id),
+    requiredEvidence.map(({ id }) => id),
   );
-  assert.ok(
-    notices.includes(
-      "Required evidence removed. Existing Agent assignments and snapshots are unchanged.",
-    ),
-  );
-  assert.deepEqual(
-    readProjectAssignment(storage, "evidence-repo", "feature/evidence-bridge")?.requiredEvidence,
-    undefined,
-  );
+  for (const decision of ["Cancel", "Remove requirement"]) {
+    choices.push(branch, "Retained evidence", evidenceId, "Remove requirement", decision);
+    await pi.commandOptions.get("manager").handler("", context);
+    assert.deepEqual(choices, [], notices.join("\n"));
+    if (decision === "Cancel") assert.deepEqual(persisted(), before);
+    else assert.deepEqual(persisted()?.requiredEvidence, [before?.requiredEvidence?.[0]]);
+    for (const { path, id } of requiredEvidence) assert.equal(readFileSync(path, "utf8"), id);
+    assert.equal(readFileSync(accepted, "utf8"), state);
+  }
+  assert.ok(notices.some((message) => message.includes("Required evidence removed")));
 });
 
 const peerTopologyExec = (_command: string, args: string[]) =>
@@ -19072,56 +18787,31 @@ test("TUI Model picker fuzzy-filters models and cancels in place", async () => {
 
 test("settings navigation exposes message limits and one rough token formatter", async () => {
   setLeadEnvironment();
-  const previousPlacement = readConfig().spawnPlacement;
-  updateConfig("spawnPlacement", "subtree");
   const pi = fakePi();
   registerExtension!(pi.pi as never);
   const command = pi.commandOptions.get("herdsman");
-  const prompts: { label: string; options: string[] }[] = [];
+  const route = [
+    "Settings",
+    "Sessions & agents",
+    "Message and file limits",
+    "Shared file content",
+    "1 KiB",
+  ];
   const notices: string[] = [];
   const context = fakeContext() as any;
-  context.isProjectTrusted = () => false;
   context.hasUI = true;
   context.mode = "rpc";
   context.isProjectTrusted = () => false;
   context.ui.notify = (message: string) => notices.push(message);
-  context.ui.select = async (label: string, options: string[]) => {
-    prompts.push({ label, options });
-    if (prompts.length === 1) return options.find((option) => option === "Settings");
-    if (prompts.length === 2) return "Sessions & agents";
-    if (prompts.length === 3)
-      return options.find((option) => option.startsWith("Message and file limits"));
-    if (prompts.length === 4) return options[0];
-    if (prompts.length === 5) return options[1];
-    return undefined;
+  context.ui.select = async (_label: string, options: string[]) => {
+    const next = route.shift();
+    return next && options.find((option) => option.startsWith(next));
   };
   try {
     await command.handler("", context);
-    assert.equal(prompts[1]?.label, "Settings");
-    assert.deepEqual(prompts[1]?.options, [
-      "Sessions & agents",
-      "Manager",
-      "Chief",
-      "Interface",
-      "Delegation options",
-      "Communication",
-    ]);
-    assert.equal(prompts[2]?.label, "Sessions & agents");
-    assert.match(
-      prompts[2]?.options[2] ?? "",
-      /^Message and file limits\s+Files 128 KiB · Messages 128 KiB$/u,
-    );
-    assert.equal(prompts[3]?.label, "Message and file limits");
-    assert.ok(prompts.every(({ label }) => label !== "Scope"));
-    assert.deepEqual(
-      prompts[3]?.options.map((option) => option.split("  ")[0]),
-      ["Shared file content", "Coordination messages"],
-    );
-    assert.match(prompts[3]?.options[0] ?? "", /Shared file content  128 KiB · ≈32,768 tokens/u);
-    assert.match(prompts[3]?.options[1] ?? "", /Coordination messages  128 KiB · ≈32,768 tokens/u);
+    assert.deepEqual(route, []);
     assert.match(notices.at(-1) ?? "", /1 KiB · ≈256 tokens/);
   } finally {
-    updateConfig("spawnPlacement", previousPlacement);
     await pi.events.get("session_shutdown")?.[0]();
   }
 });
@@ -23967,7 +23657,7 @@ test("Manager initialization cannot recover messages under stale or invalid loca
   }
 });
 
-test("project assignment lock waits are bounded, cancellable, and revalidate after acquisition", async () => {
+test("project assignment lock waits are bounded, cancellable, and revalidate after acquisition", async (t) => {
   const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
   const runtime = supervisionRuntime(`/tmp/assignment-wait-${randomUUID()}.sock`);
   const repoKey = "wait-test";
@@ -23991,7 +23681,8 @@ test("project assignment lock waits are bounded, cancellable, and revalidate aft
     name: "project assignment lock",
   });
   let mutated = false;
-  const timeoutTransitions = makeTransitions();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const timeoutTransitions = makeTransitions({ delay: async () => t.mock.timers.tick(2_000) });
   try {
     await assert.rejects(
       timeoutTransitions.withProjectAssignmentLock(repoKey, branch, () => {
@@ -24007,15 +23698,14 @@ test("project assignment lock waits are bounded, cancellable, and revalidate aft
   }
   assert.equal(existsSync(lockPath), false);
 
-  let delayedLease = acquireProcessLock(lockPath, {
+  const delayedLease = acquireProcessLock(lockPath, {
     name: "project assignment lock",
   });
   let delayedMutation = false;
   const delayedTransitions = makeTransitions({
-    delay: async (_ms: number, value: unknown, options: { signal?: AbortSignal }) => {
-      setTimeout(() => delayedLease.release(), 10);
-      const { setTimeout: wait } = await import("node:timers/promises");
-      return wait(2_050, value, options);
+    delay: async () => {
+      delayedLease.release();
+      t.mock.timers.tick(2_050);
     },
   });
   await assert.rejects(
@@ -24027,6 +23717,7 @@ test("project assignment lock waits are bounded, cancellable, and revalidate aft
   );
   assert.equal(delayedMutation, false);
   assert.equal(existsSync(lockPath), false);
+  t.mock.timers.reset();
 
   const cancelLease = acquireProcessLock(lockPath, {
     name: "project assignment lock",

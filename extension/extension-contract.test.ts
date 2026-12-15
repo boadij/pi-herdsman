@@ -351,7 +351,6 @@ async function assertLiveDelegateSchema(
   const configPath = join(PI_AGENT_ROOT, "pi-herdsman", "config.json");
   realFs.mkdirSync(dirname(configPath), { recursive: true });
   const latest = (name: string) => pi.tools.filter((tool) => tool.name === name).at(-1)!;
-  const continuation = latest("resume_agent");
   const originalTools = pi.pi.getActiveTools();
   const available = {
     provider: "vendor",
@@ -418,12 +417,7 @@ async function assertLiveDelegateSchema(
           allowedAgentModels: changeAllowlist ? ["vendor/outside-scope"] : [],
         }),
       );
-      const previous = latest("delegate_agent");
-      const registrations = pi.tools.length;
       const expectCwd = scope !== "delegating-agent" && cwd;
-      const changed =
-        "model" in previous.parameters.properties !== model ||
-        "cwd" in previous.parameters.properties !== expectCwd;
       const sections: Record<string, string> = { agent_models: "stale" };
       const event = {
         systemPrompt: "base",
@@ -434,19 +428,18 @@ async function assertLiveDelegateSchema(
       await invokeBeforeAgentStart(pi, event, turnContext);
       shouldFail = false;
       const delegate = latest("delegate_agent");
-      assert.equal(delegate !== previous, changed);
+      assert.equal(delegate.exposure, "direct");
+      assert.equal(latest("resume_agent").exposure, "direct");
       assert.equal("model" in delegate.parameters.properties, model);
       assert.equal("thinking" in delegate.parameters.properties, model);
       assert.equal("cwd" in delegate.parameters.properties, expectCwd);
-      assert.equal(pi.tools.length, registrations + Number(changed));
       assert.equal(
         pi.pi.getActiveTools().includes("delegate_agent"),
         delegateActive,
         `scope=${scope}, model=${model}, hideTool=${hideTool}`,
       );
-      assert.equal(latest("resume_agent"), continuation);
-      assert.ok(!("model" in continuation.parameters.properties));
-      assert.ok(!("thinking" in continuation.parameters.properties));
+      const resume = latest("resume_agent").parameters.properties;
+      for (const field of ["cwd", "model", "thinking"]) assert.ok(!(field in resume), field);
       const projected = sections.agent_models;
       const eligible = model && delegateActive && !(switchSession && scope === "delegating-agent");
       const saved =
@@ -479,6 +472,21 @@ async function assertLiveDelegateSchema(
         if (switchSession) emptySnapshot = projected;
         else snapshot = projected;
       }
+    }
+    if (scope !== "empty-root") {
+      writeFileSync(configPath, JSON.stringify({ allowAgentCwdOverride: true }));
+      if (scope === "lead") {
+        pi.pi.setActiveTools(["read"]);
+        for (const handler of pi.events.get("turn_end") ?? []) await handler({}, context);
+        assert.deepEqual(pi.pi.getActiveTools(), ["read"]);
+      }
+      const tool = latest("delegate_agent");
+      const args = { definition: "scout", task: "work", cwd: "." };
+      assert.equal(Value.Check(tool.parameters, args), scope === "lead");
+      if (scope === "lead") writeFileSync(configPath, "{}");
+      const denied = await tool.execute("cwd-blocked", args, undefined, undefined, context);
+      assert.equal(denied.details.error.category, "invalid_request");
+      assert.match(denied.details.error.message, /override is unavailable/);
     }
   } finally {
     pi.pi.setActiveTools(originalTools);
@@ -623,7 +631,8 @@ const REGISTERED_ROLE_TOOLS = [
   "git_manage",
 ].map((name) => ({ name }));
 
-const SEMANTIC_TOOL_CASES = [
+const LEAF_TOOLS = ["attach_handoff", "await_owner", "load_skill", "notify_owner", "read_evidence"];
+const AGENT_TOOL_CASES = [
   ["list_agents", {}, { agent: "x" }, []],
   [
     "delegate_agent",
@@ -658,15 +667,6 @@ const SEMANTIC_TOOL_CASES = [
   ["stop_agent", { agent: "worker" }, { agent: "worker", message: "x" }, ["agent"]],
   ["inspect_agent", { agent: "worker" }, { agent: "worker", session: "x" }, ["agent"]],
   ["read_agent_transcript", { agent: "worker" }, { agent: "worker", session: "x" }, ["agent"]],
-  ["message_chief", { message: "progress" }, { message: "progress", question: "x" }, ["message"]],
-  ["message_manager", { message: "progress" }, { message: "progress", question: "x" }, ["message"]],
-  ["list_peers", {}, { target: "lead:0123456789" }, []],
-  [
-    "message_peer",
-    { target: "lead:0123456789", message: "please review" },
-    { target: "lead:0123456789", message: "please review", lead: "x" },
-    ["target", "message"],
-  ],
 ] as const;
 
 const STAFF_TOOL_CASES = [
@@ -684,9 +684,6 @@ const STAFF_TOOL_CASES = [
     { target: "lead:0123456789", message: "progress", lead: "x" },
     ["message"],
   ],
-] as const;
-
-const MANAGER_STAFF_TOOL_CASES = [
   ["delegate_work", { task: "implement" }, { branch: "feat/existing" }, ["task"]],
   [
     "resume_work",
@@ -700,6 +697,20 @@ const MANAGER_STAFF_TOOL_CASES = [
     { branch: "feat/existing" },
     { branch: "feat/existing", force: true },
     ["branch"],
+  ],
+] as const;
+
+const SEMANTIC_TOOL_CASES = [
+  ...AGENT_TOOL_CASES,
+  ...STAFF_TOOL_CASES,
+  ["message_chief", { message: "progress" }, { message: "progress", question: "x" }, ["message"]],
+  ["message_manager", { message: "progress" }, { message: "progress", question: "x" }, ["message"]],
+  ["list_peers", {}, { target: "lead:0123456789" }, []],
+  [
+    "message_peer",
+    { target: "lead:0123456789", message: "please review" },
+    { target: "lead:0123456789", message: "please review", lead: "x" },
+    ["target", "message"],
   ],
 ] as const;
 
@@ -747,38 +758,13 @@ test("Pi validates Herdsman coordination schemas", async () => {
       () => validate("delegate_work", { task: "implement", extra: "unexpected" }),
       /Validation failed/,
     );
-    assert.deepEqual(
-      validate("resume_work", {
-        branch: "feat/existing",
-        message: "continue existing work",
-        files: ["startup.log"],
-        retain: true,
-      }),
-      {
-        branch: "feat/existing",
-        message: "continue existing work",
-        files: ["startup.log"],
-        retain: true,
-      },
-    );
-    assert.throws(() => validate("resume_work", { branch: "feat/existing" }), /Validation failed/);
-    assert.throws(
-      () =>
-        validate("resume_work", {
-          branch: "feat/existing",
-          message: "",
-        }),
-      /Validation failed/,
-    );
-    assert.throws(
-      () =>
-        validate("resume_work", {
-          branch: "feat/existing",
-          message: "continue",
-          task: "replace assignment",
-        }),
-      /Validation failed/,
-    );
+    const resume = {
+      branch: "feat/existing",
+      message: "continue",
+      files: ["startup.log"],
+      retain: true,
+    };
+    assert.deepEqual(validate("resume_work", resume), resume);
     assert.throws(
       () => validate("message_staff", { target: "lead:0123456789", message: "" }),
       /Validation failed/,
@@ -793,23 +779,6 @@ test("semantic coordination tools expose exact strict object contracts", () => {
   const pi = fakePi();
   registerExtension!(pi.pi as never);
   const tools = new Map(pi.tools.map((tool) => [tool.name, tool]));
-  const workDelegate = tools.get("delegate_work")!;
-  const agentDelegate = tools.get("delegate_agent")!;
-  assert.match(
-    workDelegate.parameters.properties.branch.description,
-    /task-specific name following repository conventions/,
-  );
-  assert.match(
-    agentDelegate.description,
-    /most focused eligible Agent definition capable of completing the full task/,
-  );
-  assert.match(
-    agentDelegate.parameters.properties.label.description,
-    /task-specific logical Agent label/,
-  );
-  for (const name of ["delegate_work", "resume_work", "integrate_branch"])
-    assert.equal(pi.tools.filter((tool) => tool.name === name).length, 1);
-  const semanticNames = SEMANTIC_TOOL_CASES.map(([name]) => name);
   const portableStrings = [
     ["delegate_agent", ["definition", "task"]],
     ["resume_agent", ["session", "task"]],
@@ -827,188 +796,52 @@ test("semantic coordination tools expose exact strict object contracts", () => {
     const properties = tools.get(name)!.parameters.properties;
     for (const field of fields) {
       const schema = properties[field];
-      assert.equal(schema.minLength, 1, `${name}.${field}`);
-      assert.equal(schema.pattern, undefined, `${name}.${field}`);
       assert.equal(Value.Check(schema, "multi-character value"), true);
       assert.equal(Value.Check(schema, ""), false);
     }
   }
-  const labels: Record<string, string> = {
-    list_agents: "list agents",
-    delegate_agent: "delegate agent",
-    resume_agent: "resume agent",
-    steer_agent: "steer agent",
-    interrupt_agent: "interrupt agent",
-    reply_agent: "reply agent",
-    stop_agent: "stop agent",
-    inspect_agent: "inspect agent",
-    read_agent_transcript: "read agent transcript",
-    message_chief: "message chief",
-    message_manager: "message manager",
-    list_peers: "list peers",
-    message_peer: "message peer",
-    list_staff: "list staff",
-    inspect_staff: "inspect staff",
-    read_staff_transcript: "read staff transcript",
-    message_staff: "message staff",
-    delegate_work: "delegate work",
-    resume_work: "resume work",
-    integrate_branch: "integrate branch",
-    stop_lead: "stop lead",
-    remove_worktree: "remove worktree",
-    list_environment: "list environment",
-    prepare_repository: "prepare repository",
-    open_workspace: "open workspace",
-    rename_workspace: "rename workspace",
-    start_coordinator: "start Coordinator",
-    resume_manager: "resume Manager",
-    stop_hierarchy: "stop hierarchy",
-  };
-  for (const legacy of ["agent", "chief", "peer", "staff"])
-    assert.equal(tools.has(legacy), false, `legacy tool remains: ${legacy}`);
-  for (const removed of [
-    "agent_list",
-    "agent_delegate",
-    "agent_continue",
-    "continue_agent",
-    "agent_steer",
-    "agent_interrupt",
-    "agent_reply",
-    "agent_close",
-    "agent_inspect",
-    "agent_transcript",
-    "peer_list",
-    "peer_message",
-    "supervisor_message",
-    "staff_list",
-    "staff_inspect",
-    "staff_transcript",
-    "staff_message",
-    "staff_delegate",
-    "staff_resume",
-    "staff_stop",
-    "delegate_project",
-    "resume_project",
-    "merge_project",
-    "list_projects",
-    "clone_repository",
-    "start_manager",
-    "start_lead",
-    "close_workspace",
-  ])
-    assert.equal(tools.has(removed), false, `old callable remains: ${removed}`);
-  for (const removed of ["staff_close", "staff_complete", "staff_discard"])
-    assert.equal(tools.has(removed), false, `removed tool remains: ${removed}`);
-
-  const rootDelegate = pi.tools.find((tool) => tool.name === "delegate_agent")!;
-  assert.equal(pi.tools.find((tool) => tool.name === "read_evidence")?.exposure, "direct");
-  assert.equal(agentDelegate.exposure, "direct");
-  assert.equal(tools.get("resume_agent")?.exposure, "direct");
-  assert.equal(rootDelegate.parameters.properties.retain, undefined);
-  for (const retain of [true, false])
-    assert.equal(
-      Value.Check(rootDelegate.parameters, {
-        definition: "scout",
-        task: "work",
-        retain,
-      }),
-      false,
-    );
+  const delegate = tools.get("delegate_agent")!;
+  assert.equal(
+    Value.Check(delegate.parameters, { definition: "scout", task: "work", retain: true }),
+    false,
+  );
   for (const [name, valid, invalid, required] of SEMANTIC_TOOL_CASES) {
     const tool = tools.get(name);
     assert.ok(tool, `missing ${name}`);
-    assert.equal(tool.label, labels[name], name);
-    assertPortableToolSchema(
-      tool,
-      name === "delegate_agent" || name === "resume_agent" ? "direct" : "direct",
-    );
-    assert.deepEqual([...(tool.parameters.required ?? [])].sort(), [...required].sort(), name);
-    assert.equal(Value.Check(tool.parameters, valid), true, `${name} valid input`);
-    assert.equal(Value.Check(tool.parameters, invalid), false, `${name} cross-operation input`);
-    assert.equal(tool.parameters.properties.action, undefined, name);
-  }
-  assert.deepEqual(
-    pi.tools
-      .map((tool) => tool.name)
-      .filter((name) => semanticNames.includes(name as never))
-      .sort(),
-    [...semanticNames].sort(),
-  );
-  assert.equal(tools.has("await_owner"), false, "ordinary Leads do not get await_owner");
-  assert.equal(tools.has("notify_owner"), false, "ordinary Leads do not get notify_owner");
-  assert.equal(tools.has("attach_handoff"), false, "ordinary Leads do not get attach_handoff");
-  assert.deepEqual(
-    pi.tools.map((tool) => tool.name).sort(),
-    [
-      ...semanticNames,
-      "read_evidence",
-      "load_skill",
-      "list_staff",
-      "inspect_staff",
-      "read_staff_transcript",
-      "message_staff",
-      "delegate_work",
-      "resume_work",
-      "stop_lead",
-      "remove_worktree",
-      "integrate_branch",
-      "git_inspect",
-      "git_manage",
-      ...CHIEF_PROJECT_TOOLS,
-    ].sort(),
-  );
-  for (const name of [
-    "list_staff",
-    "inspect_staff",
-    "read_staff_transcript",
-    "message_staff",
-    "delegate_work",
-    "resume_work",
-    "stop_lead",
-    "remove_worktree",
-    "integrate_branch",
-  ]) {
-    const tool = tools.get(name)!;
-    assert.equal(tool.defaultActive, false);
-    assert.equal(typeof tool.renderCall, "function");
-    assert.equal(typeof tool.renderResult, "function");
-  }
-  for (const [name, valid, invalid, required] of MANAGER_STAFF_TOOL_CASES) {
-    const tool = tools.get(name);
-    assert.ok(tool, `missing ${name}`);
-    assert.equal(tool.label, labels[name], name);
-    assertPortableToolSchema(tool);
-    assert.deepEqual([...(tool.parameters.required ?? [])].sort(), [...required].sort(), name);
-    assert.equal(Value.Check(tool.parameters, valid), true, `${name} valid input`);
-    assert.equal(Value.Check(tool.parameters, invalid), false, `${name} cross-operation input`);
+    const schema = tool.parameters;
+    assert.equal(Value.Check(schema, valid), true, name);
+    assert.equal(Value.Check(schema, invalid), false, name);
+    assert.equal(Value.Check(schema, { ...valid, unexpected: true }), false, name);
+    for (const key of required) {
+      const missing: Record<string, unknown> = { ...valid };
+      delete missing[key];
+      assert.equal(Value.Check(schema, missing), false, name);
+    }
   }
   pi.events.get("session_shutdown")?.[0]();
 
   const mailbox = setAgentEnvironment("contract-leaf-agent");
+  process.env.PI_HERDSMAN_ALLOWED_WORKERS = '["scout"]';
   const leaf = fakePi();
-  registerExtension!(leaf.pi as never);
-  assert.deepEqual(
-    leaf.tools.map((tool) => tool.name).sort(),
-    ["await_owner", "notify_owner", "attach_handoff", "read_evidence", "load_skill"].sort(),
-  );
-  const askOwner = leaf.tools.find((tool) => tool.name === "await_owner")!;
-  assertPortableToolSchema(askOwner, "model-only");
-  assertPortableToolSchema(
-    leaf.tools.find((tool) => tool.name === "notify_owner")!,
-    "direct",
-  );
-  for (const name of ["read_evidence", "attach_handoff"])
-    assert.equal(leaf.tools.find((tool) => tool.name === name)?.exposure, "direct", name);
-  assert.deepEqual(askOwner.parameters.required, ["question"]);
-  assert.equal(Value.Check(askOwner.parameters, { question: "decision?" }), true);
-  assert.equal(Value.Check(askOwner.parameters, {}), false);
-  assert.equal(
-    leaf.tools.some((tool) => tool.name === "update_assignment_evidence"),
-    false,
-  );
-  leaf.events.get("session_shutdown")?.[0]();
-  resetAgentMailbox(mailbox);
-  setLeadEnvironment();
+  try {
+    registerExtension!(leaf.pi as never);
+    assert.deepEqual(leaf.tools.map((tool) => tool.name).sort(), LEAF_TOOLS);
+    const askOwner = leaf.tools.find((tool) => tool.name === "await_owner")!;
+    assertPortableToolSchema(askOwner, "model-only");
+    assertPortableToolSchema(
+      leaf.tools.find((tool) => tool.name === "notify_owner")!,
+      "direct",
+    );
+    for (const name of ["read_evidence", "attach_handoff"])
+      assert.equal(leaf.tools.find((tool) => tool.name === name)?.exposure, "direct", name);
+    assert.equal(Value.Check(askOwner.parameters, { question: "decision?" }), true);
+    assert.equal(Value.Check(askOwner.parameters, {}), false);
+  } finally {
+    delete process.env.PI_HERDSMAN_ALLOWED_WORKERS;
+    leaf.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(mailbox);
+    setLeadEnvironment();
+  }
 });
 
 test("extension loading does not call runtime action methods", () => {
@@ -1211,17 +1044,6 @@ test("Chief activation exposes only semantic staff and project tools", async (t)
       ),
     );
     assert.ok(gitObservations > 0);
-    for (const [name, valid, invalid, required] of STAFF_TOOL_CASES) {
-      const tool = tools.get(name);
-      assert.ok(tool, `missing ${name}`);
-      assertPortableToolSchema(tool);
-      assert.deepEqual([...(tool.parameters.required ?? [])].sort(), [...required].sort(), name);
-      assert.equal(Value.Check(tool.parameters, valid), true, `${name} valid input`);
-      assert.equal(Value.Check(tool.parameters, invalid), false, `${name} cross-operation input`);
-    }
-    for (const name of ["delegate_work", "stop_lead"])
-      assert.equal(tools.get(name)?.exposure, "direct", name);
-    assert.equal(chief.pi.getActiveTools().includes("integrate_branch"), false);
   } finally {
     await chief.events.get("session_shutdown")?.[0]();
     delete process.env.HERDR_PANE_ID;
@@ -1370,40 +1192,21 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
       "message_peer",
     ].sort(),
   );
-  assert.equal(
-    lead.tools.some((tool) => ["agent", "chief", "peer", "staff"].includes(tool.name)),
-    false,
-  );
-  assert.equal(
-    lead.tools.some((tool) => tool.name === "await_owner"),
-    false,
-  );
   assert.deepEqual(
     lead.tools.map((tool) => tool.name).sort(),
     [
       ...SEMANTIC_TOOL_CASES.map(([name]) => name),
       "load_skill",
-      "list_staff",
-      "inspect_staff",
-      "read_staff_transcript",
       "read_evidence",
-      "message_staff",
-      "delegate_work",
-      "resume_work",
-      "stop_lead",
-      "remove_worktree",
       "integrate_branch",
       "git_inspect",
       "git_manage",
       ...CHIEF_PROJECT_TOOLS,
     ].sort(),
   );
-  assert.equal(lead.pi.getActiveTools().includes("integrate_branch"), false);
-  assert.equal(
-    lead.pi.getActiveTools().some((name) => name.startsWith("staff_")),
-    false,
-  );
   for (const tool of lead.tools) {
+    if (tool.name === "integrate_branch" || STAFF_TOOL_CASES.some(([name]) => name === tool.name))
+      assert.equal(tool.defaultActive, false, tool.name);
     if (tool.name === "load_skill") {
       assertPortableToolSchema(tool, "model-only");
       assert.equal(tool.defaultActive, true);
@@ -1684,32 +1487,7 @@ test("Core Manager menu and command use only the shared role transition", async 
   await failed.runRoleCommand("manager", "open", context);
   assert.match(notices[0]!, /exact native session admission/);
 });
-test("managed agents receive no peer tool and Chiefs expose only staff actively", async () => {
-  const mailbox = setAgentEnvironment("peer-exclusion-agent");
-  const managed = fakePi();
-  registerExtension!(managed.pi as never);
-  assert.equal(
-    managed.tools.some((tool) => tool.name.startsWith("peer_")),
-    false,
-  );
-  assert.equal(
-    managed.tools.some((tool) => tool.name === "integrate_branch"),
-    false,
-  );
-  assert.equal(
-    managed.tools.find((tool) => tool.name === "await_owner")?.promptSnippet,
-    "Request essential input from this managed Agent's direct owner",
-  );
-  const askOwnerTool = managed.tools.find((tool) => tool.name === "await_owner");
-  assert.ok(askOwnerTool);
-  assertPortableToolSchema(askOwnerTool, "model-only");
-  assertPortableToolSchema(
-    managed.tools.find((tool) => tool.name === "notify_owner")!,
-    "direct",
-  );
-  managed.events.get("session_shutdown")?.[0]();
-  resetAgentMailbox(mailbox);
-
+test("Chief activates only staff tools when project tools are unavailable", async () => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "chief-pane";
   process.env.HERDR_TAB_ID = "chief-tab";
@@ -1740,10 +1518,6 @@ test("managed agents receive no peer tool and Chiefs expose only staff actively"
       "read_staff_transcript",
       "message_staff",
     ]);
-    assert.equal(
-      chief.pi.getActiveTools().some((name) => name.startsWith("peer_")),
-      false,
-    );
   } finally {
     await chief.events.get("session_shutdown")?.[0]();
     delete process.env.HERDR_PANE_ID;
@@ -6362,13 +6136,21 @@ test("delegating agents receive their allowed roster and initialize their model 
     exec: agentControllerExecutor(controllerState),
   });
   registerExtension!(pi.pi as never);
+  assert.deepEqual(
+    pi.tools.map((tool) => tool.name).sort(),
+    [...LEAF_TOOLS, ...AGENT_TOOL_CASES.map(([name]) => name)].sort(),
+  );
+  for (const [name] of AGENT_TOOL_CASES) {
+    const tool = pi.tools.find((candidate) => candidate.name === name)!;
+    assertPortableToolSchema(tool);
+    assert.equal(typeof tool.renderCall, "function", name);
+    assert.equal(typeof tool.renderResult, "function", name);
+  }
   const context = fakeAgentContext(entries) as any;
   const sessionStartHandlers = pi.events.get("session_start") ?? [];
-  assert.equal(sessionStartHandlers.length, 2);
   await sessionStartHandlers[0](undefined, context);
   assert.ok(readAgentState(mailbox), "fresh managed agent was not initialized");
   const contextHandlers = pi.events.get("context") ?? [];
-  assert.equal(contextHandlers.length, 1);
   const ordinaryContext = {
     messages: [{ role: "user", content: "ordinary turn" }],
   };

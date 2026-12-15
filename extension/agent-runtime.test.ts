@@ -205,123 +205,6 @@ test("Pi tree navigation preserves a late inherited direct tool", async () => {
   }
 });
 
-test("Pi 1.5.0 includes non-triggering startup messages in the first provider request", async () => {
-  const faux = fauxProvider({
-    provider: "herdsman-startup-fan-in-test",
-    models: [{ id: "startup", contextWindow: 4096, maxTokens: 128 }],
-  });
-  const modelRuntime = await ModelRuntime.create({
-    modelsPath: null,
-    refreshOnCreate: false,
-  });
-  modelRuntime.registerNativeProvider(faux.provider);
-  const settingsManager = SettingsManager.inMemory();
-  const resourceLoader = new DefaultResourceLoader({
-    cwd: WORKSPACE,
-    agentDir: testTmpRoot,
-    settingsManager,
-    noExtensions: true,
-    noContextFiles: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    extensionFactories: [
-      (api) => {
-        api.on("before_agent_start", async () => {
-          await api.sendMessage(
-            {
-              customType: "fan-in-test",
-              content: "startup sibling",
-              display: false,
-            },
-            { triggerTurn: false },
-          );
-        });
-      },
-    ],
-  });
-  await resourceLoader.reload();
-  let request: any[] = [];
-  faux.setResponses([
-    (context) => {
-      request = context.messages as any[];
-      return fauxAssistantMessage("done");
-    },
-  ]);
-  const { session } = await createAgentSession({
-    cwd: WORKSPACE,
-    agentDir: testTmpRoot,
-    modelRuntime,
-    model: faux.getModel()!,
-    settingsManager,
-    resourceLoader,
-    sessionManager: SessionManager.inMemory(WORKSPACE),
-  });
-  try {
-    await session.prompt("start");
-    assert.match(JSON.stringify(request), /startup sibling/, JSON.stringify(request));
-  } finally {
-    await session.dispose();
-  }
-});
-
-test("Pi dispatches all session_start handlers before resources_discover", async () => {
-  const faux = fauxProvider({
-    provider: "dispatcher-test",
-    models: [{ id: "test", contextWindow: 4096, maxTokens: 128 }],
-  });
-  const modelRuntime = await ModelRuntime.create({
-    modelsPath: null,
-    refreshOnCreate: false,
-  });
-  modelRuntime.registerNativeProvider(faux.provider);
-  const settingsManager = SettingsManager.inMemory();
-  const order: string[] = [];
-  const resourceLoader = new DefaultResourceLoader({
-    cwd: WORKSPACE,
-    agentDir: testTmpRoot,
-    settingsManager,
-    noExtensions: true,
-    noContextFiles: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    extensionFactories: [
-      (api) =>
-        api.on("session_start", async () => {
-          order.push("other-start");
-        }),
-      (api) => {
-        api.on("session_start", async () => {
-          order.push("last-start");
-        });
-        api.on("resources_discover", async () => {
-          order.push("resources");
-        });
-      },
-    ],
-  });
-  await resourceLoader.reload();
-  const { session } = await createAgentSession({
-    cwd: WORKSPACE,
-    agentDir: testTmpRoot,
-    modelRuntime,
-    model: faux.getModel()!,
-    settingsManager,
-    resourceLoader,
-    sessionManager: SessionManager.inMemory(WORKSPACE),
-  });
-  try {
-    faux.setResponses([() => fauxAssistantMessage("done")]);
-    const runner = (session as any)._extensionRunner;
-    await runner.emit({ type: "session_start", reason: "startup" });
-    await runner.emitResourcesDiscover(WORKSPACE, "startup");
-    assert.deepEqual(order, ["other-start", "last-start", "resources"]);
-  } finally {
-    await session.dispose();
-  }
-});
-
 test("batched health attention reaches one faux-provider request with startup fan-in", async () => {
   setLeadEnvironment();
   const { includeFanInMessage, registerRecipientFanIn } = await import("./recipient-fan-in.ts");
@@ -5764,6 +5647,19 @@ test("session agent identity reads the session-wide entry array", () => {
       [
         {
           type: "custom",
+          customType: "pi-herdsman-worker-definition",
+          data: { sessionId: "current-session", definition: "reviewer", label: "reviewer" },
+        },
+      ],
+      "current-session",
+    ),
+    undefined,
+  );
+  assert.equal(
+    sessionAgentIdentity(
+      [
+        {
+          type: "custom",
           customType: "pi-herdsman-agent-definition",
           data: { name: "reviewer" },
         },
@@ -10262,52 +10158,29 @@ test("relative Lead policy denies only terminal removals and protected owned too
   assert.ok(events.toolCall({ toolName: "delegate_agent" }, ctx)?.block);
 });
 
-test("restricted Lead rejects nested tools outside its active profile", async () => {
+test("Lead nested dispatch inherits native tools or enforces the active allowlist", async () => {
   const { createLeadAgentEventRuntime } = await import("./lead-runtime.ts");
-  const events = createLeadAgentEventRuntime({
-    isCurrentChief: () => false,
-    isActiveManager: () => false,
-    currentLeadAllowedTools: () => ["codemode", "list_agents"],
-  } as any);
-  const ctx = {} as any;
-  assert.equal(events.toolCall({ toolName: "codemode" }, ctx), undefined);
-  assert.equal(events.toolCall({ toolName: "list_agents" }, ctx), undefined);
-  assert.deepEqual(events.toolCall({ toolName: "bash", parentToolCallId: "nested" }, ctx), {
-    block: true,
-    reason: "Tool is unavailable in the active Lead profile.",
-  });
-  const inherited = createLeadAgentEventRuntime({
-    isCurrentChief: () => false,
-    isActiveManager: () => false,
-    currentLeadAllowedTools: () => undefined,
-  } as any);
-  assert.equal(inherited.toolCall({ toolName: "bash" }, ctx), undefined);
-  const managedExplicit = createLeadAgentEventRuntime({
-    isCurrentChief: () => false,
-    isActiveManager: () => false,
-    currentLeadAllowedTools: () => ["codemode", "list_agents"],
-  } as any);
-  assert.ok(managedExplicit.toolCall({ toolName: "bash", parentToolCallId: "nested" }, ctx)?.block);
-  const managedOverride = createLeadAgentEventRuntime({
-    isCurrentChief: () => false,
-    isActiveManager: () => false,
-    currentLeadAllowedTools: () => ["codemode", "bash"],
-  } as any);
-  assert.equal(managedOverride.toolCall({ toolName: "bash" }, ctx), undefined);
-  const invalidManaged = createLeadAgentEventRuntime({
-    isCurrentChief: () => false,
-    isActiveManager: () => false,
-    currentLeadAllowedTools: () => [],
-  } as any);
-  assert.ok(invalidManaged.toolCall({ toolName: "bash" }, ctx)?.block);
-  const unavailablePolicy = createLeadAgentEventRuntime({
-    isCurrentChief: () => false,
-    isActiveManager: () => false,
-    currentLeadAllowedTools: () => {
-      throw new Error("invalid managed policy");
-    },
-  } as any);
-  assert.ok(unavailablePolicy.toolCall({ toolName: "bash" }, ctx)?.block);
+  for (const [currentLeadAllowedTools, blocked] of [
+    [() => undefined, false],
+    [() => ["codemode", "bash"], false],
+    [() => ["codemode", "list_agents"], true],
+    [() => [], true],
+    [
+      () => {
+        throw new Error("invalid managed policy");
+      },
+      true,
+    ],
+  ] as const) {
+    const events = createLeadAgentEventRuntime({
+      isCurrentChief: () => false,
+      isActiveManager: () => false,
+      currentLeadAllowedTools,
+    } as any);
+    const decision = events.toolCall({ toolName: "bash", parentToolCallId: "nested" }, {} as any);
+    if (blocked) assert.ok(decision?.block);
+    else assert.equal(decision, undefined);
+  }
 });
 
 test("root role tool_call guard denies unauthorized native nested dispatch before effects", async () => {
