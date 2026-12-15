@@ -106,6 +106,28 @@ Use [Conventional Commits](https://www.conventionalcommits.org/) for commit mess
 
 Individual commits should follow the same convention, although the pull request title is particularly important because it becomes the squash commit subject.
 
+## Documentation
+
+Document verified current public behavior that helps a user or maintainer
+complete meaningful work. Update its canonical home, not every nearby page.
+
+- README demonstrates value and first use; guides complete workflows;
+  references specify exact accepted behavior; [Coordination](docs/concepts/coordination.md)
+  explains the mental model.
+- [Product philosophy](docs/development/product-philosophy.md) expresses durable
+  priorities. [AGENTS.md](AGENTS.md) and skills give operational instructions.
+  Runtime source and contracts remain authoritative.
+- [Architecture decisions](docs/adr/README.md) consolidate consequential
+  rationale by subject. Preserve historical records and rejected alternatives;
+  update effective decisions rather than adding amendment chains.
+- Keep prerequisites, limitations, destructive-operation safeguards and
+  migration guidance where readers need them. Preserve release history.
+- Delete obsolete and duplicate material. A feature does not automatically
+  need a new document or README section.
+- Use GitHub-native Markdown, descriptive headings and meaningful relative
+  links. Verify examples, anchors, known external references and package
+  contents; no additional documentation framework is required.
+
 ## Changelog ownership
 
 `CHANGELOG.md` is maintained by **Release Please**, which generates release entries from Conventional Commit messages in the merged Git history.

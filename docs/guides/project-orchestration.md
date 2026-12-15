@@ -76,7 +76,7 @@ To remove an assignment-owned requirement, open the assignment action menu,
 choose **Retained evidence**, select the entry by ID, name and origin, then
 **Remove requirement…** and confirm **Remove requirement**. Inherited baseline
 entries are protected; removing a requirement does not erase source files or
-evidence already accepted by Agents. See [Handoffs and files](handoffs.md#required-assignment-evidence).
+evidence already accepted by Agents. See [Handoffs and files](../reference/evidence.md#required-assignment-evidence).
 
 ## Run independent work in parallel
 
@@ -121,7 +121,7 @@ need monitoring by the Lead responsible for them.
 
 A report is not proof of acceptance or passed tests. Project reports carry
 summary text, not attachments; explicitly transfer relevant files and result
-references through the [evidence handoff](handoffs.md).
+references through the [evidence handoff](../reference/evidence.md#share-evidence).
 
 See [Assignment reports](../reference/staff.md#assignment-reports) for exact
 completion, failure and delivery semantics.
@@ -233,6 +233,6 @@ leaving Manager mode.
 ## Reference
 
 - [Staff tools](../reference/staff.md)
-- [Supervisor tools](../reference/supervisor.md)
+- [Supervisor tools](../reference/staff.md#direct-supervisor)
 - [Peer tools](../reference/peer.md)
 - [Chief supervision](chief-supervision.md) for cross-project work

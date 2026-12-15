@@ -192,7 +192,7 @@ Ordinary unbound Leads use their persisted execution choice: `flexible`
 selects `flexible-lead` and `orchestrate` selects `orchestrator-lead`. Without
 a saved choice, an ordinary Lead uses the user-wide `defaultLeadExecution`
 setting. A custom ordinary Lead launched by Chief keeps its selected session
-profile; see [Chief project lifecycle](staff.md#chief-project-lifecycle).
+profile; see [Chief project lifecycle](chief.md#chief-project-lifecycle).
 Assigned Leads use the profile selected for their assignment,
 independently of ordinary execution choice. Only the current exact
 `ProjectAssignment` establishes assignment authority.
@@ -272,7 +272,7 @@ in [Project orchestration](../guides/project-orchestration.md). Runtime
 profiles modify execution instructions, ordinary tool projection, and direct
 Agent delegation policy;
 reserved runtime profiles are independent and do not compose or inherit (see
-[ADR 0018](../adr/0018-use-standalone-lead-execution-profiles.md)).
+[ADR 0018](https://github.com/boadij/pi-herdsman/blob/main/docs/adr/0018-use-standalone-lead-execution-profiles.md)).
 
 ## Execution settings
 
@@ -651,6 +651,6 @@ the field, the effective value is `true`.
 
 ## See also
 
-- [Customizing bundled agents](../guides/customizing-agents.md)
-- [Handoffs and files](../guides/handoffs.md)
-- [Delegation](../concepts/delegation.md)
+- [Customizing bundled agents](../guides/agent-definitions.md#customize-a-bundled-agent)
+- [Handoffs and files](evidence.md#share-evidence)
+- [Delegation](../concepts/coordination.md#direct-delegation)

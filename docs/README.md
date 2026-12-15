@@ -2,54 +2,36 @@
 
 [Repository README](../README.md)
 
-Choose what you want to do. Guides show practical workflows; concepts explain
-the model; references specify exact behavior.
+Choose the task you want to accomplish. Guides explain complete workflows;
+references give exact contracts when you need more control.
 
-## Get started
+## Get working
 
 - [Install and delegate your first task](getting-started.md)
-- [Run Herdsman in Docker](guides/container-deployment.md)
-  - [Networking and storage](guides/container-configuration.md)
-  - [Updates and maintenance](guides/container-maintenance.md)
-- [Work with Agents in an ordinary Pi session](guides/working-with-agents.md)
+- [Work with Agents](guides/working-with-agents.md): background work, parallel delegation and results
+- [Coordinate independent branches](guides/project-orchestration.md): assignments, review and integration
+- [Supervise multiple projects](guides/chief-supervision.md)
+- [Run in Docker](guides/container-deployment.md): setup, networking and storage; [maintenance](guides/container-maintenance.md)
+- [Recover work](guides/recovery.md): diagnose startup, configuration or execution problems
 
-## Coordinate work
+## Make it yours
 
-- [Run independent work on Git branches with Manager](guides/project-orchestration.md)
-- [Supervise multiple projects with Chief](guides/chief-supervision.md)
-- [Share files and results between sessions](guides/handoffs.md)
-- [Diagnose problems and recover work](guides/recovery.md)
+- [Create or customize Agents](guides/agent-definitions.md)
+- [Customize Coordinator profiles](guides/customizing-coordinators.md)
+- [Settings and preferences](reference/configuration.md)
 
-## Customize your setup
+## Understand and look up behavior
 
-- [Create and select Agent definitions](guides/agent-definitions.md)
-- [Customize bundled Agents](guides/customizing-agents.md)
-- [Customize Lead, Manager and Chief profiles](guides/customizing-coordinators.md)
-- [Change settings and preferences](reference/configuration.md)
-
-## Understand the system
-
-- [Roles, authority and project scope](concepts/coordination.md)
-- [Agents and identity](concepts/agents.md)
-- [Delegation and ownership](concepts/delegation.md)
-- [Assignment lifecycle](concepts/lifecycle.md)
-
-## Look up exact behavior
-
+- [Coordination](concepts/coordination.md): roles, scope, identity and authority
 - [Commands](reference/commands.md) and [Status widget](reference/status-widget.md)
-- [Agent-definition schema](reference/agent-definition-schema.md)
-- [Configuration](reference/configuration.md)
-- [Coordination API](coordination-api.md): [Agent tools](reference/agent.md), [Staff tools](reference/staff.md), [Supervisor tools](reference/supervisor.md), [Peer tools](reference/peer.md)
-- [Owner notifications](reference/notify-owner.md) and [Owner questions](reference/await-owner.md)
-- [Evidence and result references](reference/evidence.md)
-- [Agent states](reference/agent-states.md) and [Errors](reference/errors.md)
+- [Definition schema](reference/agent-definition-schema.md)
+- [Evidence and result references](reference/evidence.md): sharing files and results
+- [Agent states](reference/agent-states.md) and [errors](reference/errors.md)
+- [Coordination API](coordination-api.md): [Agent](reference/agent.md), [Staff and Manager](reference/staff.md), [Chief](reference/chief.md), [Peer](reference/peer.md)
 
-## Develop Pi Herdsman
+## Develop Herdsman
 
-- [Contributing](../CONTRIBUTING.md)
-- [Product philosophy](development/product-philosophy.md)
-- [Architecture decision records](adr/)
-- [Validation](development/validation.md)
-- [Smoke testing](development/smoke-testing.md)
-- [Documentation maintenance](development/documentation.md)
-- [Instruction and interface design](development/instruction-interface-design.md)
+- [Contributing](https://github.com/boadij/pi-herdsman/blob/main/CONTRIBUTING.md)
+- [Product philosophy](https://github.com/boadij/pi-herdsman/blob/main/docs/development/product-philosophy.md)
+- [Architecture decisions](https://github.com/boadij/pi-herdsman/blob/main/docs/adr/README.md)
+- [Validation](https://github.com/boadij/pi-herdsman/blob/main/docs/development/validation.md) and [Smoke testing](https://github.com/boadij/pi-herdsman/blob/main/docs/development/smoke-testing.md)

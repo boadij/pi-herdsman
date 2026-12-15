@@ -52,7 +52,7 @@ Renaming preserves its native ID and does not change supervision.
 A new Manager requires a verified primary Git workspace. To select its launch
 profile, specify an optional Manager definition. See
 [Coordinator customization](customizing-coordinators.md#named-manager-launch-profiles)
-and [Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
+and [Chief project lifecycle](../reference/chief.md#chief-project-lifecycle).
 
 ## Start an ordinary Lead
 
@@ -63,7 +63,7 @@ label; it does not initialize Git or create a Manager assignment.
 
 An eligible Lead in a Manager's project becomes supervised by that Manager,
 not by Chief. Chief cannot attach an initial message to a launch it will not
-directly supervise. See [Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
+directly supervise. See [Chief project lifecycle](../reference/chief.md#chief-project-lifecycle).
 
 ## Coordinate across projects
 
@@ -98,7 +98,7 @@ that no competing launch exists.
 If cloning partially fails, inspect the reported destination
 before retrying. For an unsettled launch or recovery mismatch, inspect the
 exact session and pane where available. See
-[Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
+[Chief project lifecycle](../reference/chief.md#chief-project-lifecycle).
 
 ## Stop supervised execution
 
@@ -109,7 +109,7 @@ including when you also ask it to exit. Shutdown preserves assignments,
 Git branches, worktrees and saved conversations. It does not retire project
 work or prove that all execution stopped when the result is partial or blocked.
 
-See [Hierarchical shutdown](../reference/staff.md#hierarchical-shutdown)
+See [Hierarchical shutdown](../reference/chief.md#hierarchical-shutdown)
 for scope and outcome details. Use `/chief-leave` to leave Chief mode
 without requesting hierarchical shutdown.
 

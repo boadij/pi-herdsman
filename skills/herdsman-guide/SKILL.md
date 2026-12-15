@@ -31,7 +31,6 @@ documentation describes public behavior; this skill does not redefine it.
 - Read only the relevant canonical page when exact semantics matter. Resolve
   these paths relative to this skill directory:
   - [Coordination and roles](../../docs/concepts/coordination.md)
-  - [Delegation and ownership](../../docs/concepts/delegation.md)
   - [Working with Agents](../../docs/guides/working-with-agents.md)
   - [Project orchestration](../../docs/guides/project-orchestration.md)
   - [Chief supervision](../../docs/guides/chief-supervision.md)
@@ -41,6 +40,7 @@ documentation describes public behavior; this skill does not redefine it.
   - [Handoffs and evidence](../../docs/reference/evidence.md)
   - [Configuration](../../docs/reference/configuration.md)
   - [Commands](../../docs/reference/commands.md)
+  - [Chief tools](../../docs/reference/chief.md)
   - [Agent tools](../../docs/reference/agent.md)
   - [Staff tools](../../docs/reference/staff.md)
 - Use an already provided effective Agent roster when it is sufficient.
