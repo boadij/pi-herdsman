@@ -1,20 +1,21 @@
 # Pi Herdsman 🐏
 
-![Pi Herdsman: asynchronous Pi subagents and agent fleet orchestration](docs/assets/banner.webp)
+![Pi Herdsman: AI coding agent swarms, asynchronous subagents and multi-agent fleet orchestration](docs/assets/banner.webp)
 
 [![npm](https://img.shields.io/npm/v/pi-herdsman)](https://www.npmjs.com/package/pi-herdsman)
 [![Validate](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue)](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml)
 [![License](https://img.shields.io/npm/l/pi-herdsman)](LICENSE)
 
-**One conversation. Many Agents.**
+**One conversation. An entire swarm of AI coding agents.**
 
-Delegate work to background coding Agents while you keep working. When a project
-grows, coordinate independent Leads across Git worktrees. [Pi](https://github.com/earendil-works/pi)
-handles the model conversation, [Herdr](https://github.com/herdrdev/herdr) handles
-terminal sessions, and Herdsman coordinates the work.
+Delegate work to asynchronous subagents while you keep working. Run specialized
+agent teams in parallel or orchestrate entire software projects across Git
+worktrees. [Pi](https://github.com/earendil-works/pi) handles the model
+conversation, [Herdr](https://github.com/herdrdev/herdr) handles terminal
+sessions, and Herdsman coordinates the work.
 
-[![Live demo: Manager, Lead and Agent orchestration](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
+[![Live demo: parallel coding agents and hierarchical agent fleet orchestration](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
 _Live demonstration of a Manager → Lead → Agent workflow._
 
@@ -47,8 +48,8 @@ Use scout to identify this repository's main entry points.
 Explain how the application starts.
 ```
 
-Keep working while the Agent investigates. Its result returns to your Pi
-conversation. Use `/herdsman` to discover controls.
+Keep working while the background Agent investigates. Its result returns to your
+Pi conversation. Use `/herdsman` to discover controls.
 
 [Installation and first use](docs/getting-started.md) ·
 [Docker deployment](docs/guides/container-deployment.md)
@@ -62,8 +63,8 @@ Have scout trace the parser and researcher check the upstream API.
 Run them in parallel if their work is independent.
 ```
 
-A normal Pi session (a Lead) can work directly, delegate bounded tasks, or
-coordinate permitted nested Agents. [Work with Agents](docs/guides/working-with-agents.md).
+A normal Pi session (a Lead) can work directly, delegate bounded tasks to
+parallel Agents, or coordinate permitted nested subagents. [Work with Agents](docs/guides/working-with-agents.md).
 
 ### Coordinate a project
 
@@ -73,7 +74,8 @@ Update the documentation on feat/docs.
 Run both independently where possible.
 ```
 
-Use `/manager` in an eligible Lead to coordinate independent work across Git
+Scale from individual subagents to multi-agent project orchestration. Use
+`/manager` in an eligible Lead to coordinate parallel development across Git
 worktrees, with a Lead responsible for each assignment.
 
 ```text
@@ -86,15 +88,20 @@ You ↔ Manager
 
 ### Supervise multiple projects
 
-An optional Chief supervises Managers and eligible ordinary Leads in the current
-Herdr runtime. [Chief supervision](docs/guides/chief-supervision.md).
+Extend agent fleet orchestration across projects. An optional Chief supervises
+Managers and eligible ordinary Leads in the current Herdr runtime. [Chief supervision](docs/guides/chief-supervision.md).
 
 ## Define the boundaries, not the workflow
 
-No prescribed agent pipeline or mandatory handoff sequence. Choose models,
-tools, skills, extensions and specialized Agents. Let them determine how to
-approach the work while Herdsman enforces ownership, delegation and supervision
-boundaries.
+Build emergent agentic workflows instead of prescribing fixed agent pipelines or
+mandatory handoff sequences.
+
+Choose models, tools, skills, Pi extensions and specialized Agents. Let them
+determine how to approach the work while Herdsman enforces ownership, delegation
+and supervision boundaries.
+
+From asynchronous delegation to swarm coding, you define what Agents are allowed
+to do, not every step they must take.
 
 [Customize Agents](docs/guides/agent-definitions.md) ·
 [Customize Coordinators](docs/guides/customizing-coordinators.md) ·
