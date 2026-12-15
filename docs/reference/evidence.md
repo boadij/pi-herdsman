@@ -15,6 +15,42 @@ carries evidence, not runtime capability.
 
 **On this page:** [Required evidence](#required-assignment-evidence) · [Files](#coordination-files) · [Deduplication](#canonical-deduplication) · [Definition body](#definition-body-references) · [Results](#result-handoff)
 
+## Share evidence
+
+Ask your delegator to include a relevant file:
+
+```text
+Ask reviewer to review the implementation against plan.md.
+Pass the plan to the Agent as evidence.
+```
+
+The coordination request uses `files`:
+
+```json
+{
+  "definition": "reviewer",
+  "task": "Review the implementation against the approved plan.",
+  "files": ["plan.md"]
+}
+```
+
+| Situation                                 | What to use                                     |
+| ----------------------------------------- | ----------------------------------------------- |
+| Review against a plan                     | Delegate with `files`                           |
+| Establish continuing project requirements | Manager's `delegate_work.files`                 |
+| Add continuing requirements               | Eligible operation with `retain: true`          |
+| Share a completed result                  | Pass the exact result reference through `files` |
+
+For example, attach `result:implementation#1` rather than guessing its backing
+path or mentioning it only in prose. Project reports are summary text, not
+attached artifacts. A recipient does not automatically inherit another
+session's conversation. Use a definition body `@file` for instructions that
+belong in every generation; use `files` for a particular assignment or message.
+
+Use the [retained evidence menu](../guides/project-orchestration.md#give-a-lead-the-required-evidence)
+to remove assignment-owned requirements. The sections below specify exact
+ownership, limits, receipts and retrieval.
+
 ## Required assignment evidence
 
 A verified managed project assignment can retain **required evidence** for
@@ -424,5 +460,5 @@ remains bounded in both cases.
 
 - [Agent tools](agent.md)
 - [Agent-definition schema](agent-definition-schema.md)
-- [Delegation](../concepts/delegation.md)
-- [Practical handoffs](../guides/handoffs.md)
+- [Delegation](../concepts/coordination.md#direct-delegation)
+- [Practical handoffs](evidence.md#share-evidence)

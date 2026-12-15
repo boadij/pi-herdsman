@@ -90,6 +90,14 @@ show how to use it, without executing the suggested actions:
 Use `/herdsman` to discover controls for your work. For command details, see
 [Commands](reference/commands.md).
 
+## Companion extensions
+
+[pi-file](https://github.com/boadij/pi-file) turns pasted requirements and logs
+into shareable Markdown and Pi context. [pi-bots](https://github.com/boadij/pi-bots)
+makes Pi sessions addressable from GitHub issues, pull requests and discussions.
+Both are preinstalled in fresh Pi Herdsman Docker environments and can also be
+installed independently in compatible Pi environments.
+
 ## Next steps
 
 - [Work with Agents](guides/working-with-agents.md): choose execution modes, delegate and review results.

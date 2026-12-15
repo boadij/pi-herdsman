@@ -621,6 +621,10 @@ operation. While Pi is executing a model or tool operation, steering may remain
 queued until that operation reaches a safe boundary. Steering cannot stop a
 wedged tool.
 
+Steering is at-least-once at the Agent boundary: an Agent may apply a steer
+before its acknowledgement is recorded; retry can apply it again. Acceptance
+does not mean the current operation has observed the instruction.
+
 ## `interrupt_agent`
 
 ```json
@@ -655,10 +659,204 @@ pending replacement.
 
 ## `notify_owner`
 
-Use `notify_owner` to send material information to your exact direct owner
-while continuing the active assignment. It is nonblocking, accepts optional
-evidence files, and does not create a reply obligation. See the
-[`notify_owner` API](notify-owner.md) for acceptance and delivery semantics.
+`notify_owner` sends material information to a managed Agent's exact direct
+owner without blocking the assignment or requiring a reply.
+
+### Availability and request
+
+Every valid managed Agent receives the tool, including leaf Agents and
+Agents with active child work. It is available through direct Pi tool dispatch.
+
+```json
+{
+  "message": "The upstream API changed; I am adapting the implementation.",
+  "files": ["findings.md"]
+}
+```
+
+`message` must contain non-whitespace text. Optional `files` use the same
+strict UTF-8 and result-binding rules as managed-Agent handoffs. File content
+is resolved and snapshotted before the notification is accepted.
+
+### Acceptance and delivery
+
+Acceptance requires a valid active assignment that is not settling. Herdsman
+atomically stores the notification in the Agent mailbox before reporting
+success. At most eight undelivered notifications may be outstanding for one
+Agent; a rejected call does not remove previously accepted records.
+
+The notification goes only to the exact direct owner. Pi's persisted owner
+session history confirms receipt. A successful message submission is not
+confirmation; unresolved records remain durable and are reconciled after
+restart. Because Pi message submission is asynchronous, recovery may replay a
+notification if interruption occurred before its receipt became visible.
+Delivery is therefore recoverable and may be at-least-once, not exactly-once.
+Accepted notifications can be delivered and reconciled while the Agent is still
+working, including after the owner restarts on a different build, when both
+implementations support the same mailbox contract. This does not relax exact-
+build requirements for live execution or control. A shared mailbox version does
+not guarantee compatibility with every historical implementation; unsupported
+records are preserved and reported rather than discarded.
+
+Notifications do not set `pendingAskId`, block completion, or create a reply
+obligation. The owner may use `steer_agent` when that operation is eligible.
+Ordinary Agent cleanup waits until accepted notifications have confirmed
+receipts. Explicit `stop_agent` retains its intentional abandonment behavior.
+
+### Choosing the owner tool
+
+Use `notify_owner` when your direct owner needs material information but you
+can continue working. Use `await_owner` only when your assignment cannot
+proceed without the owner's answer. After an accepted `await_owner` call, end
+your turn; Herdsman retains the blocked assignment until the owner replies.
+
+See [`await_owner`](#await_owner) for the blocking, correlated request
+contract and [`steer_agent`](#steer_agent).
+
+## `await_owner`
+
+`await_owner` is mandatory managed agent infrastructure for necessary input
+from the direct owner that is required to continue the current assignment.
+This may be an unresolved decision, authorization, or specific information the
+owner must supply. It can also be a specific future readiness signal when the
+owner is the designated coordination point for providing it; the single pending
+question remains open until the owner can provide that signal.
+
+Agents should complete independently safe work first and must not use
+`await_owner` for progress polling or repeat a pending request without materially
+new evidence. It is not a generic messaging channel, arbitrary external wait,
+or event-subscription API.
+
+### Availability
+
+Every valid managed agent receives the `await_owner` tool at launch.
+
+Normal definition `tools`, `excludeTools`, and `noTools` policy cannot remove
+this infrastructure capability.
+
+### Request
+
+```json
+{
+  "question": "Should I use option A or option B?",
+  "files": ["options.md", "result:researcher#1"]
+}
+```
+
+`question` must contain non-whitespace text describing the required owner
+input. When that input depends on a future condition, ask for the specific
+readiness information rather than requesting an immediate acknowledgment.
+`files` supplies supporting evidence using the same rules as `agent`: ordinary
+paths, exact reusable direct-agent refs such as `result:researcher#1`, and
+canonical `result:<request-id>` refs already supplied as evidence are accepted.
+Explicit attachments must be supported UTF-8 text fully embedded within the
+applicable per-file and complete-message budgets. Otherwise the request is
+rejected with a diagnostic; rejected files are not sent as path-only
+references. A direct-result ref is
+resolved against the calling managed agent's current Pi branch and remains
+reusable by the owner through a hidden binding. Relative paths use the agent's
+working directory. This does not weaken the sole-final-tool-call rule.
+
+### Turn rule
+
+`await_owner` must be:
+
+- the agent's only tool call in the turn;
+- the final tool call of the turn.
+
+Wait for the direct owner's reply only after the tool confirms the question
+was sent. If rejected, address the error or report a non-empty blocker.
+
+A call made alongside another tool call is rejected.
+
+### Eligibility
+
+An agent can ask only while it has a valid active assignment and:
+
+- has no outstanding ask;
+- has no completed/final result pending;
+- has no pending state transition;
+- has no unacknowledged owner request;
+- has no ordinary unresolved direct-agent work.
+
+For a delegation-enabled agent, direct-agent state adds one gate:
+
+- no unresolved direct-agent work leaves normal `await_owner` eligibility unchanged;
+- if unresolved direct agents exist, every unresolved child must have a valid pending `await_owner`;
+- ordinary active children, pending results, result errors, or unverifiable child asks block escalation.
+
+### Durable effect
+
+On acceptance, Pi Herdsman creates one correlated ask record and sets
+`pendingAskId` while preserving the original active assignment request ID.
+
+The tool result tells the agent that the assignment is blocked and returns
+details containing:
+
+```text
+askId
+assignmentRequestId
+```
+
+The agent public state projects as `blocked` after the turn settles.
+
+Final assignment settlement is disabled while the ask remains pending.
+
+### Owner delivery
+
+The exact direct owner receives the question through the existing owner-session
+delivery path.
+
+The system does not automatically forward an agent question through an ownership
+chain.
+
+If a delegating agent needs a lead decision, it independently calls `await_owner`
+on its own direct ownership edge.
+
+### Reply
+
+The direct owner answers through `reply_agent`:
+
+```json
+{
+  "agent": "<exact agent>",
+  "message": "Use option B."
+}
+```
+
+The reply is correlated to:
+
+- ask ID;
+- original assignment request ID;
+- run ID;
+- owner session;
+- workspace;
+- agent label;
+- pane;
+- Pi session.
+
+A mismatched or stale reply fails closed.
+
+The agent clears the pending ask, acknowledges the reply request, and resumes
+the same assignment with the owner answer.
+
+### One outstanding question
+
+Only one `await_owner` question may be outstanding per assignment at a time.
+
+There is no ask timeout. A reply should be sent only when the requested input
+or an actionable alternative is available. If an external condition is still
+unresolved, leave the question pending rather than promising to answer later.
+
+The agent must not guess the owner answer and complete while blocked.
+
+Rejected calls identify the known eligibility reason, such as no active
+assignment, an existing owner question, settling state, a pending control
+request, or active direct-agent work.
+
+### Close
+
+Closing the agent abandons the pending question as part of agent teardown.
 
 ## `reply_agent`
 
@@ -673,7 +871,7 @@ Call `reply_agent` only when `available_tools` lists it for a valid correlated
 pending `await_owner` question. The reply continues the same assignment and
 contains its request, ask, assignment, and session correlation evidence.
 
-See [`await_owner` API](await-owner.md).
+See [`await_owner` API](agent.md#await_owner).
 
 ## `stop_agent`
 
@@ -767,4 +965,4 @@ normal cleanup retries after the receipt is recorded.
 
 Tool failures return structured details for normal public errors. See
 [Errors](errors.md), [agent states](agent-states.md), and
-[agents and identity](../concepts/agents.md).
+[agents and identity](../concepts/coordination.md#agent-identity).

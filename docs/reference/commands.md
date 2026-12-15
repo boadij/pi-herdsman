@@ -394,7 +394,7 @@ By default, a session starts as a Lead. An ordinary Coordinator session in a
 primary Git workspace in Herdr can use `/manager` to claim the exclusive
 Manager lease for the physical Git repository and enter the Manager profile. This lease is shared
 across local Pi profiles and Herdr sockets under the same OS account; see
-[Chief project lifecycle](staff.md#chief-project-lifecycle). No prior chat turn or
+[Chief project lifecycle](chief.md#chief-project-lifecycle). No prior chat turn or
 existing linked worktree is required; the first project delegation can create
 the first linked worktree. Linked-worktree workspaces are ineligible. An
 occupied Manager lease blocks the switch. In an eligible non-Git workspace,
@@ -535,7 +535,7 @@ See [Staff tools](staff.md#remove_worktree) for the result contract.
 
 ### Local integration
 
-Local branch integration is exposed to an authorized legacy Herdr Manager through the
+Local branch integration is exposed to an authorized Herdr TUI Manager through the
 `integrate_branch` staff tool, not a `/manager` slash command or Manager overview
 action. Its separate opt-in is available in Settings and in the verified
 Manager's repository permissions (`Inherit / Off / Fast-forward only /
@@ -553,7 +553,7 @@ waiting for the current turn to become idle. `/chief-refresh` revalidates and
 applies the active Chief definition after the current turn becomes idle; a
 failed refresh keeps the previous profile. Refresh requires active Chief mode.
 Chief accepts global definition overrides only and defaults to staff
-coordination and [Chief project lifecycle tools](staff.md#chief-project-lifecycle).
+coordination and [Chief project lifecycle tools](chief.md#chief-project-lifecycle).
 `/chief-leave` requires active Chief mode and asks for confirmation in the TUI.
 It restores the established Lead profile without stopping Managers or changing
 project assignments. Chief's staff roster contains active
@@ -580,7 +580,7 @@ and can disagree over its label.
 
 - [Coordination](../concepts/coordination.md)
 - [Staff tools](staff.md)
-- [Supervisor tools](supervisor.md)
+- [Supervisor tools](staff.md#direct-supervisor)
 - [Agent tools](agent.md)
 - [Configuration](configuration.md)
 - [Status widget](status-widget.md)
