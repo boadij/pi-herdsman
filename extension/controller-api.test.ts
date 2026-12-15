@@ -12332,7 +12332,7 @@ test("successful controls persist their definition before runtime teardown", asy
   }
 });
 
-test("receiverless waiting-parent steering times out and cancels its exact request", async (t) => {
+test("receiverless waiting-parent steering reconciles timeout or abort on replacement", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState(
@@ -12440,10 +12440,11 @@ test("receiverless waiting-parent steering times out and cancels its exact reque
       const published = new Promise<RequestRecord>((resolve) => {
         onPublished = resolve;
       });
+      const controller = new AbortController();
       const pending = agentTool(pi, "steer").execute(
         "steer",
         { agent: parent.agentLabel, message: "receiverless instruction" },
-        undefined,
+        controller.signal,
         undefined,
         context,
       );
@@ -12452,8 +12453,10 @@ test("receiverless waiting-parent steering times out and cancels its exact reque
       t.mock.timers.tick(4_999);
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.ok(readRequest(parentMailbox, request.requestId));
-      if (replace) writeAgentState(parentMailbox, { ...parent, paneId: randomUUID() });
-      t.mock.timers.tick(1);
+      if (replace) {
+        writeAgentState(parentMailbox, { ...parent, paneId: randomUUID() });
+        controller.abort();
+      } else t.mock.timers.tick(1);
       const result = await pending;
       assert.equal(result.details.ok, false);
       if (replace) {
