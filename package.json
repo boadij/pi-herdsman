@@ -1,6 +1,6 @@
 {
   "name": "pi-herdsman",
-  "version": "0.59.1",
+  "version": "0.59.2",
   "description": "AI coding agent swarms, asynchronous subagents and multi-agent fleet orchestration for Pi. Run parallel coding agents and coordinate entire projects with herdr.",
   "keywords": [
     "agent-fleet",
