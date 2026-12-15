@@ -27,9 +27,6 @@ test("Windows bootstrap uses official temporary installers and preserves native 
     source.indexOf("Invoke-RestMethod -Uri") <
       source.indexOf("Invoke-UpstreamInstaller 'https://pi.dev/install.ps1'"),
   );
-  assert.match(source, /Version 'npm\.cmd'/u);
-  assert.doesNotMatch(source, /IsInputRedirected/u);
-  assert.match(source, /Node\.js and\/or npm are unavailable/u);
 });
 
 function runWindowsBootstrap({

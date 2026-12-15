@@ -991,18 +991,13 @@ test("embedded message text is a submission-time snapshot", () => {
 test("message files reject missing, broken, and non-regular paths", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-herdsman-message-invalid-"));
   symlinkSync(join(cwd, "missing"), join(cwd, "broken"));
+  openCallCount = 0;
   for (const file of ["missing", "broken", "."]) {
     assert.throws(
       () => prepareMessageInput("q", [file], cwd, "assign", "Task"),
       /Cannot read file/,
     );
   }
-});
-
-test("rejects non-regular message files before opening them", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-herdsman-message-directory-"));
-  openCallCount = 0;
-  assert.throws(() => prepareMessageInput("q", ["."], cwd, "assign", "Task"), /Cannot read file/);
   assert.equal(openCallCount, 0);
 });
 

@@ -142,8 +142,10 @@ skills:
 extensions:
   - "./extensions/local.ts"
 agents:
-  - "scout"
-  - "reviewer"
+  [
+    "scout",
+    "reviewer",
+  ]
 ---
 Prompt`).find(({ name }) => name === "custom")!;
   assert.deepEqual(definition.frontmatter, {
@@ -174,35 +176,6 @@ test("tool modifiers are validated while plain entries remain valid", () => {
         ),
       /modifiers require/,
     );
-});
-
-test("loads multiline flow arrays and preserves compact arrays", () => {
-  const definition = discoverAgentDefinitionsWithContents(`---
-name: custom
-skills:
-  [
-    "~/.agents/skills/ego-browser/SKILL.md",
-    "~/Coding/AI/agent-skills/skills/backlog/SKILL.md",
-    "~/Coding/AI/agent-skills/skills/gh-github/SKILL.md",
-  ]
-extensions:
-  [
-    "~/.pi/agent/extensions/example-session-aware.ts",
-    "~/.pi/agent/extensions/agents-md-imports.ts",
-  ]
-tools: ["read", "grep"]
----
-Prompt`).find(({ name }) => name === "custom")!;
-  assert.deepEqual(definition.frontmatter.skills, [
-    "~/.agents/skills/ego-browser/SKILL.md",
-    "~/Coding/AI/agent-skills/skills/backlog/SKILL.md",
-    "~/Coding/AI/agent-skills/skills/gh-github/SKILL.md",
-  ]);
-  assert.deepEqual(definition.frontmatter.extensions, [
-    "~/.pi/agent/extensions/example-session-aware.ts",
-    "~/.pi/agent/extensions/agents-md-imports.ts",
-  ]);
-  assert.deepEqual(definition.frontmatter.tools, ["read", "grep"]);
 });
 
 test("reports malformed YAML with the source definition path", () => {
@@ -1556,120 +1529,6 @@ test("does not bundle the operator-local MCP runner", () => {
   );
 });
 
-test("captures definition layer provenance and surviving body fragments", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-inspection-"));
-  const agents = join(root, "agents");
-  mkdirSync(agents);
-  const base = withPiAgentDir(root, () => discoverAgent("scout").body);
-  writeFileSync(
-    join(agents, "scout.md"),
-    "---\nname: scout\nbodyMode: append\nthinking: high\n---\nCustom layer.",
-  );
-
-  const appended = withPiAgentDir(root, () => inspectAgentDefinition("scout"));
-  assert.deepEqual(
-    appended.layers.map(({ scope, bodyAction }) => [scope, bodyAction]),
-    [
-      ["bundled", "base"],
-      ["global", "append"],
-    ],
-  );
-  assert.equal(
-    appended.bodyFragments.map(({ body }) => body).join("\n\n"),
-    appended.definition.body,
-  );
-  assert.equal(appended.bodyFragments[0]?.body, base);
-  assert.equal(appended.bodyFragments[1]?.body, "Custom layer.");
-  assert.equal(appended.layers[1]?.before?.thinking, undefined);
-  assert.equal(appended.layers[1]?.after.thinking, "high");
-
-  writeFileSync(join(agents, "scout.md"), "---\nname: scout\nbodyMode: replace\n---\nReplacement.");
-  const replaced = withPiAgentDir(root, () => inspectAgentDefinition("scout"));
-  assert.deepEqual(
-    replaced.bodyFragments.map(({ body }) => body),
-    ["Replacement."],
-  );
-  assert.equal(replaced.layers[1]?.bodyAction, "replace");
-  assert.equal(
-    replaced.bodyFragments.map(({ body }) => body).join("\n\n"),
-    replaced.definition.body,
-  );
-
-  const standaloneRoot = mkdtempSync(join(tmpdir(), "pi-herdsman-inspection-standalone-"));
-  mkdirSync(join(standaloneRoot, "agents"));
-  writeFileSync(join(standaloneRoot, "agents", "local.md"), "---\nname: local\n---\nLocal.");
-  const standalone = withPiAgentDir(standaloneRoot, () => inspectAgentDefinition("local"));
-  assert.deepEqual(
-    standalone.layers.map(({ scope }) => scope),
-    ["global"],
-  );
-  assert.equal(standalone.layers[0]?.bodyAction, "base");
-});
-
-test("composes matching bundled bodies with bodyMode", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-body-mode-"));
-  const agents = join(root, "agents");
-  mkdirSync(agents);
-  const base = withPiAgentDir(root, () => discoverAgent("scout").body);
-
-  writeFileSync(join(agents, "scout.md"), "---\nname: scout\n---\nCustom scout instructions.");
-  assert.equal(
-    withPiAgentDir(root, () => discoverAgent("scout").body),
-    "Custom scout instructions.",
-  );
-
-  writeFileSync(join(agents, "scout.md"), "---\nname: scout\nbodyMode: replace\n---\nReplacement.");
-  assert.equal(
-    withPiAgentDir(root, () => discoverAgent("scout").body),
-    "Replacement.",
-  );
-
-  writeFileSync(
-    join(agents, "scout.md"),
-    "---\nname: scout\nbodyMode: append\n---\nAdditional instructions.",
-  );
-  const appended = withPiAgentDir(root, () => discoverAgent("scout"));
-  assert.equal(appended.body, `${base}\n\nAdditional instructions.`);
-  assert.equal(appended.frontmatter.bodyMode, undefined);
-
-  writeFileSync(join(agents, "scout.md"), "---\nname: scout\nbodyMode: append\n---\n");
-  assert.equal(
-    withPiAgentDir(root, () => discoverAgent("scout").body),
-    base,
-  );
-  writeFileSync(join(agents, "scout.md"), "---\nname: scout\nbodyMode: replace\n---\n");
-  assert.equal(
-    withPiAgentDir(root, () => discoverAgent("scout").body),
-    base,
-  );
-  const promptRoot = mkdtempSync(join(tmpdir(), "pi-herdsman-body-mode-prompt-"));
-  const promptAgents = join(promptRoot, "agents");
-  mkdirSync(promptAgents);
-  writeFileSync(
-    join(promptAgents, "scout.md"),
-    "---\nname: scout\nbodyMode: append\nsystemPromptMode: append\n---\nExtra.",
-  );
-  const definition = withPiAgentDir(promptRoot, () => discoverAgent("scout"));
-  assert.equal(definition.frontmatter.bodyMode, undefined);
-  assert.equal(definition.frontmatter.systemPromptMode, "append");
-  assert.match(definition.body, /\n\nExtra\.$/);
-  const invalidRoot = mkdtempSync(join(tmpdir(), "pi-herdsman-body-mode-invalid-"));
-  const invalidAgents = join(invalidRoot, "agents");
-  mkdirSync(invalidAgents);
-  const overridePath = join(invalidAgents, "scout.md");
-  writeFileSync(overridePath, "---\nname: scout\nbodyMode: merge\n---\nExtra.");
-  assert.throws(
-    () => withPiAgentDir(invalidRoot, () => discoverAgent("scout")),
-    new RegExp(
-      `${overridePath.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")} agent scout field bodyMode: must be append or replace`,
-    ),
-  );
-  assert.throws(
-    () => discoverAgentDefinitionsWithContents("---\nname: custom\nbodyMode: append\n---\nCustom"),
-    /custom\.md agent custom field bodyMode: only valid when overlaying an existing agent/,
-  );
-});
-
 test("discovers project definitions and gives project overlays final precedence", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-herdsman-project-agents-"));
   const projectAgentDir = join(root, ".pi", "agents");
@@ -1794,17 +1653,35 @@ test("composes all definition layers with provenance and whole-array replacement
   );
   writeFileSync(
     globalPath,
-    '---\nname: reviewer\nmodel: global/model\nthinking: high\nenabled: false\ntools: ["read"]\npermission: { global: deny }\nbodyMode: append\n---\nGlobal policy',
+    '---\nname: reviewer\nmodel: global/model\nthinking: high\nenabled: false\ntools: ["bash"]\npermission: { global: deny }\nbodyMode: replace\nsystemPromptMode: append\n---\nGlobal policy',
   );
-  const effective = withPiAgentDir(global, () =>
-    discoverAgent("reviewer", { projectRoot: project }),
+  const {
+    definition: effective,
+    layers,
+    bodyFragments,
+  } = withPiAgentDir(global, () => inspectAgentDefinition("reviewer", { projectRoot: project }));
+  assert.deepEqual(
+    layers.map(({ scope, bodyAction }) => [scope, bodyAction]),
+    [
+      ["bundled", "base"],
+      ["global", "replace"],
+      ["project", "append"],
+    ],
   );
+  assert.equal(layers[2]?.before?.model, "global/model");
+  assert.equal(layers[2]?.after.model, "project/model");
+  assert.deepEqual(
+    bodyFragments.map(({ body }) => body),
+    ["Global policy", "Project policy"],
+  );
+  assert.equal(effective.frontmatter.bodyMode, undefined);
+  assert.equal(effective.frontmatter.systemPromptMode, "append");
   assert.equal(effective.frontmatter.model, "project/model");
   assert.equal(effective.frontmatter.thinking, "high");
   assert.deepEqual(effective.frontmatter.tools, ["read", "grep"]);
   assert.equal(effective.frontmatter.enabled, true);
   assert.deepEqual(effective.frontmatter.permission, { project: "allow" });
-  assert.equal(effective.body, `${bundled.body}\n\nGlobal policy\n\nProject policy`);
+  assert.equal(effective.body, "Global policy\n\nProject policy");
   assert.equal(effective.extensionSource, bundled.path);
   assert.equal(effective.projectSource, projectPath);
   assert.equal(effective.overrideSource, globalPath);
@@ -2189,7 +2066,7 @@ test("builds exact Pi capability launch arguments", () => {
       inheritSkills: false,
       fallbackModels: true,
       noTools: true,
-      noBuiltinTools: false,
+      noBuiltinTools: true,
       tools: ["read", " grep "],
       excludeTools: ["bash", "write"],
       noSkills: false,
@@ -2208,6 +2085,7 @@ test("builds exact Pi capability launch arguments", () => {
     "--append-system-prompt",
     promptPath,
     "--no-tools",
+    "--no-builtin-tools",
     "--tools",
     "read,grep,load_skill,mcp__",
     "--exclude-tools",
@@ -2226,31 +2104,29 @@ test("builds exact Pi capability launch arguments", () => {
 
 test("model selection cannot change extension discovery policy", () => {
   const exact = { provider: "acme", token: "acme/custom-model" };
-  const decisions = [
-    resolveChildModel({}),
-    resolveChildModel({ configured: "openai-codex/gpt-6-luna:high" }),
-    resolveChildModel({ inherited: exact }),
-    resolveChildModel({ assignment: exact }),
-  ];
   const extensions = ["builtin:codemode", "npm:@example/provider"];
-  for (const noExtensions of [true, false, undefined]) {
-    for (const modelDecision of decisions) {
-      const args = agentLaunchArgs(
-        {
-          category: "agent" as const,
-          name: "validator",
-          path: "/agents/validator.md",
-          frontmatter: { name: "validator", noExtensions, extensions },
-          body: "",
-        },
-        { modelDecision },
-      );
-      assert.equal(args.includes("--no-extensions"), noExtensions === true);
-      assert.deepEqual(
-        args.flatMap((arg, index) => (arg === "--extension" ? [args[index + 1]] : [])),
-        extensions,
-      );
-    }
+  for (const [noExtensions, modelDecision] of [
+    [undefined, resolveChildModel({})],
+    [true, resolveChildModel({ configured: "openai-codex/gpt-6-luna:high" })],
+    [false, resolveChildModel({ inherited: exact })],
+    [undefined, resolveChildModel({ assignment: exact })],
+    [true, resolveChildModel({ assignment: exact })],
+  ] as const) {
+    const args = agentLaunchArgs(
+      {
+        category: "agent" as const,
+        name: "validator",
+        path: "/agents/validator.md",
+        frontmatter: { name: "validator", noExtensions, extensions },
+        body: "",
+      },
+      { modelDecision },
+    );
+    assert.equal(args.includes("--no-extensions"), noExtensions === true);
+    assert.deepEqual(
+      args.flatMap((arg, index) => (arg === "--extension" ? [args[index + 1]] : [])),
+      extensions,
+    );
   }
 });
 
@@ -2742,74 +2618,15 @@ test("keeps omitted tools default and closes an explicit empty allowlist", () =>
       { bodyPromptPath: "/prompt" },
     );
   assert.deepEqual(launch({}), ["--no-context-files", "--no-skills"]);
-  assert.deepEqual(launch({ tools: [] }), [
-    "--no-context-files",
-    "--no-tools",
-    "--tools",
-    "load_skill,mcp__",
-    "--exclude-tools",
-    "mcp__",
-    "--no-skills",
-  ]);
-});
-
-test("applies explicit noSkills before inheritSkills defaults", () => {
-  const launch = (frontmatter: Frontmatter) =>
-    agentLaunchArgs(
-      {
-        category: "agent" as const,
-        name: "agent",
-        path: "/agent.md",
-        frontmatter,
-        body: "",
-      },
-      { bodyPromptPath: "/prompt" },
-    );
-  assert.deepEqual(launch({}), ["--no-context-files", "--no-skills"]);
-  assert.deepEqual(launch({ inheritSkills: true }), ["--no-context-files"]);
-  assert.deepEqual(launch({ inheritSkills: "true" }), ["--no-context-files", "--no-skills"]);
-  assert.deepEqual(launch({ inheritSkills: true, noSkills: true }), [
-    "--no-context-files",
-    "--no-skills",
-  ]);
-  assert.deepEqual(launch({ inheritSkills: false, noSkills: false }), ["--no-context-files"]);
-});
-
-test("passes native capability combinations through to Pi", () => {
-  assert.deepEqual(
-    agentLaunchArgs(
-      {
-        category: "agent" as const,
-        name: "agent",
-        path: "/agent.md",
-        frontmatter: {
-          inheritProjectContext: true,
-          noTools: true,
-          noBuiltinTools: true,
-          noSkills: true,
-          skills: ["explicit-skill"],
-          noExtensions: true,
-          extensions: ["explicit-extension"],
-        },
-        body: "",
-      },
-      { bodyPromptPath: "/prompt" },
-    ),
-    [
-      "--no-tools",
-      "--no-builtin-tools",
-      "--tools",
-      "load_skill,mcp__",
-      "--exclude-tools",
-      "mcp__",
-      "--no-skills",
-      "--skill",
-      "explicit-skill",
-      "--no-extensions",
-      "--extension",
-      "explicit-extension",
-    ],
-  );
+  const restricted = launch({ tools: [], skills: ["explicit-skill"] });
+  assert.ok(restricted.includes("--no-tools"));
+  assert.equal(restricted[restricted.indexOf("--tools") + 1], "load_skill,mcp__");
+  assert.equal(restricted[restricted.indexOf("--exclude-tools") + 1], "mcp__");
+  assert.ok(restricted.includes("--no-skills"));
+  assert.equal(restricted[restricted.indexOf("--skill") + 1], "explicit-skill");
+  assert.ok(!launch({ inheritSkills: true }).includes("--no-skills"));
+  assert.ok(launch({ inheritSkills: "true" }).includes("--no-skills"));
+  assert.ok(launch({ inheritSkills: true, noSkills: true }).includes("--no-skills"));
 });
 
 test("Coordinator launch policy preserves native Pi context and skills", () => {

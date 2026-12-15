@@ -2507,61 +2507,8 @@ test("stale lead invalidation preserves a replacement generation", () => {
   assert.deepEqual(readLeadCoordinationState(runtime, "lead"), generationB);
 });
 
-test("validated agent evidence aggregates descendants without identity matching", () => {
-  const lead = {
-    sessionId: "lead",
-    sessionKind: "id" as const,
-    workspaceId: "w",
-    paneId: "p",
-    tabId: "t",
-  };
-  const snapshot = projectSupervision({
-    agents: [lead],
-    coordinationStates: [state("lead")],
-    managedAgents: [
-      {
-        piSessionId: "a",
-        ownerSessionId: "lead",
-        workspaceId: "w",
-        paneId: "a",
-        runtimeState: "working",
-      },
-      {
-        piSessionId: "b",
-        ownerSessionId: "a",
-        workspaceId: "w",
-        paneId: "b",
-        runtimeState: "settling",
-      },
-      {
-        piSessionId: "c",
-        ownerSessionId: "b",
-        workspaceId: "w",
-        paneId: "c",
-        runtimeState: "blocked",
-      },
-    ],
-  });
-  assert.deepEqual(snapshot.leads[0].agentCounts, {
-    active: 2,
-    blocked: 1,
-    total: 3,
-  });
-  const serialized = serializeSupervision(snapshot).leads[0];
-  assert.deepEqual(serialized.agent_counts, {
-    active: 2,
-    blocked: 1,
-    total: 3,
-  });
-  assert.deepEqual(serialized.agents, [
-    { id: "a", label: "a", state: "working" },
-    { id: "b", label: "b", state: "settling" },
-    { id: "c", label: "c", state: "blocked" },
-  ]);
-});
-
-test("supervision preserves lifecycle evidence and counts only active states", () => {
-  for (const runtimeState of [
+test("supervision serializes nested lifecycle evidence and counts only active states", () => {
+  const states = [
     "idle",
     "working",
     "blocked",
@@ -2570,38 +2517,34 @@ test("supervision preserves lifecycle evidence and counts only active states", (
     "done",
     "unknown",
     "lost",
-  ] as const) {
-    const snapshot = projectSupervision({
-      agents: [
-        {
-          sessionId: "lead",
-          sessionKind: "id",
-          workspaceId: "w",
-          paneId: "p",
-          tabId: "t",
-          runtimeState,
-        },
-      ],
-      coordinationStates: [state("lead")],
-      managedAgents: [
-        {
-          piSessionId: "child",
-          ownerSessionId: "lead",
-          workspaceId: "w",
-          paneId: "child",
-          runtimeState,
-        },
-      ],
-    });
-    const serialized = serializeSupervision(snapshot).leads[0];
-    assert.equal(serialized.runtime_state, runtimeState);
-    assert.equal(serialized.agents[0].state, runtimeState);
-    assert.deepEqual(serialized.agent_counts, {
-      active: Number(["working", "settling", "starting"].includes(runtimeState)),
-      blocked: Number(runtimeState === "blocked"),
-      total: 1,
-    });
-  }
+  ] as const;
+  const snapshot = projectSupervision({
+    agents: [
+      {
+        sessionId: "lead",
+        sessionKind: "id",
+        workspaceId: "w",
+        paneId: "p",
+        tabId: "t",
+        runtimeState: "idle",
+      },
+    ],
+    coordinationStates: [state("lead")],
+    managedAgents: states.map((runtimeState, i) => ({
+      piSessionId: String(i),
+      ownerSessionId: i === 0 ? "lead" : String(i - 1),
+      workspaceId: "w",
+      paneId: String(i),
+      runtimeState,
+    })),
+  });
+  const serialized = serializeSupervision(snapshot).leads[0];
+  assert.equal(serialized.runtime_state, "idle");
+  assert.deepEqual(serialized.agent_counts, { active: 3, blocked: 1, total: 8 });
+  assert.deepEqual(
+    serialized.agents,
+    states.map((state, i) => ({ id: String(i), label: String(i), state })),
+  );
 });
 
 test("supervision excludes descendants of ambiguous agent owners", () => {
@@ -6035,15 +5978,24 @@ test("project retirement storage failure preserves pending messages", () => {
   assert.deepEqual(listProjectMessages(runtime, assignment.repoKey, assignment.branch), [pending]);
 });
 
-test("global authority wait handles release, cancellation, and timeout without running early", async () => {
+test("global authority wait handles release, cancellation, and timeout without running early", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const path = projectAssignmentAuthorityLockPath();
   let holder = acquireProcessLock(path, { name: "test authority holder" });
   let calls = 0;
   try {
-    const pending = withProjectAssignmentAuthorityWait(() => ++calls);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    let occupied = false;
+    const pending = withProjectAssignmentAuthorityWait(
+      () => ++calls,
+      undefined,
+      () => {
+        occupied = true;
+      },
+    );
+    assert.ok(occupied);
     assert.equal(calls, 0);
     holder.release();
+    t.mock.timers.tick(25);
     assert.equal(await pending, 1);
     assert.equal(calls, 1);
 
@@ -6055,12 +6007,26 @@ test("global authority wait handles release, cancellation, and timeout without r
     assert.equal(calls, 1);
 
     const started = Date.now();
-    await assert.rejects(
-      withProjectAssignmentAuthorityWait(() => ++calls),
-      /Project assignment authority is in progress/,
+    let retry!: () => void;
+    const retried = new Promise<void>((resolve) => {
+      retry = resolve;
+    });
+    let lastAttempt = 0;
+    const timeout = withProjectAssignmentAuthorityWait(
+      () => ++calls,
+      undefined,
+      () => {
+        lastAttempt = Date.now() - started;
+        if (lastAttempt > 0) retry();
+      },
     );
-    assert.ok(Date.now() - started >= 1_900);
+    t.mock.timers.tick(1_999);
+    await retried;
+    t.mock.timers.tick(1);
+    await assert.rejects(timeout, /Project assignment authority is in progress/);
+    assert.equal(lastAttempt, 2_000);
     assert.equal(calls, 1);
+    holder.release();
     holder.release();
   } finally {
     holder.release();

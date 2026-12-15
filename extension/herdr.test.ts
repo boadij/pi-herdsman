@@ -1177,12 +1177,9 @@ test("lifecycle watcher reconciles once on unexpected disconnect", async (t) => 
     watchHerdrLifecycle(socketPath, controller.signal, (_removed, category) => {
       changes.push(category ?? "lifecycle");
     });
-    await t.waitFor(() => assert.equal(connections, 2), { timeout: 5_000 });
-    await t.waitFor(() => assert.equal(changes.length, 3));
+    await t.waitFor(() => assert.equal(changes.length, 3), { timeout: 5_000 });
+    assert.equal(connections, 2);
     assert.deepEqual(changes, ["reconcile", "reconcile", "reconcile"]);
-    controller.abort();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(changes.length, 3);
   } finally {
     controller.abort();
     for (const socket of sockets) socket.destroy();

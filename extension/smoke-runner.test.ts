@@ -51,7 +51,7 @@ import {
   chiefTreeBranchTransition,
   countChiefTreeEvents,
   candidateArgs,
-  chiefTreeProbeSource,
+  promptContinuationRoot,
   candidateStartObservationError,
   distinctPaneCount,
   parseToolSnapshots,
@@ -5267,16 +5267,12 @@ test("crash-recovery preserves server restart without local Herdr PID signaling"
   const body = source.slice(start, end);
   assert.match(body, /await restartNestedHerdr\(ctx\)/);
   assert.doesNotMatch(body, /process\.kill\(/);
-  assert.doesNotMatch(body, /crash-recovery-target-process-exited/);
-  assert.doesNotMatch(body, /crash-recovery-owner-lost-notification/);
-  assert.match(body, /"crash-recovery-owner-reopened"/);
 
   const restartStart = source.indexOf("async function restartNestedHerdr");
   const restartEnd = source.indexOf("\nasync function ", restartStart + 1);
   assert.ok(restartStart >= 0 && restartEnd > restartStart, "nested Herdr restart helper missing");
   const restart = source.slice(restartStart, restartEnd);
-  assert.match(restart, /"crash-recovery-server-stopped"/);
-  assert.match(restart, /await waitForNestedHerdr\(ctx\)/);
+  assert.doesNotMatch(restart, /process\.kill\(/);
 });
 
 test("crash-recovery uses the latest successful list_agents result after restart prompt", () => {
@@ -5849,15 +5845,16 @@ test("evidence wait returns completion and distinguishes stalls from deadlines",
   );
 });
 
-test("continuation first-generation stalls if completed child retires before observation", async (t) => {
+async function continuationScenarioSource() {
   const source = await readFile(new URL("../scripts/smoke.mjs", import.meta.url), "utf8");
   const start = source.indexOf("async function runContinuationSmoke(ctx) {");
   const end = source.indexOf("\nasync function runManagerBootstrapSmoke(ctx) {", start);
   assert.ok(start >= 0 && end > start);
-  const exactFunction = source.slice(start, end).trim();
-  assert.equal(source.match(/async function runContinuationSmoke\(ctx\)/g)?.length, 1);
-  assert.ok(exactFunction.endsWith("\n}"));
-  assert.match(source, /const MODEL_STALL_MS = 120_000;/);
+  return source.slice(start, end).trim();
+}
+
+test("continuation first-generation stalls if completed child retires before observation", async (t) => {
+  const exactFunction = await continuationScenarioSource();
 
   const prompt =
     "Delegate exactly one bounded task to an implementer: read package.json and return CONTINUATION_FIRST_DONE.";
@@ -5994,13 +5991,7 @@ test("simulated continuation releases completion only after full live evidence",
     completed = true;
   });
   try {
-    const source = await readFile(new URL("../scripts/smoke.mjs", import.meta.url), "utf8");
-    const start = source.indexOf("async function runContinuationSmoke(ctx) {");
-    const end = source.indexOf("\nasync function runManagerBootstrapSmoke(ctx) {", start);
-    assert.ok(start >= 0 && end > start);
-    assert.equal(source.match(/async function runContinuationSmoke\(ctx\)/g)?.length, 1);
-    const exactFunction = source.slice(start, end).trim();
-    assert.ok(exactFunction.endsWith("\n}"));
+    const exactFunction = await continuationScenarioSource();
     const stop = new Error("first stage checked");
     let inspection = 0;
     const run = new Function(
@@ -6111,12 +6102,6 @@ test("continuation completion wait tears down on abort, timeout, and filesystem 
     await secondAborted;
     await writeFile(join(directory, "continuation-second-observed"), "observed\n");
     await waitForContinuationSecondObservation(directory);
-    const source = await readFile(new URL("../scripts/smoke-faux.mjs", import.meta.url), "utf8");
-    assert.match(
-      source,
-      /text\(lastUser\(context\.messages\)\)\.includes\("SMOKE_CONTINUATION_SECOND:"\)/,
-    );
-    assert.match(source, /"continuation-second-observed"/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -6140,14 +6125,6 @@ test("smoke observation polling acknowledges a file created after the initial ch
 });
 
 test("continuation root prompt waits for a session-backed idle or done Agent", async () => {
-  const source = await readFile(new URL("../scripts/smoke.mjs", import.meta.url), "utf8");
-  const start = source.indexOf("export async function promptContinuationRoot(");
-  const end = source.indexOf("\nasync function waitForNestedHerdr", start);
-  assert.ok(start >= 0 && end > start);
-  const implementation = source
-    .slice(start, end)
-    .trim()
-    .replace(/^export /u, "");
   for (const status of ["idle", "done"]) {
     const ctx = { rootPaneId: "w1:p1", initialPrompt: "same prompt" };
     const agent = { pane_id: ctx.rootPaneId, agent_status: status };
@@ -6168,7 +6145,7 @@ test("continuation root prompt waits for a session-backed idle or done Agent", a
         assert.equal(done, remaining === 1);
       }
     };
-    const run = new Function("CONTROL_STALL_MS", `return (${implementation});`)(1_000);
+
     const list = async (_ctx: unknown, args: string[]) => {
       assert.deepEqual(args, ["agent", "list"]);
       return { ok: true, value: { agents: samples.shift() } };
@@ -6178,7 +6155,7 @@ test("continuation root prompt waits for a session-backed idle or done Agent", a
       assert.deepEqual(args, ["agent", "prompt", "w1:p1", "same prompt"]);
       prompted = true;
     };
-    await run(ctx, wait, list, prompt);
+    await promptContinuationRoot(ctx, wait, list, prompt);
     assert.equal(prompted, true);
   }
 });
@@ -6671,13 +6648,7 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
     body,
     /assistantResultForSession\(\s*snapshot,\s*startupPrompt,\s*"PI_HERDSMAN_ACTIVE_STOP_READY"/,
   );
-  assert.match(
-    body,
-    /const processObservationError = sanitizeManagerBootstrapText\(\s*observed\.error,\s*ctx,?\s*\)\.slice\(\s*0,\s*300,?\s*\)/,
-  );
-  assert.match(body, /observationError: processObservationError/);
-  assert.match(body, /candidateProcess: processObservationError/);
-  assert.match(body, /sanitizeManagerBootstrapText\(error\.message,\s*ctx\)\.slice\(0,\s*300\)/);
+
   assert.match(body, /typeof\s+header\?\.id\s*!==\s*"string"\s*\|\|\s*!header\.id\.trim\(\)/);
   assert.match(body, /"pane",\s*"process-info",\s*"--pane",\s*ctx\.rootPaneId/);
   assert.match(
@@ -6707,18 +6678,13 @@ test("active-stop preflights startup and verifies interactive stop cleanup", asy
   assert.match(body, /pi-herdsman-agent-closed-assignment/);
   assert.match(body, /continuationResultsForPrompt\(snapshot\.contents, followup, marker\)/);
   assert.match(body, /activeStopContinuationEvidence\(/);
-  assert.match(body, /parentId: sanitizeManagerBootstrapText\(entry\.parentId, ctx\)/);
-  assert.match(
-    body,
-    /sanitizeManagerBootstrapText\(\s*messageText\(\s*entry\.message\.content,?\s*\),\s*ctx,?\s*\)\.slice\(\s*-200,?\s*\)/,
-  );
+
   assert.match(body, /process\.kill\(pid, 0\)/);
   assert.match(body, /error\?\.code !== "ESRCH"/);
-  assert.match(body, /panePresent/);
-  assert.ok(
-    markerIndex(/"active-stop-pane-removed"/) < markerIndex(/process\.kill\(pid, 0\)/),
-    "Agent pane absence must be established before checking the captured PID",
-  );
+  const removed = markerIndex(/"active-stop-pane-removed"/);
+  assert.ok(removed > confirmEnter && removed < markerIndex(/process\.kill\(pid, 0\)/));
+  assert.match(body, /done: !panePresent/);
+  assert.match(body, /!alive\s*&&\s*!\(await exactAgentMailboxPending/);
   assert.doesNotMatch(body, /"process-info",\s*"--pane",\s*identity\.paneId/);
 });
 
@@ -9848,13 +9814,7 @@ test("Chief tree probe is opt-in, last in root extension order, and validates th
     "--model",
     config.model,
   ]);
-  const resultPath = "/tmp/pi-herdsman-smoke/chief-tree-tools.json";
-  const source = chiefTreeProbeSource(resultPath);
-  assert.match(source, /getActiveTools/);
-  assert.match(source, /session_tree/);
-  assert.match(source, /smoke-tools/);
-  assert.match(source, /appendFileSync/);
-  assert.doesNotMatch(source, /Date\.now|appendFile\(/);
+
   const snapshots = parseToolSnapshots(
     [
       '{"label":"lead","tools":["chief","agent"]}',

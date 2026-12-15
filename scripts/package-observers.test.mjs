@@ -21,14 +21,14 @@ function header(target) {
   return data;
 }
 
-for (const target of targets) {
-  test("observer headers distinguish " + target, () => {
-    const data = header(target);
-    verifyArchitecture(data, target);
-    for (const other of targets.filter((other) => other !== target))
-      assert.throws(() => verifyArchitecture(data, other));
-  });
-}
+test("observer headers reject the wrong CPU and executable format", () => {
+  for (const os of ["darwin", "linux"]) {
+    assert.throws(() => verifyArchitecture(header(os + "-arm64"), os + "-x64"), /CPU mismatch/);
+    assert.throws(() => verifyArchitecture(header(os + "-x64"), os + "-arm64"), /CPU mismatch/);
+  }
+  assert.throws(() => verifyArchitecture(header("linux-x64"), "darwin-x64"), /Mach-O/);
+  assert.throws(() => verifyArchitecture(header("darwin-x64"), "linux-x64"), /ELF/);
+});
 
 test("observer provenance binds the complete executable set to its source and bytes", (t) => {
   const dist = mkdtempSync(join(tmpdir(), "herdsman-observer-audit-"));

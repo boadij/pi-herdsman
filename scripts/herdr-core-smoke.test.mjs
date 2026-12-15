@@ -188,13 +188,7 @@ test("Core profile waits only for the claimed Manager publication and exact rele
 
 test("installed smoke refuses unsupported lanes and invalid input before provisioning", () => {
   for (const [args, directory, summary, expected] of [
-    [["herdr-tui"], ".", undefined, /requires herdr-core or herdr-tui with --simulated/u],
-    [
-      ["herdr-tui", "--simulated"],
-      "",
-      undefined,
-      /SETUP FAIL\nstage: preflight-build[\s\S]*at installedSmokePackage/u,
-    ],
+    [["herdr-tui", "--simulated"], "", undefined, /SETUP FAIL\nstage: preflight-build/u],
     [["herdr-core"], ".", undefined, /requires herdr-core or herdr-tui with --simulated/u],
     [
       ["herdr-core-supervision", "--simulated"],
@@ -203,12 +197,7 @@ test("installed smoke refuses unsupported lanes and invalid input before provisi
       /requires herdr-core or herdr-tui with --simulated/u,
     ],
     [["herdr-core", "--simulated"], ".", "", /does not support checkout-source public summaries/u],
-    [
-      ["herdr-core", "--simulated"],
-      "",
-      undefined,
-      /SETUP_FAIL\nstage: herdr-core-preflight[\s\S]*at installedHerdrCoreSmokeArtifacts/u,
-    ],
+    [["herdr-core", "--simulated"], "", undefined, /SETUP_FAIL\nstage: herdr-core-preflight/u],
   ]) {
     const env = { ...process.env, PI_HERDSMAN_SMOKE_INSTALLED_PACKAGE_DIR: directory };
     delete env.PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR;
@@ -473,8 +462,22 @@ test("Smoke diagnostics redact error, cause, stack, and every stalled progress s
     stage: "herdr-core-delegate",
     elapsedMs: 1200,
     inactiveMs: 400,
-    lastProgress: { phase: "waiting-for-result", sessionId: "private-session", text: secret },
-    lastEvidence: { endpoint: "http://127.0.0.1:8123/private", reason: "useful-evidence" },
+    lastProgress: {
+      phase: "waiting-for-result",
+      sessionId: "private-session",
+      text: secret,
+      prompt: "PRIVATE_PROMPT",
+      workspace: "wksp_PRIVATE",
+      pid: 123456,
+      "session-123456": "metadata",
+      a: "/tmp",
+      b: "~/secret",
+    },
+    lastEvidence: {
+      endpoint: "http://127.0.0.1:8123/private",
+      reason: "useful-evidence",
+      nested: { cause: { message: "PRIVATE_PROMPT /tmp ~/secret" } },
+    },
     lastObservationError: secret,
   };
   const diagnostic = formatSmokeFailure(error, "ignored-stage");
@@ -486,6 +489,12 @@ test("Smoke diagnostics redact error, cause, stack, and every stalled progress s
     "123e4567",
     "abcdefghijklmnopqrstuvwxyz",
     "private-session",
+    "PRIVATE_PROMPT",
+    "wksp_PRIVATE",
+    "/tmp",
+    "~/secret",
+    "123456",
+    "session-",
   ])
     assert.equal(diagnostic.includes(privatePart), false, privatePart);
   assert.match(diagnostic, /stage: herdr-core-delegate/u);
@@ -844,37 +853,11 @@ test("Loopback handler diagnostics retain only allowlisted stage and reason code
   );
 });
 
-test("Smoke diagnostics redact unknown text and enforce a total output budget", () => {
+test("Smoke diagnostics enforce a total output budget", () => {
   const error = new Error("prompt=PRIVATE_PROMPT workspace=wksp_PRIVATE");
   error.code = "SMOKE_STALLED";
   error.reason = "request-validation-refused";
-  error.smoke = {
-    stage: "herdr-core-delegate",
-    elapsedMs: 1,
-    inactiveMs: 1,
-    lastProgress: {
-      phase: "waiting-for-result",
-      prompt: "PRIVATE_PROMPT",
-      workspace: "wksp_PRIVATE",
-      pid: 123456,
-      "session-123456": "metadata",
-      a: "/tmp",
-      b: "~/secret",
-    },
-    lastEvidence: {
-      reason: "useful-evidence",
-      nested: { cause: { message: "PRIVATE_PROMPT /tmp ~/secret" } },
-    },
-    lastObservationError: "PRIVATE_PROMPT",
-  };
-  const diagnostic = formatSmokeFailure(error, "ignored");
-  assert.ok(diagnostic.length <= 8192);
-  for (const secret of ["PRIVATE_PROMPT", "wksp_PRIVATE", "/tmp", "~/secret"])
-    assert.equal(diagnostic.includes(secret), false, secret);
-  assert.match(diagnostic, /reason: request-validation-refused/u);
-  assert.match(diagnostic, /phase.*waiting-for-result/u);
-  assert.doesNotMatch(diagnostic, /123456|session-/u);
-
+  error.smoke = { stage: "herdr-core-delegate" };
   error.smoke.lastProgress = Object.fromEntries(
     Array.from({ length: 100 }, (_, i) => [
       `branch${i}`,

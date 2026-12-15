@@ -497,6 +497,21 @@ export function continuationSessionEvidence(
   continuationTaskFound: boolean;
   taskInstructionFound: boolean;
 };
+type ContinuationRoot = { rootPaneId: string; initialPrompt: string };
+export function promptContinuationRoot(
+  ctx: ContinuationRoot,
+  wait?: (
+    ctx: ContinuationRoot,
+    stage: string,
+    inspect: () => Promise<WaitObservation>,
+    options: WaitOptions,
+  ) => Awaitable<unknown>,
+  list?: (
+    ctx: ContinuationRoot,
+    args: string[],
+  ) => Awaitable<{ ok: boolean; error?: string; value?: OpenRecord }>,
+  prompt?: (ctx: ContinuationRoot, args: string[]) => Awaitable<unknown>,
+): Promise<void>;
 export function correlatedContinuationTask(
   contents: string,
   resultId: unknown,

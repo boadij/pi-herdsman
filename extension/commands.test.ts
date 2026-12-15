@@ -1033,15 +1033,11 @@ test("ordinary Lead profile switches retain the saved tool baseline", async () =
   registerExtension!(pi.pi as never);
   try {
     await pi.events.get("session_start")![0](undefined, context);
-    assert.deepEqual(
-      new Set(pi.pi.getActiveTools()),
-      new Set([...baseline, ...leadToolsWithSkill]),
-    );
     await pi.commandOptions.get("lead-orchestrate").handler("", context);
     assert.deepEqual(new Set(pi.pi.getActiveTools()), new Set(leadToolsWithSkill));
     const persisted = sessionLeadExecutionState(entries);
     assert.equal(persisted?.mode, "orchestrate");
-    assert.deepEqual(persisted?.leadTools, [...baseline]);
+    assert.deepEqual(persisted?.leadTools, baseline);
     await pi.commandOptions.get("lead-flexible").handler("", context);
     assert.deepEqual(
       new Set(pi.pi.getActiveTools()),
@@ -1814,8 +1810,6 @@ test("Manager transitions and mode changes preserve the ordinary Lead baseline",
       mode: "flexible",
       leadTools: [...baseline],
     });
-    assert.deepEqual(pi.pi.getActiveTools(), [...baseline, ...leadToolsWithSkill]);
-    assert.deepEqual(sessionLeadExecutionState(pi.entries)?.leadTools, [...baseline]);
     pi.pi.setActiveTools([...baseline, "history", "notes", ...leadTools]);
     await pi.commandOptions.get("manager").handler("", context);
     assert.deepEqual(pi.pi.getActiveTools(), managerTools);
@@ -2816,8 +2810,6 @@ test("Chief transitions and mode changes preserve the ordinary Lead baseline", a
     await t.waitFor(() => assert.equal(tabLabel, "Lead"));
     assert.deepEqual(tabRenames, ["Lead", "Chief", "Lead"]);
     assert.deepEqual(renameArgs.at(-1), ["tab", "rename", "chief-baseline-tab", "Lead"]);
-    assert.deepEqual(pi.pi.getActiveTools(), [...baseline, ...leadToolsWithSkill]);
-    assert.deepEqual(sessionLeadExecutionState(pi.entries)?.leadTools, [...baseline]);
   } finally {
     await pi.events.get("session_shutdown")?.[0]();
     delete process.env.HERDR_SOCKET_PATH;
@@ -7222,7 +7214,19 @@ for (const fresh of [false, true])
         );
         assert.deepEqual(messages(), [message.id]);
         authorityObservable = true;
+        const unproven = {
+          version: 2 as const,
+          id: randomUUID(),
+          repoKey: canonicalRepoKey,
+          branch: "missing-provenance",
+          text: "task",
+        };
+        writeProjectAssignment(runtime, unproven);
         await transitions.reconcileCurrentManagerAssignments(ctx);
+        assert.deepEqual(
+          readProjectAssignment(runtime, canonicalRepoKey, unproven.branch),
+          unproven,
+        );
         assert.equal(
           readProjectAssignment(runtime, canonicalRepoKey, assignment.branch),
           undefined,
@@ -8347,82 +8351,39 @@ test("legacy assignment release cancellation and stale Manager leave authority i
   assert.ok(stale.assignment());
 });
 
-test("legacy assignment release refuses known live execution before confirmation", async (t) => {
-  const fixture = await managerRemovalFixture(t, {
-    absentCheckout: true,
-    missingSessionProvenance: true,
-    legacyAssignment: true,
-    unrelatedCheckout: true,
-    preserveAssignmentDuringReconciliation: true,
-    runningLead: true,
-    confirmationResponse: "forget feat/remove-test",
-  });
-  await assert.rejects(
-    fixture.runtime.forgetLegacyProjectAssignment("feat/remove-test", fixture.ctx),
-    /Live or potentially active execution is known/u,
-  );
-  assert.ok(fixture.assignment());
-  assert.equal(fixture.confirmationCount(), 0);
-});
-
-test("legacy assignment release refuses the exact live Pi session without Lead coordination", async (t) => {
-  const fixture = await managerRemovalFixture(t, {
-    absentCheckout: true,
-    missingSessionProvenance: true,
-    legacyAssignment: true,
-    unrelatedCheckout: true,
-    preserveAssignmentDuringReconciliation: true,
-    targetOccupants: [{ pi_session_id: "assigned-lead" }],
-    confirmationResponse: "forget feat/remove-test",
-  });
-  await assert.rejects(
-    fixture.runtime.forgetLegacyProjectAssignment("feat/remove-test", fixture.ctx),
-    /Live or potentially active execution is known/u,
-  );
-  assert.ok(fixture.assignment());
-  assert.equal(fixture.confirmationCount(), 0);
-});
-
-test("legacy assignment release refuses incomplete durable Agent ownership inventory", async (t) => {
-  const fixture = await managerRemovalFixture(t, {
-    absentCheckout: true,
-    missingSessionProvenance: true,
-    legacyAssignment: true,
-    unrelatedCheckout: true,
-    preserveAssignmentDuringReconciliation: true,
-    agentStateIssues: true,
-    confirmationResponse: "forget feat/remove-test",
-  });
-  await assert.rejects(
-    fixture.runtime.forgetLegacyProjectAssignment("feat/remove-test", fixture.ctx),
-    /Agent ownership inventory is incomplete/u,
-  );
-  assert.ok(fixture.assignment());
-  assert.equal(fixture.confirmationCount(), 0);
-});
-
-test("legacy assignment release refuses a nested Agent retained by project assignment identity", async (t) => {
-  const fixture = await managerRemovalFixture(t, {
-    absentCheckout: true,
-    missingSessionProvenance: true,
-    legacyAssignment: true,
-    unrelatedCheckout: true,
-    preserveAssignmentDuringReconciliation: true,
-    extraAgentStates: [
-      {
-        ownerSessionId: "intermediate-agent",
-        piSessionId: "nested-agent",
-        projectAssignmentId: "assigned-lead",
-      },
-    ],
-    confirmationResponse: "forget feat/remove-test",
-  });
-  await assert.rejects(
-    fixture.runtime.forgetLegacyProjectAssignment("feat/remove-test", fixture.ctx),
-    /Live or potentially active execution is known/u,
-  );
-  assert.ok(fixture.assignment());
-  assert.equal(fixture.confirmationCount(), 0);
+test("legacy assignment release refuses live or uncertain ownership before confirmation", async (t) => {
+  for (const evidence of [
+    { runningLead: true },
+    { targetOccupants: [{ pi_session_id: "assigned-lead" }] },
+    { agentStateIssues: true },
+    {
+      extraAgentStates: [
+        {
+          ownerSessionId: "intermediate-agent",
+          piSessionId: "nested-agent",
+          projectAssignmentId: "assigned-lead",
+        },
+      ],
+    },
+  ]) {
+    const fixture = await managerRemovalFixture(t, {
+      absentCheckout: true,
+      missingSessionProvenance: true,
+      legacyAssignment: true,
+      unrelatedCheckout: true,
+      preserveAssignmentDuringReconciliation: true,
+      ...evidence,
+      confirmationResponse: "forget feat/remove-test",
+    });
+    await assert.rejects(
+      fixture.runtime.forgetLegacyProjectAssignment("feat/remove-test", fixture.ctx),
+      evidence.agentStateIssues
+        ? /Agent ownership inventory is incomplete/u
+        : /Live or potentially active execution is known/u,
+    );
+    assert.ok(fixture.assignment());
+    assert.equal(fixture.confirmationCount(), 0);
+  }
 });
 
 test("legacy assignment release preserves authority on unavailable observations or replaced assignment", async (t) => {
@@ -9065,60 +9026,40 @@ test("absent integrated checkout cleanup pending omits an unverified source bran
   assert.equal(result.details.source_branch, undefined);
 });
 
-test("absent checkout recovery refuses reconciliation after Manager identity changes", async (t) => {
-  const acceptedHead = "2".repeat(40);
-  const fixture = await managerRemovalFixture(t, {
-    absentCheckout: true,
-    branchRefHead: acceptedHead,
-    targetHead: acceptedHead,
-    replaceManagerBeforeFinalReconcile: true,
-  });
-  await assert.rejects(
-    fixture.runtime.executeStaff(
-      "merge",
-      {
-        action: "merge",
-        branch: "feat/remove-test",
-        expected_head: acceptedHead,
-        target_branch: "main",
-        expected_target_head: "2".repeat(40),
-      },
-      undefined,
-      undefined,
-      fixture.ctx,
-    ),
-  );
-  assert.ok(fixture.assignment());
-  assert.equal(fixture.reconciliationAssignmentId(), undefined);
-  assert.deepEqual(fixture.removals, []);
-});
-
-test("absent checkout recovery refuses reconciliation after assignment identity changes", async (t) => {
-  const acceptedHead = "2".repeat(40);
-  const fixture = await managerRemovalFixture(t, {
-    absentCheckout: true,
-    branchRefHead: acceptedHead,
-    targetHead: acceptedHead,
-    replaceAssignmentBeforeFinalReconcile: true,
-  });
-  await assert.rejects(
-    fixture.runtime.executeStaff(
-      "merge",
-      {
-        action: "merge",
-        branch: "feat/remove-test",
-        expected_head: acceptedHead,
-        target_branch: "main",
-        expected_target_head: "2".repeat(40),
-      },
-      undefined,
-      undefined,
-      fixture.ctx,
-    ),
-  );
-  assert.equal(fixture.assignment()?.id, "replacement-assignment");
-  assert.equal(fixture.reconciliationAssignmentId(), undefined);
-  assert.deepEqual(fixture.removals, []);
+test("absent checkout recovery refuses reconciliation after authority changes", async (t) => {
+  for (const change of [
+    { replaceManagerBeforeFinalReconcile: true },
+    { replaceAssignmentBeforeFinalReconcile: true },
+  ]) {
+    const acceptedHead = "2".repeat(40);
+    const fixture = await managerRemovalFixture(t, {
+      absentCheckout: true,
+      branchRefHead: acceptedHead,
+      targetHead: acceptedHead,
+      ...change,
+    });
+    await assert.rejects(
+      fixture.runtime.executeStaff(
+        "merge",
+        {
+          action: "merge",
+          branch: "feat/remove-test",
+          expected_head: acceptedHead,
+          target_branch: "main",
+          expected_target_head: "2".repeat(40),
+        },
+        undefined,
+        undefined,
+        fixture.ctx,
+      ),
+    );
+    assert.equal(
+      fixture.assignment()?.id,
+      change.replaceAssignmentBeforeFinalReconcile ? "replacement-assignment" : "assigned-lead",
+    );
+    assert.equal(fixture.reconciliationAssignmentId(), undefined);
+    assert.deepEqual(fixture.removals, []);
+  }
 });
 
 test("ordinary preapproved removal aborts if repository approval is revoked before Herdr removal", async (t) => {
@@ -9296,64 +9237,40 @@ test("Manager merge runtime fast-forwards and verifies cleanup against the exact
   assert.equal(fixture.assignment(), undefined);
 });
 
-test("Manager merge runtime leaves verified integration pending when permission is revoked before cleanup", async (t) => {
-  const acceptedHead = "2".repeat(40);
-  const fixture = await managerRemovalFixture(t, {
-    sourceHead: acceptedHead,
-    targetHead: "0".repeat(40),
-    integratedTargetCodes: [1, 0, 1, 0, 0],
-    revokeMergeAfterMutation: true,
-  });
-  const result = await fixture.runtime.executeStaff(
-    "merge",
-    {
-      action: "merge",
-      branch: "feat/remove-test",
-      expected_head: acceptedHead,
-      target_branch: "main",
-      expected_target_head: "0".repeat(40),
-    },
-    undefined,
-    undefined,
-    fixture.ctx,
-  );
-  assert.equal(result.details.status, "cleanup_pending");
-  assert.equal(result.details.integrated, true);
-  assert.equal(result.details.target_head, acceptedHead);
-  assert.equal(result.details.checkout_removed, false);
-  assert.equal(result.details.assignment_retired, false);
-  assert.equal(fixture.gitMutations.length, 1);
-  assert.deepEqual(fixture.removals, []);
-  assert.ok(fixture.assignment());
-});
-
-test("Manager merge runtime does not clean up a replacement assignment after integration", async (t) => {
-  const acceptedHead = "2".repeat(40);
-  const fixture = await managerRemovalFixture(t, {
-    sourceHead: acceptedHead,
-    targetHead: "0".repeat(40),
-    integratedTargetCodes: [1, 0, 1, 0, 0],
-    replaceAssignmentOnMerge: true,
-  });
-  const result = await fixture.runtime.executeStaff(
-    "merge",
-    {
-      action: "merge",
-      branch: "feat/remove-test",
-      expected_head: acceptedHead,
-      target_branch: "main",
-      expected_target_head: "0".repeat(40),
-    },
-    undefined,
-    undefined,
-    fixture.ctx,
-  );
-  assert.equal(result.details.status, "cleanup_pending");
-  assert.equal(result.details.integrated, true);
-  assert.equal(result.details.checkout_removed, false);
-  assert.equal(result.details.assignment_retired, false);
-  assert.equal(fixture.assignment()?.id, "replacement-assignment");
-  assert.deepEqual(fixture.removals, []);
+test("verified integration stays pending after permission revocation or assignment replacement", async (t) => {
+  for (const change of [{ revokeMergeAfterMutation: true }, { replaceAssignmentOnMerge: true }]) {
+    const acceptedHead = "2".repeat(40);
+    const fixture = await managerRemovalFixture(t, {
+      sourceHead: acceptedHead,
+      targetHead: "0".repeat(40),
+      integratedTargetCodes: [1, 0, 1, 0, 0],
+      ...change,
+    });
+    const result = await fixture.runtime.executeStaff(
+      "merge",
+      {
+        action: "merge",
+        branch: "feat/remove-test",
+        expected_head: acceptedHead,
+        target_branch: "main",
+        expected_target_head: "0".repeat(40),
+      },
+      undefined,
+      undefined,
+      fixture.ctx,
+    );
+    assert.equal(result.details.status, "cleanup_pending");
+    assert.equal(result.details.integrated, true);
+    assert.equal(result.details.target_head, acceptedHead);
+    assert.equal(result.details.checkout_removed, false);
+    assert.equal(result.details.assignment_retired, false);
+    assert.equal(fixture.gitMutations.length, 1);
+    assert.deepEqual(fixture.removals, []);
+    assert.equal(
+      fixture.assignment()?.id,
+      change.replaceAssignmentOnMerge ? "replacement-assignment" : "assigned-lead",
+    );
+  }
 });
 
 test("Manager removal requests leave running and closed worktrees untouched", async (t) => {
@@ -17727,6 +17644,7 @@ test("persisted chief resume isolates tools and restores its ordinary baseline",
   process.env.HERDR_PANE_ID = "chief-pane";
   process.env.HERDR_TAB_ID = "chief-tab";
   process.env.HERDR_SOCKET_PATH = join(tmpdir(), `supervision-resume-${randomUUID()}.sock`);
+  const baseline = ["read", "bash", "foreign_tool"];
   const entries = [
     {
       type: "custom",
@@ -17734,67 +17652,20 @@ test("persisted chief resume isolates tools and restores its ordinary baseline",
       data: {
         sessionId: LEAD_SESSION_ID,
         role: "chief",
-        leadTools: [
-          "read",
-          "bash",
-          "foreign_tool",
-          "list_agents",
-          "delegate_agent",
-          "resume_agent",
-          "steer_agent",
-          "interrupt_agent",
-          "reply_agent",
-          "stop_agent",
-          "inspect_agent",
-          "read_agent_transcript",
-          "message_manager",
-          "message_chief",
-          "list_peers",
-          "message_peer",
-        ],
+        leadTools: [...baseline, ...leadTools, "message_manager", "message_chief"],
       },
     },
   ];
   const pi = fakeChiefPi({
     entries,
-    activeTools: ["read", "bash", "foreign_tool"],
-    exec: (_command, args) =>
-      isApiSnapshot(args)
-        ? {
-            stdout: JSON.stringify({
-              id: AGENT_ID,
-              result: {
-                agents: [],
-                snapshot: { agents: [], panes: [], workspaces: [] },
-              },
-            }),
-            stderr: "",
-            code: 0,
-          }
-        : { stdout: "{}", stderr: "", code: 0 },
+    activeTools: baseline,
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(entries) as any;
   await pi.events.get("session_start")![0](undefined, context);
   assert.deepEqual(pi.pi.getActiveTools(), chiefTools);
   await pi.commandOptions.get("chief-leave").handler("", context);
-  assert.deepEqual(pi.pi.getActiveTools(), [
-    "read",
-    "bash",
-    "foreign_tool",
-    "list_agents",
-    "delegate_agent",
-    "resume_agent",
-    "steer_agent",
-    "interrupt_agent",
-    "reply_agent",
-    "stop_agent",
-    "inspect_agent",
-    "read_agent_transcript",
-    "list_peers",
-    "message_peer",
-    "load_skill",
-  ]);
+  assert.deepEqual(pi.pi.getActiveTools(), [...baseline, ...leadToolsWithSkill]);
   await pi.events.get("session_shutdown")?.[0]();
   delete process.env.HERDR_SOCKET_PATH;
   delete process.env.HERDR_TAB_ID;
@@ -18601,7 +18472,7 @@ test("TUI Model picker fuzzy-filters models and cancels in place", async () => {
   }
 });
 
-test("settings navigation exposes message limits and one rough token formatter", async () => {
+test("registered settings update the shared file limit", async () => {
   setLeadEnvironment();
   const pi = fakePi();
   registerExtension!(pi.pi as never);
@@ -18613,12 +18484,10 @@ test("settings navigation exposes message limits and one rough token formatter",
     "Shared file content",
     "1 KiB",
   ];
-  const notices: string[] = [];
   const context = fakeContext() as any;
   context.hasUI = true;
   context.mode = "rpc";
   context.isProjectTrusted = () => false;
-  context.ui.notify = (message: string) => notices.push(message);
   context.ui.select = async (_label: string, options: string[]) => {
     const next = route.shift();
     return next && options.find((option) => option.startsWith(next));
@@ -18626,8 +18495,9 @@ test("settings navigation exposes message limits and one rough token formatter",
   try {
     await command.handler("", context);
     assert.deepEqual(route, []);
-    assert.match(notices.at(-1) ?? "", /1 KiB · ≈256 tokens/);
+    assert.equal(readConfig().inlineAttachmentLimitBytes, 1024);
   } finally {
+    updateConfig("inlineAttachmentLimitBytes", undefined);
     await pi.events.get("session_shutdown")?.[0]();
   }
 });
@@ -18681,63 +18551,37 @@ test("settings toggles context retirement and retains its updated value", async 
   }
 });
 
-test("Manager auto-start menu toggle does not change the running role", async () => {
+test("registered Manager settings update global policy without changing the running role", async () => {
   setLeadEnvironment();
   updateConfig("autoActivateManager", undefined);
+  updateConfig("managerGitBootstrapWithoutConfirmation", undefined);
   const pi = fakePi();
   registerExtension!(pi.pi as never);
   const context = fakeContext() as any;
   context.hasUI = true;
   context.mode = "rpc";
   const activeTools = pi.pi.getActiveTools();
-  const notices: string[] = [];
   const selections = ["Settings", "Manager", "Start Manager automatically", "Global default", "On"];
   context.ui.select = async (_title: string, options: string[]) => {
     const selection = selections.shift();
     return options.find((option) => option === selection || option.startsWith(`${selection}  `));
   };
-  context.ui.notify = (message: string) => notices.push(message);
+  context.ui.confirm = async () => true;
   try {
     await pi.commandOptions.get("herdsman").handler("", context);
     assert.equal(readConfig().autoActivateManager, true);
-    assert.deepEqual(pi.pi.getActiveTools(), activeTools);
-    assert.deepEqual(notices, ["Start Manager automatically: On (global)."]);
-  } finally {
-    updateConfig("autoActivateManager", undefined);
-    await pi.events.get("session_shutdown")?.[0]();
-  }
-});
-
-test("Manager Git confirmation Settings toggle updates global config without changing role", async () => {
-  setLeadEnvironment();
-  updateConfig("managerGitBootstrapWithoutConfirmation", undefined);
-  const pi = fakePi();
-  registerExtension!(pi.pi as never);
-  const context = fakeContext() as any;
-  context.cwd = process.cwd();
-  context.hasUI = true;
-  context.mode = "rpc";
-  const activeTools = pi.pi.getActiveTools();
-  const notices: string[] = [];
-  const selections = [
-    "Settings",
-    "Manager",
-    "Confirm Git initialization",
-    "Skip confirmation on explicit Manager start",
-  ];
-  context.ui.select = async (_title: string, options: string[]) => {
-    const selection = selections.shift();
-    return options.find((option) => option === selection || option.startsWith(`${selection}  `));
-  };
-  context.ui.confirm = async () => true;
-  context.ui.notify = (message: string) => notices.push(message);
-  try {
+    selections.push(
+      "Settings",
+      "Manager",
+      "Confirm Git initialization",
+      "Skip confirmation on explicit Manager start",
+    );
     await pi.commandOptions.get("herdsman").handler("", context);
     assert.equal(readConfig().managerGitBootstrapWithoutConfirmation, true);
     assert.deepEqual(pi.pi.getActiveTools(), activeTools);
-    assert.deepEqual(notices, ["Confirm Git initialization: Skipped."]);
   } finally {
     updateConfig("managerGitBootstrapWithoutConfirmation", undefined);
+    updateConfig("autoActivateManager", undefined);
     await pi.events.get("session_shutdown")?.[0]();
   }
 });

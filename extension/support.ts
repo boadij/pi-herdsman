@@ -2487,7 +2487,6 @@ export function createStagedAssignmentFixture(
   let started = false;
   let paneClosed = false;
   let requestId: string | undefined;
-  let preSubmitValidationReady = false;
   let acceptedRequestIdWritten: string | undefined;
   let workingObservations = 0;
   let unknownObservations = 0;
@@ -2604,7 +2603,6 @@ export function createStagedAssignmentFixture(
       if (command === "herdr" && args[0] === "agent" && args[1] === "get") {
         if (holdPreSubmitValidation && args[2] === "startup-pane") {
           holdPreSubmitValidation = false;
-          preSubmitValidationReady = true;
           preSubmitValidationReached.resolve();
           await preSubmitValidation.promise;
         }
@@ -2687,12 +2685,6 @@ export function createStagedAssignmentFixture(
     },
     get requestObserved(): boolean {
       return requestId !== undefined;
-    },
-    get preSubmitValidationReady(): boolean {
-      return preSubmitValidationReady;
-    },
-    get initialStatusStarted(): boolean {
-      return !holdInitialStatus;
     },
     get acceptedRequestIdWritten(): string {
       assert.ok(acceptedRequestIdWritten, "staged fixture did not write an accepted request");

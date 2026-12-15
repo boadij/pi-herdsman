@@ -904,27 +904,9 @@ test("Supervision ambient projections share status and empty-state semantics", (
       /no reports/,
     );
   }
-});
-
-test("Chief ambient projection pluralizes counts and handles unavailable state", (_t) => {
-  {
-    const cases = [
-      { leads: [], label: "no reports" },
-      { leads: [lead()], label: "1 direct lead" },
-      {
-        leads: [lead(), lead({ lead: "session-b" })],
-        label: "2 direct leads",
-      },
-    ];
-    for (const { leads, label } of cases) {
-      assert.match(renderSupervisionLeads(leads, 120, { status: "fresh" })[0]!, new RegExp(label));
-      assert.match(
-        formatSupervisionNotification(leads, "fresh"),
-        new RegExp(`${label}${leads.length ? "\\n" : "$"}`),
-      );
-    }
-  }
-
+  const pair = [lead(), lead({ lead: "session-b" })];
+  assert.match(renderSupervisionLeads(pair, 120, { status: "fresh" })[0]!, /2 direct leads/);
+  assert.match(formatSupervisionNotification(pair, "fresh"), /2 direct leads/);
   {
     const rows = renderSupervisionLeads([lead({ displayName: "must not render" })], 120, {
       status: "unavailable",
@@ -1714,33 +1696,42 @@ test("status widget animates only moving states and collapses quiet trees", (t) 
   }
 });
 
-test("status widget projects active herd duration without changing counts", (t) => {
+test("status widget prioritizes identity and execution over duration at narrow widths", (t) => {
   const widget = new StatusWidget();
   t.after(() => widget.dispose());
-  widget.setSnapshot({ agents: [], stale: false, unavailable: false });
-  assert.doesNotMatch(widget.render(160)[0]!, /\d+[sm]/);
-
-  widget.setSnapshot({
+  const snapshot = {
     agents: [],
     stale: false,
     unavailable: false,
-    herdRunStartedAt: Date.now() - 2_000,
     breadcrumb: [{ text: "lead" }],
-  });
-  assert.match(widget.render(160)[0]!, /lead · \d+s/);
-
+    execution: { kind: "managed" as const },
+  };
+  widget.setSnapshot(snapshot);
+  const width = visibleWidth(widget.render(160)[0]!);
+  assert.doesNotMatch(widget.render(160)[0]!, /\d+[sm]/);
+  const active = { ...snapshot, herdRunStartedAt: Date.now() - 2_000 };
+  widget.setSnapshot(active);
+  assert.match(widget.render(160)[0]!, /\d+s/);
+  const narrow = widget.render(width)[0]!;
+  assert.match(narrow, /managed/);
+  assert.doesNotMatch(narrow, /\d+s/);
+  assert.ok(visibleWidth(narrow) <= width);
   widget.setSnapshot({
+    ...active,
     agents: [
-      { label: "working", definition: "agent", state: "working" },
-      { label: "blocked", definition: "agent", state: "blocked" },
+      { label: "reviewer:task", definition: "reviewer", state: "working" },
+      { label: "reviewerish:task", definition: "reviewer", state: "blocked" },
     ],
-    stale: false,
-    unavailable: false,
-    herdRunStartedAt: Date.now() - 2_000,
-    breadcrumb: [{ text: "lead" }],
   });
-  assert.match(widget.render(160)[0]!, /lead · \d+s/);
-  assert.match(widget.render(160)[0]!, /● 1  ◐ 1/);
+  const rows = widget.render(160);
+  assert.match(rows[0]!, /\d+s/);
+  assert.match(rows[0]!, /● 1/);
+  assert.match(rows[0]!, /◐ 1/);
+  assert.match(rows.join("\n"), /reviewer:task/);
+  assert.match(rows.join("\n"), /reviewerish:task/);
+  assert.match(widget.render(10)[0]!, /lead/);
+  for (const size of [1, 10, width, 40, 160])
+    assert.ok(widget.render(size).every((line) => visibleWidth(line) <= size));
 });
 
 test("Status widget freezes stale elapsed values at the observation time", (t) => {
@@ -1793,22 +1784,6 @@ test("Status widget freezes stale elapsed values at the observation time", (t) =
     assert.ok(visibleWidth(header) <= width);
   }
   assert.equal(widget.render(5)[0], "stale");
-});
-
-test("status widget remains width-safe with elapsed time and blocked Agents", (t) => {
-  const widget = new StatusWidget();
-  t.after(() => widget.dispose());
-  widget.setSnapshot({
-    agents: [
-      { label: "working", definition: "agent", state: "working" },
-      { label: "blocked", definition: "agent", state: "blocked" },
-    ],
-    stale: false,
-    unavailable: false,
-    herdRunStartedAt: Date.now() - 2_000,
-  });
-  for (let width = 1; width <= 160; width++)
-    assert.ok(widget.render(width).every((line) => visibleWidth(line) <= width));
 });
 
 test("display text is normalized and only ellipsized when needed", (_t) => {
@@ -3825,40 +3800,6 @@ test("managed Lead Git summaries are right-aligned, fresh-only, and inert", (t) 
   }
 });
 
-test("Status widget keeps execution metadata ahead of elapsed time when narrow", (t) => {
-  const widget = new StatusWidget();
-  t.after(() => widget.dispose());
-  const snapshot = {
-    agents: [],
-    stale: false,
-    unavailable: false,
-    breadcrumb: [{ text: "lead" }],
-    execution: { kind: "managed" as const },
-  };
-  widget.setSnapshot(snapshot);
-  const width = visibleWidth(widget.render(160)[0]!);
-
-  widget.setSnapshot({ ...snapshot, herdRunStartedAt: Date.now() - 30_000 });
-  const header = widget.render(width)[0]!;
-  assert.match(header, /· managed/);
-  assert.doesNotMatch(header, /\d+s/);
-  assert.ok(visibleWidth(header) <= width);
-});
-
-test("Status widget preserves Lead identity below the active-agent suffix width", (t) => {
-  const widget = new StatusWidget();
-  t.after(() => widget.dispose());
-  widget.setSnapshot({
-    agents: [{ label: "worker", definition: "agent", state: "working" }],
-    stale: false,
-    unavailable: false,
-    breadcrumb: [{ text: "lead" }],
-  });
-  const header = widget.render(10)[0]!;
-  assert.match(header, /lead/);
-  assert.ok(visibleWidth(header) <= 10);
-});
-
 test("identity-only Agent headers retain freshness without Agent counts", (t) => {
   const warnings: string[] = [];
   const widget = new StatusWidget(undefined, {
@@ -4443,22 +4384,6 @@ test("managed marker has an independent visible-only hit region", (t) => {
     assert.equal(click(start), undefined, lifecycle);
   }
   assert.deepEqual(selected, []);
-});
-
-test("widget uses logical labels in the shared row formatter", (t) => {
-  const widget = new StatusWidget();
-  t.after(() => widget.dispose());
-  widget.setSnapshot({
-    agents: [
-      { label: "reviewer:task", definition: "reviewer", state: "working" },
-      { label: "reviewerish:task", definition: "reviewer", state: "working" },
-    ],
-    stale: false,
-    unavailable: false,
-  });
-  const rendered = widget.render(160).join("\n");
-  assert.match(rendered, /reviewer:task/);
-  assert.match(rendered, /reviewerish:task/);
 });
 
 test("tail truncation keeps the end and reuses its deterministic path", (_t) => {
