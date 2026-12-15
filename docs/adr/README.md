@@ -10,7 +10,7 @@ the original decisions; they do not introduce new runtime behavior.
 - [Authorization for Git operations and hierarchical shutdown](operation-authority.md)
 - [Execution definitions, profiles and configuration boundaries](execution-definitions.md)
 - [Evidence ownership, transfer and result identity](evidence.md)
-- [Documentation architecture](0011-use-progressive-disclosure-and-single-owner-documentation.md)
+- [Documentation and knowledge architecture](documentation.md)
 
 ## Historical records
 
