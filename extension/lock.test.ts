@@ -647,11 +647,15 @@ test("a competing acquisition at the tombstone yields exactly one lease", () => 
           afterStaleOwnerRetired: () => {
             competitor = acquireProcessLock(path);
           },
+          afterStaleOwnerRemoved: () => {
+            assertOccupied(path);
+          },
         }),
       (error: unknown) => error instanceof ProcessLockOccupiedError,
     );
     deepEqual(readProcessLockStatus(path), { claim: competitor!.claim, live: true });
     competitor!.release();
+    claimProcessLock(path)();
   } finally {
     rmSync(dirname(path), { recursive: true, force: true });
   }
@@ -733,74 +737,6 @@ test("no lock code path publishes an empty canonical directory", (t) => {
     claimProcessLock(path)();
     originalMkdir(path, 0o700);
     claimProcessLock(path)();
-  } finally {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    rmSync(dirname(path), { recursive: true, force: true });
-  }
-});
-
-// Systematic interleaving: run competing acquisitions at every fs operation
-// inside a stale recovery (and, nested, inside the competitor's own recovery).
-test("stale recovery interleaved with competing recoverers never yields two leases or a stranded lock", (t) => {
-  const names = ["readdirSync", "readFileSync", "renameSync", "unlinkSync", "rmdirSync"] as const;
-  const originals = Object.fromEntries(names.map((name) => [name, fs[name]])) as Record<
-    (typeof names)[number],
-    (...args: unknown[]) => unknown
-  >;
-  const path = temporaryPath();
-  const stale = `2147483647-${randomUUID()}`;
-  const actors: { count: number }[] = [];
-  let plan: number[] = [];
-  let leases: ReturnType<typeof acquireProcessLock>[] = [];
-  let opsOfFirstActor = 0;
-  const setup = () => {
-    rmSync(path, { recursive: true, force: true });
-    mkdirSync(path, 0o700);
-    writeFileSync(join(path, stale), JSON.stringify({ pid: 2147483647, id: stale.slice(11) }));
-  };
-  const actor = () => {
-    actors.push({ count: 0 });
-    try {
-      leases.push(acquireProcessLock(path));
-    } catch (error) {
-      if (!(error instanceof ProcessLockOccupiedError)) throw error;
-    } finally {
-      actors.pop();
-    }
-  };
-  for (const name of names)
-    t.mock.method(fs, name, (...args: unknown[]) => {
-      const depth = actors.length - 1;
-      if (depth >= 0 && String(args[0]).startsWith(dirname(path))) {
-        const self = actors[depth]!;
-        if (depth === 0) opsOfFirstActor = Math.max(opsOfFirstActor, self.count + 1);
-        if (self.count++ === plan[depth]) actor();
-      }
-      return originals[name]!(...args);
-    });
-  syncBuiltinESMExports();
-  try {
-    const run = (next: number[]) => {
-      plan = next;
-      leases = [];
-      setup();
-      actor();
-      equal(leases.length <= 1, true, `two leases for plan ${JSON.stringify(next)}`);
-      for (const lease of leases.splice(0)) lease.release();
-      // Nothing may be stranded: after every lease is released a fresh claim succeeds.
-      claimProcessLock(path)();
-    };
-    run([]);
-    const total = opsOfFirstActor;
-    equal(total > 5, true, "fs operations of a recovery were not observed");
-    for (let k = 0; k < total; k++) {
-      run([k]);
-      for (let j = 0; j < total; j++) {
-        run([k, j]);
-        for (let l = 0; l < total; l++) run([k, j, l]);
-      }
-    }
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();

@@ -23485,7 +23485,7 @@ test("Manager initialization cannot recover messages under stale or invalid loca
   }
 });
 
-test("project assignment lock waits are bounded, cancellable, and revalidate after acquisition", async () => {
+test("project assignment lock waits are bounded, cancellable, and revalidate after acquisition", async (t) => {
   const { createLeadRoleTransitions } = await import("./lead-runtime.ts");
   const runtime = supervisionRuntime(`/tmp/assignment-wait-${randomUUID()}.sock`);
   const repoKey = "wait-test";
@@ -23509,7 +23509,8 @@ test("project assignment lock waits are bounded, cancellable, and revalidate aft
     name: "project assignment lock",
   });
   let mutated = false;
-  const timeoutTransitions = makeTransitions();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const timeoutTransitions = makeTransitions({ delay: async () => t.mock.timers.tick(2_000) });
   try {
     await assert.rejects(
       timeoutTransitions.withProjectAssignmentLock(repoKey, branch, () => {
@@ -23525,15 +23526,14 @@ test("project assignment lock waits are bounded, cancellable, and revalidate aft
   }
   assert.equal(existsSync(lockPath), false);
 
-  let delayedLease = acquireProcessLock(lockPath, {
+  const delayedLease = acquireProcessLock(lockPath, {
     name: "project assignment lock",
   });
   let delayedMutation = false;
   const delayedTransitions = makeTransitions({
-    delay: async (_ms: number, value: unknown, options: { signal?: AbortSignal }) => {
-      setTimeout(() => delayedLease.release(), 10);
-      const { setTimeout: wait } = await import("node:timers/promises");
-      return wait(2_050, value, options);
+    delay: async () => {
+      delayedLease.release();
+      t.mock.timers.tick(2_050);
     },
   });
   await assert.rejects(
@@ -23545,6 +23545,7 @@ test("project assignment lock waits are bounded, cancellable, and revalidate aft
   );
   assert.equal(delayedMutation, false);
   assert.equal(existsSync(lockPath), false);
+  t.mock.timers.reset();
 
   const cancelLease = acquireProcessLock(lockPath, {
     name: "project assignment lock",

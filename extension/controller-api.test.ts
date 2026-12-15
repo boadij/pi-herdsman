@@ -12328,7 +12328,7 @@ test("successful controls persist their definition before runtime teardown", asy
   }
 });
 
-test("receiverless waiting-parent steering times out and cancels its exact request", async () => {
+test("receiverless waiting-parent steering times out and cancels its exact request", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState(
@@ -12355,9 +12355,7 @@ test("receiverless waiting-parent steering times out and cancels its exact reque
   resetAgentMailbox(childMailbox);
   writeAgentState(parentMailbox, parent);
   writeAgentState(childMailbox, child);
-  let published: RequestRecord | undefined;
-  let changeIdentityOnPublish = false;
-  let identityCancellation: AbortController | undefined;
+  let onPublished: (request: RequestRecord) => void;
   const pi = fakePi({
     exec: (command, args) => {
       if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
@@ -12423,11 +12421,8 @@ test("receiverless waiting-parent steering times out and cancels its exact reque
   });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: (_mailbox, request) => {
-      published = request;
-      if (changeIdentityOnPublish) {
-        writeAgentState(parentMailbox, { ...parent, paneId: randomUUID() });
-        identityCancellation?.abort();
-      }
+      // Let the controller install its acknowledgement wait after publication.
+      setImmediate(() => onPublished(request));
     },
   });
   try {
@@ -12436,43 +12431,40 @@ test("receiverless waiting-parent steering times out and cancels its exact reque
     const listed = await agentTool(pi, "list").execute("list", {}, undefined, undefined, context);
     assert.ok(listed.details.agents[0].available_tools.includes("steer_agent"));
 
-    const startedAt = Date.now();
-    const result = await agentTool(pi, "steer").execute(
-      "steer",
-      { agent: parent.agentLabel, message: "receiverless instruction" },
-      undefined,
-      undefined,
-      context,
-    );
-    assert.equal(result.details.ok, false);
-    assert.equal(result.details.error.category, "agent_busy");
-    assert.match(result.details.error.message, /cancelled before receiver acknowledgement/);
-    assert.ok(Date.now() - startedAt >= 4_500, "steering did not time out");
-    assert.equal(published?.kind, "steer");
-    assert.equal(readRequest(parentMailbox, published!.requestId), undefined);
-    assert.notEqual(readAgentState(parentMailbox)?.lastAck?.requestId, published!.requestId);
-    assert.equal(readAgentState(parentMailbox)?.activeRequestId, REQUEST_ID);
-    assert.deepEqual(readAgentState(childMailbox), child);
-
-    changeIdentityOnPublish = true;
-    identityCancellation = new AbortController();
-    const indeterminate = await agentTool(pi, "steer").execute(
-      "steer",
-      {
-        agent: parent.agentLabel,
-        message: "identity changes before reconciliation",
-      },
-      identityCancellation.signal,
-      undefined,
-      context,
-    );
-    assert.equal(indeterminate.details.ok, false);
-    assert.equal(indeterminate.details.error.category, "internal_failure");
-    assert.match(indeterminate.details.error.message, /outcome is indeterminate/);
-    assert.ok(published);
-    assert.ok(readRequest(parentMailbox, published!.requestId));
-    writeAgentState(parentMailbox, parent);
-    removeRequest(parentMailbox, published!.requestId);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const replace of [false, true]) {
+      const published = new Promise<RequestRecord>((resolve) => {
+        onPublished = resolve;
+      });
+      const pending = agentTool(pi, "steer").execute(
+        "steer",
+        { agent: parent.agentLabel, message: "receiverless instruction" },
+        undefined,
+        undefined,
+        context,
+      );
+      const request = await published;
+      assert.equal(request.kind, "steer");
+      t.mock.timers.tick(4_999);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(readRequest(parentMailbox, request.requestId));
+      if (replace) writeAgentState(parentMailbox, { ...parent, paneId: randomUUID() });
+      t.mock.timers.tick(1);
+      const result = await pending;
+      assert.equal(result.details.ok, false);
+      if (replace) {
+        assert.equal(result.details.error.category, "internal_failure");
+        assert.match(result.details.error.message, /outcome is indeterminate/);
+        assert.deepEqual(readRequest(parentMailbox, request.requestId), request);
+      } else {
+        assert.equal(result.details.error.category, "agent_busy");
+        assert.match(result.details.error.message, /cancelled before receiver acknowledgement/);
+        assert.equal(readRequest(parentMailbox, request.requestId), undefined);
+      }
+      assert.notEqual(readAgentState(parentMailbox)?.lastAck?.requestId, request.requestId);
+      assert.equal(readAgentState(parentMailbox)?.activeRequestId, REQUEST_ID);
+      assert.deepEqual(readAgentState(childMailbox), child);
+    }
   } finally {
     pi.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(parentMailbox);
