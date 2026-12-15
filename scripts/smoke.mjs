@@ -17305,8 +17305,7 @@ async function main() {
   const macStartup =
     process.platform === "darwin" &&
     args.simulated &&
-    ((installedDirectory !== undefined && scenario === "herdr-tui") ||
-      ["manager-handoff", "manager-merge"].includes(scenario));
+    ["herdr-tui", "manager-handoff", "manager-merge"].includes(scenario);
   let preflightEvidence;
   let model;
   let installed;
