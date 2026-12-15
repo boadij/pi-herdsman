@@ -871,7 +871,7 @@ Call `reply_agent` only when `available_tools` lists it for a valid correlated
 pending `await_owner` question. The reply continues the same assignment and
 contains its request, ask, assignment, and session correlation evidence.
 
-See [`await_owner` API](await-owner.md).
+See [`await_owner` API](agent.md#await_owner).
 
 ## `stop_agent`
 
@@ -965,4 +965,4 @@ normal cleanup retries after the receipt is recorded.
 
 Tool failures return structured details for normal public errors. See
 [Errors](errors.md), [agent states](agent-states.md), and
-[agents and identity](../concepts/agents.md).
+[agents and identity](../concepts/coordination.md#agent-identity).

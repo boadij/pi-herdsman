@@ -460,5 +460,5 @@ remains bounded in both cases.
 
 - [Agent tools](agent.md)
 - [Agent-definition schema](agent-definition-schema.md)
-- [Delegation](../concepts/delegation.md)
-- [Practical handoffs](../guides/handoffs.md)
+- [Delegation](../concepts/coordination.md#direct-delegation)
+- [Practical handoffs](evidence.md#share-evidence)

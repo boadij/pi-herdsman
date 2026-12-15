@@ -194,6 +194,6 @@ See [Health attention](agent.md#health-attention).
 
 ## See also
 
-- [Lifecycle](../concepts/lifecycle.md)
+- [Lifecycle](agent-states.md#assignment-flow)
 - [Recovery](../guides/recovery.md)
 - [Agent tools](agent.md)

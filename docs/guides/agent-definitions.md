@@ -245,7 +245,7 @@ Coordinate the assigned analysis and integrate direct Agent results.
 
 A managed Agent needs a non-empty `agents` allowlist, valid references and an
 eligible tool/depth policy to delegate. Mandatory owner communication remains
-available. See [Delegation](../concepts/delegation.md) and
+available. See [Delegation](../concepts/coordination.md#direct-delegation) and
 [Managed-Agent coordination tools](../reference/agent-definition-schema.md#managed-agent-coordination-tools).
 
 ## Add body files

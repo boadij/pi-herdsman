@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/boadij/pi-herdsman/main/scripts/docker-set
 The guided installer prepares a fresh deployment or preserves an existing
 configuration. Authorize your workstation's SSH public key when prompted.
 Windows guided setup supports standard Docker with named volumes.
-See [guided setup behavior](container-configuration.md#guided-setup-behavior)
+See [guided setup behavior](container-deployment.md#guided-setup-behavior)
 for existing installations, key handling and sudo.
 
 ### Direct Compose setup
