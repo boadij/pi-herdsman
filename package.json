@@ -5,10 +5,14 @@
   "keywords": [
     "agent-fleet",
     "agent-orchestration",
+    "agent-swarm",
+    "agent-swarms",
     "agents",
+    "ai-agent-swarm",
     "ai-agents",
     "background-agents",
     "coding-agent-orchestration",
+    "coding-agent-swarm",
     "coding-agents",
     "delegation",
     "herdr",
@@ -25,7 +29,10 @@
     "pi-package",
     "subagent",
     "subagents",
-    "supervision"
+    "supervision",
+    "swarm",
+    "swarm-orchestration",
+    "swarms"
   ],
   "homepage": "https://github.com/boadij/pi-herdsman#readme",
   "bugs": {
