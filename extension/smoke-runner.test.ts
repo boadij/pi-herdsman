@@ -3230,6 +3230,7 @@ test("smoke CLI parses scenarios and one-off model overrides", async () => {
   });
   for (const scenario of [
     "herdr-tui",
+    "herdr-core",
     "continuation",
     "chief-tree",
     "manager-bootstrap",
@@ -3238,6 +3239,14 @@ test("smoke CLI parses scenarios and one-off model overrides", async () => {
     "terminal-failure",
   ])
     assert.equal(parseSmokeArgs([scenario]).scenario, scenario);
+  for (const scenario of [
+    "herdr-tui",
+    "herdr-core",
+    "herdr-core-supervision",
+    "herdr-cross-backend",
+  ]) {
+    assert.equal(parseSmokeArgs([scenario, "--simulated"]).scenario, scenario);
+  }
   assert.deepEqual(parseSmokeArgs(["chief-tree", "--model", "provider/model:high"]), {
     scenario: "chief-tree",
     model: "provider/model:high",

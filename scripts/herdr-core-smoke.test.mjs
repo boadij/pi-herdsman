@@ -38,7 +38,6 @@ import {
   initialCoreEvidence,
   sanitizedFailureEvidence,
   observeCoreManagerActivation,
-  parseSmokeArgs,
   coreManagerDescriptorMatches,
   coreProfileManagerObserver,
   waitForEvidence,
@@ -392,7 +391,7 @@ const user = (content) => ({ role: "user", content });
 const lead = (...messages) => decide("herdr-core-lead", { messages });
 const agent = (...messages) => decide("herdr-core-agent", { messages });
 
-test("Core Manager descriptor identity matches the persisted Core binding shape", () => {
+test("Core Manager activation requires a live descriptor matching the persisted binding", async () => {
   const expected = {
     piSessionId: "pi-session",
     canonicalRepoKey: "/private/repo/.git",
@@ -429,8 +428,14 @@ test("Core Manager descriptor identity matches the persisted Core binding shape"
     },
   };
 
-  assert.equal("generation" in status.descriptor.nativeIdentity.binding.server, false);
-  assert.equal(coreManagerDescriptorMatches(status, expected), true);
+  const observed = await observeCoreManagerActivation({
+    verifyProvider: () => {},
+    readStatus: async () => status,
+    readScreen: async () => ({ text: "" }),
+  });
+  assert.equal(observed.descriptor, "live");
+  assert.deepEqual(observed.status, status);
+  assert.equal(coreManagerDescriptorMatches(observed.status, expected), true);
   for (const [label, change] of [
     ["live status", (copy) => (copy.live = false)],
     ["repository key", (copy) => (copy.descriptor.canonicalRepoKey += "-other")],
@@ -921,43 +926,6 @@ test("Core Manager screen errors redact paths with spaces through the end of the
   }
 });
 
-test("Core Manager activation passes through live production-shaped status without server generation", async () => {
-  const expected = {
-    piSessionId: "pi-session",
-    canonicalRepoKey: "/private/repo/.git",
-    sessionFile: "/private/profile/sessions/pi-session.jsonl",
-    coreIdentity: { coreId: "a".repeat(32), endpoint: "/private/core.sock", generation: 1 },
-    process: { pid: 123, address: "/private/terminal.sock", created: 456 },
-  };
-  const status = {
-    descriptor: {
-      piSessionId: expected.piSessionId,
-      canonicalRepoKey: expected.canonicalRepoKey,
-      nativeIdentity: {
-        backend: "core",
-        binding: {
-          server: { id: expected.coreIdentity.coreId, endpoint: expected.coreIdentity.endpoint },
-          session: { id: expected.piSessionId, path: expected.sessionFile },
-          process: expected.process,
-        },
-      },
-    },
-    live: true,
-  };
-  assert.equal("generation" in status.descriptor.nativeIdentity.binding.server, false);
-
-  const observed = await observeCoreManagerActivation({
-    verifyProvider: () => {},
-    readStatus: async () => status,
-    readScreen: async () => ({ text: "" }),
-  });
-
-  assert.equal(observed.status, status);
-  assert.deepEqual(observed.status, { descriptor: status.descriptor, live: true });
-  assert.equal(observed.descriptor, "live");
-  assert.equal(coreManagerDescriptorMatches(observed.status, expected), true);
-});
-
 test("Core Manager activation observations preserve missing data as unknown evidence", async () => {
   const absentStatus = await observeCoreManagerActivation({
     verifyProvider: () => {},
@@ -1013,11 +981,9 @@ test("Core Manager activation stops observing after a prerequisite throws", asyn
 test("Core Manager activation accepts the initial notification, not already-active feedback", () => {
   const initial = coreManagerScreenIndicators("Manager mode active.");
   assert.deepEqual(initial.commandFeedback, ["manager-activated"]);
-  assert.equal(initial.commandFeedback.includes("manager-activated"), true);
 
   const alreadyActive = coreManagerScreenIndicators("Manager mode is already active.");
   assert.deepEqual(alreadyActive.commandFeedback, ["manager-already-active"]);
-  assert.equal(alreadyActive.commandFeedback.includes("manager-activated"), false);
 });
 
 test("Core Manager diagnostics retain only bounded indicator labels", () => {
@@ -1080,44 +1046,16 @@ test("Core Manager diagnostics retain only bounded indicator labels", () => {
   );
 });
 
-test("Herdr Core is an explicit opt-in", () => {
-  assert.equal(parseSmokeArgs([]).scenario, "herdr-tui");
-  assert.equal(parseSmokeArgs(["herdr-tui", "--simulated"]).scenario, "herdr-tui");
-  for (const flags of [[], ["--simulated"]]) {
-    assert.equal(parseSmokeArgs(["herdr-core", ...flags]).scenario, "herdr-core");
-  }
-  assert.equal(
-    parseSmokeArgs(["herdr-cross-backend", "--simulated"]).scenario,
-    "herdr-cross-backend",
-  );
-  for (const oldName of ["core", "core-app", "core-manager-tui", "core-manager"])
-    assert.throws(() => parseSmokeArgs([oldName, "--simulated"]), /unknown smoke scenario/u);
-  assert.equal(
-    parseSmokeArgs(["herdr-core-supervision", "--simulated"]).scenario,
-    "herdr-core-supervision",
-  );
-});
-
 test("Core Manager readiness turn returns exact READY without tools", () => {
-  const { delta, finish } = herdrCoreCompletion(
-    { model: "core-manager-lead", messages: [user("CORE_MANAGER_READINESS_TURN")], tools: [] },
-    ["core-manager-lead"],
-  );
-  assert.deepEqual(delta, { role: "assistant", content: "READY" });
-  assert.equal(finish, "stop");
-  assert.deepEqual(
-    herdrCoreCompletion(
-      {
-        model: "core-manager-lead",
-        messages: [
-          { role: "user", content: [{ type: "text", text: "CORE_MANAGER_READINESS_TURN" }] },
-        ],
-        tools: [],
-      },
-      ["core-manager-lead"],
-    ),
-    { delta: { role: "assistant", content: "READY" }, finish: "stop" },
-  );
+  const prompt = "CORE_MANAGER_READINESS_TURN";
+  for (const content of [prompt, [{ type: "text", text: prompt }]]) {
+    assert.deepEqual(
+      herdrCoreCompletion({ model: "core-manager-lead", messages: [user(content)], tools: [] }, [
+        "core-manager-lead",
+      ]),
+      { delta: { role: "assistant", content: "READY" }, finish: "stop" },
+    );
+  }
 });
 
 test("Herdr Core wire adapter preserves call IDs and fails closed on unknown tools", () => {

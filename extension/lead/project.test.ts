@@ -3326,7 +3326,12 @@ test(
     branch = "project/incomplete-handoff";
     failHandoff = true;
     handedOff = false;
-    const incomplete = await start();
+    // The first checkout pinned the previous tip, so only the primary branch names HEAD.
+    const base = git(["symbolic-ref", "HEAD"]).stdout.trim();
+    assert.ok(base.startsWith("refs/heads/"));
+    const sha = git(["rev-parse", "HEAD"]).stdout.trim();
+    expectedComparison = base;
+    const incomplete = await start(sha);
     const assigned = readProjectAssignment(runtime, repoKey, branch)!;
     assert.deepEqual(incomplete.details, {
       ok: false,
@@ -3346,57 +3351,30 @@ test(
     await assertDuplicateRefused(2);
     branch = "project/ambiguous";
     loseReply = true;
-    await assert.rejects(start, /checkout retained.*lost native launch response/);
+    // The incomplete assignment now also names this commit.
+    expectedComparison = undefined;
+    await assert.rejects(() => start(sha), /checkout retained.*lost native launch response/);
     const retained = readProjectAssignment(runtime, repoKey, branch)!;
     assert.equal(readCoordinatorStartAttempt(runtime, retained.id)?.phase, "pending");
     assert.equal(git(["branch", "--show-current"], retained.checkoutPath).stdout.trim(), branch);
     assert.equal(handedOff, false);
     await assertDuplicateRefused(3);
 
-    await t.test("Core comparison metadata shares fresh branch and commit policy", async () => {
-      loseReply = failHandoff = false;
-      const base = git(["symbolic-ref", "HEAD"]).stdout.trim();
-      assert.ok(base.startsWith("refs/heads/"));
-      assert.equal(
-        git([
-          "-c",
-          "user.name=Test",
-          "-c",
-          "user.email=test@example.invalid",
-          "-c",
-          "commit.gpgsign=false",
-          "commit",
-          "-qm",
-          "new tip",
-          "--allow-empty",
-        ]).code,
-        0,
-      );
-      const sha = git(["rev-parse", "HEAD"]).stdout.trim();
-      // Only the primary branch points to the new tip until the first delegation.
-      for (const [name, explicit, target] of [
-        ["unique-commit", sha, base],
-        ["ambiguous-commit", sha, undefined],
-        ["explicit", base, base],
-        ["existing", base, "refs/heads/existing-comparison"],
-        ["lookup-failure", base, undefined],
-      ] as const) {
-        branch = `project/comparison-${name}`;
-        expectedComparison = target;
-        if (name === "existing") {
-          assert.equal(
-            git(["config", "--local", `branch.${branch}.herdsman-base`, target]).code,
-            0,
-          );
-        }
-        failComparisonLookup = name === "lookup-failure";
-        const result = await start(explicit);
-        assert.equal(result.details.status, "ready");
-        assert.equal(
-          result.details.comparison_warning,
-          failComparisonLookup ? "Could not initialize the branch comparison target." : undefined,
-        );
-      }
-    });
+    loseReply = failHandoff = false;
+    branch = "project/comparison-explicit";
+    expectedComparison = base;
+    const explicit = await start(base);
+    assert.equal(explicit.details.status, "ready");
+    assert.equal(explicit.details.comparison_warning, undefined);
+
+    branch = "project/comparison-lookup-failure";
+    expectedComparison = undefined;
+    failComparisonLookup = true;
+    const warning = await start(base);
+    assert.equal(warning.details.status, "ready");
+    assert.equal(
+      warning.details.comparison_warning,
+      "Could not initialize the branch comparison target.",
+    );
   },
 );

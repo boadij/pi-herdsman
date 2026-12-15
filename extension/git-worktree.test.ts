@@ -111,7 +111,7 @@ test("native Git worktree inventory requires complete successful output", async 
   }
 });
 
-test("native Git provisioning creates and verifies a linked checkout with safe argv", async (t) => {
+test("native Git provisioning validates inputs, verifies the exact checkout and retains uncertain additions", async (t) => {
   const root = mkdtempSync(join(realpathSync.native(tmpdir()), "git-worktree-provision-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const primary = join(root, "primary");
@@ -163,16 +163,41 @@ test("native Git provisioning creates and verifies a linked checkout with safe a
       };
     },
   };
-  const base = execFileSync("git", ["rev-parse", "HEAD"], {
-    cwd: primary,
-    encoding: "utf8",
-  }).trim();
-  const result = await provisionGitWorktree(pi, {
+  const options = {
     primaryCheckout: canonicalPrimary,
     destination,
     branch: "feature/provisioned",
     base: "HEAD",
-  });
+  };
+  const bare = join(root, "primary.git");
+  execFileSync("git", ["init", "--bare", bare], { stdio: "ignore" });
+  for (const [invalid, error] of [
+    [{ primaryCheckout: bare }, /must not be a bare repository/],
+    [{ destination: "relative/path" }, /resolved valid values/],
+    [{ branch: "bad..branch" }, /failed: check-ref-format/],
+    [{ base: "--help" }, /failed: rev-parse/],
+  ] as const) {
+    await assert.rejects(provisionGitWorktree(pi, { ...options, ...invalid }), error);
+  }
+  assert.ok(
+    calls.some(
+      (args) =>
+        args[0] === "rev-parse" &&
+        args.includes("--end-of-options") &&
+        args.includes("--help^{commit}"),
+    ),
+  );
+  assert.equal(
+    calls.some((args) => args[0] === "worktree" && args[1] === "add"),
+    false,
+  );
+  assert.equal(existsSync(destination), false);
+
+  const base = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: primary,
+    encoding: "utf8",
+  }).trim();
+  const result = await provisionGitWorktree(pi, options);
   assert.deepEqual(result, {
     checkoutPath: destination,
     canonicalRepoKey: realpathSync.native(join(primary, ".git")),
@@ -193,227 +218,34 @@ test("native Git provisioning creates and verifies a linked checkout with safe a
   assert.notEqual(checkout.path, destination);
   assert.ok(sameDirectory(checkout.path, destination));
   assert.equal(checkout.head, base);
-});
 
-test("Git provisioning rejects a linked checkout as primary before creating the destination", async (t) => {
-  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "git-worktree-linked-primary-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const primary = join(root, "primary");
-  const linked = join(root, "linked");
-  const parent = join(root, "destinations");
-  mkdirSync(primary);
-  mkdirSync(parent);
-  execFileSync("git", ["init", "-b", "main"], { cwd: primary, stdio: "ignore" });
-  execFileSync(
-    "git",
-    [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "initial",
-    ],
-    { cwd: primary, stdio: "ignore" },
-  );
-  execFileSync("git", ["worktree", "add", "-b", "existing-linked", linked, "HEAD"], {
-    cwd: primary,
-    stdio: "ignore",
-  });
-  const destination = join(parent, "must-not-be-created");
-  const calls: string[][] = [];
-  const pi: Pick<ExtensionAPI, "exec"> = {
-    exec: async (command, args, options) => {
-      calls.push(args);
-      const result = spawnSync(command, args, { cwd: options?.cwd, encoding: "utf8" });
-      return {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        code: result.status ?? 1,
-        killed: false,
-        truncated: false,
-      };
-    },
-  };
-
+  const retained = join(parent, "retained");
+  const next = { ...options, destination: retained, branch: "feature/retained" };
+  calls.length = 0;
   await assert.rejects(
-    provisionGitWorktree(pi, {
-      primaryCheckout: realpathSync.native(linked),
-      destination,
-      branch: "feature/new",
-      base: "HEAD",
-    }),
+    provisionGitWorktree(pi, { ...next, primaryCheckout: destination }),
     /primary checkout must be the repository main checkout/,
   );
-  assert.equal(existsSync(destination), false);
   assert.equal(
     calls.some((args) => args[0] === "worktree" && args[1] === "add"),
     false,
   );
-});
+  assert.equal(existsSync(retained), false);
 
-test("Git provisioning rejects a bare repository before creating the destination", async (t) => {
-  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "git-worktree-bare-primary-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const primary = join(root, "primary.git");
-  const parent = join(root, "destinations");
-  const destination = join(parent, "must-not-be-created");
-  mkdirSync(parent);
-  execFileSync("git", ["init", "--bare", primary], { stdio: "ignore" });
-  const calls: string[][] = [];
-  const pi: Pick<ExtensionAPI, "exec"> = {
-    exec: async (command, args, options) => {
-      calls.push(args);
-      const result = spawnSync(command, args, { cwd: options?.cwd, encoding: "utf8" });
-      return {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        code: result.status ?? 1,
-        killed: false,
-        truncated: false,
-      };
-    },
-  };
-
-  await assert.rejects(
-    provisionGitWorktree(pi, {
-      primaryCheckout: realpathSync.native(primary),
-      destination,
-      branch: "feature/new",
-      base: "HEAD",
-    }),
-    /must not be a bare repository/,
-  );
-  assert.equal(existsSync(destination), false);
-  assert.ok(calls.some((args) => args.join(" ") === "rev-parse --is-bare-repository"));
-  assert.equal(
-    calls.some((args) => args[0] === "worktree" && args[1] === "add"),
-    false,
-  );
-});
-
-test("Git provisioning rejects unresolved paths and invalid refs before adding a worktree", async (t) => {
-  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "git-worktree-invalid-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const primary = join(root, "primary");
-  const parent = join(root, "dest");
-  mkdirSync(primary);
-  mkdirSync(parent);
-  execFileSync("git", ["init", "-b", "main"], { cwd: primary, stdio: "ignore" });
-  execFileSync(
-    "git",
-    [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "initial",
-    ],
-    { cwd: primary, stdio: "ignore" },
-  );
-  const calls: string[][] = [];
-  const pi: Pick<ExtensionAPI, "exec"> = {
-    exec: async (_command, args, options) => {
-      calls.push(args);
-      const r = spawnSync("git", args, { cwd: options?.cwd, encoding: "utf8" });
-      return {
-        stdout: r.stdout,
-        stderr: r.stderr,
-        code: r.status ?? 1,
-        killed: false,
-        truncated: false,
-      };
-    },
-  };
-  await assert.rejects(
-    provisionGitWorktree(pi, {
-      primaryCheckout: realpathSync.native(primary),
-      destination: "relative/path",
-      branch: "feature/good",
-      base: "HEAD",
-    }),
-  );
-  await assert.rejects(
-    provisionGitWorktree(pi, {
-      primaryCheckout: realpathSync.native(primary),
-      destination: join(parent, "checkout"),
-      branch: "bad..branch",
-      base: "HEAD",
-    }),
-  );
-  await assert.rejects(
-    provisionGitWorktree(pi, {
-      primaryCheckout: realpathSync.native(primary),
-      destination: join(parent, "checkout"),
-      branch: "feature/good",
-      base: "--help",
-    }),
-  );
-  assert.ok(
-    calls.some(
-      (args) =>
-        args[0] === "rev-parse" &&
-        args.includes("--end-of-options") &&
-        args.some((arg) => arg === "--help^{commit}"),
-    ),
-  );
-  assert.equal(
-    calls.some((args) => args[0] === "worktree" && args[1] === "add"),
-    false,
-  );
-});
-
-test("Git worktree post-add verification failure reports and retains the checkout", async (t) => {
-  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "git-worktree-retain-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const primary = join(root, "primary");
-  const parent = join(root, "worktrees");
-  mkdirSync(primary);
-  mkdirSync(parent);
-  execFileSync("git", ["init", "-b", "main"], { cwd: primary, stdio: "ignore" });
-  execFileSync(
-    "git",
-    [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "initial",
-    ],
-    { cwd: primary, stdio: "ignore" },
-  );
-  const destination = join(parent, "retained");
   let inventories = 0;
-  const pi: Pick<ExtensionAPI, "exec"> = {
-    exec: async (_command, args, options) => {
-      if (args[0] === "worktree" && args[1] === "list" && ++inventories === 2)
-        return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
-      const r = spawnSync("git", args, { cwd: options?.cwd, encoding: "utf8" });
-      return {
-        stdout: r.stdout,
-        stderr: r.stderr,
-        code: r.status ?? 1,
-        killed: false,
-        truncated: false,
-      };
-    },
-  };
   await assert.rejects(
-    provisionGitWorktree(pi, {
-      primaryCheckout: realpathSync.native(primary),
-      destination,
-      branch: "feature/retained",
-      base: "HEAD",
-    }),
-    (error: Error) => error.message.includes(destination) && error.message.includes("retained"),
+    provisionGitWorktree(
+      {
+        exec: async (command, args, options) => {
+          if (args[0] === "worktree" && args[1] === "list" && ++inventories === 2)
+            return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
+          return pi.exec(command, args, options);
+        },
+      },
+      next,
+    ),
+    (error: Error) =>
+      error.message.includes(retained) && error.message.includes("checkout retained"),
   );
-  assert.ok(existsSync(join(destination, ".git")));
+  assert.ok(existsSync(join(retained, ".git")));
 });

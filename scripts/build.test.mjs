@@ -26,14 +26,14 @@ test(
     t.after(() => rmSync(root, { recursive: true, force: true }));
     for (const name of [
       "package.json",
-      "package-lock.json",
       "tsconfig.json",
-      "bin",
-      "extension",
-      "scripts",
+      "scripts/build.mjs",
+      "scripts/node-target.mjs",
+      "scripts/build-herdr-core-observer.sh",
     ])
-      cpSync(join(source, name), join(root, name), { recursive: true });
-    symlinkSync(join(source, "node_modules"), join(root, "node_modules"));
+      cpSync(join(source, name), join(root, name));
+    for (const name of ["bin", "extension", "node_modules"])
+      symlinkSync(join(source, name), join(root, name));
     // Exercise the native build path without a Rust cache or App.
     const cargo = join(root, "cargo-fixture");
     writeFileSync(
