@@ -116,7 +116,9 @@ Choose your models, tools, skills, Pi extensions and specialized Agents. Let the
 determine how to approach the work while Herdsman enforces ownership, delegation
 and supervision boundaries.
 
-Workflows emerge from the task at hand, not from a predefined orchestration graph.
+Whether you're building an agentic software factory or practicing software
+gardening, workflows emerge from the task at hand, not from a predefined
+orchestration graph.
 
 [Customize Agents](docs/guides/agent-definitions.md) ·
 [Customize Coordinators](docs/guides/customizing-coordinators.md) ·
