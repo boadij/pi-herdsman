@@ -12,9 +12,9 @@
 Asynchronous subagents and agent fleet orchestration for the
 [Pi coding agent](https://github.com/earendil-works/pi).
 
-Delegate tasks to background Agents while you keep working. Run AI coding agents
-in parallel, coordinate agent swarms across Git worktrees and supervise multiple
-projects.
+Delegate tasks to background Agents while you keep working. Run specialized
+agent teams in parallel, coordinate agent swarms across Git worktrees and
+supervise multiple projects.
 
 Start with one Agent. Scale when your work calls for it.
 
@@ -78,8 +78,8 @@ You ↔ Lead
 ```
 
 A normal Pi session (a Lead) can work directly or delegate bounded tasks to
-specialized Agents. Permitted Agents can delegate their own subtasks, forming a
-herd.
+parallel coding agents. Permitted nested subagents can take on further subtasks,
+forming a herd.
 
 [Work with Agents](docs/guides/working-with-agents.md)
 
@@ -91,7 +91,8 @@ Update the documentation on feat/docs.
 Run both independently where possible.
 ```
 
-Use `/manager` in your project's primary workspace from an eligible Lead. Each
+Scale from individual subagents to multi-agent project orchestration. Use
+`/manager` in your project's primary workspace from an eligible Lead. Each
 independent assignment has its own Lead and Git worktree. Leads can delegate
 work to their own herds.
 
@@ -114,7 +115,8 @@ ordinary Leads within the same Herdr runtime.
 
 ## Define the boundaries, not the workflow
 
-No prescribed agent pipelines. No mandatory handoff sequences.
+Build emergent agentic workflows. No prescribed agent pipelines. No mandatory
+handoff sequences.
 
 Choose your models, tools, skills, Pi extensions and specialized Agents. Let them
 determine how to approach the work while Herdsman enforces ownership, delegation

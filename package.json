@@ -47,6 +47,7 @@
     "subagent",
     "subagents",
     "swarm",
+    "swarm-coding",
     "swarm-orchestration",
     "task-delegation"
   ],
