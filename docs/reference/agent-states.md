@@ -13,6 +13,34 @@ durable assignment/convergence evidence. It is not a raw herdr lifecycle string.
 | `unknown`  | Exact safe control state cannot be proved, including an idle restored conversation with an unresolved active request.                                        |
 | `lost`     | Physical execution is proven absent before a durable terminal result; the assignment remains unresolved, even if its verified original settled pane remains. |
 
+## Assignment flow
+
+```text
+accepted → working → settling → result delivered → cleanup
+             ↕
+          blocked (owner answer)
+```
+
+Each accepted assignment has one correlated terminal result. A generation
+cannot accept another assignment. Publishing a result, delivering it and
+cleaning up are distinct; a completed model turn can still be settling.
+A failed or cancelled assignment follows the terminal result path; aborted
+assistant text is not successful completion. An accepted interrupt replacement
+continues the same assignment.
+
+An owner reply resolves the existing question and resumes the assignment,
+not a new task. Nonblocking owner notifications do not resolve the assignment;
+cleanup waits for confirmed receipt of accepted notifications.
+
+A delegating Agent cannot publish a final result while ordinary direct-Agent
+work or undelivered child results remain. Stopping cascades through verified
+owned descendants first; unresolved identity prevents destructive guessing.
+
+Restart recovery reconstructs exact owned generations from durable mailbox
+records and current matching Herdr/Pi evidence. It does not claim explicit
+power-loss durability. Unknown identity never authorizes rebinding an
+assignment to another generation.
+
 ## `available_tools` is authoritative
 
 A live agent record in `list_agents` includes an `available_tools` snapshot.
@@ -166,6 +194,6 @@ See [Health attention](agent.md#health-attention).
 
 ## See also
 
-- [Lifecycle](../concepts/lifecycle.md)
+- [Lifecycle](agent-states.md#assignment-flow)
 - [Recovery](../guides/recovery.md)
 - [Agent tools](agent.md)

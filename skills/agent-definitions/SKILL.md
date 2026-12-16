@@ -37,7 +37,6 @@ this skill does not define another schema or management API.
 3. Consult the canonical schema for applicable fields and runtime behavior:
    - `../../docs/reference/agent-definition-schema.md`
    - `../../docs/guides/agent-definitions.md`
-   - `../../docs/guides/customizing-agents.md`
    - `../../docs/guides/customizing-coordinators.md`
 
    Manager definitions and assigned Lead profiles may have documented launch

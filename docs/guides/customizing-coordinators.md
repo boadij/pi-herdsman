@@ -111,7 +111,7 @@ An existing assignment resumes its saved definition identity. Edits to
 launch settings take effect on a later launch, not by hot-reconfiguring a
 running Lead. Pause and resume the exact assignment when a restart is
 needed. For ordinary named Leads launched by Chief, see
-[Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
+[Chief project lifecycle](../reference/chief.md#chief-project-lifecycle).
 
 ## Named Manager launch profiles
 
@@ -122,7 +122,7 @@ profile body is applied through the runtime role. Recovery preserves the
 exact selected identity, not a replacement profile.
 
 See [Chief supervision](chief-supervision.md) and
-[Chief project lifecycle](../reference/staff.md#chief-project-lifecycle).
+[Chief project lifecycle](../reference/chief.md#chief-project-lifecycle).
 
 ## Context and launch settings
 
