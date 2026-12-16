@@ -1,6 +1,6 @@
 # Pi Herdsman 🐏
 
-![Pi Herdsman: asynchronous subagents, parallel coding agents and multi-agent fleet orchestration](docs/assets/banner.webp)
+![Pi Herdsman banner](docs/assets/banner.webp)
 
 [![npm](https://img.shields.io/npm/v/pi-herdsman)](https://www.npmjs.com/package/pi-herdsman)
 [![Validate](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml)
@@ -71,17 +71,18 @@ Have scout trace the parser and researcher check the upstream API.
 Run them in parallel if their work is independent.
 ```
 
-```text
-You ↔ Lead
-      ├─ Scout
-      └─ Researcher
+```mermaid
+flowchart TD
+    U[You] <--> L[Lead]
+    L --> S[Scout]
+    L --> R[Researcher]
 ```
 
 A normal Pi session (a Lead) can work directly or delegate bounded tasks to
 specialized Agents. Permitted Agents can delegate their own subtasks, forming a
 herd.
 
-[Work with Agents](docs/guides/working-with-agents.md).
+[Work with Agents](docs/guides/working-with-agents.md)
 
 ### Orchestrate parallel development
 
@@ -95,18 +96,27 @@ Use `/manager` in your project's primary workspace from an eligible Lead. Each
 independent assignment has its own Lead and Git worktree. Leads can delegate
 work to their own herds.
 
-```text
-You ↔ Manager
-      ├─ feat/api-change → Lead → Agents
-      └─ feat/docs       → Lead → Agents
+```mermaid
+flowchart TD
+    U[You] <--> M[Manager]
+    M --> L1
+    M --> L2
+    subgraph W1["feat/api-change"]
+        L1[Lead] --> A1[Agents]
+    end
+    subgraph W2["feat/docs"]
+        L2[Lead] --> A2[Agents]
+    end
 ```
 
-[Coordinate project work](docs/guides/project-orchestration.md).
+[Coordinate project work](docs/guides/project-orchestration.md)
 
 ### Supervise multiple projects
 
 For larger agent fleets, an optional Chief supervises Managers and eligible
-ordinary Leads within the same Herdr runtime. [Chief supervision](docs/guides/chief-supervision.md).
+ordinary Leads within the same Herdr runtime.
+
+[Chief supervision](docs/guides/chief-supervision.md)
 
 ## Define the boundaries, not the workflow
 
@@ -116,9 +126,10 @@ Choose your models, tools, skills, Pi extensions and specialized Agents. Let the
 determine how to approach the work while Herdsman enforces ownership, delegation
 and supervision boundaries.
 
-Whether you're building an agentic software factory or practicing software
-gardening, workflows emerge from the task at hand, not from a predefined
-orchestration graph.
+Software gardening means continually improving your codebase and the environment
+in which Agents work. Whether maintaining a software garden or building an
+agentic software factory, workflows emerge from the task at hand, not from a
+predefined orchestration graph.
 
 [Customize Agents](docs/guides/agent-definitions.md) ·
 [Customize Coordinators](docs/guides/customizing-coordinators.md) ·
