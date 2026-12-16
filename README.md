@@ -71,11 +71,10 @@ Have scout trace the parser and researcher check the upstream API.
 Run them in parallel if their work is independent.
 ```
 
-```mermaid
-flowchart TD
-    U[You] <--> L[Lead]
-    L --> S[Scout]
-    L --> R[Researcher]
+```text
+You ↔ Lead
+      ├─ Scout
+      └─ Researcher
 ```
 
 A normal Pi session (a Lead) can work directly or delegate bounded tasks to
@@ -96,17 +95,12 @@ Use `/manager` in your project's primary workspace from an eligible Lead. Each
 independent assignment has its own Lead and Git worktree. Leads can delegate
 work to their own herds.
 
-```mermaid
-flowchart TD
-    U[You] <--> M[Manager]
-    M --> L1
-    M --> L2
-    subgraph W1["feat/api-change"]
-        L1[Lead] --> A1[Agents]
-    end
-    subgraph W2["feat/docs"]
-        L2[Lead] --> A2[Agents]
-    end
+```text
+You ↔ Manager
+      ├─ feat/api-change
+      │  └─ Lead → Agents
+      └─ feat/docs
+         └─ Lead → Agents
 ```
 
 [Coordinate project work](docs/guides/project-orchestration.md)
