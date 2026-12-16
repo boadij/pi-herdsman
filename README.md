@@ -1,19 +1,21 @@
 # Pi Herdsman 🐏
 
-![Pi Herdsman: AI coding agent swarms, asynchronous subagents and multi-agent fleet orchestration](docs/assets/banner.webp)
+![Pi Herdsman: asynchronous subagents, parallel coding agents and multi-agent fleet orchestration](docs/assets/banner.webp)
 
 [![npm](https://img.shields.io/npm/v/pi-herdsman)](https://www.npmjs.com/package/pi-herdsman)
 [![Validate](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue)](https://github.com/boadij/pi-herdsman/actions/workflows/validate.yml)
 [![License](https://img.shields.io/npm/l/pi-herdsman)](LICENSE)
 
-**One conversation. An entire swarm of AI coding agents.**
+**Delegate. Orchestrate. Scale.**
 
-Delegate work to asynchronous subagents while you keep working. Run specialized
-agent teams in parallel or orchestrate entire software projects across Git
-worktrees. [Pi](https://github.com/earendil-works/pi) handles the model
-conversation, [Herdr](https://github.com/herdrdev/herdr) handles terminal
-sessions, and Herdsman coordinates the work.
+Delegate work to asynchronous subagents while you keep working. Scale from
+individual background Agents to coordinated agent teams and entire swarms of AI
+coding agents across Git worktrees.
+
+[Pi](https://github.com/earendil-works/pi) handles the model conversation,
+[Herdr](https://github.com/herdrdev/herdr) handles terminal sessions, and Herdsman
+coordinates the work.
 
 [![Live demo: parallel coding agents and hierarchical agent fleet orchestration](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
@@ -99,9 +101,6 @@ mandatory handoff sequences.
 Choose models, tools, skills, Pi extensions and specialized Agents. Let them
 determine how to approach the work while Herdsman enforces ownership, delegation
 and supervision boundaries.
-
-From asynchronous delegation to swarm coding, you define what Agents are allowed
-to do, not every step they must take.
 
 [Customize Agents](docs/guides/agent-definitions.md) ·
 [Customize Coordinators](docs/guides/customizing-coordinators.md) ·
