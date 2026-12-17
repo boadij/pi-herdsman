@@ -141,7 +141,9 @@ function prepareSeeds() {
   );
   for (const seed of seeds) {
     const installed = path.join(root, "node_modules", seed.name);
-    execFileSync("diff", ["-qr", seed.unpacked, installed], { stdio: "inherit" });
+    execFileSync("diff", ["-qr", "--exclude=node_modules", seed.unpacked, installed], {
+      stdio: "inherit",
+    });
     if (seed.extension) validateOptionalPackage(installed, seed);
     validateSeedMetadata(root, seed, seed.artifact);
   }
