@@ -22,6 +22,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { AskRecord, RequestRecord, ManagedAgentState } from "./mailbox.ts";
+import { formatExpectedBuildArgument, parseExpectedBuildArgument } from "./compatibility.ts";
 import { claimProcessLock, tryClaimAssignmentLock } from "./lock.ts";
 import {
   herdsmanDataRoot,
@@ -909,7 +910,7 @@ function assertAgentStartExpectedBuild(calls: readonly string[][]): void {
   assert.notEqual(separator, -1, "expected Pi arguments after the native separator");
   const piArgs = start.slice(separator + 1);
   const expectedBuilds = piArgs.flatMap((arg, index) =>
-    arg === "--herdsman-expected-build" ? [JSON.parse(piArgs[index + 1]!)] : [],
+    arg === "--herdsman-expected-build" ? [parseExpectedBuildArgument(piArgs[index + 1]!)] : [],
   );
   assert.deepEqual(expectedBuilds, [HERDSMAN_BUILD]);
 }
@@ -8027,8 +8028,18 @@ test("explicit Agent startup validates the expected build before binding identit
   for (const [name, raw, expectedError] of [
     ["empty", "", /launch build is invalid/],
     ["malformed JSON", "malformed-private-value", /launch build is invalid/],
-    ["wrong shape", JSON.stringify({ ...HERDSMAN_BUILD, extra: true }), /launch build is invalid/],
-    ["wrong fingerprint", JSON.stringify(mismatchedBuild), /launch build differs/],
+    [
+      "legacy JSON wrong shape",
+      JSON.stringify({ ...HERDSMAN_BUILD, extra: true }),
+      /launch build is invalid/,
+    ],
+    ["legacy JSON", JSON.stringify(mismatchedBuild), /launch build is invalid/],
+    [
+      "plain wrong fingerprint",
+      `${mismatchedBuild.version}:${mismatchedBuild.sha256}`,
+      /launch build differs/,
+    ],
+    ["plain malformed fingerprint", `${HERDSMAN_BUILD.version}:not-hex`, /launch build is invalid/],
   ] as const) {
     await t.test(name, async () => {
       const mailbox = setAgentEnvironment();
@@ -8086,7 +8097,7 @@ test("explicit Agent startup validates the expected build before binding identit
 test("flagged Agent reload restores a same-run mailbox refresh during roster preparation", async () => {
   const mailbox = setAgentEnvironment("registered-agent", ["child"]);
   const agent = fakePi({
-    flagValues: new Map([["herdsman-expected-build", JSON.stringify(HERDSMAN_BUILD)]]),
+    flagValues: new Map([["herdsman-expected-build", formatExpectedBuildArgument(HERDSMAN_BUILD)]]),
   });
   registerExtension!(agent.pi as never);
   const context = fakeAgentContext(agent.entries);
@@ -8160,7 +8171,7 @@ test("native Pi reload preserves verified Agent startup but cannot retry rejecte
         ],
       });
       await resourceLoader.reload();
-      const raw = JSON.stringify(expectedBuild);
+      const raw = formatExpectedBuildArgument(expectedBuild);
       resourceLoader.getExtensions().runtime.flagValues.set(flag, raw);
       const sessionManager = SessionManager.inMemory(WORKSPACE);
       const { session } = await createAgentSession({
@@ -8183,7 +8194,7 @@ test("native Pi reload preserves verified Agent startup but cannot retry rejecte
           assert.ok(state);
           assert.equal(readAgentState(mailbox)?.runId, state.runId);
           // Verified restoration is independent of the retained flag's build value.
-          const stale = JSON.stringify(OTHER_HERDSMAN_BUILD);
+          const stale = formatExpectedBuildArgument(OTHER_HERDSMAN_BUILD);
           resourceLoader.getExtensions().runtime.flagValues.set(flag, stale);
           await session.reload();
           assert.deepEqual(observedReloadFlags, [raw, stale]);

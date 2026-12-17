@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { requireCurrentLaunchArtifact, runtimeBuild } from "./compatibility.ts";
+import {
+  formatExpectedBuildArgument,
+  isRuntimeBuild,
+  parseExpectedBuildArgument,
+  requireCurrentLaunchArtifact,
+  runtimeBuild,
+} from "./compatibility.ts";
 import { OperationError } from "./errors.ts";
 
 test("managed launch checks the selected artifact against the initiating loaded build", (t) => {
@@ -33,4 +39,24 @@ test("managed launch checks the selected artifact against the initiating loaded 
   assertRefusal(runtimeBuild(loaded.version, path).sha256);
   unlinkSync(path);
   assertRefusal(null);
+});
+
+test("expected build argument round-trips the plain encoding and rejects JSON", () => {
+  const build = { version: "0.59.2", sha256: "a".repeat(64) };
+  const formatted = formatExpectedBuildArgument(build);
+  assert.equal(formatted, `0.59.2:${"a".repeat(64)}`);
+  assert.match(formatted, /^[^\s"']+$/);
+  assert.deepEqual(parseExpectedBuildArgument(formatted), build);
+  assert.equal(isRuntimeBuild(parseExpectedBuildArgument(formatted)), true);
+  assert.equal(isRuntimeBuild(parseExpectedBuildArgument(JSON.stringify(build))), false);
+
+  const colonVersion = { version: "1.2.3:rc", sha256: "b".repeat(64) };
+  assert.deepEqual(
+    parseExpectedBuildArgument(formatExpectedBuildArgument(colonVersion)),
+    colonVersion,
+  );
+
+  for (const raw of ["", "no-separator", "0.59.2:not-hex", `:${"a".repeat(64)}`]) {
+    assert.equal(isRuntimeBuild(parseExpectedBuildArgument(raw)), false, raw);
+  }
 });
