@@ -1210,7 +1210,7 @@ test("parent delegates two same-definition children with exact ownership", async
           "--session-id",
           reservations[0],
           `--${AGENT_EXPECTED_BUILD_FLAG}`,
-          JSON.stringify(HERDSMAN_BUILD),
+          `${HERDSMAN_BUILD.version}:${HERDSMAN_BUILD.sha256}`,
         ]);
         assert.deepEqual(order, [
           "prepare",

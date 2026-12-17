@@ -102,6 +102,7 @@ import {
   type RequiredEvidence,
 } from "./storage.ts";
 import {
+  formatExpectedBuildArgument,
   requireCompatibleBuild,
   requireCurrentLaunchArtifact,
   sameRuntimeBuild,
@@ -9037,7 +9038,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 : []),
               ...sessionArgs,
               `--${AGENT_EXPECTED_BUILD_FLAG}`,
-              JSON.stringify(options.build),
+              formatExpectedBuildArgument(options.build),
             ],
             env,
             signal,
