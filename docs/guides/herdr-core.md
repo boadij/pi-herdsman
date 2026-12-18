@@ -16,7 +16,8 @@ Orchestrator use the same profiles, default setting,
 and `/lead`, `/lead-flexible`, and `/lead-orchestrate` commands as legacy Herdr.
 Switching mode changes the Lead's instructions and tool policy, not its role
 or session identity. The shared menus use Pi's selection keybindings.
-Portable packaging and legacy Herdr do not require Rust.
+Portable packaging and legacy Herdr do not require Rust. Use
+`npm run build -- --portable` for a legacy-only development build without Rust.
 
 Core uses native App layout. The verified Core/App pair has no supported API to
 place an existing verified terminal in an exact destination; tab, subtree and
