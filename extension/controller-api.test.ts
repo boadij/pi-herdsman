@@ -10430,7 +10430,7 @@ test("public assignment normalizes invalid and unknown session sources", async (
   }
 });
 
-test("legacy continuation does not reopen a Core result's exact Pi session", async (t) => {
+test("Herdr TUI continuation does not reopen a Core result's exact Pi session", async (t) => {
   setLeadEnvironment();
   const id = randomUUID();
   const path = join(testTmpRoot, id + ".jsonl");
@@ -10454,7 +10454,7 @@ test("legacy continuation does not reopen a Core result's exact Pi session", asy
     undefined,
     context,
   );
-  assert.match(result.details.error.message, /Legacy Herdr cannot continue this execution/);
+  assert.match(result.details.error.message, /Herdr TUI cannot continue this execution/);
   assert.equal(
     pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
     false,
