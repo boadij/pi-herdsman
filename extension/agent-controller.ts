@@ -112,6 +112,7 @@ import {
   type RequiredEvidence,
 } from "./storage.ts";
 import {
+  formatExpectedBuildArgument,
   requireCompatibleBuild,
   requireCurrentLaunchArtifact,
   sameRuntimeBuild,
@@ -9362,8 +9363,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             assignmentThinking,
           });
           const expectedBuildArgs = [
-            "--" + AGENT_EXPECTED_BUILD_FLAG,
-            JSON.stringify(options.build),
+            `--${AGENT_EXPECTED_BUILD_FLAG}`,
+            formatExpectedBuildArgument(options.build),
           ];
           // Role/profile preflight may have changed while this assignment was prepared.
           assertRootDelegationAllowed();

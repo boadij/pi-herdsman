@@ -14,7 +14,7 @@ const optionalPackages = [
   },
   {
     name: "pi-bots",
-    version: "0.13.0",
+    version: "0.15.0",
     extension: "./extensions/index.ts",
     file: "extensions/index.ts",
   },
@@ -141,7 +141,9 @@ function prepareSeeds() {
   );
   for (const seed of seeds) {
     const installed = path.join(root, "node_modules", seed.name);
-    execFileSync("diff", ["-qr", seed.unpacked, installed], { stdio: "inherit" });
+    execFileSync("diff", ["-qr", "--exclude=node_modules", seed.unpacked, installed], {
+      stdio: "inherit",
+    });
     if (seed.extension) validateOptionalPackage(installed, seed);
     validateSeedMetadata(root, seed, seed.artifact);
   }

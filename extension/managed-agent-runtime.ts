@@ -96,6 +96,7 @@ import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import {
   isRuntimeBuild,
+  parseExpectedBuildArgument,
   sameRuntimeBuild,
   formatRuntimeBuild,
   type RuntimeBuild,
@@ -4037,14 +4038,8 @@ export function registerManagedAgentContextHandlers(
 
 function expectedAgentBuildError(raw: string | boolean | undefined, build: RuntimeBuild) {
   if (raw === undefined) return undefined;
-  let expected: unknown;
-  if (typeof raw === "string") {
-    try {
-      expected = JSON.parse(raw);
-    } catch {
-      // Report only a bounded diagnostic, never the flag contents.
-    }
-  }
+  // Never report the flag contents; only its validated build identity matters.
+  const expected = typeof raw === "string" ? parseExpectedBuildArgument(raw) : undefined;
   if (!isRuntimeBuild(expected)) return "Managed Agent launch build is invalid";
   if (!sameRuntimeBuild(build, expected))
     return "Managed Agent launch build differs from the launching supervisor; restart the initiating session.";
