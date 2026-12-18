@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.59.3](https://github.com/boadij/pi-herdsman/compare/v0.59.2...v0.59.3) (2026-12-18)
+
+
+### Fixes
+
+* **runtime:** pass expected build to managed Agents without JSON argv ([#1373](https://github.com/boadij/pi-herdsman/issues/1373)) ([@boadij](https://github.com/boadij)) ([d996466](https://github.com/boadij/pi-herdsman/commit/d9964669cfba1480799db094852b1502df5bc89f))
+
+
+### Documentation
+
+* refine landing page and discovery metadata ([#1367](https://github.com/boadij/pi-herdsman/issues/1367)) ([@boadij](https://github.com/boadij)) ([9903376](https://github.com/boadij/pi-herdsman/commit/99033761090aaa5d2153688d07056ee21454fe21))
+
+
+### Other Changes
+
+* **deps:** update dependency github-cli to v2.108.0 ([#1370](https://github.com/boadij/pi-herdsman/issues/1370)) ([@renovate](https://github.com/renovate)[bot]) ([0b15c1d](https://github.com/boadij/pi-herdsman/commit/0b15c1da33b09097244eb8a9b53fd2f86f5cd222))
+* **deps:** update dependency pi-bots to v0.15.0 ([#1371](https://github.com/boadij/pi-herdsman/issues/1371)) ([@renovate](https://github.com/renovate)[bot]) ([49a48f1](https://github.com/boadij/pi-herdsman/commit/49a48f13337f6f4ff7564ce3733e0cbf279677cc))
+* **deps:** update dependency pi-web-access to v0.49.0 ([#1378](https://github.com/boadij/pi-herdsman/issues/1378)) ([@renovate](https://github.com/renovate)[bot]) ([ca0f367](https://github.com/boadij/pi-herdsman/commit/ca0f36756e791f6d58c55ac5f95580798f9190d1))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.10 ([#1369](https://github.com/boadij/pi-herdsman/issues/1369)) ([@renovate](https://github.com/renovate)[bot]) ([dfeced2](https://github.com/boadij/pi-herdsman/commit/dfeced217d270f9c489e3c8d98476f87010cb389))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.11 ([#1374](https://github.com/boadij/pi-herdsman/issues/1374)) ([@renovate](https://github.com/renovate)[bot]) ([208e2d6](https://github.com/boadij/pi-herdsman/commit/208e2d670888f550272cc2a75ea143ffd5a99acc))
+* **deps:** update node.js to v26.15.1 ([#1375](https://github.com/boadij/pi-herdsman/issues/1375)) ([@renovate](https://github.com/renovate)[bot]) ([3bdb380](https://github.com/boadij/pi-herdsman/commit/3bdb380cab890fcc14f4e6b39ae93989f2cf1d3c))
+* **deps:** update npm non-major updates ([#1377](https://github.com/boadij/pi-herdsman/issues/1377)) ([@renovate](https://github.com/renovate)[bot]) ([a29820b](https://github.com/boadij/pi-herdsman/commit/a29820b546faae24e79018a620a7aa0875a57915))
+
 ## [0.59.2](https://github.com/boadij/pi-herdsman/compare/v0.59.1...v0.59.2) (2026-12-15)
 
 
