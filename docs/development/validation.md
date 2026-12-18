@@ -52,7 +52,13 @@ git diff HEAD --check
 
 ## npm package preparation
 
-The normal build, prepack hook, and container seed are portable and Rust-free.
+The prepack hook, validation build, and container seed are portable and Rust-free.
+`npm run build` includes the native observer on supported Darwin and Linux hosts,
+independently of the terminal backend. It requires Rust and cached locked dependencies
+(`cargo fetch --locked --manifest-path extension/native/herdr-core-observer/Cargo.toml`).
+Use `npm run build -- --portable` for a Rust-free development build. Native builds
+reuse a worktree-local Cargo target directory and copy the executable into each
+immutable generation.
 The shared Validate, Release and Preview preparation workflow builds the four
 native observers on Darwin and Linux arm64 and x64 with locked Rust dependencies.
 It checks out the same exact Git commit for the JavaScript build and every
