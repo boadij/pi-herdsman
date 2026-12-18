@@ -1728,6 +1728,7 @@ export function delegatedLifecycleExecutor(
   stopMailboxConsumers: () => Promise<void>;
 } {
   const consumerStops = new Map<string, () => Promise<void> | undefined>();
+  const consumerStopsByPane = new Map<string, () => Promise<void> | undefined>();
   const live = new Map([parent, ...initialChildren].map((state) => [state.agentLabel, state]));
   const slots = ["delegated-slot-1", "delegated-slot-2", "delegated-slot-3"];
   const childSessionIds = [
@@ -1802,6 +1803,7 @@ export function delegatedLifecycleExecutor(
     async stopMailboxConsumers() {
       const stops = [...consumerStops.values()];
       consumerStops.clear();
+      consumerStopsByPane.clear();
       await Promise.all(stops.map((stop) => stop()));
     },
     exec: (command, args) => {
@@ -2042,12 +2044,12 @@ export function delegatedLifecycleExecutor(
           paneId,
           status: "ready",
         });
-        consumerStops.set(
+        const stopConsumer = consumeMailboxRequest(
           agentMailboxPath(workspaceId, label),
-          consumeMailboxRequest(agentMailboxPath(workspaceId, label), (request) =>
-            acceptMailboxRequest(agentMailboxPath(workspaceId, label), request),
-          ),
+          (request) => acceptMailboxRequest(agentMailboxPath(workspaceId, label), request),
         );
+        consumerStops.set(agentMailboxPath(workspaceId, label), stopConsumer);
+        consumerStopsByPane.set(paneId, stopConsumer);
         const agent = agentForState(state);
         return {
           stdout: JSON.stringify({
@@ -2068,6 +2070,16 @@ export function delegatedLifecycleExecutor(
         };
       }
       if (args[0] === "pane" && args[1] === "close") {
+        // Stop by pane even when the live entry was already removed (e.g.
+        // a wrapper deleted it on send-keys): pane close is this agent's
+        // owner-finish event, independent of live-map bookkeeping.
+        const stopByPane = consumerStopsByPane.get(args[2]!);
+        if (stopByPane) {
+          stopByPane();
+          consumerStopsByPane.delete(args[2]!);
+          for (const [mailbox, stop] of consumerStops)
+            if (stop === stopByPane) consumerStops.delete(mailbox);
+        }
         const state = currentStateForPane(args[2]!);
         if (!state) return { stdout: "{}", stderr: "missing pane", code: 1 };
         const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
@@ -2431,17 +2443,6 @@ export function afterTestCleanup(t: TestContext, ...steps: (() => unknown)[]): v
   });
 }
 
-const liveMailboxConsumers = new Map<string, Set<() => Promise<void> | undefined>>();
-
-// Ownership index only: a newly created startup fixture supersedes earlier
-// consumers on its mailbox. Environment resets never stop consumers here,
-// because tests legitimately retain executors across resets.
-function retireMailboxConsumers(mailbox: string): void {
-  // stop() deregisters itself; Set iteration tolerates deleting the
-  // current entry, and no stop callback registers a new consumer.
-  for (const stop of liveMailboxConsumers.get(mailbox) ?? []) stop();
-}
-
 export function consumeMailboxRequest(
   mailbox: string,
   onRequest: (request: RequestRecord) => void | Promise<void>,
@@ -2484,18 +2485,9 @@ export function consumeMailboxRequest(
       // before any gated callback can resume.
       onStop?.();
       clearInterval(timer);
-      const registered = liveMailboxConsumers.get(mailbox);
-      registered?.delete(stop);
-      if (registered?.size === 0) liveMailboxConsumers.delete(mailbox);
     }
     return processing;
   };
-  let registered = liveMailboxConsumers.get(mailbox);
-  if (!registered) {
-    registered = new Set();
-    liveMailboxConsumers.set(mailbox, registered);
-  }
-  registered.add(stop);
   return stop;
 }
 
@@ -2865,7 +2857,6 @@ export function startupExecutor(
     return JSON.stringify({ id: AGENT_ID, result: value });
   };
   const startMailboxConsumer = () => {
-    retireMailboxConsumers(mailbox);
     let consumerStopped = false;
     const stop = consumeMailboxRequest(
       mailbox,
