@@ -4238,6 +4238,7 @@ async function runManagerStartupScenario(
       }
       assert.deepEqual(Object.keys(starting).sort(), [
         "branch",
+        ...(starting.canonicalRepoKey ? ["canonicalRepoKey"] : []),
         ...(starting.checkoutPath ? ["checkoutPath"] : []),
         ...(starting.currentEvidenceIds ? ["currentEvidenceIds"] : []),
         ...(!historical ? ["definition"] : []),
@@ -5908,6 +5909,7 @@ async function runManagerStartupScenario(
       assert.equal(assignment.id, childSession);
       assert.deepEqual(Object.keys(assignment).sort(), [
         "branch",
+        "canonicalRepoKey",
         "checkoutPath",
         ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
         "definition",
@@ -5992,6 +5994,7 @@ async function runManagerStartupScenario(
     assert.equal(assignment.definition, "managed-lead");
     assert.deepEqual(Object.keys(assignment).sort(), [
       "branch",
+      "canonicalRepoKey",
       "checkoutPath",
       ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
       "definition",

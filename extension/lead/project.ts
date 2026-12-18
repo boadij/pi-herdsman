@@ -4044,6 +4044,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         version: 2,
         id,
         repoKey: manager.repoKey,
+        canonicalRepoKey: manager.canonicalRepoKey,
         branch,
         definition: name,
         text: prepared.text,

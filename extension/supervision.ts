@@ -3611,6 +3611,7 @@ export type ProjectAssignment = Readonly<{
   version: 2;
   id: string;
   repoKey: string;
+  canonicalRepoKey?: string;
   branch: string;
   text: string;
   definition?: string;
@@ -3649,6 +3650,7 @@ function validProjectAssignment(value: unknown): value is ProjectAssignment {
   const r = value as Record<string, unknown>;
   const required = ["version", "id", "repoKey", "branch", "text"];
   const optional = [
+    "canonicalRepoKey",
     "definition",
     "checkoutPath",
     "piSessionFile",
@@ -3664,6 +3666,7 @@ function validProjectAssignment(value: unknown): value is ProjectAssignment {
     r.version === 2 &&
     UUID.test(String(r.id)) &&
     validNativeIdentity(r.repoKey) &&
+    (r.canonicalRepoKey === undefined || validCanonicalRepoKey(r.canonicalRepoKey)) &&
     validNativeIdentity(r.branch) &&
     typeof r.text === "string" &&
     r.text.length > 0 &&
@@ -4175,6 +4178,14 @@ function assertUnclaimedProjectCheckout(candidate: ProjectAssignment): void {
   const checkout = projectDirectoryIdentity(candidate.checkoutPath);
   for (const claims of scanGlobalProjectAssignments().values()) {
     for (const { assignment } of claims) {
+      // Discriminate by recorded identity before dereferencing any path: an
+      // unrelated record (even with a non-path repoKey) must not be resolved.
+      const matches =
+        assignment.repoKey === candidate.repoKey ||
+        (assignment.canonicalRepoKey !== undefined &&
+          candidate.canonicalRepoKey !== undefined &&
+          assignment.canonicalRepoKey === candidate.canonicalRepoKey);
+      if (!matches) continue;
       if (projectDirectoryIdentity(assignment.repoKey, true) !== repository) continue;
       const saved = readAssignmentSessionCheckout(assignment);
       if (saved.status === "conflict")

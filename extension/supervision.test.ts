@@ -4738,7 +4738,15 @@ test("fresh assignment publication protects physical checkouts across runtimes",
       const assignment = (branch: string) => {
         const checkoutPath = join(dirname(repoKey), branch);
         git(directory, "worktree", "add", "--quiet", "-b", branch, checkoutPath);
-        return { version: 2 as const, id: id(), repoKey, branch, checkoutPath, text: "task" };
+        return {
+          version: 2 as const,
+          id: id(),
+          repoKey,
+          canonicalRepoKey: repoKey,
+          branch,
+          checkoutPath,
+          text: "task",
+        };
       };
       const incumbent = assignment("original");
       const unrelated = assignment("independent");
@@ -4746,10 +4754,12 @@ test("fresh assignment publication protects physical checkouts across runtimes",
       const removedRepo = join(dirname(repoKey), "removed-repo");
       mkdirSync(removedRepo);
       git(removedRepo, "init", "--quiet");
+      const historicalRepoKey = realFs.realpathSync.native(join(removedRepo, ".git"));
       const historical = {
         ...incumbent,
         id: id(),
-        repoKey: realFs.realpathSync.native(join(removedRepo, ".git")),
+        repoKey: historicalRepoKey,
+        canonicalRepoKey: historicalRepoKey,
         checkoutPath: removedRepo,
       };
       await writeProjectAssignmentAfter(runtimes[first], undefined, historical);
@@ -4782,9 +4792,10 @@ test("fresh assignment publication protects physical checkouts across runtimes",
           removedRepo,
           process.platform === "win32" ? "junction" : "dir",
         );
-        await assert.rejects(writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed), {
-          code: "ENOENT",
-        });
+        // The dangling historical record belongs to another repository, so it
+        // is discriminated out by identity and never dereferenced here.
+        await writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed);
+        removeProjectAssignment(runtimes[second], repoKey, unclaimed.branch);
         unlinkSync(removedRepo);
         const broken = projectAssignmentPath(runtimes[first], repoKey, unclaimed.branch);
         writeProjectAssignment(runtimes[first], { ...unclaimed, checkoutPath: undefined });
@@ -4830,6 +4841,40 @@ test("fresh assignment publication protects physical checkouts across runtimes",
       assert.deepEqual(readFileSync(historicalPath), historicalBytes);
     });
   }
+});
+
+test("fresh publication ignores an unrelated record with a non-path repoKey", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "assignment-unrelated-record-"));
+  process.env.PI_CODING_AGENT_DIR = join(directory, "profile");
+  t.after(() => {
+    process.env.PI_CODING_AGENT_DIR = PI_AGENT_ROOT;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const runtime = supervisionRuntime({ backend: "herdr", socket: join(directory, "sock") });
+  const repoKey = join(directory, "repo", ".git");
+  const checkoutPath = join(directory, "checkout");
+  mkdirSync(repoKey, { recursive: true });
+  mkdirSync(checkoutPath);
+  // A legacy/test record from another repository whose repoKey is not a path.
+  // It must be discriminated out by identity, never dereferenced.
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: id(),
+    repoKey: "race",
+    branch: "race",
+    text: "task",
+  });
+  const candidate = {
+    version: 2 as const,
+    id: id(),
+    repoKey,
+    canonicalRepoKey: repoKey,
+    branch: "feature",
+    checkoutPath,
+    text: "task",
+  };
+  await writeProjectAssignmentAfter(runtime, undefined, candidate);
+  assert.deepEqual(readProjectAssignment(runtime, repoKey, "feature"), candidate);
 });
 
 test("final assignment publication serializes replacement and rejects prior invalidation", () => {

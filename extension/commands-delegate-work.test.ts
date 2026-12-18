@@ -1344,6 +1344,7 @@ async function managerDelegateAssignmentTest(
     );
     assert.deepEqual(Object.keys(JSON.parse(assignmentBytes)).sort(), [
       "branch",
+      "canonicalRepoKey",
       "checkoutPath",
       "currentEvidenceIds",
       "definition",
