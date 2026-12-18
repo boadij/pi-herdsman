@@ -426,13 +426,19 @@ jobs:
           manifest=extension/native/herdr-core-observer/Cargo.toml
           cargo fetch --locked --manifest-path "$manifest"
           cargo test --offline --locked --manifest-path "$manifest"
+      - name: Prepare native smoke evidence directory
+        id: native-prep
+        shell: bash
+        env:
+          PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
+        run: mkdir -m 0700 -- "$PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR"
       - name: Simulated native runtime acceptance
-        if: ${{ needs.scope.outputs.smoke_core == 'true' }}
+        id: native-core
+        if: ${{ !cancelled() && steps.native-prep.outcome == 'success' && needs.scope.outputs.smoke_core == 'true' }}
         shell: bash
         env:
           PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
         run: |
-          mkdir -m 0700 -- "$PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR"
           for scenario in herdr-core herdr-core-supervision; do
             echo "::group::Simulated smoke: $scenario"
             npm run smoke -- "$scenario" --simulated
@@ -443,7 +449,7 @@ jobs:
             test "$(stat -c '%s' "$summary")" -le 4096
           done
       - name: Upload sanitized native success summaries
-        if: ${{ !cancelled() && needs.scope.outputs.smoke_core == 'true' }}
+        if: ${{ !cancelled() && steps.native-core.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: herdr-core-smoke-success
@@ -453,7 +459,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Simulated native cross-backend acceptance
-        if: ${{ !cancelled() && needs.scope.outputs.smoke_cross == 'true' }}
+        id: native-cross
+        if: ${{ !cancelled() && steps.native-prep.outcome == 'success' && needs.scope.outputs.smoke_cross == 'true' }}
         shell: bash
         env:
           PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
@@ -464,7 +471,7 @@ jobs:
           test "$(stat -c '%a' "$summary")" = 600
           test "$(stat -c '%s' "$summary")" -le 4096
       - name: Upload sanitized cross-backend success summary
-        if: ${{ !cancelled() && needs.scope.outputs.smoke_cross == 'true' }}
+        if: ${{ !cancelled() && steps.native-cross.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: herdr-cross-backend-smoke-success
@@ -472,7 +479,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Simulated native Core recovery acceptance
-        if: ${{ needs.scope.outputs.smoke_core == 'true' }}
+        id: native-recovery
+        if: ${{ !cancelled() && steps.native-prep.outcome == 'success' && needs.scope.outputs.smoke_core == 'true' }}
         shell: bash
         env:
           PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
@@ -483,7 +491,7 @@ jobs:
           test "$(stat -c '%a' "$summary")" = 600
           test "$(stat -c '%s' "$summary")" -le 4096
       - name: Upload sanitized Core recovery success summary
-        if: ${{ !cancelled() && needs.scope.outputs.smoke_core == 'true' }}
+        if: ${{ !cancelled() && steps.native-recovery.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: herdr-core-recovery-smoke-success
