@@ -23,7 +23,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { Value } from "typebox/value";
-import { formatRuntimeBuild, sameRuntimeBuild } from "./compatibility.ts";
+import {
+  formatRuntimeBuild,
+  parseExpectedBuildArgument,
+  sameRuntimeBuild,
+} from "./compatibility.ts";
 import { AGENT_EXPECTED_BUILD_FLAG } from "./agent-controller.ts";
 import type { ManagedAgentState } from "./mailbox.ts";
 import {
@@ -14583,7 +14587,7 @@ test("root assignment rejects a stale artifact and excludes role activation when
     assert.ok(nativeArgs);
     const flagIndex = nativeArgs.indexOf(`--${AGENT_EXPECTED_BUILD_FLAG}`);
     assert.notEqual(flagIndex, -1);
-    assert.deepEqual(JSON.parse(nativeArgs[flagIndex + 1]!), HERDSMAN_BUILD);
+    assert.deepEqual(parseExpectedBuildArgument(nativeArgs[flagIndex + 1]!), HERDSMAN_BUILD);
     await pi.commandOptions.get("chief").handler("", context);
     assert.equal(pi.pi.getActiveTools().includes("list_environment"), false);
     releaseStart();

@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.59.2](https://github.com/boadij/pi-herdsman/compare/v0.59.1...v0.59.2) (2026-12-15)
+
+
+### Documentation
+
+* redesign the documentation architecture ([#1364](https://github.com/boadij/pi-herdsman/issues/1364)) ([@boadij](https://github.com/boadij)) ([ca1adc2](https://github.com/boadij/pi-herdsman/commit/ca1adc221745b746f25279782868188359c30042))
+
+
+### Tests
+
+* purge low-signal tests and unnecessary waits ([#1361](https://github.com/boadij/pi-herdsman/issues/1361)) ([@boadij](https://github.com/boadij)) ([8abd447](https://github.com/boadij/pi-herdsman/commit/8abd4475011cd9e9452a3c0017206b767b900ed4))
+
+
+### Other Changes
+
+* **deps:** update dependency fzf to v0.76.0 ([#1354](https://github.com/boadij/pi-herdsman/issues/1354)) ([@renovate](https://github.com/renovate)[bot]) ([6380197](https://github.com/boadij/pi-herdsman/commit/6380197867134d24efaa15aa70a143824a981c4b))
+* **deps:** update dependency pi-bots to v0.13.0 ([#1360](https://github.com/boadij/pi-herdsman/issues/1360)) ([@renovate](https://github.com/renovate)[bot]) ([7cfc0c8](https://github.com/boadij/pi-herdsman/commit/7cfc0c8dc4d6d9a2c877566fdc8e0d8ce5305579))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.8 ([#1353](https://github.com/boadij/pi-herdsman/issues/1353)) ([@renovate](https://github.com/renovate)[bot]) ([606648f](https://github.com/boadij/pi-herdsman/commit/606648f7889924772017144b005adc0cb9d9a3d7))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.9 ([#1362](https://github.com/boadij/pi-herdsman/issues/1362)) ([@renovate](https://github.com/renovate)[bot]) ([2ef885f](https://github.com/boadij/pi-herdsman/commit/2ef885f64350339874bddc87c9d98bc39d328df1))
+* **deps:** update npm non-major updates ([#1355](https://github.com/boadij/pi-herdsman/issues/1355)) ([@renovate](https://github.com/renovate)[bot]) ([c140ff9](https://github.com/boadij/pi-herdsman/commit/c140ff9cd0a75c969bc31e96dcaa26812f847770))
+* **deps:** update peter-evans/create-pull-request action to v8.1.4 ([#1357](https://github.com/boadij/pi-herdsman/issues/1357)) ([@renovate](https://github.com/renovate)[bot]) ([2974a1e](https://github.com/boadij/pi-herdsman/commit/2974a1eaeaf24d9a9e19971b7a9150493336134b))
+* **deps:** update tailscale/tailscale docker tag to v1.106.6 ([#1363](https://github.com/boadij/pi-herdsman/issues/1363)) ([@renovate](https://github.com/renovate)[bot]) ([428d92c](https://github.com/boadij/pi-herdsman/commit/428d92cbcc2f88e3f97abf1185c132ea9145a880))
+* expand package discovery metadata ([#1365](https://github.com/boadij/pi-herdsman/issues/1365)) ([@boadij](https://github.com/boadij)) ([01253a2](https://github.com/boadij/pi-herdsman/commit/01253a2ae228f777a96fd957ad672d92415a8673))
+
 ## [0.59.1](https://github.com/boadij/pi-herdsman/compare/v0.59.0...v0.59.1) (2026-12-14)
 
 

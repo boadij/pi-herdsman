@@ -117,7 +117,10 @@ mock.module("./herdr-core.ts", {
       assert.ok(coreUncertain);
       const buildFlag = args.indexOf("--herdsman-expected-build");
       assert.notEqual(buildFlag, -1);
-      assert.deepEqual(JSON.parse(args[buildFlag + 1]!), support.HERDSMAN_BUILD);
+      assert.equal(
+        args[buildFlag + 1],
+        `${support.HERDSMAN_BUILD.version}:${support.HERDSMAN_BUILD.sha256}`,
+      );
       assert.ok(authority, "launch must carry exact owner authorization");
       coreUncertain.beforeDispatch?.();
       authority.dispatchIfAuthorized(() => {

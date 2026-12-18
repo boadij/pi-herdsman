@@ -38,6 +38,19 @@ export function formatRuntimeBuild(build: RuntimeBuild): string {
   return `v${build.version} · ${build.sha256.slice(0, 12)}`;
 }
 
+// Plain "version:sha256" encoding avoids quote-bearing JSON in argv, which
+// Windows PowerShell 5.1 strips when passing arguments to native executables.
+export function formatExpectedBuildArgument(build: RuntimeBuild): string {
+  return `${build.version}:${build.sha256}`;
+}
+
+export function parseExpectedBuildArgument(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const separator = raw.lastIndexOf(":");
+  if (separator <= 0) return undefined;
+  return { version: raw.slice(0, separator), sha256: raw.slice(separator + 1) };
+}
+
 export function requireCurrentLaunchArtifact(
   loaded: RuntimeBuild,
   extensionPath: string,
