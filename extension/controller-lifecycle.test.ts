@@ -689,6 +689,7 @@ import {
   type FixtureIdentity,
   testTmpRoot,
   testGate,
+  writeMetadataTask,
   afterTestCleanup,
 } from "./support.ts";
 
@@ -3353,6 +3354,45 @@ test("cascade close keeps the parent when descendant mailbox cleanup is unresolv
   }
 });
 
+test("stopped startup consumer does not accept-write after gated callback resumes past reset", async (t) => {
+  setLeadEnvironment();
+  const label = "gated-consumer-agent";
+  const entered = testGate();
+  const release = testGate();
+  const startup = startupExecutor(
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  );
+  t.after(async () => {
+    release.resolve();
+    await startup.stopMailboxConsumer();
+  });
+  writeAgentState(startup.mailbox, managedState(label));
+  const request = writeMetadataTask(startup.mailbox, "gated task");
+  await observeLifecycleStage("gated startup callback", entered.promise);
+  // Stop solely via the synchronous env-reset registry route: no wrapper
+  // stop call occurs before the gate is released, so nothing but the
+  // registry stop can mark the consumer stopped. Recreate mailbox state
+  // as the next fixture would, then let the gated callback resume.
+  setLeadEnvironment();
+  writeAgentState(startup.mailbox, managedState(label));
+  release.resolve();
+  // The resumed callback's remaining stages are microtasks only; draining
+  // to the next macrotask guarantees they have run (or been skipped).
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const state = readAgentState(startup.mailbox);
+  assert.ok(state);
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(state.lastAck, undefined);
+  assert.notEqual(request.requestId, state.activeRequestId);
+});
+
 test("staged fresh assignment bridges pending start through working", async (t) => {
   const fixture = createStagedAssignmentFixture("agent");
   const abort = new AbortController();
@@ -3524,7 +3564,7 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     fixture.releaseAcknowledgement();
     await Promise.allSettled([fixture.sessionStart, ...(starting ? [starting] : [])]);
     await fixture.startup.stopMailboxConsumer();
-    fixture.shutdown();
+    await fixture.shutdown();
   }
 });
 
@@ -3532,7 +3572,7 @@ test("staged fresh assignment removes its pending start when stopped before work
   const fixture = createStagedAssignmentFixture("agent");
   t.after(async () => {
     await fixture.startup.stopMailboxConsumer();
-    fixture.shutdown();
+    await fixture.shutdown();
   });
   await fixture.sessionStart;
   fixture.releaseInitialStatus();
@@ -3719,7 +3759,7 @@ for (const mismatch of [false, true]) {
       fixture.releaseAcknowledgement();
       await fixture.sessionStart.catch(() => {});
       await fixture.startup.stopMailboxConsumer();
-      fixture.shutdown();
+      await fixture.shutdown();
     }
   });
 }

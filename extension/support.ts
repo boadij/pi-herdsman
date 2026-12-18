@@ -1363,6 +1363,14 @@ export function setAgentEnvironment(
 }
 
 function clearTestMailboxes(): void {
+  // A new test environment owns the shared WORKSPACE mailboxes: stop every
+  // consumer from the previous fixture synchronously so none can poll after
+  // the mailboxes below are removed and recreated. This path cannot await
+  // in-flight callbacks, so the startup consumer additionally refuses to
+  // commit its accept write after stop (see startMailboxConsumer); the
+  // other helper callbacks accept-write synchronously in the poll microtask,
+  // before any later macrotask can run this reset.
+  void stopMailboxConsumers();
   for (const { path, state } of listAgentStates())
     if (state.workspaceId === WORKSPACE) realFs.rmSync(path, { recursive: true, force: true });
 }
@@ -1472,13 +1480,15 @@ export function leadExec(
   identity: FixtureIdentity = defaultFixtureIdentity,
   useAgentStatus = false,
   agentStatus: unknown = status,
-): SyncExecHandler {
+): SyncExecHandler & {
+  stopMailboxConsumer: () => Promise<void> | undefined;
+} {
   const mailbox = agentMailboxPath(WORKSPACE, label);
-  consumeMailboxRequest(mailbox, (request) => {
+  const stopMailboxConsumer = consumeMailboxRequest(mailbox, (request) => {
     if (onRequest) onRequest(mailbox, controlMarker(request.requestId));
     else acceptMailboxRequest(mailbox, request);
   });
-  return (command, args) => {
+  const handler: SyncExecHandler = (command, args) => {
     if (command === "herdr" && args[0] === "status" && args[1] === "--json")
       return herdrStatusResult();
     if (command === "herdr" && args[0] === "agent" && args[1] === "list")
@@ -1576,6 +1586,7 @@ export function leadExec(
       };
     return { stdout: "{}", stderr: "", code: 0 };
   };
+  return Object.assign(handler, { stopMailboxConsumer });
 }
 
 export function agentFromState(
@@ -1603,12 +1614,16 @@ export function agentFromState(
 export function agentControllerExecutor(
   parent: ManagedAgentState,
   children: ManagedAgentState[] = [],
-): SyncExecHandler {
-  for (const child of [parent, ...children])
+): SyncExecHandler & { stopMailboxConsumer: () => Promise<void> } {
+  const stopConsumers = [parent, ...children].map((child) =>
     consumeMailboxRequest(agentMailboxPath(child.workspaceId, child.agentLabel), (request) =>
       acceptMailboxRequest(agentMailboxPath(child.workspaceId, child.agentLabel), request),
-    );
-  return (command, args) => {
+    ),
+  );
+  const stopMailboxConsumer = async (): Promise<void> => {
+    await Promise.all(stopConsumers.map((stop) => stop()));
+  };
+  const handler: SyncExecHandler = (command, args) => {
     if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
     if (args[0] === "status" && args[1] === "--json") return herdrStatusResult();
     if (args[0] === "--version") return { stdout: "0.8.0", stderr: "", code: 0 };
@@ -1699,6 +1714,7 @@ export function agentControllerExecutor(
     }
     return { stdout: "{}", stderr: "", code: 0 };
   };
+  return Object.assign(handler, { stopMailboxConsumer });
 }
 
 export function delegatedLifecycleExecutor(
@@ -1714,7 +1730,9 @@ export function delegatedLifecycleExecutor(
   paneEnvironment: Record<string, string>;
   createdTabs: () => number;
   tabForPane: (paneId: string) => string | undefined;
+  stopMailboxConsumers: () => Promise<void>;
 } {
+  const consumerStops = new Map<string, () => Promise<void> | undefined>();
   const live = new Map([parent, ...initialChildren].map((state) => [state.agentLabel, state]));
   const slots = ["delegated-slot-1", "delegated-slot-2", "delegated-slot-3"];
   const childSessionIds = [
@@ -1786,6 +1804,11 @@ export function delegatedLifecycleExecutor(
     paneEnvironment,
     createdTabs: () => createdTabs,
     tabForPane: (paneId) => tabByPane.get(paneId),
+    async stopMailboxConsumers() {
+      const stops = [...consumerStops.values()];
+      consumerStops.clear();
+      await Promise.all(stops.map((stop) => stop()));
+    },
     exec: (command, args) => {
       if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
       if (args[0] === "--version") return { stdout: "0.8.0", stderr: "", code: 0 };
@@ -2024,8 +2047,11 @@ export function delegatedLifecycleExecutor(
           paneId,
           status: "ready",
         });
-        consumeMailboxRequest(agentMailboxPath(workspaceId, label), (request) =>
-          acceptMailboxRequest(agentMailboxPath(workspaceId, label), request),
+        consumerStops.set(
+          agentMailboxPath(workspaceId, label),
+          consumeMailboxRequest(agentMailboxPath(workspaceId, label), (request) =>
+            acceptMailboxRequest(agentMailboxPath(workspaceId, label), request),
+          ),
         );
         const agent = agentForState(state);
         return {
@@ -2049,6 +2075,9 @@ export function delegatedLifecycleExecutor(
       if (args[0] === "pane" && args[1] === "close") {
         const state = currentStateForPane(args[2]!);
         if (!state) return { stdout: "{}", stderr: "missing pane", code: 1 };
+        const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
+        consumerStops.get(mailbox)?.();
+        consumerStops.delete(mailbox);
         live.delete(state.agentLabel);
         closedPanes.add(state.paneId);
         closeOrder.push(state.agentLabel);
@@ -2407,9 +2436,25 @@ export function afterTestCleanup(t: TestContext, ...steps: (() => unknown)[]): v
   });
 }
 
+const liveMailboxConsumers = new Map<string, Set<() => Promise<void> | undefined>>();
+
+// Stop every live mailbox consumer (optionally only those for the given
+// mailbox) and await any in-flight request processing. Fixture helpers
+// register here so an environment reset can deterministically retire
+// consumers whose stop handle a test never wired up, instead of relying on
+// a later poll observing the mailbox absence (unreliable when it is removed
+// and recreated between polls).
+export async function stopMailboxConsumers(mailbox?: string): Promise<void> {
+  const stops = mailbox
+    ? [...(liveMailboxConsumers.get(mailbox) ?? [])]
+    : [...liveMailboxConsumers.values()].flatMap((set) => [...set]);
+  await Promise.all(stops.map((stop) => stop()));
+}
+
 export function consumeMailboxRequest(
   mailbox: string,
   onRequest: (request: RequestRecord) => void | Promise<void>,
+  onStop?: () => void,
 ): () => Promise<void> | undefined {
   let seen: string | undefined;
   let stopped = false;
@@ -2420,14 +2465,13 @@ export function consumeMailboxRequest(
     try {
       if (readAgentState(mailbox)) mailboxInitialized = true;
       else if (mailboxInitialized) {
-        stopped = true;
-        clearInterval(timer);
+        stop();
         return;
       }
       const request = readUnacknowledgedRequest(mailbox);
       if (!request || request.requestId === seen) return;
       processing = Promise.resolve()
-        .then(() => onRequest(request))
+        .then(() => (stopped ? undefined : onRequest(request)))
         .then(() => {
           seen = request.requestId;
         })
@@ -2441,11 +2485,27 @@ export function consumeMailboxRequest(
   };
   const timer = setInterval(poll, 10);
   timer.unref?.();
-  return () => {
-    stopped = true;
-    clearInterval(timer);
+  const stop = (): Promise<void> | undefined => {
+    if (!stopped) {
+      stopped = true;
+      // Single choke point: every stop route (owner handle, registry/env
+      // reset, absent-mailbox autostop) funnels through here, so onStop
+      // fires synchronously before any gated callback can resume.
+      onStop?.();
+      clearInterval(timer);
+      const registered = liveMailboxConsumers.get(mailbox);
+      registered?.delete(stop);
+      if (registered?.size === 0) liveMailboxConsumers.delete(mailbox);
+    }
     return processing;
   };
+  let registered = liveMailboxConsumers.get(mailbox);
+  if (!registered) {
+    registered = new Set();
+    liveMailboxConsumers.set(mailbox, registered);
+  }
+  registered.add(stop);
+  return stop;
 }
 
 function acceptMailboxRequest(mailbox: string, request: RequestRecord): void {
@@ -2734,8 +2794,12 @@ export function createStagedAssignmentFixture(
         updatedAt: Date.now(),
       });
     },
-    shutdown() {
+    async shutdown() {
       pi.events.get("session_shutdown")?.[0]();
+      // Await in-flight processing before resetting: the startup consumer
+      // awaits its request callback before accept-writing, so resetting
+      // first would let a resumed callback write into the reset mailbox.
+      await startup.stopMailboxConsumer();
       resetAgentMailbox(startup.mailbox);
     },
   };
@@ -2809,13 +2873,27 @@ export function startupExecutor(
     value.agents = [];
     return JSON.stringify({ id: AGENT_ID, result: value });
   };
-  const startMailboxConsumer = () =>
-    consumeMailboxRequest(mailbox, async (request) => {
-      if (!readAgentState(mailbox)) return;
-      await onRequest?.(request.text, request);
-      acceptMailboxRequest(mailbox, request);
-      await onAccepted?.(request);
-    });
+  const startMailboxConsumer = () => {
+    let consumerStopped = false;
+    const stop = consumeMailboxRequest(
+      mailbox,
+      async (request) => {
+        if (!readAgentState(mailbox)) return;
+        await onRequest?.(request.text, request);
+        // The callback may have been gated while this consumer was stopped
+        // (e.g. by a synchronous environment reset that cannot await it).
+        // Never commit the accept write or the acceptance callback after stop.
+        if (consumerStopped) return;
+        acceptMailboxRequest(mailbox, request);
+        if (consumerStopped) return;
+        await onAccepted?.(request);
+      },
+      () => {
+        consumerStopped = true;
+      },
+    );
+    return stop;
+  };
   let stopMailboxConsumer = startMailboxConsumer();
   return {
     mailbox,
