@@ -1891,7 +1891,7 @@ export function managedAgentPresence(
     return {
       kind: "unknown",
       relatedAgents: [],
-      diagnostic: "Legacy Herdr cannot verify this execution",
+      diagnostic: "Herdr TUI cannot verify this execution",
     };
   const expectedAlias = herdrAgentAlias(state.workspaceId, state.agentLabel, state.runId);
   const expected = { id: state.piSessionId, path: state.piSessionFile };
@@ -2882,7 +2882,7 @@ export function resolveAssignmentSession(
             );
           }))
       )
-        fail("invalid_request", "Legacy Herdr cannot continue this execution", "continue");
+        fail("invalid_request", "Herdr TUI cannot continue this execution", "continue");
       let historicalTerminal: Record<string, unknown> | undefined;
       const latestAccepted = acceptedAssignmentReceipts(entries, ownerId, child).at(-1);
       const historicalClose = closedAssignmentReceipt(entries, ownerId, child);
@@ -4947,7 +4947,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     integrationOptions: { signal?: AbortSignal; waitForSession?: boolean } = {},
   ): Promise<void> => {
     if (isFreshTerminalScope(runtime.workspaceId))
-      fail("target_not_found", "Legacy Herdr cannot verify this execution", "integration");
+      fail("target_not_found", "Herdr TUI cannot verify this execution", "integration");
     const tokens = await options.legacyTerminal.verifySession(context, runtime, integrationOptions);
     const presentation = parsePresentationTokens(tokens);
     if (presentation.task !== undefined) runtime.task = presentation.task;
@@ -5000,7 +5000,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     try {
       state = readAgentState(mailbox);
       if (state && isFreshTerminalScope(state.workspaceId))
-        throw new Error("Legacy Herdr cannot roll back this execution");
+        throw new Error("Herdr TUI cannot roll back this execution");
     } catch (error) {
       throw new Error(
         `Agent disappeared with malformed mailbox state; retaining cleanup resources: ${String(error)}`,
@@ -6215,7 +6215,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     assignmentLockHeld = false,
   ): Promise<void> => {
     if (isFreshTerminalScope(state.workspaceId))
-      fail("target_ambiguous", "Legacy Herdr cannot settle this execution", "cleanup");
+      fail("target_ambiguous", "Herdr TUI cannot settle this execution", "cleanup");
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const release = assignmentLockHeld
       ? undefined
@@ -6321,7 +6321,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   ): Promise<void> => {
     const state = snapshot.state;
     if (isFreshTerminalScope(state.workspaceId))
-      fail("target_ambiguous", "Legacy Herdr cannot close this execution", "close");
+      fail("target_ambiguous", "Herdr TUI cannot close this execution", "close");
     const pending = pendingStarts.get(state.agentLabel);
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const release = assignmentLockHeld
@@ -6493,7 +6493,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     heldLocks?: ReadonlySet<string>,
   ): Promise<void> => {
     if (isFreshTerminalScope(expected.workspaceId))
-      fail("target_ambiguous", "Legacy Herdr cannot close this execution", "close");
+      fail("target_ambiguous", "Herdr TUI cannot close this execution", "close");
     const lockKey = `${expected.workspaceId}\0${expected.piSessionId}`;
     const release = heldLocks?.has(lockKey)
       ? undefined
@@ -6939,7 +6939,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (signal.aborted) return;
       try {
         const core = isFreshTerminalScope(state.workspaceId);
-        if (core && !terminal) throw new Error("Legacy Herdr cannot recover this execution");
+        if (core && !terminal) throw new Error("Herdr TUI cannot recover this execution");
         if (terminal && (!core || !terminal.recoverSettled))
           throw new Error("Agent recovery backend does not match the exact owner");
         if (
@@ -8357,7 +8357,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                 samePersistedSessionPath(state.piSessionFile, resumed.path)),
           );
           if (savedStates.some(({ state }) => isFreshTerminalScope(state.workspaceId)))
-            fail("invalid_request", "Legacy Herdr cannot continue this execution", "continue");
+            fail("invalid_request", "Herdr TUI cannot continue this execution", "continue");
           const exactState = savedStates.length === 1 ? savedStates[0]!.state : undefined;
           if (savedStates.length > 1)
             fail(
