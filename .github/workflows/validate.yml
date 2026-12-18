@@ -22,7 +22,10 @@ jobs:
       package: ${{ steps.scope.outputs.package }}
       container: ${{ steps.scope.outputs.container }}
       layer_reuse: ${{ steps.scope.outputs.layer_reuse }}
-      smoke: ${{ steps.scope.outputs.smoke }}
+      smoke_tui: ${{ steps.scope.outputs.smoke_tui }}
+      smoke_core: ${{ steps.scope.outputs.smoke_core }}
+      smoke_cross: ${{ steps.scope.outputs.smoke_cross }}
+      package_native: ${{ steps.scope.outputs.package_native }}
       bootstrap: ${{ steps.scope.outputs.bootstrap }}
       peer: ${{ steps.scope.outputs.peer }}
       node_version: ${{ steps.scope.outputs.node_version }}
@@ -52,6 +55,30 @@ jobs:
           else
             echo "layer_reuse=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Summarize validation scope
+        env:
+          FORMAT: ${{ steps.scope.outputs.format }}
+          QUALITY: ${{ steps.scope.outputs.quality }}
+          TESTS: ${{ steps.scope.outputs.tests }}
+          TEST_SCOPE: ${{ steps.scope.outputs.test_scope }}
+          PACKAGE: ${{ steps.scope.outputs.package }}
+          PACKAGE_NATIVE: ${{ steps.scope.outputs.package_native }}
+          CONTAINER: ${{ steps.scope.outputs.container }}
+          SMOKE_TUI: ${{ steps.scope.outputs.smoke_tui }}
+          SMOKE_CORE: ${{ steps.scope.outputs.smoke_core }}
+          SMOKE_CROSS: ${{ steps.scope.outputs.smoke_cross }}
+          BOOTSTRAP: ${{ steps.scope.outputs.bootstrap }}
+          PEER: ${{ steps.scope.outputs.peer }}
+        run: |
+          {
+            echo '### Validation scope'
+            echo ''
+            echo "Format: $FORMAT | Quality: $QUALITY | Tests: $TESTS ($TEST_SCOPE)"
+            echo "Herdr TUI smoke: $SMOKE_TUI | Herdr Core smoke: $SMOKE_CORE | Cross-backend smoke: $SMOKE_CROSS"
+            echo "Portable package: $PACKAGE | Native package: $PACKAGE_NATIVE | Container: $CONTAINER"
+            echo "Bootstrap: $BOOTSTRAP | Peer federation: $PEER"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify vendored snapshots
         if: ${{ steps.scope.outputs.snapshot == 'true' }}
@@ -301,7 +328,7 @@ jobs:
   smoke-herdr-tui:
     name: Herdr TUI smoke
     needs: scope
-    if: ${{ needs.scope.outputs.smoke == 'true' }}
+    if: ${{ needs.scope.outputs.smoke_tui == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -364,7 +391,7 @@ jobs:
 
   package-native:
     needs: scope
-    if: needs.scope.outputs.package == 'true'
+    if: ${{ needs.scope.outputs.package_native == 'true' }}
     uses: ./.github/workflows/npm-prepare.yml
     with:
       sha: ${{ github.sha }}
@@ -372,7 +399,7 @@ jobs:
   smoke-herdr-core:
     name: Herdr Core native smoke
     needs: scope
-    if: ${{ needs.scope.outputs.smoke == 'true' }}
+    if: ${{ needs.scope.outputs.smoke_core == 'true' || needs.scope.outputs.smoke_cross == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -400,6 +427,7 @@ jobs:
           cargo fetch --locked --manifest-path "$manifest"
           cargo test --offline --locked --manifest-path "$manifest"
       - name: Simulated native runtime acceptance
+        if: ${{ needs.scope.outputs.smoke_core == 'true' }}
         shell: bash
         env:
           PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
@@ -415,6 +443,7 @@ jobs:
             test "$(stat -c '%s' "$summary")" -le 4096
           done
       - name: Upload sanitized native success summaries
+        if: ${{ !cancelled() && needs.scope.outputs.smoke_core == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: herdr-core-smoke-success
@@ -424,6 +453,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Simulated native cross-backend acceptance
+        if: ${{ !cancelled() && needs.scope.outputs.smoke_cross == 'true' }}
         shell: bash
         env:
           PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
@@ -434,6 +464,7 @@ jobs:
           test "$(stat -c '%a' "$summary")" = 600
           test "$(stat -c '%s' "$summary")" -le 4096
       - name: Upload sanitized cross-backend success summary
+        if: ${{ !cancelled() && needs.scope.outputs.smoke_cross == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: herdr-cross-backend-smoke-success
@@ -441,6 +472,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Simulated native Core recovery acceptance
+        if: ${{ needs.scope.outputs.smoke_core == 'true' }}
         shell: bash
         env:
           PI_HERDSMAN_SMOKE_PUBLIC_SUMMARY_DIR: ${{ runner.temp }}/herdr-core-public-summaries
@@ -451,6 +483,7 @@ jobs:
           test "$(stat -c '%a' "$summary")" = 600
           test "$(stat -c '%s' "$summary")" -le 4096
       - name: Upload sanitized Core recovery success summary
+        if: ${{ !cancelled() && needs.scope.outputs.smoke_core == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: herdr-core-recovery-smoke-success
@@ -544,10 +577,12 @@ jobs:
       CONTAINER_REQUIRED: ${{ needs.scope.outputs.container != 'none' }}
       CONTAINER_ARM64_RESULT: ${{ needs.container-arm64.result }}
       CONTAINER_ARM64_REQUIRED: ${{ needs.scope.outputs.container == 'smoke' }}
-      SMOKE_TUI_REQUIRED: ${{ needs.scope.outputs.smoke }}
+      SMOKE_TUI_REQUIRED: ${{ needs.scope.outputs.smoke_tui }}
       SMOKE_TUI_RESULT: ${{ needs.smoke-herdr-tui.result }}
-      SMOKE_CORE_REQUIRED: ${{ needs.scope.outputs.smoke }}
+      SMOKE_CORE_REQUIRED: ${{ needs.scope.outputs.smoke_core }}
+      SMOKE_CROSS_REQUIRED: ${{ needs.scope.outputs.smoke_cross }}
       SMOKE_CORE_RESULT: ${{ needs.smoke-herdr-core.result }}
+      PACKAGE_NATIVE_REQUIRED: ${{ needs.scope.outputs.package_native }}
       BOOTSTRAP_REQUIRED: ${{ needs.scope.outputs.bootstrap }}
       WINDOWS_BOOTSTRAP_RESULT: ${{ needs.windows-bootstrap.result }}
       PEER_REQUIRED: ${{ needs.scope.outputs.peer }}
@@ -570,14 +605,27 @@ jobs:
             esac
           }
 
+          for value in "$SMOKE_TUI_REQUIRED" "$SMOKE_CORE_REQUIRED" "$SMOKE_CROSS_REQUIRED" "$PACKAGE_NATIVE_REQUIRED"; do
+            case "$value" in
+              true|false) ;;
+              *) echo "Invalid scope boolean: $value" >&2; exit 1 ;;
+            esac
+          done
+
+          case "$SMOKE_CORE_REQUIRED:$SMOKE_CROSS_REQUIRED" in
+            true:true|true:false|false:true) NATIVE_INTEGRATION_REQUIRED=true ;;
+            false:false) NATIVE_INTEGRATION_REQUIRED=false ;;
+            *) echo "Invalid native integration scope: $SMOKE_CORE_REQUIRED:$SMOKE_CROSS_REQUIRED" >&2; exit 1 ;;
+          esac
+
           required_result "$FORMAT_REQUIRED" "$FORMAT_RESULT" "Formatting"
           required_result "$TESTS_REQUIRED" "$VALIDATE_RESULT" "Node tests"
           required_result "$PACKAGE_REQUIRED" "$PACKAGE_RESULT" "Portable package"
-          required_result "$PACKAGE_REQUIRED" "$PACKAGE_NATIVE_RESULT" "Native package preparation"
+          required_result "$PACKAGE_NATIVE_REQUIRED" "$PACKAGE_NATIVE_RESULT" "Native package preparation"
           required_result "$CONTAINER_REQUIRED" "$CONTAINER_RESULT" "Container"
           required_result "$CONTAINER_ARM64_REQUIRED" "$CONTAINER_ARM64_RESULT" "Container CLI smoke (ARM64)"
           required_result "$SMOKE_TUI_REQUIRED" "$SMOKE_TUI_RESULT" "Herdr TUI smoke"
-          required_result "$SMOKE_CORE_REQUIRED" "$SMOKE_CORE_RESULT" "Herdr Core native smoke"
+          required_result "$NATIVE_INTEGRATION_REQUIRED" "$SMOKE_CORE_RESULT" "Herdr Core native integration smoke"
           required_result "$BOOTSTRAP_REQUIRED" "$WINDOWS_BOOTSTRAP_RESULT" "Windows bootstrap"
           required_result "$PEER_REQUIRED" "$PEER_RESULT" "Peer federation"
           required_result "$QUALITY_REQUIRED" "$QUALITY_RESULT" "Static quality"

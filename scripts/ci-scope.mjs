@@ -9,7 +9,10 @@ function classify(paths) {
   let tests = false;
   let packageCheck = false;
   let container = "none";
-  let runtimeSmoke = false;
+  let smokeTui = false;
+  let smokeCore = false;
+  let smokeCross = false;
+  let packageNative = false;
   let bootstrap = false;
   let peer = false;
 
@@ -24,8 +27,11 @@ function classify(paths) {
   const full = () => {
     tests = true;
     packageCheck = true;
+    packageNative = true;
     smoke();
-    runtimeSmoke = true;
+    smokeTui = true;
+    smokeCore = true;
+    smokeCross = true;
     peer = true;
   };
 
@@ -80,6 +86,19 @@ function classify(paths) {
 
     if (/^(?:extension|bin)\/.*\.test\.ts$/u.test(path)) {
       tests = true;
+      continue;
+    }
+
+    // Proven exclusive: see PR body inventory. The Rust observer is consumed
+    // only as the packaged Core helper; retain container/peer from full().
+    if (path.startsWith("extension/native/herdr-core-observer/")) {
+      tests = true;
+      packageCheck = true;
+      packageNative = true;
+      smoke();
+      smokeCore = true;
+      smokeCross = true;
+      peer = true;
       continue;
     }
 
@@ -165,8 +184,11 @@ function classify(paths) {
 
     if (path === "scripts/smoke.mjs" || path === "scripts/smoke-faux.mjs") {
       tests = true;
-      runtimeSmoke = true;
+      smokeTui = true;
+      smokeCore = true;
+      smokeCross = true;
       packageCheck = true;
+      packageNative = true;
       if (path === "scripts/smoke-faux.mjs") peer = true;
       continue;
     }
@@ -175,8 +197,11 @@ function classify(paths) {
 
     if (path === "scripts/build.mjs") {
       packageCheck = true;
+      packageNative = true;
       smoke();
-      runtimeSmoke = true;
+      smokeTui = true;
+      smokeCore = true;
+      smokeCross = true;
       peer = true;
       continue;
     }
@@ -189,6 +214,7 @@ function classify(paths) {
     ) {
       tests = true;
       packageCheck = true;
+      packageNative = true;
       continue;
     }
 
@@ -239,7 +265,10 @@ function classify(paths) {
     tests,
     package: packageCheck,
     container,
-    smoke: runtimeSmoke,
+    smoke_tui: smokeTui,
+    smoke_core: smokeCore,
+    smoke_cross: smokeCross,
+    package_native: packageNative,
     bootstrap,
     peer,
   };
@@ -394,6 +423,7 @@ function classifyCandidate(changes, metadata = "none") {
   if (metadata === "release") {
     scope.tests = true;
     scope.package = true;
+    scope.package_native = true;
     // The version is also an input to the container's installed seed.
     scope.container = "smoke";
     testScope = testScope === "none" ? "release" : "full";
@@ -473,7 +503,10 @@ if (process.argv[2] === "--self-test") {
     tests: false,
     package: true,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -483,7 +516,10 @@ if (process.argv[2] === "--self-test") {
     tests: false,
     package: false,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -493,7 +529,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -503,7 +542,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: false,
     peer: true,
   });
@@ -513,7 +555,10 @@ if (process.argv[2] === "--self-test") {
     tests: false,
     package: false,
     container: "smoke",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -524,7 +569,10 @@ if (process.argv[2] === "--self-test") {
       tests: false,
       package: false,
       container: "config",
-      smoke: false,
+      smoke_tui: false,
+      smoke_core: false,
+      smoke_cross: false,
+      package_native: false,
       bootstrap: false,
       peer: false,
     });
@@ -535,7 +583,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: true,
     bootstrap: false,
     peer: false,
   });
@@ -545,7 +596,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -555,7 +609,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: true,
     peer: true,
   });
@@ -576,7 +633,10 @@ if (process.argv[2] === "--self-test") {
       tests: false,
       package: false,
       container: "none",
-      smoke: false,
+      smoke_tui: false,
+      smoke_core: false,
+      smoke_cross: false,
+      package_native: false,
       bootstrap: false,
       peer: false,
       snapshot: true,
@@ -593,7 +653,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: true,
     peer: true,
   });
@@ -603,7 +666,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: true,
     peer: true,
   });
@@ -613,7 +679,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: true,
     peer: true,
   });
@@ -623,7 +692,10 @@ if (process.argv[2] === "--self-test") {
     tests: false,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: false,
     peer: true,
   });
@@ -633,7 +705,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "none",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: false,
     peer: false,
   });
@@ -643,7 +718,10 @@ if (process.argv[2] === "--self-test") {
     tests: false,
     package: false,
     container: "smoke",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: true,
   });
@@ -653,7 +731,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -663,7 +744,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: true,
     peer: false,
   });
@@ -673,7 +757,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "smoke",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -683,7 +770,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: true,
     peer: false,
   });
@@ -693,7 +783,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "config",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -703,7 +796,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: true,
     peer: false,
   });
@@ -713,7 +809,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: false,
     container: "none",
-    smoke: false,
+    smoke_tui: false,
+    smoke_core: false,
+    smoke_cross: false,
+    package_native: false,
     bootstrap: false,
     peer: false,
   });
@@ -724,7 +823,10 @@ if (process.argv[2] === "--self-test") {
       tests: false,
       package: false,
       container: "none",
-      smoke: false,
+      smoke_tui: false,
+      smoke_core: false,
+      smoke_cross: false,
+      package_native: false,
       bootstrap: false,
       peer: false,
       ...selected,
@@ -750,7 +852,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     peer: true,
   });
   assert.deepEqual(classify(["extension/core.test.ts", "package-lock.json"]), {
@@ -758,7 +863,10 @@ if (process.argv[2] === "--self-test") {
     tests: true,
     package: true,
     container: "smoke",
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     bootstrap: false,
     peer: true,
   });
@@ -794,12 +902,15 @@ if (process.argv[2] === "--self-test") {
     ".github/workflows/npm-prepare.yml",
     "scripts/package-observers.mjs",
   ])
-    expectOnly(path, { format: true, tests: true, package: true });
+    expectOnly(path, { format: true, tests: true, package: true, package_native: true });
   expectOnly("scripts/smoke-faux.mjs", {
     package: true,
     format: true,
     tests: true,
-    smoke: true,
+    smoke_tui: true,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
     peer: true,
   });
 
@@ -888,6 +999,44 @@ if (process.argv[2] === "--self-test") {
   delete after.manifest.scripts;
   after.lock.packages["node_modules/oxfmt"].hasInstallScript = true;
   assert.equal(toolingOnly(before, after), false);
+  // Impact-driven cases: actual native-observer path is the only proven
+  // exclusive classification; TS core/tui paths remain shared fallback.
+  const nativeObserver = "extension/native/herdr-core-observer/src/main.rs";
+  assert.deepEqual(classify([nativeObserver]), {
+    format: false,
+    tests: true,
+    package: true,
+    container: "smoke",
+    smoke_tui: false,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
+    bootstrap: false,
+    peer: true,
+  });
+  expectOnly("README.md", { format: true, package: true });
+  assert.deepEqual(classify(["README.md", nativeObserver]), {
+    format: true,
+    tests: true,
+    package: true,
+    container: "smoke",
+    smoke_tui: false,
+    smoke_core: true,
+    smoke_cross: true,
+    package_native: true,
+    bootstrap: false,
+    peer: true,
+  });
+  assert.deepEqual(
+    classify([nativeObserver, "extension/index.ts"]),
+    classify(["extension/index.ts"]),
+  );
+  const unknownScope = classify(["some-new-runtime-surface/file"]);
+  const sharedScope = classify(["extension/index.ts"]);
+  assert.equal(unknownScope.bootstrap, true);
+  assert.deepEqual({ ...unknownScope, bootstrap: false }, sharedScope);
+  assert.equal(classifyCandidate(manifests, "release").package_native, true);
+  assert.equal(classifyCandidate(manifests, "release").smoke_tui, false);
   process.exit(0);
 }
 
