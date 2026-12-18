@@ -2,7 +2,7 @@
 # Build into an existing distribution on the target host. Never invoked by the runtime.
 set -eu
 cd "$(dirname "$0")/.."
-test "$#" -le 1
+test "$#" -le 2
 dist=${1:-dist}
 test -f "$dist/index.js"
 case "$(uname -s)" in
@@ -20,10 +20,14 @@ case "$(uname -m)" in
 esac
 out="$dist/herdr-core-observer-$platform-$arch"
 test ! -d "$out"
-tmp=$(mktemp -d "$dist/.herdr-core-observer.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+if [ "$#" -eq 2 ]; then
+    target=$2
+else
+    target=$(mktemp -d "$dist/.herdr-core-observer.XXXXXXXX")
+    trap 'rm -rf "$target"' EXIT
+fi
 "${CARGO:-cargo}" build --release --offline --locked \
-    --manifest-path extension/native/herdr-core-observer/Cargo.toml --target-dir "$tmp"
-built="$tmp/release/herdr-core-observer"
-chmod 755 "$built"
-mv -f "$built" "$out"
+    --manifest-path extension/native/herdr-core-observer/Cargo.toml --target-dir "$target"
+built="$target/release/herdr-core-observer"
+cp "$built" "$out"
+chmod 755 "$out"
