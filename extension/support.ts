@@ -1363,14 +1363,9 @@ export function setAgentEnvironment(
 }
 
 function clearTestMailboxes(): void {
-  // A new test environment owns the shared WORKSPACE mailboxes: stop every
-  // consumer from the previous fixture synchronously so none can poll after
-  // the mailboxes below are removed and recreated. This path cannot await
-  // in-flight callbacks, so the startup consumer additionally refuses to
-  // commit its accept write after stop (see startMailboxConsumer); the
-  // other helper callbacks accept-write synchronously in the poll microtask,
-  // before any later macrotask can run this reset.
-  void stopMailboxConsumers();
+  // Environment lifetime is not fixture lifetime: consumers are stopped by
+  // their owning fixture/executor, never here, because tests legitimately
+  // retain executors across environment resets.
   for (const { path, state } of listAgentStates())
     if (state.workspaceId === WORKSPACE) realFs.rmSync(path, { recursive: true, force: true });
 }
@@ -2438,17 +2433,13 @@ export function afterTestCleanup(t: TestContext, ...steps: (() => unknown)[]): v
 
 const liveMailboxConsumers = new Map<string, Set<() => Promise<void> | undefined>>();
 
-// Stop every live mailbox consumer (optionally only those for the given
-// mailbox) and await any in-flight request processing. Fixture helpers
-// register here so an environment reset can deterministically retire
-// consumers whose stop handle a test never wired up, instead of relying on
-// a later poll observing the mailbox absence (unreliable when it is removed
-// and recreated between polls).
-export async function stopMailboxConsumers(mailbox?: string): Promise<void> {
-  const stops = mailbox
-    ? [...(liveMailboxConsumers.get(mailbox) ?? [])]
-    : [...liveMailboxConsumers.values()].flatMap((set) => [...set]);
-  await Promise.all(stops.map((stop) => stop()));
+// Ownership index only: a newly created startup fixture supersedes earlier
+// consumers on its mailbox. Environment resets never stop consumers here,
+// because tests legitimately retain executors across resets.
+function retireMailboxConsumers(mailbox: string): void {
+  // stop() deregisters itself; Set iteration tolerates deleting the
+  // current entry, and no stop callback registers a new consumer.
+  for (const stop of liveMailboxConsumers.get(mailbox) ?? []) stop();
 }
 
 export function consumeMailboxRequest(
@@ -2488,9 +2479,9 @@ export function consumeMailboxRequest(
   const stop = (): Promise<void> | undefined => {
     if (!stopped) {
       stopped = true;
-      // Single choke point: every stop route (owner handle, registry/env
-      // reset, absent-mailbox autostop) funnels through here, so onStop
-      // fires synchronously before any gated callback can resume.
+      // Single choke point: every stop route (owner handle, absent-mailbox
+      // autostop) funnels through here, so onStop fires synchronously
+      // before any gated callback can resume.
       onStop?.();
       clearInterval(timer);
       const registered = liveMailboxConsumers.get(mailbox);
@@ -2874,6 +2865,7 @@ export function startupExecutor(
     return JSON.stringify({ id: AGENT_ID, result: value });
   };
   const startMailboxConsumer = () => {
+    retireMailboxConsumers(mailbox);
     let consumerStopped = false;
     const stop = consumeMailboxRequest(
       mailbox,

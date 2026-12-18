@@ -3354,7 +3354,7 @@ test("cascade close keeps the parent when descendant mailbox cleanup is unresolv
   }
 });
 
-test("stopped startup consumer does not accept-write after gated callback resumes past reset", async (t) => {
+test("owner-stopped startup consumer does not accept-write after gated callback resumes past mailbox reuse", async (t) => {
   setLeadEnvironment();
   const label = "gated-consumer-agent";
   const entered = testGate();
@@ -3375,13 +3375,14 @@ test("stopped startup consumer does not accept-write after gated callback resume
   writeAgentState(startup.mailbox, managedState(label));
   const request = writeMetadataTask(startup.mailbox, "gated task");
   await observeLifecycleStage("gated startup callback", entered.promise);
-  // Stop solely via the synchronous env-reset registry route: no wrapper
-  // stop call occurs before the gate is released, so nothing but the
-  // registry stop can mark the consumer stopped. Recreate mailbox state
-  // as the next fixture would, then let the gated callback resume.
+  // The owner genuinely retires the consumer via its stop handle, then
+  // the mailbox is reset and recreated as a subsequent fixture would.
+  // Releasing the gate must not let the retired callback accept-write.
+  const stopped = startup.stopMailboxConsumer();
   setLeadEnvironment();
   writeAgentState(startup.mailbox, managedState(label));
   release.resolve();
+  await stopped;
   // The resumed callback's remaining stages are microtasks only; draining
   // to the next macrotask guarantees they have run (or been skipped).
   await new Promise<void>((resolve) => setImmediate(resolve));
