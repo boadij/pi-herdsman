@@ -634,11 +634,13 @@ try {
         needles.split("|").some((n) => evidence.includes(n)),
       )?.[0];
       if (category) failSetup(side, category, safeStatus(other));
-      const stderrText = r.stderr.toLowerCase();
+      const alias = `peer-${other}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const retryable =
         r.status === 255 &&
         r.stdout.length === 0 &&
-        (stderrText.includes("connection refused") || stderrText.includes("connection timed out"));
+        new RegExp(
+          `^ssh: connect to host ${alias} port 22: Connection (?:refused|timed out)\\r?\\n?$`,
+        ).test(r.stderr);
       if (!retryable) failSetup(side, "unexpected-ssh-error", safeStatus(other));
       running(other);
       pace();
