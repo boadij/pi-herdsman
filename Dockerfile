@@ -39,7 +39,7 @@ COPY README.md CHANGELOG.md LICENSE .gitignore ./
 COPY docs ./docs
 COPY skills ./skills
 
-RUN npm run build \
+RUN npm run build -- --portable \
  && npm run package:audit \
  && tarball="$(npm pack --ignore-scripts --silent)" \
  && mv "$tarball" /pi-herdsman-seed.tgz \
