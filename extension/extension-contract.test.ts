@@ -6110,7 +6110,7 @@ test("pending retirement survives branch switch in the exact assigned checkout",
   }
 });
 
-test("delegating agents receive their allowed roster and initialize their model catalog on demand", async () => {
+test("delegating agents receive their allowed roster and initialize their model catalog on demand", async (t) => {
   const mailbox = setAgentEnvironment("delegating-agent", ["generalist"]);
   const controllerState = {
     ...managedState("delegating-agent"),
@@ -6129,11 +6129,13 @@ test("delegating agents receive their allowed roster and initialize their model 
       },
     },
   ];
+  const controllerExec6136 = agentControllerExecutor(controllerState);
+  t.after(() => controllerExec6136.stopMailboxConsumer());
   const pi = fakePi({
     entries,
     activeTools: ["delegate_agent"],
     autoActivateRegisteredTools: true,
-    exec: agentControllerExecutor(controllerState),
+    exec: controllerExec6136,
   });
   registerExtension!(pi.pi as never);
   assert.deepEqual(
@@ -6802,7 +6804,7 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
   }
 });
 
-test("delegating agents do not receive Manager supervisor projections", async () => {
+test("delegating agents do not receive Manager supervisor projections", async (t) => {
   const mailbox = setAgentEnvironment("manager-projection-agent", ["scout"]);
   process.env.HERDR_SOCKET_PATH = join(tmpdir(), `managed-supervisor-state-${randomUUID()}.sock`);
   const runtime = supervisionRuntime();
@@ -6862,6 +6864,7 @@ test("delegating agents do not receive Manager supervisor projections", async ()
     piSessionFile: "/tmp/registered-agent.jsonl",
   };
   const baseExec = agentControllerExecutor(controllerState);
+  t.after(() => baseExec.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args) => {
       if (command === "herdr" && args[0] === "workspace" && args[1] === "get")
@@ -8530,6 +8533,7 @@ test("delegating managed agents refresh their status widget after controller cha
     },
   ];
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
     exec: (command, args, options) =>
@@ -8652,6 +8656,7 @@ test("presentation event bursts coalesce to one controller snapshot refresh", as
   ];
   let snapshotCalls = 0;
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
     exec: (command, args, options) => {
@@ -9054,6 +9059,7 @@ test("registered inspect agent exposes process and recent activity evidence", as
   t.after(() => resetAgentMailbox(mailbox));
   writeAgentState(mailbox, state);
   const baseExec = agentControllerExecutor(state);
+  t.after(() => baseExec.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args, options) => {
       if (command === "herdr" && args[0] === "agent" && args[1] === "get")

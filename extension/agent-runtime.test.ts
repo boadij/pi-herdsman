@@ -207,7 +207,7 @@ test("Pi tree navigation preserves a late inherited direct tool", async () => {
   }
 });
 
-test("batched health attention reaches one faux-provider request with startup fan-in", async () => {
+test("batched health attention reaches one faux-provider request with startup fan-in", async (t) => {
   setLeadEnvironment();
   const { includeFanInMessage, registerRecipientFanIn } = await import("./recipient-fan-in.ts");
   const states = ["provider-health-one", "provider-health-two"].map((label) => {
@@ -260,7 +260,9 @@ test("batched health attention reaches one faux-provider request with startup fa
     noPromptTemplates: true,
     extensionFactories: [
       (api) => {
-        health = fakePi({ exec: agentControllerExecutor(parent, states) });
+        const healthExec = agentControllerExecutor(parent, states);
+        t.after(() => healthExec.stopMailboxConsumer());
+        health = fakePi({ exec: healthExec });
         const sendToFakePi = health.pi.sendMessage.bind(health.pi);
         health.pi.sendMessage = (message, options) => {
           sendToFakePi(message, options);
@@ -3914,7 +3916,7 @@ test("idle parent steers through its current input turn while agent work is pend
   }
 });
 
-test("parent settlement waits for agent delivery and ignores result cleanup lag", async () => {
+test("parent settlement waits for agent delivery and ignores result cleanup lag", async (t) => {
   setAgentEnvironment("delegating-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const forwardedRequestId = randomUUID();
@@ -3991,9 +3993,16 @@ test("parent settlement waits for agent delivery and ignores result cleanup lag"
       },
     },
   ];
+  const controllerExec3998 = agentControllerExecutor(parent, [
+    childOne,
+    childTwo,
+    childThree,
+    foreignChild,
+  ]);
+  t.after(() => controllerExec3998.stopMailboxConsumer());
   const pi = fakePi({
     entries,
-    exec: agentControllerExecutor(parent, [childOne, childTwo, childThree, foreignChild]),
+    exec: controllerExec3998,
   });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext(entries);
@@ -4285,9 +4294,11 @@ test("owner delivery fails closed and retries selected evidence idempotently", a
     },
   ];
   let failNextResultSend = true;
+  const controllerExec4292 = agentControllerExecutor(parent, [child]);
+  t.after(() => controllerExec4292.stopMailboxConsumer());
   const pi = fakePi({
     entries,
-    exec: agentControllerExecutor(parent, [child]),
+    exec: controllerExec4292,
     sendMessage(message) {
       if ((message as any)?.customType !== "pi-herdsman-agent-result") return;
       if (failNextResultSend) {
@@ -4397,7 +4408,7 @@ test("owner delivery fails closed and retries selected evidence idempotently", a
   }
 });
 
-test("independent producer branches publish globally unique semantic refs", async () => {
+test("independent producer branches publish globally unique semantic refs", async (t) => {
   const label = `globalref-${randomUUID().slice(0, 8)}`;
   const reservationDirectory = join(herdsmanDataRoot(), "result-ref-reservations", label);
   const published: { ref: string; index: number }[] = [];
@@ -4422,9 +4433,11 @@ test("independent producer branches publish globally unique semantic refs", asyn
 
       // Each producer starts from a distinct, empty Pi branch.
       const entries: unknown[] = [];
+      const controllerExec4429 = agentControllerExecutor(parent, [child]);
+      t.after(() => controllerExec4429.stopMailboxConsumer());
       const pi = fakePi({
         entries,
-        exec: agentControllerExecutor(parent, [child]),
+        exec: controllerExec4429,
       });
       registerExtension!(pi.pi as never);
       const context = fakeContext(entries);
@@ -9049,7 +9062,7 @@ test("owner ask waits while busy or excluded by shutdown and delivers once after
   }
 });
 
-test("Pi native nested dispatch executes direct tools and actual staff handler denies Chief project mutation", async () => {
+test("Pi native nested dispatch executes direct tools and actual staff handler denies Chief project mutation", async (t) => {
   const { createLeadProjectRuntime } = await import("./lead/project.ts");
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "nested-list-lead-pane";
@@ -9057,8 +9070,10 @@ test("Pi native nested dispatch executes direct tools and actual staff handler d
   const nestedMailbox = agentMailboxPath(WORKSPACE, nestedOwnedState.agentLabel);
   resetAgentMailbox(nestedMailbox);
   writeAgentState(nestedMailbox, nestedOwnedState);
+  const controllerExec9063 = agentControllerExecutor(nestedOwnedState);
+  t.after(() => controllerExec9063.stopMailboxConsumer());
   const listController = fakePi({
-    exec: agentControllerExecutor(nestedOwnedState),
+    exec: controllerExec9063,
   });
   registerExtension!(listController.pi as never);
   const listAgentsTool = listController.tools.find((tool) => tool.name === "list_agents")!;
