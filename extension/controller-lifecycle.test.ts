@@ -1190,11 +1190,13 @@ test("parent delegates two same-definition children with exact ownership", async
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
     for (const task of ["first child", "second child"]) {
       const started: any = await driveGenerationResponses(
-        () =>
+        (signal) =>
           pi.tools
             .find((tool) => tool.name === "delegate_agent")!
-            .execute("start", { definition: "child", task }, undefined, undefined, context),
+            .execute("start", { definition: "child", task }, signal, undefined, context),
         capture,
+        undefined,
+        { expect: { kind: "task" } },
       );
       assert.equal(started.details.ok, true, JSON.stringify(started.details));
       assert.ok(typeof started.details.agent === "string");
@@ -3891,6 +3893,58 @@ test("startup stays passive across launch until an explicit response", async (t)
   assert.equal(readAgentState(startup.mailbox)?.lastAck?.requestId, task.requestId);
 });
 
+test("staged acknowledgement aborted during lock wait writes nothing after release", async (t) => {
+  const fixture = createStagedAssignmentFixture(t, "agent");
+  await observeLifecycleStage("initial status request", fixture.initialStatusReached);
+  await fixture.sessionStart;
+  const starting = registeredAgentTool(fixture.pi, "delegate").execute(
+    "id",
+    { definition: "agent", task: "ack lock wait task" },
+    fixture.signal,
+    undefined,
+    fixture.context,
+  );
+  fixture.trackOperation(starting);
+  void starting.catch(() => {});
+  await observeLifecycleStage("agent start", fixture.startReached);
+  fixture.releaseInitialStatus();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  fixture.releaseStart();
+  await observeLifecycleStage("pre-submit validation", fixture.preSubmitValidationReached);
+  fixture.releasePreSubmitValidation();
+  await observeLifecycleStage("request handoff", fixture.requestReached);
+  const releaseLock = claimProcessLock(assignmentLockPathForTest(fixture.mailbox));
+  const acknowledging = fixture.releaseAcknowledgement();
+  acknowledging.catch(() => {});
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  fixture.abortOperation();
+  releaseLock();
+  await acknowledging.catch(() => {});
+  assert.equal(readAgentState(fixture.mailbox)?.lastAck, undefined);
+  await fixture.shutdown();
+  assert.equal(readAgentState(fixture.mailbox), undefined);
+});
+
+test("staged cleanup retains a pre-disposal tracked rejection alongside shutdown failure", async (t) => {
+  const fixture = createStagedAssignmentFixture(t, "agent");
+  fixture.pi.events.get("session_shutdown")!.push(async () => {
+    throw new Error("async shutdown boom");
+  });
+  const operation = Promise.reject(new Error("operation boom"));
+  fixture.trackOperation(operation);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const error = await fixture.shutdown().then(
+    () => undefined,
+    (caught) => caught,
+  );
+  assert.ok(error instanceof AggregateError, String(error));
+  assert.deepEqual(error.errors.map((entry) => String((entry as Error).message)).sort(), [
+    "async shutdown boom",
+    "operation boom",
+  ]);
+  assert.equal(readAgentState(fixture.mailbox), undefined);
+});
+
 test("staged shutdown awaits async session shutdown handlers and preserves their failure", async (t) => {
   const fixture = createStagedAssignmentFixture(t, "agent");
   fixture.pi.events.get("session_shutdown")!.push(async () => {
@@ -4546,7 +4600,6 @@ for (const mismatch of [false, true]) {
       fixture.releaseInitialStatus();
       fixture.releaseStart();
       fixture.releasePreSubmitValidation();
-      fixture.releaseAcknowledgement();
       await fixture.sessionStart.catch(() => {});
       await fixture.shutdown();
     }

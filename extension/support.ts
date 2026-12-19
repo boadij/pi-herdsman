@@ -1882,7 +1882,7 @@ export async function driveGenerationResponses(
   operationFactory: (signal: AbortSignal) => Promise<any>,
   capture: PublicationCapture,
   transition: PublicationTransition = acceptPublicationTransition,
-  options: { expect?: PublicationExpectation; required?: boolean } = {},
+  options: { expect?: PublicationExpectation } = {},
 ): Promise<any> {
   return driveResponses(
     operationFactory,
@@ -1900,7 +1900,7 @@ export async function driveResponses(
   operationFactory: (signal: AbortSignal) => Promise<any>,
   capture: PublicationCapture,
   respond: (captured: CapturedPublication, signal: AbortSignal) => Promise<void>,
-  options: { expect?: PublicationExpectation; required?: boolean } = {},
+  options: { expect?: PublicationExpectation } = {},
 ): Promise<any> {
   const armed = capture.arm(options.expect ?? {});
   const controller = new AbortController();
@@ -1967,13 +1967,7 @@ export async function driveResponses(
   errors.push(...unexpected);
   const operationRejected =
     result?.details?.ok === false || (result as { ok?: unknown } | undefined)?.ok === false;
-  if (
-    options.required !== false &&
-    armed.matched === 0 &&
-    !failed &&
-    !operationRejected &&
-    respondError === undefined
-  )
+  if (armed.matched === 0 && !failed && !operationRejected && respondError === undefined)
     errors.push(new Error("Expected publication was not captured during the operation"));
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1)
@@ -2798,6 +2792,9 @@ export function createStagedAssignmentFixture(
   const acknowledgeController = new AbortController();
   const operationController = new AbortController();
   let operationPromise: Promise<unknown> | undefined;
+  let operationRejection: unknown;
+  let acknowledgeRejection: unknown;
+  let acknowledgeRejectedDuringDisposal = false;
   let fixtureClosed = false;
 
   const pi = fakePi({
@@ -2962,11 +2959,22 @@ export function createStagedAssignmentFixture(
         const settled = await Promise.allSettled(shutdownWork);
         for (const [index, result] of settled.entries()) {
           if (result.status !== "rejected") continue;
-          // Intended disposal cancellation of the tracked operation is
-          // not a cleanup fault; real operation failures are preserved
-          // when the fixture signal was not aborted by its owner.
-          const isOperation = shutdownWork[index] === operationPromise;
-          if (isOperation && operationController.signal.aborted) continue;
+          // Suppress only rejections attributable to the owner's own
+          // disposal cancellation. A tracked-operation rejection that
+          // was recorded before disposal aborted its signal is a real
+          // failure and is retained alongside distinct cleanup errors;
+          // an acknowledgement rejected because disposal aborted or
+          // retired it is self-generated and suppressed, while a
+          // genuine pre-disposal ack failure is retained.
+          if (shutdownWork[index] === operationPromise) {
+            if (operationRejection !== undefined) failures.push(operationRejection);
+            continue;
+          }
+          if (shutdownWork[index] === acknowledgePromise) {
+            if (!acknowledgeRejectedDuringDisposal)
+              failures.push(acknowledgeRejection ?? result.reason);
+            continue;
+          }
           failures.push(result.reason);
         }
         try {
@@ -3039,45 +3047,63 @@ export function createStagedAssignmentFixture(
         const captured = capture.take() ?? (await capture.next(acknowledgeController.signal));
         const generation = captured.generation;
         if (!generation) throw new Error("staged fixture publication has no bound generation");
-        await respondToPublished(captured, generation, (state, request) => {
-          const acceptedState = {
-            ...state,
-            ...(request.kind === "task"
-              ? { activeRequestId: request.requestId, completedRequestId: undefined }
-              : {}),
-            lastAck: {
-              requestId: request.requestId,
-              accepted: true,
-              acknowledgedAt: Date.now(),
-            },
-            updatedAt: Date.now(),
-          };
-          writeAgentState(startupMailbox, acceptedState);
-          acceptedRequestIdWritten = acceptedState.activeRequestId;
-          assert.ok(acceptedRequestIdWritten, "staged request must retain mailbox state");
-          if (!completeOnAcceptance)
-            writeAgentState(startupMailbox, {
-              ...acceptedState,
-              activeRequestId: undefined,
-              completedRequestId: undefined,
+        await respondToPublished(
+          captured,
+          generation,
+          (state, request) => {
+            const acceptedState = {
+              ...state,
+              ...(request.kind === "task"
+                ? { activeRequestId: request.requestId, completedRequestId: undefined }
+                : {}),
+              lastAck: {
+                requestId: request.requestId,
+                accepted: true,
+                acknowledgedAt: Date.now(),
+              },
               updatedAt: Date.now(),
-            });
-          if (completeOnAcceptance) {
-            writeResult(startupMailbox, {
-              version: 5,
-              runId: acceptedState.runId,
-              requestId: mismatchResultIdentity ? randomUUID() : request.requestId,
-              ownerSessionId: acceptedState.ownerSessionId,
-              workspaceId: acceptedState.workspaceId,
-              agentLabel: acceptedState.agentLabel,
-              paneId: acceptedState.paneId,
-              status: "completed",
-              text: "completed during the initial result check",
-              completedAt: Date.now(),
-            });
-          }
-        });
+            };
+            writeAgentState(startupMailbox, acceptedState);
+            acceptedRequestIdWritten = acceptedState.activeRequestId;
+            assert.ok(acceptedRequestIdWritten, "staged request must retain mailbox state");
+            if (!completeOnAcceptance)
+              writeAgentState(startupMailbox, {
+                ...acceptedState,
+                activeRequestId: undefined,
+                completedRequestId: undefined,
+                updatedAt: Date.now(),
+              });
+            if (completeOnAcceptance) {
+              writeResult(startupMailbox, {
+                version: 5,
+                runId: acceptedState.runId,
+                requestId: mismatchResultIdentity ? randomUUID() : request.requestId,
+                ownerSessionId: acceptedState.ownerSessionId,
+                workspaceId: acceptedState.workspaceId,
+                agentLabel: acceptedState.agentLabel,
+                paneId: acceptedState.paneId,
+                status: "completed",
+                text: "completed during the initial result check",
+                completedAt: Date.now(),
+              });
+            }
+          },
+          {
+            signal: AbortSignal.any([acknowledgeController.signal, operationController.signal]),
+          },
+        );
       })();
+      acknowledgePromise.then(undefined, (error) => {
+        acknowledgeRejection = error;
+        if (
+          fixtureClosed ||
+          acknowledgeController.signal.aborted ||
+          operationController.signal.aborted
+        )
+          acknowledgeRejectedDuringDisposal = true;
+      });
+      // Justified guard: callers may ignore releaseAcknowledgement();
+      // genuine failures are still joined and reported at shutdown.
       acknowledgePromise.catch(() => {});
       return acknowledgePromise;
     },
@@ -3115,7 +3141,23 @@ export function createStagedAssignmentFixture(
     },
     trackOperation(promise: Promise<unknown>): Promise<unknown> {
       operationPromise = promise;
-      promise.catch(() => {});
+      operationRejection = undefined;
+      promise.then(
+        () => {
+          // Operation settled: any still-pending acknowledgement loses
+          // its owner and is invalidated (ack wait / lock wait abort).
+          acknowledgeController.abort();
+        },
+        (error) => {
+          acknowledgeController.abort();
+          if (!operationController.signal.aborted) operationRejection = error;
+          else if (
+            error !== operationController.signal.reason &&
+            (error as { name?: string })?.name !== "AbortError"
+          )
+            operationRejection = error;
+        },
+      );
       return promise;
     },
     async shutdown() {

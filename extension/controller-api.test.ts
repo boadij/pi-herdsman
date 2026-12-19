@@ -11629,26 +11629,30 @@ test("accepted assignment survives post-ack lock contention and next submit clea
     await pi.events.get("session_start")![0](undefined, fakeContext());
     const context = fakeContext();
     const first: any = await driveResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "delegate").execute(
           "id",
           { definition: "agent", task: "accepted task" },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       capture,
-      async (cap) => {
+      async (cap, signal) => {
         submitted.push(cap.request);
         const generation = startup.generation();
         assert.ok(generation);
-        await respondToPublished(cap, generation, acceptPublicationTransition);
+        await respondToPublished(cap, generation, acceptPublicationTransition, {
+          signal,
+          kind: "task",
+        });
         acceptedCount++;
         if (acceptedCount === 1)
           heldRelease = claimProcessLock(assignmentLockPath(startup.mailbox), {
             name: "accepted-acknowledgment contention test",
           });
       },
+      { expect: { kind: "task", mailbox: startup.mailbox } },
     );
     const requestId = submitted[0]?.requestId;
     assert.equal(first.details.ok, true, JSON.stringify(first.details));
@@ -11669,22 +11673,26 @@ test("accepted assignment survives post-ack lock contention and next submit clea
     heldRelease?.();
     heldRelease = undefined;
     const steer: any = await driveResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "steer").execute(
           "id",
           { agent: label, message: "next submission" },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       capture,
-      async (cap) => {
+      async (cap, signal) => {
         submitted.push(cap.request);
         const generation = startup.generation();
         assert.ok(generation);
-        await respondToPublished(cap, generation, acceptPublicationTransition);
+        await respondToPublished(cap, generation, acceptPublicationTransition, {
+          signal,
+          kind: "steer",
+        });
         acceptedCount++;
       },
+      { expect: { kind: "steer", mailbox: startup.mailbox } },
     );
     assert.equal(steer.details.ok, true, JSON.stringify(steer.details));
     assert.equal(submitted.length, 2);
