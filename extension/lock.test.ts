@@ -1,5 +1,5 @@
 import { deepEqual, equal, throws } from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -15,7 +16,7 @@ import {
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   acquireCoordinatorAdmission,
@@ -29,6 +30,7 @@ import {
   readOptionalProcessLockStatus,
   readProcessLockStatus,
 } from "./lock.ts";
+import { herdsmanTempRoot } from "./storage.ts";
 
 const metadataNames = [".DS_Store", "desktop.ini", "Thumbs.db", ".directory"];
 
@@ -127,9 +129,11 @@ test("Coordinator admission is profile/socket scoped, bounded, and verifies its 
   const lease = acquireCoordinatorAdmission(profile, socket);
   try {
     equal(coordinatorAdmissionClaimIsCurrent(lease.claim, profile, socket), true);
+    const legacyScope = JSON.stringify([realpathSync.native(profile), resolve(socket)]);
+    const legacyHash = createHash("sha256").update(legacyScope).digest("hex");
     equal(
       coordinatorAdmissionLockPath(profile, socket),
-      coordinatorAdmissionLockPath(profile, socket),
+      join(herdsmanTempRoot(), "locks", `coordinator-admission-${legacyHash}`),
     );
     equal(
       coordinatorAdmissionLockPath(profile, socket) ===
@@ -162,6 +166,61 @@ test("Coordinator admission is profile/socket scoped, bounded, and verifies its 
     equal(coordinatorAdmissionClaimIsCurrent(lease.claim, profile, socket), true);
   } finally {
     lease.release();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Coordinator admission namespaces verified Core identities independently of Herdr", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-herdsman-core-admission-"));
+  const profile = join(root, "profile");
+  mkdirSync(profile);
+  const coreA = {
+    backend: "core" as const,
+    endpoint: "/private/core.sock",
+    serverId: "a".repeat(32),
+  };
+  const coreB = { ...coreA, serverId: "b".repeat(32) };
+  const endpointB = { ...coreA, endpoint: "/private/other.sock" };
+  const herdrSocket = process.env.HERDR_SOCKET_PATH;
+  delete process.env.HERDR_SOCKET_PATH;
+  try {
+    const pathA = coordinatorAdmissionLockPath(profile, coreA);
+    equal(pathA === coordinatorAdmissionLockPath(profile, coreA.endpoint), false);
+    throws(() => coordinatorAdmissionLockPath(profile), /HERDR_SOCKET_PATH is required/);
+    equal(pathA === coordinatorAdmissionLockPath(profile, coreB), false);
+    equal(pathA === coordinatorAdmissionLockPath(profile, endpointB), false);
+    const lease = acquireCoordinatorAdmission(profile, coreA);
+    try {
+      equal(coordinatorAdmissionClaimIsCurrent(lease.claim, profile, coreA), true);
+      throws(
+        () => coordinatorAdmissionClaimIsCurrent(lease.claim, profile),
+        /HERDR_SOCKET_PATH is required/,
+      );
+      throws(() => acquireCoordinatorAdmission(profile, coreA), /Coordinator admission is busy/);
+    } finally {
+      lease.release();
+    }
+    throws(
+      () =>
+        coordinatorAdmissionLockPath(profile, {
+          backend: "core",
+          endpoint: "relative",
+          serverId: "a".repeat(32),
+        }),
+      /verified terminal runtime identity/,
+    );
+    throws(
+      () =>
+        coordinatorAdmissionLockPath(profile, {
+          backend: "core",
+          endpoint: coreA.endpoint,
+          serverId: "invalid",
+        }),
+      /verified terminal runtime identity/,
+    );
+  } finally {
+    if (herdrSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = herdrSocket;
     rmSync(root, { recursive: true, force: true });
   }
 });

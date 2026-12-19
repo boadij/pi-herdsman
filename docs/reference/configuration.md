@@ -333,8 +333,8 @@ affect discovery, delivery, and pending messages.
 ### Manager Git management
 
 In Manager settings, **Manage Git branches and remotes** controls whether a
-verified Manager may use [`git_manage`](staff.md#git_manage). It defaults to
-off (`false`). Switch and fetch only (`true`) permits switching to existing
+verified legacy Herdr Manager may use [`git_manage`](staff.md#git_manage).
+It defaults to off (`false`). Switch and fetch only (`true`) permits switching to existing
 local branches and refreshing configured remote-tracking refs. Full local
 Git management (`"full"`) also allows branch creation and fast-forward
 merges from the current branch's remote-tracking counterpart. A user-owned
@@ -350,8 +350,9 @@ require this permission.
 ### Manager Git push
 
 **Push Git branches** in Manager settings is an independent, default-off
-repository grant. It authorizes non-force publication of the exact committed
-tip of the current primary branch to a configured remote. Approval is stored in
+repository grant for legacy Herdr Managers. It authorizes non-force publication
+of the exact committed tip of the current primary branch to a configured remote.
+Approval is stored in
 the user-owned `managerGitPushPreapprovedRepos` list, never in project settings.
 Enabling it requires interactive confirmation for the verified repository;
 there is no global push grant. Full local Git management and assignment

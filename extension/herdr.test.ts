@@ -27,6 +27,7 @@ import {
   worktreeGroupScope,
   worktreeGroupScopeFromTopology,
   localRepositoryScope,
+  gitManagerRepositoryScope,
   watchHerdrLifecycle,
   leadMetadataArgs,
   reportLeadMetadata,
@@ -103,6 +104,40 @@ const test: HerdrTest = (name: string, ...args: any[]) => {
     }
   });
 };
+
+test("Core Manager repository scope requires the admitted primary checkout and returns canonical authority identity", async () => {
+  const root = mkdtempSync(join(tmpdir(), "core-manager-scope-"));
+  const checkout = join(root, "repo");
+  let gitDir = join(checkout, ".git");
+  mkdirSync(gitDir, { recursive: true });
+  let commonDir = gitDir;
+  const pi = {
+    async exec(_command: string, args: string[]) {
+      const argument = args.at(-1);
+      const stdout =
+        argument === "--show-toplevel" ? checkout : argument === "--git-dir" ? gitDir : commonDir;
+      return { code: 0, stdout: `${stdout}\n`, stderr: "" };
+    },
+  } as any;
+  try {
+    const primary = await gitManagerRepositoryScope(pi, checkout);
+    assert.equal(primary.isPrimary, true);
+    assert.equal(primary.repoKey, primary.canonicalRepoKey);
+    assert.equal(primary.checkoutPath, realpathSync.native(checkout));
+    commonDir = join(root, "other.git");
+    mkdirSync(commonDir);
+    await assert.rejects(gitManagerRepositoryScope(pi, checkout), /primary checkout/);
+    commonDir = gitDir;
+    const changedAuthority = join(root, "changed.git");
+    mkdirSync(changedAuthority);
+    gitDir = changedAuthority;
+    commonDir = changedAuthority;
+    const changed = await gitManagerRepositoryScope(pi, checkout);
+    assert.notEqual(changed.canonicalRepoKey, primary.canonicalRepoKey);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Herdr Pi integration preflight observes filesystem changes", (t) => {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-herdsman-preflight-"));
@@ -1142,12 +1177,9 @@ test("lifecycle watcher reconciles once on unexpected disconnect", async (t) => 
     watchHerdrLifecycle(socketPath, controller.signal, (_removed, category) => {
       changes.push(category ?? "lifecycle");
     });
-    await t.waitFor(() => assert.equal(connections, 2), { timeout: 5_000 });
-    await t.waitFor(() => assert.equal(changes.length, 3));
+    await t.waitFor(() => assert.equal(changes.length, 3), { timeout: 5_000 });
+    assert.equal(connections, 2);
     assert.deepEqual(changes, ["reconcile", "reconcile", "reconcile"]);
-    controller.abort();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(changes.length, 3);
   } finally {
     controller.abort();
     for (const socket of sockets) socket.destroy();

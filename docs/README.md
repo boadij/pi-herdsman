@@ -7,6 +7,8 @@ references give exact contracts when you need more control.
 
 ## Get working
 
+- [Use experimental Herdr Core](guides/herdr-core.md): native execution and current limitations
+
 - [Install and delegate your first task](getting-started.md)
 - [Work with Agents](guides/working-with-agents.md): background work, parallel delegation and results
 - [Coordinate independent branches](guides/project-orchestration.md): assignments, review and integration

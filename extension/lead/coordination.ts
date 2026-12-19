@@ -1,5 +1,10 @@
 import { readPeerPolicy } from "../config.ts";
-import { listManagerDescriptors, readSessionKind, sameManagerDescriptor } from "../supervision.ts";
+import {
+  isHerdrManagerDescriptor,
+  listManagerDescriptors,
+  readSessionKind,
+  sameManagerDescriptor,
+} from "../supervision.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   captureSenderEnvironment,
@@ -48,6 +53,7 @@ import {
 } from "../recipient-fan-in.ts";
 
 import { prepareMessageInput } from "../core.ts";
+import { isFreshTerminalScope } from "../mailbox.ts";
 import { persistPeerAttachment, persistPeerResultArtifact, isResultBinding } from "../storage.ts";
 import { canonicalRefsForSemanticResult, type VerifiedRootOwner } from "../agent-controller.ts";
 import {
@@ -189,7 +195,7 @@ export function readRootOwners(
   },
 ): VerifiedRootOwner[] {
   const panes = inventory.panes;
-  if (!Array.isArray(panes)) return [];
+  if (isFreshTerminalScope(workspaceId) || !Array.isArray(panes)) return [];
   const rootOwners: VerifiedRootOwner[] = [];
   let runtime: ReturnType<typeof import("../supervision.ts").supervisionRuntime>;
   try {
@@ -207,7 +213,7 @@ export function readRootOwners(
   }
   try {
     const candidates = listManagerDescriptors(runtime).filter(
-      (candidate) => candidate.workspaceId === workspaceId,
+      (candidate) => isHerdrManagerDescriptor(candidate) && candidate.workspaceId === workspaceId,
     );
     if (candidates.length === 1) {
       const candidate = candidates[0]!;
@@ -217,7 +223,12 @@ export function readRootOwners(
   } catch {
     /* Unavailable authority remains unknown. */
   }
-  const ownerSessionIds = new Set(mailboxes.map(({ state }) => state.ownerSessionId));
+  if (manager && "nativeIdentity" in manager) manager = undefined;
+  const ownerSessionIds = new Set(
+    mailboxes.flatMap(({ state }) =>
+      state.workspaceId === workspaceId ? [state.ownerSessionId] : [],
+    ),
+  );
   for (const ownerSessionId of ownerSessionIds) {
     const ownerAgents = inventory.agents.filter((agent: HerdrRecord) => {
       try {
@@ -243,8 +254,8 @@ export function readRootOwners(
       continue;
     const matchesPhysicalOwner = (descriptor: {
       piSessionId: string;
-      paneId: string;
-      workspaceId: string;
+      paneId?: string;
+      workspaceId?: string;
       tabId?: string;
     }) =>
       descriptor.piSessionId === ownerSessionId &&

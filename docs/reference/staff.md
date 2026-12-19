@@ -2,14 +2,14 @@
 
 [Documentation index](../README.md) · [Coordination](../concepts/coordination.md)
 
-Staff tools are available to active Chief and Manager sessions. Both roles can
+Staff tools are available to active Chief and Manager sessions. Under Herdr TUI, both roles can
 use `list_staff`, `inspect_staff`, and `message_staff`; `read_staff_transcript`
 requires valid saved conversation history. An initialized Coordinator can be
 listed, inspected, and messaged by its supervisor before its first prompt.
 The status widget uses the same live roster. Disabling peer communication
 does not affect staff discovery or hierarchical messaging. Manager and Chief
 have the same direct-report observation and communication capabilities.
-Manager additionally has
+Herdr TUI Manager additionally has
 the branch-based project operations `delegate_work`, `resume_work`,
 `stop_lead`, `remove_worktree`, and `integrate_branch`, plus the repository Git
 tools `git_inspect` and `git_manage`. Chief instead has
@@ -33,6 +33,9 @@ reports from the new session before acting. Do the same when identity or
 eligibility is uncertain. Presentation labels are not targets.
 
 **On this page:** [Chief tools](chief.md) · [Reports and targeting](#direct-report-projection) · [List](#list_staff) · [Inspect](#inspect_staff) · [Transcript](#read_staff_transcript) · [Message](#message_staff) · [Delegate](#delegate_work) · [Resume](#resume_work) · [Stop](#stop_lead) · [Remove](#remove_worktree) · [Inspect Git](#git_inspect) · [Manage Git](#git_manage) · [Integrate](#integrate_branch) · [Assignment reports](#assignment-reports) · [Retirement](#assignment-retirement)
+
+For experimental [Herdr Core](../guides/herdr-core.md), Manager project tools are
+limited to `list_staff` and fresh `delegate_work`.
 
 ## Direct-report projection
 
@@ -363,7 +366,7 @@ deletes the Git branch or Pi conversation.
 
 ## `git_inspect`
 
-Manager only. Read bounded Git evidence from the verified primary checkout.
+Herdr TUI Manager only. Read bounded Git evidence from the verified primary checkout.
 
 | Action    | Arguments                                                                       | Evidence                                                                                                                                                             |
 | --------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -377,7 +380,7 @@ does not fetch or authorize a later mutation.
 
 ## `git_manage`
 
-Manager only. `switch` and `fetch` require the default-off, user-owned
+Herdr TUI Manager only. `switch` and `fetch` require the default-off, user-owned
 [Manager Git management permission](configuration.md#manager-git-management).
 `branch` and `merge` require its full local management level; `push` requires
 [separate repository publication permission](configuration.md#manager-git-push).

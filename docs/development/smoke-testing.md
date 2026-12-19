@@ -15,7 +15,7 @@ the real operations. Use a live model for model behavior, instruction
 adherence, provider behavior or gaps not covered by simulation.
 
 ```sh
-npm run smoke -- core --simulated
+npm run smoke -- herdr-tui --simulated
 npm run smoke -- continuation --simulated
 npm run smoke -- chief-tree --simulated
 npm run smoke -- chief-manager --simulated
@@ -24,7 +24,7 @@ npm run smoke -- manager-recovery
 
 | Scenario                             | Meaningful evidence                                                                                                               |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `core`                               | Nested delegation, candidate extension propagation and result delivery.                                                           |
+| `herdr-tui`                          | Nested delegation, candidate extension propagation and result delivery.                                                           |
 | `continuation`                       | Exact persisted Pi-session continuation across Agent generations.                                                                 |
 | `chief-tree`                         | Chief activation and native session-tree restoration of Lead tools.                                                               |
 | `chief-manager --simulated`          | Chief workspace/project preparation, Coordinator startup, exact Manager recovery, hierarchy shutdown and preserved work.          |
@@ -40,7 +40,7 @@ npm run smoke -- manager-recovery
 | `role-switching --simulated`         | Native role transitions, separate from interactive menu rendering.                                                                |
 | `active-stop --simulated`            | Exact owned Agent stop and continuation evidence.                                                                                 |
 
-The default `npm run smoke` uses the real configured model for `core`; it is
+The default `npm run smoke` uses the real configured model for `herdr-tui`; it is
 not an automatic part of `npm run validate`. Configure live inference once:
 
 ```sh
@@ -64,6 +64,22 @@ controller: Herdr does not expose a supported host-aware signal operation.
 The handoff scenario is role reentry, not complete session replacement.
 A successful simulated run is not evidence that a real model follows the
 same strategy.
+
+## Native Herdr Core acceptance
+
+[`herdr-core --simulated`](../../scripts/herdr-core-smoke.md) runs ordinary Pi in a
+private native Core server with pinned installations on macOS or Linux. The companion
+`herdr-core-supervision --simulated` scenario checks interactive Manager activation,
+exact live authority, and normal release in a fresh repository. It also checks
+Chief and Chief-started Manager skill loading and exact Agent settlement, and
+refuses project evidence outside the Manager's direct Agent evidence scope.
+Ambiguous runs retain the private lane without further authority queries or
+terminal input.
+
+The ordinary Herdr Core scenario covers basic, repeated, overlapping and nested
+delegation without App or the normal Pi profile. Real-model mode refuses before
+launch until the harness can use credentials without risking writes to the normal
+profile.
 
 ## Peer federation acceptance
 

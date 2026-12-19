@@ -56,6 +56,7 @@ const {
   readManagerDescriptor,
   readManagerDescriptorStatus,
   listManagerDescriptors,
+  hasAccountManagerSession,
   sameChiefDescriptor,
   sameManagerDescriptor,
   writeProjectAssignment,
@@ -142,6 +143,63 @@ import type {
 const socket = () => join(mkdtempSync(join(tmpdir(), "supervision-test-")), "sock");
 const id = () => randomUUID();
 const BUILD = { version: "0.18.0", sha256: "a".repeat(64) } as const;
+
+test("Core supervision requires exact native identity; legacy still requires and hashes its Herdr socket", () => {
+  const previous = process.env.HERDR_SOCKET_PATH;
+  delete process.env.HERDR_SOCKET_PATH;
+  try {
+    const coreIdentity = {
+      backend: "core" as const,
+      endpoint: "/verified/core/socket",
+      serverId: "a".repeat(32),
+    };
+    assert.doesNotThrow(() => supervisionRuntime(coreIdentity));
+    assert.throws(() => supervisionRuntime(), /HERDR_SOCKET_PATH is required/);
+    assert.throws(() =>
+      supervisionRuntime({ backend: "core", endpoint: "", serverId: "a".repeat(32) }),
+    );
+    assert.throws(() =>
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "unverified",
+      }),
+    );
+    assert.throws(() =>
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "a".repeat(32),
+        extra: true,
+      } as any),
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous;
+  }
+  const socket = "/verified/herdr/socket";
+  process.env.HERDR_SOCKET_PATH = socket;
+  try {
+    const legacy = supervisionRuntime();
+    assert.equal(legacy.root, supervisionRuntime(socket).root);
+    assert.equal(legacy.root, supervisionRuntime({ backend: "herdr", socket }).root);
+    assert.notEqual(
+      legacy.root,
+      supervisionRuntime({ backend: "herdr", socket: `${socket}-other` }).root,
+    );
+    assert.notEqual(
+      supervisionRuntime({
+        backend: "core",
+        endpoint: "/verified/core/socket",
+        serverId: "a".repeat(32),
+      }).root,
+      legacy.root,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous;
+  }
+});
 
 test("sender environment validation and annotation reject malformed metadata and escape controls", () => {
   const environment = {
@@ -1491,6 +1549,52 @@ test("lead coordination state is strict, private, bounded, and atomic", () => {
   assert.throws(() => readLeadCoordinationState(runtime, "lead"), /Unable to read/);
 });
 
+test("Core Manager readiness binds native proof to the configured session", () => {
+  const runtime = supervisionRuntime(socket());
+  const sessionId = id();
+  const value = {
+    ...state(sessionId),
+    role: "manager" as const,
+    startupAttestation: {
+      kind: "model_restore" as const,
+      assignmentId: sessionId,
+      generation: "",
+      result: "verified" as const,
+      launchId: id(),
+      launchConfiguration: "a".repeat(64),
+      coreExecution: {
+        server: {
+          endpoint: socket(),
+          id: "a".repeat(32),
+          socket: "file",
+          pid: 1,
+          birth: "birth",
+          peer: "peer",
+        },
+        process: { address: "t1", birth: "birth", created: 1, cwd: tmpdir(), pid: 2 },
+        session: { id: sessionId, path: join(tmpdir(), "session.jsonl") },
+      },
+    },
+  };
+  value.startupAttestation.generation = value.instanceId;
+  writeLeadCoordinationState(runtime, value);
+  assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  const { coreExecution } = value.startupAttestation;
+  for (const invalid of [
+    { ...value.startupAttestation, launchConfiguration: undefined },
+    {
+      ...value.startupAttestation,
+      coreExecution: { ...coreExecution, session: { ...coreExecution.session, id: id() } },
+    },
+  ]) {
+    assert.throws(
+      () => writeLeadCoordinationState(runtime, { ...value, startupAttestation: invalid }),
+      /Invalid lead coordination state/,
+    );
+    assert.deepEqual(readLeadCoordinationState(runtime, sessionId), value);
+  }
+});
+
 test("Coordinator startup authorization is one-shot and exact; readiness matches only the claimed launch", (t) => {
   const originalSocket = process.env.HERDR_SOCKET_PATH;
   const socketPath = socket();
@@ -2403,61 +2507,8 @@ test("stale lead invalidation preserves a replacement generation", () => {
   assert.deepEqual(readLeadCoordinationState(runtime, "lead"), generationB);
 });
 
-test("validated agent evidence aggregates descendants without identity matching", () => {
-  const lead = {
-    sessionId: "lead",
-    sessionKind: "id" as const,
-    workspaceId: "w",
-    paneId: "p",
-    tabId: "t",
-  };
-  const snapshot = projectSupervision({
-    agents: [lead],
-    coordinationStates: [state("lead")],
-    managedAgents: [
-      {
-        piSessionId: "a",
-        ownerSessionId: "lead",
-        workspaceId: "w",
-        paneId: "a",
-        runtimeState: "working",
-      },
-      {
-        piSessionId: "b",
-        ownerSessionId: "a",
-        workspaceId: "w",
-        paneId: "b",
-        runtimeState: "settling",
-      },
-      {
-        piSessionId: "c",
-        ownerSessionId: "b",
-        workspaceId: "w",
-        paneId: "c",
-        runtimeState: "blocked",
-      },
-    ],
-  });
-  assert.deepEqual(snapshot.leads[0].agentCounts, {
-    active: 2,
-    blocked: 1,
-    total: 3,
-  });
-  const serialized = serializeSupervision(snapshot).leads[0];
-  assert.deepEqual(serialized.agent_counts, {
-    active: 2,
-    blocked: 1,
-    total: 3,
-  });
-  assert.deepEqual(serialized.agents, [
-    { id: "a", label: "a", state: "working" },
-    { id: "b", label: "b", state: "settling" },
-    { id: "c", label: "c", state: "blocked" },
-  ]);
-});
-
-test("supervision preserves lifecycle evidence and counts only active states", () => {
-  for (const runtimeState of [
+test("supervision serializes nested lifecycle evidence and counts only active states", () => {
+  const states = [
     "idle",
     "working",
     "blocked",
@@ -2466,38 +2517,34 @@ test("supervision preserves lifecycle evidence and counts only active states", (
     "done",
     "unknown",
     "lost",
-  ] as const) {
-    const snapshot = projectSupervision({
-      agents: [
-        {
-          sessionId: "lead",
-          sessionKind: "id",
-          workspaceId: "w",
-          paneId: "p",
-          tabId: "t",
-          runtimeState,
-        },
-      ],
-      coordinationStates: [state("lead")],
-      managedAgents: [
-        {
-          piSessionId: "child",
-          ownerSessionId: "lead",
-          workspaceId: "w",
-          paneId: "child",
-          runtimeState,
-        },
-      ],
-    });
-    const serialized = serializeSupervision(snapshot).leads[0];
-    assert.equal(serialized.runtime_state, runtimeState);
-    assert.equal(serialized.agents[0].state, runtimeState);
-    assert.deepEqual(serialized.agent_counts, {
-      active: Number(["working", "settling", "starting"].includes(runtimeState)),
-      blocked: Number(runtimeState === "blocked"),
-      total: 1,
-    });
-  }
+  ] as const;
+  const snapshot = projectSupervision({
+    agents: [
+      {
+        sessionId: "lead",
+        sessionKind: "id",
+        workspaceId: "w",
+        paneId: "p",
+        tabId: "t",
+        runtimeState: "idle",
+      },
+    ],
+    coordinationStates: [state("lead")],
+    managedAgents: states.map((runtimeState, i) => ({
+      piSessionId: String(i),
+      ownerSessionId: i === 0 ? "lead" : String(i - 1),
+      workspaceId: "w",
+      paneId: String(i),
+      runtimeState,
+    })),
+  });
+  const serialized = serializeSupervision(snapshot).leads[0];
+  assert.equal(serialized.runtime_state, "idle");
+  assert.deepEqual(serialized.agent_counts, { active: 3, blocked: 1, total: 8 });
+  assert.deepEqual(
+    serialized.agents,
+    states.map((state, i) => ({ id: String(i), label: String(i), state })),
+  );
 });
 
 test("supervision excludes descendants of ambiguous agent owners", () => {
@@ -3380,6 +3427,8 @@ test("Manager authority and startup serialize across local sockets; discovery st
   assert.equal(managerDescriptorPath(canonicalRepoKey), path);
   const startup = claimManagerStartupLock(canonicalRepoKey);
   const lease = claimManagerLease(identity, local);
+  assert.deepEqual(readManagerDescriptor(local, canonicalRepoKey), lease.descriptor);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(path, "utf8")), "nativeIdentity"), false);
   const otherStartup = claimManagerStartupLock(otherRepoKey);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherRepoKey }, foreign);
   const recovery = {
@@ -3411,6 +3460,103 @@ test("Manager authority and startup serialize across local sockets; discovery st
     startup.release();
   }
   assert.equal(readManagerDescriptorStatus(foreign, canonicalRepoKey), undefined);
+});
+
+test("Manager leases preserve legacy descriptors and validate Core native identity without Herdr fields", () => {
+  const runtime = supervisionRuntime(socket());
+  const canonicalRepoKey = join(tmpdir(), id());
+  const binding = {
+    server: {
+      endpoint: join(tmpdir(), "core.sock"),
+      id: "a".repeat(32),
+      socket: "1:2",
+      pid: 123,
+      birth: "server-birth",
+      peer: "123:456",
+    },
+    process: {
+      address: "t1",
+      created: 1,
+      pid: 456,
+      birth: "process-birth",
+      cwd: tmpdir(),
+    },
+    session: { id: id(), path: join(tmpdir(), "session.jsonl") },
+  };
+  const identity = {
+    build: BUILD,
+    piSessionId: binding.session.id,
+    piSessionFile: binding.session.path,
+    nativeIdentity: { backend: "core" as const, binding },
+    repoKey: canonicalRepoKey,
+    canonicalRepoKey,
+  };
+  assert.throws(
+    () =>
+      claimManagerLease(
+        {
+          ...identity,
+          nativeIdentity: {
+            backend: "core",
+            binding: { ...binding, process: { ...binding.process, pid: 0 } },
+          },
+        },
+        runtime,
+      ),
+    /Invalid Manager identity/,
+  );
+  assert.throws(
+    () => claimManagerLease({ ...identity, piSessionId: id() }, runtime),
+    /Invalid Manager identity/,
+  );
+  const argvBearingIdentity = {
+    ...identity,
+    nativeIdentity: {
+      ...identity.nativeIdentity,
+      binding: { ...binding, process: { ...binding.process, argv: ["pi"] } },
+    },
+  };
+  assert.throws(() => claimManagerLease(argvBearingIdentity, runtime), /Invalid Manager identity/);
+  const lease = claimManagerLease(identity, runtime);
+  try {
+    assert.deepEqual(lease.descriptor.nativeIdentity, { backend: "core", binding });
+    assert.equal("paneId" in lease.descriptor, false);
+    assert.equal("tabId" in lease.descriptor, false);
+    assert.equal("workspaceId" in lease.descriptor, false);
+    assert.deepEqual(readManagerDescriptor(runtime, canonicalRepoKey), lease.descriptor);
+    assert.ok(sameManagerDescriptor(lease.descriptor, { ...lease.descriptor }));
+    assert.equal(
+      sameManagerDescriptor(lease.descriptor, {
+        ...lease.descriptor,
+        nativeIdentity: {
+          ...lease.descriptor.nativeIdentity,
+          binding: { ...binding, process: { ...binding.process, pid: 999 } },
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(listManagerDescriptors(runtime), [lease.descriptor]);
+    const path = managerDescriptorPath(canonicalRepoKey);
+    const original = readFileSync(path, "utf8");
+    try {
+      const descriptor = JSON.parse(original);
+      assert.equal(Object.hasOwn(descriptor.nativeIdentity.binding.process, "argv"), false);
+      descriptor.nativeIdentity.binding.process.argv = ["pi", "synthetic private argument"];
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live, true);
+      assert.equal(hasAccountManagerSession(identity.piSessionId, identity.piSessionFile), true);
+      descriptor.nativeIdentity.binding.process.pid = 0;
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.throws(
+        () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
+        /Unable to verify Manager descriptor/,
+      );
+    } finally {
+      writeFileSync(path, original);
+    }
+  } finally {
+    lease.release();
+  }
 });
 
 test("Manager authority spans profiles and repository aliases, but discovery and recovery stay profile scoped", async (t) => {
@@ -3520,6 +3666,9 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   );
   assert.throws(() => readManagerDescriptorStatus(second, canonicalRepoKey), /another Pi profile/);
   assert.deepEqual(listManagerDescriptors(second, true), []);
+  assert.equal(hasAccountManagerSession(identity.piSessionId, "/not-the-same-path"), true);
+  assert.equal(hasAccountManagerSession(id(), identity.piSessionFile), true);
+  assert.equal(hasAccountManagerSession(id(), "/not-the-same-path"), false);
   const other = claimManagerLease({ ...identity, canonicalRepoKey: otherKey }, second);
   t.after(other.release);
   const otherStartup = claimManagerStartupLock(otherKey);
@@ -4024,7 +4173,11 @@ test("Manager leases are exclusive per physical repository and fail closed on st
       claimManagerLease({ ...identity, workspaceId: "third", piSessionId: id() }, runtime),
     );
     assert.deepEqual(
-      new Set(listManagerDescriptors(runtime).map((record) => record.workspaceId)),
+      new Set(
+        listManagerDescriptors(runtime)
+          .filter((record) => "workspaceId" in record)
+          .map((record) => record.workspaceId),
+      ),
       new Set(["root", "other"]),
     );
     assert.deepEqual(readManagerDescriptor(runtime, identity.canonicalRepoKey), first.descriptor);
@@ -4042,7 +4195,9 @@ test("Manager leases are exclusive per physical repository and fail closed on st
       /generation changed/,
     );
     assert.equal(
-      listManagerDescriptors(runtime).some((record) => record.workspaceId === "root"),
+      listManagerDescriptors(runtime).some(
+        (record) => "workspaceId" in record && record.workspaceId === "root",
+      ),
       false,
     );
     assert.throws(() => listManagerDescriptors(runtime, true), /generation changed/);
@@ -4114,14 +4269,25 @@ test("Manager descriptor status distinguishes live, incomplete, and absent autho
       );
     }
     unlinkSync(path);
-    assert.throws(
-      () => readManagerDescriptorStatus(runtime, canonicalRepoKey),
-      /Unable to verify Manager descriptor/,
-    );
+    assert.throws(() => readManagerDescriptorStatus(runtime, canonicalRepoKey), {
+      message: "Unable to verify Manager descriptor",
+      reason: "manager-descriptor-missing-live-lease",
+    });
   } finally {
     lease.release();
   }
   assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey), undefined);
+  try {
+    writeFileSync(managerDescriptorPath(canonicalRepoKey), JSON.stringify(lease.descriptor), {
+      mode: 0o600,
+    });
+    assert.throws(() => readManagerDescriptorStatus(runtime, canonicalRepoKey), {
+      message: "Unable to verify Manager descriptor",
+      reason: "manager-descriptor-present-lease-missing",
+    });
+  } finally {
+    unlinkSync(managerDescriptorPath(canonicalRepoKey));
+  }
 });
 
 test("project assignments are scoped by repository and branch, strict, and removable", () => {
@@ -4527,6 +4693,188 @@ test("global assignment authority finds cross-socket matches and serializes the 
     removeProjectAssignment(two, "repo-two", "racing");
   }
   assert.equal(globalProjectAssignmentSnapshot().get(assignmentId), undefined);
+});
+
+test("fresh assignment publication protects physical checkouts across runtimes", async (t) => {
+  for (const [first, second, incomplete] of [
+    ["core", "herdr", false],
+    ["herdr", "core", false],
+    ["core", "herdr", true],
+  ] as const) {
+    const name = incomplete ? "incomplete foreign inventory" : `${first} → ${second}`;
+    await t.test(name, async (t) => {
+      const directory = mkdtempSync(join(tmpdir(), "assignment-checkouts-"));
+      process.env.PI_CODING_AGENT_DIR = join(directory, "profile");
+      t.after(() => {
+        process.env.PI_CODING_AGENT_DIR = PI_AGENT_ROOT;
+        rmSync(directory, { recursive: true, force: true });
+      });
+      const endpoint = join(directory, "sock");
+      const runtimes = {
+        core: supervisionRuntime({ backend: "core", endpoint, serverId: "a".repeat(32) }),
+        herdr: supervisionRuntime({ backend: "herdr", socket: endpoint }),
+      };
+      assert.notEqual(runtimes.core.root, runtimes.herdr.root);
+      const git = (cwd: string, ...args: string[]) => {
+        const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      git(directory, "init", "--quiet");
+      git(
+        directory,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "initial",
+      );
+      const repoKey = realFs.realpathSync.native(join(directory, ".git"));
+      const assignment = (branch: string) => {
+        const checkoutPath = join(dirname(repoKey), branch);
+        git(directory, "worktree", "add", "--quiet", "-b", branch, checkoutPath);
+        return {
+          version: 2 as const,
+          id: id(),
+          repoKey,
+          canonicalRepoKey: repoKey,
+          branch,
+          checkoutPath,
+          text: "task",
+        };
+      };
+      const incumbent = assignment("original");
+      const unrelated = assignment("independent");
+      await writeProjectAssignmentAfter(runtimes[first], undefined, incumbent);
+      const removedRepo = join(dirname(repoKey), "removed-repo");
+      mkdirSync(removedRepo);
+      git(removedRepo, "init", "--quiet");
+      const historicalRepoKey = realFs.realpathSync.native(join(removedRepo, ".git"));
+      const historical = {
+        ...incumbent,
+        id: id(),
+        repoKey: historicalRepoKey,
+        canonicalRepoKey: historicalRepoKey,
+        checkoutPath: removedRepo,
+      };
+      await writeProjectAssignmentAfter(runtimes[first], undefined, historical);
+      const historicalPath = projectAssignmentPath(
+        runtimes[first],
+        historical.repoKey,
+        historical.branch,
+      );
+      const historicalBytes = readFileSync(historicalPath);
+      rmSync(removedRepo, { recursive: true });
+
+      await writeProjectAssignmentAfter(runtimes[second], undefined, unrelated);
+      assert.deepEqual(
+        readProjectAssignment(runtimes[second], repoKey, unrelated.branch),
+        unrelated,
+      );
+      await assert.rejects(
+        writeProjectAssignmentAfter(runtimes[first], undefined, { ...incumbent, id: id() }),
+        /resume it with resume_work/,
+      );
+
+      const incumbentPath = projectAssignmentPath(runtimes[first], repoKey, incumbent.branch);
+      const unrelatedPath = projectAssignmentPath(runtimes[second], repoKey, unrelated.branch);
+      const incumbentBytes = readFileSync(incumbentPath);
+      const unrelatedBytes = readFileSync(unrelatedPath);
+      if (incomplete) {
+        const unclaimed = assignment("unclaimed");
+        symlinkSync(
+          join(directory, "missing-target"),
+          removedRepo,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        // The dangling historical record belongs to another repository, so it
+        // is discriminated out by identity and never dereferenced here.
+        await writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed);
+        removeProjectAssignment(runtimes[second], repoKey, unclaimed.branch);
+        unlinkSync(removedRepo);
+        const broken = projectAssignmentPath(runtimes[first], repoKey, unclaimed.branch);
+        writeProjectAssignment(runtimes[first], { ...unclaimed, checkoutPath: undefined });
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed),
+          /Project assignment directory is unavailable/,
+        );
+        writeFileSync(broken, "{broken", "utf8");
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, unclaimed),
+          /Unable to read project assignment/,
+        );
+        assert.equal(readFileSync(broken, "utf8"), "{broken");
+        assert.equal(readProjectAssignment(runtimes[second], repoKey, unclaimed.branch), undefined);
+      } else {
+        const alias = join(dirname(repoKey), "alias");
+        symlinkSync(
+          incumbent.checkoutPath,
+          alias,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        git(incumbent.checkoutPath, "branch", "-m", "renamed");
+        const repoAlias = join(dirname(repoKey), "git-alias");
+        symlinkSync(repoKey, repoAlias, process.platform === "win32" ? "junction" : "dir");
+        const challenger = {
+          ...incumbent,
+          id: id(),
+          repoKey: repoAlias,
+          branch: "renamed",
+          checkoutPath: alias,
+        };
+        await assert.rejects(
+          writeProjectAssignmentAfter(runtimes[second], undefined, challenger),
+          /Checkout is already claimed by managed assignment original/,
+        );
+        assert.equal(
+          readProjectAssignment(runtimes[second], repoAlias, challenger.branch),
+          undefined,
+        );
+      }
+      assert.deepEqual(readFileSync(incumbentPath), incumbentBytes);
+      assert.deepEqual(readFileSync(unrelatedPath), unrelatedBytes);
+      assert.deepEqual(readFileSync(historicalPath), historicalBytes);
+    });
+  }
+});
+
+test("fresh publication ignores an unrelated record with a non-path repoKey", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "assignment-unrelated-record-"));
+  process.env.PI_CODING_AGENT_DIR = join(directory, "profile");
+  t.after(() => {
+    process.env.PI_CODING_AGENT_DIR = PI_AGENT_ROOT;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const runtime = supervisionRuntime({ backend: "herdr", socket: join(directory, "sock") });
+  const repoKey = join(directory, "repo", ".git");
+  const checkoutPath = join(directory, "checkout");
+  mkdirSync(repoKey, { recursive: true });
+  mkdirSync(checkoutPath);
+  // A legacy/test record from another repository whose repoKey is not a path.
+  // It must be discriminated out by identity, never dereferenced.
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: id(),
+    repoKey: "race",
+    branch: "race",
+    text: "task",
+  });
+  const candidate = {
+    version: 2 as const,
+    id: id(),
+    repoKey,
+    canonicalRepoKey: repoKey,
+    branch: "feature",
+    checkoutPath,
+    text: "task",
+  };
+  await writeProjectAssignmentAfter(runtime, undefined, candidate);
+  assert.deepEqual(readProjectAssignment(runtime, repoKey, "feature"), candidate);
 });
 
 test("final assignment publication serializes replacement and rejects prior invalidation", () => {
@@ -5675,15 +6023,24 @@ test("project retirement storage failure preserves pending messages", () => {
   assert.deepEqual(listProjectMessages(runtime, assignment.repoKey, assignment.branch), [pending]);
 });
 
-test("global authority wait handles release, cancellation, and timeout without running early", async () => {
+test("global authority wait handles release, cancellation, and timeout without running early", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const path = projectAssignmentAuthorityLockPath();
   let holder = acquireProcessLock(path, { name: "test authority holder" });
   let calls = 0;
   try {
-    const pending = withProjectAssignmentAuthorityWait(() => ++calls);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    let occupied = false;
+    const pending = withProjectAssignmentAuthorityWait(
+      () => ++calls,
+      undefined,
+      () => {
+        occupied = true;
+      },
+    );
+    assert.ok(occupied);
     assert.equal(calls, 0);
     holder.release();
+    t.mock.timers.tick(25);
     assert.equal(await pending, 1);
     assert.equal(calls, 1);
 
@@ -5695,43 +6052,30 @@ test("global authority wait handles release, cancellation, and timeout without r
     assert.equal(calls, 1);
 
     const started = Date.now();
-    await assert.rejects(
-      withProjectAssignmentAuthorityWait(() => ++calls),
-      /Project assignment authority is in progress/,
+    let retry!: () => void;
+    const retried = new Promise<void>((resolve) => {
+      retry = resolve;
+    });
+    let lastAttempt = 0;
+    const timeout = withProjectAssignmentAuthorityWait(
+      () => ++calls,
+      undefined,
+      () => {
+        lastAttempt = Date.now() - started;
+        if (lastAttempt > 0) retry();
+      },
     );
-    assert.ok(Date.now() - started >= 1_900);
+    t.mock.timers.tick(1_999);
+    await retried;
+    t.mock.timers.tick(1);
+    await assert.rejects(timeout, /Project assignment authority is in progress/);
+    assert.equal(lastAttempt, 2_000);
     assert.equal(calls, 1);
+    holder.release();
     holder.release();
   } finally {
     holder.release();
   }
-});
-
-test("assignment compare-and-write creates only when the target is absent", async () => {
-  const runtime = supervisionRuntime(socket());
-  const assignment = {
-    version: 2 as const,
-    id: id(),
-    repoKey: "create-only",
-    branch: "feature",
-    text: "task",
-  };
-  await writeProjectAssignmentAfter(runtime, undefined, assignment);
-  assert.deepEqual(
-    readProjectAssignment(runtime, assignment.repoKey, assignment.branch),
-    assignment,
-  );
-  await assert.rejects(
-    writeProjectAssignmentAfter(runtime, undefined, {
-      ...assignment,
-      id: id(),
-    }),
-    /resume it with resume_work/,
-  );
-  assert.deepEqual(
-    readProjectAssignment(runtime, assignment.repoKey, assignment.branch),
-    assignment,
-  );
 });
 
 test("pending retirements preserve exact generations and reject conflicting storage", () => {

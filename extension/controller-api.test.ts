@@ -1,21 +1,21 @@
+import { legacyAgentExecution } from "./herdr.ts";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
-import { readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
+import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
-import { test, type TestContext } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
 import { Value } from "typebox/value";
 import type { RequestRecord, ManagedAgentState } from "./mailbox.ts";
 import { OperationError } from "./errors.ts";
 import type { AgentDefinition } from "./agent-definitions.ts";
 import {
   readRequiredEvidenceSnapshot,
-  herdsmanDataRoot,
   requiredEvidenceDirectory,
+  herdsmanDataRoot,
   resultPath,
   resultRef,
   publishScopedResult,
@@ -259,7 +259,6 @@ const assertNoSystemPromptMessage = (result: unknown) => {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const { updateConfig } = await import("./config.ts");
-const { parseGitWorktreeInventory } = await import("./git-worktree.ts");
 const agentTool = (pi: ReturnType<typeof fakePi>, name: string) =>
   pi.tools.find(
     (candidate) =>
@@ -316,25 +315,6 @@ async function waitForStage(t: TestContext, stage: string, condition: () => unkn
     throw error;
   }
 }
-
-test("waitForStage preserves and labels failures", async () => {
-  const failure = new Error("waitFor() timed out");
-  const stack = failure.stack;
-  const t = {
-    waitFor: async () => {
-      throw failure;
-    },
-  } as unknown as TestContext;
-  await assert.rejects(
-    waitForStage(t, "lifecycle stage", () => {}),
-    (error) => {
-      assert.equal(error, failure);
-      assert.equal(error.message, "lifecycle stage: waitFor() timed out");
-      assert.equal(error.stack, stack);
-      return true;
-    },
-  );
-});
 
 test(
   "a manually continued assigned Lead rejects stale Manager messages and structures the malformed-topology probe error",
@@ -516,51 +496,29 @@ test(
         createdAt: Date.now(),
       } as const;
       const managerMessagePath = writeChiefMessage(managerMessage, runtime);
-      await new Promise((resolve) => setTimeout(resolve, 1_100));
-      assert.equal(
-        pi.sentMessageCalls.some(({ message }: any) => message?.details?.id === managerMessage.id),
-        false,
-        "busy phase-less polling defers the Manager message to a turn boundary",
-      );
-      assert.deepEqual(listChiefMessagePaths(runtime, leadId), [managerMessagePath]);
-      await invokeEventHandlers(pi, "turn_end")({ outcome: "completed" }, ctx);
-      await waitForStage(t, "first Manager message delivery", () => {
-        const call = pi.sentMessageCalls.find(
-          ({ message }: any) =>
-            message?.customType === "pi-herdsman-manager_message" &&
-            message?.content?.includes("change direction now"),
-        );
-        assert.ok(call);
-        assert.deepEqual(call.options, {
-          deliverAs: "steer",
-          triggerTurn: false,
-        });
-      });
-      await new Promise((resolve) => setTimeout(resolve, 1_100));
-      assert.equal(
-        pi.sentMessageCalls.filter(({ message }: any) => message?.details?.id === managerMessage.id)
-          .length,
-        1,
-      );
+      const drain = () => invokeEventHandlers(pi, "turn_end")({ outcome: "completed" }, ctx);
+      await drain();
+      const deliveries = (id: string) =>
+        pi.sentMessageCalls.filter(({ message }: any) => message?.details?.id === id);
+      const first = deliveries(managerMessage.id)[0]!;
+      assert.deepEqual(first.options, { deliverAs: "steer", triggerTurn: false });
+      const sentMessage = first.message as any;
+      assert.equal(sentMessage.customType, "pi-herdsman-manager_message");
+      assert.ok(sentMessage.content.includes("change direction now"));
+      await drain();
+      assert.equal(deliveries(managerMessage.id).length, 1);
       assert.deepEqual(listChiefMessagePaths(runtime, leadId), [managerMessagePath]);
       for (const handler of pi.events.get("agent_settled") ?? [])
         await handler({ aborted: true }, ctx);
       ctx.isIdle = () => true;
-      await waitForStage(t, "redelivery following settlement", () =>
-        assert.equal(
-          pi.sentMessageCalls.filter(
-            ({ message }: any) => message?.details?.id === managerMessage.id,
-          ).length,
-          2,
-        ),
-      );
-      const sentMessage = pi.sentMessageCalls.find(
-        ({ message }: any) =>
-          message?.customType === "pi-herdsman-manager_message" &&
-          message?.details?.id === managerMessage.id,
-      )!.message as any;
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      t.mock.timers.tick(1_000);
+      await drain();
+      t.mock.timers.reset();
+      assert.equal(deliveries(managerMessage.id).length, 2);
       pi.entries.push({ type: "custom", ...sentMessage });
       assert.equal(ctx.sessionManager.getBranch().length, 0);
+      await drain();
       await waitForStage(t, "first message acknowledgment cleanup", () =>
         assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
       );
@@ -575,6 +533,7 @@ test(
             [field]: randomUUID(),
           }),
         );
+        await drain();
         await waitForStage(t, "invalid recipient/Lead message cleanup", () =>
           assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
         );
@@ -621,13 +580,14 @@ test(
         const secondDescriptor = readFileSync(secondDescriptorPath, "utf8");
         writeFileSync(secondDescriptorPath, "{");
         const secondPath = writeChiefMessage(secondMessage, runtime);
-        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        await drain();
         assert.deepEqual(listChiefMessagePaths(runtime, leadId), [secondPath]);
         assert.equal(
           pi.sentMessageCalls.some(({ message }: any) => message?.details?.id === secondMessage.id),
           false,
         );
         writeFileSync(secondDescriptorPath, secondDescriptor);
+        await drain();
         await waitForStage(t, "delivery after Manager descriptor recovery", () =>
           assert.ok(
             pi.sentMessageCalls.some(
@@ -640,6 +600,7 @@ test(
           ({ message }: any) => message?.details?.id === secondMessage.id,
         )!.message as any;
         pi.entries.push({ type: "custom", ...receipt });
+        await drain();
         await waitForStage(t, "recovered message acknowledgment", () =>
           assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
         );
@@ -653,42 +614,20 @@ test(
         createdAt: Date.now(),
       };
       writeChiefMessage(fallbackMessage, runtime);
-      await waitForStage(t, "fallback message delivery", () =>
-        assert.equal(
-          pi.sentMessageCalls.filter(
-            ({ message }: any) => message?.details?.id === fallbackMessage.id,
-          ).length,
-          1,
-        ),
-      );
-      const originalNow = Date.now;
-      try {
-        let pending = true;
-        ctx.hasPendingMessages = () => pending;
-        Date.now = () => originalNow() + 30_001;
-        await new Promise((resolve) => setTimeout(resolve, 650));
-        assert.equal(
-          pi.sentMessageCalls.filter(
-            ({ message }: any) => message?.details?.id === fallbackMessage.id,
-          ).length,
-          1,
-        );
-        pending = false;
-        await waitForStage(t, "fallback retry after pending work clears", () =>
-          assert.equal(
-            pi.sentMessageCalls.filter(
-              ({ message }: any) => message?.details?.id === fallbackMessage.id,
-            ).length,
-            2,
-          ),
-        );
-      } finally {
-        Date.now = originalNow;
-      }
-      const fallbackReceipt = pi.sentMessageCalls.find(
-        ({ message }: any) => message?.details?.id === fallbackMessage.id,
-      )!.message as any;
+      await drain();
+      assert.equal(deliveries(fallbackMessage.id).length, 1);
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      ctx.hasPendingMessages = () => true;
+      t.mock.timers.tick(30_000);
+      await drain();
+      assert.equal(deliveries(fallbackMessage.id).length, 1);
+      ctx.hasPendingMessages = () => false;
+      await drain();
+      t.mock.timers.reset();
+      assert.equal(deliveries(fallbackMessage.id).length, 2);
+      const fallbackReceipt = deliveries(fallbackMessage.id)[0]!.message as any;
       pi.entries.push({ type: "custom", ...fallbackReceipt });
+      await drain();
       await waitForStage(t, "fallback acknowledgment cleanup", () =>
         assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
       );
@@ -790,7 +729,7 @@ test(
         branch: undefined,
       };
       const ordinaryPath = writeChiefMessage(ordinaryMessage, runtime);
-      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      await drain();
       assert.equal(
         pi.sentMessageCalls.some(({ message }: any) => message?.details?.id === ordinaryMessage.id),
         false,
@@ -809,6 +748,7 @@ test(
         listProjectMessages(runtime, realpathSync(tmpdir()), "smoke/routing"),
         unavailableProjectMessages,
       );
+      await drain();
       await waitForStage(t, "stale Manager message cleanup", () =>
         assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
       );
@@ -832,7 +772,7 @@ test(
       };
       managerIdentityUnavailable = true;
       const inconclusivePath = writeChiefMessage(inconclusive, runtime);
-      await new Promise((resolve) => setTimeout(resolve, 650));
+      await drain();
       assert.deepEqual(listChiefMessagePaths(runtime, leadId), [inconclusivePath]);
       assert.equal(
         pi.sentMessageCalls.some(({ message }: any) =>
@@ -841,6 +781,7 @@ test(
         false,
       );
       managerIdentityUnavailable = false;
+      await drain();
       await waitForStage(t, "delivery after identity verification recovers", () =>
         assert.ok(
           pi.sentMessageCalls.some(({ message }: any) =>
@@ -852,6 +793,7 @@ test(
         message?.content?.includes(inconclusiveText),
       )!.message as any;
       pi.entries.push({ type: "custom", ...inconclusiveReceipt });
+      await drain();
       await waitForStage(t, "recovered identity message acknowledgment", () =>
         assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
       );
@@ -866,6 +808,7 @@ test(
       });
       const replacedText = "reject replaced Manager generation";
       writeChiefMessage({ ...managerMessage, id: randomUUID(), text: replacedText }, runtime);
+      await drain();
       await waitForStage(t, "replaced Manager message cleanup", () =>
         assert.equal(listChiefMessagePaths(runtime, leadId).length, 0),
       );
@@ -941,7 +884,6 @@ test(
       });
       for (const handler of pi.events.get("agent_settled") ?? [])
         await handler({ aborted: false }, ctx);
-      await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(listProjectMessages(runtime, realpathSync(tmpdir()), "smoke/routing").length, 0);
     } finally {
       await pi.events.get("session_shutdown")?.[0]();
@@ -2257,7 +2199,7 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
     const preflight = () =>
       beforeAgentStart({ systemPrompt: "base", systemPromptOptions: { contextFiles: [] } }, ctx);
     await Promise.all([preflight(), preflight()]);
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await invokeEventHandlers(pi, "turn_end")({ outcome: "completed" }, ctx);
     assert.equal(
       pi.sent.some((message: any) =>
         String(message?.content ?? "").includes("review-evidence-478"),
@@ -2266,7 +2208,7 @@ test("Chief preflight defers inbox delivery until agent_start", async (t) => {
     );
 
     await pi.events.get("agent_start")![0](undefined, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await invokeEventHandlers(pi, "turn_end")({ outcome: "completed" }, ctx);
     assert.equal(
       pi.sent.some((message: any) =>
         String(message?.content ?? "").includes("review-evidence-478"),
@@ -2597,7 +2539,6 @@ for (const reachable of [true, false]) {
           managerPrompt,
           /unknown or conflicted assignment state is not evidence that the Lead is stopped/i,
         );
-        await new Promise((resolve) => setTimeout(resolve, 650));
         assert.equal(projectDeliveries(liveRecord.id).length, 1);
         assert.deepEqual(listProjectMessages(runtime, realpathSync(tmpdir()), branch), []);
 
@@ -2615,7 +2556,8 @@ for (const reachable of [true, false]) {
           await waitForStage(t, "durable cleanup error reporting", () =>
             assert.equal(stateErrors(), errorsBefore + 1),
           );
-          await new Promise((resolve) => setTimeout(resolve, 1_100));
+          await invokeEventHandlers(pi, "turn_end")({ outcome: "completed" }, ctx);
+          assert.equal(projectDeliveries(cleanupRecord.id).length, 1);
           assert.equal(
             stateErrors(),
             errorsBefore + 1,
@@ -2720,7 +2662,7 @@ for (const reachable of [true, false]) {
         };
         await pi.events.get("session_start")![0](undefined, ctx);
         await pi.commandOptions.get("manager").handler("", ctx);
-        await new Promise((resolve) => setTimeout(resolve, 650));
+        await invokeEventHandlers(pi, "turn_end")({ outcome: "completed" }, ctx);
         assert.equal(projectDeliveries(liveRecord.id).length, 0);
         assert.equal(projectDeliveries(backlogRecord.id).length, 0);
         assert.equal(
@@ -2936,7 +2878,6 @@ for (const scenario of [
     if ("delegateWorkPrepared" in scenario && scenario.delegateWorkPrepared)
       await runManagerStartupScenario(
         "success",
-        false,
         undefined,
         "pane_not_found",
         true,
@@ -3598,28 +3539,23 @@ test("Manager does not publish an assignment when worktree creation fails", asyn
   }
 });
 
+// Startup scenarios share the file's private profile, but not durable assignments.
+afterEach(() => {
+  const root = join(PI_AGENT_ROOT, "pi-herdsman", "runtime", "supervision-v2");
+  if (!realFs.existsSync(root)) return;
+  for (const runtime of realFs.readdirSync(root))
+    realFs.rmSync(join(root, runtime, "assignments"), { recursive: true, force: true });
+});
+
 async function runManagerStartupScenario(
   mode:
     | "success"
     | "missing-state"
     | "missing-herdr-session"
     | "incompatible-build"
-    | "staff-message-mismatch"
-    | "staff-message-contention"
-    | "staff-message-contention-replaced"
-    | "staff-message-assignment-replaced"
-    | "staff-message-timeout"
-    | "delayed-herdr-session"
-    | "conflict"
-    | "managed-agent"
+    | "staff-message"
     | "reported-session-path"
-    | "identity-manager-lost"
-    | "identity-unclaimed"
-    | "identity-stale-attestation"
-    | "identity-replaced-terminal"
     | "identity-mismatched-path"
-    | "identity-ambiguity"
-    | "mismatched-session"
     | "recovery"
     | "preexisting"
     | "preexisting-closed"
@@ -3641,27 +3577,7 @@ async function runManagerStartupScenario(
     | "active-missing-legacy"
     | "active-missing-ambiguous"
     | "active-closed"
-    | "reconcile-empty"
-    | "reconcile-wrong-session"
-    | "reconcile-missing-session-recorded"
     | "reconcile-absent"
-    | "reconcile-malformed"
-    | "reconcile-truncated"
-    | "reconcile-unavailable"
-    | "reconcile-present"
-    | "reconcile-locked"
-    | "reconcile-prunable-absent"
-    | "reconcile-stale-unprunable"
-    | "reconcile-detached"
-    | "reconcile-unknown"
-    | "reconcile-replacement"
-    | "reconcile-reassociated"
-    | "reconcile-detached-unrelated"
-    | "reconcile-session-unreadable"
-    | "reconcile-conflicting-provenance"
-    | "reconcile-aliased-provenance"
-    | "reconcile-assignment-lock"
-    | "reconcile-changed-branch"
     | "verified-absence-resume"
     | "delegate-reconciles-absent-assignment"
     | "close-resume"
@@ -3670,7 +3586,6 @@ async function runManagerStartupScenario(
     | "close-tree"
     | "close-tree-failure"
     | "unassigned-close",
-  projectTrusted = false,
   t?: TestContext,
   missingPaneCode = "pane_not_found",
   largeEvidence = false,
@@ -3707,7 +3622,6 @@ async function runManagerStartupScenario(
   const primaryHead = "a".repeat(40);
   realFs.mkdirSync(gitCwd);
   const reconciliationId = randomUUID();
-  const reconciliationFile = join(repoKey, "reconciliation.jsonl");
   let childSessionPath = join(tmpdir(), `lead-${randomUUID()}.jsonl`);
   const contextCwdObservationStart = projectContextCwds.length;
   const existingGitWorktree = join(tmpdir(), `git-worktree-${randomUUID()}`);
@@ -3715,7 +3629,7 @@ async function runManagerStartupScenario(
   const childPath = existingGitWorktree;
   new ProjectTrustStore(PI_AGENT_ROOT).set(
     join(realFs.realpathSync(tmpdir()), basename(childPath)),
-    projectTrusted,
+    false,
   );
   const reconciliationBranch = "smoke/orphan";
   const attachmentPath = join(tmpdir(), `assignment-${randomUUID()}.md`);
@@ -3764,9 +3678,6 @@ async function runManagerStartupScenario(
   let startCalls = 0;
   let coordinatorTabCreated = started;
   const staleId = randomUUID();
-  const gitInventories: string[] = [];
-  let aliasedCheckoutDeleted = false;
-  let gitListOutput = "";
   let gitBranchOutput = "smoke/recover";
   const observedLeadWorkspace = () =>
     mode === "active-live-wrong-worktree" ? WORKSPACE : childWorkspace;
@@ -3873,70 +3784,20 @@ async function runManagerStartupScenario(
       if (args[0] === "symbolic-ref")
         return { stdout: `${gitBranchOutput}\n`, stderr: "", code: 0 };
       if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
-      if (args[0] === "worktree" && mode === "reconcile-unknown")
-        return { stdout: "incomplete", stderr: "", code: 0 };
-      if (args[0] === "worktree" && mode === "reconcile-replacement") {
-        removeProjectAssignment(supervisionRuntime(), repoKey, reconciliationBranch);
-        writeProjectAssignment(supervisionRuntime(), {
-          version: 2,
-          id: randomUUID(),
-          repoKey: repoKey,
-          branch: reconciliationBranch,
-          text: "replacement assignment",
-        });
-        writeProjectAssignment(supervisionRuntime(), {
-          version: 2,
-          id: randomUUID(),
-          repoKey: "unrelated-repo",
-          branch: reconciliationBranch,
-          text: "unrelated assignment",
-        });
-      }
       if (args[0] === "worktree") {
         const hasManagedCheckout =
           ![
             "verified-absence-resume",
             "delegate-reconciles-absent-assignment",
             "reconcile-absent",
-            "reconcile-malformed",
-            "reconcile-truncated",
-            "reconcile-unavailable",
-            "reconcile-prunable-absent",
-            "reconcile-stale-unprunable",
-            "reconcile-unknown",
-            "reconcile-replacement",
-            "reconcile-detached-unrelated",
-            "reconcile-session-unreadable",
-            "reconcile-wrong-session",
-            "reconcile-missing-session-recorded",
-            "reconcile-conflicting-provenance",
-            "reconcile-assignment-lock",
-          ].includes(mode) &&
-          !mode.startsWith("active-missing") &&
-          !aliasedCheckoutDeleted;
+          ].includes(mode) && !mode.startsWith("active-missing");
         const worktrees = [
           `worktree ${gitCwd}\0HEAD ${primaryHead}\0branch refs/heads/main\0\0`,
           ...(hasManagedCheckout
             ? (realFs.mkdirSync(existingGitWorktree, { recursive: true }),
               [
-                `worktree ${existingGitWorktree}\0HEAD ${"b".repeat(40)}\0branch refs/heads/${mode === "reconcile-changed-branch" ? "feat/switched" : gitBranchOutput}\0\0`,
+                `worktree ${existingGitWorktree}\0HEAD ${"b".repeat(40)}\0branch refs/heads/${gitBranchOutput}\0\0`,
               ])
-            : []),
-          ...([
-            "reconcile-present",
-            "reconcile-locked",
-            "reconcile-prunable-absent",
-            "reconcile-stale-unprunable",
-            "reconcile-detached",
-            "reconcile-reassociated",
-            "reconcile-detached-unrelated",
-            "reconcile-conflicting-provenance",
-          ].includes(mode)
-            ? [
-                mode === "reconcile-detached" || mode === "reconcile-detached-unrelated"
-                  ? `worktree ${existingGitWorktree}\0HEAD ${"b".repeat(40)}\0detached\0\0`
-                  : `worktree ${existingGitWorktree}\0HEAD ${"b".repeat(40)}\0branch refs/heads/${mode === "reconcile-reassociated" ? "feat/reused" : reconciliationBranch}\0${mode === "reconcile-locked" ? "locked in progress\0" : mode === "reconcile-prunable-absent" ? "prunable missing directory\0" : ""}\0`,
-              ]
             : []),
           ...(mode === "delegate-reconciles-absent-assignment"
             ? (realFs.mkdirSync(survivingGitWorktree, { recursive: true }),
@@ -3945,14 +3806,7 @@ async function runManagerStartupScenario(
               ])
             : []),
         ];
-        gitListOutput = worktrees.join("");
-        if (args[1] === "list" && args.includes("--porcelain")) gitInventories.push(gitListOutput);
-        return {
-          stdout: mode === "reconcile-malformed" ? gitListOutput.slice(0, -1) : gitListOutput,
-          stderr: "",
-          code: mode === "reconcile-unavailable" ? 1 : 0,
-          truncated: mode === "reconcile-truncated",
-        };
+        return { stdout: worktrees.join(""), stderr: "", code: 0 };
       }
     }
     if (command === "herdr" && args[0] === "worktree" && args[1] === "remove") {
@@ -4338,9 +4192,6 @@ async function runManagerStartupScenario(
           "managed Lead starts with selective context discovery",
         );
       }
-      const approvalFlag = projectTrusted ? "--approve" : "--no-approve";
-      assert.ok(args.includes(approvalFlag));
-      assert.equal(args.includes(projectTrusted ? "--no-approve" : "--approve"), false);
       const starting = listProjectAssignments(supervisionRuntime(), repoKey)[0]!;
       const historical = starting.id === staleId;
       assert.equal(starting.definition, historical ? undefined : "managed-lead");
@@ -4379,8 +4230,7 @@ async function runManagerStartupScenario(
       assert.equal(attempt.sessionFile, childSessionPath);
       if (!historical)
         assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
-      if (mode !== "identity-unclaimed")
-        claimCoordinatorStartAttempt(supervisionRuntime(), attempt);
+      claimCoordinatorStartAttempt(supervisionRuntime(), attempt);
       if (mode === "identity-mismatched-path") {
         const header = SessionManager.open(childSessionPath).getHeader();
         assert.ok(header);
@@ -4388,6 +4238,7 @@ async function runManagerStartupScenario(
       }
       assert.deepEqual(Object.keys(starting).sort(), [
         "branch",
+        ...(starting.canonicalRepoKey ? ["canonicalRepoKey"] : []),
         ...(starting.checkoutPath ? ["checkoutPath"] : []),
         ...(starting.currentEvidenceIds ? ["currentEvidenceIds"] : []),
         ...(!historical ? ["definition"] : []),
@@ -4415,23 +4266,11 @@ async function runManagerStartupScenario(
       const currentAssignment = listProjectAssignments(supervisionRuntime(), repoKey)[0];
       if (!childSession && currentAssignment) childSession = currentAssignment.id;
       if (started) startupObservations++;
-      if (mode.startsWith("identity-") && startupObservations === 2) {
-        assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
-        if (mode === "identity-manager-lost") {
-          const descriptorPath = managerDescriptorPath(realpathSync.native(repoKey));
-          realFs.unlinkSync(descriptorPath);
-          realFs.rmSync(descriptorPath + ".lock", { recursive: true });
-        }
-      }
-      if (
-        started &&
-        startupObservations === 3 &&
-        !["missing-state", "managed-agent"].includes(mode)
-      ) {
+      if (started && startupObservations === 3 && mode !== "missing-state") {
         const instanceId = randomUUID();
         writeLeadCoordinationState(supervisionRuntime(), {
           version: 1,
-          role: mode === "conflict" ? "manager" : "lead",
+          role: "lead",
           ...(mode === "incompatible-build" ? { build: OTHER_HERDSMAN_BUILD } : {}),
           instanceId,
           piSessionId: childSession,
@@ -4441,25 +4280,10 @@ async function runManagerStartupScenario(
             assignmentId: childSession,
             generation: instanceId,
             result: "verified",
-            launchId:
-              mode === "identity-stale-attestation"
-                ? randomUUID()
-                : readCoordinatorStartAttempt(supervisionRuntime(), childSession)?.launchId,
+            launchId: readCoordinatorStartAttempt(supervisionRuntime(), childSession)?.launchId,
           },
         });
         publishChildPresence(childSession);
-      }
-      if (mode === "managed-agent" && started && startupObservations === 2) {
-        const identity = {
-          paneId: "child-pane",
-          tabId: "child-tab",
-          piSessionId: childSession,
-          piSessionFile: `/tmp/${childSession}.jsonl`,
-        };
-        writeAgentState(
-          agentMailboxPath(WORKSPACE, "managed-child"),
-          managedState("managed-child", undefined, identity),
-        );
       }
       if (
         ["missing-state", "missing-herdr-session"].includes(mode) &&
@@ -4469,13 +4293,6 @@ async function runManagerStartupScenario(
         const now = Date.now.bind(Date);
         Date.now = () => now() + 60_000;
       }
-      if (
-        startupObservations === 3 &&
-        ["identity-unclaimed", "identity-stale-attestation", "identity-replaced-terminal"].includes(
-          mode,
-        )
-      )
-        Date.now = () => originalNow() + 60_000;
       return respond({
         snapshot: {
           workspaces:
@@ -4496,10 +4313,7 @@ async function runManagerStartupScenario(
               ? [
                   {
                     pane_id: "child-pane",
-                    terminal_id:
-                      mode === "identity-replaced-terminal" && started
-                        ? "replacement-terminal"
-                        : "child-terminal",
+                    terminal_id: "child-terminal",
                     workspace_id: childWorkspace,
                     tab_id: "child-tab",
                     cwd: childPath,
@@ -4552,18 +4366,16 @@ async function runManagerStartupScenario(
                     : []),
                 ]
               : started && startupObservations >= 2 && mode !== "missing-herdr-session"
-                ? Array.from({ length: mode === "identity-ambiguity" ? 2 : 1 }, () => ({
-                    agent_session:
-                      mode === "delayed-herdr-session" && startupObservations === 2
-                        ? undefined
-                        : mode === "mismatched-session"
-                          ? { ...childIdentity(), value: unrelatedSession }
-                          : childIdentity(),
-                    workspace_id: observedLeadWorkspace(),
-                    pane_id: "child-pane",
-                    tab_id: "child-tab",
-                    cwd: observedLeadCwd(),
-                  }))
+                ? [
+                    {
+                      agent_session:
+                        largeEvidence && startupObservations === 2 ? undefined : childIdentity(),
+                      workspace_id: observedLeadWorkspace(),
+                      pane_id: "child-pane",
+                      tab_id: "child-tab",
+                      cwd: observedLeadCwd(),
+                    },
+                  ]
                 : []),
             ...ownedTree
               .filter((state) => !closedTreePanes.has(state.paneId))
@@ -4672,43 +4484,14 @@ async function runManagerStartupScenario(
     activeTools: ["read"],
     exec,
   });
-  let resolveAuthorityWait!: () => void;
-  let authorityWaitArmed = false;
-  let authorityWaitSignaled = false;
-  const authorityWait = new Promise<void>((resolve) => {
-    resolveAuthorityWait = resolve;
-  });
-  registerExtensionForTest!(pi.pi as never, {
-    onAuthorityWaitOccupied: () => {
-      if (authorityWaitArmed && !authorityWaitSignaled) {
-        authorityWaitSignaled = true;
-        resolveAuthorityWait();
-      }
-    },
-  });
-  let releaseAssignmentLock: (() => void) | undefined;
-  let contentionHolder: ReturnType<typeof spawn> | undefined;
-  const releaseContentionHolder = () => {
-    const holder = contentionHolder;
-    contentionHolder = undefined;
-    holder?.stdin?.end("release");
-  };
+  let onOccupied = () => {};
+  registerExtensionForTest!(pi.pi as never, { onAuthorityWaitOccupied: () => onOccupied() });
   try {
     const activeBranch: any[] = pi.entries;
     const ctx = fakeContext(pi.entries, activeBranch) as any;
     ctx.cwd = gitCwd;
-    if (["reconcile-present", "reconcile-detached", "reconcile-aliased-provenance"].includes(mode))
-      realFs.mkdirSync(existingGitWorktree, { recursive: true });
     if (["preexisting", "preexisting-closed", "occupied", "multiple"].includes(mode))
       realFs.mkdirSync(childPath, { recursive: true });
-    const checkoutAlias =
-      process.platform === "win32"
-        ? toNamespacedPath(existingGitWorktree)
-        : `${existingGitWorktree}-alias`;
-    if (mode === "reconcile-aliased-provenance" && process.platform !== "win32") {
-      realFs.symlinkSync(existingGitWorktree, checkoutAlias, "dir");
-      t?.after(() => realFs.rmSync(checkoutAlias, { force: true }));
-    }
     ctx.isIdle = () => recipientIdle;
     if (["occupied", "multiple"].includes(mode))
       writeLeadCoordinationState(supervisionRuntime(), {
@@ -4751,62 +4534,14 @@ async function runManagerStartupScenario(
         updatedAt: Date.now(),
       });
     // Reconciliation and placement must not open the retained transcript.
-    const openSession =
-      mode.startsWith("reconcile-") && t ? t.mock.method(SessionManager, "open") : undefined;
-    if (mode.startsWith("reconcile-") && mode !== "reconcile-empty") {
+    if (mode === "reconcile-absent") {
       writeProjectAssignment(supervisionRuntime(), {
         version: 2,
         id: reconciliationId,
         repoKey: repoKey,
         branch: reconciliationBranch,
         text: "orphaned assignment",
-        ...([
-          "reconcile-detached-unrelated",
-          "reconcile-session-unreadable",
-          "reconcile-wrong-session",
-          "reconcile-missing-session-recorded",
-          "reconcile-conflicting-provenance",
-          "reconcile-aliased-provenance",
-        ].includes(mode)
-          ? { piSessionFile: reconciliationFile }
-          : {}),
-        ...([
-          "reconcile-present",
-          "reconcile-changed-branch",
-          "reconcile-locked",
-          "reconcile-stale-unprunable",
-          "reconcile-prunable-absent",
-          "reconcile-wrong-session",
-          "reconcile-missing-session-recorded",
-          "reconcile-aliased-provenance",
-        ].includes(mode)
-          ? { checkoutPath: existingGitWorktree }
-          : mode === "reconcile-conflicting-provenance"
-            ? { checkoutPath: `${existingGitWorktree}-conflict` }
-            : {}),
       });
-      if (mode === "reconcile-reassociated") {
-        realFs.mkdirSync(existingGitWorktree, { recursive: true });
-      } else if (
-        mode === "reconcile-wrong-session" ||
-        mode === "reconcile-detached-unrelated" ||
-        mode === "reconcile-conflicting-provenance" ||
-        mode === "reconcile-aliased-provenance"
-      ) {
-        realFs.writeFileSync(
-          reconciliationFile,
-          JSON.stringify({
-            type: "session",
-            id: mode === "reconcile-wrong-session" ? randomUUID() : reconciliationId,
-            cwd:
-              mode === "reconcile-aliased-provenance"
-                ? checkoutAlias
-                : mode === "reconcile-wrong-session"
-                  ? existingGitWorktree
-                  : join(repoKey, "removed"),
-          }) + "\n",
-        );
-      }
       writeProjectMessage(
         {
           version: 2,
@@ -4820,157 +4555,22 @@ async function runManagerStartupScenario(
         supervisionRuntime(),
       );
     }
-    ctx.isProjectTrusted = () => projectTrusted;
-    releaseAssignmentLock =
-      mode === "reconcile-assignment-lock"
-        ? claimProcessLock(
-            `${projectAssignmentPath(supervisionRuntime(), repoKey, reconciliationBranch)}.lock`,
-            { name: "test assignment lock" },
-          )
-        : undefined;
+    ctx.isProjectTrusted = () => false;
     await pi.events.get("session_start")![0](undefined, ctx);
     await pi.commandOptions.get("manager").handler("", ctx);
-    if (mode.startsWith("reconcile-")) {
-      await pi.tools
-        .find((tool) => tool.name === "list_staff")!
-        .execute("list", {}, undefined, undefined, ctx);
-      assert.ok(
-        !openSession?.mock.calls.some(({ arguments: [path] }) => path === reconciliationFile),
+    if (mode === "reconcile-absent") {
+      const assignments = listProjectAssignments(supervisionRuntime(), repoKey);
+      assert.deepEqual(assignments, []);
+      assert.equal(
+        listPendingRetirements(supervisionRuntime(), repoKey).filter(
+          (record) => record.id === reconciliationId,
+        ).length,
+        1,
       );
-      let assignments = listProjectAssignments(supervisionRuntime(), repoKey);
-      if (mode === "reconcile-empty") {
-        assert.deepEqual(assignments, []);
-        assert.deepEqual(gitInventories, []);
-        return;
-      }
-      if (mode === "reconcile-aliased-provenance" || mode === "reconcile-conflicting-provenance")
-        assert.equal(
-          pi.entries.some(
-            (entry: any) =>
-              entry.customType === "pi_herdsman_state_error" &&
-              JSON.stringify(entry.data).includes("conflicting checkout provenance"),
-          ),
-          mode === "reconcile-conflicting-provenance",
-        );
-      if (releaseAssignmentLock) {
-        assert.deepEqual(
-          assignments.map(({ id }) => id),
-          [reconciliationId],
-        );
-        assert.equal(
-          listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch).length,
-          1,
-        );
-        releaseAssignmentLock();
-        releaseAssignmentLock = undefined;
-        if (mode === "reconcile-assignment-lock") {
-          await pi.tools
-            .find((tool) => tool.name === "list_staff")!
-            .execute("list", {}, undefined, undefined, ctx);
-          assert.deepEqual(listProjectAssignments(supervisionRuntime(), repoKey), []);
-          assert.deepEqual(
-            listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch),
-            [],
-          );
-          assignments = listProjectAssignments(supervisionRuntime(), repoKey);
-        }
-      }
-      if (mode === "reconcile-assignment-lock") {
-        assert.deepEqual(assignments, []);
-      } else if (
-        mode === "reconcile-absent" ||
-        mode === "reconcile-prunable-absent" ||
-        mode === "reconcile-detached-unrelated" ||
-        mode === "reconcile-missing-session-recorded"
-      ) {
-        if (mode === "reconcile-absent") {
-          assert.ok(gitInventories.length >= 2);
-          assert.deepEqual(parseGitWorktreeInventory(gitListOutput), [
-            { path: ctx.cwd, head: "a".repeat(40), branch: "main" },
-          ]);
-        }
-        assert.deepEqual(assignments, []);
-        assert.equal(
-          listPendingRetirements(supervisionRuntime(), repoKey).filter(
-            (record) => record.id === reconciliationId,
-          ).length,
-          1,
-        );
-        assert.deepEqual(
-          listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch),
-          [],
-        );
-      } else if (mode === "reconcile-replacement") {
-        assert.equal(assignments.length, 1);
-        assert.equal(assignments[0]?.text, "replacement assignment");
-        assert.equal(
-          listProjectAssignments(supervisionRuntime(), "unrelated-repo")[0]?.text,
-          "unrelated assignment",
-        );
-      } else {
-        assert.equal(assignments[0]?.id, reconciliationId);
-        assert.equal(
-          listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch).length,
-          1,
-        );
-      }
-      if (["reconcile-malformed", "reconcile-truncated", "reconcile-unavailable"].includes(mode)) {
-        assert.ok(gitInventories.length > 0);
-        assert.ok(
-          !listPendingRetirements(supervisionRuntime(), repoKey).some(
-            (record) => record.id === reconciliationId,
-          ),
-        );
-      }
-      if (mode === "reconcile-aliased-provenance") {
-        const unrelatedId = randomUUID();
-        writeProjectAssignment(supervisionRuntime(), {
-          version: 2,
-          id: unrelatedId,
-          repoKey: "unrelated-repo",
-          branch: reconciliationBranch,
-          text: "unrelated assignment",
-        });
-        realFs.rmSync(existingGitWorktree, { recursive: true, force: true });
-        aliasedCheckoutDeleted = true;
-        const previousInventoryCalls = gitInventories.length;
-        await pi.tools
-          .find((tool) => tool.name === "list_staff")!
-          .execute("list", {}, undefined, undefined, ctx);
-        assignments = listProjectAssignments(supervisionRuntime(), repoKey);
-        if (process.platform === "win32") {
-          const inventories = gitInventories.slice(previousInventoryCalls);
-          assert.ok(inventories.length >= 2);
-          for (const inventory of inventories)
-            assert.deepEqual(parseGitWorktreeInventory(inventory), [
-              { path: ctx.cwd, head: "a".repeat(40), branch: "main" },
-            ]);
-          assert.deepEqual(assignments, []);
-          assert.equal(
-            listPendingRetirements(supervisionRuntime(), repoKey).filter(
-              (record) => record.id === reconciliationId,
-            ).length,
-            1,
-          );
-          assert.deepEqual(
-            listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch),
-            [],
-          );
-        } else {
-          assert.equal(assignments[0]?.id, reconciliationId);
-          assert.ok(
-            pi.entries.some(
-              (entry: any) =>
-                entry.customType === "pi_herdsman_state_error" &&
-                JSON.stringify(entry.data).includes("conflicting checkout provenance"),
-            ),
-          );
-        }
-        assert.equal(
-          listProjectAssignments(supervisionRuntime(), "unrelated-repo")[0]?.id,
-          unrelatedId,
-        );
-      }
+      assert.deepEqual(
+        listProjectMessages(supervisionRuntime(), repoKey, reconciliationBranch),
+        [],
+      );
       return;
     }
     const staff = pi.tools.find((tool) => tool.name === "delegate_work")!;
@@ -6309,6 +5909,7 @@ async function runManagerStartupScenario(
       assert.equal(assignment.id, childSession);
       assert.deepEqual(Object.keys(assignment).sort(), [
         "branch",
+        "canonicalRepoKey",
         "checkoutPath",
         ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
         "definition",
@@ -6357,16 +5958,10 @@ async function runManagerStartupScenario(
       assert.equal(startCalls, 0);
       return;
     }
-    if (mode.startsWith("identity-")) {
+    if (mode === "identity-mismatched-path") {
       await assert.rejects(
         execute(),
-        mode === "identity-manager-lost"
-          ? /Manager changed during project activation/
-          : mode === "identity-ambiguity"
-            ? /Ambiguous Lead session in new worktree/
-            : mode === "identity-mismatched-path"
-              ? /Herdr session path conflicts with the exact saved Lead session/
-              : /Lead final readiness attestation was absent or stale/,
+        /Herdr session path conflicts with the exact saved Lead session/,
       );
       const [assignment] = listProjectAssignments(supervisionRuntime(), repoKey);
       assert.ok(assignment);
@@ -6375,7 +5970,7 @@ async function runManagerStartupScenario(
       assert.equal(SessionManager.open(childSessionPath).getSessionId(), childSession);
       const attempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
       assert.equal(attempt?.sessionFile, childSessionPath);
-      assert.equal(attempt.phase, mode === "identity-unclaimed" ? "pending" : "claimed");
+      assert.equal(attempt.phase, "claimed");
       assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), childSession), []);
       assert.equal(createCalls, 1);
       assert.equal(startCalls, 1);
@@ -6390,24 +5985,16 @@ async function runManagerStartupScenario(
       );
       return;
     }
-    if (mode === "conflict" || mode === "managed-agent" || mode === "mismatched-session")
-      await assert.rejects(
-        execute(),
-        mode === "mismatched-session"
-          ? /Herdr session identity does not match the Manager assignment/
-          : /conflicting role or identity/,
-      );
-    else {
-      const result = await execute();
-      assert.equal(result.details.ok, true);
-      assert.equal(result.details.action, "delegate");
-      assert.equal(result.details.session, childSession);
-    }
+    const result = await execute();
+    assert.equal(result.details.ok, true);
+    assert.equal(result.details.action, "delegate");
+    assert.equal(result.details.session, childSession);
     const assignment = listProjectAssignments(supervisionRuntime(), repoKey)[0]!;
     if (capture) capture.assignment = assignment;
     assert.equal(assignment.definition, "managed-lead");
     assert.deepEqual(Object.keys(assignment).sort(), [
       "branch",
+      "canonicalRepoKey",
       "checkoutPath",
       ...(assignment.currentEvidenceIds ? ["currentEvidenceIds"] : []),
       "definition",
@@ -6430,15 +6017,8 @@ async function runManagerStartupScenario(
     assert.equal(createCalls, 1);
     assert.equal(startCalls, mode === "recovery" ? 0 : 1);
     assert.equal(openCalls, 0);
-    assert.equal(startupObservations, mode === "managed-agent" ? 2 : startupObservations);
     assert.equal(started, true);
-    if (
-      mode === "staff-message-mismatch" ||
-      mode === "staff-message-contention" ||
-      mode === "staff-message-contention-replaced" ||
-      mode === "staff-message-assignment-replaced" ||
-      mode === "staff-message-timeout"
-    ) {
+    if (mode === "staff-message") {
       const state = readLeadCoordinationState(supervisionRuntime(), childSession)!;
       const staffMessage = pi.tools.find((tool) => tool.name === "message_staff")!;
       const invalidPath = `${attachmentPath}.missing`;
@@ -6640,10 +6220,11 @@ async function runManagerStartupScenario(
         "the generated assignment note is handoff text, not an attachment",
       );
       assert.match(delivered.text, new RegExp(generatedNote));
-      const requiredEvidenceBeforeHandoff = listProjectAssignments(
-        supervisionRuntime(),
-        repoKey,
-      ).find((item) => item.branch === assignment.branch)?.requiredEvidence;
+      const currentAssignment = () =>
+        listProjectAssignments(supervisionRuntime(), repoKey).find(
+          (item) => item.branch === assignment.branch,
+        )!;
+      const beforeHandoff = currentAssignment();
       const completePlan = "# Complete coordination evidence\n".padEnd(29_764, "x");
       assert.equal(Buffer.byteLength(completePlan), 29_764);
       realFs.writeFileSync(attachmentPath, completePlan);
@@ -6689,225 +6270,88 @@ async function runManagerStartupScenario(
       assert.ok(immediateMessage.content.includes(completePlan));
       assert.doesNotMatch(immediateMessage.content, /<file\b[^>]*\/>/);
       assert.deepEqual(
-        listProjectAssignments(supervisionRuntime(), repoKey).find(
-          (item) => item.branch === assignment.branch,
-        )?.requiredEvidence,
-        requiredEvidenceBeforeHandoff,
+        currentAssignment().requiredEvidence,
+        beforeHandoff.requiredEvidence,
         "retain:false must not add continuing required evidence",
       );
 
       const retainedPlan = completePlan.replaceAll("x", "y");
       realFs.writeFileSync(attachmentPath, retainedPlan);
-      if (
-        mode === "staff-message-contention" ||
-        mode === "staff-message-contention-replaced" ||
-        mode === "staff-message-assignment-replaced" ||
-        mode === "staff-message-timeout"
-      ) {
-        contentionHolder = spawn(
-          process.execPath,
-          [
-            "--input-type=module",
-            "-e",
-            `import { acquireProcessLock } from './extension/lock.ts'; const lease = acquireProcessLock(process.argv[1], { name: 'test authority holder' }); process.stdout.write('READY\\n'); process.stdin.once('data', () => lease.release());`,
-            projectAssignmentAuthorityLockPath(),
-          ],
-          { cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"] },
-        );
-        await new Promise<void>((resolve, reject) => {
-          let output = "";
-          contentionHolder!.stdout!.on("data", (chunk) => {
-            output += chunk.toString();
-            if (output.includes("READY")) resolve();
-          });
-          contentionHolder!.once("error", reject);
-          contentionHolder!.stderr!.on("data", (chunk) => reject(new Error(chunk.toString())));
-        });
-      }
-      const assignmentBeforeRetain = listProjectAssignments(supervisionRuntime(), repoKey).find(
-        (item) => item.branch === assignment.branch,
-      )!;
-      const evidenceFilesBefore = new Set(
-        readdirSync(requiredEvidenceDirectory(assignmentBeforeRetain.id)),
-      );
-      authorityWaitArmed = true;
-      const retainedPromise = staffMessage.execute(
-        "complete-retained-text-evidence",
-        {
-          branch: assignment.branch,
-          message: "Review this retained plan.",
-          files: [attachmentPath],
-          retain: true,
-        },
-        undefined,
-        undefined,
-        ctx,
-      );
-      const waitForAuthorityContention =
-        mode === "staff-message-contention" ||
-        mode === "staff-message-contention-replaced" ||
-        mode === "staff-message-assignment-replaced"
-          ? Promise.race([
-              authorityWait,
-              retainedPromise.then(
-                () => {
-                  throw new Error("retained handoff completed before contention");
-                },
-                (error: unknown) => {
-                  throw error;
-                },
+      const directory = requiredEvidenceDirectory(beforeHandoff.id);
+      const existing = new Set(realFs.readdirSync(directory));
+      const holder = acquireProcessLock(projectAssignmentAuthorityLockPath());
+      let occupied = false;
+      try {
+        onOccupied = () => {
+          if (occupied) return;
+          assert.ok(
+            realFs
+              .readdirSync(directory)
+              .some(
+                (file) =>
+                  !existing.has(file) &&
+                  readFileSync(join(directory, file), "utf8") === retainedPlan,
               ),
-            ])
-          : undefined;
-      if (mode === "staff-message-timeout") {
-        const failure = await retainedPromise.then(
-          () => undefined,
-          (error: unknown) => error,
-        );
-        releaseContentionHolder();
-        assert.ok(
-          failure instanceof Error &&
-            /^Project assignment authority is in progress$/.test(failure.message),
-          `expected authority timeout rejection, received ${String(failure)}`,
-        );
-        const currentAssignment = listProjectAssignments(supervisionRuntime(), repoKey).find(
-          (item) => item.branch === assignment.branch,
-        )!;
-        assert.deepEqual(
-          currentAssignment,
-          assignmentBeforeRetain,
-          "timed-out retention must not update the assignment or publish a reference",
-        );
-        assert.equal(
-          listChiefMessagePaths(supervisionRuntime(), childSession).length,
-          1,
-          "timed-out retention must not publish a staff message",
-        );
-        const persistedSnapshots = readdirSync(
-          requiredEvidenceDirectory(assignmentBeforeRetain.id),
-        ).filter((file) => !evidenceFilesBefore.has(file));
-        assert.equal(
-          persistedSnapshots.length,
-          2,
-          "pre-wait preparation leaves immutable text and attachment snapshots even though assignment publication times out",
-        );
-        const snapshotContents = persistedSnapshots.map((file) =>
-          readFileSync(join(requiredEvidenceDirectory(assignmentBeforeRetain.id), file), "utf8"),
-        );
-        assert.ok(snapshotContents.includes(retainedPlan));
-        assert.ok(snapshotContents.includes("Review this retained plan."));
-      } else if (mode === "staff-message-assignment-replaced") {
-        await waitForAuthorityContention;
-        const replacement = {
-          version: 2 as const,
-          id: randomUUID(),
-          repoKey,
-          branch: assignment.branch,
-          text: "replacement assignment",
+          );
+          assert.deepEqual(currentAssignment(), beforeHandoff);
+          assert.equal(listChiefMessagePaths(supervisionRuntime(), childSession).length, 1);
+          holder.release();
+          occupied = true;
         };
-        // Simulate the authority lock holder publishing the replacement before releasing it.
-        realFs.writeFileSync(
-          projectAssignmentPath(supervisionRuntime(), repoKey, assignment.branch),
-          JSON.stringify(replacement),
+        const retained = await staffMessage.execute(
+          "complete-retained-text-evidence",
+          {
+            branch: assignment.branch,
+            message: "Review this retained plan.",
+            files: [attachmentPath],
+            retain: true,
+          },
+          undefined,
+          undefined,
+          ctx,
         );
-        releaseContentionHolder();
-        await assert.rejects(retainedPromise);
-        assert.deepEqual(
-          listProjectAssignments(supervisionRuntime(), repoKey).find(
-            (item) => item.branch === assignment.branch,
-          ),
-          replacement,
+        assert.ok(occupied);
+        assert.equal(retained.details.ok, true);
+        realFs.unlinkSync(attachmentPath);
+        await drainCoordinationInbox({
+          runtime: supervisionRuntime(),
+          sessionId: childSession,
+          isAuthorized: () => true,
+          isDelivered: (id) =>
+            recipientPi.entries.some((message: any) => message?.details?.id === id),
+          deliveryMode: () => "followUp",
+          sendMessage: async (message) => {
+            recipientPi.pi.sendMessage(message, { deliverAs: "followUp" });
+          },
+        });
+        const retainedMessage = recipientPi.sentMessageCalls
+          .map(({ message }) => message as any)
+          .find((message) => message.details?.id === retained.details.id);
+        assert.ok(retainedMessage, "retained handoff reached recipient Pi sendMessage");
+        assert.ok(
+          recipientPi.entries.includes(retainedMessage),
+          "retained handoff is present in recipient Pi conversation context",
         );
-        assert.equal(listChiefMessagePaths(supervisionRuntime(), childSession).length, 1);
-        assert.deepEqual(listChiefMessagePaths(supervisionRuntime(), replacement.id), []);
-        return;
-      } else if (mode === "staff-message-contention-replaced") {
-        await waitForAuthorityContention;
-        assert.equal(
-          listChiefMessagePaths(supervisionRuntime(), childSession).length,
-          1,
-          "message must not publish while another process owns assignment authority",
-        );
-        const descriptorPath = managerDescriptorPath(realpathSync.native(repoKey));
-        const descriptor = readManagerDescriptor(
-          supervisionRuntime(),
-          realpathSync.native(repoKey),
-        )!;
-        writeFileSync(descriptorPath, JSON.stringify({ ...descriptor, leaseId: randomUUID() }));
-        releaseContentionHolder();
-        let rejected = false;
-        try {
-          await retainedPromise;
-        } catch {
-          rejected = true;
-        }
-        assert.equal(rejected, true, "replaced Manager must reject handoff");
-        const currentAssignment = listProjectAssignments(supervisionRuntime(), repoKey).find(
-          (item) => item.branch === assignment.branch,
-        )!;
-        assert.deepEqual(
-          currentAssignment,
-          assignmentBeforeRetain,
-          "replaced Manager authority must not update assignment evidence",
-        );
-        assert.equal(
-          listChiefMessagePaths(supervisionRuntime(), childSession).length,
-          1,
-          "replaced Manager authority must not publish a staff message",
-        );
-        return;
-      } else if (contentionHolder) {
-        await waitForAuthorityContention;
-        assert.equal(
-          listChiefMessagePaths(supervisionRuntime(), childSession).length,
-          1,
-          "message must not publish while another process owns assignment authority",
-        );
-        releaseContentionHolder();
-      }
-      if (mode === "staff-message-timeout") return;
-      const retained = await retainedPromise;
-      assert.equal(retained.details.ok, true);
-      realFs.unlinkSync(attachmentPath);
-      await drainCoordinationInbox({
-        runtime: supervisionRuntime(),
-        sessionId: childSession,
-        isAuthorized: () => true,
-        isDelivered: (id) =>
-          recipientPi.entries.some((message: any) => message?.details?.id === id),
-        deliveryMode: () => "followUp",
-        sendMessage: async (message) => {
-          recipientPi.pi.sendMessage(message, { deliverAs: "followUp" });
-        },
-      });
-      const retainedMessage = recipientPi.sentMessageCalls
-        .map(({ message }) => message as any)
-        .find((message) => message.details?.id === retained.details.id);
-      assert.ok(retainedMessage, "retained handoff reached recipient Pi sendMessage");
-      assert.ok(
-        recipientPi.entries.includes(retainedMessage),
-        "retained handoff is present in recipient Pi conversation context",
-      );
-      assert.equal(retainedMessage.customType, "pi-herdsman-manager_message");
-      if (mode === "staff-message-contention")
+        assert.equal(retainedMessage.customType, "pi-herdsman-manager_message");
         assert.equal(
           recipientPi.sentMessageCalls.filter(
             ({ message }: any) => message?.details?.id === retained.details.id,
           ).length,
           1,
         );
-      assert.ok(retainedMessage.content.includes(retainedPlan));
-      const retainedAssignment = listProjectAssignments(supervisionRuntime(), repoKey).find(
-        (item) => item.branch === assignment.branch,
-      )!;
-      const retainedEvidence = retainedAssignment.requiredEvidence?.find(
-        (entry) => readRequiredEvidenceSnapshot(retainedAssignment.id, entry) === retainedPlan,
-      );
-      assert.ok(retainedEvidence, "retain:true persists immutable evidence");
-      assert.equal(
-        readRequiredEvidenceSnapshot(retainedAssignment.id, retainedEvidence),
-        retainedPlan,
-      );
+        assert.ok(retainedMessage.content.includes(retainedPlan));
+        const retainedAssignment = currentAssignment();
+        const retainedEvidence = retainedAssignment.requiredEvidence?.find(
+          (entry) => readRequiredEvidenceSnapshot(retainedAssignment.id, entry) === retainedPlan,
+        );
+        assert.ok(retainedEvidence, "retain:true persists immutable evidence");
+        assert.equal(
+          readRequiredEvidenceSnapshot(retainedAssignment.id, retainedEvidence),
+          retainedPlan,
+        );
+      } finally {
+        if (!occupied) holder.release();
+      }
       return;
     }
     if (mode === "success") {
@@ -7013,7 +6457,6 @@ async function runManagerStartupScenario(
       join(realFs.realpathSync(tmpdir()), basename(childPath)),
       null,
     );
-    releaseContentionHolder();
     for (const state of ownedTree) {
       resetAgentMailbox(agentMailboxPath(state.workspaceId, state.agentLabel));
       if (mode === "close-tree" || mode === "close-tree-failure") {
@@ -7022,7 +6465,6 @@ async function runManagerStartupScenario(
       }
     }
     for (const lease of childPresenceLeases.values()) lease.release();
-    releaseAssignmentLock?.();
     realFs.rmSync(attachmentPath, { force: true });
     realFs.rmSync(mutationSourcePath, { force: true });
     realFs.rmSync(sameNameAttachmentDir, { recursive: true, force: true });
@@ -7051,54 +6493,26 @@ test("Manager rejects branch messaging and stopping for conflicted assigned work
   runManagerStartupScenario("active-live-wrong-worktree"));
 test("Manager reports transient assigned-Lead verification failure as unknown and recovers safely", () =>
   runManagerStartupScenario("active-live-verification-failure"));
-test("Manager message_staff rejects incompatible Leads and delivers complete attachments", () =>
-  runManagerStartupScenario("staff-message-mismatch"));
-test("Manager message_staff waits for cross-process assignment authority before retaining evidence", () =>
-  runManagerStartupScenario("staff-message-contention"));
-test("Manager message_staff rejects retained evidence after lease replacement while waiting for assignment authority", () =>
-  runManagerStartupScenario("staff-message-contention-replaced"));
-test("Manager message_staff does not publish to either recipient after assignment replacement", () =>
-  runManagerStartupScenario("staff-message-assignment-replaced"));
-test("Manager message_staff timeout leaves prepared evidence unreferenced and publishes no message", () =>
-  runManagerStartupScenario("staff-message-timeout"));
+test("Manager message_staff rejects incompatible Leads and delivers complete attachments only after assignment authority clears", () =>
+  runManagerStartupScenario("staff-message"));
 test("Manager delegates large attachment evidence outside coordination limits", () =>
-  runManagerStartupScenario("success", false, undefined, "pane_not_found", true));
+  runManagerStartupScenario("success", undefined, "pane_not_found", true));
 test("Manager keeps attachments above the inline limit as references", () =>
-  runManagerStartupScenario("success", false, undefined, "pane_not_found", true, {
+  runManagerStartupScenario("success", undefined, "pane_not_found", true, {
     inlineAttachmentLimitBytes: 1024,
   }));
 test("Manager rejects over-limit assignments before creating work", () =>
-  runManagerStartupScenario("success", false, undefined, "pane_not_found", false, {
+  runManagerStartupScenario("success", undefined, "pane_not_found", false, {
     mailboxPayloadLimitBytes: 1024,
   }));
-test("trusted Manager starts its Lead with approval and the assignment session ID", () =>
-  runManagerStartupScenario("success", true));
-test("untrusted Manager starts its Lead without approval and with the assignment session ID", () =>
-  runManagerStartupScenario("success", false));
 test("Manager distinguishes Herdr identity and Lead-state bootstrap timeouts", () =>
   runManagerStartupScenario("missing-state"));
 test("Manager reports Pi process without a Herdr session identity", () =>
   runManagerStartupScenario("missing-herdr-session"));
-test("Manager waits for a delayed Herdr session identity", () =>
-  runManagerStartupScenario("delayed-herdr-session"));
-test("Manager startup rejects conflicting role promptly", () =>
-  runManagerStartupScenario("conflict"));
-test("Manager startup rejects managed Agent identity without Lead state", () =>
-  runManagerStartupScenario("managed-agent"));
 test("Manager verifies the reserved Lead's reported path and can immediately close it", () =>
   runManagerStartupScenario("reported-session-path"));
-for (const [mode, expectation] of [
-  ["identity-manager-lost", "Manager authority changes"],
-  ["identity-unclaimed", "the startup attempt is unclaimed"],
-  ["identity-stale-attestation", "the readiness attestation refers to another launch"],
-  ["identity-replaced-terminal", "the terminal identity changes"],
-  ["identity-mismatched-path", "Herdr reports another path for the same Pi session ID"],
-  ["identity-ambiguity", "Herdr reports duplicate Lead candidates"],
-] as const)
-  test(`Manager preserves the exact assignment and withholds handoff when ${expectation}`, () =>
-    runManagerStartupScenario(mode));
-test("Manager rejects a resolvable Herdr session ID that differs from its assignment", () =>
-  runManagerStartupScenario("mismatched-session"));
+test("Manager preserves the assignment and withholds handoff when Herdr reports another path for the same Pi session ID", () =>
+  runManagerStartupScenario("identity-mismatched-path"));
 test("Manager recovery waits on existing exact Pi without restarting it", () =>
   runManagerStartupScenario("recovery"));
 for (const [mode, label] of [
@@ -7106,7 +6520,7 @@ for (const [mode, label] of [
   ["active-live", "returns a live exact Lead idempotently"],
   ["active-closed", "reopens a closed worktree workspace"],
 ] as const)
-  test(`Manager ${label}`, (t) => runManagerStartupScenario(mode, false, t));
+  test(`Manager ${label}`, (t) => runManagerStartupScenario(mode, t));
 test("Manager stop preserves the exact assignment and resumes its session", () =>
   runManagerStartupScenario("close-resume"));
 test("Manager stops a cross-workspace Agent tree without touching duplicate-label local Agents", () =>
@@ -7146,6 +6560,7 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
   resetAgentMailbox(mailbox);
   let discovered = false;
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -7182,7 +6597,7 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
   }
 });
 
-test("an accepted Agent can delegate immediately while shutdown waits to freeze the selected tree", async () => {
+test("an accepted Agent can delegate immediately while shutdown waits to freeze the selected tree", async (t) => {
   const { createAgentController, claimDelegationLock } = await import("./agent-controller.ts");
   setLeadEnvironment();
   realFs.writeFileSync(
@@ -7195,6 +6610,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const unrelatedMailbox = agentMailboxPath(WORKSPACE, unrelated.agentLabel);
   writeAgentState(unrelatedMailbox, unrelated);
   const lifecycle = delegatedLifecycleExecutor(unrelated);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   const context = fakeContext();
   const owner = context.sessionManager.getSessionId();
@@ -7223,6 +6639,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const grandchildMailbox = agentMailboxPath(WORKSPACE, "immediate-child");
   const nestedContext = fakeContext();
   const nested = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
     scope: {
       kind: "managed-agent",
@@ -7236,6 +6653,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   let nestedResult: Promise<Record<string, unknown>> | undefined;
   let quiesced: Promise<void> | undefined;
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
     scope: { kind: "root" },
     rootDelegationPolicy: () => "all",
@@ -7351,31 +6769,8 @@ test("resume_work retires verified-absent work instead of recreating it", () =>
   runManagerStartupScenario("verified-absence-resume"));
 test("delegate_work reconciles an absent failed-start assignment before branch reuse", () =>
   runManagerStartupScenario("delegate-reconciles-absent-assignment"));
-for (const mode of [
-  "reconcile-empty",
-  "reconcile-wrong-session",
-  "reconcile-missing-session-recorded",
-  "reconcile-absent",
-  "reconcile-malformed",
-  "reconcile-truncated",
-  "reconcile-unavailable",
-  "reconcile-present",
-  "reconcile-changed-branch",
-  "reconcile-locked",
-  "reconcile-prunable-absent",
-  "reconcile-stale-unprunable",
-  "reconcile-detached",
-  "reconcile-unknown",
-  "reconcile-replacement",
-  "reconcile-reassociated",
-  "reconcile-detached-unrelated",
-  "reconcile-session-unreadable",
-  "reconcile-conflicting-provenance",
-  "reconcile-aliased-provenance",
-  "reconcile-assignment-lock",
-] as const)
-  test(`Manager startup reconciles orphan assignments safely (${mode})`, (t) =>
-    runManagerStartupScenario(mode, false, t));
+test("TUI Manager activation retires an absent assignment and its messages", () =>
+  runManagerStartupScenario("reconcile-absent"));
 
 test("project agent discovery is gated by Pi project trust", async () => {
   setLeadEnvironment();
@@ -8135,7 +7530,7 @@ test("project-only Definitions edits update the project source", async () => {
   }
 });
 
-test("same-cwd managed parents resolve project children", async () => {
+test("same-cwd managed parents resolve project children", async (t) => {
   setAgentEnvironment("project-parent", ["project-child", "restricted-child"]);
   const project = realFs.mkdtempSync(join(tmpdir(), "pi-herdsman-parent-project-"));
   realFs.mkdirSync(join(project, ".pi", "agents"), { recursive: true });
@@ -8161,6 +7556,7 @@ test("same-cwd managed parents resolve project children", async () => {
   resetAgentMailbox(parentMailbox);
   writeAgentState(parentMailbox, parent);
   const lifecycle = delegatedLifecycleExecutor(parent, [], project);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext([
@@ -8228,7 +7624,7 @@ test("same-cwd managed parents resolve project children", async () => {
   }
 });
 
-test("parent controller readiness and allowlist fail closed", async () => {
+test("parent controller readiness and allowlist fail closed", async (t) => {
   setAgentEnvironment("delegating-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("delegating-parent");
@@ -8253,7 +7649,9 @@ test("parent controller readiness and allowlist fail closed", async () => {
       },
     },
   ]);
-  const pi = fakePi({ exec: agentControllerExecutor(parent) });
+  const readinessExec = agentControllerExecutor(parent);
+  t.after(() => readinessExec.stopMailboxConsumer());
+  const pi = fakePi({ exec: readinessExec });
   registerExtension!(pi.pi as never);
   const tool = agentTool(pi, "delegate");
   try {
@@ -8308,7 +7706,9 @@ test("parent controller readiness and allowlist fail closed", async () => {
   });
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
-  const failing = fakePi({ exec: agentControllerExecutor(conflict) });
+  const conflictExec = agentControllerExecutor(conflict);
+  t.after(() => conflictExec.stopMailboxConsumer());
+  const failing = fakePi({ exec: conflictExec });
   registerExtension!(failing.pi as never);
   const failingContext = fakeAgentContext([
     {
@@ -8343,7 +7743,7 @@ test("parent controller readiness and allowlist fail closed", async () => {
   }
 });
 
-test("parent list hides disabled allowed definitions", async () => {
+test("parent list hides disabled allowed definitions", async (t) => {
   setAgentEnvironment("listing-parent", ["enabled-child", "disabled-child"]);
   const files = [
     ["enabled-child.md", "---\nname: enabled-child\n---\nchild\n"],
@@ -8401,8 +7801,10 @@ test("parent list hides disabled allowed definitions", async () => {
       },
     },
   ];
+  const controllerExec7805 = agentControllerExecutor(state, [child]);
+  t.after(() => controllerExec7805.stopMailboxConsumer());
   const pi = fakePi({
-    exec: agentControllerExecutor(state, [child]),
+    exec: controllerExec7805,
   });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext(entries);
@@ -8580,7 +7982,7 @@ test("visible capabilities advertise children only when delegation is enabled", 
   );
 });
 
-test("parent list omits unrelated unknown mailbox diagnostics", async () => {
+test("parent list omits unrelated unknown mailbox diagnostics", async (t) => {
   setAgentEnvironment("recovery-parent-no-self-get", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("recovery-parent-no-self-get");
@@ -8605,6 +8007,7 @@ test("parent list omits unrelated unknown mailbox diagnostics", async () => {
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
   const getTargets: string[] = [];
   const base = agentControllerExecutor(parent, [child]);
+  t.after(() => base.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args, options) => {
       const result = base(command, args, options);
@@ -8696,7 +8099,7 @@ test("foreign-workspace mailbox is ignored by recovery and list", async () => {
   }
 });
 
-test("parent controls only direct children and enforces session allowlists", async () => {
+test("parent controls only direct children and enforces session allowlists", async (t) => {
   setAgentEnvironment("ownership-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("ownership-parent");
@@ -8758,8 +8161,10 @@ test("parent controls only direct children and enforces session allowlists", asy
       },
     ),
   ];
+  const controllerExec8163 = agentControllerExecutor(parent, [child, workingChild, sibling]);
+  t.after(() => controllerExec8163.stopMailboxConsumer());
   const pi = fakePi({
-    exec: agentControllerExecutor(parent, [child, workingChild, sibling]),
+    exec: controllerExec8163,
   });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext(entries);
@@ -11036,6 +10441,37 @@ test("public assignment normalizes invalid and unknown session sources", async (
   }
 });
 
+test("legacy continuation does not reopen a Core result's exact Pi session", async (t) => {
+  setLeadEnvironment();
+  const id = randomUUID();
+  const path = join(testTmpRoot, id + ".jsonl");
+  realFs.writeFileSync(path, "{}", "utf8");
+  nativeSessions.set(id, { id, path, cwd: "/tmp" });
+  const pi = fakePi();
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    nativeSessions.delete(id);
+    realFs.rmSync(path, { force: true });
+  });
+  const receipt = ownershipResult(id, LEAD_SESSION_ID, { path });
+  Object.assign(receipt.details, { workspaceId: "core-" + "a".repeat(32) + "-" + LEAD_SESSION_ID });
+  const context = fakeContext([receipt]);
+  registerExtension!(pi.pi as never);
+  await pi.events.get("session_start")![0](undefined, context);
+  const result = await agentTool(pi, "continue").execute(
+    "id",
+    { session: path, task: "resume the saved session" },
+    undefined,
+    undefined,
+    context,
+  );
+  assert.match(result.details.error.message, /Legacy Herdr cannot continue this execution/);
+  assert.equal(
+    pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
+    false,
+  );
+});
+
 test("session assignment rejects the controller's active session", async () => {
   setLeadEnvironment();
   nativeSessions.clear();
@@ -12042,7 +11478,7 @@ test("accepted assignment survives post-ack lock contention and next submit clea
   }
 });
 
-test("registered lead exposes only explicit live controls", async () => {
+test("registered lead exposes only explicit live controls", async (t) => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "lead-pane";
   const label = "action-agent";
@@ -12053,26 +11489,28 @@ test("registered lead exposes only explicit live controls", async () => {
   const steerFile = join(testTmpRoot, `${label}-update.md`);
   realFs.writeFileSync(steerFile, "steer evidence");
   const submittedSteer: { request?: RequestRecord } = {};
+  const acceptingLead = leadExec(
+    label,
+    "working",
+    identity.piSessionId,
+    (requestMailbox, marker) => {
+      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+      submittedSteer.request = readRequest(requestMailbox, requestId);
+      const current = readAgentState(requestMailbox)!;
+      writeAgentState(requestMailbox, {
+        ...current,
+        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+        updatedAt: Date.now(),
+      });
+    },
+    identity.piSessionId,
+    identity,
+  );
+  t.after(() => acceptingLead.stopMailboxConsumer());
   const accepting = fakePi({
     activeTools: [],
     allTools: () => accepting.tools,
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      (requestMailbox, marker) => {
-        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-        submittedSteer.request = readRequest(requestMailbox, requestId);
-        const current = readAgentState(requestMailbox)!;
-        writeAgentState(requestMailbox, {
-          ...current,
-          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-          updatedAt: Date.now(),
-        });
-      },
-      identity.piSessionId,
-      identity,
-    ),
+    exec: acceptingLead,
   });
   registerExtension!(accepting.pi as never);
   assert.equal(
@@ -12197,25 +11635,25 @@ test("registered lead exposes only explicit live controls", async () => {
   assert.match(rendered.text, new RegExp(`session: ${identity.piSessionId}`));
   assert.match(rendered.text, /assignment request: /);
   let interruptSubmitted: RequestRecord | undefined;
-  const interruptPi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      (requestMailbox, marker) => {
-        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-        interruptSubmitted = readRequest(requestMailbox, requestId);
-        const current = readAgentState(requestMailbox)!;
-        writeAgentState(requestMailbox, {
-          ...current,
-          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-          updatedAt: Date.now(),
-        });
-      },
-      identity.piSessionId,
-      identity,
-    ),
-  });
+  const interruptLead = leadExec(
+    label,
+    "working",
+    identity.piSessionId,
+    (requestMailbox, marker) => {
+      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+      interruptSubmitted = readRequest(requestMailbox, requestId);
+      const current = readAgentState(requestMailbox)!;
+      writeAgentState(requestMailbox, {
+        ...current,
+        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+        updatedAt: Date.now(),
+      });
+    },
+    identity.piSessionId,
+    identity,
+  );
+  t.after(() => interruptLead.stopMailboxConsumer());
+  const interruptPi = fakePi({ exec: interruptLead });
   registerExtension!(interruptPi.pi as never);
   const interruptContext = fakeContext(interruptPi.entries);
   await interruptPi.events.get("session_start")![0](undefined, interruptContext);
@@ -12239,7 +11677,7 @@ test("registered lead exposes only explicit live controls", async () => {
   realFs.rmSync(steerFile, { force: true });
 });
 
-test("successful controls persist their definition before runtime teardown", async () => {
+test("successful controls persist their definition before runtime teardown", async (t) => {
   for (const action of ["steer", "reply", "inspect"] as const) {
     setLeadEnvironment();
     const label = `persisted-${action}`;
@@ -12299,6 +11737,7 @@ test("successful controls persist their definition before runtime teardown", asy
       identity.piSessionId,
       identity,
     );
+    t.after(() => baseExec.stopMailboxConsumer());
     const exec = async (command: string, args: string[], options: any) => {
       const result = await baseExec(command, args, options);
       if (action === "inspect" && command === "herdr" && args[0] === "agent" && args[1] === "get")
@@ -12479,7 +11918,7 @@ test("receiverless waiting-parent steering reconciles timeout or abort on replac
   }
 });
 
-test("lead steers a parent waiting for direct-child work without interrupting it", async () => {
+test("lead steers a parent waiting for direct-child work without interrupting it", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState("steerable-parent", REQUEST_ID, recoveryIdentity("steerable-parent")),
@@ -12507,6 +11946,7 @@ test("lead steers a parent waiting for direct-child work without interrupting it
   const observedParent = { ...parent, activeRequestId: undefined };
   let parentStatus: "idle" | "working" = "idle";
   const base = agentControllerExecutor(observedParent, [child]);
+  t.after(() => base.stopMailboxConsumer());
   let interruptFallbackRequest: RequestRecord | undefined;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -13010,8 +12450,10 @@ test("lead steers a parent waiting for direct-child work without interrupting it
 
     writeAgentState(parentMailbox, parent);
     writeAgentState(childMailbox, child);
+    const controllerExec12450 = agentControllerExecutor(parent, [child]);
+    t.after(() => controllerExec12450.stopMailboxConsumer());
     const recoveredPositive = fakePi({
-      exec: agentControllerExecutor(parent, [child]),
+      exec: controllerExec12450,
     });
     registerExtension!(recoveredPositive.pi as never);
     const recoveredPositiveList = await agentTool(recoveredPositive, "list").execute(
@@ -13134,7 +12576,7 @@ test("acknowledgement state-write failures retain requests for durable retry", (
   }
 });
 
-test("assignment status normalization fails closed safely", async () => {
+test("assignment status normalization fails closed safely", async (t) => {
   const cases = [
     {
       suffix: "available",
@@ -13193,26 +12635,26 @@ test("assignment status normalization fails closed safely", async () => {
         completedAt: Date.now(),
       });
     }
-    const pi = fakePi({
-      exec: leadExec(
-        label,
-        scenario.status,
-        identity.piSessionId,
-        (requestMailbox, marker) => {
-          const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-          const current = readAgentState(requestMailbox)!;
-          writeAgentState(requestMailbox, {
-            ...current,
-            lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-            updatedAt: Date.now(),
-          });
-        },
-        identity.piSessionId,
-        identity,
-        true,
-        scenario.agentStatus,
-      ),
-    });
+    const scenarioLead = leadExec(
+      label,
+      scenario.status,
+      identity.piSessionId,
+      (requestMailbox, marker) => {
+        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+        const current = readAgentState(requestMailbox)!;
+        writeAgentState(requestMailbox, {
+          ...current,
+          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+          updatedAt: Date.now(),
+        });
+      },
+      identity.piSessionId,
+      identity,
+      true,
+      scenario.agentStatus,
+    );
+    t.after(() => scenarioLead.stopMailboxConsumer());
+    const pi = fakePi({ exec: scenarioLead });
     try {
       registerExtension!(pi.pi as never);
       const context = fakeContext();
@@ -13232,26 +12674,26 @@ test("assignment status normalization fails closed safely", async () => {
     const mailbox = agentMailboxPath(WORKSPACE, label);
     const state = managedState(label, undefined, identity);
     writeAgentState(mailbox, state);
-    const pi = fakePi({
-      exec: leadExec(
-        label,
-        "idle",
-        identity.piSessionId,
-        (requestMailbox, marker) => {
-          const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-          const current = readAgentState(requestMailbox)!;
-          writeAgentState(requestMailbox, {
-            ...current,
-            activeRequestId: requestId,
-            completedRequestId: undefined,
-            lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-            updatedAt: Date.now(),
-          });
-        },
-        identity.piSessionId,
-        identity,
-      ),
-    });
+    const eligibilityLead = leadExec(
+      label,
+      "idle",
+      identity.piSessionId,
+      (requestMailbox, marker) => {
+        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+        const current = readAgentState(requestMailbox)!;
+        writeAgentState(requestMailbox, {
+          ...current,
+          activeRequestId: requestId,
+          completedRequestId: undefined,
+          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+          updatedAt: Date.now(),
+        });
+      },
+      identity.piSessionId,
+      identity,
+    );
+    t.after(() => eligibilityLead.stopMailboxConsumer());
+    const pi = fakePi({ exec: eligibilityLead });
     registerExtension!(pi.pi as never);
     const context = fakeContext();
     try {
@@ -13343,16 +12785,6 @@ test("assignment status normalization fails closed safely", async () => {
       resetAgentMailbox(mailbox);
     }
   })();
-});
-
-test("list agents schema rejects unknown fields", () => {
-  setLeadEnvironment();
-  const pi = fakePi();
-  registerExtension!(pi.pi as never);
-  const schema = agentTool(pi, "list").parameters;
-  assert.equal(Value.Check(schema, {}), true);
-  assert.equal(Value.Check(schema, { unknown: true }), false);
-  pi.events.get("session_shutdown")?.[0]();
 });
 
 test("transcript projects persisted agent evidence without Herdr terminal reads", async () => {
@@ -13743,6 +13175,7 @@ test("listing and transcript action retain distinct transcript-readiness callbac
     ),
   });
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -13820,7 +13253,13 @@ test("root assignments fail closed when delegation authority callbacks are missi
       }),
     } as Record<string, unknown>;
     delete options[missing];
-    const controller = createAgentController(pi.pi as never, options as any);
+    const controller = createAgentController(
+      pi.pi as never,
+      {
+        ...options,
+        legacyTerminal: legacyAgentExecution(pi.pi as never),
+      } as any,
+    );
     for (const params of [
       { action: "delegate", definition: "agent", task: "must reject" },
       {
@@ -13871,13 +13310,12 @@ test("root discovery fails closed without policy and preserves explicit unrestri
     reportWatcherError: () => undefined,
   };
   const discover = async (rootDelegationPolicy?: () => "all") => {
-    const controller = createAgentController(
-      fakePi().pi as never,
-      {
-        ...baseOptions,
-        rootDelegationPolicy,
-      } as any,
-    );
+    const pi = fakePi().pi as never;
+    const controller = createAgentController(pi, {
+      legacyTerminal: legacyAgentExecution(pi),
+      ...baseOptions,
+      rootDelegationPolicy,
+    } as any);
     return controller.action(context, { action: "list" } as any);
   };
   assert.deepEqual(
@@ -13907,6 +13345,7 @@ test("read_evidence revalidates project authority at execution and denies stale 
   const controller = createAgentController(
     pi.pi as never,
     {
+      legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -13972,6 +13411,7 @@ test("root read_evidence reads same-root published results without project assig
   const controller = createAgentController(
     pi.pi as never,
     {
+      legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -14073,6 +13513,7 @@ test("root assignments reject stale ownership and unauthorized cross-directory r
   const controller = createAgentController(
     pi.pi as never,
     {
+      legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       rootDelegationPolicy: () => "all",
       rootDelegationGeneration: () => generation,

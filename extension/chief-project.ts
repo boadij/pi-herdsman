@@ -59,6 +59,9 @@ import {
   startHerdrManagerInPane,
   type HerdrManagerPaneSelection,
 } from "./herdr.ts";
+import { launchCoreCoordinator, settleCoreCoordinatorReady } from "./herdr-core-execution.ts";
+import { coreStartupProof, type OrdinaryCoreBinding } from "./herdr-core.ts";
+import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import { ensureManagerGitRepository } from "./manager-git.ts";
 import { readSavedManagerSession } from "./manager-recovery.ts";
 import {
@@ -86,6 +89,7 @@ import {
   readCoordinatorStartAttempt,
   matchesStartupAttestation,
   sameManagerDescriptor,
+  requireHerdrManagerPlacement,
   verifyManagerCoordinationAuthority,
   writeCoordinatorStartAttempt,
   type ChiefDescriptor,
@@ -116,7 +120,10 @@ export type PrepareRepositoryParams =
   | { source: string; destination?: string };
 
 export type StartCoordinatorParams =
-  | { role: "manager"; workspace: string; definition?: string; message?: never }
+  | ({ role: "manager"; definition?: string; message?: never } & (
+      | { workspace: string; checkout?: never }
+      | { workspace?: never; checkout: string }
+    ))
   | { role: "lead"; workspace: string; definition?: string; message?: string };
 type Session = { id: string; path: string };
 type LaunchGuard = {
@@ -124,18 +131,18 @@ type LaunchGuard = {
   chiefRoot: string;
   action: "start" | "resume";
   session: Session;
-  workspaceId: string;
-  tabId: string;
-  paneId: string;
-  terminalId: string;
   launchId?: string;
   previousCoordinator?: string;
   definition?: string;
   launchConfiguration?: string;
-};
+} & (
+  | { core?: never; workspaceId: string; tabId: string; paneId: string; terminalId: string }
+  | { core: true; workspaceId?: never; tabId?: never; paneId?: never; terminalId?: never }
+);
 function matchesManagerGuard(attempt: CoordinatorStartAttempt, guard: LaunchGuard): boolean {
   return (
     attempt.role === "manager" &&
+    !!attempt.core === !!guard.core &&
     attempt.launchId === guard.launchId &&
     attempt.sessionId === guard.session.id &&
     sameObservedSessionPath(attempt.sessionFile, guard.session.path) &&
@@ -182,7 +189,7 @@ function requireLaunchAttempt(runtime: SupervisionRuntime, expected: Coordinator
 
 const LAUNCH_GUARD_MAX_BYTES = 8192;
 
-export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
+export function listUnsettledManagerLaunches(runtime?: SupervisionRuntime): {
   complete: boolean;
   sessions: string[];
 } {
@@ -204,7 +211,7 @@ export function listUnsettledManagerLaunches(runtime: SupervisionRuntime): {
   for (const name of names.filter((entry) => /^[0-9a-f]{64}\.json\.unsettled$/u.test(entry))) {
     try {
       const guard = readLaunchGuard(join(directory, name));
-      if (guard?.chiefRoot === runtime.root) sessions.push(guard.session.id);
+      if (guard && (!runtime || guard.chiefRoot === runtime.root)) sessions.push(guard.session.id);
     } catch {
       complete = false;
     }
@@ -227,10 +234,18 @@ function readLaunchGuard(path: string): LaunchGuard | undefined {
     !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(record.session.id) ||
     !identity(record.session.path) ||
     !isAbsolute(record.session.path) ||
-    !identity(record.workspaceId) ||
-    !identity(record.tabId) ||
-    !identity(record.paneId) ||
-    !identity(record.terminalId) ||
+    (record.core === true
+      ? record.action !== "start" ||
+        !record.launchId ||
+        record.workspaceId !== undefined ||
+        record.tabId !== undefined ||
+        record.paneId !== undefined ||
+        record.terminalId !== undefined
+      : record.core !== undefined ||
+        !identity(record.workspaceId) ||
+        !identity(record.tabId) ||
+        !identity(record.paneId) ||
+        !identity(record.terminalId)) ||
     (record.launchId !== undefined &&
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(record.launchId)) ||
     (record.previousCoordinator !== undefined && !identity(record.previousCoordinator)) ||
@@ -321,6 +336,10 @@ type Host = {
   build: RuntimeBuild;
   extensionPath: string;
   managerTools?: readonly string[];
+  coreOwner?(): OrdinaryCoreBinding;
+  verifyCoreManager?(ctx: ExtensionContext, descriptor: ManagerDescriptor): Promise<boolean>;
+  assertCoreActivation?(): void;
+  chiefLeaseId?(): string;
   resolveDefinition?(category: "manager", name: string, projectRoot?: string): AgentDefinition;
   remoteIdentity(
     ctx: ExtensionContext,
@@ -341,6 +360,7 @@ function partial(
   stage: string,
   error: unknown,
   placement?: HerdrManagerPreparationFailure["placement"],
+  session?: Session,
 ): ProjectResult {
   const launch = error instanceof AggregateError ? error.cause : error;
   const primary = launch instanceof HerdrStartFailure ? launch.cause : launch;
@@ -367,6 +387,7 @@ function partial(
         }
       : {}),
     ...(placement ? { placement } : {}),
+    ...(session ? { session } : {}),
   };
 }
 
@@ -535,28 +556,34 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     assertCurrent = captureManagerDescriptor(repository.canonicalRepoKey).assertCurrent,
   ) {
     const { signal } = ctx;
-    const scope = await localRepositoryScope(
-      pi,
-      { ...ctx, cwd: repository.checkoutPath },
-      descriptor.workspaceId,
-      signal,
-    );
-    if (
-      !scope.isPrimary ||
-      scope.repoKey !== descriptor.repoKey ||
-      scope.canonicalRepoKey !== repository.canonicalRepoKey ||
-      !sameDirectory(scope.checkoutPath, repository.checkoutPath)
-    )
-      throw new Error("Manager Herdr repository placement changed");
-    verifyManagerCoordinationAuthority(
-      descriptor,
-      readLeadCoordinationState(runtime, descriptor.piSessionId),
-      host.build,
-      requireCompatibleBuild,
-    );
-    if (!(await host.remoteIdentity(ctx, descriptor)))
-      throw new Error("Manager Herdr placement or session identity could not be verified");
-    await verifyPaneProcess(ctx, repository, descriptor, descriptor.claim.pid, terminalId);
+    if (descriptor.nativeIdentity && host.coreOwner) {
+      if (!(await host.verifyCoreManager?.(ctx, descriptor)))
+        throw new Error("Core Manager identity could not be verified");
+    } else {
+      const placement = requireHerdrManagerPlacement(descriptor);
+      const scope = await localRepositoryScope(
+        pi,
+        { ...ctx, cwd: repository.checkoutPath },
+        placement.workspaceId,
+        signal,
+      );
+      if (
+        !scope.isPrimary ||
+        scope.repoKey !== descriptor.repoKey ||
+        scope.canonicalRepoKey !== repository.canonicalRepoKey ||
+        !sameDirectory(scope.checkoutPath, repository.checkoutPath)
+      )
+        throw new Error("Manager Herdr repository placement changed");
+      verifyManagerCoordinationAuthority(
+        descriptor,
+        readLeadCoordinationState(runtime, descriptor.piSessionId),
+        host.build,
+        requireCompatibleBuild,
+      );
+      if (!(await host.remoteIdentity(ctx, placement)))
+        throw new Error("Manager Herdr placement or session identity could not be verified");
+      await verifyPaneProcess(ctx, repository, placement, placement.claim.pid, terminalId);
+    }
     await host.assertChief(ctx);
     assertCurrent();
     const current = readManagerDescriptorStatus(runtime, repository.canonicalRepoKey);
@@ -567,7 +594,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
   async function verifyPaneProcess(
     ctx: ExtensionContext,
     repository: Repository,
-    placement: Pick<ManagerDescriptor, "paneId" | "tabId" | "workspaceId">,
+    placement: { paneId: string; tabId: string; workspaceId: string },
     pid: number,
     terminalId?: string,
   ) {
@@ -590,7 +617,10 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
   async function verifyStartupGeneration(
     ctx: ExtensionContext,
     state: LeadCoordinationState,
-    placement: Pick<CoordinatorStartAttempt, "sessionFile" | "workspaceId" | "tabId" | "paneId">,
+    placement: Pick<
+      Extract<CoordinatorStartAttempt, { workspaceId: string }>,
+      "sessionFile" | "workspaceId" | "tabId" | "paneId"
+    >,
     role: "manager" | "lead",
     options: { managerPid?: number; admission?: ProcessLockClaim } = {},
   ): Promise<boolean> {
@@ -642,14 +672,16 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     assertCurrent: () => void,
     admission?: ProcessLockClaim,
   ): Promise<boolean> {
+    if (guard.core) return false;
     const { session } = guard;
+    const placement = requireHerdrManagerPlacement(descriptor);
     if (
       descriptor.piSessionId !== session.id ||
       !descriptor.piSessionFile ||
       !sameObservedSessionPath(descriptor.piSessionFile, session.path) ||
-      descriptor.workspaceId !== guard.workspaceId ||
-      descriptor.tabId !== guard.tabId ||
-      descriptor.paneId !== guard.paneId
+      placement.workspaceId !== guard.workspaceId ||
+      placement.tabId !== guard.tabId ||
+      placement.paneId !== guard.paneId
     )
       throw new Error("Manager lease does not match the requested Pi session and pane");
     const currentRecovery = () =>
@@ -847,9 +879,22 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     definitionName: string | undefined,
     ctx: ExtensionContext,
   ): Promise<ProjectResult> {
-    const admission = acquireCoordinatorAdmission();
+    const core = host.coreOwner?.();
+    const native = core && {
+      backend: "core" as const,
+      endpoint: core.server.endpoint,
+      serverId: core.server.id,
+    };
+    const admission = acquireCoordinatorAdmission(undefined, native);
     try {
-      return await manageUnderAdmission(action, workspaceId, definitionName, ctx, admission.claim);
+      return await manageUnderAdmission(
+        action,
+        workspaceId,
+        definitionName,
+        ctx,
+        admission.claim,
+        core,
+      );
     } finally {
       admission.release();
     }
@@ -861,14 +906,24 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     definitionName: string | undefined,
     ctx: ExtensionContext,
     admissionClaim: ProcessLockClaim,
+    core?: OrdinaryCoreBinding,
   ): Promise<ProjectResult> {
     await host.assertChief(ctx);
+    if (core && action !== "start") throw new Error("Core Manager recovery is unavailable");
     const { signal } = ctx;
-    if (!workspaceId.trim() || workspaceId.includes("\0"))
-      throw new Error("workspace must be an exact Herdr workspace ID");
+    if (!workspaceId.trim() || workspaceId.includes("\0") || (core && !isAbsolute(workspaceId)))
+      throw new Error(
+        core
+          ? "checkout must be an exact primary Git checkout path"
+          : "workspace must be an exact Herdr workspace ID",
+      );
     const resolvePrimaryWorkspace = async (): Promise<Repository> => {
       await host.assertChief(ctx);
-      const repository = await primaryWorkspaceRepository(pi, ctx, workspaceId, signal);
+      const repository = core
+        ? await gitRepositoryScope(pi, workspaceId, signal)
+        : await primaryWorkspaceRepository(pi, ctx, workspaceId, signal);
+      if (core && (!repository.isPrimary || repository.checkoutPath !== workspaceId))
+        throw new Error("Core Manager requires the exact canonical primary Git checkout path");
       await host.assertChief(ctx);
       return repository;
     };
@@ -876,7 +931,13 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
     const repositoryPath = repository.checkoutPath;
     const verifyAdmission = () => {
       signal?.throwIfAborted();
-      if (!coordinatorAdmissionClaimIsCurrent(admissionClaim))
+      if (
+        !coordinatorAdmissionClaimIsCurrent(
+          admissionClaim,
+          undefined,
+          core && { backend: "core", endpoint: core.server.endpoint, serverId: core.server.id },
+        )
+      )
         throw new Error("Coordinator admission changed during Manager startup reconciliation");
     };
     const verifyPrimaryWorkspace = async () => {
@@ -885,15 +946,15 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         !sameDirectory(current.checkoutPath, repositoryPath) ||
         !sameDirectory(current.canonicalRepoKey, repository.canonicalRepoKey)
       )
-        throw new Error("Selected Herdr primary Git workspace changed before tab creation");
+        throw new Error("Selected primary Git checkout changed before Manager launch");
     };
     let stage = "manager_check";
     let placement: HerdrManagerPreparationFailure["placement"] | undefined;
+    let session: Session | undefined;
     try {
       const { canonicalRepoKey } = repository;
       const runtime = host.runtime();
       const lock = claimChiefManagerStartupLock(canonicalRepoKey);
-      let session: Session | undefined;
       let attempt: Extract<CoordinatorStartAttempt, { phase: "pending" }> | undefined;
       let launchMayHaveStarted = false;
       let failure: { error: unknown } | undefined;
@@ -908,6 +969,32 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         return readLaunchGuard(guardPath);
       };
       try {
+        const withCoreAuthority = <T>(leaseId: string, perform: () => T) => {
+          verifyAdmission();
+          if (!host.assertCoreActivation || host.chiefLeaseId?.() !== leaseId)
+            throw new Error("Core Chief lease changed");
+          host.assertCoreActivation();
+          assertCurrent();
+          return perform();
+        };
+        const coreManagerReady = (
+          guard: LaunchGuard,
+          execution: ReturnType<typeof coreStartupProof>,
+        ) => {
+          const status = readStatus();
+          const descriptor = status?.descriptor;
+          const recovery = readManagerRecoveryReference(runtime, canonicalRepoKey);
+          return (
+            isDeepStrictEqual(readGuard(), guard) &&
+            !!status?.live &&
+            !!descriptor?.nativeIdentity &&
+            descriptor.claim.pid === execution.process.pid &&
+            isDeepStrictEqual(descriptor.nativeIdentity.binding, execution) &&
+            !!recovery &&
+            matchesSession(recovery, guard.session) &&
+            readSavedRole(guard.session, repositoryPath) === "manager"
+          );
+        };
         await host.assertChief(ctx);
         stage = "unsettled_launch";
         let priorGuard: LaunchGuard | undefined;
@@ -923,6 +1010,35 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           if (priorGuard.chiefRoot !== runtime.root)
             throw new Error(
               "A prior Manager launch from another Pi profile or Herdr socket is unsettled. Reconcile it in the originating runtime before retrying.",
+            );
+          if (core && priorGuard.core) {
+            const guard = priorGuard;
+            const prior = readCoordinatorStartupRecord(runtime, guard.session.id);
+            if (
+              prior?.version === 2 &&
+              prior.phase === "claimed" &&
+              prior.core &&
+              matchesManagerGuardRecord(prior, guard, repository) &&
+              host.chiefLeaseId?.() === prior.core.leaseId &&
+              (definitionName === undefined || definitionName === prior.definition)
+            ) {
+              await verifyPrimaryWorkspace();
+              const leaseId = prior.core.leaseId;
+              const ready = await settleCoreCoordinatorReady(core, ctx, runtime, prior, {
+                build: host.build,
+                launchConfiguration: guard.launchConfiguration,
+                signal,
+                withAuthority: (perform) => withCoreAuthority(leaseId, perform),
+                verifyReady: (execution) => coreManagerReady(guard, execution),
+                afterSettlement: () => clearLaunchGuard(guardPath),
+              });
+              assertCurrent();
+              if (ready) return { status: "already_running", repository: repositoryPath };
+            }
+          }
+          if (priorGuard.core || core)
+            throw new Error(
+              "A prior Manager launch is unsettled; reconcile the exact attempt before retrying",
             );
           try {
             const active = readStatus();
@@ -1013,6 +1129,8 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
             prior.sessionId !== requestedSessionId
           )
             continue;
+          if (core || (prior.version === 2 && prior.core))
+            throw new Error("Conflicting Core startup evidence must be verified by its owner");
           await verifyPrimaryWorkspace();
           const absent = () =>
             coordinatorLaunchPaneAbsent(
@@ -1142,6 +1260,105 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
           omitBodyPrompt: true,
         });
         const launchConfiguration = coordinatorLaunchConfiguration(definition, repositoryPath);
+        if (core) {
+          stage = "session";
+          const projectTrusted = new ProjectTrustStore(agentDir).get(repositoryPath) === true;
+          if (!projectTrusted) throw new Error("Core Manager requires a trusted checkout");
+          await verifyPrimaryWorkspace();
+          assertCurrent();
+          const target = (session = reserveCoordinatorSession(
+            repositoryPath,
+            coordinatorSessionDirectory(repositoryPath, agentDir),
+          ));
+          const launchId = randomUUID();
+          const leaseId = host.chiefLeaseId?.();
+          if (!leaseId || !host.assertCoreActivation)
+            throw new Error("Core Chief authority is unavailable");
+          const guard: LaunchGuard = {
+            version: 1,
+            chiefRoot: runtime.root,
+            action: "start",
+            session: target,
+            core: true,
+            launchId,
+            launchConfiguration,
+          };
+          stage = "launch";
+          try {
+            const ready = await launchCoreCoordinator(
+              core,
+              ctx,
+              runtime,
+              {
+                version: 2,
+                phase: "pending",
+                role: "manager",
+                createdAt: Date.now(),
+                launchId,
+                sessionId: target.id,
+                sessionFile: target.path,
+                canonicalRepoKey,
+                checkoutPath: repositoryPath,
+                definition: selectedName,
+                admission: admissionClaim,
+                core: { owner: coreStartupProof(core), leaseId },
+              },
+              {
+                extensionPath: host.extensionPath,
+                agentArgs: launchArgs,
+                signal,
+                withAuthority: (perform) => withCoreAuthority(leaseId, perform),
+                launch: { launchId, build: host.build, configuration: launchConfiguration },
+                assertCurrent,
+                beforeDispatch() {
+                  if (
+                    readStatus()?.live ||
+                    readManagerRecoveryReference(runtime, canonicalRepoKey) ||
+                    readGuard()
+                  )
+                    throw new Error("Manager authority or startup evidence appeared before launch");
+                  writeLaunchGuard(guardPath, guard);
+                  launchMayHaveStarted = true;
+                  syncLaunchGuardDirectory(guardPath);
+                },
+                verifyReady: (execution) => coreManagerReady(guard, execution),
+                afterSettlement: () => clearLaunchGuard(guardPath),
+              },
+            );
+            stage = "readiness";
+            const deadline = Date.now() + STARTUP_TIMEOUT_MS;
+            while (Date.now() < deadline) {
+              await host.assertChief(ctx);
+              const verified = await ready();
+              assertCurrent();
+              if (verified)
+                return { status: "started", repository: repositoryPath, definition: selectedName };
+              await delay(100, undefined, { signal });
+            }
+            throw new Error(
+              "Core Manager readiness unverified; preserve the exact launch and do not retry",
+            );
+          } catch (error) {
+            failure = { error };
+            if (
+              stage === "launch" &&
+              launchMayHaveStarted &&
+              !(error instanceof TerminalLaunchUnverified)
+            ) {
+              try {
+                assertCurrent();
+                clearLaunchGuard(guardPath);
+              } catch (cleanupError) {
+                failure.error = new AggregateError(
+                  [error, cleanupError],
+                  `${String(error)}; unused Manager launch guard could not be cleared: ${String(cleanupError)}`,
+                  { cause: error },
+                );
+              }
+            }
+            return partial(repositoryPath, stage, failure.error, undefined, target);
+          }
+        }
         requireHerdrPiIntegration(agentDir);
         stage = "workspace";
         const assertCurrentAuthority = () => host.assertChief(ctx);
@@ -1343,6 +1560,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       const primary = error instanceof AggregateError ? error.cause : error;
       if (primary instanceof HerdrManagerPreparationFailure)
         return partial(repositoryPath, primary.stage, error, primary.placement);
+      if (core && session) return partial(repositoryPath, stage, error, undefined, session);
       if (placement || stage === "unsettled_launch" || stage === "recovery")
         return partial(repositoryPath, stage, error, placement);
       throw error;
@@ -1389,10 +1607,16 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       const status = readManagerDescriptorStatus(host.runtime(), repository.canonicalRepoKey);
       if (status?.live) {
         try {
-          const group = await worktreeGroupScope(pi, ctx, status.descriptor.workspaceId, signal);
+          const group = await worktreeGroupScope(
+            pi,
+            ctx,
+            requireHerdrManagerPlacement(status.descriptor).workspaceId,
+            signal,
+          );
+          const managerPlacement = requireHerdrManagerPlacement(status.descriptor);
           activeManager =
             group.workspaceIds.includes(workspaceId) &&
-            !!(await host.remoteIdentity(ctx, status.descriptor));
+            !!(await host.remoteIdentity(ctx, managerPlacement));
         } catch (error) {
           if (message)
             throw new Error(
@@ -1441,6 +1665,7 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
       expectedConfiguration?: string,
       admission?: ProcessLockClaim,
     ) => {
+      if (attempt.core) return false;
       const state = readLeadCoordinationState(runtime, attempt.sessionId);
       if (
         !matchesStartupAttestation(state, attempt, host.build) ||
@@ -1673,7 +1898,13 @@ export function createChiefProjectRuntime(pi: ExtensionAPI, host: Host) {
         case "manager":
           if (params.message !== undefined)
             throw new Error("Only an ordinary Lead may receive an initial message");
-          return manage("start", params.workspace, params.definition, ctx);
+          if ((params.checkout !== undefined) !== !!host.coreOwner)
+            throw new Error(
+              host.coreOwner
+                ? "Core Manager requires a checkout path"
+                : "Manager requires a Herdr workspace ID",
+            );
+          return manage("start", params.checkout ?? params.workspace!, params.definition, ctx);
         case "lead":
           return startLead(params.workspace, params.definition, params.message, ctx);
         default:

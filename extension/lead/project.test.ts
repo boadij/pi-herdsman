@@ -1,6 +1,7 @@
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { join, resolve, toNamespacedPath } from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
@@ -25,6 +26,7 @@ import { acquireProcessLock, coordinatorAdmissionClaimIsCurrent } from "../lock.
 import { OperationError } from "../errors.ts";
 import {
   herdsmanDataRoot,
+  requiredEvidenceDirectory,
   persistRequiredEvidenceSnapshot,
   readRequiredEvidenceSnapshot,
 } from "../storage.ts";
@@ -47,6 +49,14 @@ const {
   reportCoordinatorStartupFailure,
   readProjectAssignment,
   writeProjectAssignment,
+  retireProjectAssignment,
+  removeProjectAssignment,
+  removeProjectMessagesForAssignment,
+  listProjectMessages,
+  writeProjectMessage,
+  sameManagerDescriptor,
+  readManagerDescriptorStatus,
+  managerDescriptorPath,
 } = await import("../supervision.ts");
 const { claimManagerLease, supervisionRuntime } = await import("../supervision.ts");
 const { getAgentDir, ProjectTrustStore, SessionManager, SettingsManager } =
@@ -627,6 +637,206 @@ test("Coordinator marker guard accepts normal unregistration but rejects a new g
   }
 });
 
+function reconciliation(t: TestContext) {
+  const repoKey = realFs.realpathSync(realFs.mkdtempSync(join(tmpdir(), "reconcile-")));
+  t.after(() => realFs.rmSync(repoKey, { recursive: true, force: true }));
+  const runtime = supervisionRuntime();
+  const managerLease = claimManagerLease(
+    {
+      build: HERDSMAN_BUILD,
+      piSessionId: randomUUID(),
+      paneId: "manager-pane",
+      tabId: "manager-tab",
+      workspaceId: WORKSPACE,
+      repoKey,
+      canonicalRepoKey: repoKey,
+    },
+    runtime,
+  );
+  t.after(() => managerLease.release());
+  const ctx = fakeContext() as any;
+  ctx.cwd = repoKey;
+  ctx.sessionManager.getSessionId = () => managerLease.descriptor.piSessionId;
+  const errors: Error[] = [];
+  const primary = `worktree ${repoKey}\0HEAD ${"a".repeat(40)}\0branch refs/heads/main\0\0`;
+  const observations = { inventory: () => primary, occupied: () => {} };
+  const transitions = createLeadRoleTransitions(
+    { chiefMode: "inactive", controllerRole: "manager", managerLease } as any,
+    {
+      pi: {
+        exec: async (_command: string, args: string[]) => ({
+          stdout: args[0] === "worktree" ? observations.inventory() : repoKey,
+          code: 0,
+          stderr: "",
+        }),
+      },
+      supervisionRuntime,
+      readManagerDescriptorStatus,
+      sameManagerDescriptor,
+      readLeadCoordinationState: () => ({
+        role: "manager",
+        piSessionId: managerLease.descriptor.piSessionId,
+      }),
+      requireCompatibleBuild: () => {},
+      worktreeGroupScope: async () => ({ repoKey }),
+      projectAssignmentPath,
+      acquireProcessLock,
+      readProjectAssignment,
+      retireProjectAssignment,
+      removeProjectMessagesForAssignment,
+      delay: async () => observations.occupied(),
+      appendDurableError: (_pi: unknown, _ctx: unknown, _type: string, error: Error) =>
+        errors.push(error),
+    } as any,
+  );
+  const assignment = {
+    version: 2 as const,
+    repoKey,
+    branch: "feature/orphan",
+    id: randomUUID(),
+    text: "task",
+  };
+  const current = () => readProjectAssignment(runtime, repoKey, assignment.branch);
+  return {
+    runtime,
+    assignment,
+    primary,
+    observations,
+    errors,
+    current,
+    reconcile: () => transitions.reconcileProjectAssignments(ctx, repoKey, WORKSPACE, repoKey),
+  };
+}
+
+test("reconciliation requires complete initial and final inventories and the same assignment", async (t) => {
+  const { runtime, assignment, primary, observations, current, reconcile } = reconciliation(t);
+  let reads = 0;
+  observations.inventory = () => (++reads === 1 ? "incomplete" : primary);
+  await reconcile();
+  assert.equal(reads, 0);
+  writeProjectAssignment(runtime, assignment);
+  await reconcile();
+  assert.deepEqual(current(), assignment);
+  observations.inventory = () => (++reads === 3 ? "incomplete" : primary);
+  await reconcile();
+  assert.equal(reads, 3);
+  assert.deepEqual(current(), assignment);
+  const survivor = join(assignment.repoKey, "reused");
+  mkdirSync(survivor);
+  observations.inventory = () =>
+    ++reads === 4
+      ? primary
+      : primary + `worktree ${survivor}\0HEAD ${"b".repeat(40)}\0branch refs/heads/other\0\0`;
+  await reconcile();
+  assert.deepEqual(current(), assignment);
+  const replacement = { ...assignment, id: randomUUID() };
+  observations.inventory = () => {
+    removeProjectAssignment(runtime, assignment.repoKey, assignment.branch);
+    writeProjectAssignment(runtime, replacement);
+    return primary;
+  };
+  await reconcile();
+  assert.deepEqual(current(), replacement);
+});
+
+test("reconciliation protects surviving checkouts and retries contention before message cleanup", async (t) => {
+  const { runtime, assignment, primary, observations, current, reconcile } = reconciliation(t);
+  const { repoKey, branch, id } = assignment;
+  const checkoutPath = join(repoKey, "linked");
+  const recorded = { ...assignment, checkoutPath, piSessionFile: join(repoKey, "missing.jsonl") };
+  writeProjectAssignment(runtime, recorded);
+  writeProjectMessage(
+    {
+      version: 2,
+      id: randomUUID(),
+      repoKey,
+      branch,
+      fromSessionId: id,
+      text: "pending",
+      createdAt: Date.now(),
+    },
+    runtime,
+  );
+  const messages = () => listProjectMessages(runtime, repoKey, branch);
+  const linked = primary + `worktree ${checkoutPath}\0HEAD ${"b".repeat(40)}\0detached\0`;
+  for (const suffix of ["", "locked busy\0prunable missing\0"]) {
+    observations.inventory = () => linked + suffix + "\0";
+    await reconcile();
+    assert.deepEqual(current(), recorded);
+  }
+  observations.inventory = () => linked + "prunable missing\0\0";
+  const lock = acquireProcessLock(projectAssignmentPath(runtime, repoKey, branch) + ".lock");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  observations.occupied = () => t.mock.timers.tick(2_000);
+  try {
+    await reconcile();
+    assert.deepEqual(current(), recorded);
+    assert.equal(messages().length, 1);
+  } finally {
+    lock.release();
+    t.mock.timers.reset();
+  }
+  await reconcile();
+  assert.equal(current(), undefined);
+  assert.deepEqual(messages(), []);
+});
+
+test("reconciliation distinguishes unavailable, conflicting, aliased and verified session checkout provenance", async (t) => {
+  const { runtime, assignment, primary, observations, current, reconcile, errors } =
+    reconciliation(t);
+  const { repoKey, id } = assignment;
+  const piSessionFile = join(repoKey, "session.jsonl");
+  const checkoutPath = join(repoKey, "linked");
+  const saved = { ...assignment, piSessionFile };
+  const header = (cwd: string, session = id) =>
+    realFs.writeFileSync(
+      piSessionFile,
+      JSON.stringify({ type: "session", id: session, cwd }) + "\n",
+    );
+  writeProjectAssignment(runtime, saved);
+  await reconcile();
+  assert.deepEqual(current(), saved);
+  const recorded = { ...saved, checkoutPath };
+  writeProjectAssignment(runtime, recorded);
+  header(checkoutPath, randomUUID());
+  await reconcile();
+  assert.deepEqual(current(), recorded);
+  header(join(repoKey, "different"));
+  await reconcile();
+  assert.deepEqual(current(), recorded);
+  assert.equal(errors.length, 2);
+  mkdirSync(checkoutPath);
+  const alias =
+    process.platform === "win32" ? toNamespacedPath(checkoutPath) : join(repoKey, "alias");
+  if (process.platform !== "win32") realFs.symlinkSync(checkoutPath, alias, "dir");
+  header(alias);
+  await reconcile();
+  assert.deepEqual(current(), recorded);
+  assert.equal(errors.length, 2);
+  realFs.rmdirSync(checkoutPath);
+  await reconcile();
+  if (process.platform === "win32") assert.equal(current(), undefined);
+  else {
+    assert.deepEqual(current(), recorded);
+    assert.match(errors.at(-1)!.message, /conflicting checkout provenance/);
+  }
+  mkdirSync(checkoutPath);
+  const other = { ...assignment, branch: "other", id: randomUUID() };
+  writeProjectAssignment(runtime, other);
+  observations.inventory = () =>
+    primary + `worktree ${checkoutPath}\0HEAD ${"b".repeat(40)}\0detached\0\0`;
+  await reconcile();
+  assert.deepEqual(readProjectAssignment(runtime, repoKey, other.branch), other);
+  const otherFile = join(repoKey, "other.jsonl");
+  realFs.writeFileSync(
+    otherFile,
+    JSON.stringify({ type: "session", id: other.id, cwd: join(repoKey, "removed") }) + "\n",
+  );
+  writeProjectAssignment(runtime, { ...other, piSessionFile: otherFile });
+  await reconcile();
+  assert.equal(readProjectAssignment(runtime, repoKey, other.branch), undefined);
+});
+
 test("staff message rejects an identity change during attachment preparation", async () => {
   const entries: SessionEntry[] = [];
   const ctx = fakeContext(entries) as any;
@@ -701,7 +911,7 @@ test("staff message rejects an identity change during attachment preparation", a
   assert.equal(writes, 0);
 });
 
-test("staff handoff reports failure after required evidence retention commits", async () => {
+test("staff handoff revalidates authority before committing evidence and reports post-commit failure", async (t) => {
   const entries: SessionEntry[] = [];
   const ctx = fakeContext(entries) as any;
   const pi = {
@@ -716,12 +926,22 @@ test("staff handoff reports failure after required evidence retention commits", 
       } satisfies SessionEntry),
   };
   const session = randomUUID();
-  const manager = {
-    leaseId: "lease",
-    repoKey: "/repo",
-    workspaceId: "workspace",
-    piSessionId: randomUUID(),
-  };
+  const repoKey = join(tmpdir(), randomUUID());
+  const supervision = supervisionRuntime();
+  const lease = claimManagerLease(
+    {
+      build: HERDSMAN_BUILD,
+      repoKey,
+      canonicalRepoKey: repoKey,
+      workspaceId: WORKSPACE,
+      paneId: "pane",
+      tabId: "tab",
+      piSessionId: randomUUID(),
+    },
+    supervision,
+  );
+  t.after(() => lease.release());
+  const manager = lease.descriptor;
   const assignment = {
     version: 2 as const,
     id: session,
@@ -730,16 +950,19 @@ test("staff handoff reports failure after required evidence retention commits", 
     text: "task",
   };
   const retained = persistRequiredEvidenceSnapshot(assignment.id, "proof.md", "retained proof");
-  let currentAssignment: import("../supervision.ts").ProjectAssignment = assignment;
+  writeProjectAssignment(supervision, assignment);
+  const current = () => readProjectAssignment(supervision, repoKey, assignment.branch)!;
+  let beforeCommit = () => {};
   let evidenceCalls = 0;
   const runtime = createLeadProjectRuntime({
     pi,
     leadRuntime: { roleSuspended: false },
     activeRole: () => "manager",
     currentManager: async () => manager,
-    managerLease: () => ({ descriptor: manager }),
-    sameManagerDescriptor: () => true,
-    supervisionRuntime: () => ({}),
+    managerLease: () => lease,
+    sameManagerDescriptor,
+    supervisionRuntime,
+    onProjectAssignmentAuthorityWaitOccupied: () => t.mock.timers.tick(2_000),
     loadSupervisionSnapshot: async () => ({
       work: [{ branch: assignment.branch, session: assignment.id, status: "active" }],
       incompatible: [],
@@ -768,10 +991,7 @@ test("staff handoff reports failure after required evidence retention commits", 
       },
     ],
     findProjectAssignmentBySession: () => [assignment],
-    readProjectAssignment: () => currentAssignment,
-    writeProjectAssignment: (_runtime: unknown, next: any) => {
-      currentAssignment = next;
-    },
+    readProjectAssignment,
     worktreeGroupScope: async () => ({ repoKey: manager.repoKey }),
     withProjectAssignmentLock: async (
       _repo: string,
@@ -785,7 +1005,10 @@ test("staff handoff reports failure after required evidence retention commits", 
         retained: [retained],
         verify: () => {},
         verifyProvenance: () => {},
-        revalidate: async (operation: () => unknown) => operation(),
+        revalidate: async (operation: () => unknown) => {
+          beforeCommit();
+          return operation();
+        },
       };
     },
     resolveMessageFiles: () => [
@@ -805,8 +1028,9 @@ test("staff handoff reports failure after required evidence retention commits", 
     },
   } as any);
 
-  await assert.rejects(
-    runtime.executeStaff(
+  const send = () => {
+    evidenceCalls = 0;
+    return runtime.executeStaff(
       "message",
       {
         action: "message",
@@ -818,12 +1042,52 @@ test("staff handoff reports failure after required evidence retention commits", 
       undefined,
       undefined,
       ctx,
-    ),
+    );
+  };
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const lock = acquireProcessLock(projectAssignmentAuthorityLockPath());
+  try {
+    await assert.rejects(send(), /Project assignment authority is in progress/);
+  } finally {
+    lock.release();
+    t.mock.timers.reset();
+  }
+  assert.deepEqual(current(), assignment);
+  const dir = requiredEvidenceDirectory(session);
+  assert.ok(
+    realFs
+      .readdirSync(dir)
+      .some((file) => readFileSync(join(dir, file), "utf8") === "Please review"),
+  );
+  const changeBeforeCommit = async (path: string, value: unknown, expected: RegExp) => {
+    const original = readFileSync(path);
+    beforeCommit = () => realFs.writeFileSync(path, JSON.stringify(value));
+    try {
+      await assert.rejects(send(), expected);
+      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), value);
+    } finally {
+      beforeCommit = () => {};
+      realFs.writeFileSync(path, original);
+    }
+  };
+  await changeBeforeCommit(
+    managerDescriptorPath(repoKey),
+    { ...manager, leaseId: randomUUID() },
+    /Manager authority changed/,
+  );
+  assert.deepEqual(current(), assignment);
+  await changeBeforeCommit(
+    projectAssignmentPath(supervision, repoKey, assignment.branch),
+    { ...assignment, id: randomUUID() },
+    /Project assignment changed/,
+  );
+  await assert.rejects(
+    send(),
     /Required evidence was retained, but the staff handoff failed: Manager authorization changed/,
   );
   assert.equal(evidenceCalls, 2);
   assert.ok(
-    currentAssignment.requiredEvidence?.some(
+    current().requiredEvidence?.some(
       (item: any) => item.name === retained.name && item.sourceAssignmentId === assignment.id,
     ),
   );
@@ -845,6 +1109,16 @@ function projectLifecycle(options: {
   rejectAtPublication?: boolean;
   launch?: (options: any) => never;
   completeLaunch?: boolean;
+  failure?:
+    | "manager"
+    | "unclaimed"
+    | "stale"
+    | "terminal"
+    | "ambiguous"
+    | "role"
+    | "agent"
+    | "session";
+  expire?: () => void;
   switchBranchOnTabCreate?: boolean;
   inheritedModel?: { provider: string; id: string };
   base?: string;
@@ -874,7 +1148,11 @@ function projectLifecycle(options: {
   let comparisonValues = options.existingComparison;
   let lead: Record<string, unknown> | undefined;
   let leadState: Record<string, unknown> | undefined;
-  const simulateLaunch = options.launch || options.completeLaunch;
+  const { failure } = options;
+  const simulateLaunch = options.launch || options.completeLaunch || failure;
+  const launches: string[] = [];
+  let handoffs = 0;
+  let retainedStartup: ReturnType<typeof readCoordinatorStartupRecord>;
   const supervision = {
     ...supervisionRuntime(),
     assignments,
@@ -981,7 +1259,7 @@ function projectLifecycle(options: {
     } as any,
     leadRuntime: { managerLease: { descriptor: manager } } as any,
     managerLease: () => ({ descriptor: manager }),
-    currentManager: async () => manager,
+    currentManager: async () => (lead && failure === "manager" ? undefined : manager),
     sameManagerDescriptor: (a: any, b: any) =>
       a.piSessionId === b.piSessionId && a.leaseId === b.leaseId,
     worktreeGroupScope: async () => ({
@@ -1052,14 +1330,21 @@ function projectLifecycle(options: {
     herdrSessionSnapshot: async () => {
       if (simulateLaunch)
         return {
-          agents: lead ? [lead] : [],
-          panes: lead ? [{ ...lead, terminal_id: "lead-terminal" }] : [],
+          agents: lead ? (failure === "ambiguous" ? [lead, lead] : [lead]) : [],
+          panes: lead
+            ? [{ ...lead, terminal_id: failure === "terminal" ? "changed" : "lead-terminal" }]
+            : [],
         };
       throw new Error(lifecycleStop);
     },
-    scanAgentStates: () => ({ states: [] }),
+    scanAgentStates: () => ({
+      states:
+        lead && failure === "agent" ? [{ state: { piSessionId: leadState?.piSessionId } }] : [],
+    }),
+    delay: options.expire,
+    captureStartupDiagnostic: async () => ({ status: "unavailable" }),
     readLeadCoordinationState: (_runtime: unknown, id: string) =>
-      leadState?.piSessionId === id ? leadState : undefined,
+      failure !== "agent" && leadState?.piSessionId === id ? leadState : undefined,
     prepareHerdrCoordinatorPane: async (_pi: unknown, _ctx: unknown, preparation: any) => {
       assert.equal("env" in preparation, false);
       if (options.switchBranchOnTabCreate) checkoutBranch = "feature/other";
@@ -1075,6 +1360,7 @@ function projectLifecycle(options: {
     },
     startHerdrCoordinatorInPane: async (_pi: unknown, _ctx: unknown, launch: any) => {
       const id = launch.session.id;
+      launches.push(id);
       const attempt = getPendingCoordinatorStartAttempt(supervision, id)!;
       assert.deepEqual(assignedLaunchPayload(launch.agentArgs), {
         launchId: attempt.launchId,
@@ -1085,7 +1371,7 @@ function projectLifecycle(options: {
           : {}),
       });
       options.launch?.(launch);
-      claimCoordinatorStartAttempt(supervision, attempt);
+      if (failure !== "unclaimed") claimCoordinatorStartAttempt(supervision, attempt);
       const instanceId = randomUUID();
       lead = {
         workspace_id: launch.workspaceId,
@@ -1095,19 +1381,19 @@ function projectLifecycle(options: {
           source: "herdr:pi",
           agent: "pi",
           kind: "id",
-          value: id,
+          value: failure === "session" ? randomUUID() : id,
         },
       };
       leadState = {
         version: 1,
-        role: "lead",
+        role: failure === "role" ? "manager" : "lead",
         piSessionId: id,
         build: HERDSMAN_BUILD,
         instanceId,
         updatedAt: Date.now(),
         startupAttestation: {
           kind: "model_restore",
-          launchId: attempt.launchId,
+          launchId: failure === "stale" ? randomUUID() : attempt.launchId,
           assignmentId: id,
           generation: instanceId,
           result: "verified",
@@ -1120,7 +1406,9 @@ function projectLifecycle(options: {
     liveLead: async () => (lead ? [lead] : []),
     requireCompatibleBuild: () => {},
     supervisedSessionFile: () => undefined,
-    writeChiefMessage: () => {},
+    writeChiefMessage: () => {
+      handoffs++;
+    },
     liveAgent: async () => [],
     messageLimits: async () => ({
       inline: { bytes: 1000 },
@@ -1202,6 +1490,13 @@ function projectLifecycle(options: {
     get comparisonValues() {
       return comparisonValues;
     },
+    launches,
+    get handoffs() {
+      return handoffs;
+    },
+    get retainedStartup() {
+      return retainedStartup;
+    },
     get published() {
       return readProjectAssignment(supervision as any, repoKey, branch);
     },
@@ -1226,11 +1521,36 @@ function projectLifecycle(options: {
         // Some launch mocks deliberately throw after the record is published.
         const assigned = readProjectAssignment(supervision, repoKey, branch);
         const record = assigned && readCoordinatorStartupRecord(supervision, assigned.id);
+        retainedStartup = record;
         if (record) settleCoordinatorStartupRecord(supervision, record);
       }
     },
   };
 }
+
+for (const [failure, expected] of [
+  ["manager", /Manager changed during project activation/],
+  ["unclaimed", /Lead final readiness attestation was absent or stale/],
+  ["stale", /Lead final readiness attestation was absent or stale/],
+  ["terminal", /Lead final readiness attestation was absent or stale/],
+  ["ambiguous", /Ambiguous Lead session/],
+  ["role", /conflicting role or identity/],
+  ["agent", /conflicting role or identity/],
+  ["session", /Herdr session identity does not match/],
+] as const)
+  test(`fresh delegation preserves exact startup and withholds handoff (${failure})`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const lifecycle = projectLifecycle({ failure, expire: () => t.mock.timers.tick(30_000) });
+    await assert.rejects(lifecycle.activate(), expected);
+    const { published, retainedStartup } = lifecycle;
+    assert.ok(published?.piSessionFile);
+    assert.deepEqual(lifecycle.launches, [published.id]);
+    assert.ok(retainedStartup?.version === 2);
+    assert.equal(retainedStartup.sessionFile, published.piSessionFile);
+    assert.equal(retainedStartup.phase, failure === "unclaimed" ? "pending" : "claimed");
+    assert.equal(SessionManager.open(published.piSessionFile).getSessionId(), published.id);
+    assert.equal(lifecycle.handoffs, 0);
+  });
 
 test("fresh delegation launches the named profile in a Manager-trusted undecided worktree", async (t) => {
   const definition = "delivery-launch";
@@ -3113,3 +3433,267 @@ test("sender environment capture keeps cwd on Git failures and accepts only a un
   );
   assert.equal(await captureSenderEnvironment(pi, { ...ctx, cwd: "x" }), undefined);
 });
+
+test(
+  "Core Manager provisions native checkout and publishes exact assignment before dispatch",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { readLeadCoordinationState, writeCoordinatorStartAttempt } =
+      await import("../supervision.ts");
+    const dir = realFs.realpathSync.native(realFs.mkdtempSync(join(tmpdir(), "core-project-")));
+    t.after(() => realFs.rmSync(dir, { recursive: true, force: true }));
+    const git = (args: string[], cwd = dir) => {
+      const child = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
+      });
+      if (child.error) throw child.error;
+      return {
+        stdout: child.stdout,
+        stderr: child.stderr,
+        code: child.status,
+        killed: !!child.signal,
+      };
+    };
+    assert.equal(git(["init", "-q"]).code, 0);
+    assert.equal(
+      git([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+        "--allow-empty",
+      ]).code,
+      0,
+    );
+    const repoKey = join(dir, ".git");
+    const native = {
+      backend: "core" as const,
+      endpoint: join(dir, "core.sock"),
+      serverId: "a".repeat(32),
+    };
+    const runtime = supervisionRuntime(native);
+    const ctx = { ...fakeContext(), cwd: dir };
+    const owner = {
+      session: { id: ctx.sessionManager.getSessionId(), path: join(dir, "manager.jsonl") },
+      process: { address: "t1", cwd: dir, pid: process.pid, birth: "manager", created: 1 },
+      server: {
+        endpoint: native.endpoint,
+        id: native.serverId,
+        socket: "socket",
+        pid: 1,
+        birth: "core",
+        peer: "1:1",
+      },
+    };
+    const lease = claimManagerLease(
+      {
+        build: HERDSMAN_BUILD,
+        canonicalRepoKey: repoKey,
+        repoKey,
+        piSessionId: owner.session.id,
+        piSessionFile: owner.session.path,
+        nativeIdentity: { backend: "core", binding: owner },
+      },
+      runtime,
+    );
+    t.after(() => {
+      lease.release();
+      realFs.rmSync(runtime.root, { recursive: true, force: true });
+    });
+    let dispatches = 0;
+    let handedOff = false;
+    let live = true;
+    let loseReply = false;
+    let failHandoff = false;
+    let checkoutPath: string | undefined;
+    let branch = "project/core-assignment";
+    let expectedComparison: string | undefined;
+    let failComparisonLookup = false;
+    const sampledBase = git(["rev-parse", "HEAD"]).stdout.trim();
+    let advanceHead = true;
+    type Host = Parameters<typeof createLeadProjectRuntime>[0];
+    const launchCoreAssignedLead: NonNullable<Host["launchCoreAssignedLead"]> = async (
+      _ctx,
+      _runtime,
+      intent,
+      input,
+    ) => {
+      const assignment = readProjectAssignment(runtime, repoKey, branch)!;
+      assert.equal(intent.sessionFile, assignment.piSessionFile);
+      assert.equal(intent.checkoutPath, assignment.checkoutPath);
+      assert.equal(intent.sessionId, assignment.id);
+      assert.ok(coordinatorAdmissionClaimIsCurrent(intent.admission, undefined, native));
+      assert.equal(SessionManager.open(intent.sessionFile).getSessionId(), intent.sessionId);
+      assert.equal(git(["branch", "--show-current"], intent.checkoutPath).stdout.trim(), branch);
+      if (dispatches === 0) {
+        assert.notEqual(git(["rev-parse", "HEAD"]).stdout.trim(), sampledBase);
+        assert.equal(git(["rev-parse", "HEAD"], intent.checkoutPath).stdout.trim(), sampledBase);
+      }
+      const comparison = git(["config", "--local", "--get-all", `branch.${branch}.herdsman-base`]);
+      assert.equal(comparison.code, expectedComparison === undefined ? 1 : 0);
+      assert.equal(comparison.stdout.trim(), expectedComparison ?? "");
+      checkoutPath = intent.checkoutPath;
+      t.after(() => realFs.rmSync(intent.checkoutPath, { recursive: true, force: true }));
+      input.withAuthority(() => {
+        dispatches++;
+        if (loseReply) writeCoordinatorStartAttempt(runtime, intent);
+      });
+      if (loseReply) throw new Error("lost native launch response");
+      return async () => true;
+    };
+    const project = createLeadProjectRuntime({
+      pi: {
+        exec: async (command: string, args: string[], options: { cwd: string }) => {
+          assert.equal(command, "git");
+          if (failComparisonLookup && args[0] === "for-each-ref")
+            return { code: 128, stdout: "", stderr: "lookup unavailable", killed: false };
+          const result = git(args, options.cwd);
+          if (advanceHead && args.at(-1) === "HEAD^{commit}") {
+            advanceHead = false;
+            assert.equal(
+              git([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "advanced",
+                "--allow-empty",
+              ]).code,
+              0,
+            );
+          }
+          return result;
+        },
+        getThinkingLevel: () => "off",
+      },
+      leadRuntime: { managerLease: lease },
+      managerLease: () => lease,
+      activeRole: () => "manager",
+      currentManager: async () => lease.descriptor,
+      supervisionRuntime: () => runtime,
+      sameManagerDescriptor: (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b),
+      withProjectWorkLock: async (_key: string, op: () => unknown) => op(),
+      withProjectAssignmentLock: async (_repo: string, _branch: string, op: () => unknown) => op(),
+      listProjectAssignments: (_runtime: unknown, key: string) => {
+        const assignment = readProjectAssignment(runtime, key, branch);
+        return assignment ? [assignment] : [];
+      },
+      readProjectAssignment,
+      readLeadCoordinationState,
+      observeCoreAssignedLead: async () => live,
+      messageLimits: async () => ({ inline: { bytes: 10000 }, mailbox: { bytes: 10000 } }),
+      resolveMessageFiles: () => [],
+      requiredFiles: () => [],
+      prepareMessageInput: (text: string) => ({ text, resultBindings: [] }),
+      runHerdr: () => assert.fail("Core project must not call legacy Herdr"),
+      writeChiefMessage: (record: { toSessionId: string; branch: string }) => {
+        assert.equal(record.branch, branch);
+        assert.equal(record.toSessionId, readProjectAssignment(runtime, repoKey, branch)?.id);
+        if (failHandoff) throw new Error("handoff publication failed");
+        handedOff = true;
+      },
+      launchCoreAssignedLead,
+      HERDSMAN_BUILD,
+      HERDSMAN_EXTENSION_PATH,
+      leadCoordinationTools: [],
+    } as unknown as Host);
+    const start = (base?: string) =>
+      project.executeStaff(
+        "project",
+        { action: "delegate", branch, task: "Do the work.", ...(base ? { base } : {}) },
+        undefined,
+        undefined,
+        ctx,
+      );
+    const assertDuplicateRefused = async (expectedDispatches: number) => {
+      const assignment = readProjectAssignment(runtime, repoKey, branch)!;
+      assert.ok(assignment);
+      const startup = readCoordinatorStartAttempt(runtime, assignment.id);
+      await assert.rejects(
+        start,
+        /Core assignment already exists; .*No Lead was launched and no task was sent/,
+      );
+      assert.equal(dispatches, expectedDispatches);
+      assert.deepEqual(readProjectAssignment(runtime, repoKey, branch), assignment);
+      assert.deepEqual(readCoordinatorStartAttempt(runtime, assignment.id), startup);
+    };
+    const output = await start();
+    assert.equal(output.details.status, "ready");
+    assert.equal(output.details.checkout, checkoutPath);
+    assert.equal(handedOff, true);
+    await assertDuplicateRefused(1);
+    const status = () =>
+      project.executeStaff("status", { action: "list" }, undefined, undefined, ctx);
+    assert.equal((await status()).details.work[0].status, "active");
+    live = false;
+    assert.equal((await status()).details.work[0].status, "unknown");
+    await assert.rejects(
+      () => project.executeStaff("stop", { action: "stop", branch }, undefined, undefined, ctx),
+      /only fresh delegation/,
+    );
+    branch = "project/incomplete-handoff";
+    failHandoff = true;
+    handedOff = false;
+    // The first checkout pinned the previous tip, so only the primary branch names HEAD.
+    const base = git(["symbolic-ref", "HEAD"]).stdout.trim();
+    assert.ok(base.startsWith("refs/heads/"));
+    const sha = git(["rev-parse", "HEAD"]).stdout.trim();
+    expectedComparison = base;
+    const incomplete = await start(sha);
+    const assigned = readProjectAssignment(runtime, repoKey, branch)!;
+    assert.deepEqual(incomplete.details, {
+      ok: false,
+      action: "delegate",
+      status: "handoff_incomplete",
+      session: assigned.id,
+      branch,
+      checkout: assigned.checkoutPath,
+    });
+    const [notice] = incomplete.content;
+    assert.equal(notice?.type, "text");
+    assert.match(notice.text, /Startup verified.*handoff publication failed/);
+    assert.equal(SessionManager.open(assigned.piSessionFile!).getSessionId(), assigned.id);
+    assert.equal(git(["branch", "--show-current"], assigned.checkoutPath).stdout.trim(), branch);
+    assert.equal(readCoordinatorStartAttempt(runtime, assigned.id), undefined);
+    assert.equal(handedOff, false);
+    await assertDuplicateRefused(2);
+    branch = "project/ambiguous";
+    loseReply = true;
+    // The incomplete assignment now also names this commit.
+    expectedComparison = undefined;
+    await assert.rejects(() => start(sha), /checkout retained.*lost native launch response/);
+    const retained = readProjectAssignment(runtime, repoKey, branch)!;
+    assert.equal(readCoordinatorStartAttempt(runtime, retained.id)?.phase, "pending");
+    assert.equal(git(["branch", "--show-current"], retained.checkoutPath).stdout.trim(), branch);
+    assert.equal(handedOff, false);
+    await assertDuplicateRefused(3);
+
+    loseReply = failHandoff = false;
+    branch = "project/comparison-explicit";
+    expectedComparison = base;
+    const explicit = await start(base);
+    assert.equal(explicit.details.status, "ready");
+    assert.equal(explicit.details.comparison_warning, undefined);
+
+    branch = "project/comparison-lookup-failure";
+    expectedComparison = undefined;
+    failComparisonLookup = true;
+    const warning = await start(base);
+    assert.equal(warning.details.status, "ready");
+    assert.equal(
+      warning.details.comparison_warning,
+      "Could not initialize the branch comparison target.",
+    );
+  },
+);

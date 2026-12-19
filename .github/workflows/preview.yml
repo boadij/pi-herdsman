@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.target.outputs.sha }}
+      native: ${{ steps.format.outputs.native }}
 
     steps:
       - id: target
@@ -55,15 +56,26 @@ jobs:
           persist-credentials: false
           ref: ${{ steps.target.outputs.sha }}
 
+      - id: format
+        run: |
+          if [ -f scripts/package-observers.mjs ]; then
+            echo native=true >> "$GITHUB_OUTPUT"
+          else
+            echo native=false >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-node@v7
+        if: steps.format.outputs.native == 'false'
         with:
           node-version: 26
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
       - run: npm ci
+        if: steps.format.outputs.native == 'false'
 
       - id: package
+        if: steps.format.outputs.native == 'false'
         env:
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ steps.target.outputs.sha }}
@@ -88,15 +100,27 @@ jobs:
             >/dev/null
 
       - uses: actions/upload-artifact@v7
+        if: steps.format.outputs.native == 'false'
         with:
-          name: npm-preview
+          name: npm-package
           path: ${{ runner.temp }}/npm-preview/*.tgz
           if-no-files-found: error
           retention-days: 1
 
-  publish:
-    if: github.event_name == 'workflow_dispatch'
+  prepare-native:
     needs: prepare
+    if: needs.prepare.outputs.native == 'true'
+    uses: ./.github/workflows/npm-prepare.yml
+    with:
+      sha: ${{ needs.prepare.outputs.sha }}
+      preview-pr: ${{ inputs.pr }}
+      validate: true
+
+  publish:
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.native == 'false' || needs.prepare-native.result == 'success')
+    needs: [prepare, prepare-native]
     runs-on: ubuntu-latest
     environment: npm-preview
 
@@ -114,7 +138,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: npm-preview
+          name: npm-package
           path: package
 
       - name: Publish preview
@@ -123,6 +147,8 @@ jobs:
           PACKAGE: pi-herdsman
           PR: ${{ inputs.pr }}
           SHA: ${{ needs.prepare.outputs.sha }}
+          NATIVE: ${{ needs.prepare.outputs.native }}
+          PREPARED_INTEGRITY: ${{ needs.prepare-native.outputs.integrity }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -133,6 +159,10 @@ jobs:
 
           TARBALLS=(./package/*.tgz)
           [ "${#TARBALLS[@]}" -eq 1 ]
+          if [ "${NATIVE:-false}" = true ]; then
+            integrity="sha512-$(openssl dgst -sha512 -binary "${TARBALLS[0]}" | openssl base64 -A)"
+            test "$integrity" = "$PREPARED_INTEGRITY"
+          fi
 
           mkdir manifest
           tar -xzf "${TARBALLS[0]}" -C manifest package/package.json
