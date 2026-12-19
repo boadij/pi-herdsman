@@ -13,15 +13,16 @@ helper. Keep that generation while the Lead or its Agents may still use it.
 Normal ordinary admission uses the current Pi profile and starts a fresh,
 persistent Pi session. Explicit restore is described below. Flexible and
 Orchestrator use the same profiles, default setting,
-and `/lead`, `/lead-flexible`, and `/lead-orchestrate` commands as legacy Herdr.
+and `/lead`, `/lead-flexible`, and `/lead-orchestrate` commands as Herdr TUI.
 Switching mode changes the Lead's instructions and tool policy, not its role
 or session identity. The shared menus use Pi's selection keybindings.
-Portable packaging and legacy Herdr do not require Rust.
+Portable packaging and Herdr TUI do not require Rust. Use
+`npm run build -- --portable` for a Herdr TUI development build without Rust.
 
 Core uses native App layout. The verified Core/App pair has no supported API to
 place an existing verified terminal in an exact destination; tab, subtree and
 split placement are unavailable under Core. Refusal leaves placement settings
-unchanged and does not dispatch an Agent. Legacy placement is unchanged.
+unchanged and does not dispatch an Agent. Herdr TUI placement is unchanged.
 
 From an admitted ordinary Lead, the Herdsman menu exposes Agent definitions,
 read-only Coordinator profile inspection, Manager and Chief activation, and
@@ -53,7 +54,7 @@ ordinary user-created terminals keep their own settings.
 
 From a verified ordinary Core Lead in a repository's primary Git checkout,
 use `/manager` to activate Manager mode and `/manager-leave` to leave it.
-Core does not provide `/manager-refresh` or the legacy project overview.
+Core does not provide `/manager-refresh` or the Herdr TUI project overview.
 The Manager's project tools are limited to:
 
 - `delegate_work` for a fresh assignment. It creates a linked Git worktree

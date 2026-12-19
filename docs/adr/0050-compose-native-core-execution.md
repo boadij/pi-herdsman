@@ -17,7 +17,7 @@ managed Pi with a clean environment. A portable build does not require the helpe
 
 ## Consequences
 
-Core natural settlement and legacy verified cleanup remain distinct. An
+Core natural settlement and Herdr TUI verified cleanup remain distinct. An
 unconfirmed Core dispatch retains evidence rather than retrying. Native App
 layout is independent of launch; no frontend discovery or private layout API
 is required to delegate.

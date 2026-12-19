@@ -234,7 +234,7 @@ jobs:
           node-version: ${{ needs.scope.outputs.node_version }}
           package-manager-cache: false
       - run: npm ci
-      - run: npm run build
+      - run: npm run build -- --portable
       - run: npm run package:audit
       - name: Probe the installed peer bridge
         shell: bash

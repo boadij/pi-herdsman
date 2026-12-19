@@ -38,7 +38,7 @@ test(
     const cargo = join(root, "cargo-fixture");
     writeFileSync(
       cargo,
-      '#!/bin/sh\nset -eu\nfor target do :; done\nmkdir "$target/release"\nprintf fixture > "$target/release/herdr-core-observer"\n',
+      '#!/bin/sh\nset -eu\nfor target do :; done\nmkdir -p "$target/release"\nprintf fixture > "$target/release/herdr-core-observer"\n',
       { mode: 0o700 },
     );
     const env = {
@@ -58,7 +58,7 @@ test(
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       }).trim();
-    run("npm", ["run", "build"]);
+    run("npm", ["run", "build", "--", "--portable"]);
     const entry = join(root, "dist", "index.js");
     const portableEntry = join(realpathSync(root), "dist", "index.js");
     const helper = `herdr-core-observer-${process.platform}-${process.arch}`;
@@ -70,7 +70,7 @@ test(
         HC_TERMINAL_ID: "t1",
         HC_TERMINAL_SOCKET: "/fixture.sock",
       };
-      run("npm", ["run", "build", "--", "--core"], { ...env, CARGO: cargo });
+      run("npm", ["run", "build"], { ...env, CARGO: cargo });
       const normal = realpathSync(entry);
       assert.notEqual(normal, portableEntry);
       const normalDirectory = dirname(normal);
@@ -79,6 +79,9 @@ test(
       assert.equal(statSync(observer).mode & 0o777, 0o755);
       assert.equal(readFileSync(observer, "utf8"), "fixture");
       const original = statSync(normal).ino;
+      const cached = join(root, ".core-build", "cargo-target", "release", "herdr-core-observer");
+      assert.equal(readFileSync(cached, "utf8"), "fixture");
+      assert.notEqual(statSync(cached).ino, statSync(observer).ino);
       run("npm", ["run", "build"], { ...coreEnv, CARGO: cargo });
       assert.notEqual(realpathSync(entry), normal);
       assert.equal(statSync(normal).ino, original);
