@@ -2340,8 +2340,8 @@ test("controller reply submits the normal request and preserves the assignment",
     identity.piSessionId,
     identity,
   );
-  const replyCapture = publicationCapture();
   const replyGeneration = createMailboxGeneration(waiting);
+  const replyCapture = publicationCapture({ generationForMailbox: () => replyGeneration });
   const pi = fakePi({ exec: replyLead });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: replyCapture.hook,
@@ -2360,7 +2360,7 @@ test("controller reply submits the normal request and preserves the assignment",
     "stop_agent",
   ]);
   const result: any = await driveResponses(
-    () =>
+    (signal) =>
       agentTool(pi, "reply").execute(
         "reply",
         {
@@ -2368,27 +2368,33 @@ test("controller reply submits the normal request and preserves the assignment",
           message: "Use ALPHA.",
           files: [replyFile],
         },
-        undefined,
+        signal,
         undefined,
         context,
       ),
     replyCapture,
-    async (cap) => {
+    async (cap, signal) => {
       submitted = cap.request;
-      await respondToPublished(cap, replyGeneration, (state, request) => {
-        writeAgentState(mailbox, {
-          ...state,
-          ...(request.kind === "reply" ? { pendingAskId: undefined } : {}),
-          lastAck: {
-            requestId: request.requestId,
-            accepted: true,
-            acknowledgedAt: Date.now(),
-          },
-          updatedAt: Date.now(),
-        });
-        if (request.kind === "reply") removeAsk(mailbox);
-      });
+      await respondToPublished(
+        cap,
+        replyGeneration,
+        (state, request) => {
+          writeAgentState(mailbox, {
+            ...state,
+            ...(request.kind === "reply" ? { pendingAskId: undefined } : {}),
+            lastAck: {
+              requestId: request.requestId,
+              accepted: true,
+              acknowledgedAt: Date.now(),
+            },
+            updatedAt: Date.now(),
+          });
+          if (request.kind === "reply") removeAsk(mailbox);
+        },
+        { signal, kind: "reply" },
+      );
     },
+    { expect: { kind: "reply", generation: replyGeneration, mailbox } },
   );
   assert.equal(result.details.action, "reply");
   assert.doesNotMatch((result.content[0] as { text: string }).text, /Next:/);
@@ -2479,8 +2485,8 @@ test("controller cleanup barrier blocks newer work until stale acknowledgement c
     identity.piSessionId,
     identity,
   );
-  const cleanupCapture = publicationCapture();
   const cleanupGeneration = createMailboxGeneration(staleState);
+  const cleanupCapture = publicationCapture({ generationForMailbox: () => cleanupGeneration });
   const pi = fakePi({ exec: cleanupLead });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: cleanupCapture.hook,
@@ -2511,25 +2517,31 @@ test("controller cleanup barrier blocks newer work until stale acknowledgement c
     );
 
     const result: any = await driveResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "steer").execute(
           "id",
           { agent: label, message: "proceed now" },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       cleanupCapture,
-      async (cap) => {
+      async (cap, signal) => {
         submitted = cap.request;
-        await respondToPublished(cap, cleanupGeneration, (state, request) => {
-          writeAgentState(mailbox, {
-            ...state,
-            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
-            updatedAt: Date.now(),
-          });
-        });
+        await respondToPublished(
+          cap,
+          cleanupGeneration,
+          (state, request) => {
+            writeAgentState(mailbox, {
+              ...state,
+              lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+              updatedAt: Date.now(),
+            });
+          },
+          { signal, kind: "steer" },
+        );
       },
+      { expect: { kind: "steer", generation: cleanupGeneration, mailbox } },
     );
     assert.equal(result.details.ok, true, JSON.stringify(result.details));
     assert.equal(submitted?.kind, "steer");

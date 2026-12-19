@@ -2185,7 +2185,9 @@ test("startup hands one held assignment-lock claim through task publication", as
     },
   });
   const context = support.fakeContext();
-  const capture = support.publicationCapture();
+  const capture = support.publicationCapture({
+    generationForMailbox: () => startup.generation(),
+  });
   support.registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -2194,22 +2196,26 @@ test("startup hands one held assignment-lock claim through task publication", as
   await sessionStart(undefined, context);
   try {
     const resultPromise: Promise<any> = support.driveResponses(
-      () =>
+      (signal) =>
         pi.tools
           .find((tool) => tool.name === "delegate_agent")!
           .execute(
             "id",
             { definition: "agent", label, task: "publish under retained lock" },
-            undefined,
+            signal,
             undefined,
             context,
           ),
       capture,
-      async (cap) => {
-        const generation = startup.generation();
-        assert.ok(generation);
-        await support.respondToPublished(cap, generation, support.acceptPublicationTransition);
+      async (cap, signal) => {
+        const generation = cap.generation;
+        assert.ok(generation, "publication must bind its launch generation");
+        await support.respondToPublished(cap, generation, support.acceptPublicationTransition, {
+          signal,
+          kind: "task",
+        });
       },
+      { expect: { kind: "task", mailbox: startup.mailbox } },
     );
 
     await t.waitFor(() => {

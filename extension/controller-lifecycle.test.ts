@@ -1196,7 +1196,7 @@ test("parent delegates two same-definition children with exact ownership", async
             .execute("start", { definition: "child", task }, signal, undefined, context),
         capture,
         undefined,
-        { expect: { kind: "task" } },
+        { expect: { kind: "task" }, freshLaunch: true },
       );
       assert.equal(started.details.ok, true, JSON.stringify(started.details));
       assert.ok(typeof started.details.agent === "string");
@@ -1619,15 +1619,20 @@ test("lead direct placement modes use real controller delegation", async (t) => 
     try {
       const start = async (label: string) => {
         const result: any = await driveGenerationResponses(
-          () =>
+          (signal) =>
             registeredAgentTool(pi, "delegate").execute(
               `start-${label}`,
               { definition: "agent", label, task: "placement" },
-              undefined,
+              signal,
               undefined,
               fakeContext(),
             ),
           capture,
+          undefined,
+          {
+            expect: { kind: "task", mailbox: agentMailboxPath(WORKSPACE, label) },
+            freshLaunch: true,
+          },
         );
         assert.equal(result.details.ok, true, JSON.stringify(result.details));
         const childMailbox = agentMailboxPath(WORKSPACE, result.details.agent);
@@ -4042,6 +4047,35 @@ test("response aborted during lock wait writes nothing and holds no claim", asyn
   reclaim();
 });
 
+test("fresh-launch drive rejects a publication bound to a pre-existing generation", async (_t) => {
+  setLeadEnvironment();
+  const label = "fresh-launch-agent";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  resetAgentMailbox(mailbox);
+  const stateA = { ...managedState(label), paneId: "startup-pane" };
+  writeAgentState(mailbox, stateA);
+  const staleGeneration = createMailboxGeneration(stateA);
+  const capture = publicationCapture({ generationForMailbox: () => staleGeneration });
+  const task = writeMetadataTask(mailbox, "stale generation task", randomUUID());
+  await assert.rejects(
+    driveGenerationResponses(
+      async (signal) => {
+        capture.hook(mailbox, task);
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return "done";
+      },
+      capture,
+      acceptPublicationTransition,
+      { expect: { kind: "task", mailbox }, freshLaunch: true },
+    ),
+    /Unexpected publication/,
+  );
+  assert.equal(readAgentState(mailbox)?.lastAck, undefined);
+});
+
 test("unexpected publication wakes the drive owner without responding", async (_t) => {
   setLeadEnvironment();
   const label = "unexpected-wake-agent";
@@ -4667,20 +4701,24 @@ test("lead herd runs start once and stay open through intermediate settlement", 
     );
     await emit("agent_start");
     const first: any = await driveResponses(
-      () =>
+      (signal) =>
         registeredAgentTool(pi, "delegate").execute(
           "first-delegate",
           { definition: "agent", label, task: "first task" },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       capture,
-      async (cap) => {
-        const generation = startup.generation();
-        assert.ok(generation);
-        await respondToPublished(cap, generation, acceptPublicationTransition);
+      async (cap, signal) => {
+        const generation = cap.generation;
+        assert.ok(generation, "publication must bind its launch generation");
+        await respondToPublished(cap, generation, acceptPublicationTransition, {
+          signal,
+          kind: "task",
+        });
       },
+      { expect: { kind: "task", mailbox: startup.mailbox } },
     );
     assert.equal(first.details.ok, true, JSON.stringify(first.details));
     const started = herdEntries().filter((entry) => entry.data?.phase === "started");

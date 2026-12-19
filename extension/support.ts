@@ -1599,7 +1599,10 @@ export interface MailboxGeneration {
   state: ManagedAgentState;
   retired: boolean;
   retireListeners?: Set<() => void>;
+  readonly seq: number;
 }
+
+let generationSequence = 0;
 
 export function createMailboxGeneration(state: ManagedAgentState): MailboxGeneration {
   return {
@@ -1607,6 +1610,7 @@ export function createMailboxGeneration(state: ManagedAgentState): MailboxGenera
     label: state.agentLabel,
     state: { ...state },
     retired: false,
+    seq: ++generationSequence,
   };
 }
 
@@ -1628,6 +1632,7 @@ export interface PublicationExpectation {
   mailbox?: string;
   kind?: RequestRecord["kind"];
   generation?: MailboxGeneration;
+  generationCreatedAfter?: number;
   count?: number;
 }
 
@@ -1677,9 +1682,11 @@ export function publicationCapture(
           armed.remaining > 0 &&
           (exp.mailbox === undefined || exp.mailbox === mailbox) &&
           (exp.kind === undefined || exp.kind === request.kind) &&
-          (exp.generation === undefined
-            ? !generationAware || generation !== undefined
-            : exp.generation === generation);
+          (exp.generation !== undefined
+            ? exp.generation === generation
+            : exp.generationCreatedAfter !== undefined
+              ? generation !== undefined && generation.seq > exp.generationCreatedAfter
+              : !generationAware || generation !== undefined);
         if (matches) {
           armed.remaining--;
           armed.matched++;
@@ -1882,7 +1889,7 @@ export async function driveGenerationResponses(
   operationFactory: (signal: AbortSignal) => Promise<any>,
   capture: PublicationCapture,
   transition: PublicationTransition = acceptPublicationTransition,
-  options: { expect?: PublicationExpectation } = {},
+  options: { expect?: PublicationExpectation; freshLaunch?: boolean } = {},
 ): Promise<any> {
   return driveResponses(
     operationFactory,
@@ -1900,9 +1907,12 @@ export async function driveResponses(
   operationFactory: (signal: AbortSignal) => Promise<any>,
   capture: PublicationCapture,
   respond: (captured: CapturedPublication, signal: AbortSignal) => Promise<void>,
-  options: { expect?: PublicationExpectation } = {},
+  options: { expect?: PublicationExpectation; freshLaunch?: boolean } = {},
 ): Promise<any> {
-  const armed = capture.arm(options.expect ?? {});
+  const armed = capture.arm({
+    ...options.expect,
+    ...(options.freshLaunch ? { generationCreatedAfter: generationSequence } : {}),
+  });
   const controller = new AbortController();
   let settled = false;
   let failed = false;
@@ -2795,7 +2805,27 @@ export function createStagedAssignmentFixture(
   let operationRejection: unknown;
   let acknowledgeRejection: unknown;
   let acknowledgeRejectedDuringDisposal = false;
+  let acknowledgeGeneration: MailboxGeneration | undefined;
+  let disposalGeneration: MailboxGeneration | undefined;
   let fixtureClosed = false;
+  const ackAbortReason = new Error("staged acknowledgement cancelled by fixture owner");
+  const operationAbortReason = new Error("staged operation cancelled by fixture owner");
+  const chainContains = (error: unknown, sentinel: unknown): boolean => {
+    let current: any = error;
+    while (current) {
+      if (current === sentinel) return true;
+      current = current.cause;
+    }
+    return false;
+  };
+  const chainMatches = (error: unknown, pattern: RegExp): boolean => {
+    let current: any = error;
+    while (current) {
+      if (pattern.test(String(current?.message ?? current))) return true;
+      current = current?.cause;
+    }
+    return false;
+  };
 
   const pi = fakePi({
     persistMessages: true,
@@ -2926,9 +2956,11 @@ export function createStagedAssignmentFixture(
   const shutdownFixture = (): Promise<void> => {
     if (!shutdownPromise) {
       fixtureClosed = true;
+      const generationAtDisposal = startup.generation();
+      disposalGeneration = generationAtDisposal?.retired ? undefined : generationAtDisposal;
       startup.retireGeneration();
-      acknowledgeController.abort();
-      operationController.abort();
+      acknowledgeController.abort(ackAbortReason);
+      operationController.abort(operationAbortReason);
       shutdownPromise = (async (): Promise<void> => {
         // One ordered finalizer: release every gate BEFORE any await so a
         // gated callback can never deadlock teardown, then settle drains,
@@ -3047,6 +3079,7 @@ export function createStagedAssignmentFixture(
         const captured = capture.take() ?? (await capture.next(acknowledgeController.signal));
         const generation = captured.generation;
         if (!generation) throw new Error("staged fixture publication has no bound generation");
+        acknowledgeGeneration = generation;
         await respondToPublished(
           captured,
           generation,
@@ -3089,16 +3122,24 @@ export function createStagedAssignmentFixture(
             }
           },
           {
+            kind: "task",
             signal: AbortSignal.any([acknowledgeController.signal, operationController.signal]),
           },
         );
       })();
       acknowledgePromise.then(undefined, (error) => {
         acknowledgeRejection = error;
+        // Suppress only owner-attributable cancellation: the fixture's
+        // own abort sentinels in the cause chain, or retirement of the
+        // generation that disposal itself retired. Independent write,
+        // retirement, and operation failures keep their identity here
+        // regardless of when this handler happens to run.
         if (
-          fixtureClosed ||
-          acknowledgeController.signal.aborted ||
-          operationController.signal.aborted
+          chainContains(error, ackAbortReason) ||
+          chainContains(error, operationAbortReason) ||
+          (acknowledgeGeneration !== undefined &&
+            acknowledgeGeneration === disposalGeneration &&
+            chainMatches(error, /retired before response|retired generation/))
         )
           acknowledgeRejectedDuringDisposal = true;
       });
@@ -3137,7 +3178,7 @@ export function createStagedAssignmentFixture(
     },
     signal: operationController.signal,
     abortOperation(): void {
-      operationController.abort();
+      operationController.abort(operationAbortReason);
     },
     trackOperation(promise: Promise<unknown>): Promise<unknown> {
       operationPromise = promise;
@@ -3146,16 +3187,11 @@ export function createStagedAssignmentFixture(
         () => {
           // Operation settled: any still-pending acknowledgement loses
           // its owner and is invalidated (ack wait / lock wait abort).
-          acknowledgeController.abort();
+          acknowledgeController.abort(ackAbortReason);
         },
         (error) => {
-          acknowledgeController.abort();
-          if (!operationController.signal.aborted) operationRejection = error;
-          else if (
-            error !== operationController.signal.reason &&
-            (error as { name?: string })?.name !== "AbortError"
-          )
-            operationRejection = error;
+          acknowledgeController.abort(ackAbortReason);
+          if (!chainContains(error, operationAbortReason)) operationRejection = error;
         },
       );
       return promise;

@@ -6894,14 +6894,14 @@ test("semantic result refs attach persisted output and preserve canonical file r
   let submittedRequest: RequestRecord | undefined;
   const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {});
   const pi = fakePi({ entries, exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
   try {
     await pi.events.get("session_start")![0](undefined, fakeContext(entries));
     const result: any = await driveResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "delegate").execute(
           "id",
           {
@@ -6909,18 +6909,22 @@ test("semantic result refs attach persisted output and preserve canonical file r
             task: "Review supplied implementation.",
             files: ["result:implementation#1", canonical],
           },
-          undefined,
+          signal,
           undefined,
           fakeContext(entries),
         ),
       capture,
-      async (cap) => {
+      async (cap, signal) => {
         assignedText = cap.request.text;
         submittedRequest = cap.request;
-        const generation = startup.generation();
-        assert.ok(generation);
-        await respondToPublished(cap, generation, acceptPublicationTransition);
+        const generation = cap.generation;
+        assert.ok(generation, "publication must bind its launch generation");
+        await respondToPublished(cap, generation, acceptPublicationTransition, {
+          signal,
+          kind: "task",
+        });
       },
+      { expect: { kind: "task", mailbox: startup.mailbox } },
     );
     assert.equal(result.details.ok, true, JSON.stringify(result.details));
     assert.match(assignedText, /<file name="result:implementation#1"/);
