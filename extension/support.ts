@@ -1585,11 +1585,20 @@ export function startLeadResponder(
   onRequest?: (mailbox: string, marker: string) => void,
 ): () => Promise<void> | undefined {
   const mailbox = agentMailboxPath(WORKSPACE, label);
-  const stop = consumeMailboxRequest(mailbox, (request, guard) => {
-    if (!guard()) return;
-    if (onRequest) onRequest(mailbox, controlMarker(request.requestId));
-    else if (guard()) acceptMailboxRequest(mailbox, request);
-  });
+  // A marker callback is an explicit observation/interception of the
+  // modeled agent (non-accepting at the receiver level; the callback owns
+  // any acknowledgement write). Without one, this responder accepts on
+  // behalf of the bound generation only.
+  const stop = consumeMailboxRequest(
+    mailbox,
+    (request, guard) => {
+      if (!guard()) return;
+      if (onRequest) onRequest(mailbox, controlMarker(request.requestId));
+      else if (guard()) acceptMailboxRequest(mailbox, request);
+    },
+    undefined,
+    onRequest ? { observe: true } : {},
+  );
   t.after(() => stop());
   return stop;
 }
@@ -1620,23 +1629,29 @@ export function agentControllerExecutor(
   t: TestContext,
   parent: ManagedAgentState,
   children: ManagedAgentState[] = [],
-  options: { acceptRequests?: boolean } = {},
+  options: { acceptRequests?: boolean | string[] } = {},
 ): SyncExecHandler & { stopMailboxConsumer: () => Promise<void> } {
-  const stopConsumers =
-    options.acceptRequests === false
-      ? []
-      : [parent, ...children].map((child) =>
-          consumeMailboxRequest(
-            agentMailboxPath(child.workspaceId, child.agentLabel),
-            (request, guard) => {
-              if (guard())
-                acceptMailboxRequest(
-                  agentMailboxPath(child.workspaceId, child.agentLabel),
-                  request,
-                );
-            },
-          ),
-        );
+  // Inventory is passive by default: no responders are started unless the
+  // fixture opts in to accepting for exact labels (or all, with true).
+  const accepting =
+    options.acceptRequests === true
+      ? [parent, ...children]
+      : Array.isArray(options.acceptRequests)
+        ? [parent, ...children].filter((state) =>
+            (options.acceptRequests as string[]).includes(state.agentLabel),
+          )
+        : [];
+  const stopConsumers = accepting.map((child) =>
+    consumeMailboxRequest(
+      agentMailboxPath(child.workspaceId, child.agentLabel),
+      (request, guard) => {
+        if (guard())
+          acceptMailboxRequest(agentMailboxPath(child.workspaceId, child.agentLabel), request);
+      },
+      undefined,
+      { expected: receiverIdentity(child) },
+    ),
+  );
   t.after(() => Promise.all(stopConsumers.map((stop) => stop())).then(() => undefined));
   const stopMailboxConsumer = async (): Promise<void> => {
     await Promise.all(stopConsumers.map((stop) => stop()));
@@ -2092,9 +2107,22 @@ export function delegatedLifecycleExecutor(
           mailbox: mailboxPath,
           runId,
           agentLabel: label,
-          stop: consumeMailboxRequest(mailboxPath, (request, guard) => {
-            if (guard()) acceptMailboxRequest(mailboxPath, request);
-          }),
+          stop: consumeMailboxRequest(
+            mailboxPath,
+            (request, guard) => {
+              if (guard()) acceptMailboxRequest(mailboxPath, request);
+            },
+            undefined,
+            {
+              expected: {
+                runId,
+                ownerSessionId,
+                workspaceId,
+                agentLabel: label,
+                paneId,
+              },
+            },
+          ),
         };
         generations.add(generation);
         const agent = agentForState(state);
@@ -2486,21 +2514,36 @@ export function afterTestCleanup(t: TestContext, ...steps: (() => unknown)[]): v
 
 type MailboxRequestGuard = () => boolean;
 
-function readPendingRequest(mailbox: string, state: ManagedAgentState): RequestRecord | undefined {
-  try {
-    return readUnacknowledgedRequest(mailbox, state);
-  } catch {
-    // A request whose identity intentionally mismatches the state (modeled
-    // control/mismatch scenarios) is still delivered like a live child
-    // would see it; the commit guard rechecks generation stability.
-    return readUnacknowledgedRequest(mailbox);
-  }
+type ReceiverIdentity = Pick<
+  ManagedAgentState,
+  "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId"
+>;
+
+function receiverIdentity(state: ManagedAgentState): ReceiverIdentity {
+  return {
+    runId: state.runId,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: state.agentLabel,
+    paneId: state.paneId,
+  };
+}
+
+function sameReceiverIdentity(a: ReceiverIdentity, b: ReceiverIdentity): boolean {
+  return (
+    a.runId === b.runId &&
+    a.ownerSessionId === b.ownerSessionId &&
+    a.workspaceId === b.workspaceId &&
+    a.agentLabel === b.agentLabel &&
+    a.paneId === b.paneId
+  );
 }
 
 function consumeMailboxRequest(
   mailbox: string,
   onRequest: (request: RequestRecord, guard: MailboxRequestGuard) => void | Promise<void>,
   onStop?: () => void,
+  options: { expected?: ReceiverIdentity; observe?: boolean } = {},
 ): () => Promise<void> | undefined {
   let seen: string | undefined;
   let stopped = false;
@@ -2508,23 +2551,24 @@ function consumeMailboxRequest(
   let processing: Promise<void> | undefined;
   let failure: unknown;
   let drain: Promise<void> | undefined;
+  // Accepting receivers bind to one intended generation: the expected
+  // identity when known at acquisition, otherwise the first valid state
+  // sighting. A different generation on the same mailbox is never accepted
+  // or rebound to. Observe-mode receivers are separate and non-accepting:
+  // they only surface requests (including deliberate identity mismatches)
+  // to the owning scenario callback.
+  let bound: ReceiverIdentity | undefined = options.expected;
   const guardFor =
-    (captured: ManagedAgentState, requestId: string): MailboxRequestGuard =>
+    (requestId: string): MailboxRequestGuard =>
     () =>
       !stopped &&
       (() => {
         try {
+          if (options.observe) return readUnacknowledgedRequest(mailbox)?.requestId === requestId;
           const current = readAgentState(mailbox);
-          if (!current) return false;
-          if (
-            current.runId !== captured.runId ||
-            current.ownerSessionId !== captured.ownerSessionId ||
-            current.workspaceId !== captured.workspaceId ||
-            current.agentLabel !== captured.agentLabel ||
-            current.paneId !== captured.paneId
-          )
+          if (!current || !bound || !sameReceiverIdentity(bound, receiverIdentity(current)))
             return false;
-          return readPendingRequest(mailbox, current)?.requestId === requestId;
+          return readUnacknowledgedRequest(mailbox, current)?.requestId === requestId;
         } catch {
           return false;
         }
@@ -2543,16 +2587,22 @@ function consumeMailboxRequest(
       return;
     }
     if (!state) return;
+    if (!options.observe) {
+      bound ??= receiverIdentity(state);
+      // Foreign generation on this mailbox: inert, never consume or rebind.
+      if (!sameReceiverIdentity(bound, receiverIdentity(state))) return;
+    }
     let request: RequestRecord | undefined;
     try {
-      request = readPendingRequest(mailbox, state);
+      request = options.observe
+        ? readUnacknowledgedRequest(mailbox)
+        : readUnacknowledgedRequest(mailbox, state);
     } catch {
       // Intentionally modeled malformed input stays pending, like a live child.
       return;
     }
     if (!request || request.requestId === seen) return;
-    const captured = state;
-    const guard = guardFor(captured, request.requestId);
+    const guard = guardFor(request.requestId);
     processing = Promise.resolve()
       .then(() => (guard() ? onRequest(request, guard) : undefined))
       .then(() => {
@@ -2820,13 +2870,44 @@ export function createStagedAssignmentFixture(
   };
 
   registerExtension!(pi.pi as never);
-  let shutdownDone = false;
-  const shutdownFixture = async (): Promise<void> => {
-    if (shutdownDone) return;
-    shutdownDone = true;
-    pi.events.get("session_shutdown")?.[0]();
-    await startup.stopMailboxConsumer();
-    resetAgentMailbox(startup.mailbox);
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdownFixture = (): Promise<void> => {
+    if (!shutdownPromise) {
+      shutdownPromise = (async (): Promise<void> => {
+        // One ordered finalizer: release every gate BEFORE any await so a
+        // gated callback can never deadlock teardown, then settle drains,
+        // then reset even when a drain or shutdown step fails.
+        initialStatus.resolve({
+          stdout: JSON.stringify({
+            id: 1,
+            result: { snapshot: { agents: [], panes: [], workspaces: [] } },
+          }),
+          stderr: "",
+          code: 0,
+        });
+        start.resolve();
+        preSubmitValidation.resolve();
+        handoff.resolve();
+        let failure: unknown;
+        try {
+          pi.events.get("session_shutdown")?.[0]();
+        } catch (error) {
+          failure = error;
+        }
+        try {
+          await startup.stopMailboxConsumer();
+        } catch (error) {
+          failure ??= error;
+        }
+        try {
+          resetAgentMailbox(startup.mailbox);
+        } catch (error) {
+          failure ??= error;
+        }
+        if (failure !== undefined) throw failure;
+      })();
+    }
+    return shutdownPromise;
   };
   t.after(shutdownFixture);
   const sessionStart = Promise.resolve(pi.events.get("session_start")![0](undefined, context));
@@ -2963,6 +3044,7 @@ export function startupExecutor(
   mailbox: string;
   getCount: () => number;
   stopMailboxConsumer: () => Promise<void> | undefined;
+  restartMailboxConsumer: () => void;
 } {
   const mailbox = agentMailboxPath(WORKSPACE, label);
   let getCount = 0;
@@ -2983,6 +3065,9 @@ export function startupExecutor(
     value.agents = [];
     return JSON.stringify({ id: AGENT_ID, result: value });
   };
+  const consumerStops: Array<() => Promise<void> | undefined> = [];
+  let aggregateDrain: Promise<void> | undefined;
+  let aggregateFailureSurfaced = false;
   const startMailboxConsumer = () => {
     let consumerStopped = false;
     const stop = consumeMailboxRequest(
@@ -3002,14 +3087,51 @@ export function startupExecutor(
         consumerStopped = true;
       },
     );
+    consumerStops.push(stop);
+    aggregateDrain = undefined;
     return stop;
   };
   let stopMailboxConsumer = startMailboxConsumer();
-  t.after(() => stopMailboxConsumer());
+  const restartMailboxConsumer = (): void => {
+    stopMailboxConsumer();
+    stopMailboxConsumer = startMailboxConsumer();
+    aggregateDrain = undefined;
+  };
+  const stopAllMailboxConsumers = (): Promise<void> => {
+    aggregateDrain ??= (async (): Promise<void> => {
+      const results = await Promise.allSettled(consumerStops.map((stop) => stop()));
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    })();
+    aggregateDrain.catch(() => {});
+    const drain = aggregateDrain;
+    // Awaiting the returned drain is the owner-facing surfacing point: the
+    // test-end hook rethrows a retained failure only when no owner await
+    // has already surfaced it.
+    return {
+      // oxlint-disable-next-line unicorn/no-thenable -- await-detection is the surfacing contract
+      then(onFulfilled, onRejected) {
+        aggregateFailureSurfaced = true;
+        return drain.then(onFulfilled, onRejected);
+      },
+      catch(onRejected) {
+        aggregateFailureSurfaced = true;
+        return drain.catch(onRejected);
+      },
+      finally(onFinally) {
+        aggregateFailureSurfaced = true;
+        return drain.finally(onFinally);
+      },
+    } as Promise<void>;
+  };
+  t.after(async () => {
+    if (!aggregateFailureSurfaced) await stopAllMailboxConsumers();
+  });
   return {
     mailbox,
     getCount: () => getCount,
-    stopMailboxConsumer: () => stopMailboxConsumer(),
+    stopMailboxConsumer: () => stopAllMailboxConsumers(),
+    restartMailboxConsumer,
     exec: (command, args) => {
       if (command === "herdr" && args[0] === "status" && args[1] === "--json")
         return herdrStatusResult();
@@ -3352,7 +3474,11 @@ export function startupExecutor(
           code: 0,
         };
       if (isPaneClose(args)) {
+        // Modeled shutdown (closePaneOnClose fixtures) retires the receiver
+        // synchronously; the drain (and any callback failure) is retained
+        // for aggregate disposal.
         if (closePaneOnClose) {
+          stopMailboxConsumer();
           stopped = true;
           paneClosed = true;
         }
@@ -3360,16 +3486,21 @@ export function startupExecutor(
       }
       if (isTabClose(args)) {
         if (closePaneOnClose) {
+          stopMailboxConsumer();
           stopped = true;
           tabClosed = true;
         }
         return { stdout: "{}", stderr: "", code: 0 };
       }
       if (isPreservePaneStop(args)) {
+        stopMailboxConsumer();
         stopped = true;
         return { stdout: "{}", stderr: "", code: 0 };
       }
       if (args[0] !== "agent" || args[1] !== "start") return { stdout: "{}", stderr: "", code: 0 };
+      // Intentional (re)launch: fresh receiver guard for the new
+      // generation, with prior generations retained for aggregate disposal.
+      restartMailboxConsumer();
       onStart?.(args);
       const sessionIdIndex = args.indexOf("--session-id");
       if (sessionIdIndex >= 0 && args[sessionIdIndex + 1])

@@ -7150,6 +7150,7 @@ test("trusted same-cwd project assignment launches with native approval", async 
     assert.match(rendered.render(160).join("\n"), /steer agent\s+project-only/);
   } finally {
     pi.events.get("session_shutdown")?.[0]();
+    await startup.stopMailboxConsumer();
     resetAgentMailbox(startup.mailbox);
     realFs.rmSync(project, { recursive: true, force: true });
   }
@@ -7477,6 +7478,7 @@ test("untrusted assignments omit project approval", async (t) => {
     assert.equal(startArgs[0]?.includes("--approve"), false);
   } finally {
     pi.events.get("session_shutdown")?.[0]();
+    await startup.stopMailboxConsumer();
     resetAgentMailbox(startup.mailbox);
     realFs.rmSync(project, { recursive: true, force: true });
   }
@@ -8167,7 +8169,9 @@ test("parent controls only direct children and enforces session allowlists", asy
       },
     ),
   ];
-  const controllerExec8163 = agentControllerExecutor(t, parent, [child, workingChild, sibling]);
+  const controllerExec8163 = agentControllerExecutor(t, parent, [child, workingChild, sibling], {
+    acceptRequests: [workingChild.agentLabel],
+  });
   t.after(() => controllerExec8163.stopMailboxConsumer());
   const pi = fakePi({
     exec: controllerExec8163,
@@ -11956,7 +11960,9 @@ test("lead steers a parent waiting for direct-child work without interrupting it
   const childBefore = readAgentState(childMailbox);
   const observedParent = { ...parent, activeRequestId: undefined };
   let parentStatus: "idle" | "working" = "idle";
-  const base = agentControllerExecutor(t, observedParent, [child]);
+  const base = agentControllerExecutor(t, observedParent, [child], {
+    acceptRequests: [observedParent.agentLabel],
+  });
   t.after(() => base.stopMailboxConsumer());
   let interruptFallbackRequest: RequestRecord | undefined;
   const pi = fakePi({
@@ -12587,7 +12593,7 @@ test("acknowledgement state-write failures retain requests for durable retry", (
   }
 });
 
-test("assignment status normalization fails closed safely", async (t) => {
+test("assignment status normalization fails closed safely", async (_t) => {
   const cases = [
     {
       suffix: "available",
@@ -12655,15 +12661,6 @@ test("assignment status normalization fails closed safely", async (t) => {
       true,
       scenario.agentStatus,
     );
-    startLeadResponder(t, label, (requestMailbox, marker) => {
-      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-      const current = readAgentState(requestMailbox)!;
-      writeAgentState(requestMailbox, {
-        ...current,
-        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-        updatedAt: Date.now(),
-      });
-    });
     const pi = fakePi({ exec: scenarioLead });
     try {
       registerExtension!(pi.pi as never);
@@ -12691,17 +12688,6 @@ test("assignment status normalization fails closed safely", async (t) => {
       identity.piSessionId,
       identity,
     );
-    startLeadResponder(t, label, (requestMailbox, marker) => {
-      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-      const current = readAgentState(requestMailbox)!;
-      writeAgentState(requestMailbox, {
-        ...current,
-        activeRequestId: requestId,
-        completedRequestId: undefined,
-        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-        updatedAt: Date.now(),
-      });
-    });
     const pi = fakePi({ exec: eligibilityLead });
     registerExtension!(pi.pi as never);
     const context = fakeContext();
@@ -12728,6 +12714,8 @@ test("assignment status normalization fails closed safely", async (t) => {
         context,
       );
       assert.equal(handoffList.details.agents[0].state, "settling");
+      assert.equal(readAgentState(mailbox)?.lastAck, undefined);
+      assert.equal(readAgentState(mailbox)?.activeRequestId, undefined);
       assert.equal(handoffList.details.agents[0].available_tools.includes("delegate_agent"), false);
       removeRequest(mailbox, handoffRequestId);
 

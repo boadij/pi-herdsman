@@ -833,7 +833,9 @@ async function fromMiddleAgent(
       text: "undelivered",
       completedAt: Date.now(),
     });
-  const exec = agentControllerExecutor(t, a2, options.lostChild ? [a4] : [a3, a4]);
+  const exec = agentControllerExecutor(t, a2, options.lostChild ? [a4] : [a3, a4], {
+    acceptRequests: (options.lostChild ? [a4] : [a3, a4]).map((state) => state.agentLabel),
+  });
   const pi = fakePi({ exec });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext([

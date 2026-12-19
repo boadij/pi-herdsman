@@ -23026,6 +23026,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
           };
         if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
           live = true;
+          startup.restartMailboxConsumer();
           writeAgentState(mailbox, {
             version: 5,
             build: HERDSMAN_BUILD,
@@ -23191,6 +23192,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     );
     assert.match(widget!.render(160).join("\n"), /lead/);
   } finally {
+    releaseInitialHandoff?.();
     updateConfig("spawnPlacement", previousPlacement);
     await pi?.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(mailbox);
