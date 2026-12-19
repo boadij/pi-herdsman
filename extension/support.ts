@@ -21,7 +21,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import packageMetadata from "../package.json" with { type: "json" };
 import type { RequestRecord, ResultRecord, ManagedAgentState } from "./mailbox.ts";
-import { assignmentLockPath } from "./lock.ts";
+import { assignmentLockPath, waitForAssignmentLock } from "./lock.ts";
 import { runtimeBuild } from "./compatibility.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 
@@ -1477,7 +1477,7 @@ export function leadExec(
 ): SyncExecHandler {
   // Pure inventory handler: constructing it starts no mailbox receiver.
   // Scenarios that submit requests start an explicit owned responder via
-  // startLeadResponder instead of acquiring work as an exec side effect.
+  // an explicit operation-owned response instead of acquiring work as an exec side effect.
   const handler: SyncExecHandler = (command, args) => {
     if (command === "herdr" && args[0] === "status" && args[1] === "--json")
       return herdrStatusResult();
@@ -1579,33 +1579,204 @@ export function leadExec(
   return handler;
 }
 
-export function startLeadResponder(
-  t: TestContext,
-  label: string,
-  onRequest?: (mailbox: string, marker: string) => void,
-  options: { mode?: ReceiverMode } = {},
-): () => Promise<void> | undefined {
-  const mailbox = agentMailboxPath(WORKSPACE, label);
-  // Default accepting responders accept only for the bound generation.
-  // Marker callbacks that write acknowledgements run in writer mode
-  // (generation-bound, state-aware ack checks); pass mode "observe" only
-  // for explicitly non-writing observation callbacks.
-  const existing = safeReadAgentState(mailbox);
-  const stop = consumeMailboxRequest(
-    mailbox,
-    (request, guard) => {
-      if (!guard()) return;
-      if (onRequest) onRequest(mailbox, controlMarker(request.requestId));
-      else if (guard()) acceptMailboxRequest(mailbox, request);
+function sameManagedAgentIdentity(left: ManagedAgentState, right: ManagedAgentState): boolean {
+  return (
+    left.runId === right.runId &&
+    left.ownerSessionId === right.ownerSessionId &&
+    left.workspaceId === right.workspaceId &&
+    left.agentLabel === right.agentLabel &&
+    left.paneId === right.paneId &&
+    left.piSessionId === right.piSessionId &&
+    left.rootSessionId === right.rootSessionId &&
+    left.piSessionFile === right.piSessionFile &&
+    left.cwd === right.cwd
+  );
+}
+
+export interface MailboxGeneration {
+  readonly mailbox: string;
+  readonly label: string;
+  state: ManagedAgentState;
+  retired: boolean;
+}
+
+export function createMailboxGeneration(state: ManagedAgentState): MailboxGeneration {
+  return {
+    mailbox: agentMailboxPath(state.workspaceId, state.agentLabel),
+    label: state.agentLabel,
+    state: { ...state },
+    retired: false,
+  };
+}
+
+export function retireMailboxGeneration(generation: MailboxGeneration): void {
+  generation.retired = true;
+}
+
+export interface CapturedPublication {
+  mailbox: string;
+  request: RequestRecord;
+}
+
+export interface PublicationCapture {
+  hook: (mailbox: string, request: RequestRecord) => undefined;
+  next: (signal?: AbortSignal) => Promise<CapturedPublication>;
+  take: () => CapturedPublication | undefined;
+  readonly pending: readonly CapturedPublication[];
+}
+
+export function publicationCapture(): PublicationCapture {
+  const queue: CapturedPublication[] = [];
+  const waiters: Array<(captured: CapturedPublication) => void> = [];
+  return {
+    hook: (mailbox, request) => {
+      const captured = { mailbox, request };
+      const waiter = waiters.shift();
+      if (waiter) waiter(captured);
+      else queue.push(captured);
+      return undefined;
     },
-    undefined,
-    {
-      mode: onRequest ? (options.mode ?? "writer") : "accepting",
-      expected: existing ? receiverIdentity(existing) : undefined,
+    next: (signal) => {
+      if (queue.length > 0) return Promise.resolve(queue.shift()!);
+      return new Promise<CapturedPublication>((resolve, reject) => {
+        const waiter = (captured: CapturedPublication) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(captured);
+        };
+        const onAbort = () => {
+          const index = waiters.indexOf(waiter);
+          if (index >= 0) waiters.splice(index, 1);
+          reject(signal?.reason ?? new Error("publication wait aborted"));
+        };
+        if (signal?.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        waiters.push(waiter);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    take: () => queue.shift(),
+    get pending() {
+      return queue;
+    },
+  };
+}
+
+export type PublicationTransition = (
+  state: ManagedAgentState,
+  request: RequestRecord,
+) => void | Promise<void>;
+
+export async function respondToPublished(
+  captured: CapturedPublication,
+  generation: MailboxGeneration,
+  transition: PublicationTransition,
+  options: { kind?: RequestRecord["kind"]; timeoutMs?: number } = {},
+): Promise<void> {
+  if (generation.retired)
+    throw new Error(`Cannot respond through retired generation for ${generation.label}`);
+  if (captured.mailbox !== generation.mailbox)
+    throw new Error(`Published mailbox ${captured.mailbox} does not match generation mailbox`);
+  if (options.kind && captured.request.kind !== options.kind)
+    throw new Error(
+      `Published request kind ${captured.request.kind} does not match expected ${options.kind}`,
+    );
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 5_000);
+  let release: (() => void) | undefined;
+  try {
+    release = await waitForAssignmentLock(generation.mailbox, controller.signal);
+  } catch (error) {
+    throw new Error(`Timed out waiting for assignment lock for ${generation.label}`, {
+      cause: error,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!release) throw new Error(`Timed out waiting for assignment lock for ${generation.label}`);
+  try {
+    if (generation.retired)
+      throw new Error(`Generation for ${generation.label} retired before response`);
+    const state = readAgentState(generation.mailbox);
+    if (!state) throw new Error(`No mailbox state for generation ${generation.label}`);
+    if (!sameManagedAgentIdentity(state, generation.state))
+      throw new Error(`Mailbox state identity changed for generation ${generation.label}`);
+    const pending = readUnacknowledgedRequest(generation.mailbox, state);
+    if (!pending || pending.requestId !== captured.request.requestId)
+      throw new Error(`Captured request is no longer pending for ${generation.label}`);
+    if (JSON.stringify(pending) !== JSON.stringify(captured.request))
+      throw new Error(`Pending request differs from captured publication for ${generation.label}`);
+    await transition(state, pending);
+  } finally {
+    release();
+  }
+}
+
+export function acceptPublicationTransition(
+  state: ManagedAgentState,
+  request: RequestRecord,
+): void {
+  acceptMailboxRequest(agentMailboxPath(state.workspaceId, state.agentLabel), request);
+}
+
+export async function driveGenerationResponses(
+  operation: Promise<any>,
+  capture: PublicationCapture,
+  generationForMailbox: (mailbox: string) => MailboxGeneration | undefined,
+  transition: PublicationTransition = acceptPublicationTransition,
+): Promise<any> {
+  return driveResponses(operation, capture, async (cap) => {
+    const generation = generationForMailbox(cap.mailbox);
+    if (!generation) throw new Error(`No live generation for published mailbox ${cap.mailbox}`);
+    try {
+      await respondToPublished(cap, generation, transition);
+    } catch (error) {
+      // A publication the producer itself cancelled (e.g. an aborted steer
+      // whose request file was withdrawn) can remain queued in the capture;
+      // only that exact stale case is skipped, everything else surfaces.
+      if (error instanceof Error && error.message.includes("no longer pending")) return;
+      throw error;
+    }
+  });
+}
+
+export async function driveResponses(
+  operation: Promise<any>,
+  capture: PublicationCapture,
+  respond: (captured: CapturedPublication) => Promise<void>,
+): Promise<any> {
+  let settled = false;
+  let failed = false;
+  let result: any;
+  let error: unknown;
+  const done = operation.then(
+    (value) => {
+      settled = true;
+      result = value;
+    },
+    (cause: unknown) => {
+      settled = true;
+      failed = true;
+      error = cause;
     },
   );
-  t.after(() => stop());
-  return stop;
+  const controller = new AbortController();
+  try {
+    while (!settled) {
+      const captured = await Promise.race([
+        capture.next(controller.signal),
+        done.then(() => undefined),
+      ]);
+      if (settled) break;
+      if (captured) await respond(captured);
+    }
+  } finally {
+    controller.abort();
+  }
+  await done;
+  if (failed) throw error;
+  return result!;
 }
 
 export function agentFromState(
@@ -1631,36 +1802,9 @@ export function agentFromState(
 }
 
 export function agentControllerExecutor(
-  t: TestContext,
   parent: ManagedAgentState,
   children: ManagedAgentState[] = [],
-  options: { acceptRequests?: boolean | string[] } = {},
-): SyncExecHandler & { stopMailboxConsumer: () => Promise<void> } {
-  // Inventory is passive by default: no responders are started unless the
-  // fixture opts in to accepting for exact labels (or all, with true).
-  const accepting =
-    options.acceptRequests === true
-      ? [parent, ...children]
-      : Array.isArray(options.acceptRequests)
-        ? [parent, ...children].filter((state) =>
-            (options.acceptRequests as string[]).includes(state.agentLabel),
-          )
-        : [];
-  const stopConsumers = accepting.map((child) =>
-    consumeMailboxRequest(
-      agentMailboxPath(child.workspaceId, child.agentLabel),
-      (request, guard) => {
-        if (guard())
-          acceptMailboxRequest(agentMailboxPath(child.workspaceId, child.agentLabel), request);
-      },
-      undefined,
-      { expected: receiverIdentity(child) },
-    ),
-  );
-  t.after(() => Promise.all(stopConsumers.map((stop) => stop())).then(() => undefined));
-  const stopMailboxConsumer = async (): Promise<void> => {
-    await Promise.all(stopConsumers.map((stop) => stop()));
-  };
+): SyncExecHandler {
   const handler: SyncExecHandler = (command, args) => {
     if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
     if (args[0] === "status" && args[1] === "--json") return herdrStatusResult();
@@ -1752,7 +1896,7 @@ export function agentControllerExecutor(
     }
     return { stdout: "{}", stderr: "", code: 0 };
   };
-  return Object.assign(handler, { stopMailboxConsumer });
+  return handler;
 }
 
 export function delegatedLifecycleExecutor(
@@ -1769,29 +1913,17 @@ export function delegatedLifecycleExecutor(
   paneEnvironment: Record<string, string>;
   createdTabs: () => number;
   tabForPane: (paneId: string) => string | undefined;
-  stopMailboxConsumers: () => Promise<void>;
+  generationForLabel: (label: string) => MailboxGeneration | undefined;
+  generationForMailbox: (mailbox: string) => MailboxGeneration | undefined;
+  retireGenerationForPane: (paneId: string) => void;
 } {
-  type OwnedGeneration = {
-    paneId: string;
-    mailbox: string;
-    runId: string;
-    agentLabel: string;
-    stop: () => Promise<void> | undefined;
-  };
-  const generations = new Set<OwnedGeneration>();
-  const outstandingDrains: Promise<void>[] = [];
-  const retireGeneration = (generation: OwnedGeneration): void => {
-    generations.delete(generation);
-    const drain = generation.stop();
-    if (drain) outstandingDrains.push(drain);
-  };
-  t.after(async () => {
-    for (const generation of generations) retireGeneration(generation);
-    await Promise.all(outstandingDrains);
-  });
+  void t;
+  const generations = new Set<MailboxGeneration>();
+  for (const seeded of [parent, ...initialChildren])
+    generations.add(createMailboxGeneration(seeded));
   const retireByPane = (paneId: string): void => {
     for (const generation of generations)
-      if (generation.paneId === paneId) retireGeneration(generation);
+      if (generation.state.paneId === paneId) retireMailboxGeneration(generation);
   };
   const live = new Map([parent, ...initialChildren].map((state) => [state.agentLabel, state]));
   const slots = ["delegated-slot-1", "delegated-slot-2", "delegated-slot-3"];
@@ -1864,10 +1996,21 @@ export function delegatedLifecycleExecutor(
     paneEnvironment,
     createdTabs: () => createdTabs,
     tabForPane: (paneId) => tabByPane.get(paneId),
-    async stopMailboxConsumers() {
-      for (const generation of generations) retireGeneration(generation);
-      await Promise.all(outstandingDrains);
+    generationForLabel: (label) => {
+      const generation = [...generations].reverse().find((g) => !g.retired && g.label === label);
+      const liveState = generation ? live.get(generation.label) : undefined;
+      if (generation && liveState) generation.state = { ...liveState };
+      return generation;
     },
+    generationForMailbox: (mailbox) => {
+      const generation = [...generations]
+        .reverse()
+        .find((g) => !g.retired && g.mailbox === mailbox);
+      const liveState = generation ? live.get(generation.label) : undefined;
+      if (generation && liveState) generation.state = { ...liveState };
+      return generation;
+    },
+    retireGenerationForPane: retireByPane,
     exec: (command, args) => {
       if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
       if (args[0] === "--version") return { stdout: "0.8.0", stderr: "", code: 0 };
@@ -2106,30 +2249,7 @@ export function delegatedLifecycleExecutor(
           paneId,
           status: "ready",
         });
-        const mailboxPath = agentMailboxPath(workspaceId, label);
-        const generation: OwnedGeneration = {
-          paneId,
-          mailbox: mailboxPath,
-          runId,
-          agentLabel: label,
-          stop: consumeMailboxRequest(
-            mailboxPath,
-            (request, guard) => {
-              if (guard()) acceptMailboxRequest(mailboxPath, request);
-            },
-            undefined,
-            {
-              expected: {
-                runId,
-                ownerSessionId,
-                workspaceId,
-                agentLabel: label,
-                paneId,
-              },
-            },
-          ),
-        };
-        generations.add(generation);
+        generations.add(createMailboxGeneration(state));
         const agent = agentForState(state);
         return {
           stdout: JSON.stringify({
@@ -2417,80 +2537,6 @@ export function cascadeExecutor(
   };
 }
 
-export async function assertRestrictiveManagedDefinition(
-  t: TestContext,
-  name: string,
-  content: string,
-): Promise<void> {
-  const definitionPath = join(PI_AGENTS_DIR, `${name}.md`);
-  setLeadEnvironment();
-  realFs.writeFileSync(definitionPath, content);
-  const environmentCommands: string[] = [];
-  const startup = startupExecutor(t, name, () => DEFAULT_PI_SESSION_ID);
-  const root = fakePi({
-    exec: (command, args, options) => {
-      if (command === "herdr" && args[0] === "pane" && args[1] === "run")
-        environmentCommands.push(args.at(-1) ?? "");
-      if (command === "herdr" && args[0] === "pane" && args[1] === "split") {
-        const allowed = args.find((arg) =>
-          arg.startsWith("PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS="),
-        );
-        if (allowed)
-          environmentCommands.push(
-            `PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS='${allowed.slice("PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS=".length)}'`,
-          );
-      }
-      return startup.exec(command, args, options);
-    },
-  });
-  let allowedAgentDefinitions: string[] = [];
-  try {
-    registerExtension!(root.pi as never);
-    const result = await root.tools[0].execute(
-      "id",
-      {
-        action: "delegate",
-        definition: name,
-        label: name,
-        task: "restricted task",
-      },
-      undefined,
-      undefined,
-      fakeContext(),
-    );
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    const environment = environmentCommands.find((command) =>
-      command.includes("PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS="),
-    );
-    assert.ok(environment);
-    const encoded = /PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS='([^']*)'/.exec(environment)?.[1];
-    assert.equal(encoded, "[]");
-    allowedAgentDefinitions = JSON.parse(encoded);
-  } catch (error) {
-    realFs.rmSync(definitionPath, { force: true });
-    throw error;
-  } finally {
-    root.events.get("session_shutdown")?.[0]();
-    await startup.stopMailboxConsumer();
-    resetAgentMailbox(startup.mailbox);
-  }
-
-  const mailbox = setAgentEnvironment(name, allowedAgentDefinitions);
-  process.env.PI_HERDSMAN_AGENT_DEFINITION = name;
-  const agent = fakePi();
-  registerExtension!(agent.pi as never);
-  try {
-    assert.equal(agent.tools.filter((tool) => tool.name === "agent").length, 0);
-    assert.equal(agent.tools.filter((tool) => tool.name === "await_owner").length, 1);
-    await agent.events.get("session_start")![0](undefined, fakeAgentContext(agent.entries));
-  } finally {
-    agent.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(mailbox);
-    realFs.rmSync(definitionPath, { force: true });
-    setLeadEnvironment();
-  }
-}
-
 export function testGate<T = void>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -2515,188 +2561,6 @@ export function afterTestCleanup(t: TestContext, ...steps: (() => unknown)[]): v
     }
     if (errors.length) throw new AggregateError(errors, "Fixture cleanup failed");
   });
-}
-
-type MailboxRequestGuard = () => boolean;
-
-type ReceiverIdentity = Pick<
-  ManagedAgentState,
-  "runId" | "ownerSessionId" | "workspaceId" | "agentLabel" | "paneId"
->;
-
-function receiverIdentity(state: ManagedAgentState): ReceiverIdentity {
-  return {
-    runId: state.runId,
-    ownerSessionId: state.ownerSessionId,
-    workspaceId: state.workspaceId,
-    agentLabel: state.agentLabel,
-    paneId: state.paneId,
-  };
-}
-
-function sameReceiverIdentity(a: ReceiverIdentity, b: ReceiverIdentity): boolean {
-  return (
-    a.runId === b.runId &&
-    a.ownerSessionId === b.ownerSessionId &&
-    a.workspaceId === b.workspaceId &&
-    a.agentLabel === b.agentLabel &&
-    a.paneId === b.paneId
-  );
-}
-
-type ReceiverMode = "accepting" | "writer" | "observe";
-
-function matchesExpected(expected: Partial<ReceiverIdentity>, actual: ReceiverIdentity): boolean {
-  return (
-    (expected.runId === undefined || expected.runId === actual.runId) &&
-    (expected.ownerSessionId === undefined || expected.ownerSessionId === actual.ownerSessionId) &&
-    (expected.workspaceId === undefined || expected.workspaceId === actual.workspaceId) &&
-    (expected.agentLabel === undefined || expected.agentLabel === actual.agentLabel) &&
-    (expected.paneId === undefined || expected.paneId === actual.paneId)
-  );
-}
-
-function consumeMailboxRequest(
-  mailbox: string,
-  onRequest: (request: RequestRecord, guard: MailboxRequestGuard) => void | Promise<void>,
-  onStop?: () => void,
-  options: { expected?: Partial<ReceiverIdentity>; mode?: ReceiverMode } = {},
-): () => Promise<void> | undefined {
-  const mode: ReceiverMode = options.mode ?? "accepting";
-  let seen: string | undefined;
-  let stopped = false;
-  let mailboxInitialized = false;
-  let processing: Promise<void> | undefined;
-  let failure: unknown;
-  let drain: Promise<void> | undefined;
-  // Accepting and writer receivers bind to one intended generation: the
-  // expected identity (complete at launch, partial at acquisition) when
-  // known, completed by the first matching state sighting. A different
-  // generation on the same mailbox is never consumed or rebound to.
-  // Observe receivers are separate and non-writing: they surface requests
-  // (including deliberate mismatches) to the owning scenario callback.
-  let bound: ReceiverIdentity | undefined =
-    options.expected &&
-    options.expected.runId !== undefined &&
-    options.expected.ownerSessionId !== undefined &&
-    options.expected.workspaceId !== undefined &&
-    options.expected.agentLabel !== undefined &&
-    options.expected.paneId !== undefined
-      ? (options.expected as ReceiverIdentity)
-      : undefined;
-  const guardFor =
-    (requestId: string): MailboxRequestGuard =>
-    () =>
-      !stopped &&
-      (() => {
-        try {
-          if (mode === "observe")
-            return readUnacknowledgedRequest(mailbox)?.requestId === requestId;
-          const current = readAgentState(mailbox);
-          if (!current || !bound || !sameReceiverIdentity(bound, receiverIdentity(current)))
-            return false;
-          // Writer callbacks commit acknowledgements themselves, but the
-          // request was read state-aware at poll and is rechecked here:
-          // identity and already-acknowledged filtering match production.
-          return readUnacknowledgedRequest(mailbox, current)?.requestId === requestId;
-        } catch {
-          return false;
-        }
-      })();
-  const poll = () => {
-    if (stopped || processing) return;
-    let state: ManagedAgentState | undefined;
-    try {
-      state = readAgentState(mailbox);
-    } catch {
-      return;
-    }
-    if (state) mailboxInitialized = true;
-    else if (mailboxInitialized) {
-      stop();
-      return;
-    }
-    if (!state) return;
-    if (mode !== "observe") {
-      if (!bound) {
-        if (options.expected && !matchesExpected(options.expected, receiverIdentity(state))) return;
-        bound = receiverIdentity(state);
-      }
-      if (!sameReceiverIdentity(bound, receiverIdentity(state))) return;
-    }
-    let request: RequestRecord | undefined;
-    try {
-      request =
-        mode === "observe"
-          ? readUnacknowledgedRequest(mailbox)
-          : readUnacknowledgedRequest(mailbox, state);
-    } catch {
-      // Intentionally modeled malformed input stays pending, like a live child.
-      return;
-    }
-    if (!request || request.requestId === seen) return;
-    const guard = guardFor(request.requestId);
-    if (mode === "writer" && !guard()) return;
-    processing = Promise.resolve()
-      .then(() => (guard() ? onRequest(request, guard) : undefined))
-      .then(() => {
-        if (guard()) seen = request.requestId;
-      })
-      .catch((error: unknown) => {
-        if (failure === undefined) failure = error;
-        stopped = true;
-        clearInterval(timer);
-        try {
-          onStop?.();
-        } catch {
-          // Preserve the callback failure as the reported error.
-        }
-      })
-      .finally(() => {
-        processing = undefined;
-      });
-  };
-  const timer = setInterval(poll, 10);
-  timer.unref?.();
-  const stop = (): Promise<void> | undefined => {
-    if (!stopped) {
-      stopped = true;
-      onStop?.();
-      clearInterval(timer);
-    }
-    if (!drain) {
-      drain = (async () => {
-        await processing;
-        if (failure !== undefined) throw failure;
-      })();
-      drain.catch(() => {});
-    }
-    return drain;
-  };
-  return stop;
-}
-
-export function registerMailboxReceiver(
-  t: TestContext,
-  mailbox: string,
-  onRequest: (request: RequestRecord) => void | Promise<void>,
-  options: { mode?: ReceiverMode; expected?: Partial<ReceiverIdentity> } = {},
-): () => Promise<void> | undefined {
-  const existing = options.expected ? undefined : safeReadAgentState(mailbox);
-  const stop = consumeMailboxRequest(mailbox, onRequest, undefined, {
-    mode: options.mode ?? "accepting",
-    expected: options.expected ?? (existing ? receiverIdentity(existing) : undefined),
-  });
-  t.after(() => stop());
-  return stop;
-}
-
-function safeReadAgentState(mailbox: string): ManagedAgentState | undefined {
-  try {
-    return readAgentState(mailbox);
-  } catch {
-    return undefined;
-  }
 }
 
 function acceptMailboxRequest(mailbox: string, request: RequestRecord): void {
@@ -2727,7 +2591,6 @@ export function createStagedAssignmentFixture(
   const initialStatus = testGate<ExecResult>();
   const start = testGate<void>();
   const preSubmitValidation = testGate<void>();
-  const handoff = testGate<void>();
   const initialStatusReached = testGate();
   const startReached = testGate();
   const preSubmitValidationReached = testGate();
@@ -2735,7 +2598,6 @@ export function createStagedAssignmentFixture(
   let holdInitialStatus = true;
   let holdStart = true;
   let holdPreSubmitValidation = true;
-  let holdHandoff = true;
   let started = false;
   let paneClosed = false;
   let requestId: string | undefined;
@@ -2746,57 +2608,13 @@ export function createStagedAssignmentFixture(
   let observedLifecycle: "idle" | "working" | "unknown" | undefined;
   let observedSessionId: string | undefined;
   let interactiveReady: boolean | undefined;
-  const startup = startupExecutor(
-    t,
-    label,
-    () => DEFAULT_PI_SESSION_ID,
-    undefined,
-    async (_text, request) => {
-      requestId = request?.requestId;
-      requestReached.resolve();
-      if (holdHandoff) {
-        holdHandoff = false;
-        await handoff.promise;
-      }
-    },
-    false,
-    undefined,
-    "/tmp",
-    AGENT_ID,
-    false,
-    false,
-    false,
-    (request) => {
-      const state = readAgentState(startupMailbox);
-      assert.ok(state, "staged request must retain mailbox state");
-      acceptedRequestIdWritten = state.activeRequestId;
-      if (!completeOnAcceptance)
-        writeAgentState(startupMailbox, {
-          ...state,
-          activeRequestId: undefined,
-          completedRequestId: undefined,
-          updatedAt: Date.now(),
-        });
-      if (completeOnAcceptance) {
-        writeResult(startupMailbox, {
-          version: 5,
-          runId: state.runId,
-          requestId: mismatchResultIdentity ? randomUUID() : request.requestId,
-          ownerSessionId: state.ownerSessionId,
-          workspaceId: state.workspaceId,
-          agentLabel: state.agentLabel,
-          paneId: state.paneId,
-          status: "completed",
-          text: "completed during the initial result check",
-          completedAt: Date.now(),
-        });
-      }
-    },
-    undefined,
-    undefined,
-    undefined,
-    true,
-  );
+  const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {
+    testCwd: "/tmp",
+    testRunId: AGENT_ID,
+  });
+  const capture = publicationCapture();
+  let acknowledgePromise: Promise<void> | undefined;
+  const acknowledgeController = new AbortController();
   let fixtureClosed = false;
 
   const pi = fakePi({
@@ -2888,9 +2706,7 @@ export function createStagedAssignmentFixture(
       if (command === "herdr" && isPaneClose(args)) {
         paneClosed = true;
         started = false;
-        // Modeled close retires the startup receiver even though the inner
-        // fixture forwards with closePaneOnClose disabled.
-        void startup.stopMailboxConsumer();
+        startup.retireGeneration();
       }
       if (command === "herdr" && isPaneList(args) && paneClosed)
         return {
@@ -2919,7 +2735,13 @@ export function createStagedAssignmentFixture(
     },
   };
 
-  registerExtension!(pi.pi as never);
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: (mailboxPath, request) => {
+      capture.hook(mailboxPath, request);
+      requestId = request.requestId;
+      requestReached.resolve();
+    },
+  });
   let shutdownPromise: Promise<void> | undefined;
   const shutdownFixture = (): Promise<void> => {
     if (!shutdownPromise) {
@@ -2938,7 +2760,6 @@ export function createStagedAssignmentFixture(
         });
         start.resolve();
         preSubmitValidation.resolve();
-        handoff.resolve();
         let failure: unknown;
         const shutdownWork: Promise<unknown>[] = [];
         for (const handler of pi.events.get("session_shutdown") ?? []) {
@@ -2950,8 +2771,8 @@ export function createStagedAssignmentFixture(
             failure ??= error;
           }
         }
-        const drain = startup.stopMailboxConsumer();
-        if (drain) shutdownWork.push(drain);
+        if (acknowledgePromise) shutdownWork.push(acknowledgePromise);
+        acknowledgeController.abort();
         const settled = await Promise.allSettled(shutdownWork);
         for (const result of settled) if (result.status === "rejected") failure ??= result.reason;
         try {
@@ -3017,7 +2838,42 @@ export function createStagedAssignmentFixture(
       ),
     releaseStart: () => start.resolve(),
     releasePreSubmitValidation: () => preSubmitValidation.resolve(),
-    releaseAcknowledgement: () => handoff.resolve(),
+    releaseAcknowledgement: (): Promise<void> => {
+      acknowledgePromise ??= (async (): Promise<void> => {
+        const captured = capture.take() ?? (await capture.next(acknowledgeController.signal));
+        const generation = startup.generation();
+        if (!generation) throw new Error("staged fixture has no launched generation");
+        await respondToPublished(captured, generation, (state, request) => {
+          acceptMailboxRequest(startupMailbox, request);
+          const current = readAgentState(startupMailbox);
+          assert.ok(current, "staged request must retain mailbox state");
+          acceptedRequestIdWritten = current.activeRequestId;
+          if (!completeOnAcceptance)
+            writeAgentState(startupMailbox, {
+              ...current,
+              activeRequestId: undefined,
+              completedRequestId: undefined,
+              updatedAt: Date.now(),
+            });
+          if (completeOnAcceptance) {
+            writeResult(startupMailbox, {
+              version: 5,
+              runId: current.runId,
+              requestId: mismatchResultIdentity ? randomUUID() : request.requestId,
+              ownerSessionId: current.ownerSessionId,
+              workspaceId: current.workspaceId,
+              agentLabel: current.agentLabel,
+              paneId: current.paneId,
+              status: "completed",
+              text: "completed during the initial result check",
+              completedAt: Date.now(),
+            });
+          }
+          void state;
+        });
+      })();
+      return acknowledgePromise;
+    },
     async list() {
       return pi.tools[0].execute("id", { action: "list" }, undefined, undefined, context);
     },
@@ -3077,25 +2933,25 @@ export function writeMetadataTask(
   return request;
 }
 
+export interface StartupExecutorOptions {
+  onGet?: (count: number) => void;
+  reportNullSession?: boolean;
+  onStart?: (args: string[]) => void;
+  testCwd?: string;
+  testRunId?: string;
+  includeResult?: boolean;
+  closePaneOnClose?: boolean;
+  countStartup?: boolean;
+  sessionFile?: string;
+  sessionObservationId?: string;
+  testPaneId?: string;
+}
+
 export function startupExecutor(
   t: TestContext,
   label: string,
   sessionForGet: (count: number) => string | null,
-  onGet?: (count: number) => void,
-  onRequest?: (text: string, request?: RequestRecord) => void | Promise<void>,
-  reportNullSession = false,
-  onStart?: (args: string[]) => void,
-  testCwd = "/tmp",
-  testRunId = AGENT_ID,
-  includeResult = false,
-  closePaneOnClose = false,
-  countStartup = false,
-  onAccepted?: (request: RequestRecord) => void | Promise<void>,
-  sessionFile = "/tmp/registered-agent.jsonl",
-  sessionObservationId?: string,
-  testPaneId = "startup-pane",
-  ownerManagedTeardown = false,
-  acceptance: { acceptRequests?: boolean } = {},
+  options: StartupExecutorOptions = {},
 ): {
   exec: (
     command: string,
@@ -3104,9 +2960,23 @@ export function startupExecutor(
   ) => ExecResult;
   mailbox: string;
   getCount: () => number;
-  stopMailboxConsumer: () => Promise<void> | undefined;
-  restartMailboxConsumer: (expected?: Partial<ReceiverIdentity>) => void;
+  generation: () => MailboxGeneration | undefined;
+  retireGeneration: () => void;
+  registerLaunch: (state: ManagedAgentState) => MailboxGeneration;
 } {
+  void t;
+  const {
+    onGet,
+    reportNullSession = false,
+    onStart,
+    testCwd = "/tmp",
+    testRunId = AGENT_ID,
+    closePaneOnClose = false,
+    countStartup = false,
+    sessionFile = "/tmp/registered-agent.jsonl",
+    sessionObservationId,
+    testPaneId = "startup-pane",
+  } = options;
   const mailbox = agentMailboxPath(WORKSPACE, label);
   let getCount = 0;
   let startupSessionIdentity = sessionObservationId ?? DEFAULT_PI_SESSION_ID;
@@ -3126,108 +2996,21 @@ export function startupExecutor(
     value.agents = [];
     return JSON.stringify({ id: AGENT_ID, result: value });
   };
-  const consumerStops: Array<() => Promise<void> | undefined> = [];
-  let aggregateDrain: Promise<void> | undefined;
-  let aggregateWrapper: Promise<void> | undefined;
-  let aggregateFailureSurfaced = false;
-  const acceptRequests = acceptance.acceptRequests ?? true;
-  const startMailboxConsumer = (expected?: Partial<ReceiverIdentity>) => {
-    if (!acceptRequests) {
-      const stop = (): undefined => undefined;
-      consumerStops.push(stop);
-      aggregateDrain = undefined;
-      aggregateWrapper = undefined;
-      aggregateFailureSurfaced = false;
-      return stop;
-    }
-    let consumerStopped = false;
-    const stop = consumeMailboxRequest(
-      mailbox,
-      async (request, guard) => {
-        if (!readAgentState(mailbox)) return;
-        await onRequest?.(request.text, request);
-        // The callback may have been gated while this consumer was stopped
-        // (e.g. by a synchronous environment reset that cannot await it).
-        // Never commit the accept write or the acceptance callback after stop.
-        if (consumerStopped || !guard()) return;
-        acceptMailboxRequest(mailbox, request);
-        if (consumerStopped) return;
-        await onAccepted?.(request);
-      },
-      () => {
-        consumerStopped = true;
-      },
-      { expected },
-    );
-    consumerStops.push(stop);
-    aggregateDrain = undefined;
-    aggregateWrapper = undefined;
-    aggregateFailureSurfaced = false;
-    return stop;
+  let currentGeneration: MailboxGeneration | undefined;
+  const retireGeneration = (): void => {
+    if (currentGeneration) retireMailboxGeneration(currentGeneration);
+    currentGeneration = undefined;
   };
-  const seededState = safeReadAgentState(mailbox);
-  let stopMailboxConsumer = startMailboxConsumer(
-    seededState ? receiverIdentity(seededState) : { workspaceId: WORKSPACE, agentLabel: label },
-  );
-  const launchIdentity = (includePane = true): Partial<ReceiverIdentity> => ({
-    workspaceId: WORKSPACE,
-    agentLabel: label,
-    ...(includePane ? { paneId: activePaneId } : {}),
-    ...(runId ? { runId } : {}),
-    ...(ownerSessionId ? { ownerSessionId } : {}),
-  });
-  const restartMailboxConsumer = (expected: Partial<ReceiverIdentity> = launchIdentity()): void => {
-    if (!acceptRequests) return;
-    stopMailboxConsumer();
-    stopMailboxConsumer = startMailboxConsumer(expected);
-  };
-  const stopAllMailboxConsumers = (): Promise<void> => {
-    aggregateDrain ??= (async (): Promise<void> => {
-      const results = await Promise.allSettled(consumerStops.map((stop) => stop()));
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed?.status === "rejected") throw failed.reason;
-    })();
-    aggregateDrain.catch(() => {});
-    // Return the SAME handled drain wrapper for this generation set.
-    // Awaiting it is the owner-facing surfacing point (its then/catch/
-    // finally record observation); an unawaited stop creates no unhandled
-    // rejection because the underlying drain is already handled, and the
-    // automatic hook can still surface the retained failure at disposal.
-    if (!aggregateWrapper) {
-      const drain = aggregateDrain;
-      aggregateWrapper = {
-        // oxlint-disable-next-line unicorn/no-thenable -- await-detection is the surfacing contract
-        then(onFulfilled, onRejected) {
-          aggregateFailureSurfaced = true;
-          return drain.then(onFulfilled, onRejected);
-        },
-        catch(onRejected) {
-          aggregateFailureSurfaced = true;
-          return drain.catch(onRejected);
-        },
-        finally(onFinally) {
-          aggregateFailureSurfaced = true;
-          return drain.finally(onFinally);
-        },
-      } as Promise<void>;
-    }
-    return aggregateWrapper;
-  };
-  if (!ownerManagedTeardown) {
-    t.after(async () => {
-      const surfacedBeforeHook = aggregateFailureSurfaced;
-      try {
-        await stopAllMailboxConsumers();
-      } catch (error) {
-        if (!surfacedBeforeHook) throw error;
-      }
-    });
-  }
   return {
     mailbox,
     getCount: () => getCount,
-    stopMailboxConsumer: () => stopAllMailboxConsumers(),
-    restartMailboxConsumer,
+    generation: () => currentGeneration,
+    retireGeneration,
+    registerLaunch: (state) => {
+      retireGeneration();
+      currentGeneration = createMailboxGeneration(state);
+      return currentGeneration;
+    },
     exec: (command, args) => {
       if (command === "herdr" && args[0] === "status" && args[1] === "--json")
         return herdrStatusResult();
@@ -3388,7 +3171,6 @@ export function startupExecutor(
             if (key === "PI_HERDSMAN_RUN_ID") runId = value;
             if (key === "PI_HERDSMAN_OWNER_SESSION_ID") ownerSessionId = value;
           }
-          if (restartAfterClose) restartMailboxConsumer(launchIdentity(false));
           return {
             stdout: JSON.stringify({
               id: AGENT_ID,
@@ -3570,11 +3352,8 @@ export function startupExecutor(
           code: 0,
         };
       if (isPaneClose(args)) {
-        // Modeled shutdown (closePaneOnClose fixtures) retires the receiver
-        // synchronously; the drain (and any callback failure) is retained
-        // for aggregate disposal.
         if (closePaneOnClose) {
-          stopMailboxConsumer();
+          retireGeneration();
           stopped = true;
           paneClosed = true;
         }
@@ -3582,21 +3361,19 @@ export function startupExecutor(
       }
       if (isTabClose(args)) {
         if (closePaneOnClose) {
-          stopMailboxConsumer();
+          retireGeneration();
           stopped = true;
           tabClosed = true;
         }
         return { stdout: "{}", stderr: "", code: 0 };
       }
       if (isPreservePaneStop(args)) {
-        stopMailboxConsumer();
+        retireGeneration();
         stopped = true;
         return { stdout: "{}", stderr: "", code: 0 };
       }
       if (args[0] !== "agent" || args[1] !== "start") return { stdout: "{}", stderr: "", code: 0 };
-      // Intentional (re)launch: fresh receiver guard for the new
-      // generation, with prior generations retained for aggregate disposal.
-      restartMailboxConsumer();
+      retireGeneration();
       onStart?.(args);
       const sessionIdIndex = args.indexOf("--session-id");
       if (sessionIdIndex >= 0 && args[sessionIdIndex + 1])
@@ -3614,7 +3391,7 @@ export function startupExecutor(
           value: startupSessionIdentity,
         },
       };
-      writeAgentState(mailbox, {
+      const launchedState: ManagedAgentState = {
         version: 5,
         build: HERDSMAN_BUILD,
         runId,
@@ -3628,7 +3405,9 @@ export function startupExecutor(
         agentDefinition: "agent",
         cwd: testCwd,
         updatedAt: Date.now(),
-      });
+      };
+      writeAgentState(mailbox, launchedState);
+      currentGeneration = createMailboxGeneration(launchedState);
       writeAgentStartupOutcome(mailbox, {
         version: 5,
         build: HERDSMAN_BUILD,

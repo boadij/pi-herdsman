@@ -105,6 +105,8 @@ import support, {
   writeRequest,
   writeAsk,
   writeAgentState,
+  publicationCapture,
+  driveGenerationResponses,
 } from "./support.ts";
 import { parseHerdrVersion } from "./herdr.ts";
 import { supervisorMessageDiagnostics } from "../scripts/smoke.mjs";
@@ -1071,7 +1073,7 @@ test("Herdr preflight gates minimum client version and server compatibility", as
   const run = async (server: Record<string, unknown>, clientVersion = "0.9.1") => {
     setLeadEnvironment();
     const label = `preflight-${randomUUID().slice(0, 8)}`;
-    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {});
     const pi = fakePi({
       exec: startup.exec,
       status: {
@@ -1083,22 +1085,29 @@ test("Herdr preflight gates minimum client version and server compatibility", as
         stderr: "",
       },
     });
-    registerExtension!(pi.pi as never);
+    const capture = publicationCapture();
+    registerExtensionForTest!(pi.pi as never, {
+      afterRequestPublished: capture.hook,
+    });
     try {
       await pi.events.get("session_start")![0](undefined, fakeContext());
-      return await pi.tools
-        .find((tool) => tool.name === "delegate_agent")!
-        .execute(
-          "preflight",
-          {
-            definition: "agent",
-            label,
-            task: "preflight",
-          },
-          undefined,
-          undefined,
-          fakeContext(),
-        );
+      return await driveGenerationResponses(
+        pi.tools
+          .find((tool) => tool.name === "delegate_agent")!
+          .execute(
+            "preflight",
+            {
+              definition: "agent",
+              label,
+              task: "preflight",
+            },
+            undefined,
+            undefined,
+            fakeContext(),
+          ),
+        capture,
+        () => startup.generation(),
+      );
     } finally {
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(startup.mailbox);
@@ -6110,7 +6119,7 @@ test("pending retirement survives branch switch in the exact assigned checkout",
   }
 });
 
-test("delegating agents receive their allowed roster and initialize their model catalog on demand", async (t) => {
+test("delegating agents receive their allowed roster and initialize their model catalog on demand", async (_t) => {
   const mailbox = setAgentEnvironment("delegating-agent", ["generalist"]);
   const controllerState = {
     ...managedState("delegating-agent"),
@@ -6129,8 +6138,7 @@ test("delegating agents receive their allowed roster and initialize their model 
       },
     },
   ];
-  const controllerExec6136 = agentControllerExecutor(t, controllerState);
-  t.after(() => controllerExec6136.stopMailboxConsumer());
+  const controllerExec6136 = agentControllerExecutor(controllerState);
   const pi = fakePi({
     entries,
     activeTools: ["delegate_agent"],
@@ -6804,7 +6812,7 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
   }
 });
 
-test("delegating agents do not receive Manager supervisor projections", async (t) => {
+test("delegating agents do not receive Manager supervisor projections", async (_t) => {
   const mailbox = setAgentEnvironment("manager-projection-agent", ["scout"]);
   process.env.HERDR_SOCKET_PATH = join(tmpdir(), `managed-supervisor-state-${randomUUID()}.sock`);
   const runtime = supervisionRuntime();
@@ -6863,8 +6871,7 @@ test("delegating agents do not receive Manager supervisor projections", async (t
     piSessionId: sessionId,
     piSessionFile: "/tmp/registered-agent.jsonl",
   };
-  const baseExec = agentControllerExecutor(t, controllerState);
-  t.after(() => baseExec.stopMailboxConsumer());
+  const baseExec = agentControllerExecutor(controllerState);
   const pi = fakePi({
     exec: (command, args) => {
       if (command === "herdr" && args[0] === "workspace" && args[1] === "get")
@@ -8533,7 +8540,6 @@ test("delegating managed agents refresh their status widget after controller cha
     },
   ];
   const lifecycle = delegatedLifecycleExecutor(t, parent);
-  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
     exec: (command, args, options) =>
@@ -8656,7 +8662,6 @@ test("presentation event bursts coalesce to one controller snapshot refresh", as
   ];
   let snapshotCalls = 0;
   const lifecycle = delegatedLifecycleExecutor(t, parent);
-  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
     exec: (command, args, options) => {
@@ -9058,8 +9063,7 @@ test("registered inspect agent exposes process and recent activity evidence", as
   const state = { ...managedState(label, undefined, identity), cwd: testTmpRoot };
   t.after(() => resetAgentMailbox(mailbox));
   writeAgentState(mailbox, state);
-  const baseExec = agentControllerExecutor(t, state);
-  t.after(() => baseExec.stopMailboxConsumer());
+  const baseExec = agentControllerExecutor(state);
   const pi = fakePi({
     exec: (command, args, options) => {
       if (command === "herdr" && args[0] === "agent" && args[1] === "get")
@@ -9244,18 +9248,16 @@ test("registered delegate rejects binary evidence without path-only delivery", a
   realFs.writeFileSync(binaryPath, Buffer.from([0, 1, 2]));
   let prompted = "";
   let submittedRequest: RequestRecord | undefined;
-  const startup = startupExecutor(
-    t,
-    label,
-    () => DEFAULT_PI_SESSION_ID,
-    undefined,
-    (text, request) => {
-      prompted = text;
-      submittedRequest = request;
-    },
-  );
+  const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {});
   const pi = fakePi({ exec: startup.exec });
-  registerExtension!(pi.pi as never);
+  const capture = publicationCapture();
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: (mailboxPath, request) => {
+      capture.hook(mailboxPath, request);
+      submittedRequest = request;
+      prompted = request.text;
+    },
+  });
   try {
     await pi.events.get("session_start")![0](undefined, fakeContext());
     const result = await pi.tools

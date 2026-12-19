@@ -41,8 +41,10 @@ import {
   fakePi,
   managedState,
   readAgentState,
-  registerExtension,
   registerExtensionForTest,
+  publicationCapture,
+  driveGenerationResponses,
+  createMailboxGeneration,
   resetAgentMailbox,
   resultEntryDetails,
   seedAncestors,
@@ -221,8 +223,11 @@ async function launch(
   resetAgentMailbox(parentMailbox);
   writeAgentState(parentMailbox, parent);
   const lifecycle = delegatedLifecycleExecutor(t, parent);
+  const capture = publicationCapture();
   const pi = fakePi({ exec: lifecycle.exec });
-  registerExtension!(pi.pi as never);
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: capture.hook,
+  });
   if (options.duringPreparation) {
     const prepare = options.duringPreparation;
     pi.pi.events.on(MANAGED_AGENT_BOOTSTRAP_EVENT, (event: any) => {
@@ -248,15 +253,19 @@ async function launch(
       ]);
   try {
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "depth-delegate",
-        { definition: "worker", task: "go deeper" },
-        undefined,
-        undefined,
-        context,
-      );
+    const result: any = await driveGenerationResponses(
+      pi.tools
+        .find((tool) => tool.name === "delegate_agent")!
+        .execute(
+          "depth-delegate",
+          { definition: "worker", task: "go deeper" },
+          undefined,
+          undefined,
+          context,
+        ),
+      capture,
+      (mailbox) => lifecycle.generationForMailbox(mailbox),
+    );
     const child = result.details.agent
       ? readAgentState(agentMailboxPath(WORKSPACE, result.details.agent))
       : undefined;
@@ -268,7 +277,6 @@ async function launch(
     };
   } finally {
     pi.events.get("session_shutdown")?.[0]();
-    await lifecycle.stopMailboxConsumers();
     resetAgentMailbox(parentMailbox);
     ancestors.cleanup();
   }
@@ -357,7 +365,6 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
   process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
   process.env.HERDR_PANE_ID = parent.paneId;
   const lifecycle = delegatedLifecycleExecutor(t, parent);
-  t.after(() => lifecycle.stopMailboxConsumers());
   let published: RequestRecord | undefined;
   let childMailbox = "";
   const pi = fakePi({
@@ -408,22 +415,28 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
     },
   ];
   const context = fakeAgentContext(entries);
+  const capture = publicationCapture();
   registerExtensionForTest!(pi.pi as never, {
-    afterRequestPublished: (_mailboxPath, request) => {
+    afterRequestPublished: (mailboxPath, request) => {
+      capture.hook(mailboxPath, request);
       published = request;
     },
   });
   try {
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "depth-evidence",
-        { definition: "worker", task: "deeper task" },
-        undefined,
-        undefined,
-        context,
-      );
+    const result: any = await driveGenerationResponses(
+      pi.tools
+        .find((tool) => tool.name === "delegate_agent")!
+        .execute(
+          "depth-evidence",
+          { definition: "worker", task: "deeper task" },
+          undefined,
+          undefined,
+          context,
+        ),
+      capture,
+      (mailbox) => lifecycle.generationForMailbox(mailbox),
+    );
     assert.equal(result.details.ok, true, JSON.stringify(result.details));
     childMailbox = agentMailboxPath(WORKSPACE, result.details.agent as string);
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -721,8 +734,12 @@ test("resume_agent applies the same depth policy as delegate_agent", async (t) =
     const mailbox = agentMailboxPath(WORKSPACE, parentLabel);
     resetAgentMailbox(mailbox);
     writeAgentState(mailbox, parent);
-    const pi = fakePi({ exec: delegatedLifecycleExecutor(t, parent).exec });
-    registerExtension!(pi.pi as never);
+    const lifecycle = delegatedLifecycleExecutor(t, parent);
+    const capture = publicationCapture();
+    const pi = fakePi({ exec: lifecycle.exec });
+    registerExtensionForTest!(pi.pi as never, {
+      afterRequestPublished: capture.hook,
+    });
     const context = fakeAgentContext([
       {
         type: "custom",
@@ -737,9 +754,13 @@ test("resume_agent applies the same depth policy as delegate_agent", async (t) =
     try {
       for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
       const run = () =>
-        pi.tools
-          .find((candidate) => candidate.name === tool)!
-          .execute("depth-policy", args, undefined, undefined, context);
+        driveGenerationResponses(
+          pi.tools
+            .find((candidate) => candidate.name === tool)!
+            .execute("depth-policy", args, undefined, undefined, context),
+          capture,
+          (mailbox) => lifecycle.generationForMailbox(mailbox),
+        );
       const refused = await run();
       assert.match(
         JSON.stringify(refused.details),
@@ -833,11 +854,13 @@ async function fromMiddleAgent(
       text: "undelivered",
       completedAt: Date.now(),
     });
-  const exec = agentControllerExecutor(t, a2, options.lostChild ? [a4] : [a3, a4], {
-    acceptRequests: (options.lostChild ? [a4] : [a3, a4]).map((state) => state.agentLabel),
-  });
+  const exec = agentControllerExecutor(a2, options.lostChild ? [a4] : [a3, a4]);
+  const capture = publicationCapture();
+  const generations = states.map((state) => createMailboxGeneration(state));
   const pi = fakePi({ exec });
-  registerExtension!(pi.pi as never);
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: capture.hook,
+  });
   const context = fakeAgentContext([
     {
       type: "custom",
@@ -854,13 +877,16 @@ async function fromMiddleAgent(
     await scenario({
       states,
       tool: (name, args) =>
-        pi.tools
-          .find((candidate) => candidate.name === name)!
-          .execute(`mid-${name}`, args, undefined, undefined, context),
+        driveGenerationResponses(
+          pi.tools
+            .find((candidate) => candidate.name === name)!
+            .execute(`mid-${name}`, args, undefined, undefined, context),
+          capture,
+          (mailbox) => generations.find((g) => g.mailbox === mailbox),
+        ),
     });
   } finally {
     pi.events.get("session_shutdown")?.[0]();
-    await exec.stopMailboxConsumer();
     for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
   }
 }

@@ -157,7 +157,7 @@ for (const scenario of ["failed", "conflicting", "conflicting-state", "missing-s
   test(`startup ${scenario} rejects without dispatch and rolls back`, async (t) => {
     setLeadEnvironment();
     const label = `startup-${scenario}`;
-    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {});
     const timing = {
       startupExecMs: 0,
       afterStartupCalls: [] as {
@@ -295,7 +295,6 @@ for (const scenario of ["failed", "conflicting", "conflicting-state", "missing-s
       );
       assert.equal(result.details.error.rollbackOccurred, true);
     } finally {
-      startup.stopMailboxConsumer();
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(startup.mailbox);
     }
@@ -308,7 +307,7 @@ test(
   async (t) => {
     setLeadEnvironment();
     const label = "structured-startup-timeout";
-    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {});
     const diagnostic = 'Error: Failed to load extension: Tool "exec" conflicts';
     let startAttempted = false;
     const pi = fakePi({
@@ -416,7 +415,6 @@ test(
         "startup timeout must not authorize unverified pane/tab removal",
       );
     } finally {
-      startup.stopMailboxConsumer();
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(startup.mailbox);
     }
@@ -429,19 +427,13 @@ test(
   async (t) => {
     setLeadEnvironment();
     const label = "pane-not-ready-diagnostic";
-    const startup = startupExecutor(
-      t,
-      label,
-      () => DEFAULT_PI_SESSION_ID,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      "/tmp",
-      AGENT_ID,
-      false,
-      true,
-    );
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {
+      reportNullSession: false,
+      testCwd: "/tmp",
+      testRunId: AGENT_ID,
+      includeResult: false,
+      closePaneOnClose: true,
+    });
     const diagnostic = "startup diagnostic\n".repeat(500);
     const operationController = new AbortController();
     let processInfoTimeout: number | undefined;
@@ -541,7 +533,6 @@ test(
       );
       assert.equal(readAgentState(startup.mailbox), undefined);
     } finally {
-      startup.stopMailboxConsumer();
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(startup.mailbox);
     }
@@ -554,19 +545,13 @@ test(
   async (t) => {
     setLeadEnvironment();
     const label = "pane-not-ready-process-failure";
-    const startup = startupExecutor(
-      t,
-      label,
-      () => DEFAULT_PI_SESSION_ID,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      "/tmp",
-      AGENT_ID,
-      false,
-      true,
-    );
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID, {
+      reportNullSession: false,
+      testCwd: "/tmp",
+      testRunId: AGENT_ID,
+      includeResult: false,
+      closePaneOnClose: true,
+    });
     let paneReadSeen = false;
     let diagnosticProcessAttempted = false;
     const pi = fakePi({
@@ -624,7 +609,6 @@ test(
         true,
       );
     } finally {
-      startup.stopMailboxConsumer();
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(startup.mailbox);
     }
