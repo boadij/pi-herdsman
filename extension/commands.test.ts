@@ -20200,6 +20200,7 @@ for (const acceptedChild of [true, false]) {
     writeAgentState(parentMailbox, parent);
     writeAgentState(childMailbox, child);
     const lifecycle = delegatedLifecycleExecutor(parent, [child]);
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     const leadAcceptance = acceptance(LEAD_SESSION_ID, parent, parentRequestId);
     pi.entries.push(leadAcceptance);
@@ -20506,6 +20507,7 @@ test("lead can continue an active Agent after registered stop and reopening owne
   resetAgentMailbox(mailbox);
   writeAgentState(mailbox, state);
   const lifecycle = delegatedLifecycleExecutor(state);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let continuationLaunch: string[] = [];
   const exec = (command: string, args: string[], options?: any) => {
     const result = lifecycle.exec(command, args, options);
@@ -20875,6 +20877,7 @@ test("delegating managed Agents focus only fresh owned child-row identities", as
   writeAgentState(childMailbox, childState);
   const focused: string[] = [];
   const executor = agentControllerExecutor(parentState, [childState]);
+  t.after(() => executor.stopMailboxConsumer());
   const pi = fakePi({
     activeTools: () => ["read", "bash", "delegate_agent"],
     exec: (command, args, options) => {
@@ -20990,6 +20993,7 @@ for (const role of ["chief", "manager"] as const)
       identityStarted = resolve;
     });
     const executor = agentControllerExecutor(child);
+    t.after(() => executor.stopMailboxConsumer());
     const pi = (role === "manager" ? fakeRepositoryChiefPi : fakeChiefPi)(
       {
         activeTools: ["agent", "chief", "read"],
@@ -21182,6 +21186,7 @@ test("Lead status child-row focus rechecks the exact Herdr session identity", as
   const focused: string[] = [];
   const herdrCalls: string[][] = [];
   const executor = agentControllerExecutor(childState);
+  t.after(() => executor.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args, options) => {
       if (command === "herdr") herdrCalls.push(args);

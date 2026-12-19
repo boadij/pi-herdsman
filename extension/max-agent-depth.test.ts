@@ -265,6 +265,7 @@ async function launch(options: {
     };
   } finally {
     pi.events.get("session_shutdown")?.[0]();
+    await lifecycle.stopMailboxConsumers();
     resetAgentMailbox(parentMailbox);
     ancestors.cleanup();
   }
@@ -314,7 +315,7 @@ test("depth-3 launch names its own label as the child's owner display and owns t
 // Evidence and ownership are read from the delegating Agent's own session, so
 // an Agent at depth 3 hands its inherited and local evidence to its child just
 // as a depth-1 Agent does, and owns the child directly.
-test("a depth-3 Agent passes project evidence to its child and owns it directly", async () => {
+test("a depth-3 Agent passes project evidence to its child and owns it directly", async (t) => {
   const label = `deep-evidence-${randomUUID().slice(0, 8)}`;
   writeMaxAgentDepth(5);
   setAgentEnvironment(label, ["worker"]);
@@ -353,6 +354,7 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
   process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
   process.env.HERDR_PANE_ID = parent.paneId;
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let published: RequestRecord | undefined;
   let stopConsumer: (() => void) | undefined;
   let childMailbox = "";
@@ -833,9 +835,8 @@ async function fromMiddleAgent(
       text: "undelivered",
       completedAt: Date.now(),
     });
-  const pi = fakePi({
-    exec: agentControllerExecutor(a2, options.lostChild ? [a4] : [a3, a4]),
-  });
+  const exec = agentControllerExecutor(a2, options.lostChild ? [a4] : [a3, a4]);
+  const pi = fakePi({ exec });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext([
     {
@@ -859,6 +860,7 @@ async function fromMiddleAgent(
     });
   } finally {
     pi.events.get("session_shutdown")?.[0]();
+    await exec.stopMailboxConsumer();
     for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
   }
 }

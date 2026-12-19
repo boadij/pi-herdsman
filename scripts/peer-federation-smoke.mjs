@@ -444,7 +444,6 @@ try {
     mkdirSync(resources[side].agentDir, { recursive: true, mode: 0o700 });
     mkdirSync(resources[side].workspace, { mode: 0o700 });
     mkdirSync(join(dir, "herdr"), { mode: 0o700 });
-    writeFileSync(join(dir, "known_hosts"), "", { mode: 0o600 });
     save();
   }
 
@@ -491,66 +490,184 @@ try {
     save();
   }
 
-  // Place fixture-only SSH clients in each owned container and pin the opposite
-  // container's host key (never accept new keys during subsequent SSH use).
+  // Owned-server identity + readiness under one 60s budget from both IDs recorded.
+  const setupStart = performance.now(),
+    setupDeadline = setupStart + 60_000;
+  const left = () => setupDeadline - performance.now();
+  const pace = () => {
+    if (left() > 0)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(250, left()));
+  };
+  const failSetup = (side, category, containerStatus = "unknown") => {
+    const elapsedMs = Math.round(performance.now() - setupStart);
+    stage("peer-ssh-setup-failed", { side, category, containerStatus, elapsedMs });
+    throw new Error(
+      `peer SSH setup failed: side=${side} category=${category} containerStatus=${containerStatus} elapsedMs=${elapsedMs}`,
+    );
+  };
+  const runSetup = (bin, args, side, category) => {
+    const timeout = Math.floor(left());
+    if (timeout < 1) failSetup(side, "deadline-exceeded");
+    const result = spawnSync(bin, args, { encoding: "utf8", timeout });
+    if (result.error)
+      failSetup(side, result.error.code === "ETIMEDOUT" ? "subprocess-timeout" : category);
+    return result;
+  };
+  const statusOf = (side) => {
+    const r = runSetup(
+      "docker",
+      ["inspect", "--format", "{{.State.Status}}", resources[side].container],
+      side,
+      "inspect-failed",
+    );
+    if (r.status !== 0) failSetup(side, "inspect-failed");
+    return /^[a-z]+$/u.test(r.stdout.trim()) ? r.stdout.trim() : "unknown";
+  };
+  const safeStatus = (side) => {
+    try {
+      return left() > 0 ? statusOf(side) : "unknown";
+    } catch {
+      return "unknown";
+    }
+  };
+  const running = (side) => {
+    const status = statusOf(side);
+    if (["exited", "dead", "removing", "paused"].includes(status))
+      failSetup(side, "container-not-running", status);
+    return status;
+  };
+  const hostKeys = {};
   for (const side of ["a", "b"]) {
     const id = resources[side].container;
-    const dir = resources[side].hostHome;
-    command("docker", ["cp", join(dir, "id_ed25519"), `${id}:/tmp/peer_id`]);
-    command("docker", ["cp", join(dir, "id_ed25519.pub"), `${id}:/tmp/peer_id.pub`]);
-    command("docker", [
+    for (;;) {
+      if (left() <= 0) failSetup(side, "deadline-exceeded", safeStatus(side));
+      if (running(side) !== "running") {
+        pace();
+        continue;
+      }
+      const p = runSetup("docker", ["exec", id, "pgrep", "-x", "sshd"], side, "exec-failed");
+      if (p.status === 0) {
+        if (!p.stderr.trim() && /^\d+(?:\n\d+)*\n?$/u.test(p.stdout)) break;
+        failSetup(side, "exec-failed", "running");
+      }
+      if (p.status !== 1 || p.stdout.length !== 0 || p.stderr.length !== 0)
+        failSetup(side, "exec-failed", "running");
+      pace();
+    }
+    const read = runSetup(
+      "docker",
+      ["exec", id, "cat", "/var/lib/herdsman/ssh/ssh_host_ed25519_key.pub"],
+      side,
+      "host-key-unavailable",
+    );
+    const lines = read.status === 0 ? read.stdout.trim().split("\n").filter(Boolean) : [];
+    const [type, keyData] = lines.length === 1 ? lines[0].trim().split(/\s+/u) : [];
+    const wire = keyData ? Buffer.from(keyData, "base64") : Buffer.alloc(0);
+    const valid =
+      type === "ssh-ed25519" &&
+      wire.toString("base64") === keyData &&
+      wire.length === 51 &&
+      wire.readUInt32BE(0) === 11 &&
+      wire.subarray(4, 15).toString("utf8") === type &&
+      wire.readUInt32BE(15) === 32;
+    if (!valid) failSetup(side, "invalid-host-key", "running");
+    hostKeys[side] = keyData;
+  }
+  const peerSshArgs = (other) => [
+    ..."-T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/herdsman/.ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=2 -i /home/herdsman/.ssh/id_ed25519".split(
+      " ",
+    ),
+    `herdsman@peer-${other}`,
+  ];
+  const failCategories = [
+    ["host-key-mismatch", "host key verification failed|remote host identification has changed"],
+    ["authentication-failed", "permission denied"],
+    [
+      "unknown-host",
+      "could not resolve hostname|name or service not known|temporary failure in name resolution",
+    ],
+  ];
+  for (const side of ["a", "b"]) {
+    const other = side === "a" ? "b" : "a",
+      id = resources[side].container,
+      dir = resources[side].hostHome;
+    const install = (args) => {
+      if (runSetup("docker", args, side, "install-failed").status !== 0)
+        failSetup(side, "install-failed", safeStatus(side));
+    };
+    install(["cp", join(dir, "id_ed25519"), `${id}:/tmp/peer_id`]);
+    install(["cp", join(dir, "id_ed25519.pub"), `${id}:/tmp/peer_id.pub`]);
+    install([
       "exec",
       id,
       "sh",
       "-c",
       "install -d -m 0700 /home/herdsman/.ssh && install -m 0600 /tmp/peer_id /home/herdsman/.ssh/id_ed25519 && install -m 0644 /tmp/peer_id.pub /home/herdsman/.ssh/id_ed25519.pub && chown herdsman:herdsman /home/herdsman/.ssh/id_ed25519 /home/herdsman/.ssh/id_ed25519.pub",
     ]);
-    const other = side === "a" ? "b" : "a";
-    let key = "";
-    for (let attempt = 0; attempt < 20 && !key.includes("ssh-ed25519"); attempt++) {
-      const scan = spawnSync(
-        "docker",
-        ["exec", id, "ssh-keyscan", "-T", "2", "-t", "ed25519", `peer-${other}`],
-        { encoding: "utf8" },
-      );
-      key = scan.stdout.trim();
-      if (!key.includes("ssh-ed25519"))
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
-    }
-    if (!key.includes("ssh-ed25519")) throw new Error(`could not pin ${other} host key`);
-    writeFileSync(join(dir, "known_hosts"), key, { mode: 0o600 });
-    command("docker", ["cp", join(dir, "known_hosts"), `${id}:/tmp/known_hosts`]);
-    command("docker", [
+    writeFileSync(join(dir, "known_hosts"), `peer-${other} ssh-ed25519 ${hostKeys[other]}\n`, {
+      mode: 0o600,
+    });
+    chmodSync(join(dir, "known_hosts"), 0o600);
+    install(["cp", join(dir, "known_hosts"), `${id}:/tmp/known_hosts`]);
+    install([
       "exec",
       id,
       "sh",
       "-c",
       "install -m 0600 /tmp/known_hosts /home/herdsman/.ssh/known_hosts && chown herdsman:herdsman /home/herdsman/.ssh/known_hosts",
     ]);
-    save();
+    for (;;) {
+      if (left() <= 0) failSetup(side, "deadline-exceeded", safeStatus(other));
+      const r = runSetup(
+        "docker",
+        ["exec", id, "ssh", ...peerSshArgs(other), "true"],
+        side,
+        "exec-failed",
+      );
+      if (r.status === 0) {
+        if (r.stdout.trim() || r.stderr.trim())
+          failSetup(side, "unexpected-probe-output", safeStatus(other));
+        break;
+      }
+      const evidence = `${r.stdout}\n${r.stderr}`.toLowerCase();
+      const category = failCategories.find(([, needles]) =>
+        needles.split("|").some((n) => evidence.includes(n)),
+      )?.[0];
+      if (category) failSetup(side, category, safeStatus(other));
+      const alias = `peer-${other}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const retryable =
+        r.status === 255 &&
+        r.stdout.length === 0 &&
+        new RegExp(
+          `^ssh: connect to host ${alias} port 22: Connection (?:refused|timed out)\\r?\\n?$`,
+        ).test(r.stderr);
+      if (!retryable) failSetup(side, "unexpected-ssh-error", safeStatus(other));
+      running(other);
+      pace();
+    }
   }
-
+  // Both directions are ready; only now run each bridge probe once.
   for (const side of ["a", "b"]) {
     const other = side === "a" ? "b" : "a";
-    const id = resources[side].container;
-    const result = command("docker", [
-      "exec",
-      id,
-      "ssh",
-      "-T",
-      "-o",
-      "BatchMode=yes",
-      "-o",
-      "StrictHostKeyChecking=yes",
-      "-o",
-      "UserKnownHostsFile=/home/herdsman/.ssh/known_hosts",
-      "-i",
-      "/home/herdsman/.ssh/id_ed25519",
-      `herdsman@peer-${other}`,
-      "pi-herdsman-peer",
-      "probe",
-    ]);
-    resources[side].sshProbe = JSON.parse(result);
+    const probe = runSetup(
+      "docker",
+      [
+        "exec",
+        resources[side].container,
+        "ssh",
+        ...peerSshArgs(other),
+        "pi-herdsman-peer",
+        "probe",
+      ],
+      side,
+      "peer-probe-failed",
+    );
+    if (probe.status !== 0) failSetup(side, "peer-probe-failed", safeStatus(other));
+    try {
+      resources[side].sshProbe = JSON.parse(probe.stdout);
+    } catch {
+      failSetup(side, "invalid-peer-probe", safeStatus(other));
+    }
     save();
   }
 

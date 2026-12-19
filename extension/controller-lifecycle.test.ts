@@ -689,6 +689,7 @@ import {
   type FixtureIdentity,
   testTmpRoot,
   testGate,
+  writeMetadataTask,
   afterTestCleanup,
 } from "./support.ts";
 
@@ -1034,7 +1035,7 @@ function assignedWorktree(branch: string) {
   };
 }
 
-test("parent delegates two same-definition children with exact ownership", async () => {
+test("parent delegates two same-definition children with exact ownership", async (t) => {
   const { AGENT_EXPECTED_BUILD_FLAG } = await import("./agent-controller.ts");
   setAgentEnvironment("multiplicity-parent", ["child"]);
   const previousForwardingSession = process.env.PI_SUBAGENT_PARENT_SESSION;
@@ -1051,6 +1052,7 @@ test("parent delegates two same-definition children with exact ownership", async
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const starts: string[][] = [];
   const reservations: string[] = [];
   const order: string[] = [];
@@ -1487,13 +1489,14 @@ async function assertManagedLeadRole(
   context.mode = "tui";
 }
 
-test("manager and chief root generations set launch owner without changing ownership", async () => {
+test("manager and chief root generations set launch owner without changing ownership", async (t) => {
   const { createAgentController } = await import("./agent-controller.ts");
   const { discoverAgent } = await import("./agent-definitions.ts");
   for (const role of ["manager", "chief"] as const) {
     setLeadEnvironment();
     const parent = managedState(`root-owner-${role}-parent`);
     const lifecycle = delegatedLifecycleExecutor(parent);
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     const context = fakeContext();
     const ownerSessionId = context.sessionManager.getSessionId();
@@ -1556,7 +1559,7 @@ test("manager and chief root generations set launch owner without changing owner
   }
 });
 
-test("lead direct placement modes use real controller delegation", async () => {
+test("lead direct placement modes use real controller delegation", async (t) => {
   for (const placement of ["tab", "subtree"] as const) {
     setLeadEnvironment();
     writePlacementSetting(placement);
@@ -1578,6 +1581,7 @@ test("lead direct placement modes use real controller delegation", async () => {
     writeAgentState(mailbox, parent);
     registerNativeAgentSession(parent);
     const lifecycle = delegatedLifecycleExecutor(parent, [], "/tmp", callerPane);
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -1657,7 +1661,7 @@ test("lead direct placement modes use real controller delegation", async () => {
   }
 });
 
-test("delegation only forces offline mode without an explicit npm extension", async () => {
+test("delegation only forces offline mode without an explicit npm extension", async (t) => {
   for (const [definition, extensions, offline] of [
     ["researcher", ["builtin:codemode", "npm:pi-web-access"], undefined],
     ["scout", ["builtin:codemode"], "1"],
@@ -1673,6 +1677,7 @@ test("delegation only forces offline mode without an explicit npm extension", as
       paneId: parent.paneId,
       tabId: "delegated-tab",
     });
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     const context = { ...fakeContext(), cwd: testTmpRoot };
     const label = `extension-launch-${definition}`;
@@ -1715,7 +1720,7 @@ test("delegation only forces offline mode without an explicit npm extension", as
   }
 });
 
-test("lead split-to-tab placement creates a dedicated agents tab", async () => {
+test("lead split-to-tab placement creates a dedicated agents tab", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState("split-to-tab-parent"),
@@ -1728,6 +1733,7 @@ test("lead split-to-tab placement creates a dedicated agents tab", async () => {
   const callerPane = { paneId: parent.paneId, tabId: "delegated-tab" };
   process.env.HERDR_PANE_ID = parent.paneId;
   const lifecycle = delegatedLifecycleExecutor(parent, [], "/tmp", callerPane);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -1789,6 +1795,7 @@ test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", a
     });
   }
   const lifecycle = delegatedLifecycleExecutor(direct, [foreign], "/tmp", caller);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let duplicate: string | undefined;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -1820,7 +1827,7 @@ test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", a
   }
 });
 
-test("lead tab placement rejects old shared tabs and only changes future starts", async () => {
+test("lead tab placement rejects old shared tabs and only changes future starts", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState("future-placement-parent"),
@@ -1846,6 +1853,7 @@ test("lead tab placement rejects old shared tabs and only changes future starts"
   registerNativeAgentSession(sibling);
   writePlacementSetting("tab");
   const lifecycle = delegatedLifecycleExecutor(parent, [sibling]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -1888,7 +1896,7 @@ test("lead tab placement rejects old shared tabs and only changes future starts"
   }
 });
 
-test("lead tab revalidation rejects a newly contaminated candidate under the lock", async () => {
+test("lead tab revalidation rejects a newly contaminated candidate under the lock", async (t) => {
   setLeadEnvironment();
   writePlacementSetting("tab");
   const parent = {
@@ -1910,6 +1918,7 @@ test("lead tab revalidation rejects a newly contaminated candidate under the loc
   registerNativeAgentSession(parent);
   registerNativeAgentSession(sibling);
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let agentLists = 0;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -1960,7 +1969,7 @@ test("lead tab revalidation rejects a newly contaminated candidate under the loc
   }
 });
 
-test("managed-agent delegation splits in its current pane despite subtree placement", async () => {
+test("managed-agent delegation splits in its current pane despite subtree placement", async (t) => {
   setLeadEnvironment();
   writePlacementSetting("subtree");
   const parent = {
@@ -1971,6 +1980,7 @@ test("managed-agent delegation splits in its current pane despite subtree placem
   resetAgentMailbox(parentMailbox);
   writeAgentState(parentMailbox, parent);
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
   process.env.PI_HERDSMAN_RUN_ID = parent.runId;
   process.env.PI_HERDSMAN_OWNER_SESSION_ID = parent.ownerSessionId;
@@ -2028,7 +2038,7 @@ test("managed-agent delegation splits in its current pane despite subtree placem
   }
 });
 
-test("ordinary Lead task ancestry presents only the direct owner and isolates siblings", async () => {
+test("ordinary Lead task ancestry presents only the direct owner and isolates siblings", async (t) => {
   setLeadEnvironment();
   const aLabel = `ancestry-a-${randomUUID().slice(0, 6)}`;
   let a: RequestRecord | undefined;
@@ -2121,6 +2131,7 @@ test("ordinary Lead task ancestry presents only the direct owner and isolates si
       HERDR_PANE_ID: parent.paneId,
     });
     const lifecycle = delegatedLifecycleExecutor(parent);
+    t.after(() => lifecycle.stopMailboxConsumers());
     let published: RequestRecord | undefined;
     let stop: (() => void) | undefined;
     const pi = fakePi({
@@ -2377,6 +2388,7 @@ test("nested managed-Agent delegation publishes inherited and local evidence as 
     HERDR_PANE_ID: parent.paneId,
   });
   const lifecycle = delegatedLifecycleExecutor(parent, [], testTmpRoot);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const captured: {
     published: RequestRecord | undefined;
     stopConsumer: ReturnType<typeof consumeMailboxRequest> | undefined;
@@ -2720,7 +2732,7 @@ test("nested managed-Agent delegation publishes inherited and local evidence as 
   }
 });
 
-test("nested delegation rejects parent evidence changes during child startup", async () => {
+test("nested delegation rejects parent evidence changes during child startup", async (t) => {
   const label = `evidence-race-parent-${randomUUID().slice(0, 8)}`;
   setAgentEnvironment(label, ["agent"]);
   const projectAssignmentId = LEAD_SESSION_ID;
@@ -2774,6 +2786,7 @@ test("nested delegation rejects parent evidence changes during child startup", a
   let published: RequestRecord | undefined;
   let stopConsumer: (() => void) | undefined;
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const identity = {
     type: "custom",
     customType: "pi-herdsman-agent-definition",
@@ -2880,7 +2893,7 @@ test("nested delegation rejects parent evidence changes during child startup", a
   }
 });
 
-test("parent delegation lock makes concurrent close and delegate fail fast", async () => {
+test("parent delegation lock makes concurrent close and delegate fail fast", async (t) => {
   setLeadEnvironment();
   const parent = managedState("race-parent");
   const child = {
@@ -2903,6 +2916,7 @@ test("parent delegation lock makes concurrent close and delegate fail fast", asy
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
 
   const lifecycle = delegatedLifecycleExecutor(parent, [child]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let closeEnteredResolve!: () => void;
   const closeEntered = new Promise<void>((resolve) => (closeEnteredResolve = resolve));
   let releaseCloseResolve!: () => void;
@@ -2985,7 +2999,7 @@ test("parent delegation lock makes concurrent close and delegate fail fast", asy
   }
 });
 
-test("managed Agent close quiesces and closes the target subtree child-first", async () => {
+test("managed Agent close quiesces and closes the target subtree child-first", async (t) => {
   setLeadEnvironment();
   setAgentEnvironment("close-subtree-parent", ["subtree-child"]);
   const parent = managedState("close-subtree-parent");
@@ -3019,6 +3033,7 @@ test("managed Agent close quiesces and closes the target subtree child-first", a
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
   const lifecycle = delegatedLifecycleExecutor(parent, [child, grandchild]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "subtree-parent";
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
@@ -3353,6 +3368,46 @@ test("cascade close keeps the parent when descendant mailbox cleanup is unresolv
   }
 });
 
+test("owner-stopped startup consumer does not accept-write after gated callback resumes past mailbox reuse", async (t) => {
+  setLeadEnvironment();
+  const label = "gated-consumer-agent";
+  const entered = testGate();
+  const release = testGate();
+  const startup = startupExecutor(
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  );
+  t.after(async () => {
+    release.resolve();
+    await startup.stopMailboxConsumer();
+  });
+  writeAgentState(startup.mailbox, managedState(label));
+  const request = writeMetadataTask(startup.mailbox, "gated task");
+  await observeLifecycleStage("gated startup callback", entered.promise);
+  // The owner genuinely retires the consumer via its stop handle, then
+  // the mailbox is reset and recreated as a subsequent fixture would.
+  // Releasing the gate must not let the retired callback accept-write.
+  const stopped = startup.stopMailboxConsumer();
+  setLeadEnvironment();
+  writeAgentState(startup.mailbox, managedState(label));
+  release.resolve();
+  await stopped;
+  // The resumed callback's remaining stages are microtasks only; draining
+  // to the next macrotask guarantees they have run (or been skipped).
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const state = readAgentState(startup.mailbox);
+  assert.ok(state);
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(state.lastAck, undefined);
+  assert.notEqual(request.requestId, state.activeRequestId);
+});
+
 test("staged fresh assignment bridges pending start through working", async (t) => {
   const fixture = createStagedAssignmentFixture("agent");
   const abort = new AbortController();
@@ -3524,7 +3579,7 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     fixture.releaseAcknowledgement();
     await Promise.allSettled([fixture.sessionStart, ...(starting ? [starting] : [])]);
     await fixture.startup.stopMailboxConsumer();
-    fixture.shutdown();
+    await fixture.shutdown();
   }
 });
 
@@ -3532,7 +3587,7 @@ test("staged fresh assignment removes its pending start when stopped before work
   const fixture = createStagedAssignmentFixture("agent");
   t.after(async () => {
     await fixture.startup.stopMailboxConsumer();
-    fixture.shutdown();
+    await fixture.shutdown();
   });
   await fixture.sessionStart;
   fixture.releaseInitialStatus();
@@ -3719,7 +3774,7 @@ for (const mismatch of [false, true]) {
       fixture.releaseAcknowledgement();
       await fixture.sessionStart.catch(() => {});
       await fixture.startup.stopMailboxConsumer();
-      fixture.shutdown();
+      await fixture.shutdown();
     }
   });
 }
@@ -4374,6 +4429,7 @@ test("unassigned Lead does not activate read_evidence", async (t) => {
   t.after(async () => {
     for (const handler of pi.events.get("session_shutdown") ?? [])
       await handler(undefined, context);
+    await startup.stopMailboxConsumer();
   });
   for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
   for (const handler of pi.events.get("agent_start") ?? []) await handler(undefined, context);
@@ -10812,6 +10868,7 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
 
     setNestedAgentEnv(parentLabel, LEAD_SESSION_ID, "agent", ["child"]);
     const parentBase = agentControllerExecutor(parent, [child]);
+    t.after(() => parentBase.stopMailboxConsumer());
     const parentEntries: SessionEntry[] = [
       {
         type: "custom",
@@ -10934,6 +10991,7 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
       parent.piSessionId,
       parentIdentity,
     );
+    t.after(() => leadBase.stopMailboxConsumer());
     let failInitialAskDelivery = true;
     leadAgent = fakePi({
       exec: leadBase,
@@ -11290,7 +11348,7 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
   }
 });
 
-test("one failed child recovery does not clear valid sibling runtimes", async () => {
+test("one failed child recovery does not clear valid sibling runtimes", async (t) => {
   setAgentEnvironment("recovery-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("recovery-parent");
@@ -11325,6 +11383,7 @@ test("one failed child recovery does not clear valid sibling runtimes", async ()
     },
   ];
   const base = agentControllerExecutor(parent, [badChild, goodChild]);
+  t.after(() => base.stopMailboxConsumer());
   const pi = fakePi({
     entries,
     exec: (command, args, options) => {
@@ -13542,6 +13601,7 @@ async function exerciseManagedParentResume(depth: number) {
     if (childRequestPump) clearInterval(childRequestPump);
     childPi?.events.get("session_shutdown")?.[0]();
     parentPi.events.get("session_shutdown")?.[0]();
+    await lifecycle.stopMailboxConsumers();
     stopChildConsumer?.();
     resetAgentMailbox(parentMailbox);
     resetAgentMailbox(agentMailboxPath(WORKSPACE, childLabel));
