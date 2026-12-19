@@ -479,7 +479,7 @@ test("conflicting same-request entries do not suppress an exact combined result"
   }
 });
 
-test("legacy recovery preserves a fresh-terminal result despite matching Herdr inventory", async (t) => {
+test("Herdr TUI recovery preserves a fresh-terminal result despite matching Herdr inventory", async (t) => {
   setLeadEnvironment();
   const label = "wrong-terminal-recovery";
   const state = {
@@ -515,7 +515,7 @@ test("legacy recovery preserves a fresh-terminal result despite matching Herdr i
     pi.entries.some(
       (entry: any) =>
         entry.customType === "pi_herdsman_recovery_error" &&
-        String(entry.data?.error).includes("Legacy Herdr cannot recover this execution"),
+        String(entry.data?.error).includes("Herdr TUI cannot recover this execution"),
     ),
   );
   assert.equal(pi.sent.length, 0);

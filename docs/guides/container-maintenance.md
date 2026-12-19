@@ -101,7 +101,7 @@ selection. Other installation validation failures still block container startup.
 `pi install .` selects the checkout in place rather than copying it into Pi's
 npm package directory. The image-owned `pi-herdsman-peer` command resolves the
 bridge from the selected user-global Herdsman package on every invocation. In a
-local checkout, `npm run build` refreshes both the extension and the bridge
+local checkout, `npm run build -- --portable` refreshes both the extension and the bridge — portable real files, because the launcher and entrypoint deliberately reject symlink layouts
 without replacing the image. Run `/reload` in each existing Pi session (or
 restart it) before resuming coordination. Exact runtime-build compatibility
 checks still apply. The local package author is responsible for the checkout

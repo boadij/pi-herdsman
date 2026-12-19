@@ -17333,7 +17333,7 @@ async function main() {
     preflightEvidence = await preflight(pkg);
     model = await selectSmokeModel(args);
     if (!installed) {
-      await run("npm", ["run", "build"], { cwd: repoRoot });
+      await run("npm", ["run", "build", "--", "--portable"], { cwd: repoRoot });
       if (macStartup) await run("sh", ["scripts/build-herdr-core-observer.sh"], { cwd: repoRoot });
     }
   } catch (error) {

@@ -5489,7 +5489,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       return await ordinaryTerminal.verifyAssignedStartup(ctx, attempt);
     }
     if (ordinaryTerminal?.coordinatorRole || ordinaryTerminal?.assignedLead)
-      throw new Error("Core Coordinator cannot claim legacy placement");
+      throw new Error("Core Coordinator cannot claim Herdr TUI placement");
     const file = ctx.sessionManager.getSessionFile();
     const header = file ? readPiSessionHeaderIdentity(file) : undefined;
     if (
