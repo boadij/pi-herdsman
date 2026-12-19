@@ -884,16 +884,19 @@ async function fromMiddleAgent(
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
     await scenario({
       states,
-      tool: (name, args) =>
-        driveGenerationResponses(
-          () =>
-            pi.tools
-              .find((candidate) => candidate.name === name)!
-              .execute(`mid-${name}`, args, undefined, undefined, context),
-          capture,
-          undefined,
-          { required: false },
-        ),
+      tool: (name, args) => {
+        const execute = () =>
+          pi.tools
+            .find((candidate) => candidate.name === name)!
+            .execute(`mid-${name}`, args, undefined, undefined, context);
+        // Only reply_agent is a mailbox submission; list/stop/inspect
+        // are observed directly and never armed or answered.
+        return name === "reply_agent"
+          ? driveGenerationResponses(execute, capture, undefined, {
+              expect: { kind: "reply" },
+            })
+          : execute();
+      },
     });
   } finally {
     pi.events.get("session_shutdown")?.[0]();

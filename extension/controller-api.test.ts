@@ -8216,11 +8216,10 @@ test("parent controls only direct children and enforces session allowlists", asy
     ),
   ];
   const controllerExec8163 = agentControllerExecutor(parent, [child, workingChild, sibling]);
+  const workingChildGeneration = createMailboxGeneration(workingChild);
   const capture = publicationCapture({
-    generationForMailbox: (mailbox) => {
-      const state = readAgentState(mailbox);
-      return state ? createMailboxGeneration(state) : undefined;
-    },
+    generationForMailbox: (mailbox) =>
+      mailbox === mailboxes[2] ? workingChildGeneration : undefined,
   });
   const pi = fakePi({
     exec: controllerExec8163,
@@ -8268,6 +8267,8 @@ test("parent controls only direct children and enforces session allowlists", asy
           context,
         ),
       capture,
+      undefined,
+      { expect: { kind: "steer", generation: workingChildGeneration } },
     );
     assert.equal(steered.details.ok, true);
     const siblingResult = await agentTool(pi, "steer").execute(
@@ -11968,39 +11969,46 @@ test("successful controls persist their definition before runtime teardown", asy
     });
     try {
       await pi.events.get("session_start")![0](undefined, context);
-      const result: any = await driveResponses(
-        () =>
-          agentTool(pi, action).execute(
-            action,
-            {
-              agent: label,
-              ...(action !== "inspect" ? { message: "Continue." } : {}),
-            },
-            undefined,
-            undefined,
-            context,
-          ),
-        controlsCapture,
-        async (cap) => {
-          await respondToPublished(cap, controlsGeneration, (responseState, request) => {
-            if (action === "inspect") {
-              acceptPublicationTransition(responseState, request);
-              return;
-            }
-            writeAgentState(mailbox, {
-              ...responseState,
-              lastAck: {
-                requestId: request.requestId,
-                accepted: true,
-                acknowledgedAt: Date.now(),
+      const run = () =>
+        agentTool(pi, action).execute(
+          action,
+          {
+            agent: label,
+            ...(action !== "inspect" ? { message: "Continue." } : {}),
+          },
+          undefined,
+          undefined,
+          context,
+        );
+      // Inspect is not a mailbox submission: observe it directly.
+      // Steer/reply arm their exact kind+generation before dispatch.
+      const result: any =
+        action === "inspect"
+          ? await run()
+          : await driveResponses(
+              run,
+              controlsCapture,
+              async (cap) => {
+                await respondToPublished(cap, controlsGeneration, (responseState, request) => {
+                  writeAgentState(mailbox, {
+                    ...responseState,
+                    lastAck: {
+                      requestId: request.requestId,
+                      accepted: true,
+                      acknowledgedAt: Date.now(),
+                    },
+                    updatedAt: Date.now(),
+                  });
+                  teardown();
+                });
               },
-              updatedAt: Date.now(),
-            });
-            teardown();
-          });
-        },
-        { required: false },
-      );
+              {
+                expect: {
+                  kind: action === "steer" ? "steer" : "reply",
+                  generation: controlsGeneration,
+                },
+              },
+            );
       assert.equal(result.details.ok, true, JSON.stringify(result.details));
       assert.equal(result.details.presentation_agent_definition, "agent");
       assert.doesNotMatch(

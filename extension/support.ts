@@ -21,7 +21,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import packageMetadata from "../package.json" with { type: "json" };
 import type { RequestRecord, ResultRecord, ManagedAgentState } from "./mailbox.ts";
-import { assignmentLockPath, tryClaimAssignmentLock } from "./lock.ts";
+import { assignmentLockPath, waitForAssignmentLock } from "./lock.ts";
 import { runtimeBuild, sameRuntimeBuild } from "./compatibility.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 
@@ -1598,7 +1598,7 @@ export interface MailboxGeneration {
   readonly label: string;
   state: ManagedAgentState;
   retired: boolean;
-  finalized?: boolean;
+  retireListeners?: Set<() => void>;
 }
 
 export function createMailboxGeneration(state: ManagedAgentState): MailboxGeneration {
@@ -1611,28 +1611,11 @@ export function createMailboxGeneration(state: ManagedAgentState): MailboxGenera
 }
 
 export function retireMailboxGeneration(generation: MailboxGeneration): void {
+  if (generation.retired) return;
   generation.retired = true;
-}
-
-function sameLaunchFields(left: ManagedAgentState, right: ManagedAgentState): boolean {
-  return (
-    left.runId === right.runId &&
-    left.ownerSessionId === right.ownerSessionId &&
-    left.workspaceId === right.workspaceId &&
-    left.agentLabel === right.agentLabel &&
-    left.paneId === right.paneId
-  );
-}
-
-export function finalizeMailboxGeneration(
-  generation: MailboxGeneration,
-  state: ManagedAgentState | undefined,
-): MailboxGeneration {
-  if (!generation.finalized && state && sameLaunchFields(generation.state, state)) {
-    generation.state = { ...state };
-    generation.finalized = true;
-  }
-  return generation;
+  const listeners = generation.retireListeners;
+  generation.retireListeners = undefined;
+  listeners?.forEach((listener) => listener());
 }
 
 export interface CapturedPublication {
@@ -1670,6 +1653,7 @@ export interface PublicationCapture {
 export function publicationCapture(
   options: { generationForMailbox?: (mailbox: string) => MailboxGeneration | undefined } = {},
 ): PublicationCapture {
+  const generationAware = options.generationForMailbox !== undefined;
   const queue: CapturedPublication[] = [];
   const waiters: Array<(captured: CapturedPublication) => void> = [];
   let armed: ArmedExpectation | undefined;
@@ -1693,7 +1677,9 @@ export function publicationCapture(
           armed.remaining > 0 &&
           (exp.mailbox === undefined || exp.mailbox === mailbox) &&
           (exp.kind === undefined || exp.kind === request.kind) &&
-          (exp.generation === undefined || exp.generation === generation);
+          (exp.generation === undefined
+            ? !generationAware || generation !== undefined
+            : exp.generation === generation);
         if (matches) {
           armed.remaining--;
           armed.matched++;
@@ -1759,10 +1745,7 @@ export function publicationCapture(
   };
 }
 
-export type PublicationTransition = (
-  state: ManagedAgentState,
-  request: RequestRecord,
-) => void | Promise<void>;
+export type PublicationTransition = (state: ManagedAgentState, request: RequestRecord) => void;
 
 export async function respondToPublished(
   captured: CapturedPublication,
@@ -1789,37 +1772,53 @@ export async function respondToPublished(
     );
   if (options.gate) {
     if (options.signal) {
-      await Promise.race([
-        options.gate,
-        new Promise<never>((_, reject) => {
-          if (options.signal!.aborted) reject(options.signal!.reason);
-          options.signal!.addEventListener("abort", () => reject(options.signal!.reason), {
-            once: true,
-          });
-        }),
-      ]);
+      const signal = options.signal;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          options.gate,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(signal.reason);
+            if (signal.aborted) reject(signal.reason);
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+      }
     } else {
       await options.gate;
     }
     if (generation.retired)
       throw new Error(`Generation for ${generation.label} retired before response`);
   }
-  // Poll with setImmediate (not setTimeout): several scenarios mock
-  // setTimeout for retry timing, and the lock wait must still progress
-  // and stay cancellable via the caller signal.
-  const deadline = Date.now() + (options.timeoutMs ?? 5_000);
+  // Native bounded wait linked to the caller signal, the response
+  // budget, and generation retirement: settlement or retirement
+  // cancels acquisition promptly instead of polling to acquisition.
+  const retirement = new AbortController();
+  const onRetire = () => retirement.abort(new Error(`Generation for ${generation.label} retired`));
+  (generation.retireListeners ??= new Set()).add(onRetire);
   let release: (() => void) | undefined;
-  while (!release) {
-    if (options.signal?.aborted)
-      throw new Error(`Timed out waiting for assignment lock for ${generation.label}`, {
-        cause: options.signal.reason,
-      });
-    release = tryClaimAssignmentLock(generation.mailbox);
-    if (release) break;
-    if (Date.now() >= deadline)
-      throw new Error(`Timed out waiting for assignment lock for ${generation.label}`);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    const signals: AbortSignal[] = [
+      AbortSignal.timeout(options.timeoutMs ?? 5_000),
+      retirement.signal,
+    ];
+    if (options.signal) signals.push(options.signal);
+    release = await waitForAssignmentLock(
+      generation.mailbox,
+      signals.length === 1 ? signals[0] : AbortSignal.any(signals),
+    );
+  } catch (cause) {
+    if (generation.retired)
+      throw new Error(`Generation for ${generation.label} retired before response`, { cause });
+    throw new Error(`Timed out waiting for assignment lock for ${generation.label}`, {
+      cause,
+    });
+  } finally {
+    generation.retireListeners?.delete(onRetire);
   }
+  if (!release) throw new Error(`Timed out waiting for assignment lock for ${generation.label}`);
   try {
     if (generation.retired)
       throw new Error(`Generation for ${generation.label} retired before response`);
@@ -1843,7 +1842,11 @@ export async function respondToPublished(
       throw new Error(`Captured request is no longer pending for ${generation.label}`);
     if (JSON.stringify(pending) !== JSON.stringify(captured.request))
       throw new Error(`Pending request differs from captured publication for ${generation.label}`);
-    await transition(state, pending);
+    const transitionResult = transition(state, pending) as unknown;
+    if (transitionResult && typeof (transitionResult as { then?: unknown }).then === "function") {
+      (transitionResult as Promise<unknown>).catch(() => {});
+      throw new Error("Publication transition must be synchronous");
+    }
   } finally {
     release();
   }
@@ -1897,11 +1900,15 @@ export async function driveResponses(
     (value) => {
       settled = true;
       result = value;
+      // Settlement cancels any in-flight response (lock wait / gate)
+      // so a late write cannot land after the operation ended.
+      controller.abort();
     },
     (cause: unknown) => {
       settled = true;
       failed = true;
       error = cause;
+      controller.abort();
     },
   );
   let respondError: unknown;
@@ -1918,7 +1925,7 @@ export async function driveResponses(
         throw waitError;
       }
       if (captured) {
-        if (settled) controller.abort();
+        if (settled) break;
         try {
           await respond(captured, controller.signal);
         } catch (cause) {
@@ -2078,19 +2085,6 @@ export function agentControllerExecutor(
   return handler;
 }
 
-function finalizeDelegatedGeneration(
-  live: Map<string, ManagedAgentState>,
-  generations: Set<MailboxGeneration>,
-  matches: (generation: MailboxGeneration) => boolean,
-): MailboxGeneration | undefined {
-  const generation = [...generations].reverse().find(matches);
-  if (generation && !generation.finalized) {
-    const liveState = live.get(generation.label);
-    if (liveState) finalizeMailboxGeneration(generation, liveState);
-  }
-  return generation;
-}
-
 export function delegatedLifecycleExecutor(
   t: TestContext,
   parent: ManagedAgentState,
@@ -2189,9 +2183,9 @@ export function delegatedLifecycleExecutor(
     createdTabs: () => createdTabs,
     tabForPane: (paneId) => tabByPane.get(paneId),
     generationForLabel: (label) =>
-      finalizeDelegatedGeneration(live, generations, (g) => !g.retired && g.label === label),
+      [...generations].reverse().find((g) => !g.retired && g.label === label),
     generationForMailbox: (mailbox) =>
-      finalizeDelegatedGeneration(live, generations, (g) => !g.retired && g.mailbox === mailbox),
+      [...generations].reverse().find((g) => !g.retired && g.mailbox === mailbox),
     retireGenerationForPane: retireByPane,
     exec: (command, args) => {
       if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
@@ -2800,6 +2794,8 @@ export function createStagedAssignmentFixture(
   const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   let acknowledgePromise: Promise<void> | undefined;
   const acknowledgeController = new AbortController();
+  const operationController = new AbortController();
+  let operationPromise: Promise<unknown> | undefined;
   let fixtureClosed = false;
 
   const pi = fakePi({
@@ -2933,6 +2929,7 @@ export function createStagedAssignmentFixture(
       fixtureClosed = true;
       startup.retireGeneration();
       acknowledgeController.abort();
+      operationController.abort();
       shutdownPromise = (async (): Promise<void> => {
         // One ordered finalizer: release every gate BEFORE any await so a
         // gated callback can never deadlock teardown, then settle drains,
@@ -2959,6 +2956,7 @@ export function createStagedAssignmentFixture(
           }
         }
         if (acknowledgePromise) shutdownWork.push(acknowledgePromise);
+        if (operationPromise) shutdownWork.push(operationPromise);
         const settled = await Promise.allSettled(shutdownWork);
         for (const result of settled)
           if (result.status === "rejected") failures.push(result.reason);
@@ -3030,8 +3028,8 @@ export function createStagedAssignmentFixture(
     releaseAcknowledgement: (): Promise<void> => {
       acknowledgePromise ??= (async (): Promise<void> => {
         const captured = capture.take() ?? (await capture.next(acknowledgeController.signal));
-        const generation = captured.generation ?? startup.generation();
-        if (!generation) throw new Error("staged fixture has no launched generation");
+        const generation = captured.generation;
+        if (!generation) throw new Error("staged fixture publication has no bound generation");
         await respondToPublished(captured, generation, (state, request) => {
           acceptMailboxRequest(startupMailbox, request);
           const current = readAgentState(startupMailbox);
@@ -3091,6 +3089,12 @@ export function createStagedAssignmentFixture(
         completedRequestId: requestId,
         updatedAt: Date.now(),
       });
+    },
+    signal: operationController.signal,
+    trackOperation(promise: Promise<unknown>): Promise<unknown> {
+      operationPromise = promise;
+      promise.catch(() => {});
+      return promise;
     },
     async shutdown() {
       // Await in-flight processing before resetting (inside the finalizer).
@@ -3194,16 +3198,7 @@ export function startupExecutor(
   return {
     mailbox,
     getCount: () => getCount,
-    generation: () => {
-      if (currentGeneration && !currentGeneration.finalized) {
-        try {
-          finalizeMailboxGeneration(currentGeneration, readAgentState(mailbox));
-        } catch {
-          // Malformed/absent state finalizes at response time instead.
-        }
-      }
-      return currentGeneration;
-    },
+    generation: () => currentGeneration,
     retireGeneration,
     registerLaunch: (state) => {
       retireGeneration();

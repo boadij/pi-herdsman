@@ -1110,6 +1110,8 @@ test("parent delegates two same-definition children with exact ownership", async
         if (sessionArg >= 0 && state) {
           state.piSessionId = args[sessionArg + 1]!;
           writeAgentState(agentMailboxPath(WORKSPACE, label), state);
+          const launchedGeneration = lifecycle.generationForLabel(label);
+          if (launchedGeneration) launchedGeneration.state = { ...state };
         }
         assert.equal(
           readAgentBootstrap(
@@ -3463,11 +3465,12 @@ test("owner-stopped startup consumer does not accept-write after gated callback 
   const responding = respondToPublished(
     { mailbox: startup.mailbox, request },
     generation,
-    async (state, pending) => {
-      entered.resolve();
-      await release.promise;
-      if (generation.retired) return;
-      acceptPublicationTransition(state, pending);
+    acceptPublicationTransition,
+    {
+      gate: (async () => {
+        entered.resolve();
+        await release.promise;
+      })(),
     },
   );
   await observeLifecycleStage("gated startup response", entered.promise);
@@ -3475,7 +3478,7 @@ test("owner-stopped startup consumer does not accept-write after gated callback 
   setLeadEnvironment();
   writeAgentState(startup.mailbox, launched);
   release.resolve();
-  await responding;
+  await assert.rejects(responding, /retired/);
   const state = readAgentState(startup.mailbox);
   assert.ok(state);
   assert.equal(state.activeRequestId, undefined);
@@ -3539,9 +3542,10 @@ test("driver does not ack a captured publication after generation replacement", 
   });
   const releaseLock = claimProcessLock(assignmentLockPathForTest(mailbox));
   t.after(() => releaseLock());
+  const producerGate = testGate<void>();
   const driving = driveGenerationResponses(async () => {
     capture.hook(mailbox, requestA);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await producerGate.promise;
     return "done";
   }, capture);
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -3553,6 +3557,8 @@ test("driver does not ack a captured publication after generation replacement", 
   const generationB = lifecycle.generationForLabel(label);
   assert.ok(generationB);
   assert.notEqual(generationB, generationA);
+  generationB.state = { ...launched };
+  producerGate.resolve();
   releaseLock();
   await assert.rejects(driving, /retired/);
   assert.equal(readAgentState(mailbox)?.lastAck, undefined);
@@ -3651,7 +3657,7 @@ test("startup pane close retires its generation and restart recovers from a fail
   assert.ok(failGen);
   const doomed = writeMetadataTask(failing.mailbox, "doomed task", randomUUID());
   await assert.rejects(
-    respondToPublished({ mailbox: failing.mailbox, request: doomed }, failGen, async () => {
+    respondToPublished({ mailbox: failing.mailbox, request: doomed }, failGen, () => {
       throw new Error("startup callback boom");
     }),
     /startup callback boom/,
@@ -3854,7 +3860,7 @@ test("ignored response failure produces no unhandled rejection and retains its f
   const responding = respondToPublished(
     { mailbox: startup.mailbox, request: task },
     generation,
-    async () => {
+    () => {
       throw new Error("startup callback boom");
     },
   );
@@ -3938,17 +3944,17 @@ test("response lock wait is cancelled when the operation settles", async (t) => 
   const releaseLock = claimProcessLock(assignmentLockPathForTest(mailbox));
   t.after(() => releaseLock());
   const task = writeMetadataTask(mailbox, "contended task", randomUUID());
-  await assert.rejects(
-    driveGenerationResponses(
-      async () => {
-        capture.hook(mailbox, task);
-        return "done";
-      },
-      capture,
-      acceptPublicationTransition,
-    ),
-    /Timed out|aborted/i,
+  // The producer settles before any lock attempt: the response is
+  // skipped entirely (no lock wait, no late write after release).
+  const result = await driveGenerationResponses(
+    async () => {
+      capture.hook(mailbox, task);
+      return "done";
+    },
+    capture,
+    acceptPublicationTransition,
   );
+  assert.equal(result, "done");
   releaseLock();
   await new Promise<void>((resolve) => setImmediate(resolve));
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -3970,10 +3976,11 @@ test("ignored staged acknowledgement failure surfaces at shutdown without unhand
   const starting = registeredAgentTool(fixture.pi, "delegate").execute(
     "id",
     { definition: "agent", label: "agent", task: "ignored ack task" },
-    undefined,
+    fixture.signal,
     undefined,
     fixture.context,
   );
+  fixture.trackOperation(starting);
   void starting.catch(() => {});
   await observeLifecycleStage("agent start", fixture.startReached);
   fixture.releaseInitialStatus();
@@ -4008,6 +4015,7 @@ test("staged fixture automatic teardown settles gated scenarios without manual s
         undefined,
         fixture.context,
       );
+      fixture.trackOperation(starting);
       void starting.catch(() => {});
       startingSettled = starting;
       await observeLifecycleStage("agent start", fixture.startReached);
@@ -4085,6 +4093,7 @@ test("staged fixture shutdown releases gates before draining gated work", async 
     undefined,
     fixture.context,
   );
+  fixture.trackOperation(starting);
   void starting.catch(() => {});
   await observeLifecycleStage("agent start", fixture.startReached);
   fixture.releaseInitialStatus();
@@ -4124,6 +4133,7 @@ test("staged fresh assignment bridges pending start through working", async (t) 
       undefined,
       fixture.context,
     );
+    fixture.trackOperation(starting);
     void starting.catch(() => {});
     await observeLifecycleStage("agent start", fixture.startReached);
     fixture.releaseInitialStatus();
@@ -4284,13 +4294,15 @@ test("staged fresh assignment removes its pending start when stopped before work
   fixture.releasePreSubmitValidation();
   fixture.releaseAcknowledgement();
 
-  const delegated = await registeredAgentTool(fixture.pi, "delegate").execute(
+  const delegatedPromise = registeredAgentTool(fixture.pi, "delegate").execute(
     "delegate",
     { definition: "agent", task: "stop before working" },
-    undefined,
+    fixture.signal,
     undefined,
     fixture.context,
   );
+  fixture.trackOperation(delegatedPromise);
+  const delegated = await delegatedPromise;
   assert.equal(delegated.details.ok, true, JSON.stringify(delegated.details));
   assert.equal(readAgentState(fixture.mailbox)?.activeRequestId, undefined);
   const render = () => fixture.widgetValue.render(160).join("\n");
@@ -4434,13 +4446,15 @@ for (const mismatch of [false, true]) {
       fixture.releaseStart();
       fixture.releasePreSubmitValidation();
       fixture.releaseAcknowledgement();
-      const result = await registeredAgentTool(fixture.pi, "delegate").execute(
+      const resultPromise = registeredAgentTool(fixture.pi, "delegate").execute(
         "id",
         { definition: "agent", task: "complete before the working snapshot" },
-        undefined,
+        fixture.signal,
         undefined,
         fixture.context,
       );
+      fixture.trackOperation(resultPromise);
+      const result = await resultPromise;
       assert.equal(result.details.ok, true, JSON.stringify(result.details));
       assert.equal(result.details.request_id, fixture.acceptedRequestIdWritten);
       const delivered = () =>
@@ -11387,6 +11401,7 @@ test("Lead delegation holds the shared lifecycle lock through gated startup", as
     undefined,
     fixture.context,
   );
+  fixture.trackOperation(starting!);
   const reached = (gate: Promise<void>, name: string) =>
     observeLifecycleStage(
       name,
@@ -11927,28 +11942,34 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
     assert.equal(readAgentState(parentMailbox)?.runId, parent.runId);
     assert.equal(readAgentState(parentMailbox)?.pendingAskId, parentWaiting.pendingAskId);
     const leadReplyResult: any = await driveResponses(
-      () =>
+      (signal) =>
         registeredAgentTool(leadAgent!, "reply").execute(
           "lead-reply",
           {
             agent: parentLabel,
             message: "Tell the child ALPHA.",
           },
-          undefined,
+          signal,
           undefined,
           leadContext,
         ),
       leadCapture,
-      async (cap) => {
+      async (cap, signal) => {
         leadReply = cap.request;
-        await respondToPublished(cap, leadGeneration, (state, request) => {
-          writeAgentState(parentMailbox, {
-            ...state,
-            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
-            updatedAt: Date.now(),
-          });
-        });
+        await respondToPublished(
+          cap,
+          leadGeneration,
+          (state, request) => {
+            writeAgentState(parentMailbox, {
+              ...state,
+              lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+              updatedAt: Date.now(),
+            });
+          },
+          { signal, kind: "reply" },
+        );
       },
+      { expect: { kind: "reply", generation: leadGeneration } },
     );
     assert.equal(leadReplyResult.details.ok, true);
     assert.equal(leadReply?.kind, "reply");
@@ -12019,32 +12040,38 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
     for (const handler of parentAgent.events.get("session_start") ?? [])
       await handler(undefined, parentReplyAgentContext);
     const childReplyResult: any = await driveResponses(
-      () =>
+      (signal) =>
         registeredAgentTool(parentAgent!, "reply").execute(
           "parent-reply",
           {
             agent: childLabel,
             message: "Use ALPHA and finish.",
           },
-          undefined,
+          signal,
           undefined,
           parentReplyAgentContext,
         ),
       childCapture,
-      async (cap) => {
+      async (cap, signal) => {
         parentReply = cap.request;
-        await respondToPublished(cap, childGeneration, (state, request) => {
-          writeAgentState(childMailbox, {
-            ...state,
-            lastAck: {
-              requestId: request.requestId,
-              accepted: true,
-              acknowledgedAt: Date.now(),
-            },
-            updatedAt: Date.now(),
-          });
-        });
+        await respondToPublished(
+          cap,
+          childGeneration,
+          (state, request) => {
+            writeAgentState(childMailbox, {
+              ...state,
+              lastAck: {
+                requestId: request.requestId,
+                accepted: true,
+                acknowledgedAt: Date.now(),
+              },
+              updatedAt: Date.now(),
+            });
+          },
+          { signal, kind: "reply" },
+        );
       },
+      { expect: { kind: "reply", generation: childGeneration } },
     );
     assert.equal(childReplyResult.details.ok, true, JSON.stringify(childReplyResult.details));
     assert.equal(childReplyResult.details.assignment_request_id, childRequestId);
@@ -14117,7 +14144,9 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
   let childSessionId: string | undefined;
   let childStartCount = 0;
   let childContext: ReturnType<typeof fakeAgentContext> | undefined;
-  let childRequestPump: ReturnType<typeof setInterval> | undefined;
+  let firstDelivery: Promise<void> | undefined;
+  let firstDeliveryError: unknown;
+  const firstDeliveryController = new AbortController();
   const baseExec = lifecycle.exec;
   const parentPi = fakePi({
     entries: parentEntries,
@@ -14189,25 +14218,39 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
             for (const handler of childPi.events.get("session_start") ?? [])
               await handler(undefined, childContext);
             const childMailbox = agentMailboxPath(WORKSPACE, childLabel);
-            childRequestPump = setInterval(() => {
-              const request = readUnacknowledgedRequest(childMailbox);
-              if (!request || !childPi || !childContext) return;
-              accepted = request;
-              if (childRequestPump) clearInterval(childRequestPump);
-              const currentEnvironment = { ...process.env };
-              Object.assign(process.env, lifecycle.paneEnvironment);
-              process.env.PI_HERDSMAN_MAILBOX = childMailbox;
-              process.env.PI_HERDSMAN_AGENT_DEFINITION = "agent";
-              process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS = "[]";
-              process.env.HERDR_PANE_ID = lifecycle.live.get(childLabel)!.paneId;
-              childPi.events.get("input")![0](
-                { text: controlMarker(request.requestId) },
-                childContext,
-              );
-              for (const key of Object.keys(process.env))
-                if (!(key in currentEnvironment)) delete process.env[key];
-              Object.assign(process.env, currentEnvironment);
-            }, 1);
+            // Owned first delivery: await the known first publication
+            // (captured by the parent hook) and deliver it to the real
+            // child input exactly once, outside the hook. Environment
+            // is restored in finally; failures join the scenario.
+            firstDelivery = (async () => {
+              for (;;) {
+                const captured = await capture.next(firstDeliveryController.signal);
+                if (captured.mailbox !== childMailbox) continue;
+                accepted = captured.request;
+                const currentEnvironment = { ...process.env };
+                try {
+                  Object.assign(process.env, lifecycle.paneEnvironment);
+                  process.env.PI_HERDSMAN_MAILBOX = childMailbox;
+                  process.env.PI_HERDSMAN_AGENT_DEFINITION = "agent";
+                  process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS = "[]";
+                  process.env.HERDR_PANE_ID = lifecycle.live.get(childLabel)!.paneId;
+                  const inputResult = childPi!.events.get("input")![0](
+                    { text: controlMarker(captured.request.requestId) },
+                    childContext!,
+                  ) as unknown;
+                  if (inputResult && typeof (inputResult as { then?: unknown }).then === "function")
+                    (inputResult as Promise<unknown>).catch((error) => {
+                      firstDeliveryError ??= error;
+                    });
+                } finally {
+                  for (const key of Object.keys(process.env))
+                    if (!(key in currentEnvironment)) delete process.env[key];
+                  Object.assign(process.env, currentEnvironment);
+                }
+                return;
+              }
+            })();
+            firstDelivery.catch(() => {});
             for (const key of Object.keys(process.env))
               if (!(key in parentEnvironment)) delete process.env[key];
             Object.assign(process.env, parentEnvironment);
@@ -14221,6 +14264,8 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
             };
             lifecycle.live.set(childLabel, sameSession);
             writeAgentState(agentMailboxPath(WORKSPACE, childLabel), sameSession);
+            const launchedGeneration = lifecycle.generationForLabel(childLabel);
+            if (launchedGeneration) launchedGeneration.state = { ...sameSession };
             const envelope = JSON.parse(result.stdout);
             envelope.result.agent.agent_session.value = childSessionId;
             result.stdout = JSON.stringify(envelope);
@@ -14246,6 +14291,7 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
   parentContext.sessionManager.getSessionFile = () => parentSessionPath;
   parentContext.sessionManager.getBranch = () => parentEntries;
   let childPi: ReturnType<typeof fakePi> | undefined;
+  const failures: unknown[] = [];
   try {
     await parentPi.events.get("session_start")![0](undefined, parentContext);
     const delegate = parentPi.tools.find((tool) => tool.name === "delegate_agent");
@@ -14281,6 +14327,8 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
       undefined,
       parentContext,
     );
+    await firstDelivery;
+    if (firstDeliveryError !== undefined) throw firstDeliveryError;
     assert.equal(delegated.details.ok, true, JSON.stringify(delegated.details));
     persistToolResult("delegate_agent", delegated);
     assert.equal(delegated.details.session_id, childSessionId);
@@ -14447,14 +14495,14 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
     process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS = JSON.stringify(["agent"]);
     process.env.HERDR_PANE_ID = parent.paneId;
     const resumed: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         continuation.execute(
           "managed-parent-continuation",
           {
             session: childSessionPath,
             task: "continue with the same accepted plan",
           },
-          undefined,
+          signal,
           undefined,
           parentContext,
         ),
@@ -14582,14 +14630,14 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
     assert.equal(closed.details.closed_assignment.request_id, resultError.requestId);
     persistToolResult("stop_agent", closed);
     const continuedAfterClose: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         continuation.execute(
           "continue-after-result-error-close",
           {
             session: childSessionId!,
             task: "continue without replaying the abandoned assignment",
           },
-          undefined,
+          signal,
           undefined,
           parentContext,
         ),
@@ -14613,23 +14661,47 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
       "retain this local note",
     );
   } finally {
-    if (childRequestPump) clearInterval(childRequestPump);
-    await childPi?.events.get("session_shutdown")?.[0]?.();
-    await parentPi.events.get("session_shutdown")?.[0]?.();
-    resetAgentMailbox(parentMailbox);
-    resetAgentMailbox(agentMailboxPath(WORKSPACE, childLabel));
-    nativeSessions.delete(CHILD_SESSION_ID);
-    nativeSessions.delete("11111111-1111-4111-8111-111111111111");
-    realFs.rmSync(inherited.path, { force: true });
-    realFs.rmSync(local.path, { force: true });
-    realFs.rmSync(parentSessionPath, { force: true });
-    realFs.rmSync(childSessionPath, { force: true });
-    removeProjectAssignment(authorityRuntime, "repo-key", authorityBranch);
-    delete process.env.HERDR_SOCKET_PATH;
-    delete process.env.PI_HERDSMAN_DEPTH;
-    ancestors.cleanup();
-    if (depth > 1) realFs.rmSync(herdsmanConfigPath(), { force: true });
+    firstDeliveryController.abort();
+
+    const attempt = async (step: () => unknown) => {
+      try {
+        await step();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    if (firstDelivery)
+      await attempt(async () => {
+        try {
+          await firstDelivery;
+        } catch (error) {
+          // AbortError from cleanup cancellation is expected; real
+          // delivery failures surface through the scenario join.
+          if ((error as { name?: string })?.name !== "AbortError") throw error;
+        }
+        if (firstDeliveryError !== undefined) throw firstDeliveryError;
+      });
+    await attempt(async () => childPi?.events.get("session_shutdown")?.[0]?.());
+    await attempt(async () => parentPi.events.get("session_shutdown")?.[0]?.());
+    await attempt(async () => {
+      resetAgentMailbox(parentMailbox);
+      resetAgentMailbox(agentMailboxPath(WORKSPACE, childLabel));
+      nativeSessions.delete(CHILD_SESSION_ID);
+      nativeSessions.delete("11111111-1111-4111-111111111111");
+      realFs.rmSync(inherited.path, { force: true });
+      realFs.rmSync(local.path, { force: true });
+      realFs.rmSync(parentSessionPath, { force: true });
+      realFs.rmSync(childSessionPath, { force: true });
+      removeProjectAssignment(authorityRuntime, "repo-key", authorityBranch);
+      delete process.env.HERDR_SOCKET_PATH;
+      delete process.env.PI_HERDSMAN_DEPTH;
+      ancestors.cleanup();
+      if (depth > 1) realFs.rmSync(herdsmanConfigPath(), { force: true });
+    });
   }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Managed parent resume cleanup failed");
 }
 
 test("managed parent resumes its completed scoped child after normal cleanup with accepted evidence", async (t) => {

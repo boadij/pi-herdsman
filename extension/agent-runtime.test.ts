@@ -9342,17 +9342,23 @@ test("native Code Mode preserves accepted Agent lifecycle through reopen and con
             executionMode: tool.executionMode,
             parameters: tool.parameters,
             execute: async (...args: any[]) => {
-              const result: any = await driveResponses(
-                () => tool.execute(...args.slice(0, 4), activeContext),
-                capture,
-                async (cap) => {
-                  const generation = startup.generation();
-                  assert.ok(generation);
-                  await respondToPublished(cap, generation, acceptPublicationTransition);
-                  persistChild(cap.request);
-                },
-                { required: false },
-              );
+              const run = () => tool.execute(...args.slice(0, 4), activeContext);
+              // Only delegate/resume are mailbox submissions; stop and
+              // other controls run unwrapped and are never answered.
+              const result: any =
+                tool.name === "delegate_agent" || tool.name === "resume_agent"
+                  ? await driveResponses(
+                      run,
+                      capture,
+                      async (cap) => {
+                        const generation = startup.generation();
+                        assert.ok(generation);
+                        await respondToPublished(cap, generation, acceptPublicationTransition);
+                        persistChild(cap.request);
+                      },
+                      { expect: { kind: "task" } },
+                    )
+                  : await run();
               controllerResults.push({ name: tool.name, result });
               return result;
             },

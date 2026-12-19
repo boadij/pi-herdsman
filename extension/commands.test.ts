@@ -20326,6 +20326,8 @@ for (const acceptedChild of [true, false]) {
           continuedState.piSessionId = reopenedAgent.getSessionId();
           continuedState.piSessionFile = reopenedAgent.getSessionFile();
           writeAgentState(parentMailbox, continuedState);
+          const continuedGeneration = lifecycle.generationForLabel(parent.agentLabel);
+          if (continuedGeneration) continuedGeneration.state = { ...continuedState };
         }
       }
       return response;
@@ -20342,11 +20344,11 @@ for (const acceptedChild of [true, false]) {
     resumedLeadContext.sessionManager.getSessionFile = () => reopenedLead.getSessionFile();
     await resumedLeadPi.events.get("session_start")?.[0](undefined, resumedLeadContext);
     const continuedParent: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         agentTool(resumedLeadPi, "continue").execute(
           "continue-cascade-parent",
           { session: parent.piSessionId, task: "continue A after close cascade" },
-          undefined,
+          signal,
           undefined,
           resumedLeadContext,
         ),
@@ -20389,14 +20391,14 @@ for (const acceptedChild of [true, false]) {
     resumedParentContext.sessionManager.getSessionFile = () => reopenedParent.getSessionFile();
     await resumedParentPi.events.get("session_start")?.[0](undefined, resumedParentContext);
     const continuedChild: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         agentTool(resumedParentPi, "continue").execute(
           "continue-cascade-child",
           {
             session: child.piSessionId,
             task: "continue B from A's durable history",
           },
-          undefined,
+          signal,
           undefined,
           resumedParentContext,
         ),
@@ -20558,6 +20560,8 @@ test("lead can continue an active Agent after registered stop and reopening owne
           agentMailboxPath(continuedState.workspaceId, continuedState.agentLabel),
           continuedState,
         );
+        const continuedGeneration = lifecycle.generationForLabel(continuedState.agentLabel);
+        if (continuedGeneration) continuedGeneration.state = { ...continuedState };
       }
     }
     return result;
@@ -20644,11 +20648,11 @@ test("lead can continue an active Agent after registered stop and reopening owne
   resumedContext.sessionManager.getSessionFile = () => reopened.getSessionFile();
   await resumedPi.events.get("session_start")?.[0](undefined, resumedContext);
   const continued: any = await driveGenerationResponses(
-    () =>
+    (signal) =>
       agentTool(resumedPi, "continue").execute(
         "continue-after-active-stop",
         { session: state.piSessionId, task: "continue the accepted assignment" },
-        undefined,
+        signal,
         undefined,
         resumedContext,
       ),
@@ -23134,23 +23138,30 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
           context,
         ),
       capture,
-      async (cap) => {
+      async (cap, signal) => {
         const generation = startup.generation();
         assert.ok(generation);
-        await respondToPublished(cap, generation, async (state, request) => {
-          if (holdInitialHandoff) {
-            holdInitialHandoff = false;
-            writeAgentState(mailbox, {
-              ...state,
-              activeRequestId: undefined,
-              updatedAt: Date.now(),
-            });
-          }
+        let gate: Promise<unknown> | undefined;
+        if (holdInitialHandoff) {
+          holdInitialHandoff = false;
+          const current = readAgentState(mailbox);
+          assert.ok(current, "initial handoff requires mailbox state");
+          writeAgentState(mailbox, {
+            ...current,
+            activeRequestId: undefined,
+            updatedAt: Date.now(),
+          });
           releaseInitialHandoff = () => initialHandoff.resolve();
-          await initialHandoff.promise;
-          acceptPublicationTransition(state, request);
+          gate = initialHandoff.promise;
+        }
+        // Gate is awaited before lock acquisition; the commit below
+        // runs synchronously from the fresh validated state.
+        await respondToPublished(cap, generation, acceptPublicationTransition, {
+          gate,
+          signal,
         });
       },
+      { expect: { kind: "task" } },
     );
     startingPromise = starting;
     await waitForPhase("initial-status-request", () =>
