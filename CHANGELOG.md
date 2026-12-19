@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.59.4](https://github.com/boadij/pi-herdsman/compare/v0.59.3...v0.59.4) (2026-12-19)
+
+
+### Fixes
+
+* **smoke:** pin owned peer keys and verify SSH readiness ([#1387](https://github.com/boadij/pi-herdsman/issues/1387)) ([@boadij](https://github.com/boadij)) ([33bd730](https://github.com/boadij/pi-herdsman/commit/33bd73091bab53b45b1946e9c55fe0265c692f59))
+
+
+### CI
+
+* classify mailbox test support as test-only ([#1386](https://github.com/boadij/pi-herdsman/issues/1386)) ([@boadij](https://github.com/boadij)) ([5acb8c0](https://github.com/boadij/pi-herdsman/commit/5acb8c05993689bbc05f5317cb792a37997d3c24))
+
 ## [0.59.3](https://github.com/boadij/pi-herdsman/compare/v0.59.2...v0.59.3) (2026-12-18)
 
 

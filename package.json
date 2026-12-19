@@ -1,6 +1,6 @@
 {
   "name": "pi-herdsman",
-  "version": "0.59.3",
+  "version": "0.59.4",
   "description": "Asynchronous subagents and multi-agent orchestration for the Pi coding agent. Delegate background tasks, coordinate AI agent swarms and manage parallel development across Git worktrees with Herdr. 🐏",
   "keywords": [
     "agent-coordination",
