@@ -14540,7 +14540,7 @@ test("root assignment rejects a stale artifact and excludes role activation when
     },
   });
   const context = fakeContext() as any;
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -14578,13 +14578,14 @@ test("root assignment rejects a stale artifact and excludes role activation when
     }
     pauseStart = true;
     const pending = driveResponses(
-      delegate.execute(
-        "role-start-race",
-        { definition: "agent", label, task: "must not be published" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        delegate.execute(
+          "role-start-race",
+          { definition: "agent", label, task: "must not be published" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         taskAccepted = true;
@@ -14698,22 +14699,23 @@ test("Lead profile switch is excluded while Agent startup is admitted", async (t
     },
   });
   const context = fakeContext() as any;
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
   try {
     await pi.events.get("session_start")![0](undefined, context);
     const pending = driveResponses(
-      pi.tools
-        .find((tool) => tool.name === "delegate_agent")!
-        .execute(
-          "role-start-race",
-          { definition: "agent", label, task: "must not be published" },
-          undefined,
-          undefined,
-          context,
-        ),
+      () =>
+        pi.tools
+          .find((tool) => tool.name === "delegate_agent")!
+          .execute(
+            "role-start-race",
+            { definition: "agent", label, task: "must not be published" },
+            undefined,
+            undefined,
+            context,
+          ),
       capture,
       async (cap) => {
         taskAccepted = true;
@@ -20329,7 +20331,9 @@ for (const acceptedChild of [true, false]) {
       return response;
     };
     const resumedLeadPi = fakePi({ exec, entries: resumedLeadEntries });
-    const resumedLeadCapture = publicationCapture();
+    const resumedLeadCapture = publicationCapture({
+      generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+    });
     registerExtensionForTest!(resumedLeadPi.pi as never, {
       afterRequestPublished: resumedLeadCapture.hook,
     });
@@ -20338,15 +20342,15 @@ for (const acceptedChild of [true, false]) {
     resumedLeadContext.sessionManager.getSessionFile = () => reopenedLead.getSessionFile();
     await resumedLeadPi.events.get("session_start")?.[0](undefined, resumedLeadContext);
     const continuedParent: any = await driveGenerationResponses(
-      agentTool(resumedLeadPi, "continue").execute(
-        "continue-cascade-parent",
-        { session: parent.piSessionId, task: "continue A after close cascade" },
-        undefined,
-        undefined,
-        resumedLeadContext,
-      ),
+      () =>
+        agentTool(resumedLeadPi, "continue").execute(
+          "continue-cascade-parent",
+          { session: parent.piSessionId, task: "continue A after close cascade" },
+          undefined,
+          undefined,
+          resumedLeadContext,
+        ),
       resumedLeadCapture,
-      (mailbox) => lifecycle.generationForMailbox(mailbox),
     );
     assert.equal(continuedParent.details.ok, true, JSON.stringify(continuedParent.details));
     assert.equal(continuedParent.details.session_id, parent.piSessionId);
@@ -20374,7 +20378,9 @@ for (const acceptedChild of [true, false]) {
     process.env.PI_HERDSMAN_AGENT_DEFINITION = parent.agentDefinition;
     process.env.HERDR_PANE_ID = lifecycle.live.get(parent.agentLabel)!.paneId;
     process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS = JSON.stringify(["agent"]);
-    const resumedParentCapture = publicationCapture();
+    const resumedParentCapture = publicationCapture({
+      generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+    });
     registerExtensionForTest!(resumedParentPi.pi as never, {
       afterRequestPublished: resumedParentCapture.hook,
     });
@@ -20383,18 +20389,18 @@ for (const acceptedChild of [true, false]) {
     resumedParentContext.sessionManager.getSessionFile = () => reopenedParent.getSessionFile();
     await resumedParentPi.events.get("session_start")?.[0](undefined, resumedParentContext);
     const continuedChild: any = await driveGenerationResponses(
-      agentTool(resumedParentPi, "continue").execute(
-        "continue-cascade-child",
-        {
-          session: child.piSessionId,
-          task: "continue B from A's durable history",
-        },
-        undefined,
-        undefined,
-        resumedParentContext,
-      ),
+      () =>
+        agentTool(resumedParentPi, "continue").execute(
+          "continue-cascade-child",
+          {
+            session: child.piSessionId,
+            task: "continue B from A's durable history",
+          },
+          undefined,
+          undefined,
+          resumedParentContext,
+        ),
       resumedParentCapture,
-      (mailbox) => lifecycle.generationForMailbox(mailbox),
     );
     assert.equal(continuedChild.details.ok, acceptedChild, JSON.stringify(continuedChild.details));
     assert.equal(
@@ -20627,7 +20633,9 @@ test("lead can continue an active Agent after registered stop and reopening owne
     ),
   );
   const resumedPi = fakePi({ exec, entries: reopenedEntries });
-  const resumedCapture = publicationCapture();
+  const resumedCapture = publicationCapture({
+    generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+  });
   registerExtensionForTest!(resumedPi.pi as never, {
     afterRequestPublished: resumedCapture.hook,
   });
@@ -20636,15 +20644,15 @@ test("lead can continue an active Agent after registered stop and reopening owne
   resumedContext.sessionManager.getSessionFile = () => reopened.getSessionFile();
   await resumedPi.events.get("session_start")?.[0](undefined, resumedContext);
   const continued: any = await driveGenerationResponses(
-    agentTool(resumedPi, "continue").execute(
-      "continue-after-active-stop",
-      { session: state.piSessionId, task: "continue the accepted assignment" },
-      undefined,
-      undefined,
-      resumedContext,
-    ),
+    () =>
+      agentTool(resumedPi, "continue").execute(
+        "continue-after-active-stop",
+        { session: state.piSessionId, task: "continue the accepted assignment" },
+        undefined,
+        undefined,
+        resumedContext,
+      ),
     resumedCapture,
-    (mailbox) => lifecycle.generationForMailbox(mailbox),
   );
   assert.equal(continued.details.ok, true, JSON.stringify(continued.details));
   assert.ok(
@@ -22815,6 +22823,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
   let startedRunId = AGENT_ID;
   let startedOwnerSessionId = LEAD_SESSION_ID;
   let widget: InstanceType<typeof StatusWidget> | undefined;
+  let cleanupFailure: unknown;
   try {
     setLeadEnvironment();
     resetAgentMailbox(mailbox);
@@ -23105,24 +23114,25 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
           );
       },
     };
-    const capture = publicationCapture();
+    const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
     registerExtensionForTest!(pi.pi as never, {
       afterRequestPublished: capture.hook,
     });
     await pi.events.get("session_start")![0](undefined, context);
     startingAbort = new AbortController();
     const starting = driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "agent",
-          label,
-          task: "fresh task",
-        },
-        startingAbort.signal,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi!, "delegate").execute(
+          "id",
+          {
+            definition: "agent",
+            label,
+            task: "fresh task",
+          },
+          startingAbort!.signal,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -23198,17 +23208,18 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     live = false;
     resetAgentMailbox(mailbox);
     const failed: any = await driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "agent",
-          label,
-          task: "fail this task",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi!, "delegate").execute(
+          "id",
+          {
+            definition: "agent",
+            label,
+            task: "fail this task",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -23227,17 +23238,18 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     live = false;
     resetAgentMailbox(mailbox);
     const invalid: any = await driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "agent",
-          label,
-          task: "invalid identity",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi!, "delegate").execute(
+          "id",
+          {
+            definition: "agent",
+            label,
+            task: "invalid identity",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -23262,7 +23274,11 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     startingAbort?.abort();
     await startingPromise?.catch(() => {});
     updateConfig("spawnPlacement", previousPlacement);
-    await pi?.events.get("session_shutdown")?.[0]();
+    try {
+      await pi?.events.get("session_shutdown")?.[0]();
+    } catch (error) {
+      cleanupFailure = error;
+    }
     activeStartup?.retireGeneration();
     resetAgentMailbox(mailbox);
     if (sessionPath) realFs.rmSync(sessionPath, { force: true });
@@ -23272,6 +23288,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     else if (hadAgentsDir) realFs.rmSync(definitionPath, { force: true });
     else realFs.rmSync(agentsDir, { recursive: true, force: true });
   }
+  if (cleanupFailure !== undefined) throw cleanupFailure;
 });
 
 test("Manager initialization recovers messages before topology and reports recovery failures without skipping reconciliation", async () => {

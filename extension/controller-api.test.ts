@@ -6643,7 +6643,9 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const childMailbox = agentMailboxPath(WORKSPACE, "immediate-agent");
   const grandchildMailbox = agentMailboxPath(WORKSPACE, "immediate-child");
   const nestedContext = fakeContext();
-  const nestedCapture = publicationCapture();
+  const nestedCapture = publicationCapture({
+    generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+  });
   const nested = createAgentController(pi.pi as never, {
     legacyTerminal: legacyAgentExecution(pi.pi as never),
     afterRequestPublishedForTest: nestedCapture.hook,
@@ -6659,7 +6661,9 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   nested.setReady(true);
   let nestedResult: Promise<Record<string, unknown>> | undefined;
   let quiesced: Promise<void> | undefined;
-  const rootCapture = publicationCapture();
+  const rootCapture = publicationCapture({
+    generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+  });
   const controller = createAgentController(pi.pi as never, {
     legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
@@ -6685,14 +6689,14 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
         getSessionId: () => child.piSessionId,
       });
       nestedResult = driveGenerationResponses(
-        nested.action(nestedContext, {
-          action: "delegate",
-          definition: "child",
-          label: "immediate-child",
-          task: "start immediately after acceptance",
-        }),
+        () =>
+          nested.action(nestedContext, {
+            action: "delegate",
+            definition: "child",
+            label: "immediate-child",
+            task: "start immediately after acceptance",
+          }),
         nestedCapture,
-        (mailbox) => lifecycle.generationForMailbox(mailbox),
       ).catch((error: unknown) => ({ error }));
       assert.throws(
         () => claimDelegationLock(WORKSPACE, owner)(),
@@ -6733,14 +6737,14 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   });
   try {
     const started: any = await driveGenerationResponses(
-      controller.action(context, {
-        action: "delegate",
-        definition: "agent",
-        label: "immediate-agent",
-        task: "start a nested owner",
-      }),
+      () =>
+        controller.action(context, {
+          action: "delegate",
+          definition: "agent",
+          label: "immediate-agent",
+          task: "start a nested owner",
+        }),
       rootCapture,
-      (mailbox) => lifecycle.generationForMailbox(mailbox),
     );
     assert.equal(started.ok, true);
     assert.ok(nestedResult);
@@ -6897,17 +6901,18 @@ test("semantic result refs attach persisted output and preserve canonical file r
   try {
     await pi.events.get("session_start")![0](undefined, fakeContext(entries));
     const result: any = await driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "agent",
-          task: "Review supplied implementation.",
-          files: ["result:implementation#1", canonical],
-        },
-        undefined,
-        undefined,
-        fakeContext(entries),
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "id",
+          {
+            definition: "agent",
+            task: "Review supplied implementation.",
+            files: ["result:implementation#1", canonical],
+          },
+          undefined,
+          undefined,
+          fakeContext(entries),
+        ),
       capture,
       async (cap) => {
         assignedText = cap.request.text;
@@ -7108,7 +7113,7 @@ test("trusted same-cwd project assignment launches with native approval", async 
     includeResult: true,
   });
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -7119,16 +7124,17 @@ test("trusted same-cwd project assignment launches with native approval", async 
   try {
     await pi.events.get("session_start")![0](undefined, context);
     const result: any = await driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "project-only",
-          task: "same cwd",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "id",
+          {
+            definition: "project-only",
+            task: "same cwd",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -7186,22 +7192,24 @@ test("trusted same-cwd project assignment launches with native approval", async 
       includeResult: true,
     });
     const pi = fakePi({ exec: startup.exec });
+    const symlinkCapture = publicationCapture({ generationForMailbox: () => startup.generation() });
     registerExtensionForTest!(pi.pi as never, {
-      afterRequestPublished: capture.hook,
+      afterRequestPublished: symlinkCapture.hook,
     });
     const context = fakeContext() as any;
     context.cwd = projectLink;
     try {
       await pi.events.get("session_start")![0](undefined, context);
       const result: any = await driveResponses(
-        agentTool(pi, "delegate").execute(
-          "id",
-          { definition: "project-only", task: "symlink cwd" },
-          undefined,
-          undefined,
-          context,
-        ),
-        capture,
+        () =>
+          agentTool(pi, "delegate").execute(
+            "id",
+            { definition: "project-only", task: "symlink cwd" },
+            undefined,
+            undefined,
+            context,
+          ),
+        symlinkCapture,
         async (cap) => {
           const generation = startup.generation();
           assert.ok(generation);
@@ -7283,7 +7291,7 @@ test("task model overrides enforce live policy through physical launch", async (
       return startup.exec(command, args, options);
     },
   });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -7300,17 +7308,18 @@ test("task model overrides enforce live policy through physical launch", async (
   context.scopedModels = [{ model: pinned }];
   const delegate = (overrides: Record<string, string>) =>
     driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "model-override",
-          task: "run the assignment",
-          ...overrides,
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "id",
+          {
+            definition: "model-override",
+            task: "run the assignment",
+            ...overrides,
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -7476,7 +7485,7 @@ test("untrusted assignments omit project approval", async (t) => {
     testRunId: AGENT_ID,
   });
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -7486,16 +7495,17 @@ test("untrusted assignments omit project approval", async (t) => {
   context.isProjectTrusted = () => false;
   try {
     const result: any = await driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        {
-          definition: "agent",
-          task: "untrusted",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "id",
+          {
+            definition: "agent",
+            task: "untrusted",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -7592,7 +7602,9 @@ test("same-cwd managed parents resolve project children", async (t) => {
   resetAgentMailbox(parentMailbox);
   writeAgentState(parentMailbox, parent);
   const lifecycle = delegatedLifecycleExecutor(t, parent, [], project);
-  const capture = publicationCapture();
+  const capture = publicationCapture({
+    generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+  });
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
@@ -7612,18 +7624,18 @@ test("same-cwd managed parents resolve project children", async (t) => {
   try {
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
     const started: any = await driveGenerationResponses(
-      agentTool(pi, "delegate").execute(
-        "start",
-        {
-          definition: "project-child",
-          task: "delegate project child work",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "start",
+          {
+            definition: "project-child",
+            task: "delegate project child work",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
-      (mailbox) => lifecycle.generationForMailbox(mailbox),
     );
     assert.equal(started.details.ok, true, JSON.stringify(started.details));
     const launch = pi.calls.find((args) => args[0] === "agent" && args[1] === "start");
@@ -7638,18 +7650,18 @@ test("same-cwd managed parents resolve project children", async (t) => {
 
     context.isProjectTrusted = () => false;
     const restricted: any = await driveGenerationResponses(
-      agentTool(pi, "delegate").execute(
-        "start-restricted",
-        {
-          definition: "restricted-child",
-          task: "delegate restricted child work",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "start-restricted",
+          {
+            definition: "restricted-child",
+            task: "delegate restricted child work",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
-      (mailbox) => lifecycle.generationForMailbox(mailbox),
     );
     assert.equal(restricted.details.ok, true, JSON.stringify(restricted.details));
     const launches = pi.calls.filter((args) => args[0] === "agent" && args[1] === "start");
@@ -8204,7 +8216,12 @@ test("parent controls only direct children and enforces session allowlists", asy
     ),
   ];
   const controllerExec8163 = agentControllerExecutor(parent, [child, workingChild, sibling]);
-  const capture = publicationCapture();
+  const capture = publicationCapture({
+    generationForMailbox: (mailbox) => {
+      const state = readAgentState(mailbox);
+      return state ? createMailboxGeneration(state) : undefined;
+    },
+  });
   const pi = fakePi({
     exec: controllerExec8163,
   });
@@ -8239,18 +8256,18 @@ test("parent controls only direct children and enforces session allowlists", asy
     );
 
     const steered: any = await driveGenerationResponses(
-      agentTool(pi, "steer").execute(
-        "steer",
-        {
-          agent: workingChild.agentLabel,
-          message: "steer direct child",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "steer").execute(
+          "steer",
+          {
+            agent: workingChild.agentLabel,
+            message: "steer direct child",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
-      (mailbox) => createMailboxGeneration(readAgentState(mailbox)!),
     );
     assert.equal(steered.details.ok, true);
     const siblingResult = await agentTool(pi, "steer").execute(
@@ -9308,7 +9325,7 @@ test("continuation revalidates saved Agent identity before admitting a request",
         return startup.exec(command, args, options);
       },
     });
-    const capture = publicationCapture();
+    const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
     registerExtensionForTest!(pi.pi as never, {
       afterRequestPublished: capture.hook,
     });
@@ -9316,13 +9333,14 @@ test("continuation revalidates saved Agent identity before admitting a request",
     await pi.events.get("session_start")![0](undefined, context);
     try {
       const result = await driveResponses(
-        agentTool(pi, "continue").execute(
-          "id",
-          { session: path, task: "must not be admitted" },
-          undefined,
-          undefined,
-          context,
-        ),
+        () =>
+          agentTool(pi, "continue").execute(
+            "id",
+            { session: path, task: "must not be admitted" },
+            undefined,
+            undefined,
+            context,
+          ),
         capture,
         async (cap) => {
           const generation = startup.generation();
@@ -9552,7 +9570,7 @@ test("scoped continuation revalidates terminal provenance immediately before adm
     },
   });
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -9560,13 +9578,14 @@ test("scoped continuation revalidates terminal provenance immediately before adm
   try {
     await pi.events.get("session_start")![0](undefined, fakeContext());
     const result = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: id, task: "continue after cleanup" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: id, task: "continue after cleanup" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -9701,7 +9720,7 @@ test("valid scoped historical continuation ignores an unrelated corrupt mailbox"
       return startup.exec(command, args);
     },
   });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -9735,13 +9754,14 @@ test("valid scoped historical continuation ignores an unrelated corrupt mailbox"
 
     injectAppearedRecord = true;
     const rejected = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: id, task: "continue despite unrelated corrupt mailbox" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: id, task: "continue despite unrelated corrupt mailbox" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -9759,13 +9779,14 @@ test("valid scoped historical continuation ignores an unrelated corrupt mailbox"
     realFs.rmSync(appearedPath);
 
     const result = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: id, task: "continue despite unrelated corrupt mailbox" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: id, task: "continue despite unrelated corrupt mailbox" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -9882,7 +9903,7 @@ test("scoped historical continuation rejects a corrupt exact-target mailbox", as
       return startup.exec(command, args);
     },
   });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -9894,13 +9915,14 @@ test("scoped historical continuation rejects a corrupt exact-target mailbox", as
     realFs.writeFileSync(join(startup.mailbox, "state.json"), "{malformed", "utf8");
 
     const result = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: id, task: "must not bypass corrupt target mailbox" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: id, task: "must not bypass corrupt target mailbox" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -10087,7 +10109,7 @@ test("production continuation policy uses the saved project's trusted override",
     testCwd: projectA,
   });
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -10131,13 +10153,14 @@ test("production continuation policy uses the saved project's trusted override",
   context.cwd = projectA;
   try {
     const sameProject = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: sessionPath, task: "same project" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: sessionPath, task: "same project" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -10149,13 +10172,14 @@ test("production continuation policy uses the saved project's trusted override",
 
     context.cwd = projectB;
     const differentProject = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: sessionPath, task: "different project" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: sessionPath, task: "different project" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -10206,23 +10230,24 @@ test("cross-directory continuation does not inherit parent project trust", async
     context.cwd = projectDir;
     context.isProjectTrusted = () => true;
     assert.notEqual(source.cwd, context.cwd);
-    const capture = publicationCapture();
+    const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
     registerExtensionForTest!(pi.pi as never, {
       afterRequestPublished: capture.hook,
     });
     await pi.events.get("session_start")![0](undefined, fakeContext());
     try {
       const result = await driveResponses(
-        agentTool(pi, "continue").execute(
-          "id",
-          {
-            session: source.path,
-            task: "continue with the saved label",
-          },
-          undefined,
-          undefined,
-          context,
-        ),
+        () =>
+          agentTool(pi, "continue").execute(
+            "id",
+            {
+              session: source.path,
+              task: "continue with the saved label",
+            },
+            undefined,
+            undefined,
+            context,
+          ),
         capture,
         async (cap) => {
           const generation = startup.generation();
@@ -10320,7 +10345,7 @@ for (const { name, model, thinking, inherited, expected } of [
       ],
     });
     const startup = startupExecutor(t, label, () => sourceId, {});
-    const capture = publicationCapture();
+    const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
     const pi = fakePi({ exec: startup.exec, thinkingLevel: "high" });
     registerExtensionForTest!(pi.pi as never, {
       afterRequestPublished: capture.hook,
@@ -10341,15 +10366,15 @@ for (const { name, model, thinking, inherited, expected } of [
     };
     try {
       const result: any = await driveGenerationResponses(
-        agentTool(pi, "continue").execute(
-          "id",
-          { session: sourcePath, task: "continue" },
-          undefined,
-          undefined,
-          context,
-        ),
+        () =>
+          agentTool(pi, "continue").execute(
+            "id",
+            { session: sourcePath, task: "continue" },
+            undefined,
+            undefined,
+            context,
+          ),
         capture,
-        () => startup.generation(),
       );
       assert.equal(result.details.ok, true, JSON.stringify(result.details));
       assert.equal(result.details.session_id, sourceId);
@@ -10835,22 +10860,22 @@ test("managed historical sources require durable owner-side ancestry for continu
       {
         const startup = startupExecutor(t, "owned-source", () => DEFAULT_PI_SESSION_ID, {});
         const owner = fakePi({ exec: startup.exec });
-        const capture = publicationCapture();
+        const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
         registerExtensionForTest!(owner.pi as never, {
           afterRequestPublished: capture.hook,
         });
         try {
           await owner.events.get("session_start")![0](undefined, fakeContext());
           const result: any = await driveGenerationResponses(
-            agentTool(owner, "continue").execute(
-              "id",
-              { session: sourceId, task: "follow up" },
-              undefined,
-              undefined,
-              fakeContext(proof),
-            ),
+            () =>
+              agentTool(owner, "continue").execute(
+                "id",
+                { session: sourceId, task: "follow up" },
+                undefined,
+                undefined,
+                fakeContext(proof),
+              ),
             capture,
-            () => startup.generation(),
           );
           assert.equal(result.details.ok, true, JSON.stringify(result.details));
         } finally {
@@ -10908,25 +10933,26 @@ test("copied fork result history does not invalidate the original owner edge", a
   });
   const startup = startupExecutor(t, "child", () => DEFAULT_PI_SESSION_ID, {});
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
   await pi.events.get("session_start")![0](undefined, fakeContext());
   try {
     const result = await driveResponses(
-      agentTool(pi, "continue").execute(
-        "id",
-        { session: childId, task: "follow up" },
-        undefined,
-        undefined,
-        fakeContext([
-          ownershipResult(parentId, LEAD_SESSION_ID, {
-            path: parentPath,
-            label: "parent",
-          }),
-        ]),
-      ),
+      () =>
+        agentTool(pi, "continue").execute(
+          "id",
+          { session: childId, task: "follow up" },
+          undefined,
+          undefined,
+          fakeContext([
+            ownershipResult(parentId, LEAD_SESSION_ID, {
+              path: parentPath,
+              label: "parent",
+            }),
+          ]),
+        ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -11027,7 +11053,7 @@ test("historical continuation re-parenting preserves every valid ownership path"
     const thinkingLevel = managedAgent ? "high" : "medium";
     const pi = fakePi({ exec: startupExec, thinkingLevel });
     try {
-      const capture = publicationCapture();
+      const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
       registerExtensionForTest!(pi.pi as never, {
         afterRequestPublished: capture.hook,
       });
@@ -11038,13 +11064,14 @@ test("historical continuation re-parenting preserves every valid ownership path"
       if (managedAgent) context.sessionManager.getSessionFile = () => parentPath;
       await pi.events.get("session_start")![0](undefined, context);
       const result = await driveResponses(
-        agentTool(pi, "continue").execute(
-          "id",
-          { session: childId, task: "continue child" },
-          undefined,
-          undefined,
-          context,
-        ),
+        () =>
+          agentTool(pi, "continue").execute(
+            "id",
+            { session: childId, task: "continue child" },
+            undefined,
+            undefined,
+            context,
+          ),
         capture,
         async (cap) => {
           const generation = startup.generation();
@@ -11323,7 +11350,7 @@ test("registered delegate protects a live mailbox owned by another owner", async
   const resultBefore = readFileSync(`${mailbox}/result-${REQUEST_ID}.json`, "utf8");
   const startup = startupExecutor(t, "agent-2", () => DEFAULT_PI_SESSION_ID, {});
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -11373,25 +11400,27 @@ test("fresh assignments do not reset an unacknowledged stale mailbox", async (t)
     () => DEFAULT_PI_SESSION_ID,
     {},
   );
-  const automaticCapture = publicationCapture();
+  const automaticCapture = publicationCapture({
+    generationForMailbox: () => automaticStartup.generation(),
+  });
   const automaticPi = fakePi({ exec: automaticStartup.exec });
   registerExtensionForTest!(automaticPi.pi as never, {
     afterRequestPublished: automaticCapture.hook,
   });
   await automaticPi.events.get("session_start")![0](undefined, fakeContext());
   const automatic: any = await driveGenerationResponses(
-    agentTool(automaticPi, "delegate").execute(
-      "id",
-      {
-        definition: "agent",
-        task: "use the next safe label",
-      },
-      undefined,
-      undefined,
-      fakeContext(),
-    ),
+    () =>
+      agentTool(automaticPi, "delegate").execute(
+        "id",
+        {
+          definition: "agent",
+          task: "use the next safe label",
+        },
+        undefined,
+        undefined,
+        fakeContext(),
+      ),
     automaticCapture,
-    () => automaticStartup.generation(),
   );
   assert.equal(automatic.details.ok, true, JSON.stringify(automatic.details));
   assert.equal(automatic.details.agent, `${automaticLabel}-2`);
@@ -11458,25 +11487,27 @@ test("request-only mailbox remnants reserve their labels", async (t) => {
     () => DEFAULT_PI_SESSION_ID,
     {},
   );
-  const automaticCapture = publicationCapture();
+  const automaticCapture = publicationCapture({
+    generationForMailbox: () => automaticStartup.generation(),
+  });
   const automaticPi = fakePi({ exec: automaticStartup.exec });
   registerExtensionForTest!(automaticPi.pi as never, {
     afterRequestPublished: automaticCapture.hook,
   });
   await automaticPi.events.get("session_start")![0](undefined, fakeContext());
   const automatic: any = await driveGenerationResponses(
-    agentTool(automaticPi, "delegate").execute(
-      "id",
-      {
-        definition: "agent",
-        task: "choose the next safe label",
-      },
-      undefined,
-      undefined,
-      fakeContext(),
-    ),
+    () =>
+      agentTool(automaticPi, "delegate").execute(
+        "id",
+        {
+          definition: "agent",
+          task: "choose the next safe label",
+        },
+        undefined,
+        undefined,
+        fakeContext(),
+      ),
     automaticCapture,
-    () => automaticStartup.generation(),
   );
   assert.equal(automatic.details.ok, true, JSON.stringify(automatic.details));
   assert.equal(automatic.details.agent, `${automaticLabel}-2`);
@@ -11534,7 +11565,7 @@ test("assignment retains its request when acknowledgement never arrives", async 
       return startup.exec(command, args, options);
     },
   });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: (): undefined => {
       controller.abort();
@@ -11543,16 +11574,17 @@ test("assignment retains its request when acknowledgement never arrives", async 
   });
   await pi.events.get("session_start")![0](undefined, fakeContext());
   const result: any = await driveResponses(
-    agentTool(pi, "delegate").execute(
-      "id",
-      {
-        definition: "agent",
-        task: "retain on timeout",
-      },
-      controller.signal,
-      undefined,
-      fakeContext(),
-    ),
+    () =>
+      agentTool(pi, "delegate").execute(
+        "id",
+        {
+          definition: "agent",
+          task: "retain on timeout",
+        },
+        controller.signal,
+        undefined,
+        fakeContext(),
+      ),
     capture,
     async (cap) => {
       const generation = startup.generation();
@@ -11588,7 +11620,7 @@ test("accepted assignment survives post-ack lock contention and next submit clea
     countStartup: false,
   });
   const pi = fakePi({ exec: startup.exec });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -11596,13 +11628,14 @@ test("accepted assignment survives post-ack lock contention and next submit clea
     await pi.events.get("session_start")![0](undefined, fakeContext());
     const context = fakeContext();
     const first: any = await driveResponses(
-      agentTool(pi, "delegate").execute(
-        "id",
-        { definition: "agent", task: "accepted task" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "delegate").execute(
+          "id",
+          { definition: "agent", task: "accepted task" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         submitted.push(cap.request);
@@ -11635,13 +11668,14 @@ test("accepted assignment survives post-ack lock contention and next submit clea
     heldRelease?.();
     heldRelease = undefined;
     const steer: any = await driveResponses(
-      agentTool(pi, "steer").execute(
-        "id",
-        { agent: label, message: "next submission" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "steer").execute(
+          "id",
+          { agent: label, message: "next submission" },
+          undefined,
+          undefined,
+          context,
+        ),
       capture,
       async (cap) => {
         submitted.push(cap.request);
@@ -11680,7 +11714,7 @@ test("registered lead exposes only explicit live controls", async (_t) => {
     identity.piSessionId,
     identity,
   );
-  const steerCapture = publicationCapture();
+  const steerCapture = publicationCapture({ generationForMailbox: () => steerGeneration });
   const steerGeneration = createMailboxGeneration(readAgentState(mailbox)!);
   const accepting = fakePi({
     activeTools: [],
@@ -11738,13 +11772,14 @@ test("registered lead exposes only explicit live controls", async (_t) => {
     build: HERDSMAN_BUILD,
   });
   const steer: any = await driveResponses(
-    steerTool.execute(
-      "id",
-      { agent: label, message: "continue", files: [steerFile] },
-      undefined,
-      undefined,
-      context,
-    ),
+    () =>
+      steerTool.execute(
+        "id",
+        { agent: label, message: "continue", files: [steerFile] },
+        undefined,
+        undefined,
+        context,
+      ),
     steerCapture,
     async (cap) => {
       submittedSteer.request = cap.request;
@@ -11832,7 +11867,7 @@ test("registered lead exposes only explicit live controls", async (_t) => {
     identity.piSessionId,
     identity,
   );
-  const interruptCapture = publicationCapture();
+  const interruptCapture = publicationCapture({ generationForMailbox: () => interruptGeneration });
   const interruptGeneration = createMailboxGeneration(readAgentState(mailbox)!);
   const interruptPi = fakePi({ exec: interruptLead });
   registerExtensionForTest!(interruptPi.pi as never, {
@@ -11841,16 +11876,17 @@ test("registered lead exposes only explicit live controls", async (_t) => {
   const interruptContext = fakeContext(interruptPi.entries);
   await interruptPi.events.get("session_start")![0](undefined, interruptContext);
   const interrupt: any = await driveResponses(
-    agentTool(interruptPi, "interrupt").execute(
-      "interrupt",
-      {
-        agent: label,
-        message: "Stop and use the fallback.",
-      },
-      undefined,
-      undefined,
-      interruptContext,
-    ),
+    () =>
+      agentTool(interruptPi, "interrupt").execute(
+        "interrupt",
+        {
+          agent: label,
+          message: "Stop and use the fallback.",
+        },
+        undefined,
+        undefined,
+        interruptContext,
+      ),
     interruptCapture,
     async (cap) => {
       interruptSubmitted = cap.request;
@@ -11911,7 +11947,7 @@ test("successful controls persist their definition before runtime teardown", asy
       tornDown = true;
       for (const handler of pi.events.get("session_shutdown") ?? []) handler(undefined, context);
     };
-    const controlsCapture = publicationCapture();
+    const controlsCapture = publicationCapture({ generationForMailbox: () => controlsGeneration });
     const controlsGeneration = createMailboxGeneration(state);
     const baseExec = leadExec(
       label,
@@ -11933,16 +11969,17 @@ test("successful controls persist their definition before runtime teardown", asy
     try {
       await pi.events.get("session_start")![0](undefined, context);
       const result: any = await driveResponses(
-        agentTool(pi, action).execute(
-          action,
-          {
-            agent: label,
-            ...(action !== "inspect" ? { message: "Continue." } : {}),
-          },
-          undefined,
-          undefined,
-          context,
-        ),
+        () =>
+          agentTool(pi, action).execute(
+            action,
+            {
+              agent: label,
+              ...(action !== "inspect" ? { message: "Continue." } : {}),
+            },
+            undefined,
+            undefined,
+            context,
+          ),
         controlsCapture,
         async (cap) => {
           await respondToPublished(cap, controlsGeneration, (responseState, request) => {
@@ -11962,6 +11999,7 @@ test("successful controls persist their definition before runtime teardown", asy
             teardown();
           });
         },
+        { required: false },
       );
       assert.equal(result.details.ok, true, JSON.stringify(result.details));
       assert.equal(result.details.presentation_agent_definition, "agent");
@@ -12214,7 +12252,7 @@ test("lead steers a parent waiting for direct-child work without interrupting it
   });
   let cancelPublishedSteer = false;
   let cancelledRequestId: string | undefined;
-  const steerCapture = publicationCapture();
+  const steerCapture = publicationCapture({ generationForMailbox: () => steerGeneration });
   const steerGeneration = createMailboxGeneration(parent);
   registerExtensionForTest!(pi.pi as never, {
     afterRequestPublished: (mailbox, request) => {
@@ -12395,15 +12433,15 @@ test("lead steers a parent waiting for direct-child work without interrupting it
     cancelPublishedSteer = false;
 
     const waitingSteer: any = await driveGenerationResponses(
-      agentTool(pi, "steer").execute(
-        "steer",
-        { agent: parent.agentLabel, message: "account for one more requirement" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "steer").execute(
+          "steer",
+          { agent: parent.agentLabel, message: "account for one more requirement" },
+          undefined,
+          undefined,
+          context,
+        ),
       steerCapture,
-      () => steerGeneration,
     );
     assert.equal(waitingSteer.details.ok, true, JSON.stringify(waitingSteer.details));
     assert.equal(waitingSteer.details.action, "steer");
@@ -12416,18 +12454,18 @@ test("lead steers a parent waiting for direct-child work without interrupting it
     assert.deepEqual(readAgentState(childMailbox), childBefore);
 
     const interruptedWhileWaiting: any = await driveGenerationResponses(
-      agentTool(pi, "interrupt").execute(
-        "interrupt",
-        {
-          agent: parent.agentLabel,
-          message: "Stop waiting and incorporate this requirement.",
-        },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "interrupt").execute(
+          "interrupt",
+          {
+            agent: parent.agentLabel,
+            message: "Stop waiting and incorporate this requirement.",
+          },
+          undefined,
+          undefined,
+          context,
+        ),
       steerCapture,
-      () => steerGeneration,
     );
     assert.equal(interruptedWhileWaiting.details.ok, true);
     assert.equal(interruptedWhileWaiting.details.action, "interrupt");
@@ -12453,15 +12491,15 @@ test("lead steers a parent waiting for direct-child work without interrupting it
 
     parentStatus = "working";
     const steered: any = await driveGenerationResponses(
-      agentTool(pi, "steer").execute(
-        "steer",
-        { agent: parent.agentLabel, message: "continue" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "steer").execute(
+          "steer",
+          { agent: parent.agentLabel, message: "continue" },
+          undefined,
+          undefined,
+          context,
+        ),
       steerCapture,
-      () => steerGeneration,
     );
     assert.equal(steered.details.ok, true, JSON.stringify(steered.details));
     assert.equal(readAgentState(parentMailbox)?.activeRequestId, REQUEST_ID);

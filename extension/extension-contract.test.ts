@@ -1085,28 +1085,28 @@ test("Herdr preflight gates minimum client version and server compatibility", as
         stderr: "",
       },
     });
-    const capture = publicationCapture();
+    const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
     registerExtensionForTest!(pi.pi as never, {
       afterRequestPublished: capture.hook,
     });
     try {
       await pi.events.get("session_start")![0](undefined, fakeContext());
       return await driveGenerationResponses(
-        pi.tools
-          .find((tool) => tool.name === "delegate_agent")!
-          .execute(
-            "preflight",
-            {
-              definition: "agent",
-              label,
-              task: "preflight",
-            },
-            undefined,
-            undefined,
-            fakeContext(),
-          ),
+        () =>
+          pi.tools
+            .find((tool) => tool.name === "delegate_agent")!
+            .execute(
+              "preflight",
+              {
+                definition: "agent",
+                label,
+                task: "preflight",
+              },
+              undefined,
+              undefined,
+              fakeContext(),
+            ),
         capture,
-        () => startup.generation(),
       );
     } finally {
       pi.events.get("session_shutdown")?.[0]();

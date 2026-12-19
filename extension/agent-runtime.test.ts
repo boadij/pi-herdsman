@@ -1213,7 +1213,7 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
         }
         if (scenario === "assigned-neighbor" || scenario === "legacy-wrong-session")
           publishAssignment();
-        const capture = publicationCapture();
+        const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
         registerExtensionForTest!(controller.pi as never, {
           afterRequestPublished: capture.hook,
         });
@@ -1238,19 +1238,20 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
           "legacy-wrong-session": target,
         }[scenario];
         const result: any = await driveResponses(
-          agentTool(controller, "delegate").execute(
-            "cwd-delegation",
-            {
-              definition: "agent",
-              label,
-              task: "Read the evidence",
-              files: ["owner.txt"],
-              ...(requested === undefined ? {} : { cwd: requested }),
-            },
-            undefined,
-            undefined,
-            context,
-          ),
+          () =>
+            agentTool(controller, "delegate").execute(
+              "cwd-delegation",
+              {
+                definition: "agent",
+                label,
+                task: "Read the evidence",
+                files: ["owner.txt"],
+                ...(requested === undefined ? {} : { cwd: requested }),
+              },
+              undefined,
+              undefined,
+              context,
+            ),
           capture,
           async (cap) => {
             submitted = cap.request;
@@ -1402,7 +1403,7 @@ test("imported semantic result refs remain usable in the next handoff", async (t
     setAgentEnvironment("forwarding-child", ["agent"]);
     process.env.HERDR_PANE_ID = "startup-pane";
     forwardingChild = fakePi({ exec: startupExec });
-    const capture = publicationCapture();
+    const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
     registerExtensionForTest!(forwardingChild.pi as never, {
       afterRequestPublished: capture.hook,
     });
@@ -1411,13 +1412,14 @@ test("imported semantic result refs remain usable in the next handoff", async (t
       fakeAgentContext(agent.entries),
     );
     const result: any = await driveResponses(
-      agentTool(forwardingChild, "delegate").execute(
-        "forward-result",
-        { definition: "agent", task: "Continue review.", files: [semanticRef] },
-        undefined,
-        undefined,
-        fakeAgentContext(agent.entries),
-      ),
+      () =>
+        agentTool(forwardingChild!, "delegate").execute(
+          "forward-result",
+          { definition: "agent", task: "Continue review.", files: [semanticRef] },
+          undefined,
+          undefined,
+          fakeAgentContext(agent.entries),
+        ),
       capture,
       async (cap) => {
         grandchildTask = cap.request.text;
@@ -9291,7 +9293,7 @@ test("native Code Mode preserves accepted Agent lifecycle through reopen and con
     entries: ownerEntries,
     persistMessages: true,
   });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   registerExtensionForTest!(controller.pi as never, {
     afterRequestPublished: capture.hook,
   });
@@ -9341,7 +9343,7 @@ test("native Code Mode preserves accepted Agent lifecycle through reopen and con
             parameters: tool.parameters,
             execute: async (...args: any[]) => {
               const result: any = await driveResponses(
-                tool.execute(...args.slice(0, 4), activeContext),
+                () => tool.execute(...args.slice(0, 4), activeContext),
                 capture,
                 async (cap) => {
                   const generation = startup.generation();
@@ -9349,6 +9351,7 @@ test("native Code Mode preserves accepted Agent lifecycle through reopen and con
                   await respondToPublished(cap, generation, acceptPublicationTransition);
                   persistChild(cap.request);
                 },
+                { required: false },
               );
               controllerResults.push({ name: tool.name, result });
               return result;

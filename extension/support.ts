@@ -21,8 +21,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import packageMetadata from "../package.json" with { type: "json" };
 import type { RequestRecord, ResultRecord, ManagedAgentState } from "./mailbox.ts";
-import { assignmentLockPath, waitForAssignmentLock } from "./lock.ts";
-import { runtimeBuild } from "./compatibility.ts";
+import { assignmentLockPath, tryClaimAssignmentLock } from "./lock.ts";
+import { runtimeBuild, sameRuntimeBuild } from "./compatibility.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 
 export const watchedMailboxDirectories = new Map<string, Set<Function>>();
@@ -1598,6 +1598,7 @@ export interface MailboxGeneration {
   readonly label: string;
   state: ManagedAgentState;
   retired: boolean;
+  finalized?: boolean;
 }
 
 export function createMailboxGeneration(state: ManagedAgentState): MailboxGeneration {
@@ -1613,27 +1614,100 @@ export function retireMailboxGeneration(generation: MailboxGeneration): void {
   generation.retired = true;
 }
 
+function sameLaunchFields(left: ManagedAgentState, right: ManagedAgentState): boolean {
+  return (
+    left.runId === right.runId &&
+    left.ownerSessionId === right.ownerSessionId &&
+    left.workspaceId === right.workspaceId &&
+    left.agentLabel === right.agentLabel &&
+    left.paneId === right.paneId
+  );
+}
+
+export function finalizeMailboxGeneration(
+  generation: MailboxGeneration,
+  state: ManagedAgentState | undefined,
+): MailboxGeneration {
+  if (!generation.finalized && state && sameLaunchFields(generation.state, state)) {
+    generation.state = { ...state };
+    generation.finalized = true;
+  }
+  return generation;
+}
+
 export interface CapturedPublication {
   mailbox: string;
   request: RequestRecord;
+  generation?: MailboxGeneration;
+}
+
+export interface PublicationExpectation {
+  mailbox?: string;
+  kind?: RequestRecord["kind"];
+  generation?: MailboxGeneration;
+  count?: number;
+}
+
+interface ArmedExpectation {
+  expectation: PublicationExpectation;
+  remaining: number;
+  matched: number;
+  unexpected: Error[];
 }
 
 export interface PublicationCapture {
   hook: (mailbox: string, request: RequestRecord) => undefined;
   next: (signal?: AbortSignal) => Promise<CapturedPublication>;
   take: () => CapturedPublication | undefined;
+  arm: (expectation?: PublicationExpectation) => {
+    disarm: () => Error[];
+    readonly unexpected: readonly Error[];
+    readonly matched: number;
+  };
   readonly pending: readonly CapturedPublication[];
 }
 
-export function publicationCapture(): PublicationCapture {
+export function publicationCapture(
+  options: { generationForMailbox?: (mailbox: string) => MailboxGeneration | undefined } = {},
+): PublicationCapture {
   const queue: CapturedPublication[] = [];
   const waiters: Array<(captured: CapturedPublication) => void> = [];
+  let armed: ArmedExpectation | undefined;
+  const deliver = (captured: CapturedPublication) => {
+    const waiter = waiters.shift();
+    if (waiter) waiter(captured);
+    else queue.push(captured);
+  };
   return {
     hook: (mailbox, request) => {
-      const captured = { mailbox, request };
-      const waiter = waiters.shift();
-      if (waiter) waiter(captured);
-      else queue.push(captured);
+      let generation: MailboxGeneration | undefined;
+      try {
+        generation = options.generationForMailbox?.(mailbox);
+      } catch {
+        generation = undefined;
+      }
+      const captured: CapturedPublication = { mailbox, request, generation };
+      if (armed) {
+        const exp = armed.expectation;
+        const matches =
+          armed.remaining > 0 &&
+          (exp.mailbox === undefined || exp.mailbox === mailbox) &&
+          (exp.kind === undefined || exp.kind === request.kind) &&
+          (exp.generation === undefined || exp.generation === generation);
+        if (matches) {
+          armed.remaining--;
+          armed.matched++;
+          deliver(captured);
+        } else {
+          armed.unexpected.push(
+            new Error(
+              `Unexpected publication ${request.requestId} (${request.kind}) to ${mailbox} during armed operation`,
+            ),
+          );
+        }
+      } else {
+        deliver(captured);
+      }
       return undefined;
     },
     next: (signal) => {
@@ -1657,6 +1731,28 @@ export function publicationCapture(): PublicationCapture {
       });
     },
     take: () => queue.shift(),
+    arm: (expectation = {}) => {
+      queue.length = 0;
+      const state: ArmedExpectation = {
+        expectation,
+        remaining: expectation.count ?? 1,
+        matched: 0,
+        unexpected: [],
+      };
+      armed = state;
+      return {
+        disarm: () => {
+          if (armed === state) armed = undefined;
+          return state.unexpected;
+        },
+        get unexpected() {
+          return state.unexpected;
+        },
+        get matched() {
+          return state.matched;
+        },
+      };
+    },
     get pending() {
       return queue;
     },
@@ -1672,29 +1768,58 @@ export async function respondToPublished(
   captured: CapturedPublication,
   generation: MailboxGeneration,
   transition: PublicationTransition,
-  options: { kind?: RequestRecord["kind"]; timeoutMs?: number } = {},
+  options: {
+    kind?: RequestRecord["kind"];
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    gate?: Promise<unknown>;
+  } = {},
 ): Promise<void> {
   if (generation.retired)
     throw new Error(`Cannot respond through retired generation for ${generation.label}`);
+  if (captured.generation && captured.generation !== generation)
+    throw new Error(
+      `Captured publication generation differs from responding generation for ${generation.label}`,
+    );
   if (captured.mailbox !== generation.mailbox)
     throw new Error(`Published mailbox ${captured.mailbox} does not match generation mailbox`);
   if (options.kind && captured.request.kind !== options.kind)
     throw new Error(
       `Published request kind ${captured.request.kind} does not match expected ${options.kind}`,
     );
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 5_000);
-  let release: (() => void) | undefined;
-  try {
-    release = await waitForAssignmentLock(generation.mailbox, controller.signal);
-  } catch (error) {
-    throw new Error(`Timed out waiting for assignment lock for ${generation.label}`, {
-      cause: error,
-    });
-  } finally {
-    clearTimeout(timer);
+  if (options.gate) {
+    if (options.signal) {
+      await Promise.race([
+        options.gate,
+        new Promise<never>((_, reject) => {
+          if (options.signal!.aborted) reject(options.signal!.reason);
+          options.signal!.addEventListener("abort", () => reject(options.signal!.reason), {
+            once: true,
+          });
+        }),
+      ]);
+    } else {
+      await options.gate;
+    }
+    if (generation.retired)
+      throw new Error(`Generation for ${generation.label} retired before response`);
   }
-  if (!release) throw new Error(`Timed out waiting for assignment lock for ${generation.label}`);
+  // Poll with setImmediate (not setTimeout): several scenarios mock
+  // setTimeout for retry timing, and the lock wait must still progress
+  // and stay cancellable via the caller signal.
+  const deadline = Date.now() + (options.timeoutMs ?? 5_000);
+  let release: (() => void) | undefined;
+  while (!release) {
+    if (options.signal?.aborted)
+      throw new Error(`Timed out waiting for assignment lock for ${generation.label}`, {
+        cause: options.signal.reason,
+      });
+    release = tryClaimAssignmentLock(generation.mailbox);
+    if (release) break;
+    if (Date.now() >= deadline)
+      throw new Error(`Timed out waiting for assignment lock for ${generation.label}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
   try {
     if (generation.retired)
       throw new Error(`Generation for ${generation.label} retired before response`);
@@ -1702,6 +1827,17 @@ export async function respondToPublished(
     if (!state) throw new Error(`No mailbox state for generation ${generation.label}`);
     if (!sameManagedAgentIdentity(state, generation.state))
       throw new Error(`Mailbox state identity changed for generation ${generation.label}`);
+    const requestBuild = captured.request.build;
+    const stateBuild = state.build;
+    const generationBuild = generation.state.build;
+    if (
+      !requestBuild ||
+      !generationBuild ||
+      !sameRuntimeBuild(requestBuild, generationBuild) ||
+      !stateBuild ||
+      !sameRuntimeBuild(stateBuild, generationBuild)
+    )
+      throw new Error(`Request or state build is incompatible with generation ${generation.label}`);
     const pending = readUnacknowledgedRequest(generation.mailbox, state);
     if (!pending || pending.requestId !== captured.request.requestId)
       throw new Error(`Captured request is no longer pending for ${generation.label}`);
@@ -1721,35 +1857,42 @@ export function acceptPublicationTransition(
 }
 
 export async function driveGenerationResponses(
-  operation: Promise<any>,
+  operationFactory: (signal: AbortSignal) => Promise<any>,
   capture: PublicationCapture,
-  generationForMailbox: (mailbox: string) => MailboxGeneration | undefined,
   transition: PublicationTransition = acceptPublicationTransition,
+  options: { expect?: PublicationExpectation; required?: boolean } = {},
 ): Promise<any> {
-  return driveResponses(operation, capture, async (cap) => {
-    const generation = generationForMailbox(cap.mailbox);
-    if (!generation) throw new Error(`No live generation for published mailbox ${cap.mailbox}`);
-    try {
-      await respondToPublished(cap, generation, transition);
-    } catch (error) {
-      // A publication the producer itself cancelled (e.g. an aborted steer
-      // whose request file was withdrawn) can remain queued in the capture;
-      // only that exact stale case is skipped, everything else surfaces.
-      if (error instanceof Error && error.message.includes("no longer pending")) return;
-      throw error;
-    }
-  });
+  return driveResponses(
+    operationFactory,
+    capture,
+    async (cap, signal) => {
+      const generation = cap.generation;
+      if (!generation) throw new Error(`No generation bound at publication for ${cap.mailbox}`);
+      await respondToPublished(cap, generation, transition, { signal });
+    },
+    options,
+  );
 }
 
 export async function driveResponses(
-  operation: Promise<any>,
+  operationFactory: (signal: AbortSignal) => Promise<any>,
   capture: PublicationCapture,
-  respond: (captured: CapturedPublication) => Promise<void>,
+  respond: (captured: CapturedPublication, signal: AbortSignal) => Promise<void>,
+  options: { expect?: PublicationExpectation; required?: boolean } = {},
 ): Promise<any> {
+  const armed = capture.arm(options.expect ?? {});
+  const controller = new AbortController();
   let settled = false;
   let failed = false;
   let result: any;
   let error: unknown;
+  let operation: Promise<any>;
+  try {
+    operation = operationFactory(controller.signal);
+  } catch (factoryError) {
+    armed.disarm();
+    throw factoryError;
+  }
   const done = operation.then(
     (value) => {
       settled = true;
@@ -1761,22 +1904,58 @@ export async function driveResponses(
       error = cause;
     },
   );
-  const controller = new AbortController();
+  let respondError: unknown;
   try {
     while (!settled) {
-      const captured = await Promise.race([
-        capture.next(controller.signal),
-        done.then(() => undefined),
-      ]);
+      let captured: CapturedPublication | undefined;
+      try {
+        captured = await Promise.race([
+          capture.next(controller.signal),
+          done.then(() => undefined),
+        ]);
+      } catch (waitError) {
+        if (settled) break;
+        throw waitError;
+      }
+      if (captured) {
+        if (settled) controller.abort();
+        try {
+          await respond(captured, controller.signal);
+        } catch (cause) {
+          respondError = cause;
+          controller.abort();
+          break;
+        }
+        continue;
+      }
       if (settled) break;
-      if (captured) await respond(captured);
     }
   } finally {
     controller.abort();
   }
   await done;
-  if (failed) throw error;
-  return result!;
+  const unexpected = armed.disarm();
+  const errors: unknown[] = [];
+  if (respondError !== undefined) errors.push(respondError);
+  if (failed) errors.push(error);
+  errors.push(...unexpected);
+  const operationRejected =
+    result?.details?.ok === false || (result as { ok?: unknown } | undefined)?.ok === false;
+  if (
+    options.required !== false &&
+    armed.matched === 0 &&
+    !failed &&
+    !operationRejected &&
+    respondError === undefined
+  )
+    errors.push(new Error("Expected publication was not captured during the operation"));
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1)
+    throw new AggregateError(
+      errors,
+      `Operation-owned response failed: ${errors.map((e) => String(e)).join("; ")}`,
+    );
+  return result;
 }
 
 export function agentFromState(
@@ -1899,6 +2078,19 @@ export function agentControllerExecutor(
   return handler;
 }
 
+function finalizeDelegatedGeneration(
+  live: Map<string, ManagedAgentState>,
+  generations: Set<MailboxGeneration>,
+  matches: (generation: MailboxGeneration) => boolean,
+): MailboxGeneration | undefined {
+  const generation = [...generations].reverse().find(matches);
+  if (generation && !generation.finalized) {
+    const liveState = live.get(generation.label);
+    if (liveState) finalizeMailboxGeneration(generation, liveState);
+  }
+  return generation;
+}
+
 export function delegatedLifecycleExecutor(
   t: TestContext,
   parent: ManagedAgentState,
@@ -1996,20 +2188,10 @@ export function delegatedLifecycleExecutor(
     paneEnvironment,
     createdTabs: () => createdTabs,
     tabForPane: (paneId) => tabByPane.get(paneId),
-    generationForLabel: (label) => {
-      const generation = [...generations].reverse().find((g) => !g.retired && g.label === label);
-      const liveState = generation ? live.get(generation.label) : undefined;
-      if (generation && liveState) generation.state = { ...liveState };
-      return generation;
-    },
-    generationForMailbox: (mailbox) => {
-      const generation = [...generations]
-        .reverse()
-        .find((g) => !g.retired && g.mailbox === mailbox);
-      const liveState = generation ? live.get(generation.label) : undefined;
-      if (generation && liveState) generation.state = { ...liveState };
-      return generation;
-    },
+    generationForLabel: (label) =>
+      finalizeDelegatedGeneration(live, generations, (g) => !g.retired && g.label === label),
+    generationForMailbox: (mailbox) =>
+      finalizeDelegatedGeneration(live, generations, (g) => !g.retired && g.mailbox === mailbox),
     retireGenerationForPane: retireByPane,
     exec: (command, args) => {
       if (command !== "herdr") return { stdout: "{}", stderr: "", code: 0 };
@@ -2249,6 +2431,9 @@ export function delegatedLifecycleExecutor(
           paneId,
           status: "ready",
         });
+        for (const existing of generations)
+          if (existing.state.paneId === state.paneId || existing.label === state.agentLabel)
+            retireMailboxGeneration(existing);
         generations.add(createMailboxGeneration(state));
         const agent = agentForState(state);
         return {
@@ -2612,7 +2797,7 @@ export function createStagedAssignmentFixture(
     testCwd: "/tmp",
     testRunId: AGENT_ID,
   });
-  const capture = publicationCapture();
+  const capture = publicationCapture({ generationForMailbox: () => startup.generation() });
   let acknowledgePromise: Promise<void> | undefined;
   const acknowledgeController = new AbortController();
   let fixtureClosed = false;
@@ -2746,6 +2931,8 @@ export function createStagedAssignmentFixture(
   const shutdownFixture = (): Promise<void> => {
     if (!shutdownPromise) {
       fixtureClosed = true;
+      startup.retireGeneration();
+      acknowledgeController.abort();
       shutdownPromise = (async (): Promise<void> => {
         // One ordered finalizer: release every gate BEFORE any await so a
         // gated callback can never deadlock teardown, then settle drains,
@@ -2760,27 +2947,29 @@ export function createStagedAssignmentFixture(
         });
         start.resolve();
         preSubmitValidation.resolve();
-        let failure: unknown;
-        const shutdownWork: Promise<unknown>[] = [];
+        const failures: unknown[] = [];
+        const shutdownWork: Promise<unknown>[] = [sessionStart];
         for (const handler of pi.events.get("session_shutdown") ?? []) {
           try {
             const result = (handler as () => unknown)();
             if (result && typeof (result as { then?: unknown }).then === "function")
               shutdownWork.push(result as Promise<unknown>);
           } catch (error) {
-            failure ??= error;
+            failures.push(error);
           }
         }
         if (acknowledgePromise) shutdownWork.push(acknowledgePromise);
-        acknowledgeController.abort();
         const settled = await Promise.allSettled(shutdownWork);
-        for (const result of settled) if (result.status === "rejected") failure ??= result.reason;
+        for (const result of settled)
+          if (result.status === "rejected") failures.push(result.reason);
         try {
           resetAgentMailbox(startup.mailbox);
         } catch (error) {
-          failure ??= error;
+          failures.push(error);
         }
-        if (failure !== undefined) throw failure;
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1)
+          throw new AggregateError(failures, "Staged fixture shutdown failed");
       })();
     }
     return shutdownPromise;
@@ -2841,7 +3030,7 @@ export function createStagedAssignmentFixture(
     releaseAcknowledgement: (): Promise<void> => {
       acknowledgePromise ??= (async (): Promise<void> => {
         const captured = capture.take() ?? (await capture.next(acknowledgeController.signal));
-        const generation = startup.generation();
+        const generation = captured.generation ?? startup.generation();
         if (!generation) throw new Error("staged fixture has no launched generation");
         await respondToPublished(captured, generation, (state, request) => {
           acceptMailboxRequest(startupMailbox, request);
@@ -2872,6 +3061,7 @@ export function createStagedAssignmentFixture(
           void state;
         });
       })();
+      acknowledgePromise.catch(() => {});
       return acknowledgePromise;
     },
     async list() {
@@ -3004,7 +3194,16 @@ export function startupExecutor(
   return {
     mailbox,
     getCount: () => getCount,
-    generation: () => currentGeneration,
+    generation: () => {
+      if (currentGeneration && !currentGeneration.finalized) {
+        try {
+          finalizeMailboxGeneration(currentGeneration, readAgentState(mailbox));
+        } catch {
+          // Malformed/absent state finalizes at response time instead.
+        }
+      }
+      return currentGeneration;
+    },
     retireGeneration,
     registerLaunch: (state) => {
       retireGeneration();

@@ -2360,17 +2360,18 @@ test("controller reply submits the normal request and preserves the assignment",
     "stop_agent",
   ]);
   const result: any = await driveResponses(
-    agentTool(pi, "reply").execute(
-      "reply",
-      {
-        agent: label,
-        message: "Use ALPHA.",
-        files: [replyFile],
-      },
-      undefined,
-      undefined,
-      context,
-    ),
+    () =>
+      agentTool(pi, "reply").execute(
+        "reply",
+        {
+          agent: label,
+          message: "Use ALPHA.",
+          files: [replyFile],
+        },
+        undefined,
+        undefined,
+        context,
+      ),
     replyCapture,
     async (cap) => {
       submitted = cap.request;
@@ -2510,13 +2511,14 @@ test("controller cleanup barrier blocks newer work until stale acknowledgement c
     );
 
     const result: any = await driveResponses(
-      agentTool(pi, "steer").execute(
-        "id",
-        { agent: label, message: "proceed now" },
-        undefined,
-        undefined,
-        context,
-      ),
+      () =>
+        agentTool(pi, "steer").execute(
+          "id",
+          { agent: label, message: "proceed now" },
+          undefined,
+          undefined,
+          context,
+        ),
       cleanupCapture,
       async (cap) => {
         submitted = cap.request;

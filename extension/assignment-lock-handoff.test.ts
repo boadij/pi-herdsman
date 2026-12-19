@@ -2194,15 +2194,16 @@ test("startup hands one held assignment-lock claim through task publication", as
   await sessionStart(undefined, context);
   try {
     const resultPromise: Promise<any> = support.driveResponses(
-      pi.tools
-        .find((tool) => tool.name === "delegate_agent")!
-        .execute(
-          "id",
-          { definition: "agent", label, task: "publish under retained lock" },
-          undefined,
-          undefined,
-          context,
-        ),
+      () =>
+        pi.tools
+          .find((tool) => tool.name === "delegate_agent")!
+          .execute(
+            "id",
+            { definition: "agent", label, task: "publish under retained lock" },
+            undefined,
+            undefined,
+            context,
+          ),
       capture,
       async (cap) => {
         const generation = startup.generation();
@@ -3071,16 +3072,20 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
         undefined,
         ctx,
       );
-    const accepted: any = await support.driveResponses(run("guarded"), capture, async (cap) => {
-      assert.ok(guardedGeneration);
-      await support.respondToPublished(cap, guardedGeneration, (responseState, request) => {
-        realMailbox.writeAgentState(cap.mailbox, {
-          ...responseState,
-          activeRequestId: request.requestId,
-          lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+    const accepted: any = await support.driveResponses(
+      () => run("guarded"),
+      capture,
+      async (cap) => {
+        assert.ok(guardedGeneration);
+        await support.respondToPublished(cap, guardedGeneration, (responseState, request) => {
+          realMailbox.writeAgentState(cap.mailbox, {
+            ...responseState,
+            activeRequestId: request.requestId,
+            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+          });
         });
-      });
-    });
+      },
+    );
     assert.equal(accepted.details.ok, true, JSON.stringify(accepted.details));
     const refused = await run("changed");
     assert.match(
