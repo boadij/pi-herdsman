@@ -11350,8 +11350,26 @@ test("request-only mailbox remnants reserve their labels", async (t) => {
 test("assignment retains its request when acknowledgement never arrives", async (t) => {
   setLeadEnvironment();
   const label = "agent";
-  const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
-  startup.stopMailboxConsumer();
+  const startup = startupExecutor(
+    t,
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    "/tmp",
+    AGENT_ID,
+    false,
+    false,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    { acceptRequests: false },
+  );
   const controller = new AbortController();
   let started = false;
   let stopped = false;
@@ -11413,6 +11431,8 @@ test("assignment retains its request when acknowledgement never arrives", async 
       .filter((name) => name.startsWith("request-") && name.endsWith(".json")).length,
     1,
   );
+  await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  assert.equal(readAgentState(startup.mailbox)?.lastAck, undefined);
   pi.events.get("session_shutdown")?.[0]();
   resetAgentMailbox(startup.mailbox);
 });

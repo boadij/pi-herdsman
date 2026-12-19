@@ -2595,15 +2595,9 @@ function consumeMailboxRequest(
           const current = readAgentState(mailbox);
           if (!current || !bound || !sameReceiverIdentity(bound, receiverIdentity(current)))
             return false;
-          if (mode === "writer") {
-            const pending = readUnacknowledgedRequest(mailbox);
-            if (pending?.requestId !== requestId) return false;
-            return !(
-              current.lastAck?.requestId === requestId ||
-              (pending.kind === "steer" && current.steeringAck?.requestId === requestId) ||
-              current.pendingInterrupt?.requestId === requestId
-            );
-          }
+          // Writer callbacks commit acknowledgements themselves, but the
+          // request was read state-aware at poll and is rechecked here:
+          // identity and already-acknowledged filtering match production.
           return readUnacknowledgedRequest(mailbox, current)?.requestId === requestId;
         } catch {
           return false;
@@ -2633,9 +2627,9 @@ function consumeMailboxRequest(
     let request: RequestRecord | undefined;
     try {
       request =
-        mode === "accepting"
-          ? readUnacknowledgedRequest(mailbox, state)
-          : readUnacknowledgedRequest(mailbox);
+        mode === "observe"
+          ? readUnacknowledgedRequest(mailbox)
+          : readUnacknowledgedRequest(mailbox, state);
     } catch {
       // Intentionally modeled malformed input stays pending, like a live child.
       return;
@@ -2946,16 +2940,20 @@ export function createStagedAssignmentFixture(
         preSubmitValidation.resolve();
         handoff.resolve();
         let failure: unknown;
-        try {
-          pi.events.get("session_shutdown")?.[0]();
-        } catch (error) {
-          failure = error;
+        const shutdownWork: Promise<unknown>[] = [];
+        for (const handler of pi.events.get("session_shutdown") ?? []) {
+          try {
+            const result = (handler as () => unknown)();
+            if (result && typeof (result as { then?: unknown }).then === "function")
+              shutdownWork.push(result as Promise<unknown>);
+          } catch (error) {
+            failure ??= error;
+          }
         }
-        try {
-          await startup.stopMailboxConsumer();
-        } catch (error) {
-          failure ??= error;
-        }
+        const drain = startup.stopMailboxConsumer();
+        if (drain) shutdownWork.push(drain);
+        const settled = await Promise.allSettled(shutdownWork);
+        for (const result of settled) if (result.status === "rejected") failure ??= result.reason;
         try {
           resetAgentMailbox(startup.mailbox);
         } catch (error) {
@@ -2966,7 +2964,10 @@ export function createStagedAssignmentFixture(
     }
     return shutdownPromise;
   };
-  t.after(shutdownFixture);
+  let shutdownSurfaced = false;
+  t.after(async () => {
+    if (!shutdownSurfaced) await shutdownFixture();
+  });
   const sessionStart = Promise.resolve(pi.events.get("session_start")![0](undefined, context));
   const emptyStatus = (): ExecResult => ({
     stdout: JSON.stringify({
@@ -3047,6 +3048,7 @@ export function createStagedAssignmentFixture(
     },
     async shutdown() {
       // Await in-flight processing before resetting (inside the finalizer).
+      shutdownSurfaced = true;
       await shutdownFixture();
     },
   };
@@ -3093,6 +3095,7 @@ export function startupExecutor(
   sessionObservationId?: string,
   testPaneId = "startup-pane",
   ownerManagedTeardown = false,
+  acceptance: { acceptRequests?: boolean } = {},
 ): {
   exec: (
     command: string,
@@ -3125,8 +3128,18 @@ export function startupExecutor(
   };
   const consumerStops: Array<() => Promise<void> | undefined> = [];
   let aggregateDrain: Promise<void> | undefined;
+  let aggregateWrapper: Promise<void> | undefined;
   let aggregateFailureSurfaced = false;
+  const acceptRequests = acceptance.acceptRequests ?? true;
   const startMailboxConsumer = (expected?: Partial<ReceiverIdentity>) => {
+    if (!acceptRequests) {
+      const stop = (): undefined => undefined;
+      consumerStops.push(stop);
+      aggregateDrain = undefined;
+      aggregateWrapper = undefined;
+      aggregateFailureSurfaced = false;
+      return stop;
+    }
     let consumerStopped = false;
     const stop = consumeMailboxRequest(
       mailbox,
@@ -3148,13 +3161,14 @@ export function startupExecutor(
     );
     consumerStops.push(stop);
     aggregateDrain = undefined;
+    aggregateWrapper = undefined;
     aggregateFailureSurfaced = false;
     return stop;
   };
-  let stopMailboxConsumer = startMailboxConsumer({
-    workspaceId: WORKSPACE,
-    agentLabel: label,
-  });
+  const seededState = safeReadAgentState(mailbox);
+  let stopMailboxConsumer = startMailboxConsumer(
+    seededState ? receiverIdentity(seededState) : { workspaceId: WORKSPACE, agentLabel: label },
+  );
   const launchIdentity = (includePane = true): Partial<ReceiverIdentity> => ({
     workspaceId: WORKSPACE,
     agentLabel: label,
@@ -3163,6 +3177,7 @@ export function startupExecutor(
     ...(ownerSessionId ? { ownerSessionId } : {}),
   });
   const restartMailboxConsumer = (expected: Partial<ReceiverIdentity> = launchIdentity()): void => {
+    if (!acceptRequests) return;
     stopMailboxConsumer();
     stopMailboxConsumer = startMailboxConsumer(expected);
   };
@@ -3173,17 +3188,30 @@ export function startupExecutor(
       if (failed?.status === "rejected") throw failed.reason;
     })();
     aggregateDrain.catch(() => {});
-    // Normal promise: an owner-facing await of this drain surfaces a
-    // retained failure for this generation set (recorded by the derived
-    // rejection handler below); the automatic hook inverts the check
-    // against the state captured before its own await.
-    return aggregateDrain.then(
-      (value) => value,
-      (error: unknown) => {
-        aggregateFailureSurfaced = true;
-        throw error;
-      },
-    );
+    // Return the SAME handled drain wrapper for this generation set.
+    // Awaiting it is the owner-facing surfacing point (its then/catch/
+    // finally record observation); an unawaited stop creates no unhandled
+    // rejection because the underlying drain is already handled, and the
+    // automatic hook can still surface the retained failure at disposal.
+    if (!aggregateWrapper) {
+      const drain = aggregateDrain;
+      aggregateWrapper = {
+        // oxlint-disable-next-line unicorn/no-thenable -- await-detection is the surfacing contract
+        then(onFulfilled, onRejected) {
+          aggregateFailureSurfaced = true;
+          return drain.then(onFulfilled, onRejected);
+        },
+        catch(onRejected) {
+          aggregateFailureSurfaced = true;
+          return drain.catch(onRejected);
+        },
+        finally(onFinally) {
+          aggregateFailureSurfaced = true;
+          return drain.finally(onFinally);
+        },
+      } as Promise<void>;
+    }
+    return aggregateWrapper;
   };
   if (!ownerManagedTeardown) {
     t.after(async () => {

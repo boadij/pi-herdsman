@@ -22732,6 +22732,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
   let releaseInitialHandoff: (() => void) | undefined;
   let startingAbort: AbortController | undefined;
   let startingPromise: ReturnType<typeof agentTool>["execute"] | undefined;
+  let activeStartup: ReturnType<typeof startupExecutor> | undefined;
   const initialHandoff = testGate<void>();
   let holdInitialHandoff = true;
   let integrationGetCount = 0;
@@ -22791,6 +22792,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
       await initialHandoff.promise;
     },
   );
+  activeStartup = startup;
   const processInfo = {
     pane_id: "startup-pane",
     shell_pid: 123,
@@ -23202,6 +23204,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     );
     assert.match(widget!.render(160).join("\n"), /lead/);
   } finally {
+    initialHandoff.resolve();
     releaseInitialHandoff?.();
     resolveInitialStatus?.({ stdout: snapshot(true), stderr: "", code: 0 });
     resolveIntegration?.({
@@ -23213,6 +23216,8 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     await startingPromise?.catch(() => {});
     updateConfig("spawnPlacement", previousPlacement);
     await pi?.events.get("session_shutdown")?.[0]();
+    const activeDrain = activeStartup?.stopMailboxConsumer();
+    await activeDrain?.catch(() => {});
     resetAgentMailbox(mailbox);
     if (sessionPath) realFs.rmSync(sessionPath, { force: true });
     if (requestedCwd) realFs.rmSync(requestedCwd, { recursive: true, force: true });

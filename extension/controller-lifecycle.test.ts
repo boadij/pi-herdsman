@@ -3622,9 +3622,158 @@ test("marker writer responder ignores foreign and already-acknowledged requests"
   await stop();
 });
 
+test("marker writer ignores requests whose identity differs from bound state", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  setLeadEnvironment();
+  const label = "marker-writer-foreign-agent";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  resetAgentMailbox(mailbox);
+  const stateA = { ...managedState(label), paneId: "startup-pane" };
+  writeAgentState(mailbox, stateA);
+  let calls = 0;
+  const stop = startLeadResponder(t, label, (requestMailbox, marker) => {
+    calls++;
+    const requestId = marker.slice(-36);
+    const current = readAgentState(requestMailbox)!;
+    writeAgentState(requestMailbox, {
+      ...current,
+      lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+    });
+  });
+  const flush = async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const variants = [
+    ["runId", randomUUID()],
+    ["paneId", "foreign-pane"],
+    ["ownerSessionId", randomUUID()],
+    ["workspaceId", "foreign-workspace"],
+    ["agentLabel", "foreign-label"],
+  ] as const;
+  for (const [field, value] of variants) {
+    const task = writeMetadataTask(mailbox, "foreign request", randomUUID());
+    writeRequest(mailbox, { ...task, [field]: value });
+    t.mock.timers.tick(30);
+    await flush();
+    assert.equal(calls, 0, field);
+    assert.equal(readAgentState(mailbox)?.lastAck, undefined, field);
+    removeRequest(mailbox, task.requestId);
+  }
+  const fresh = writeMetadataTask(mailbox, "matching task", randomUUID());
+  t.mock.timers.tick(30);
+  await flush();
+  assert.equal(calls, 1);
+  assert.equal(readAgentState(mailbox)?.lastAck?.requestId, fresh.requestId);
+  await stop();
+});
+
+test("startup receiver binds the direct-seeded state present at acquisition", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  setLeadEnvironment();
+  const label = "startup-seeded-foreign-agent";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  resetAgentMailbox(mailbox);
+  const seeded = { ...managedState(label), paneId: "startup-pane" };
+  writeAgentState(mailbox, seeded);
+  let calls = 0;
+  const startup = startupExecutor(
+    t,
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    async () => {
+      calls++;
+    },
+  );
+  writeAgentState(mailbox, { ...seeded, runId: randomUUID() });
+  writeMetadataTask(mailbox, "foreign task", randomUUID());
+  t.mock.timers.tick(50);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(readAgentState(mailbox)?.lastAck, undefined);
+  await startup.stopMailboxConsumer();
+});
+
+test("ignored startup stop produces no unhandled rejection and retains its failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  setLeadEnvironment();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => {
+    process.off("unhandledRejection", onUnhandled);
+  });
+  const label = "startup-unhandled-agent";
+  const startup = startupExecutor(
+    t,
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    async () => {
+      throw new Error("startup callback boom");
+    },
+  );
+  writeAgentState(startup.mailbox, managedState(label));
+  writeMetadataTask(startup.mailbox, "doomed task", randomUUID());
+  t.mock.timers.tick(15);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const drain = startup.stopMailboxConsumer();
+  void drain;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
+  await assert.rejects(async () => drain, /startup callback boom/);
+});
+
+test("explicitly disabled startup receiver stays disabled across launch", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  setLeadEnvironment();
+  const label = "startup-optout-agent";
+  const startup = startupExecutor(
+    t,
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    "/tmp",
+    AGENT_ID,
+    false,
+    false,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    { acceptRequests: false },
+  );
+  startup.exec("herdr", ["agent", "start", "--pane", "startup-pane"]);
+  const launched = readAgentState(startup.mailbox);
+  assert.ok(launched);
+  writeMetadataTask(startup.mailbox, "must stay pending", randomUUID());
+  t.mock.timers.tick(50);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(readAgentState(startup.mailbox)?.lastAck, undefined);
+  assert.equal(realFs.existsSync(join(startup.mailbox, "state.json")), true);
+});
+
+test("staged shutdown awaits async session shutdown handlers and preserves their failure", async (t) => {
+  const fixture = createStagedAssignmentFixture(t, "agent");
+  fixture.pi.events.get("session_shutdown")!.push(async () => {
+    throw new Error("async shutdown boom");
+  });
+  await assert.rejects(fixture.shutdown(), /async shutdown boom/);
+  assert.equal(readAgentState(fixture.mailbox), undefined);
+});
+
 test("staged fixture automatic teardown settles gated scenarios without manual shutdown", async (t) => {
   for (const stage of ["start", "handoff"] as const) {
     const label = `staged-auto-${stage}-agent`;
+    let startingSettled: Promise<unknown> | undefined;
     await t.test(`interrupt at ${stage}`, async (st) => {
       const fixture = createStagedAssignmentFixture(st, label);
       await observeLifecycleStage("initial status request", fixture.initialStatusReached);
@@ -3638,6 +3787,7 @@ test("staged fixture automatic teardown settles gated scenarios without manual s
         fixture.context,
       );
       void starting.catch(() => {});
+      startingSettled = starting;
       await observeLifecycleStage("agent start", fixture.startReached);
       if (stage === "handoff") {
         fixture.releaseInitialStatus();
@@ -3651,6 +3801,7 @@ test("staged fixture automatic teardown settles gated scenarios without manual s
       // composite automatic teardown must settle everything.
       abort.abort();
     });
+    await startingSettled?.catch(() => {});
     const mailbox = agentMailboxPath(WORKSPACE, label);
     assert.equal(readAgentState(mailbox), undefined, stage);
     writeAgentState(mailbox, managedState(label));
