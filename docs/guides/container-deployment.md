@@ -283,10 +283,14 @@ published package to the checkout:
 ```sh
 pi remove npm:pi-herdsman
 cd ~/path/to/pi-herdsman
-npm run build
+npm run build -- --portable
 pi install .
 pi list
 ```
+
+Use the portable build inside the container: the launcher and entrypoint
+deliberately reject symlink layouts, so the development build's symlinked
+`dist` entries are not accepted; portable output uses real files.
 
 To switch back, remove the local selection using its path as shown by
 `pi list`, then install the published package:
