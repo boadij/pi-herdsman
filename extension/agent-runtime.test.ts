@@ -260,7 +260,7 @@ test("batched health attention reaches one faux-provider request with startup fa
     noPromptTemplates: true,
     extensionFactories: [
       (api) => {
-        const healthExec = agentControllerExecutor(parent, states);
+        const healthExec = agentControllerExecutor(t, parent, states);
         t.after(() => healthExec.stopMailboxConsumer());
         health = fakePi({ exec: healthExec });
         const sendToFakePi = health.pi.sendMessage.bind(health.pi);
@@ -1145,6 +1145,7 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
       const launchCalls: string[][] = [];
       let submitted: RequestRecord | undefined;
       const startup = startupExecutor(
+        t,
         label,
         () => DEFAULT_PI_SESSION_ID,
         undefined,
@@ -1332,7 +1333,7 @@ test("private-repository definitions cannot cross cwd on fresh delegation", asyn
   validateAssignmentCwd(definition, foreignCwd, controllerCwd, scope, "continue");
 });
 
-test("imported semantic result refs remain usable in the next handoff", async () => {
+test("imported semantic result refs remain usable in the next handoff", async (t) => {
   const mailbox = setAgentEnvironment("forwarding-child", ["agent"]);
   process.env.HERDR_PANE_ID = "startup-pane";
   const requestId = randomUUID();
@@ -1344,6 +1345,7 @@ test("imported semantic result refs remain usable in the next handoff", async ()
   let grandchildTask = "";
   let grandchildRequest: RequestRecord | undefined;
   const startup = startupExecutor(
+    t,
     "agent",
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -2830,7 +2832,7 @@ test("agent bounds result persistence failure and exposes owner recovery evidenc
 
   agent.events.get("session_shutdown")?.[0]();
   const root = fakePi({
-    exec: leadExec(label, "working", LEAD_SESSION_ID, undefined, LEAD_SESSION_ID, {
+    exec: leadExec(label, "working", LEAD_SESSION_ID, LEAD_SESSION_ID, {
       paneId: "registered-pane",
       tabId: "registered-tab",
       piSessionId: LEAD_SESSION_ID,
@@ -3993,7 +3995,7 @@ test("parent settlement waits for agent delivery and ignores result cleanup lag"
       },
     },
   ];
-  const controllerExec3998 = agentControllerExecutor(parent, [
+  const controllerExec3998 = agentControllerExecutor(t, parent, [
     childOne,
     childTwo,
     childThree,
@@ -4294,7 +4296,7 @@ test("owner delivery fails closed and retries selected evidence idempotently", a
     },
   ];
   let failNextResultSend = true;
-  const controllerExec4292 = agentControllerExecutor(parent, [child]);
+  const controllerExec4292 = agentControllerExecutor(t, parent, [child]);
   t.after(() => controllerExec4292.stopMailboxConsumer());
   const pi = fakePi({
     entries,
@@ -4433,7 +4435,7 @@ test("independent producer branches publish globally unique semantic refs", asyn
 
       // Each producer starts from a distinct, empty Pi branch.
       const entries: unknown[] = [];
-      const controllerExec4429 = agentControllerExecutor(parent, [child]);
+      const controllerExec4429 = agentControllerExecutor(t, parent, [child]);
       t.after(() => controllerExec4429.stopMailboxConsumer());
       const pi = fakePi({
         entries,
@@ -8589,14 +8591,7 @@ test("owner ask delivery is branch-local and recovers on tree navigation", async
   writeAsk(mailbox, ask);
   const branch: unknown[] = [];
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext([], branch);
@@ -8656,14 +8651,7 @@ test("owner notification is retained until its exact persisted session receipt",
   });
   const entries: unknown[] = [];
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   let restartedPi: ReturnType<typeof fakePi> | undefined;
   registerExtension!(pi.pi as never);
@@ -8726,14 +8714,7 @@ test("owner notification is retained until its exact persisted session receipt",
     assert.equal(readOwnerMessages(mailbox).length, 1);
     pi.events.get("session_shutdown")?.[0]();
     restartedPi = fakePi({
-      exec: leadExec(
-        label,
-        "working",
-        identity.piSessionId,
-        undefined,
-        identity.piSessionId,
-        identity,
-      ),
+      exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
     });
     registerExtension!(restartedPi.pi as never);
     const restartedEntries: unknown[] = [];
@@ -8785,14 +8766,7 @@ test("busy owner notifications wait for completed recipient fan-in", async () =>
   writeOwnerMessage(mailbox, notification);
   const entries: unknown[] = [];
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(entries, []);
@@ -8858,14 +8832,7 @@ test("aborted idle notification settlement releases its receipt-first retry", as
   writeOwnerMessage(mailbox, notification);
   const entries: unknown[] = [];
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext(entries, []);
@@ -8931,14 +8898,7 @@ test("owner ask resolved while busy is not delivered after settlement", async ()
     createdAt: Date.now(),
   });
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   registerExtension!(pi.pi as never);
   const context = fakeContext();
@@ -8987,14 +8947,7 @@ test("owner ask waits while busy or excluded by shutdown and delivers once after
   });
   let abortReached = false;
   let failShutdownObservation = false;
-  const exec = leadExec(
-    label,
-    "working",
-    identity.piSessionId,
-    undefined,
-    identity.piSessionId,
-    identity,
-  );
+  const exec = leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity);
   const pi = fakePi({
     exec: async (command, args, options) => {
       if (failShutdownObservation) {
@@ -9070,7 +9023,7 @@ test("Pi native nested dispatch executes direct tools and actual staff handler d
   const nestedMailbox = agentMailboxPath(WORKSPACE, nestedOwnedState.agentLabel);
   resetAgentMailbox(nestedMailbox);
   writeAgentState(nestedMailbox, nestedOwnedState);
-  const controllerExec9063 = agentControllerExecutor(nestedOwnedState);
+  const controllerExec9063 = agentControllerExecutor(t, nestedOwnedState);
   t.after(() => controllerExec9063.stopMailboxConsumer());
   const listController = fakePi({
     exec: controllerExec9063,
@@ -9229,7 +9182,7 @@ test("Pi native nested dispatch executes direct tools and actual staff handler d
   }
 });
 
-test("native Code Mode preserves accepted Agent lifecycle through reopen and continuation", async () => {
+test("native Code Mode preserves accepted Agent lifecycle through reopen and continuation", async (t) => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "native-codemode-lead-pane";
   const label = `native-codemode-${randomUUID().slice(0, 8)}`;
@@ -9319,6 +9272,7 @@ test("native Code Mode preserves accepted Agent lifecycle through reopen and con
     );
   };
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,

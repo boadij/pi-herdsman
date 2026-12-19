@@ -14479,6 +14479,7 @@ test("root assignment rejects a stale artifact and excludes role activation when
   const label = `role-start-race-${randomUUID().slice(0, 8)}`;
   let taskAccepted = false;
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -14616,7 +14617,7 @@ test("root assignment rejects a stale artifact and excludes role activation when
   }
 });
 
-test("Lead profile switch is excluded while Agent startup is admitted", async () => {
+test("Lead profile switch is excluded while Agent startup is admitted", async (t) => {
   setLeadEnvironment();
   const previousEnvironment = new Map(
     ["HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"].map((key) => [
@@ -14636,6 +14637,7 @@ test("Lead profile switch is excluded while Agent startup is admitted", async ()
   const label = `role-start-race-${randomUUID().slice(0, 8)}`;
   let taskAccepted = false;
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -20199,7 +20201,7 @@ for (const acceptedChild of [true, false]) {
     }
     writeAgentState(parentMailbox, parent);
     writeAgentState(childMailbox, child);
-    const lifecycle = delegatedLifecycleExecutor(parent, [child]);
+    const lifecycle = delegatedLifecycleExecutor(t, parent, [child]);
     t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     const leadAcceptance = acceptance(LEAD_SESSION_ID, parent, parentRequestId);
@@ -20506,7 +20508,7 @@ test("lead can continue an active Agent after registered stop and reopening owne
   const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
   resetAgentMailbox(mailbox);
   writeAgentState(mailbox, state);
-  const lifecycle = delegatedLifecycleExecutor(state);
+  const lifecycle = delegatedLifecycleExecutor(t, state);
   t.after(() => lifecycle.stopMailboxConsumers());
   let continuationLaunch: string[] = [];
   const exec = (command: string, args: string[], options?: any) => {
@@ -20876,7 +20878,7 @@ test("delegating managed Agents focus only fresh owned child-row identities", as
   writeAgentState(parentMailbox, parentState);
   writeAgentState(childMailbox, childState);
   const focused: string[] = [];
-  const executor = agentControllerExecutor(parentState, [childState]);
+  const executor = agentControllerExecutor(t, parentState, [childState]);
   t.after(() => executor.stopMailboxConsumer());
   const pi = fakePi({
     activeTools: () => ["read", "bash", "delegate_agent"],
@@ -20992,7 +20994,7 @@ for (const role of ["chief", "manager"] as const)
     const identityLookup = new Promise<void>((resolve) => {
       identityStarted = resolve;
     });
-    const executor = agentControllerExecutor(child);
+    const executor = agentControllerExecutor(t, child);
     t.after(() => executor.stopMailboxConsumer());
     const pi = (role === "manager" ? fakeRepositoryChiefPi : fakeChiefPi)(
       {
@@ -21185,7 +21187,7 @@ test("Lead status child-row focus rechecks the exact Herdr session identity", as
   let replaceIdentity = false;
   const focused: string[] = [];
   const herdrCalls: string[][] = [];
-  const executor = agentControllerExecutor(childState);
+  const executor = agentControllerExecutor(t, childState);
   t.after(() => executor.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -22769,6 +22771,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
       },
     });
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,

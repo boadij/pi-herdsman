@@ -69,6 +69,7 @@ import support, {
   resetAgentMailbox,
   resolveAssignmentSession,
   leadExec,
+  startLeadResponder,
   setLeadEnvironment,
   setAgentEnvironment,
   startupExecutor,
@@ -6609,7 +6610,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   unrelated.rootSessionId = PARENT_SESSION_ID;
   const unrelatedMailbox = agentMailboxPath(WORKSPACE, unrelated.agentLabel);
   writeAgentState(unrelatedMailbox, unrelated);
-  const lifecycle = delegatedLifecycleExecutor(unrelated);
+  const lifecycle = delegatedLifecycleExecutor(t, unrelated);
   t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   const context = fakeContext();
@@ -6846,7 +6847,7 @@ test("project agent discovery is gated by Pi project trust", async () => {
   }
 });
 
-test("semantic result refs attach persisted output and preserve canonical file refs", async () => {
+test("semantic result refs attach persisted output and preserve canonical file refs", async (t) => {
   setLeadEnvironment();
   const requestId = randomUUID();
   const canonical = resultRef(requestId);
@@ -6883,6 +6884,7 @@ test("semantic result refs attach persisted output and preserve canonical file r
   let assignedText = "";
   let submittedRequest: RequestRecord | undefined;
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -7080,7 +7082,7 @@ test("managed agent validates project definitions before publishing state", asyn
   }
 });
 
-test("trusted same-cwd project assignment launches with native approval", async () => {
+test("trusted same-cwd project assignment launches with native approval", async (t) => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "lead-pane";
   const project = realFs.mkdtempSync(join(tmpdir(), "pi-herdsman-assign-same-cwd-"));
@@ -7091,6 +7093,7 @@ test("trusted same-cwd project assignment launches with native approval", async 
   );
   const startArgs: string[][] = [];
   const startup = startupExecutor(
+    t,
     "project-only",
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -7162,6 +7165,7 @@ test("trusted same-cwd project assignment launches with native approval", async 
     realFs.symlinkSync(project, projectLink);
     const startArgs: string[][] = [];
     const startup = startupExecutor(
+      t,
       "project-only",
       () => DEFAULT_PI_SESSION_ID,
       undefined,
@@ -7200,7 +7204,7 @@ test("trusted same-cwd project assignment launches with native approval", async 
   })();
 });
 
-test("task model overrides enforce live policy through physical launch", async () => {
+test("task model overrides enforce live policy through physical launch", async (t) => {
   const { readConfig } = await import("./config.ts");
   const previous = readConfig();
   setLeadEnvironment();
@@ -7231,6 +7235,7 @@ test("task model overrides enforce live policy through physical launch", async (
   const selectedToken = "extension/provider/test/model";
   const startArgs: string[][] = [];
   const startup = startupExecutor(
+    t,
     "model-override",
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -7435,12 +7440,13 @@ test("task model overrides enforce live policy through physical launch", async (
   }
 });
 
-test("untrusted assignments omit project approval", async () => {
+test("untrusted assignments omit project approval", async (t) => {
   setLeadEnvironment();
   const project = realFs.mkdtempSync(join(tmpdir(), "pi-herdsman-approval-untrusted-"));
   realFs.mkdirSync(join(project, ".pi", "agents"), { recursive: true });
   const startArgs: string[][] = [];
   const startup = startupExecutor(
+    t,
     "agent",
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -7555,7 +7561,7 @@ test("same-cwd managed parents resolve project children", async (t) => {
   const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
   resetAgentMailbox(parentMailbox);
   writeAgentState(parentMailbox, parent);
-  const lifecycle = delegatedLifecycleExecutor(parent, [], project);
+  const lifecycle = delegatedLifecycleExecutor(t, parent, [], project);
   t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
@@ -7649,7 +7655,7 @@ test("parent controller readiness and allowlist fail closed", async (t) => {
       },
     },
   ]);
-  const readinessExec = agentControllerExecutor(parent);
+  const readinessExec = agentControllerExecutor(t, parent);
   t.after(() => readinessExec.stopMailboxConsumer());
   const pi = fakePi({ exec: readinessExec });
   registerExtension!(pi.pi as never);
@@ -7706,7 +7712,7 @@ test("parent controller readiness and allowlist fail closed", async (t) => {
   });
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
-  const conflictExec = agentControllerExecutor(conflict);
+  const conflictExec = agentControllerExecutor(t, conflict);
   t.after(() => conflictExec.stopMailboxConsumer());
   const failing = fakePi({ exec: conflictExec });
   registerExtension!(failing.pi as never);
@@ -7801,7 +7807,7 @@ test("parent list hides disabled allowed definitions", async (t) => {
       },
     },
   ];
-  const controllerExec7805 = agentControllerExecutor(state, [child]);
+  const controllerExec7805 = agentControllerExecutor(t, state, [child]);
   t.after(() => controllerExec7805.stopMailboxConsumer());
   const pi = fakePi({
     exec: controllerExec7805,
@@ -8006,7 +8012,7 @@ test("parent list omits unrelated unknown mailbox diagnostics", async (t) => {
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
   const getTargets: string[] = [];
-  const base = agentControllerExecutor(parent, [child]);
+  const base = agentControllerExecutor(t, parent, [child]);
   t.after(() => base.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -8161,7 +8167,7 @@ test("parent controls only direct children and enforces session allowlists", asy
       },
     ),
   ];
-  const controllerExec8163 = agentControllerExecutor(parent, [child, workingChild, sibling]);
+  const controllerExec8163 = agentControllerExecutor(t, parent, [child, workingChild, sibling]);
   t.after(() => controllerExec8163.stopMailboxConsumer());
   const pi = fakePi({
     exec: controllerExec8163,
@@ -9166,7 +9172,7 @@ test("scoped historical continuation rejects conflicting terminal provenance but
   }
 });
 
-test("continuation revalidates saved Agent identity before admitting a request", async () => {
+test("continuation revalidates saved Agent identity before admitting a request", async (t) => {
   for (const changed of ["definition", "label"] as const) {
     setLeadEnvironment();
     nativeSessions.clear();
@@ -9219,6 +9225,7 @@ test("continuation revalidates saved Agent identity before admitting a request",
     };
     writeAgentState(mailbox, state);
     const startup = startupExecutor(
+      t,
       label,
       () => DEFAULT_PI_SESSION_ID,
       undefined,
@@ -9432,7 +9439,7 @@ test("scoped historical continuation rejects residual mailbox after state remova
   }
 });
 
-test("scoped continuation revalidates terminal provenance immediately before admission", async () => {
+test("scoped continuation revalidates terminal provenance immediately before admission", async (t) => {
   setLeadEnvironment();
   const id = randomUUID();
   const requestId = randomUUID();
@@ -9490,6 +9497,7 @@ test("scoped continuation revalidates terminal provenance immediately before adm
     ],
   });
   const startup = startupExecutor(
+    t,
     label,
     () => id,
     undefined,
@@ -9532,7 +9540,7 @@ test("scoped continuation revalidates terminal provenance immediately before adm
   }
 });
 
-test("valid scoped historical continuation ignores an unrelated corrupt mailbox", async () => {
+test("valid scoped historical continuation ignores an unrelated corrupt mailbox", async (t) => {
   setLeadEnvironment();
   const repoKey = "repo-key";
   const id = randomUUID();
@@ -9598,6 +9606,7 @@ test("valid scoped historical continuation ignores an unrelated corrupt mailbox"
     ],
   });
   const startup = startupExecutor(
+    t,
     label,
     () => id,
     undefined,
@@ -9722,7 +9731,7 @@ test("valid scoped historical continuation ignores an unrelated corrupt mailbox"
   }
 });
 
-test("scoped historical continuation rejects a corrupt exact-target mailbox", async () => {
+test("scoped historical continuation rejects a corrupt exact-target mailbox", async (t) => {
   setLeadEnvironment();
   const id = randomUUID();
   const requestId = randomUUID();
@@ -9779,6 +9788,7 @@ test("scoped historical continuation rejects a corrupt exact-target mailbox", as
     ],
   });
   const startup = startupExecutor(
+    t,
     label,
     () => id,
     undefined,
@@ -9967,7 +9977,7 @@ test("context retirement rejects managed session continuation only when enabled"
   }
 });
 
-test("production continuation policy uses the saved project's trusted override", async () => {
+test("production continuation policy uses the saved project's trusted override", async (t) => {
   setLeadEnvironment();
   nativeSessions.clear();
   const projectA = realFs.mkdtempSync(join(tmpdir(), "continue-policy-a-"));
@@ -10006,6 +10016,7 @@ test("production continuation policy uses the saved project's trusted override",
   nativeSessions.set(sessionId, session);
   updateConfig("contextRetirement", true);
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -10085,7 +10096,7 @@ test("production continuation policy uses the saved project's trusted override",
   }
 });
 
-test("cross-directory continuation does not inherit parent project trust", async () => {
+test("cross-directory continuation does not inherit parent project trust", async (t) => {
   const label = "resume-stable";
   const run = async () => {
     setLeadEnvironment();
@@ -10106,7 +10117,7 @@ test("cross-directory continuation does not inherit parent project trust", async
     };
     realFs.writeFileSync(source.path, "{}", "utf8");
     nativeSessions.set(source.id, source);
-    const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
     const pi = fakePi({ exec: startup.exec, thinkingLevel: "high" });
     const context = fakeContext([
       ownershipResult(source.id, LEAD_SESSION_ID, { path: source.path, label }),
@@ -10180,7 +10191,7 @@ for (const { name, model, thinking, inherited, expected } of [
     expected: { thinking: "off" },
   },
 ]) {
-  test(`session continuation uses ${name}`, async () => {
+  test(`session continuation uses ${name}`, async (t) => {
     setLeadEnvironment();
     nativeSessions.clear();
     const definition = `continue-override-${randomUUID().slice(0, 8)}`;
@@ -10217,7 +10228,7 @@ for (const { name, model, thinking, inherited, expected } of [
         },
       ],
     });
-    const startup = startupExecutor(label, () => sourceId);
+    const startup = startupExecutor(t, label, () => sourceId);
     const pi = fakePi({ exec: startup.exec, thinkingLevel: "high" });
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -10631,7 +10642,7 @@ test("assignment session rejects unusable saved cwd headers without mutation", a
   nativeSessions.clear();
 });
 
-test("managed historical sources require durable owner-side ancestry for continue", async () => {
+test("managed historical sources require durable owner-side ancestry for continue", async (t) => {
   setLeadEnvironment();
   const parentId = randomUUID();
   const sourceId = randomUUID();
@@ -10721,7 +10732,7 @@ test("managed historical sources require durable owner-side ancestry for continu
     ]) {
       if (proof[0] !== parentProof) nativeSessions.delete(parentId);
       {
-        const startup = startupExecutor("owned-source", () => DEFAULT_PI_SESSION_ID);
+        const startup = startupExecutor(t, "owned-source", () => DEFAULT_PI_SESSION_ID);
         const owner = fakePi({ exec: startup.exec });
         registerExtension!(owner.pi as never);
         try {
@@ -10748,7 +10759,7 @@ test("managed historical sources require durable owner-side ancestry for continu
   }
 });
 
-test("copied fork result history does not invalidate the original owner edge", async () => {
+test("copied fork result history does not invalidate the original owner edge", async (t) => {
   setLeadEnvironment();
   const parentId = randomUUID();
   const childId = randomUUID();
@@ -10788,7 +10799,7 @@ test("copied fork result history does not invalidate the original owner edge", a
       },
     ],
   });
-  const startup = startupExecutor("child", () => DEFAULT_PI_SESSION_ID);
+  const startup = startupExecutor(t, "child", () => DEFAULT_PI_SESSION_ID);
   const pi = fakePi({ exec: startup.exec });
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -10816,7 +10827,7 @@ test("copied fork result history does not invalidate the original owner edge", a
   }
 });
 
-test("historical continuation re-parenting preserves every valid ownership path", async () => {
+test("historical continuation re-parenting preserves every valid ownership path", async (t) => {
   setLeadEnvironment();
   const parentId = randomUUID();
   const childId = DEFAULT_PI_SESSION_ID;
@@ -10879,6 +10890,7 @@ test("historical continuation re-parenting preserves every valid ownership path"
       writeAgentState(mailbox, managedState("parent", undefined, identity));
     }
     const startup = startupExecutor(
+      t,
       "child",
       () => childId,
       undefined,
@@ -11091,7 +11103,7 @@ test("registered agent validates duplicate agents and selectors before lifecycle
   resetAgentMailbox(mailbox);
   writeAgentState(mailbox, managedState(label, undefined, identity));
   const duplicate = fakePi({
-    exec: leadExec(label, "idle", identity.piSessionId, undefined, identity.piSessionId, identity),
+    exec: leadExec(label, "idle", identity.piSessionId, identity.piSessionId, identity),
   });
   registerExtension!(duplicate.pi as never);
   await duplicate.events.get("session_start")![0](undefined, fakeContext());
@@ -11156,7 +11168,7 @@ test("registered agent validates duplicate agents and selectors before lifecycle
   duplicate.events.get("session_shutdown")?.[0]();
 });
 
-test("registered delegate protects a live mailbox owned by another owner", async () => {
+test("registered delegate protects a live mailbox owned by another owner", async (t) => {
   setLeadEnvironment();
   const label = "reviewer";
   const mailbox = agentMailboxPath(WORKSPACE, label);
@@ -11193,7 +11205,7 @@ test("registered delegate protects a live mailbox owned by another owner", async
   const before = readFileSync(`${mailbox}/state.json`, "utf8");
   const requestBefore = readFileSync(`${mailbox}/request-${REQUEST_ID}.json`, "utf8");
   const resultBefore = readFileSync(`${mailbox}/result-${REQUEST_ID}.json`, "utf8");
-  const startup = startupExecutor("agent-2", () => DEFAULT_PI_SESSION_ID);
+  const startup = startupExecutor(t, "agent-2", () => DEFAULT_PI_SESSION_ID);
   const pi = fakePi({ exec: startup.exec });
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -11217,7 +11229,7 @@ test("registered delegate protects a live mailbox owned by another owner", async
   resetAgentMailbox(startup.mailbox);
 });
 
-test("fresh assignments do not reset an unacknowledged stale mailbox", async () => {
+test("fresh assignments do not reset an unacknowledged stale mailbox", async (t) => {
   setLeadEnvironment();
   const automaticLabel = "agent";
   const automaticMailbox = agentMailboxPath(WORKSPACE, automaticLabel);
@@ -11236,7 +11248,7 @@ test("fresh assignments do not reset an unacknowledged stale mailbox", async () 
     text: "preserve automatic handoff",
     createdAt: Date.now(),
   });
-  const automaticStartup = startupExecutor(automaticLabel + "-2", () => DEFAULT_PI_SESSION_ID);
+  const automaticStartup = startupExecutor(t, automaticLabel + "-2", () => DEFAULT_PI_SESSION_ID);
   const automaticPi = fakePi({ exec: automaticStartup.exec });
   registerExtension!(automaticPi.pi as never);
   await automaticPi.events.get("session_start")![0](undefined, fakeContext());
@@ -11274,7 +11286,7 @@ test("fresh assignments do not reset an unacknowledged stale mailbox", async () 
   resetAgentMailbox(automaticStartup.mailbox);
 });
 
-test("request-only mailbox remnants reserve their labels", async () => {
+test("request-only mailbox remnants reserve their labels", async (t) => {
   setLeadEnvironment();
   const explicitLabel = "request-only-explicit";
   const explicitMailbox = agentMailboxPath(WORKSPACE, explicitLabel);
@@ -11309,7 +11321,7 @@ test("request-only mailbox remnants reserve their labels", async () => {
     text: "retain this request-only remnant",
     createdAt: Date.now(),
   });
-  const automaticStartup = startupExecutor(`${automaticLabel}-2`, () => DEFAULT_PI_SESSION_ID);
+  const automaticStartup = startupExecutor(t, `${automaticLabel}-2`, () => DEFAULT_PI_SESSION_ID);
   const automaticPi = fakePi({ exec: automaticStartup.exec });
   registerExtension!(automaticPi.pi as never);
   await automaticPi.events.get("session_start")![0](undefined, fakeContext());
@@ -11331,10 +11343,10 @@ test("request-only mailbox remnants reserve their labels", async () => {
   resetAgentMailbox(automaticMailbox);
 });
 
-test("assignment retains its request when acknowledgement never arrives", async () => {
+test("assignment retains its request when acknowledgement never arrives", async (t) => {
   setLeadEnvironment();
   const label = "agent";
-  const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
+  const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
   startup.stopMailboxConsumer();
   const controller = new AbortController();
   let started = false;
@@ -11401,13 +11413,14 @@ test("assignment retains its request when acknowledgement never arrives", async 
   resetAgentMailbox(startup.mailbox);
 });
 
-test("accepted assignment survives post-ack lock contention and next submit cleans it", async () => {
+test("accepted assignment survives post-ack lock contention and next submit cleans it", async (t) => {
   setLeadEnvironment();
   const label = "agent";
   let heldRelease: (() => void) | undefined;
   const submitted: RequestRecord[] = [];
   let acceptedCount = 0;
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,
@@ -11493,20 +11506,19 @@ test("registered lead exposes only explicit live controls", async (t) => {
     label,
     "working",
     identity.piSessionId,
-    (requestMailbox, marker) => {
-      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-      submittedSteer.request = readRequest(requestMailbox, requestId);
-      const current = readAgentState(requestMailbox)!;
-      writeAgentState(requestMailbox, {
-        ...current,
-        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-        updatedAt: Date.now(),
-      });
-    },
     identity.piSessionId,
     identity,
   );
-  t.after(() => acceptingLead.stopMailboxConsumer());
+  const stopAcceptingResponder = startLeadResponder(t, label, (requestMailbox, marker) => {
+    const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+    submittedSteer.request = readRequest(requestMailbox, requestId);
+    const current = readAgentState(requestMailbox)!;
+    writeAgentState(requestMailbox, {
+      ...current,
+      lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+      updatedAt: Date.now(),
+    });
+  });
   const accepting = fakePi({
     activeTools: [],
     allTools: () => accepting.tools,
@@ -11634,25 +11646,25 @@ test("registered lead exposes only explicit live controls", async (t) => {
     );
   assert.match(rendered.text, new RegExp(`session: ${identity.piSessionId}`));
   assert.match(rendered.text, /assignment request: /);
+  await stopAcceptingResponder?.();
   let interruptSubmitted: RequestRecord | undefined;
   const interruptLead = leadExec(
     label,
     "working",
     identity.piSessionId,
-    (requestMailbox, marker) => {
-      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-      interruptSubmitted = readRequest(requestMailbox, requestId);
-      const current = readAgentState(requestMailbox)!;
-      writeAgentState(requestMailbox, {
-        ...current,
-        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-        updatedAt: Date.now(),
-      });
-    },
     identity.piSessionId,
     identity,
   );
-  t.after(() => interruptLead.stopMailboxConsumer());
+  startLeadResponder(t, label, (requestMailbox, marker) => {
+    const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+    interruptSubmitted = readRequest(requestMailbox, requestId);
+    const current = readAgentState(requestMailbox)!;
+    writeAgentState(requestMailbox, {
+      ...current,
+      lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+      updatedAt: Date.now(),
+    });
+  });
   const interruptPi = fakePi({ exec: interruptLead });
   registerExtension!(interruptPi.pi as never);
   const interruptContext = fakeContext(interruptPi.entries);
@@ -11733,11 +11745,10 @@ test("successful controls persist their definition before runtime teardown", asy
       label,
       "working",
       identity.piSessionId,
-      action === "inspect" ? undefined : acknowledgeAndTearDown,
       identity.piSessionId,
       identity,
     );
-    t.after(() => baseExec.stopMailboxConsumer());
+    startLeadResponder(t, label, action === "inspect" ? undefined : acknowledgeAndTearDown);
     const exec = async (command: string, args: string[], options: any) => {
       const result = await baseExec(command, args, options);
       if (action === "inspect" && command === "herdr" && args[0] === "agent" && args[1] === "get")
@@ -11945,7 +11956,7 @@ test("lead steers a parent waiting for direct-child work without interrupting it
   const childBefore = readAgentState(childMailbox);
   const observedParent = { ...parent, activeRequestId: undefined };
   let parentStatus: "idle" | "working" = "idle";
-  const base = agentControllerExecutor(observedParent, [child]);
+  const base = agentControllerExecutor(t, observedParent, [child]);
   t.after(() => base.stopMailboxConsumer());
   let interruptFallbackRequest: RequestRecord | undefined;
   const pi = fakePi({
@@ -12450,7 +12461,7 @@ test("lead steers a parent waiting for direct-child work without interrupting it
 
     writeAgentState(parentMailbox, parent);
     writeAgentState(childMailbox, child);
-    const controllerExec12450 = agentControllerExecutor(parent, [child]);
+    const controllerExec12450 = agentControllerExecutor(t, parent, [child]);
     t.after(() => controllerExec12450.stopMailboxConsumer());
     const recoveredPositive = fakePi({
       exec: controllerExec12450,
@@ -12639,21 +12650,20 @@ test("assignment status normalization fails closed safely", async (t) => {
       label,
       scenario.status,
       identity.piSessionId,
-      (requestMailbox, marker) => {
-        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-        const current = readAgentState(requestMailbox)!;
-        writeAgentState(requestMailbox, {
-          ...current,
-          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-          updatedAt: Date.now(),
-        });
-      },
       identity.piSessionId,
       identity,
       true,
       scenario.agentStatus,
     );
-    t.after(() => scenarioLead.stopMailboxConsumer());
+    startLeadResponder(t, label, (requestMailbox, marker) => {
+      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+      const current = readAgentState(requestMailbox)!;
+      writeAgentState(requestMailbox, {
+        ...current,
+        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+        updatedAt: Date.now(),
+      });
+    });
     const pi = fakePi({ exec: scenarioLead });
     try {
       registerExtension!(pi.pi as never);
@@ -12678,21 +12688,20 @@ test("assignment status normalization fails closed safely", async (t) => {
       label,
       "idle",
       identity.piSessionId,
-      (requestMailbox, marker) => {
-        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-        const current = readAgentState(requestMailbox)!;
-        writeAgentState(requestMailbox, {
-          ...current,
-          activeRequestId: requestId,
-          completedRequestId: undefined,
-          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-          updatedAt: Date.now(),
-        });
-      },
       identity.piSessionId,
       identity,
     );
-    t.after(() => eligibilityLead.stopMailboxConsumer());
+    startLeadResponder(t, label, (requestMailbox, marker) => {
+      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+      const current = readAgentState(requestMailbox)!;
+      writeAgentState(requestMailbox, {
+        ...current,
+        activeRequestId: requestId,
+        completedRequestId: undefined,
+        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+        updatedAt: Date.now(),
+      });
+    });
     const pi = fakePi({ exec: eligibilityLead });
     registerExtension!(pi.pi as never);
     const context = fakeContext();
@@ -12894,14 +12903,7 @@ test("transcript projects persisted agent evidence without Herdr terminal reads"
   };
   nativeSessions.set(identity.piSessionId, session);
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   registerExtension!(pi.pi as never);
   try {
@@ -13165,14 +13167,7 @@ test("listing and transcript action retain distinct transcript-readiness callbac
   writeAgentState(mailbox, state);
   realFs.writeFileSync(identity.piSessionFile, "persisted session evidence\n");
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   const controller = createAgentController(pi.pi as never, {
     legacyTerminal: legacyAgentExecution(pi.pi as never),

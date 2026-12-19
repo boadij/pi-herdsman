@@ -154,10 +154,10 @@ test("missing Herdr integration rejects before launch preparation", async () => 
 });
 
 for (const scenario of ["failed", "conflicting", "conflicting-state", "missing-state"] as const) {
-  test(`startup ${scenario} rejects without dispatch and rolls back`, async () => {
+  test(`startup ${scenario} rejects without dispatch and rolls back`, async (t) => {
     setLeadEnvironment();
     const label = `startup-${scenario}`;
-    const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
     const timing = {
       startupExecMs: 0,
       afterStartupCalls: [] as {
@@ -305,10 +305,10 @@ for (const scenario of ["failed", "conflicting", "conflicting-state", "missing-s
 test(
   "structured Herdr startup timeout reaches the delegating owner with Pi diagnostics",
   { timeout: 40_000 },
-  async () => {
+  async (t) => {
     setLeadEnvironment();
     const label = "structured-startup-timeout";
-    const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
     const diagnostic = 'Error: Failed to load extension: Tool "exec" conflicts';
     let startAttempted = false;
     const pi = fakePi({
@@ -430,6 +430,7 @@ test(
     setLeadEnvironment();
     const label = "pane-not-ready-diagnostic";
     const startup = startupExecutor(
+      t,
       label,
       () => DEFAULT_PI_SESSION_ID,
       undefined,
@@ -554,6 +555,7 @@ test(
     setLeadEnvironment();
     const label = "pane-not-ready-process-failure";
     const startup = startupExecutor(
+      t,
       label,
       () => DEFAULT_PI_SESSION_ID,
       undefined,

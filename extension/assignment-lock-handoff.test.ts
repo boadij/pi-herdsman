@@ -2169,7 +2169,7 @@ test("ordinary Core shares a checkout, rechecks exact claims, and fences uncerta
 test("startup hands one held assignment-lock claim through task publication", async (t) => {
   support.setLeadEnvironment();
   const label = "deterministic-startup-lock";
-  const startup = support.startupExecutor(label, () => support.DEFAULT_PI_SESSION_ID);
+  const startup = support.startupExecutor(t, label, () => support.DEFAULT_PI_SESSION_ID);
   assignmentMailbox = startup.mailbox;
   let releaseChildLock: (() => void) | undefined;
   let agentGetCount = 0;
@@ -2994,7 +2994,7 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       storage.projectAssignmentAuthorityLockPath(),
       storage.projectAssignmentPath(runtime, common, "project") + ".lock",
     ];
-    let stopConsumer: ReturnType<typeof support.consumeMailboxRequest> | undefined;
+    let stopConsumer: ReturnType<typeof support.registerMailboxReceiver> | undefined;
     t.after(async () => {
       await stopConsumer?.();
     });
@@ -3045,7 +3045,7 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       if (agentLabel === "guarded") {
         assignmentClaims.delete(mailbox);
         assignmentMailbox = mailbox;
-        stopConsumer = support.consumeMailboxRequest(mailbox, (request) => {
+        stopConsumer = support.registerMailboxReceiver(t, mailbox, (request) => {
           realMailbox.writeAgentState(mailbox, {
             ...state,
             activeRequestId: request.requestId,

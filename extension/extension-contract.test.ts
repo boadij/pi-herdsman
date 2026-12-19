@@ -1067,11 +1067,11 @@ test("Herdr version parsing accepts preview suffixes but rejects trailing text",
     assert.equal(parseHerdrVersion(version), undefined, version);
 });
 
-test("Herdr preflight gates minimum client version and server compatibility", async () => {
+test("Herdr preflight gates minimum client version and server compatibility", async (t) => {
   const run = async (server: Record<string, unknown>, clientVersion = "0.9.1") => {
     setLeadEnvironment();
     const label = `preflight-${randomUUID().slice(0, 8)}`;
-    const startup = startupExecutor(label, () => DEFAULT_PI_SESSION_ID);
+    const startup = startupExecutor(t, label, () => DEFAULT_PI_SESSION_ID);
     const pi = fakePi({
       exec: startup.exec,
       status: {
@@ -6129,7 +6129,7 @@ test("delegating agents receive their allowed roster and initialize their model 
       },
     },
   ];
-  const controllerExec6136 = agentControllerExecutor(controllerState);
+  const controllerExec6136 = agentControllerExecutor(t, controllerState);
   t.after(() => controllerExec6136.stopMailboxConsumer());
   const pi = fakePi({
     entries,
@@ -6863,7 +6863,7 @@ test("delegating agents do not receive Manager supervisor projections", async (t
     piSessionId: sessionId,
     piSessionFile: "/tmp/registered-agent.jsonl",
   };
-  const baseExec = agentControllerExecutor(controllerState);
+  const baseExec = agentControllerExecutor(t, controllerState);
   t.after(() => baseExec.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args) => {
@@ -8532,7 +8532,7 @@ test("delegating managed agents refresh their status widget after controller cha
       },
     },
   ];
-  const lifecycle = delegatedLifecycleExecutor(parent);
+  const lifecycle = delegatedLifecycleExecutor(t, parent);
   t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
@@ -8655,7 +8655,7 @@ test("presentation event bursts coalesce to one controller snapshot refresh", as
     },
   ];
   let snapshotCalls = 0;
-  const lifecycle = delegatedLifecycleExecutor(parent);
+  const lifecycle = delegatedLifecycleExecutor(t, parent);
   t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
@@ -9058,7 +9058,7 @@ test("registered inspect agent exposes process and recent activity evidence", as
   const state = { ...managedState(label, undefined, identity), cwd: testTmpRoot };
   t.after(() => resetAgentMailbox(mailbox));
   writeAgentState(mailbox, state);
-  const baseExec = agentControllerExecutor(state);
+  const baseExec = agentControllerExecutor(t, state);
   t.after(() => baseExec.stopMailboxConsumer());
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -9211,14 +9211,7 @@ test("delivered owner asks retain the question in visible message details", asyn
   });
   writeAsk(mailbox, ask);
   const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      undefined,
-      identity.piSessionId,
-      identity,
-    ),
+    exec: leadExec(label, "working", identity.piSessionId, identity.piSessionId, identity),
   });
   const branch: unknown[] = [];
   try {
@@ -9240,7 +9233,7 @@ test("delivered owner asks retain the question in visible message details", asyn
   }
 });
 
-test("registered delegate rejects binary evidence without path-only delivery", async () => {
+test("registered delegate rejects binary evidence without path-only delivery", async (t) => {
   setLeadEnvironment();
   const previousSocket = process.env.HERDR_SOCKET_PATH;
   process.env.HERDR_SOCKET_PATH = join(testTmpRoot, `evidence-${randomUUID()}.sock`);
@@ -9252,6 +9245,7 @@ test("registered delegate rejects binary evidence without path-only delivery", a
   let prompted = "";
   let submittedRequest: RequestRecord | undefined;
   const startup = startupExecutor(
+    t,
     label,
     () => DEFAULT_PI_SESSION_ID,
     undefined,
