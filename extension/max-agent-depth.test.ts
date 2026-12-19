@@ -1,6 +1,6 @@
 import { legacyAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -35,14 +35,16 @@ import {
   agentMailboxPath,
   AGENT_ID,
   cascadeExecutor,
-  consumeMailboxRequest,
   delegatedLifecycleExecutor,
   fakeAgentContext,
   fakeContext,
   fakePi,
   managedState,
   readAgentState,
-  registerExtension,
+  registerExtensionForTest,
+  publicationCapture,
+  driveGenerationResponses,
+  createMailboxGeneration,
   resetAgentMailbox,
   resultEntryDetails,
   seedAncestors,
@@ -176,18 +178,21 @@ test("project settings cannot override maxAgentDepth", () => {
 
 // Launch simulation: a managed Agent at `depth` (or the root) starts a child,
 // and the child's environment is read back from the launch command.
-async function launch(options: {
-  depth?: number;
-  /** PI_HERDSMAN_DEPTH when it should differ from the durable chain. */
-  hint?: number;
-  max?: number;
-  root?: boolean;
-  parentLabel?: string;
-  /** Removes the ownership record of the Agent's direct owner. */
-  dropOwnerRecord?: boolean;
-  /** Runs while the launch is being prepared, before the Agent starts. */
-  duringPreparation?: () => void;
-}): Promise<{
+async function launch(
+  t: TestContext,
+  options: {
+    depth?: number;
+    /** PI_HERDSMAN_DEPTH when it should differ from the durable chain. */
+    hint?: number;
+    max?: number;
+    root?: boolean;
+    parentLabel?: string;
+    /** Removes the ownership record of the Agent's direct owner. */
+    dropOwnerRecord?: boolean;
+    /** Runs while the launch is being prepared, before the Agent starts. */
+    duringPreparation?: () => void;
+  },
+): Promise<{
   env: string[];
   ok: boolean;
   details: Record<string, any>;
@@ -217,9 +222,14 @@ async function launch(options: {
   const parentMailbox = agentMailboxPath(WORKSPACE, parentLabel);
   resetAgentMailbox(parentMailbox);
   writeAgentState(parentMailbox, parent);
-  const lifecycle = delegatedLifecycleExecutor(parent);
+  const lifecycle = delegatedLifecycleExecutor(t, parent);
+  const capture = publicationCapture({
+    generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+  });
   const pi = fakePi({ exec: lifecycle.exec });
-  registerExtension!(pi.pi as never);
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: capture.hook,
+  });
   if (options.duringPreparation) {
     const prepare = options.duringPreparation;
     pi.pi.events.on(MANAGED_AGENT_BOOTSTRAP_EVENT, (event: any) => {
@@ -245,15 +255,19 @@ async function launch(options: {
       ]);
   try {
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "depth-delegate",
-        { definition: "worker", task: "go deeper" },
-        undefined,
-        undefined,
-        context,
-      );
+    const result: any = await driveGenerationResponses(
+      () =>
+        pi.tools
+          .find((tool) => tool.name === "delegate_agent")!
+          .execute(
+            "depth-delegate",
+            { definition: "worker", task: "go deeper" },
+            undefined,
+            undefined,
+            context,
+          ),
+      capture,
+    );
     const child = result.details.agent
       ? readAgentState(agentMailboxPath(WORKSPACE, result.details.agent))
       : undefined;
@@ -265,7 +279,6 @@ async function launch(options: {
     };
   } finally {
     pi.events.get("session_shutdown")?.[0]();
-    await lifecycle.stopMailboxConsumers();
     resetAgentMailbox(parentMailbox);
     ancestors.cleanup();
   }
@@ -273,14 +286,14 @@ async function launch(options: {
 
 const has = (env: string[], line: string) => env.includes(line);
 
-test("launch records child depth and grants delegation only below the limit", async () => {
+test("launch records child depth and grants delegation only below the limit", async (t) => {
   for (const [options, depth, allowed] of [
     [{ root: true, max: 1 }, 1, []],
     [{ root: true }, 1, ["worker"]],
     [{ depth: 2, max: 4 }, 3, ["worker"]],
     [{ depth: 3, max: 4 }, 4, []],
   ] as const) {
-    const { env, ok, details } = await launch(options);
+    const { env, ok, details } = await launch(t, options);
     assert.equal(ok, true, JSON.stringify(details));
     assert.ok(env.includes(`PI_HERDSMAN_DEPTH=${depth}`), env.join("\n"));
     assert.deepEqual(
@@ -290,8 +303,8 @@ test("launch records child depth and grants delegation only below the limit", as
   }
 });
 
-test("an Agent deeper than a lowered limit is refused with the cause and the action", async () => {
-  const { ok, details } = await launch({ depth: 3, max: 2 });
+test("an Agent deeper than a lowered limit is refused with the cause and the action", async (t) => {
+  const { ok, details } = await launch(t, { depth: 3, max: 2 });
   assert.equal(ok, false);
   assert.match(
     JSON.stringify(details),
@@ -299,9 +312,9 @@ test("an Agent deeper than a lowered limit is refused with the cause and the act
   );
 });
 
-test("depth-3 launch names its own label as the child's owner display and owns the child", async () => {
+test("depth-3 launch names its own label as the child's owner display and owns the child", async (t) => {
   const parentLabel = `deep-parent-${randomUUID().slice(0, 8)}`;
-  const { env, ok, childOwner } = await launch({
+  const { env, ok, childOwner } = await launch(t, {
     depth: 3,
     max: 5,
     parentLabel,
@@ -353,10 +366,8 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
   writeAgentState(parentMailbox, parent);
   process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
   process.env.HERDR_PANE_ID = parent.paneId;
-  const lifecycle = delegatedLifecycleExecutor(parent);
-  t.after(() => lifecycle.stopMailboxConsumers());
+  const lifecycle = delegatedLifecycleExecutor(t, parent);
   let published: RequestRecord | undefined;
-  let stopConsumer: (() => void) | undefined;
   let childMailbox = "";
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -376,15 +387,7 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
           stderr: "",
           code: 0,
         };
-      const result = lifecycle.exec(command, args, options);
-      if (command === "herdr" && args[0] === "agent" && args[1] === "start")
-        stopConsumer = consumeMailboxRequest(
-          agentMailboxPath(WORKSPACE, lifecycle.paneEnvironment.PI_HERDSMAN_LABEL!),
-          (request) => {
-            published = request;
-          },
-        );
-      return result;
+      return lifecycle.exec(command, args, options);
     },
   });
   const sessionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
@@ -414,18 +417,30 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
     },
   ];
   const context = fakeAgentContext(entries);
-  registerExtension!(pi.pi as never);
+  const capture = publicationCapture({
+    generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+  });
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: (mailboxPath, request) => {
+      capture.hook(mailboxPath, request);
+      published = request;
+    },
+  });
   try {
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
-    const result = await pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "depth-evidence",
-        { definition: "worker", task: "deeper task" },
-        undefined,
-        undefined,
-        context,
-      );
+    const result: any = await driveGenerationResponses(
+      () =>
+        pi.tools
+          .find((tool) => tool.name === "delegate_agent")!
+          .execute(
+            "depth-evidence",
+            { definition: "worker", task: "deeper task" },
+            undefined,
+            undefined,
+            context,
+          ),
+      capture,
+    );
     assert.equal(result.details.ok, true, JSON.stringify(result.details));
     childMailbox = agentMailboxPath(WORKSPACE, result.details.agent as string);
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -438,7 +453,6 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
     assert.ok(lifecycle.environmentCommands.includes(`PI_HERDSMAN_OWNER_DISPLAY=worker:${label}`));
   } finally {
     pi.events.get("session_shutdown")?.[0]();
-    stopConsumer?.();
     resetAgentMailbox(parentMailbox);
     if (childMailbox) resetAgentMailbox(childMailbox);
     ancestors.cleanup();
@@ -641,9 +655,9 @@ test("durable depth counts recorded owners and rejects a cycle or a foreign work
   assert.throws(() => durableAgentDepth(loop, loop[0]!), /form a cycle/);
 });
 
-test("a PI_HERDSMAN_DEPTH hint that disagrees with the ownership chain is refused", async () => {
+test("a PI_HERDSMAN_DEPTH hint that disagrees with the ownership chain is refused", async (t) => {
   for (const hint of [1, 3]) {
-    const { ok, details, env } = await launch({ depth: 2, hint, max: 4 });
+    const { ok, details, env } = await launch(t, { depth: 2, hint, max: 4 });
     assert.equal(ok, false, `hint ${hint}`);
     assert.match(
       JSON.stringify(details),
@@ -654,12 +668,12 @@ test("a PI_HERDSMAN_DEPTH hint that disagrees with the ownership chain is refuse
     assert.deepEqual(env, [], "nothing was started");
   }
   // Negative control: the same chain with a matching hint launches.
-  assert.equal((await launch({ depth: 2, max: 4 })).ok, true);
+  assert.equal((await launch(t, { depth: 2, max: 4 })).ok, true);
 });
 
-test("a missing intermediate owner is refused even when the hint equals the truncated count", async () => {
+test("a missing intermediate owner is refused even when the hint equals the truncated count", async (t) => {
   // Chain: root -> (missing) -> parent. Counting only the parent gives 1.
-  const { ok, details, env } = await launch({
+  const { ok, details, env } = await launch(t, {
     depth: 2,
     hint: 1,
     max: 4,
@@ -673,9 +687,9 @@ test("a missing intermediate owner is refused even when the hint equals the trun
   assert.deepEqual(env, [], "nothing was started");
 });
 
-test("a limit that changes while a launch is prepared rejects the launch", async () => {
+test("a limit that changes while a launch is prepared rejects the launch", async (t) => {
   for (const changed of [3, 5]) {
-    const { ok, details, env } = await launch({
+    const { ok, details, env } = await launch(t, {
       depth: 1,
       max: 4,
       duringPreparation: () => writeMaxAgentDepth(changed),
@@ -690,7 +704,7 @@ test("a limit that changes while a launch is prepared rejects the launch", async
     assert.deepEqual(env, [], "nothing was started");
   }
   // Negative control: rewriting the same limit is not a change.
-  const same = await launch({
+  const same = await launch(t, {
     depth: 1,
     max: 4,
     duringPreparation: () => writeMaxAgentDepth(4),
@@ -705,7 +719,7 @@ test("an Agent at or beyond the limit is advertised no definitions", () => {
   assert.equal(visibleAgentCapabilities(definitions, managedScope(1), "all", 2).length, 1);
 });
 
-test("resume_agent applies the same depth policy as delegate_agent", async () => {
+test("resume_agent applies the same depth policy as delegate_agent", async (t) => {
   for (const [action, tool, args] of [
     ["delegate", "delegate_agent", { definition: "worker", task: "go" }],
     ["continue", "resume_agent", { session: randomUUID(), task: "go" }],
@@ -724,8 +738,14 @@ test("resume_agent applies the same depth policy as delegate_agent", async () =>
     const mailbox = agentMailboxPath(WORKSPACE, parentLabel);
     resetAgentMailbox(mailbox);
     writeAgentState(mailbox, parent);
-    const pi = fakePi({ exec: delegatedLifecycleExecutor(parent).exec });
-    registerExtension!(pi.pi as never);
+    const lifecycle = delegatedLifecycleExecutor(t, parent);
+    const capture = publicationCapture({
+      generationForMailbox: (mailbox) => lifecycle.generationForMailbox(mailbox),
+    });
+    const pi = fakePi({ exec: lifecycle.exec });
+    registerExtensionForTest!(pi.pi as never, {
+      afterRequestPublished: capture.hook,
+    });
     const context = fakeAgentContext([
       {
         type: "custom",
@@ -740,9 +760,13 @@ test("resume_agent applies the same depth policy as delegate_agent", async () =>
     try {
       for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
       const run = () =>
-        pi.tools
-          .find((candidate) => candidate.name === tool)!
-          .execute("depth-policy", args, undefined, undefined, context);
+        driveGenerationResponses(
+          () =>
+            pi.tools
+              .find((candidate) => candidate.name === tool)!
+              .execute("depth-policy", args, undefined, undefined, context),
+          capture,
+        );
       const refused = await run();
       assert.match(
         JSON.stringify(refused.details),
@@ -764,6 +788,7 @@ test("resume_agent applies the same depth policy as delegate_agent", async () =>
 
 // A running four-deep chain a1 -> a2 -> a3 -> a4, driven from a2's controller.
 async function fromMiddleAgent(
+  t: TestContext,
   options: {
     max: number;
     pendingAsk?: boolean;
@@ -836,8 +861,14 @@ async function fromMiddleAgent(
       completedAt: Date.now(),
     });
   const exec = agentControllerExecutor(a2, options.lostChild ? [a4] : [a3, a4]);
+  const generations = states.map((state) => createMailboxGeneration(state));
+  const capture = publicationCapture({
+    generationForMailbox: (mailbox) => generations.find((g) => g.mailbox === mailbox),
+  });
   const pi = fakePi({ exec });
-  registerExtension!(pi.pi as never);
+  registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: capture.hook,
+  });
   const context = fakeAgentContext([
     {
       type: "custom",
@@ -853,14 +884,28 @@ async function fromMiddleAgent(
     for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
     await scenario({
       states,
-      tool: (name, args) =>
-        pi.tools
-          .find((candidate) => candidate.name === name)!
-          .execute(`mid-${name}`, args, undefined, undefined, context),
+      tool: (name, args) => {
+        const execute = (signal?: AbortSignal) =>
+          pi.tools
+            .find((candidate) => candidate.name === name)!
+            .execute(`mid-${name}`, args, signal, undefined, context);
+        // Only a reply to the direct child a3 is an armed submission,
+        // bound to a3's exact mailbox+generation. Replies to a4 and
+        // all list/stop/inspect calls run unwrapped and write nothing.
+        const directGeneration = generations.find((g) => g.label === a3.agentLabel);
+        return name === "reply_agent" && args.agent === a3.agentLabel
+          ? driveGenerationResponses(execute, capture, undefined, {
+              expect: {
+                kind: "reply",
+                mailbox: agentMailboxPath(WORKSPACE, a3.agentLabel),
+                generation: directGeneration,
+              },
+            })
+          : execute();
+      },
     });
   } finally {
     pi.events.get("session_shutdown")?.[0]();
-    await exec.stopMailboxConsumer();
     for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
   }
 }
@@ -870,8 +915,8 @@ const listedTools = (listing: any, label: string): string[] =>
     (agent: any) => agent.agent === label,
   )?.available_tools ?? [];
 
-test("stop_agent availability accounts for the whole descendant cascade", async () => {
-  await fromMiddleAgent({ max: 4 }, async ({ tool }) => {
+test("stop_agent availability accounts for the whole descendant cascade", async (t) => {
+  await fromMiddleAgent(t, { max: 4 }, async ({ tool }) => {
     const listing = await tool("list_agents", {});
     assert.deepEqual(
       listing.details.agents.map((agent: any) => agent.agent),
@@ -881,7 +926,7 @@ test("stop_agent availability accounts for the whole descendant cascade", async 
     assert.ok(listedTools(listing, "a3").includes("stop_agent"));
   });
   // The grandchild holds an undelivered result, so closing a3 would fail.
-  await fromMiddleAgent({ max: 4, grandchildResult: true }, async ({ tool }) => {
+  await fromMiddleAgent(t, { max: 4, grandchildResult: true }, async ({ tool }) => {
     const listing = await tool("list_agents", {});
     assert.ok(listedTools(listing, "a3").includes("inspect_agent"));
     assert.equal(listedTools(listing, "a3").includes("stop_agent"), false);
@@ -890,8 +935,8 @@ test("stop_agent availability accounts for the whole descendant cascade", async 
   });
 });
 
-test("a multi-level await_owner reaches only the direct owner, who can reply", async () => {
-  await fromMiddleAgent({ max: 4, pendingAsk: true }, async ({ tool }) => {
+test("a multi-level await_owner reaches only the direct owner, who can reply", async (t) => {
+  await fromMiddleAgent(t, { max: 4, pendingAsk: true }, async ({ tool }) => {
     const listing = await tool("list_agents", {});
     assert.ok(listedTools(listing, "a3").includes("reply_agent"));
     const reply = await tool("reply_agent", {
@@ -908,9 +953,9 @@ test("a multi-level await_owner reaches only the direct owner, who can reply", a
   });
 });
 
-test("lowering the limit keeps existing Agents manageable but forbids more delegation", async () => {
+test("lowering the limit keeps existing Agents manageable but forbids more delegation", async (t) => {
   // a2 sits at depth 2 with a limit of 2, so its child a3 is deeper than allowed.
-  await fromMiddleAgent({ max: 2, pendingAsk: true }, async ({ tool }) => {
+  await fromMiddleAgent(t, { max: 2, pendingAsk: true }, async ({ tool }) => {
     const listing = await tool("list_agents", {});
     const available = listedTools(listing, "a3");
     for (const name of ["inspect_agent", "reply_agent", "stop_agent"])
@@ -933,8 +978,8 @@ test("lowering the limit keeps existing Agents manageable but forbids more deleg
   });
 });
 
-test("a lost deep Agent stays recoverable after the limit is lowered", async () => {
-  await fromMiddleAgent({ max: 2, lostChild: true }, async ({ tool }) => {
+test("a lost deep Agent stays recoverable after the limit is lowered", async (t) => {
+  await fromMiddleAgent(t, { max: 2, lostChild: true }, async ({ tool }) => {
     const listing = await tool("list_agents", {});
     const entry = listing.details.agents.find((a: any) => a.agent === "a3");
     assert.equal(entry.state, "lost", JSON.stringify(entry));

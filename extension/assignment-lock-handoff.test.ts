@@ -2169,7 +2169,7 @@ test("ordinary Core shares a checkout, rechecks exact claims, and fences uncerta
 test("startup hands one held assignment-lock claim through task publication", async (t) => {
   support.setLeadEnvironment();
   const label = "deterministic-startup-lock";
-  const startup = support.startupExecutor(label, () => support.DEFAULT_PI_SESSION_ID);
+  const startup = support.startupExecutor(t, label, () => support.DEFAULT_PI_SESSION_ID, {});
   assignmentMailbox = startup.mailbox;
   let releaseChildLock: (() => void) | undefined;
   let agentGetCount = 0;
@@ -2185,20 +2185,32 @@ test("startup hands one held assignment-lock claim through task publication", as
     },
   });
   const context = support.fakeContext();
-  support.registerExtension!(pi.pi as never);
+  const capture = support.publicationCapture();
+  support.registerExtensionForTest!(pi.pi as never, {
+    afterRequestPublished: capture.hook,
+  });
   const sessionStart = pi.events.get("session_start")?.[0];
   assert.ok(sessionStart, "session_start handler was not registered");
   await sessionStart(undefined, context);
   try {
-    const resultPromise = pi.tools
-      .find((tool) => tool.name === "delegate_agent")!
-      .execute(
-        "id",
-        { definition: "agent", label, task: "publish under retained lock" },
-        undefined,
-        undefined,
-        context,
-      );
+    const resultPromise: Promise<any> = support.driveResponses(
+      () =>
+        pi.tools
+          .find((tool) => tool.name === "delegate_agent")!
+          .execute(
+            "id",
+            { definition: "agent", label, task: "publish under retained lock" },
+            undefined,
+            undefined,
+            context,
+          ),
+      capture,
+      async (cap) => {
+        const generation = startup.generation();
+        assert.ok(generation);
+        await support.respondToPublished(cap, generation, support.acceptPublicationTransition);
+      },
+    );
 
     await t.waitFor(() => {
       assert.ok(releaseChildLock, "child did not hold its startup lock");
@@ -2218,7 +2230,6 @@ test("startup hands one held assignment-lock claim through task publication", as
   } finally {
     releaseChildLock?.();
     pi.events.get("session_shutdown")?.[0]();
-    startup.stopMailboxConsumer();
     support.resetAgentMailbox(startup.mailbox);
     assignmentClaims.delete(startup.mailbox);
     assignmentMailbox = undefined;
@@ -2785,7 +2796,10 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
   ctx.ui.notify = (message) => {
     notices.push(message);
   };
-  support.registerExtension!(lead.pi as never);
+  const capture = support.publicationCapture();
+  support.registerExtensionForTest!(lead.pi as never, {
+    afterRequestPublished: capture.hook,
+  });
   try {
     for (const start of lead.events.get("session_start") ?? [])
       await start({ reason: "startup" }, ctx);
@@ -2994,10 +3008,7 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       storage.projectAssignmentAuthorityLockPath(),
       storage.projectAssignmentPath(runtime, common, "project") + ".lock",
     ];
-    let stopConsumer: ReturnType<typeof support.consumeMailboxRequest> | undefined;
-    t.after(async () => {
-      await stopConsumer?.();
-    });
+    let guardedGeneration: ReturnType<typeof support.createMailboxGeneration> | undefined;
     let refusedMailbox = "";
     coordinatorLaunch = async (parent, session, runId, _ext, _args, env, _signal, authority) => {
       assert.deepEqual(parent, assignedObservation);
@@ -3045,13 +3056,7 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       if (agentLabel === "guarded") {
         assignmentClaims.delete(mailbox);
         assignmentMailbox = mailbox;
-        stopConsumer = support.consumeMailboxRequest(mailbox, (request) => {
-          realMailbox.writeAgentState(mailbox, {
-            ...state,
-            activeRequestId: request.requestId,
-            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
-          });
-        });
+        guardedGeneration = support.createMailboxGeneration(state);
       } else {
         refusedMailbox = mailbox;
         storage.removeProjectAssignment(runtime, common, "project");
@@ -3067,7 +3072,20 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
         undefined,
         ctx,
       );
-    const accepted = await run("guarded");
+    const accepted: any = await support.driveResponses(
+      () => run("guarded"),
+      capture,
+      async (cap) => {
+        assert.ok(guardedGeneration);
+        await support.respondToPublished(cap, guardedGeneration, (responseState, request) => {
+          realMailbox.writeAgentState(cap.mailbox, {
+            ...responseState,
+            activeRequestId: request.requestId,
+            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+          });
+        });
+      },
+    );
     assert.equal(accepted.details.ok, true, JSON.stringify(accepted.details));
     const refused = await run("changed");
     assert.match(
