@@ -78,7 +78,7 @@ function classify(paths) {
       continue;
     }
 
-    if (/^(?:extension|bin)\/.*\.test\.ts$/u.test(path)) {
+    if (path === "extension/support.ts" || /^(?:extension|bin)\/.*\.test\.ts$/u.test(path)) {
       tests = true;
       continue;
     }
@@ -488,6 +488,8 @@ if (process.argv[2] === "--self-test") {
     peer: false,
   });
 
+  assert.deepEqual(classify(["extension/support.ts"]), classify(["extension/core.test.ts"]));
+
   assert.deepEqual(classify(["extension/index.ts"]), {
     format: true,
     tests: true,
@@ -497,6 +499,15 @@ if (process.argv[2] === "--self-test") {
     bootstrap: false,
     peer: true,
   });
+
+  assert.deepEqual(
+    classify(["extension/support.ts", "extension/index.ts"]),
+    classify(["extension/index.ts"]),
+  );
+  assert.deepEqual(
+    classify(["extension/index.ts", "extension/support.ts"]),
+    classify(["extension/index.ts"]),
+  );
 
   assert.deepEqual(classify(["compose.yaml"]), {
     format: true,
