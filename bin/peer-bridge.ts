@@ -15,6 +15,7 @@ import {
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import packageMetadata from "../package.json" with { type: "json" };
 import { isRuntimeBuild, runtimeBuild, sameRuntimeBuild } from "../extension/compatibility.ts";
 import { nodeOnlyAgentDir, herdsmanDataRoot } from "../extension/storage.ts";
 import {
@@ -105,12 +106,11 @@ const bridgeDirectory = dirname(fileURLToPath(import.meta.url));
 const packageRoot = dirname(bridgeDirectory);
 const compatible = (peer: { build?: unknown }): boolean => {
   try {
-    const metadata = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
     const build = runtimeBuild(
-      metadata.version,
+      packageMetadata.version,
       basename(bridgeDirectory) === "bin"
         ? join(packageRoot, "extension", "index.ts")
-        : join(packageRoot, "dist", "index.js"),
+        : join(bridgeDirectory, "index.js"),
     );
     return (
       isRuntimeBuild(build) && isRuntimeBuild(peer.build) && sameRuntimeBuild(build, peer.build)
