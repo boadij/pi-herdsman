@@ -11773,25 +11773,31 @@ test("registered lead exposes only explicit live controls", async (_t) => {
     build: HERDSMAN_BUILD,
   });
   const steer: any = await driveResponses(
-    () =>
+    (signal) =>
       steerTool.execute(
         "id",
         { agent: label, message: "continue", files: [steerFile] },
-        undefined,
+        signal,
         undefined,
         context,
       ),
     steerCapture,
-    async (cap) => {
+    async (cap, signal) => {
       submittedSteer.request = cap.request;
-      await respondToPublished(cap, steerGeneration, (state, request) => {
-        writeAgentState(mailbox, {
-          ...state,
-          lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
-          updatedAt: Date.now(),
-        });
-      });
+      await respondToPublished(
+        cap,
+        steerGeneration,
+        (state, request) => {
+          writeAgentState(mailbox, {
+            ...state,
+            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+            updatedAt: Date.now(),
+          });
+        },
+        { signal, kind: "steer" },
+      );
     },
+    { expect: { kind: "steer", generation: steerGeneration, mailbox } },
   );
   assert.equal(steer.details.ok, true);
   assert.equal(steer.details.action, "steer");
@@ -12441,15 +12447,17 @@ test("lead steers a parent waiting for direct-child work without interrupting it
     cancelPublishedSteer = false;
 
     const waitingSteer: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "steer").execute(
           "steer",
           { agent: parent.agentLabel, message: "account for one more requirement" },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       steerCapture,
+      undefined,
+      { expect: { kind: "steer", generation: steerGeneration } },
     );
     assert.equal(waitingSteer.details.ok, true, JSON.stringify(waitingSteer.details));
     assert.equal(waitingSteer.details.action, "steer");
@@ -12462,18 +12470,20 @@ test("lead steers a parent waiting for direct-child work without interrupting it
     assert.deepEqual(readAgentState(childMailbox), childBefore);
 
     const interruptedWhileWaiting: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "interrupt").execute(
           "interrupt",
           {
             agent: parent.agentLabel,
             message: "Stop waiting and incorporate this requirement.",
           },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       steerCapture,
+      undefined,
+      { expect: { kind: "steer", generation: steerGeneration } },
     );
     assert.equal(interruptedWhileWaiting.details.ok, true);
     assert.equal(interruptedWhileWaiting.details.action, "interrupt");
@@ -12499,15 +12509,17 @@ test("lead steers a parent waiting for direct-child work without interrupting it
 
     parentStatus = "working";
     const steered: any = await driveGenerationResponses(
-      () =>
+      (signal) =>
         agentTool(pi, "steer").execute(
           "steer",
           { agent: parent.agentLabel, message: "continue" },
-          undefined,
+          signal,
           undefined,
           context,
         ),
       steerCapture,
+      undefined,
+      { expect: { kind: "steer", generation: steerGeneration } },
     );
     assert.equal(steered.details.ok, true, JSON.stringify(steered.details));
     assert.equal(readAgentState(parentMailbox)?.activeRequestId, REQUEST_ID);

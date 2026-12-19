@@ -23144,21 +23144,16 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
         let gate: Promise<unknown> | undefined;
         if (holdInitialHandoff) {
           holdInitialHandoff = false;
-          const current = readAgentState(mailbox);
-          assert.ok(current, "initial handoff requires mailbox state");
-          writeAgentState(mailbox, {
-            ...current,
-            activeRequestId: undefined,
-            updatedAt: Date.now(),
-          });
           releaseInitialHandoff = () => initialHandoff.resolve();
           gate = initialHandoff.promise;
         }
-        // Gate is awaited before lock acquisition; the commit below
+        // No write before the gate: the launch state already carries
+        // no active request. Gate is awaited before lock acquisition
+        // under one unified signal (drive + action abort); the commit
         // runs synchronously from the fresh validated state.
         await respondToPublished(cap, generation, acceptPublicationTransition, {
           gate,
-          signal,
+          signal: AbortSignal.any([signal, startingAbort!.signal]),
         });
       },
       { expect: { kind: "task" } },
@@ -23274,6 +23269,8 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     );
     assert.match(widget!.render(160).join("\n"), /lead/);
   } finally {
+    // Invalidate any held response synchronously before releasing gates.
+    startingAbort?.abort();
     initialHandoff.resolve();
     releaseInitialHandoff?.();
     resolveInitialStatus?.({ stdout: snapshot(true), stderr: "", code: 0 });
@@ -23282,7 +23279,6 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
       stderr: "",
       code: 0,
     });
-    startingAbort?.abort();
     await startingPromise?.catch(() => {});
     updateConfig("spawnPlacement", previousPlacement);
     try {

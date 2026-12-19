@@ -1690,6 +1690,10 @@ export function publicationCapture(
               `Unexpected publication ${request.requestId} (${request.kind}) to ${mailbox} during armed operation`,
             ),
           );
+          // Wake the owner immediately (outside the hook) so it can
+          // abort and join without waiting for settlement or timers.
+          // The drive loop observes armed.unexpected and never responds.
+          deliver(captured);
         }
       } else {
         deliver(captured);
@@ -1822,6 +1826,10 @@ export async function respondToPublished(
   try {
     if (generation.retired)
       throw new Error(`Generation for ${generation.label} retired before response`);
+    if (options.signal?.aborted)
+      throw new Error(`Response cancelled for ${generation.label}`, {
+        cause: options.signal.reason,
+      });
     const state = readAgentState(generation.mailbox);
     if (!state) throw new Error(`No mailbox state for generation ${generation.label}`);
     if (!sameManagedAgentIdentity(state, generation.state))
@@ -1856,7 +1864,18 @@ export function acceptPublicationTransition(
   state: ManagedAgentState,
   request: RequestRecord,
 ): void {
-  acceptMailboxRequest(agentMailboxPath(state.workspaceId, state.agentLabel), request);
+  writeAgentState(agentMailboxPath(state.workspaceId, state.agentLabel), {
+    ...state,
+    ...(request.kind === "task"
+      ? { activeRequestId: request.requestId, completedRequestId: undefined }
+      : {}),
+    lastAck: {
+      requestId: request.requestId,
+      accepted: true,
+      acknowledgedAt: Date.now(),
+    },
+    updatedAt: Date.now(),
+  });
 }
 
 export async function driveGenerationResponses(
@@ -1925,7 +1944,7 @@ export async function driveResponses(
         throw waitError;
       }
       if (captured) {
-        if (settled) break;
+        if (settled || armed.unexpected.length > 0) break;
         try {
           await respond(captured, controller.signal);
         } catch (cause) {
@@ -2742,23 +2761,6 @@ export function afterTestCleanup(t: TestContext, ...steps: (() => unknown)[]): v
   });
 }
 
-function acceptMailboxRequest(mailbox: string, request: RequestRecord): void {
-  const state = readAgentState(mailbox);
-  if (!state) return;
-  writeAgentState(mailbox, {
-    ...state,
-    ...(request.kind === "task"
-      ? { activeRequestId: request.requestId, completedRequestId: undefined }
-      : {}),
-    lastAck: {
-      requestId: request.requestId,
-      accepted: true,
-      acknowledgedAt: Date.now(),
-    },
-    updatedAt: Date.now(),
-  });
-}
-
 export function createStagedAssignmentFixture(
   t: TestContext,
   label: string,
@@ -2958,8 +2960,15 @@ export function createStagedAssignmentFixture(
         if (acknowledgePromise) shutdownWork.push(acknowledgePromise);
         if (operationPromise) shutdownWork.push(operationPromise);
         const settled = await Promise.allSettled(shutdownWork);
-        for (const result of settled)
-          if (result.status === "rejected") failures.push(result.reason);
+        for (const [index, result] of settled.entries()) {
+          if (result.status !== "rejected") continue;
+          // Intended disposal cancellation of the tracked operation is
+          // not a cleanup fault; real operation failures are preserved
+          // when the fixture signal was not aborted by its owner.
+          const isOperation = shutdownWork[index] === operationPromise;
+          if (isOperation && operationController.signal.aborted) continue;
+          failures.push(result.reason);
+        }
         try {
           resetAgentMailbox(startup.mailbox);
         } catch (error) {
@@ -3031,13 +3040,24 @@ export function createStagedAssignmentFixture(
         const generation = captured.generation;
         if (!generation) throw new Error("staged fixture publication has no bound generation");
         await respondToPublished(captured, generation, (state, request) => {
-          acceptMailboxRequest(startupMailbox, request);
-          const current = readAgentState(startupMailbox);
-          assert.ok(current, "staged request must retain mailbox state");
-          acceptedRequestIdWritten = current.activeRequestId;
+          const acceptedState = {
+            ...state,
+            ...(request.kind === "task"
+              ? { activeRequestId: request.requestId, completedRequestId: undefined }
+              : {}),
+            lastAck: {
+              requestId: request.requestId,
+              accepted: true,
+              acknowledgedAt: Date.now(),
+            },
+            updatedAt: Date.now(),
+          };
+          writeAgentState(startupMailbox, acceptedState);
+          acceptedRequestIdWritten = acceptedState.activeRequestId;
+          assert.ok(acceptedRequestIdWritten, "staged request must retain mailbox state");
           if (!completeOnAcceptance)
             writeAgentState(startupMailbox, {
-              ...current,
+              ...acceptedState,
               activeRequestId: undefined,
               completedRequestId: undefined,
               updatedAt: Date.now(),
@@ -3045,18 +3065,17 @@ export function createStagedAssignmentFixture(
           if (completeOnAcceptance) {
             writeResult(startupMailbox, {
               version: 5,
-              runId: current.runId,
+              runId: acceptedState.runId,
               requestId: mismatchResultIdentity ? randomUUID() : request.requestId,
-              ownerSessionId: current.ownerSessionId,
-              workspaceId: current.workspaceId,
-              agentLabel: current.agentLabel,
-              paneId: current.paneId,
+              ownerSessionId: acceptedState.ownerSessionId,
+              workspaceId: acceptedState.workspaceId,
+              agentLabel: acceptedState.agentLabel,
+              paneId: acceptedState.paneId,
               status: "completed",
               text: "completed during the initial result check",
               completedAt: Date.now(),
             });
           }
-          void state;
         });
       })();
       acknowledgePromise.catch(() => {});
@@ -3091,6 +3110,9 @@ export function createStagedAssignmentFixture(
       });
     },
     signal: operationController.signal,
+    abortOperation(): void {
+      operationController.abort();
+    },
     trackOperation(promise: Promise<unknown>): Promise<unknown> {
       operationPromise = promise;
       promise.catch(() => {});

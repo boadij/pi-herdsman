@@ -3961,6 +3961,77 @@ test("response lock wait is cancelled when the operation settles", async (t) => 
   assert.equal(readAgentState(mailbox)?.lastAck, undefined);
 });
 
+test("response aborted during lock wait writes nothing and holds no claim", async (t) => {
+  setLeadEnvironment();
+  const label = "lock-abort-agent";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  resetAgentMailbox(mailbox);
+  const stateA = { ...managedState(label), paneId: "startup-pane" };
+  writeAgentState(mailbox, stateA);
+  const generation = createMailboxGeneration(stateA);
+  const releaseLock = claimProcessLock(assignmentLockPathForTest(mailbox));
+  t.after(() => releaseLock());
+  const task = writeMetadataTask(mailbox, "contended abort task", randomUUID());
+  const controller = new AbortController();
+  const responding = respondToPublished(
+    { mailbox, request: task },
+    generation,
+    acceptPublicationTransition,
+    { signal: controller.signal },
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  controller.abort();
+  releaseLock();
+  await assert.rejects(responding, /Timed out|aborted|cancelled/i);
+  assert.equal(readAgentState(mailbox)?.lastAck, undefined);
+  const reclaim = claimProcessLock(assignmentLockPathForTest(mailbox));
+  reclaim();
+});
+
+test("unexpected publication wakes the drive owner without responding", async (_t) => {
+  setLeadEnvironment();
+  const label = "unexpected-wake-agent";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  resetAgentMailbox(mailbox);
+  const stateA = { ...managedState(label), paneId: "startup-pane" };
+  writeAgentState(mailbox, stateA);
+  const generation = createMailboxGeneration(stateA);
+  const capture = publicationCapture({ generationForMailbox: () => generation });
+  const wrong = writeMetadataTask(mailbox, "wrong kind task", randomUUID());
+  let producerAborted = false;
+  await assert.rejects(
+    driveResponses(
+      async (signal) => {
+        capture.hook(mailbox, wrong);
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else
+            signal.addEventListener(
+              "abort",
+              () => {
+                producerAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+        });
+        return "done";
+      },
+      capture,
+      async (cap, signal) => {
+        await respondToPublished(cap, generation, acceptPublicationTransition, {
+          signal,
+          kind: "reply",
+        });
+      },
+      { expect: { kind: "reply", generation, mailbox } },
+    ),
+    /Unexpected publication/,
+  );
+  assert.equal(producerAborted, true);
+  assert.equal(readAgentState(mailbox)?.lastAck, undefined);
+});
+
 test("ignored staged acknowledgement failure surfaces at shutdown without unhandled rejection", async (t) => {
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => {
@@ -4007,11 +4078,10 @@ test("staged fixture automatic teardown settles gated scenarios without manual s
       const fixture = createStagedAssignmentFixture(st, label);
       await observeLifecycleStage("initial status request", fixture.initialStatusReached);
       await fixture.sessionStart;
-      const abort = new AbortController();
       const starting = registeredAgentTool(fixture.pi, "delegate").execute(
         "id",
         { definition: "agent", label, task: "interrupted staged task" },
-        abort.signal,
+        fixture.signal,
         undefined,
         fixture.context,
       );
@@ -4027,7 +4097,7 @@ test("staged fixture automatic teardown settles gated scenarios without manual s
         fixture.releasePreSubmitValidation();
         await observeLifecycleStage("request handoff", fixture.requestReached);
       }
-      abort.abort();
+      fixture.abortOperation();
     });
     await startingSettled?.catch(() => {});
     const mailbox = agentMailboxPath(WORKSPACE, label);
@@ -4085,11 +4155,10 @@ test("staged fixture shutdown releases gates before draining gated work", async 
   const fixture = createStagedAssignmentFixture(t, "agent");
   await observeLifecycleStage("initial status request", fixture.initialStatusReached);
   await fixture.sessionStart;
-  const abort = new AbortController();
   const starting = registeredAgentTool(fixture.pi, "delegate").execute(
     "id",
     { definition: "agent", task: "gate the handoff" },
-    abort.signal,
+    fixture.signal,
     undefined,
     fixture.context,
   );
@@ -4104,13 +4173,11 @@ test("staged fixture shutdown releases gates before draining gated work", async 
   await observeLifecycleStage("request handoff", fixture.requestReached);
   await fixture.shutdown();
   assert.equal(readAgentState(fixture.mailbox), undefined);
-  abort.abort();
   await starting.catch(() => {});
 });
 
 test("staged fresh assignment bridges pending start through working", async (t) => {
   const fixture = createStagedAssignmentFixture(t, "agent");
-  const abort = new AbortController();
   let starting: ReturnType<ReturnType<typeof registeredAgentTool>["execute"]> | undefined;
   const list = () =>
     registeredAgentTool(fixture.pi, "list").execute(
@@ -4129,7 +4196,7 @@ test("staged fresh assignment bridges pending start through working", async (t) 
         definition: "agent",
         task: "bridge the staged lifecycle",
       },
-      abort.signal,
+      fixture.signal,
       undefined,
       fixture.context,
     );
@@ -4273,11 +4340,10 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     assert.ok(beforeRuntimeRow);
     assert.doesNotMatch(beforeRuntimeRow, /unknown/);
   } finally {
-    abort.abort();
+    fixture.abortOperation();
     fixture.releaseInitialStatus();
     fixture.releaseStart();
     fixture.releasePreSubmitValidation();
-    fixture.releaseAcknowledgement();
     await Promise.allSettled([fixture.sessionStart, ...(starting ? [starting] : [])]);
     await fixture.shutdown();
   }
@@ -11375,29 +11441,16 @@ test("recovery cleanup keeps an idle restored herd open when failure reporting i
 test("Lead delegation holds the shared lifecycle lock through gated startup", async (t) => {
   const fixture = createStagedAssignmentFixture(t, "agent");
   seedLeadRole(fixture.context);
-  const abort = new AbortController();
   let starting: Promise<any> | undefined;
-  afterTestCleanup(
-    t,
-    () => abort.abort(),
-    fixture.releaseInitialStatus,
-    fixture.releaseStart,
-    fixture.releasePreSubmitValidation,
-    fixture.releaseAcknowledgement,
-    async () => {
-      await fixture.sessionStart.catch(() => {});
-      await starting?.catch(() => {});
-    },
-    () => fixture.pi.events.get("session_shutdown")?.[0](undefined, fixture.context),
-    () => resetAgentMailbox(fixture.mailbox),
-  );
+  // The fixture's single ordered finalizer owns cancellation, gate
+  // release, shutdown, join, and reset for this scenario.
   await fixture.sessionStart;
   fixture.context.ui.notify = () => {};
   await observeLifecycleStage("initial status request", fixture.initialStatusReached);
   starting = registeredAgentTool(fixture.pi, "delegate").execute(
     "id",
     { definition: "agent", task: "hold stop while startup is unresolved" },
-    abort.signal,
+    fixture.signal,
     undefined,
     fixture.context,
   );
@@ -14146,7 +14199,9 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
   let childContext: ReturnType<typeof fakeAgentContext> | undefined;
   let firstDelivery: Promise<void> | undefined;
   let firstDeliveryError: unknown;
+  let firstInputPromise: Promise<unknown> | undefined;
   const firstDeliveryController = new AbortController();
+  const producerSettled = testGate<void>();
   const baseExec = lifecycle.exec;
   const parentPi = fakePi({
     entries: parentEntries,
@@ -14224,7 +14279,19 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
             // is restored in finally; failures join the scenario.
             firstDelivery = (async () => {
               for (;;) {
-                const captured = await capture.next(firstDeliveryController.signal);
+                const waitController = new AbortController();
+                let captured: Awaited<ReturnType<typeof capture.next>> | undefined;
+                try {
+                  captured = await Promise.race([
+                    capture.next(
+                      AbortSignal.any([firstDeliveryController.signal, waitController.signal]),
+                    ),
+                    producerSettled.promise.then(() => undefined),
+                  ]);
+                } finally {
+                  waitController.abort();
+                }
+                if (!captured) return;
                 if (captured.mailbox !== childMailbox) continue;
                 accepted = captured.request;
                 const currentEnvironment = { ...process.env };
@@ -14238,10 +14305,15 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
                     { text: controlMarker(captured.request.requestId) },
                     childContext!,
                   ) as unknown;
-                  if (inputResult && typeof (inputResult as { then?: unknown }).then === "function")
-                    (inputResult as Promise<unknown>).catch((error) => {
+                  if (
+                    inputResult &&
+                    typeof (inputResult as { then?: unknown }).then === "function"
+                  ) {
+                    firstInputPromise = inputResult as Promise<unknown>;
+                    firstInputPromise.catch((error) => {
                       firstDeliveryError ??= error;
                     });
+                  }
                 } finally {
                   for (const key of Object.keys(process.env))
                     if (!(key in currentEnvironment)) delete process.env[key];
@@ -14292,6 +14364,7 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
   parentContext.sessionManager.getBranch = () => parentEntries;
   let childPi: ReturnType<typeof fakePi> | undefined;
   const failures: unknown[] = [];
+  let primaryError: unknown;
   try {
     await parentPi.events.get("session_start")![0](undefined, parentContext);
     const delegate = parentPi.tools.find((tool) => tool.name === "delegate_agent");
@@ -14314,19 +14387,21 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
       });
     assert.ok(delegate);
     assert.ok(continuation);
-    const delegated = await delegate.execute(
-      "managed-parent-delegation",
-      {
-        definition: "agent",
-        label: childLabel,
-        task: "review plan",
-        files: [local.path],
-        retain: true,
-      },
-      undefined,
-      undefined,
-      parentContext,
-    );
+    const delegated = await delegate
+      .execute(
+        "managed-parent-delegation",
+        {
+          definition: "agent",
+          label: childLabel,
+          task: "review plan",
+          files: [local.path],
+          retain: true,
+        },
+        undefined,
+        undefined,
+        parentContext,
+      )
+      .finally(() => producerSettled.resolve());
     await firstDelivery;
     if (firstDeliveryError !== undefined) throw firstDeliveryError;
     assert.equal(delegated.details.ok, true, JSON.stringify(delegated.details));
@@ -14431,6 +14506,7 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
       activeChildContext,
     );
     await childPi.events.get("agent_settled")![0]({ aborted: false }, activeChildContext);
+    if (firstInputPromise) await firstInputPromise;
     for (
       let attempt = 0;
       attempt < 50 && !readResult(childMailbox, firstRequest.requestId);
@@ -14660,6 +14736,8 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
       readRequiredEvidenceSnapshot(firstRequest.evidenceAssignmentId, retainedNote),
       "retain this local note",
     );
+  } catch (error) {
+    primaryError = error;
   } finally {
     firstDeliveryController.abort();
 
@@ -14683,22 +14761,32 @@ async function exerciseManagedParentResume(t: TestContext, depth: number) {
       });
     await attempt(async () => childPi?.events.get("session_shutdown")?.[0]?.());
     await attempt(async () => parentPi.events.get("session_shutdown")?.[0]?.());
+    await attempt(async () => resetAgentMailbox(parentMailbox));
+    await attempt(async () => resetAgentMailbox(agentMailboxPath(WORKSPACE, childLabel)));
     await attempt(async () => {
-      resetAgentMailbox(parentMailbox);
-      resetAgentMailbox(agentMailboxPath(WORKSPACE, childLabel));
       nativeSessions.delete(CHILD_SESSION_ID);
       nativeSessions.delete("11111111-1111-4111-111111111111");
-      realFs.rmSync(inherited.path, { force: true });
-      realFs.rmSync(local.path, { force: true });
-      realFs.rmSync(parentSessionPath, { force: true });
-      realFs.rmSync(childSessionPath, { force: true });
-      removeProjectAssignment(authorityRuntime, "repo-key", authorityBranch);
+    });
+    await attempt(async () => realFs.rmSync(inherited.path, { force: true }));
+    await attempt(async () => realFs.rmSync(local.path, { force: true }));
+    await attempt(async () => realFs.rmSync(parentSessionPath, { force: true }));
+    await attempt(async () => realFs.rmSync(childSessionPath, { force: true }));
+    await attempt(async () =>
+      removeProjectAssignment(authorityRuntime, "repo-key", authorityBranch),
+    );
+    await attempt(async () => {
       delete process.env.HERDR_SOCKET_PATH;
       delete process.env.PI_HERDSMAN_DEPTH;
-      ancestors.cleanup();
-      if (depth > 1) realFs.rmSync(herdsmanConfigPath(), { force: true });
     });
+    await attempt(async () => ancestors.cleanup());
+    if (depth > 1) await attempt(async () => realFs.rmSync(herdsmanConfigPath(), { force: true }));
   }
+  if (primaryError !== undefined && failures.length > 0)
+    throw new AggregateError(
+      [primaryError, ...failures],
+      "Managed parent resume failed with cleanup failures",
+    );
+  if (primaryError !== undefined) throw primaryError;
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1)
     throw new AggregateError(failures, "Managed parent resume cleanup failed");

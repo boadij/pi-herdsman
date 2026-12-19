@@ -885,15 +885,21 @@ async function fromMiddleAgent(
     await scenario({
       states,
       tool: (name, args) => {
-        const execute = () =>
+        const execute = (signal?: AbortSignal) =>
           pi.tools
             .find((candidate) => candidate.name === name)!
-            .execute(`mid-${name}`, args, undefined, undefined, context);
-        // Only reply_agent is a mailbox submission; list/stop/inspect
-        // are observed directly and never armed or answered.
-        return name === "reply_agent"
+            .execute(`mid-${name}`, args, signal, undefined, context);
+        // Only a reply to the direct child a3 is an armed submission,
+        // bound to a3's exact mailbox+generation. Replies to a4 and
+        // all list/stop/inspect calls run unwrapped and write nothing.
+        const directGeneration = generations.find((g) => g.label === a3.agentLabel);
+        return name === "reply_agent" && args.agent === a3.agentLabel
           ? driveGenerationResponses(execute, capture, undefined, {
-              expect: { kind: "reply" },
+              expect: {
+                kind: "reply",
+                mailbox: agentMailboxPath(WORKSPACE, a3.agentLabel),
+                generation: directGeneration,
+              },
             })
           : execute();
       },
