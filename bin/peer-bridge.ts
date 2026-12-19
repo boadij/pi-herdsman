@@ -15,7 +15,7 @@ import {
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import packageMetadata from "../package.json" with { type: "json" };
+declare const HERDSMAN_VERSION_DEFINE: string | undefined;
 import { isRuntimeBuild, runtimeBuild, sameRuntimeBuild } from "../extension/compatibility.ts";
 import { nodeOnlyAgentDir, herdsmanDataRoot } from "../extension/storage.ts";
 import {
@@ -104,10 +104,14 @@ if (action === "probe") requirePeerFederation();
 const runtime = peerRuntime();
 const bridgeDirectory = dirname(fileURLToPath(import.meta.url));
 const packageRoot = dirname(bridgeDirectory);
+const HERDSMAN_VERSION =
+  typeof HERDSMAN_VERSION_DEFINE !== "undefined"
+    ? HERDSMAN_VERSION_DEFINE
+    : JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
 const compatible = (peer: { build?: unknown }): boolean => {
   try {
     const build = runtimeBuild(
-      packageMetadata.version,
+      HERDSMAN_VERSION,
       basename(bridgeDirectory) === "bin"
         ? join(packageRoot, "extension", "index.ts")
         : join(bridgeDirectory, "index.js"),

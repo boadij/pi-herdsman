@@ -2,14 +2,24 @@ import { build } from "esbuild";
 import { nodeTarget } from "./node-target.mjs";
 import { spawn } from "node:child_process";
 import lockfile from "proper-lockfile";
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import {
+  cpSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const sourceRoot = fileURLToPath(new URL("../", import.meta.url));
 
 export async function buildDistribution(root, dist) {
+  const { version } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
   await build({
+    define: { HERDSMAN_VERSION_DEFINE: JSON.stringify(version) },
     absWorkingDir: root,
     entryPoints: {
       index: "extension/index.ts",
