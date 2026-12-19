@@ -22730,6 +22730,8 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
   let resolveInitialStatus: ((value: ExecResult) => void) | undefined;
   let resolveIntegration: ((value: ExecResult) => void) | undefined;
   let releaseInitialHandoff: (() => void) | undefined;
+  let startingAbort: AbortController | undefined;
+  let startingPromise: ReturnType<typeof agentTool>["execute"] | undefined;
   const initialHandoff = testGate<void>();
   let holdInitialHandoff = true;
   let integrationGetCount = 0;
@@ -23026,7 +23028,13 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
           };
         if (command === "herdr" && args[0] === "agent" && args[1] === "start") {
           live = true;
-          startup.restartMailboxConsumer();
+          startup.restartMailboxConsumer({
+            runId: startedRunId,
+            ownerSessionId: startedOwnerSessionId,
+            workspaceId: WORKSPACE,
+            agentLabel: label,
+            paneId: "startup-pane",
+          });
           writeAgentState(mailbox, {
             version: 5,
             build: HERDSMAN_BUILD,
@@ -23089,6 +23097,7 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     };
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, context);
+    startingAbort = new AbortController();
     const starting = agentTool(pi, "delegate").execute(
       "id",
       {
@@ -23096,10 +23105,11 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
         label,
         task: "fresh task",
       },
-      undefined,
+      startingAbort.signal,
       undefined,
       context,
     );
+    startingPromise = starting;
     await waitForPhase("initial-status-request", () =>
       assert.ok(resolveInitialStatus, "assignment did not request initial status"),
     );
@@ -23193,6 +23203,14 @@ test("fresh assignment refreshes the widget after validation", async (t) => {
     assert.match(widget!.render(160).join("\n"), /lead/);
   } finally {
     releaseInitialHandoff?.();
+    resolveInitialStatus?.({ stdout: snapshot(true), stderr: "", code: 0 });
+    resolveIntegration?.({
+      stdout: JSON.stringify({ id: AGENT_ID, result: { agent: herdrAgent } }),
+      stderr: "",
+      code: 0,
+    });
+    startingAbort?.abort();
+    await startingPromise?.catch(() => {});
     updateConfig("spawnPlacement", previousPlacement);
     await pi?.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(mailbox);

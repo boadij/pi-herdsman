@@ -1583,12 +1583,14 @@ export function startLeadResponder(
   t: TestContext,
   label: string,
   onRequest?: (mailbox: string, marker: string) => void,
+  options: { mode?: ReceiverMode } = {},
 ): () => Promise<void> | undefined {
   const mailbox = agentMailboxPath(WORKSPACE, label);
-  // A marker callback is an explicit observation/interception of the
-  // modeled agent (non-accepting at the receiver level; the callback owns
-  // any acknowledgement write). Without one, this responder accepts on
-  // behalf of the bound generation only.
+  // Default accepting responders accept only for the bound generation.
+  // Marker callbacks that write acknowledgements run in writer mode
+  // (generation-bound, state-aware ack checks); pass mode "observe" only
+  // for explicitly non-writing observation callbacks.
+  const existing = safeReadAgentState(mailbox);
   const stop = consumeMailboxRequest(
     mailbox,
     (request, guard) => {
@@ -1597,7 +1599,10 @@ export function startLeadResponder(
       else if (guard()) acceptMailboxRequest(mailbox, request);
     },
     undefined,
-    onRequest ? { observe: true } : {},
+    {
+      mode: onRequest ? (options.mode ?? "writer") : "accepting",
+      expected: existing ? receiverIdentity(existing) : undefined,
+    },
   );
   t.after(() => stop());
   return stop;
@@ -2539,35 +2544,66 @@ function sameReceiverIdentity(a: ReceiverIdentity, b: ReceiverIdentity): boolean
   );
 }
 
+type ReceiverMode = "accepting" | "writer" | "observe";
+
+function matchesExpected(expected: Partial<ReceiverIdentity>, actual: ReceiverIdentity): boolean {
+  return (
+    (expected.runId === undefined || expected.runId === actual.runId) &&
+    (expected.ownerSessionId === undefined || expected.ownerSessionId === actual.ownerSessionId) &&
+    (expected.workspaceId === undefined || expected.workspaceId === actual.workspaceId) &&
+    (expected.agentLabel === undefined || expected.agentLabel === actual.agentLabel) &&
+    (expected.paneId === undefined || expected.paneId === actual.paneId)
+  );
+}
+
 function consumeMailboxRequest(
   mailbox: string,
   onRequest: (request: RequestRecord, guard: MailboxRequestGuard) => void | Promise<void>,
   onStop?: () => void,
-  options: { expected?: ReceiverIdentity; observe?: boolean } = {},
+  options: { expected?: Partial<ReceiverIdentity>; mode?: ReceiverMode } = {},
 ): () => Promise<void> | undefined {
+  const mode: ReceiverMode = options.mode ?? "accepting";
   let seen: string | undefined;
   let stopped = false;
   let mailboxInitialized = false;
   let processing: Promise<void> | undefined;
   let failure: unknown;
   let drain: Promise<void> | undefined;
-  // Accepting receivers bind to one intended generation: the expected
-  // identity when known at acquisition, otherwise the first valid state
-  // sighting. A different generation on the same mailbox is never accepted
-  // or rebound to. Observe-mode receivers are separate and non-accepting:
-  // they only surface requests (including deliberate identity mismatches)
-  // to the owning scenario callback.
-  let bound: ReceiverIdentity | undefined = options.expected;
+  // Accepting and writer receivers bind to one intended generation: the
+  // expected identity (complete at launch, partial at acquisition) when
+  // known, completed by the first matching state sighting. A different
+  // generation on the same mailbox is never consumed or rebound to.
+  // Observe receivers are separate and non-writing: they surface requests
+  // (including deliberate mismatches) to the owning scenario callback.
+  let bound: ReceiverIdentity | undefined =
+    options.expected &&
+    options.expected.runId !== undefined &&
+    options.expected.ownerSessionId !== undefined &&
+    options.expected.workspaceId !== undefined &&
+    options.expected.agentLabel !== undefined &&
+    options.expected.paneId !== undefined
+      ? (options.expected as ReceiverIdentity)
+      : undefined;
   const guardFor =
     (requestId: string): MailboxRequestGuard =>
     () =>
       !stopped &&
       (() => {
         try {
-          if (options.observe) return readUnacknowledgedRequest(mailbox)?.requestId === requestId;
+          if (mode === "observe")
+            return readUnacknowledgedRequest(mailbox)?.requestId === requestId;
           const current = readAgentState(mailbox);
           if (!current || !bound || !sameReceiverIdentity(bound, receiverIdentity(current)))
             return false;
+          if (mode === "writer") {
+            const pending = readUnacknowledgedRequest(mailbox);
+            if (pending?.requestId !== requestId) return false;
+            return !(
+              current.lastAck?.requestId === requestId ||
+              (pending.kind === "steer" && current.steeringAck?.requestId === requestId) ||
+              current.pendingInterrupt?.requestId === requestId
+            );
+          }
           return readUnacknowledgedRequest(mailbox, current)?.requestId === requestId;
         } catch {
           return false;
@@ -2587,31 +2623,32 @@ function consumeMailboxRequest(
       return;
     }
     if (!state) return;
-    if (!options.observe) {
-      bound ??= receiverIdentity(state);
-      // Foreign generation on this mailbox: inert, never consume or rebind.
+    if (mode !== "observe") {
+      if (!bound) {
+        if (options.expected && !matchesExpected(options.expected, receiverIdentity(state))) return;
+        bound = receiverIdentity(state);
+      }
       if (!sameReceiverIdentity(bound, receiverIdentity(state))) return;
     }
     let request: RequestRecord | undefined;
     try {
-      request = options.observe
-        ? readUnacknowledgedRequest(mailbox)
-        : readUnacknowledgedRequest(mailbox, state);
+      request =
+        mode === "accepting"
+          ? readUnacknowledgedRequest(mailbox, state)
+          : readUnacknowledgedRequest(mailbox);
     } catch {
       // Intentionally modeled malformed input stays pending, like a live child.
       return;
     }
     if (!request || request.requestId === seen) return;
     const guard = guardFor(request.requestId);
+    if (mode === "writer" && !guard()) return;
     processing = Promise.resolve()
       .then(() => (guard() ? onRequest(request, guard) : undefined))
       .then(() => {
         if (guard()) seen = request.requestId;
       })
       .catch((error: unknown) => {
-        // Surface the original callback failure to the owner on disposal:
-        // stop scheduling, retain the error until stop() is awaited, and
-        // never retry the failed callback.
         if (failure === undefined) failure = error;
         stopped = true;
         clearInterval(timer);
@@ -2630,9 +2667,6 @@ function consumeMailboxRequest(
   const stop = (): Promise<void> | undefined => {
     if (!stopped) {
       stopped = true;
-      // Single choke point: every stop route (owner handle, absent-mailbox
-      // autostop) funnels through here, so onStop fires synchronously
-      // before any gated callback can resume.
       onStop?.();
       clearInterval(timer);
     }
@@ -2641,8 +2675,6 @@ function consumeMailboxRequest(
         await processing;
         if (failure !== undefined) throw failure;
       })();
-      // Awaiters still observe the failure; this branch only prevents an
-      // unhandled rejection when an owner stops without awaiting.
       drain.catch(() => {});
     }
     return drain;
@@ -2654,10 +2686,23 @@ export function registerMailboxReceiver(
   t: TestContext,
   mailbox: string,
   onRequest: (request: RequestRecord) => void | Promise<void>,
+  options: { mode?: ReceiverMode; expected?: Partial<ReceiverIdentity> } = {},
 ): () => Promise<void> | undefined {
-  const stop = consumeMailboxRequest(mailbox, onRequest);
+  const existing = options.expected ? undefined : safeReadAgentState(mailbox);
+  const stop = consumeMailboxRequest(mailbox, onRequest, undefined, {
+    mode: options.mode ?? "accepting",
+    expected: options.expected ?? (existing ? receiverIdentity(existing) : undefined),
+  });
   t.after(() => stop());
   return stop;
+}
+
+function safeReadAgentState(mailbox: string): ManagedAgentState | undefined {
+  try {
+    return readAgentState(mailbox);
+  } catch {
+    return undefined;
+  }
 }
 
 function acceptMailboxRequest(mailbox: string, request: RequestRecord): void {
@@ -2753,7 +2798,12 @@ export function createStagedAssignmentFixture(
         });
       }
     },
+    undefined,
+    undefined,
+    undefined,
+    true,
   );
+  let fixtureClosed = false;
 
   const pi = fakePi({
     persistMessages: true,
@@ -2828,6 +2878,9 @@ export function createStagedAssignmentFixture(
           startReached.resolve();
           await start.promise;
         }
+        // Teardown started while this launch was gated: inhibit the late
+        // launch instead of starting the agent after the drain snapshot.
+        if (fixtureClosed) return { stdout: "{}", stderr: "", code: 0 };
         const result = await startup.exec(command, args, options);
         const state = readAgentState(startup.mailbox);
         assert.ok(state, "staged startup must create mailbox state");
@@ -2841,6 +2894,9 @@ export function createStagedAssignmentFixture(
       if (command === "herdr" && isPaneClose(args)) {
         paneClosed = true;
         started = false;
+        // Modeled close retires the startup receiver even though the inner
+        // fixture forwards with closePaneOnClose disabled.
+        void startup.stopMailboxConsumer();
       }
       if (command === "herdr" && isPaneList(args) && paneClosed)
         return {
@@ -2873,6 +2929,7 @@ export function createStagedAssignmentFixture(
   let shutdownPromise: Promise<void> | undefined;
   const shutdownFixture = (): Promise<void> => {
     if (!shutdownPromise) {
+      fixtureClosed = true;
       shutdownPromise = (async (): Promise<void> => {
         // One ordered finalizer: release every gate BEFORE any await so a
         // gated callback can never deadlock teardown, then settle drains,
@@ -3035,6 +3092,7 @@ export function startupExecutor(
   sessionFile = "/tmp/registered-agent.jsonl",
   sessionObservationId?: string,
   testPaneId = "startup-pane",
+  ownerManagedTeardown = false,
 ): {
   exec: (
     command: string,
@@ -3044,7 +3102,7 @@ export function startupExecutor(
   mailbox: string;
   getCount: () => number;
   stopMailboxConsumer: () => Promise<void> | undefined;
-  restartMailboxConsumer: () => void;
+  restartMailboxConsumer: (expected?: Partial<ReceiverIdentity>) => void;
 } {
   const mailbox = agentMailboxPath(WORKSPACE, label);
   let getCount = 0;
@@ -3068,7 +3126,7 @@ export function startupExecutor(
   const consumerStops: Array<() => Promise<void> | undefined> = [];
   let aggregateDrain: Promise<void> | undefined;
   let aggregateFailureSurfaced = false;
-  const startMailboxConsumer = () => {
+  const startMailboxConsumer = (expected?: Partial<ReceiverIdentity>) => {
     let consumerStopped = false;
     const stop = consumeMailboxRequest(
       mailbox,
@@ -3086,16 +3144,27 @@ export function startupExecutor(
       () => {
         consumerStopped = true;
       },
+      { expected },
     );
     consumerStops.push(stop);
     aggregateDrain = undefined;
+    aggregateFailureSurfaced = false;
     return stop;
   };
-  let stopMailboxConsumer = startMailboxConsumer();
-  const restartMailboxConsumer = (): void => {
+  let stopMailboxConsumer = startMailboxConsumer({
+    workspaceId: WORKSPACE,
+    agentLabel: label,
+  });
+  const launchIdentity = (includePane = true): Partial<ReceiverIdentity> => ({
+    workspaceId: WORKSPACE,
+    agentLabel: label,
+    ...(includePane ? { paneId: activePaneId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(ownerSessionId ? { ownerSessionId } : {}),
+  });
+  const restartMailboxConsumer = (expected: Partial<ReceiverIdentity> = launchIdentity()): void => {
     stopMailboxConsumer();
-    stopMailboxConsumer = startMailboxConsumer();
-    aggregateDrain = undefined;
+    stopMailboxConsumer = startMailboxConsumer(expected);
   };
   const stopAllMailboxConsumers = (): Promise<void> => {
     aggregateDrain ??= (async (): Promise<void> => {
@@ -3104,29 +3173,28 @@ export function startupExecutor(
       if (failed?.status === "rejected") throw failed.reason;
     })();
     aggregateDrain.catch(() => {});
-    const drain = aggregateDrain;
-    // Awaiting the returned drain is the owner-facing surfacing point: the
-    // test-end hook rethrows a retained failure only when no owner await
-    // has already surfaced it.
-    return {
-      // oxlint-disable-next-line unicorn/no-thenable -- await-detection is the surfacing contract
-      then(onFulfilled, onRejected) {
+    // Normal promise: an owner-facing await of this drain surfaces a
+    // retained failure for this generation set (recorded by the derived
+    // rejection handler below); the automatic hook inverts the check
+    // against the state captured before its own await.
+    return aggregateDrain.then(
+      (value) => value,
+      (error: unknown) => {
         aggregateFailureSurfaced = true;
-        return drain.then(onFulfilled, onRejected);
+        throw error;
       },
-      catch(onRejected) {
-        aggregateFailureSurfaced = true;
-        return drain.catch(onRejected);
-      },
-      finally(onFinally) {
-        aggregateFailureSurfaced = true;
-        return drain.finally(onFinally);
-      },
-    } as Promise<void>;
+    );
   };
-  t.after(async () => {
-    if (!aggregateFailureSurfaced) await stopAllMailboxConsumers();
-  });
+  if (!ownerManagedTeardown) {
+    t.after(async () => {
+      const surfacedBeforeHook = aggregateFailureSurfaced;
+      try {
+        await stopAllMailboxConsumers();
+      } catch (error) {
+        if (!surfacedBeforeHook) throw error;
+      }
+    });
+  }
   return {
     mailbox,
     getCount: () => getCount,
@@ -3275,12 +3343,11 @@ export function startupExecutor(
         };
       if (args[0] === "tab" && args[1] === "create")
         return (() => {
-          if (closePaneOnClose && (paneClosed || tabClosed)) {
+          const restartAfterClose = closePaneOnClose && (paneClosed || tabClosed);
+          if (restartAfterClose) {
             stopped = false;
             paneClosed = false;
             tabClosed = false;
-            stopMailboxConsumer();
-            stopMailboxConsumer = startMailboxConsumer();
           }
           for (let i = 0; i < args.length - 1; i++) {
             if (args[i] !== "--env") continue;
@@ -3293,6 +3360,7 @@ export function startupExecutor(
             if (key === "PI_HERDSMAN_RUN_ID") runId = value;
             if (key === "PI_HERDSMAN_OWNER_SESSION_ID") ownerSessionId = value;
           }
+          if (restartAfterClose) restartMailboxConsumer(launchIdentity(false));
           return {
             stdout: JSON.stringify({
               id: AGENT_ID,

@@ -4382,7 +4382,7 @@ test("owner retains the exact interrupt through acknowledgement timeout or an ov
     const mailbox = agentMailboxPath(WORKSPACE, label);
     writeAgentState(mailbox, state);
     const lead = leadExec(label, "working", DEFAULT_PI_SESSION_ID);
-    startLeadResponder(t, label, () => {});
+    startLeadResponder(t, label, () => {}, { mode: "observe" });
     const pi = fakePi({ exec: lead });
     const published: RequestRecord[] = [];
     const accept = (request: RequestRecord) => {

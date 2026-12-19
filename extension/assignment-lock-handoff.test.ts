@@ -3045,13 +3045,18 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       if (agentLabel === "guarded") {
         assignmentClaims.delete(mailbox);
         assignmentMailbox = mailbox;
-        stopConsumer = support.registerMailboxReceiver(t, mailbox, (request) => {
-          realMailbox.writeAgentState(mailbox, {
-            ...state,
-            activeRequestId: request.requestId,
-            lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
-          });
-        });
+        stopConsumer = support.registerMailboxReceiver(
+          t,
+          mailbox,
+          (request) => {
+            realMailbox.writeAgentState(mailbox, {
+              ...state,
+              activeRequestId: request.requestId,
+              lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+            });
+          },
+          { mode: "writer" },
+        );
       } else {
         refusedMailbox = mailbox;
         storage.removeProjectAssignment(runtime, common, "project");

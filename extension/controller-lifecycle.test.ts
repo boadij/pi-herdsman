@@ -3400,13 +3400,17 @@ test("retired delegated generation does not acknowledge after mailbox reuse befo
   const started = lifecycle.exec("herdr", ["agent", "start", "--pane", "delegated-slot-1"]);
   assert.equal(JSON.parse(started.stdout).result.agent.pane_id, "delegated-slot-1");
   const mailbox = agentMailboxPath(WORKSPACE, label);
+  const launched = readAgentState(mailbox);
+  assert.ok(launched);
   writeMetadataTask(mailbox, "retired task", randomUUID());
   // Retire the owned generation synchronously, before its first poll can
   // run, exactly as a pane close does during delegation teardown.
   const closed = lifecycle.exec("herdr", ["pane", "close", "delegated-slot-1"]);
   assert.equal(closed.code, 0);
   resetAgentMailbox(mailbox);
-  writeAgentState(mailbox, managedState(label));
+  // Reuse the captured launch identity: only retirement (not a foreign
+  // identity mismatch) can block the retired receiver here.
+  writeAgentState(mailbox, launched);
   writeMetadataTask(mailbox, "reused task", randomUUID());
   t.mock.timers.tick(50);
   await Promise.resolve();
@@ -3534,6 +3538,170 @@ test("inventory controller executor starts no responders unless targets opt in",
   assert.equal(readAgentState(childMailbox)?.lastAck?.requestId, childTask.requestId);
   assert.equal(readAgentState(parentMailbox)?.lastAck, undefined);
   await active.stopMailboxConsumer();
+});
+
+test("startup receiver rejects foreign replacements before its first tick", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  setLeadEnvironment();
+  const flush = async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  for (const variant of ["run", "pane", "owner"] as const) {
+    const label = `startup-foreign-${variant}-agent`;
+    let calls = 0;
+    const startup = startupExecutor(
+      t,
+      label,
+      () => DEFAULT_PI_SESSION_ID,
+      undefined,
+      async () => {
+        calls++;
+      },
+    );
+    startup.exec("herdr", ["agent", "start", "--pane", "startup-pane"]);
+    const launched = readAgentState(startup.mailbox);
+    assert.ok(launched, variant);
+    const foreign = {
+      ...launched,
+      ...(variant === "run" ? { runId: randomUUID() } : {}),
+      ...(variant === "pane" ? { paneId: "foreign-pane" } : {}),
+      ...(variant === "owner" ? { ownerSessionId: randomUUID() } : {}),
+    };
+    writeAgentState(startup.mailbox, foreign);
+    writeMetadataTask(startup.mailbox, "foreign task", randomUUID());
+    t.mock.timers.tick(50);
+    await flush();
+    assert.equal(calls, 0, variant);
+    assert.equal(readAgentState(startup.mailbox)?.lastAck, undefined, variant);
+    await startup.stopMailboxConsumer();
+  }
+});
+
+test("marker writer responder ignores foreign and already-acknowledged requests", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  setLeadEnvironment();
+  const label = "marker-writer-agent";
+  const mailbox = agentMailboxPath(WORKSPACE, label);
+  resetAgentMailbox(mailbox);
+  const stateA = { ...managedState(label), paneId: "startup-pane" };
+  writeAgentState(mailbox, stateA);
+  let calls = 0;
+  const stop = startLeadResponder(t, label, (requestMailbox, marker) => {
+    calls++;
+    const requestId = marker.slice(-36);
+    const current = readAgentState(requestMailbox)!;
+    writeAgentState(requestMailbox, {
+      ...current,
+      lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+    });
+  });
+  const foreign = { ...stateA, runId: randomUUID() };
+  writeAgentState(mailbox, foreign);
+  const foreignTask = writeMetadataTask(mailbox, "foreign task", randomUUID());
+  t.mock.timers.tick(50);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(readAgentState(mailbox)?.lastAck, undefined);
+  removeRequest(mailbox, foreignTask.requestId);
+  writeAgentState(mailbox, stateA);
+  const acked = writeMetadataTask(mailbox, "already acked", randomUUID());
+  writeAgentState(mailbox, {
+    ...stateA,
+    lastAck: { requestId: acked.requestId, accepted: true, acknowledgedAt: Date.now() },
+  });
+  t.mock.timers.tick(50);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 0);
+  removeRequest(mailbox, acked.requestId);
+  const fresh = writeMetadataTask(mailbox, "fresh task", randomUUID());
+  t.mock.timers.tick(50);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(readAgentState(mailbox)?.lastAck?.requestId, fresh.requestId);
+  await stop();
+});
+
+test("staged fixture automatic teardown settles gated scenarios without manual shutdown", async (t) => {
+  for (const stage of ["start", "handoff"] as const) {
+    const label = `staged-auto-${stage}-agent`;
+    await t.test(`interrupt at ${stage}`, async (st) => {
+      const fixture = createStagedAssignmentFixture(st, label);
+      await observeLifecycleStage("initial status request", fixture.initialStatusReached);
+      await fixture.sessionStart;
+      const abort = new AbortController();
+      const starting = registeredAgentTool(fixture.pi, "delegate").execute(
+        "id",
+        { definition: "agent", label, task: "interrupted staged task" },
+        abort.signal,
+        undefined,
+        fixture.context,
+      );
+      void starting.catch(() => {});
+      await observeLifecycleStage("agent start", fixture.startReached);
+      if (stage === "handoff") {
+        fixture.releaseInitialStatus();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        fixture.releaseStart();
+        await observeLifecycleStage("pre-submit validation", fixture.preSubmitValidationReached);
+        fixture.releasePreSubmitValidation();
+        await observeLifecycleStage("request handoff", fixture.requestReached);
+      }
+      // End the subtest gated, without manual release or shutdown: the
+      // composite automatic teardown must settle everything.
+      abort.abort();
+    });
+    const mailbox = agentMailboxPath(WORKSPACE, label);
+    assert.equal(readAgentState(mailbox), undefined, stage);
+    writeAgentState(mailbox, managedState(label));
+    writeMetadataTask(mailbox, "survivor probe", randomUUID());
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    assert.equal(readAgentState(mailbox)?.lastAck, undefined, stage);
+  }
+});
+
+test("restarted startup generation is disposed by automatic teardown", async (t) => {
+  await t.test("restart generations", async (st) => {
+    setLeadEnvironment();
+    const label = "startup-restart-agent";
+    const waitForAck = async (taskId: string) => {
+      for (let attempt = 0; attempt < 200; attempt++) {
+        if (readAgentState(agentMailboxPath(WORKSPACE, label))?.lastAck?.requestId === taskId)
+          return;
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      }
+      assert.fail("startup receiver did not acknowledge");
+    };
+    const startup = startupExecutor(
+      st,
+      label,
+      () => DEFAULT_PI_SESSION_ID,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      "/tmp",
+      AGENT_ID,
+      false,
+      true,
+      false,
+    );
+    writeAgentState(startup.mailbox, managedState(label));
+    const first = writeMetadataTask(startup.mailbox, "first task", randomUUID());
+    await waitForAck(first.requestId);
+    await startup.stopMailboxConsumer();
+    startup.exec("herdr", ["pane", "close", "startup-pane"]);
+    startup.exec("herdr", ["tab", "create"]);
+    const second = writeMetadataTask(startup.mailbox, "second task", randomUUID());
+    await waitForAck(second.requestId);
+    // End the subtest without stopping the restarted generation.
+  });
+  const mailbox = agentMailboxPath(WORKSPACE, "startup-restart-agent");
+  const probe = writeMetadataTask(mailbox, "survivor probe", randomUUID());
+  for (let attempt = 0; attempt < 50; attempt++) {
+    assert.notEqual(readAgentState(mailbox)?.lastAck?.requestId, probe.requestId);
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
 });
 
 test("staged fixture shutdown releases gates before draining gated work", async (t) => {
@@ -11328,19 +11496,24 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
     );
     assert.equal(readAgentState(parentMailbox)?.activeRequestId, parentRequestId);
     assert.equal(readAgentState(parentMailbox)?.pendingAskId, undefined);
-    stopChildConsumer = registerMailboxReceiver(t, childMailbox, (request) => {
-      parentReply = request;
-      const current = readAgentState(childMailbox)!;
-      writeAgentState(childMailbox, {
-        ...current,
-        lastAck: {
-          requestId: request.requestId,
-          accepted: true,
-          acknowledgedAt: Date.now(),
-        },
-        updatedAt: Date.now(),
-      });
-    });
+    stopChildConsumer = registerMailboxReceiver(
+      t,
+      childMailbox,
+      (request) => {
+        parentReply = request;
+        const current = readAgentState(childMailbox)!;
+        writeAgentState(childMailbox, {
+          ...current,
+          lastAck: {
+            requestId: request.requestId,
+            accepted: true,
+            acknowledgedAt: Date.now(),
+          },
+          updatedAt: Date.now(),
+        });
+      },
+      { mode: "writer" },
+    );
     parentAgent.events.get("session_shutdown")?.[0]();
     parentAgent = fakePi({ exec: parentBase });
     registerExtension!(parentAgent.pi as never);
