@@ -16521,6 +16521,26 @@ export default (pi) => {
           }),
         timing,
       );
+      const observeProfileManager = (observe, readStartup, released) =>
+        readManagerEvidence((runtime, key) => {
+          const result = observe({
+            path: managerDescriptorPath(key),
+            readStatus: () => readManagerDescriptorStatus(runtime, key),
+            readLock: readManagerLockStatus,
+            readStartup: () => readStartup(runtime),
+          });
+          return result.done && released ? { done: released(runtime, key) } : result;
+        });
+      const manualStop = coreProfileManagerObserver({ started: managerLease });
+      const manualReadStartup = () =>
+        requireSmokeEvidence(false, "Manual Manager release must not read startup records");
+      const beforeLeave = await observeProfileManager(manualStop, manualReadStartup);
+      requireSmokeEvidence(
+        !beforeLeave.done &&
+          beforeLeave.value &&
+          isDeepStrictEqual(beforeLeave.value, managerLease),
+        "Manual Manager lease changed before leave",
+      );
       const releaseReceipt = await sendCommand(terminal, ready, "/manager-leave");
       ctx.managerScenario.releaseCommandReceipt = {
         dispatch: "terminal.keys",
@@ -16530,7 +16550,12 @@ export default (pi) => {
       await waitForEvidence(
         ctx,
         "core-manager-release",
-        async () => ({ done: !(await readManagerStatus()) && !(await readManagerRecovery()) }),
+        () =>
+          observeProfileManager(
+            manualStop,
+            manualReadStartup,
+            (runtime, key) => !readManagerRecoveryReference(runtime, key),
+          ),
         timing,
       );
       await sendCommand(terminal, ready, "/chief");
@@ -16558,27 +16583,20 @@ export default (pi) => {
       await send(agentProbe);
       await waitForCoordinatorAgent(rootId);
       const observeProfile = (observe) =>
-        readManagerEvidence((runtime, key) =>
-          observe({
-            path: managerDescriptorPath(key),
-            readStatus: () => readManagerDescriptorStatus(runtime, key),
-            readLock: readManagerLockStatus,
-            readStartup: () => {
-              const owner = profileChief.nativeIdentity?.binding;
-              requireSmokeEvidence(
-                chiefLeaseIsHeld(runtime) &&
-                  isDeepStrictEqual(readChiefDescriptor(runtime.descriptor), profileChief) &&
-                  owner?.server.id === ctx.coreIdentity.coreId &&
-                  owner.server.endpoint === ctx.coreIdentity.endpoint &&
-                  owner.process.pid === target.pid &&
-                  owner.process.address === target.address &&
-                  owner.process.created === target.created_ms,
-                "Manager startup Chief identity changed",
-              );
-              return listCoordinatorStartupRecords(runtime);
-            },
-          }),
-        );
+        observeProfileManager(observe, (runtime) => {
+          const owner = profileChief.nativeIdentity?.binding;
+          requireSmokeEvidence(
+            chiefLeaseIsHeld(runtime) &&
+              isDeepStrictEqual(readChiefDescriptor(runtime.descriptor), profileChief) &&
+              owner?.server.id === ctx.coreIdentity.coreId &&
+              owner.server.endpoint === ctx.coreIdentity.endpoint &&
+              owner.process.pid === target.pid &&
+              owner.process.address === target.address &&
+              owner.process.created === target.created_ms,
+            "Manager startup Chief identity changed",
+          );
+          return listCoordinatorStartupRecords(runtime);
+        });
       const startup = coreProfileManagerObserver({
         chief: profileChief,
         cwd,
