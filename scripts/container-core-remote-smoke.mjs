@@ -12,7 +12,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { herdrCoreCompletion, startHerdrCoreProvider } from "./herdr-core-smoke.mjs";
@@ -200,10 +200,21 @@ async function piReady(target, command = "pi", expected = admission) {
 }
 
 async function entries(file) {
-  return (await readFile(file, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  const lines = (await readFile(file, "utf8")).split("\n");
+  const tail = lines.pop();
+  const committed = lines.map((line, index) => {
+    try {
+      return JSON.parse(line);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      const name = basename(file)
+        .slice(-64)
+        .replace(/[^a-zA-Z0-9._-]/gu, "_");
+      throw new Error("Malformed session JSONL at " + name + ":" + (index + 1));
+    }
+  });
+  // Neither wait may accept a matching prefix while Pi is appending a record.
+  return tail ? [] : committed;
 }
 
 async function sessions() {
