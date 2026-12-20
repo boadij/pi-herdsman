@@ -409,6 +409,19 @@ export async function startHerdrCoreServer(paths, core, home) {
   }
 }
 
+class CoreRelayClosed extends Error {}
+
+export async function requestHerdrCoreStop(call) {
+  try {
+    const result = await call("server.stop");
+    if (result?.stopped !== true) throw new Error("Core RPC response rejected: server.stop");
+  } catch (error) {
+    // Core can exit before the observer revalidates the peer to forward the reply.
+    // EOF is not success: the caller still verifies child exit and endpoint removal.
+    if (!(error instanceof CoreRelayClosed)) throw error;
+  }
+}
+
 export async function herdrCoreRelay(helper, core, { endpoint, child }) {
   await trustedExecutable(helper);
   let binding;
@@ -421,11 +434,14 @@ export async function herdrCoreRelay(helper, core, { endpoint, child }) {
     const reader = createInterface({ input: relay.stdout });
     const lines = reader[Symbol.asyncIterator]();
     try {
-      const failed = Promise.race([once(relay, "close"), once(relay.stdin, "error")]);
+      const failed = Promise.race([
+        once(relay, "close").then(() => ({ done: true })),
+        once(relay.stdin, "error"),
+      ]);
       const next = async () => {
         const line = await Promise.race([lines.next(), failed]);
-        if (!line || line.done || typeof line.value !== "string")
-          throw new Error("Isolated Core relay closed");
+        if (line?.done) throw new CoreRelayClosed("Isolated Core relay closed");
+        if (!line || typeof line.value !== "string") throw new Error("Isolated Core relay closed");
         return line.value;
       };
       const peer = await next();
