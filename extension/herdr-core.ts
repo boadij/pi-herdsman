@@ -15,12 +15,19 @@ import {
   trustedHelper,
   withCoreRelay,
 } from "./herdr-core-process.ts";
-import { resolveTrustedCoreExecutable, resolveTrustedCorePi } from "./core-installation.ts";
+import {
+  coreInstallation,
+  resolveTrustedCoreExecutable,
+  resolveTrustedCorePi,
+  verifyCoreImageSelection,
+} from "./core-installation.ts";
 import { freshTerminalRootSessionId } from "./mailbox.ts";
 import { sessionActivationLockPath } from "./lock.ts";
 import { TerminalLaunchUnverified, type ExecutionObservation } from "./terminal-backend.ts";
 import packageMetadata from "../package.json" with { type: "json" };
 
+const observerUnavailable =
+  "native Core observer unavailable; check pi list and upgrade older portable Herdsman installs to a compatible native package";
 const PI = "PI_HERDSMAN_CORE_PI";
 const RESERVATION = "PI_HERDSMAN_CORE_RESERVATION";
 const PROFILE_PROOF = "PI_HERDSMAN_CORE_PROFILE_PROOF";
@@ -85,6 +92,15 @@ type CoreLaunchConfig = {
   path: string;
 };
 
+function currentInstallation(uid: number) {
+  return coreInstallation({
+    home: userInfo().homedir,
+    uid,
+    platform: process.platform,
+    piVersion: packageMetadata.piHerdsman.runtime.pi,
+  });
+}
+
 function settings(owner?: CoreBinding): CoreLaunchConfig {
   if (owner && isOrdinaryCoreOwner(owner)) {
     const { server, installed, session, process: execution } = owner;
@@ -102,14 +118,9 @@ function settings(owner?: CoreBinding): CoreLaunchConfig {
     e[RESERVATION] && proof && checkout && profile && profile === getAgentDir() && sessionDir,
     "missing exact managed profile or reservation",
   );
-  const installation = {
-    home: realpathSync(userInfo().homedir),
-    uid: process.getuid!(),
-    platform: process.platform,
-    piVersion: packageMetadata.piHerdsman.runtime.pi,
-  };
-  const pi = resolveTrustedCorePi(installation);
-  check(e[PI] === pi && process.execPath === pi, "managed Pi executable changed");
+  const installation = currentInstallation(process.getuid!());
+  const pi = resolveTrustedCorePi(installation, process.execPath);
+  check(e[PI] === pi, "managed Pi executable changed");
   const core = resolveTrustedCoreExecutable(installation);
   check(checkoutProof(process.cwd()) === checkout, "managed target checkout changed");
   return normalSettings(endpoint, { pi, core, profile, proof }, sessionDir, process.cwd());
@@ -316,7 +327,7 @@ function observeOrdinaryTerminal(t: { pid: number }, pid: number, birth: string)
 
 function profileProof(_cwd: string) {
   const helper = trustedHelper();
-  check(helper, "native Core observer unavailable");
+  check(helper, observerUnavailable);
   return createHash("sha256").update(readFileSync(helper)).digest("hex");
 }
 
@@ -354,7 +365,8 @@ function normalSettings(
   }
   validateSocketDirectory(endpoint);
   const helper = trustedHelper();
-  check(helper && profileProof(cwd) === proof, "trusted native Core observer changed");
+  check(helper, observerUnavailable);
+  check(profileProof(cwd) === proof, "trusted native Core observer changed");
   return {
     endpoint,
     core,
@@ -373,7 +385,7 @@ export async function observeOrdinaryCoreSession(
   restore?: NonNullable<ReturnType<typeof ordinaryCoreRestoreReservation>>,
 ): Promise<OrdinaryCoreBinding> {
   const uid = process.getuid?.();
-  check(uid && coreProcessSupported(), "native Core observer unavailable");
+  check(uid && coreProcessSupported(), observerUnavailable);
   check(
     detectTerminalEnvironment() === "core" &&
       (restore ? equal(ordinaryCoreRestoreReservation(), restore) : !hasCoreManagedLaunch()),
@@ -382,14 +394,8 @@ export async function observeOrdinaryCoreSession(
   const address = coreTerminalAddress()!;
   const endpoint = process.env.HC_TERMINAL_SOCKET!;
   validateSocketDirectory(endpoint);
-  const installation = {
-    home: realpathSync(userInfo().homedir),
-    uid,
-    platform: process.platform,
-    piVersion: packageMetadata.piHerdsman.runtime.pi,
-  };
-  const pi = resolveTrustedCorePi(installation);
-  check(process.execPath === pi, "not the supported native Pi release");
+  const installation = currentInstallation(uid);
+  const pi = resolveTrustedCorePi(installation, process.execPath);
   const core = resolveTrustedCoreExecutable(installation);
   const installed = {
     core,
@@ -462,6 +468,7 @@ function verifyOrdinaryContext(owner: OrdinaryCoreBinding, ctx: ExtensionContext
   const { installed, process: p, server, session } = owner;
   check(
     process.pid === p.pid &&
+      process.execPath === installed.pi &&
       ctx.cwd === p.cwd &&
       process.cwd() === p.cwd &&
       ctx.isProjectTrusted() &&
@@ -479,6 +486,8 @@ function verifyOrdinaryContext(owner: OrdinaryCoreBinding, ctx: ExtensionContext
       process.env.HC_TERMINAL_SOCKET === server.endpoint,
     "admitted Pi session or native environment changed",
   );
+  if (process.platform === "linux")
+    verifyCoreImageSelection(currentInstallation(process.getuid!()), installed);
   check(
     profileProof(p.cwd) === installed.proof && checkoutProof(p.cwd) === installed.checkout,
     "admitted checkout or native Core observer changed",
@@ -917,7 +926,10 @@ export async function launchCore(
         check(!dispatched, "launch already dispatched");
         signal?.throwIfAborted();
         if (ordinary) verifyOrdinaryContext(ordinary, authority.ctx);
-        else check(profileProof(p.cwd) === ownerConfig.proof, "native Core observer changed");
+        else {
+          verifyCoreImageSelection(currentInstallation(process.getuid!()), ownerConfig);
+          check(profileProof(p.cwd) === ownerConfig.proof, "native Core observer changed");
+        }
         check(checkoutProof(authority.cwd) === targetCheckout, "target checkout changed");
         sessionHeader(owner.session, p.cwd);
         check(dirname(session.path) === authority.sessionDir, "target session directory mismatch");

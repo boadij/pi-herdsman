@@ -16,10 +16,12 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { test } from "node:test";
+import packageMetadata from "../package.json" with { type: "json" };
 import install, { coreHierarchyTask, decide, herdrCoreParentTask } from "./smoke-faux.mjs";
 import {
   herdrCoreCompletion,
   herdrCoreEndpoint,
+  herdrCoreRelay,
   installedHerdrCoreSmokeArtifacts,
   installedSmokePackage,
   publicSmokeSummaryDirectory,
@@ -40,6 +42,7 @@ import {
   observeCoreManagerActivation,
   coreManagerDescriptorMatches,
   coreProfileManagerObserver,
+  stopHerdrCoreServer,
   waitForEvidence,
 } from "./smoke.mjs";
 
@@ -308,6 +311,87 @@ test("Core assignment acceptance is not a persisted delivery receipt", () => {
   assert.deepEqual(receipts(receipt), [receipt]);
   assert.equal(receipts(receipt, receipt).length, 2);
 });
+
+test(
+  "Core stop tolerates only post-handshake EOF and still requires clean exit and endpoint removal",
+  { skip: !["darwin", "linux"].includes(process.platform) },
+  async (t) => {
+    const dir = mkdtempSync(join(realpathSync(homedir()), ".smoke-stop-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const helper = join(dir, "observer");
+    const identity = {
+      core: { id: "a".repeat(32) },
+      version: packageMetadata.piHerdsman.runtime.herdrCore.version,
+      generation: 1,
+      pid: 42,
+    };
+    writeFileSync(
+      helper,
+      `#!/bin/sh
+set -eu
+echo '42:peer'
+read -r hello
+echo '{"jsonrpc":"2.0","id":1,"result":${JSON.stringify(identity)}}'
+read -r status
+[ "$3" != handshake ] || exit 1
+echo '{"jsonrpc":"2.0","id":2,"result":${JSON.stringify(identity)}}'
+read -r stop
+echo "$stop" >> "$2.requests"
+case "$3" in
+  reply) echo '{"jsonrpc":"2.0","id":3,"result":{"stopped":true}}' ;;
+  rejected) echo '{"jsonrpc":"2.0","id":3,"error":{}}' ;;
+  malformed) echo '{' ;;
+  invalid) echo '{"jsonrpc":"2.0","id":3,"result":{}}' ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    t.mock.timers.enable({ apis: ["Date"] });
+    const timeout = { code: "SMOKE_TIMEOUT" };
+    for (const [mode, error, exitCode = 0] of [
+      ["eof"],
+      ["reply"],
+      ["live", timeout, null],
+      ["failed", timeout, 1],
+      ["stale", timeout],
+      ["handshake", /Isolated Core relay closed/u],
+      ["rejected", /Core RPC response rejected: server.stop/u],
+      ["malformed", SyntaxError],
+      ["invalid", /Core RPC response rejected: server.stop/u],
+    ]) {
+      const ctx = {};
+      const endpoint = join(dir, mode);
+      let observed = false;
+      const child = {
+        pid: 42,
+        signalCode: null,
+        get exitCode() {
+          if (ctx.stage === "herdr-core-server-stop") return null;
+          // Allow one full observation, then cross the deadline without a 10s wait.
+          if (observed) t.mock.timers.tick(10000);
+          observed = true;
+          return exitCode;
+        },
+      };
+      const server = { endpoint, child };
+      const relay = await herdrCoreRelay(helper, mode, server);
+      if (mode === "stale") writeFileSync(endpoint, "");
+      const stop = stopHerdrCoreServer(ctx, relay, server);
+      if (error) await assert.rejects(stop, error);
+      else await stop;
+      assert.equal(
+        ctx.stage,
+        error && error !== timeout ? "herdr-core-server-stop" : "herdr-core-server-exit",
+      );
+      if (mode !== "handshake")
+        assert.equal(
+          JSON.parse(readFileSync(endpoint + ".requests", "utf8")).method,
+          "server.stop",
+        );
+    }
+  },
+);
 
 test("Core fixture enforces platform socket byte limits", () => {
   for (const [platform, max] of [

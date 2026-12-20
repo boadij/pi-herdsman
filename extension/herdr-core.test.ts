@@ -34,6 +34,7 @@ const supported = darwin && !!process.getuid?.();
 const serverPid = process.pid + 1;
 const ownerPid = process.pid + 2;
 const exe = realpathSync(process.execPath);
+let selectedPi = exe;
 const cwd = process.cwd();
 const argv = [exe, "--mock-pi", "arg with spaces", ""];
 const helper = "/trusted/herdr-core-observer-macos";
@@ -61,7 +62,13 @@ if (darwin) {
   });
   syncBuiltinESMExports();
   mock.module("./core-installation.ts", {
-    namedExports: { ...coreInstallation, resolveTrustedCorePi: () => exe },
+    namedExports: {
+      ...coreInstallation,
+      resolveTrustedCorePi: () => selectedPi,
+      verifyCoreImageSelection(_installation: unknown, installed: { pi: string }) {
+        if (installed.pi !== selectedPi) throw new Error("admitted image installation changed");
+      },
+    },
   });
   mock.module("./herdr-core-process.ts", {
     namedExports: {
@@ -819,12 +826,12 @@ test(
       writeFileSync(target.path, JSON.stringify(childSession.getHeader()) + "\n", { mode: 0o600 });
       launchCwd = cwd;
       targetSessions = sessions;
-      const launch = () =>
+      const launch = (dispatchIfAuthorized = (dispatch: () => void) => dispatch()) =>
         launchCore(binding, target, "run", "/extension", [], [], undefined, {
           ctx,
           cwd,
           sessionDir: sessions,
-          dispatchIfAuthorized: (dispatch) => dispatch(),
+          dispatchIfAuthorized,
         });
       if (darwin) {
         assert.equal(binding.server.peer, peer);
@@ -840,6 +847,18 @@ test(
         await assert.rejects(launch(), /session header mismatch/);
         writeFileSync(sessionFile, JSON.stringify(header) + "\n");
         assert.equal(writes, 0);
+        await assert.rejects(
+          launch((dispatch) => {
+            selectedPi = join(lane, "another-release", "pi");
+            try {
+              dispatch();
+            } finally {
+              selectedPi = exe;
+            }
+          }),
+          /admitted image installation changed/,
+        );
+        assert.equal(writes, 0, "changed Pi selection must not reach terminal.run");
         assert.equal((await launch()).process.address, "t3");
         assert.equal(writes, 1);
         terminal.labels["herdr.space"] = "";

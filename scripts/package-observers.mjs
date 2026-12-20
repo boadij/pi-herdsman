@@ -26,7 +26,7 @@ export function verifyArchitecture(data, target) {
   }
 }
 
-function record(directory, sha, target, checkMode = true) {
+function record(directory, target, checkMode = true) {
   const path = resolve(directory, observer(target));
   const info = lstatSync(path);
   assert(
@@ -35,7 +35,21 @@ function record(directory, sha, target, checkMode = true) {
   );
   const data = readFileSync(path);
   verifyArchitecture(data, target);
-  return { sha, target, mode: "0755", sha256: sha256(data) };
+  return { target, mode: "0755", sha256: sha256(data) };
+}
+
+export function imageObserver(target) {
+  assert(target === "linux-x64" || target === "linux-arm64", "unsupported image target");
+  return observer(target);
+}
+
+export function verifyImageObserver(dist, built, target) {
+  imageObserver(target);
+  assert.deepEqual(
+    record(dist, target),
+    record(built, target),
+    "image observer differs from build",
+  );
 }
 
 export function verifyObservers(dist, sha, checkMode = true) {
@@ -44,7 +58,7 @@ export function verifyObservers(dist, sha, checkMode = true) {
   assert(lstatSync(path).isFile(), "expected regular provenance file");
   assert.deepEqual(
     JSON.parse(readFileSync(path, "utf8")),
-    targets.map((target) => record(dist, sha, target, checkMode)),
+    targets.map((target) => ({ sha, ...record(dist, target, checkMode) })),
   );
 }
 
@@ -71,7 +85,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     assert.deepEqual(readdirSync(directory), [observer(target)]);
     writeFileSync(
       resolve(directory, provenance),
-      JSON.stringify(record(directory, sha, target)) + "\n",
+      JSON.stringify({ sha, ...record(directory, target) }) + "\n",
       { flag: "wx" },
     );
   } else {

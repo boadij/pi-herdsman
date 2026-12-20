@@ -52,6 +52,70 @@ network access appropriately. Authentication uses SSH keys, not passwords.
 Herdr opens automatically. Select a workspace, run `pi` and use `/login`
 if model-provider authentication is needed.
 
+## Try experimental Herdr Core
+
+SSH still opens Herdr TUI. The image does not start a Core server at boot.
+For Core, run the server, interactive client, Pi and native observer as
+`herdsman` in the same container and PID namespace. Use one active runtime per
+writable home. The Linux kernel running Docker must support `SO_PEERPIDFD`
+and allow peer and process inspection. Do not forward a host socket, add
+capabilities or use privileged mode.
+
+From the Compose project on the host, open a separate interactive shell
+without the usual TUI startup:
+
+```sh
+docker compose exec -u herdsman -w /home/herdsman -e HOME=/home/herdsman herdsman /bin/bash --noprofile --norc
+```
+
+Before starting the Core server or interactive Pi, prepare the default Pi
+session directory and a private temporary directory in this shell:
+
+```sh
+umask 077
+mkdir -p "$HOME/.pi/agent/sessions"
+TMPDIR=$(mktemp -d "$HOME/.hc.XXXXXX")
+export TMPDIR
+```
+
+Stop if preparation fails. If you override Pi's agent or session directory,
+prepare the actual paths yourself. Use canonical directories owned by the
+login user and not writable by group or others. This setup does not repair
+existing permissions or change global defaults.
+
+With no existing Core server, start a shell and attach to it from the same
+prepared environment. Note the value of `TMPDIR` before attaching:
+
+```sh
+printenv TMPDIR
+/opt/herdr-core/herdr-core run --bg --name lead -- /bin/bash --noprofile --norc
+/opt/herdr-core/herdr-core attach lead
+```
+
+In the attached terminal, check that `printenv TMPDIR` shows the private
+directory created above. If not, export that exact path as `TMPDIR` here
+before starting Pi. Change to a trusted project and run:
+
+```sh
+exec /usr/local/bin/pi
+```
+
+Start a fresh session with the installed package. Look for **Core ordinary
+Lead binding verified** before delegating. If admission fails, check
+[Core compatibility](container-maintenance.md#core-compatibility). See
+[Experimental Herdr Core](herdr-core.md) for available operations.
+
+Let Agents settle, then use `/quit` in Pi. Once all Core terminals have
+finished and nobody else needs the server, stop it from the original shell:
+
+```sh
+timeout 10s /opt/herdr-core/herdr-core server stop
+```
+
+If the client does not return promptly or shutdown is unconfirmed, inspect
+the server and terminals from another shell. Disconnecting or timing out
+does not prove a clean exit. Do not restart the container to settle work.
+
 ## Choose a deployment option
 
 | If you want to...                    | Read                                                       |
@@ -276,6 +340,7 @@ recreation; running processes do not survive it.
 
 ### Use a local development package
 
+This portable checkout workflow is for Herdr TUI, not Core.
 Keep the checkout in persistent storage accessible inside the container, such
 as under `/home/herdsman`. From the container, switch explicitly from the
 published package to the checkout:

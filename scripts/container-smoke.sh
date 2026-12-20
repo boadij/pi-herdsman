@@ -74,6 +74,7 @@ echo 'stage: build'
 docker build --platform linux/amd64 -t "$image" .
 docker run --rm -i --network none --user herdsman \
   --entrypoint /bin/sh "$image" -s < docker/cli-smoke.sh
+bash scripts/container-core-smoke.sh "$image"
 
 # Exercise the actual installer against an isolated Compose project and named volumes.
 echo 'stage: real guided Docker setup authorization'

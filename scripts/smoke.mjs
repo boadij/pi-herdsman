@@ -35,6 +35,7 @@ import {
   installedHerdrCoreSmokeArtifacts,
   installedSmokePackage,
   herdrCoreRelay,
+  requestHerdrCoreStop,
   publicSmokeSummaryDirectory,
   writeHerdrCorePublicSummary,
   startHerdrCoreProvider,
@@ -15522,6 +15523,19 @@ export function coreProjectAssignmentReceipts(session, { managerId, leaseId, bra
   );
 }
 
+export async function stopHerdrCoreServer(ctx, relay, coreServer) {
+  markStage(ctx, "herdr-core-server-stop");
+  await relay(requestHerdrCoreStop);
+  await waitForEvidence(
+    ctx,
+    "herdr-core-server-exit",
+    async () => ({
+      done: coreServer.child.exitCode === 0 && !(await coreSmokeEntryExists(coreServer.endpoint)),
+    }),
+    { timeoutMs: 10000, stallMs: 10000 },
+  );
+}
+
 async function runHerdrCoreSmoke(args, installedDirectory) {
   const ctx = { scenario: args.scenario, simulated: args.simulated };
   const timing = { timeoutMs: 90_000, stallMs: 60_000 };
@@ -17211,16 +17225,7 @@ export default (pi) => {
         }),
       { timeoutMs: 15000, stallMs: 15000 },
     );
-    markStage(ctx, "herdr-core-server-stop");
-    await relay((call) => call("server.stop"));
-    await waitForEvidence(
-      ctx,
-      "herdr-core-server-exit",
-      async () => ({
-        done: coreServer.child.exitCode === 0 && !(await coreSmokeEntryExists(coreServer.endpoint)),
-      }),
-      { timeoutMs: 10000, stallMs: 10000 },
-    );
+    await stopHerdrCoreServer(ctx, relay, coreServer);
     await writeFile(
       join(paths.root, "cleanup.json"),
       JSON.stringify({ leadExitCode: 0, coreExitCode: 0 }) + "\n",
