@@ -155,6 +155,7 @@ import {
   buildAgentStatusSnapshot,
   createAgentStatusRuntime,
   observeLocalHeaderActivity,
+  rootStatusBreadcrumb,
   visibleAgentSnapshots,
   type AgentControllerOptions,
   type AgentStatusSnapshotHost,
@@ -4038,28 +4039,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       const snapshot = await controller.observeFreshAgentStatus(ctx);
       const role = activeRootRoleForPresentation();
       const managed = role === "lead" && sessionKind?.kind === "managed";
-      const name =
-        role === "lead"
-          ? managed
-            ? ordinaryTerminal.assignedLead
-              ? "Assigned Lead"
-              : "Managed Lead"
-            : "Lead"
-          : role === "manager"
-            ? "Manager"
-            : role === "chief"
-              ? "Chief"
-              : "controller";
-      const profile =
-        role === "manager" || role === "chief"
-          ? currentSupervisoryProfile(ctx, role)
-          : role === "lead"
-            ? leadExecution
-            : undefined;
       return {
         ...snapshot,
         ...options.statusSnapshotHost.ownToolsSnapshot(),
-        breadcrumb: [{ text: profile?.valid ? `${name} (${profile.definition.name})` : name }],
+        breadcrumb: rootStatusBreadcrumb(role),
         herdRunStartedAt: herdRunRuntime?.startedAt(),
         execution: managed
           ? { kind: "managed", lifecycle: managedLifecycle }
@@ -5224,7 +5207,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }),
     rootDelegationPolicy,
     isRoot: () => options.roleTransitionHost.processRole === "lead",
-    initialStatusBreadcrumb: () => [{ text: activeRootRoleForPresentation() ?? "controller" }],
+    initialStatusBreadcrumb: () => rootStatusBreadcrumb(activeRootRoleForPresentation()),
     diagnostic: () => managerDiagnostic("session_start_reached"),
     clearSupervisionUI,
     startSupervisionUI,

@@ -2,6 +2,7 @@ import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { mock, test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import type { RequestRecord } from "./mailbox.ts";
 import type { AgentControllerOptions, Runtime } from "./agent-controller.ts";
 import type { CoreBinding } from "./herdr-core.ts";
@@ -739,6 +740,40 @@ test("Core scratch Lead startup takes only the exact session lock and rejects Co
     await lead.events.get("session_shutdown")![0]!({}, ctx);
   }
   assert.equal(support.realFs.existsSync(lock), false);
+});
+
+test("Core shows the ordinary Lead role separately from its execution mode", async (t) => {
+  setCoreEnvironment(t);
+  const ctx = {
+    ...support.fakeContext(),
+    cwd: support.testTmpRoot,
+    hasUI: true,
+    mode: "tui" as const,
+  };
+  coreSession = {
+    id: ctx.sessionManager.getSessionId(),
+    path: join(support.testTmpRoot, "widget-lead.jsonl"),
+  };
+  let renderHeader: (() => string) | undefined;
+  ctx.ui.setWidget = (key, factory) => {
+    if (key !== "pi-herdsman" || typeof factory !== "function") return;
+    const widget = factory({ requestRender() {} } as never, ctx.ui.theme);
+    renderHeader = () => stripVTControlCharacters(widget.render(160)[0] ?? "");
+  };
+  const lead = support.fakePi({
+    allTools: [{ name: "delegate_agent" }, { name: "read" }],
+    activeTools: ["read"],
+    exec: async () => assert.fail("Core presentation must not call legacy Herdr"),
+  });
+  support.registerExtension!(lead.pi as never);
+  t.after(async () => {
+    await lead.events.get("session_shutdown")![0]!({}, ctx);
+    coreSession = undefined;
+  });
+  await lead.events.get("session_start")![0]!({ reason: "startup" }, ctx);
+  await t.waitFor(() => assert.match(renderHeader?.() ?? "", /^\S+ lead · flexible(?:\s|$)/u));
+  await lead.commandOptions.get("lead-orchestrate").handler("", ctx);
+  await t.waitFor(() => assert.match(renderHeader?.() ?? "", /^\S+ lead · orchestrate(?:\s|$)/u));
 });
 
 test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {
@@ -2829,9 +2864,9 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
     assert.match(prompt, /You are an Assigned Lead/);
     assert.doesNotMatch(prompt, /message_manager|list_peers|message_peer/);
     await t.waitFor(() => {
-      const header = renderWidget?.()[0] ?? "";
-      assert.match(header, /Assigned Lead.*managed-lead/);
-      assert.doesNotMatch(header, /orchestrate/);
+      const header = stripVTControlCharacters(renderWidget?.()[0] ?? "");
+      assert.match(header, /^\S+ lead · managed(?:\s|$)/u);
+      assert.doesNotMatch(header, /unavailable|retired|flexible|orchestrate/);
     });
     const { createLeadProjectRuntime } = await import("./lead/project.ts");
     const { settleCoreCoordinatorReady } = await import("./herdr-core-execution.ts");
