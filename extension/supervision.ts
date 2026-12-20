@@ -3390,6 +3390,41 @@ export function readManagerDescriptorStatus(
   );
 }
 
+function managerConflictMessage(
+  descriptor: ManagerDescriptor,
+  reason: "profile" | "runtime",
+): string {
+  const field = (value: string) =>
+    JSON.stringify(value)
+      .slice(1, -1)
+      .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) =>
+        character
+          .split("")
+          .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+          .join(""),
+      );
+  const herdr = isHerdrManagerDescriptor(descriptor);
+  const where =
+    reason === "profile"
+      ? "in another Pi profile"
+      : herdr
+        ? "on another Herdr socket"
+        : "on another terminal runtime";
+  const location = herdr
+    ? `Workspace: ${field(descriptor.workspaceId)} | Tab: ${field(descriptor.tabId)} | Pane: ${field(descriptor.paneId)}`
+    : `Herdr Core address: ${field(descriptor.nativeIdentity.binding.process.address)}`;
+  const created =
+    new Date(descriptor.createdAt).toJSON() ?? `${descriptor.createdAt} ms since epoch`;
+  const build = descriptor.build ? ` | Herdsman: ${field(descriptor.build.version)}` : "";
+  const target = herdr ? "that Manager on its Herdr socket" : "that Pi session";
+  return [
+    `This repository already has an active Manager ${where}.`,
+    `${location} | Lease PID: ${descriptor.claim.pid} | Pi session: ${field(descriptor.piSessionId)}`,
+    `Descriptor created: ${created}${build}`,
+    `Return to ${target} or run /manager-leave there before retrying.`,
+  ].join("\n");
+}
+
 function readManagerDescriptorAtPath(
   path: string,
   runtime: SupervisionRuntime,
@@ -3451,17 +3486,11 @@ function readManagerDescriptorAtPath(
     throw new Error("Manager process-lock generation changed");
   }
   if (descriptor.profileKey !== runtime.managerProfileKey) {
-    if (status.live)
-      throw new Error(
-        "This repository already has an active Manager in another Pi profile; use that profile or stop its Manager first",
-      );
+    if (status.live) throw new Error(managerConflictMessage(descriptor, "profile"));
     return undefined;
   }
   if (descriptor.socketKey !== basename(runtime.root)) {
-    if (status.live)
-      throw new Error(
-        "This repository already has an active Manager on another Herdr socket; use that socket or stop its Manager first",
-      );
+    if (status.live) throw new Error(managerConflictMessage(descriptor, "runtime"));
     return undefined;
   }
   return { descriptor, live: status.live };

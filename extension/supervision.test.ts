@@ -3407,9 +3407,9 @@ test("Manager authority and startup serialize across local sockets; discovery st
     build: BUILD,
     piSessionId: id(),
     piSessionFile: join(tmpdir(), "manager-session.jsonl"),
-    paneId: "same-pane",
-    tabId: "same-tab",
-    workspaceId: "same-workspace",
+    paneId: "owner-pane",
+    tabId: "owner-tab",
+    workspaceId: "owner-workspace\n\u001b\u0085\u2028\u2029",
     repoKey: "same-repo-key",
     canonicalRepoKey,
   };
@@ -3445,7 +3445,27 @@ test("Manager authority and startup serialize across local sockets; discovery st
     assert.throws(() => claimManagerStartupLock(canonicalRepoKey), ProcessLockOccupiedError);
     assert.throws(
       () => readManagerDescriptorStatus(foreign, canonicalRepoKey),
-      /active Manager on another Herdr socket/,
+      ({ message }: Error) => {
+        assert.match(
+          message,
+          /^This repository already has an active Manager on another Herdr socket/,
+        );
+        assert.ok(
+          message.includes(String.raw`Workspace: owner-workspace\n\u001b\u0085\u2028\u2029`),
+        );
+        assert.match(message, /Tab: owner-tab .*Pane: owner-pane/);
+        assert.ok(message.includes(`Lease PID: ${lease.descriptor.claim.pid}`));
+        assert.ok(message.includes(`Pi session: ${identity.piSessionId}`));
+        assert.ok(
+          message.includes(
+            `Descriptor created: ${new Date(lease.descriptor.createdAt).toISOString()}`,
+          ),
+        );
+        assert.ok(message.includes(`Herdsman: ${BUILD.version}`));
+        assert.ok(!message.includes(BUILD.sha256));
+        assert.match(message, /Return to .*Herdr socket .*\/manager-leave there/);
+        return true;
+      },
     );
     assert.deepEqual(listManagerDescriptors(local, true), [lease.descriptor]);
     assert.deepEqual(listManagerDescriptors(foreign, true), [other.descriptor]);
@@ -3463,7 +3483,6 @@ test("Manager authority and startup serialize across local sockets; discovery st
 });
 
 test("Manager leases preserve legacy descriptors and validate Core native identity without Herdr fields", () => {
-  const runtime = supervisionRuntime(socket());
   const canonicalRepoKey = join(tmpdir(), id());
   const binding = {
     server: {
@@ -3483,6 +3502,11 @@ test("Manager leases preserve legacy descriptors and validate Core native identi
     },
     session: { id: id(), path: join(tmpdir(), "session.jsonl") },
   };
+  const runtime = supervisionRuntime({
+    backend: "core",
+    endpoint: binding.server.endpoint,
+    serverId: binding.server.id,
+  });
   const identity = {
     build: BUILD,
     piSessionId: binding.session.id,
@@ -3545,6 +3569,27 @@ test("Manager leases preserve legacy descriptors and validate Core native identi
       writeFileSync(path, JSON.stringify(descriptor));
       assert.equal(readManagerDescriptorStatus(runtime, canonicalRepoKey)?.live, true);
       assert.equal(hasAccountManagerSession(identity.piSessionId, identity.piSessionFile), true);
+      delete descriptor.build;
+      descriptor.createdAt = Number.MAX_SAFE_INTEGER;
+      writeFileSync(path, JSON.stringify(descriptor));
+      assert.throws(
+        () => readManagerDescriptorStatus(supervisionRuntime(socket()), canonicalRepoKey),
+        ({ message }: Error) => {
+          assert.match(
+            message,
+            /^This repository already has an active Manager on another terminal runtime/,
+          );
+          assert.match(message, /Herdr Core address: t1\b/);
+          assert.ok(message.includes(`Lease PID: ${lease.descriptor.claim.pid}`));
+          assert.ok(message.includes(`Pi session: ${binding.session.id}`));
+          assert.match(message, /Descriptor created: 9007199254740991 ms since epoch/);
+          assert.match(message, /Return to that Pi session .*\/manager-leave there/);
+          assert.doesNotMatch(message, /socket|pane|Herdsman:|synthetic private argument/i);
+          assert.ok(!message.includes(binding.session.path));
+          assert.ok(!message.includes(binding.server.endpoint));
+          return true;
+        },
+      );
       descriptor.nativeIdentity.binding.process.pid = 0;
       writeFileSync(path, JSON.stringify(descriptor));
       assert.throws(
@@ -3665,6 +3710,15 @@ test("Manager authority spans profiles and repository aliases, but discovery and
     ProcessLockOccupiedError,
   );
   assert.throws(() => readManagerDescriptorStatus(second, canonicalRepoKey), /another Pi profile/);
+  assert.throws(
+    () => readManagerDescriptorStatus(supervisionRuntime(socket()), canonicalRepoKey),
+    ({ message }: Error) => {
+      assert.match(message, /active Manager in another Pi profile/);
+      assert.ok(message.includes(`Pi session: ${identity.piSessionId}`));
+      assert.match(message, /Return to .*Herdr socket .*\/manager-leave there/);
+      return true;
+    },
+  );
   assert.deepEqual(listManagerDescriptors(second, true), []);
   assert.equal(hasAccountManagerSession(identity.piSessionId, "/not-the-same-path"), true);
   assert.equal(hasAccountManagerSession(id(), identity.piSessionFile), true);
