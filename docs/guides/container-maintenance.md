@@ -58,14 +58,16 @@ first, then run:
 pi update npm:pi-herdsman
 ```
 
-Run `/reload` in each affected Pi session to adopt the update; running sessions
-do not adopt it automatically. No container restart is needed. If builds
-overlap, incompatible coordination fails closed rather than proceeding.
+Run `/reload` in each affected Pi session to adopt a package-only update;
+running sessions do not adopt it automatically. No container restart is needed
+for that update. For a change that adopts the container runtime layout, follow
+the [rollout precautions below](#update-the-container-image) instead of
+reloading participants while old ones are still active.
 
 ## Core compatibility
 
-The [interactive Core path](container-deployment.md#try-experimental-herdr-core)
-uses the immutable, root-owned image record at
+Both [experimental Core paths](container-deployment.md#try-experimental-herdr-core)
+use the immutable, root-owned image record at
 `/usr/local/share/pi-herdsman/image-contract.json`. The image fixes Core at
 `/opt/herdr-core/herdr-core` and bundled Pi at `/opt/pi/pi`. An invalid
 record or a Core version that differs from the package pin blocks admission.
@@ -89,15 +91,75 @@ at another installation.
   Keep user-selected local packages intact; use TUI or a separate fresh home
   with the image seed rather than copying in a helper from another build.
 
-Finish Core work before updating. A server restart changes execution identity,
-even if terminals reappear. A container restart also ends running processes.
-Neither permits [ordinary Lead restore](herdr-core.md#restore-a-stopped-ordinary-lead)
-across server generations.
+### Container runtime directory
+
+The root-owned marker `/usr/local/share/pi-herdsman/runtime-dir-v1`
+(mode `0444`) advertises the runtime layout. It is separate from the Core
+version record. After applying `PUID` and `PGID`, the image prepares
+`/run/pi-herdsman` (root:root, mode `0755`) and `/run/pi-herdsman/<uid>`
+(the mapped numeric UID and group, mode `0700`). Do not mount
+this directory as shared persistent state. Startup validates existing paths;
+it does not follow links, repair ownership or permissions, or clear locks.
+If the advertised layout is invalid or missing, SSH remains available for
+recovery, but Herdsman operations that need the runtime directory refuse to
+use it or fall back elsewhere. Check the startup logs and correct the image
+or mount configuration rather than setting `TMPDIR` to bypass the error.
+
+With a package that recognizes the marker, TUI, Core and the SSH peer bridge
+use the same coordination root, `/run/pi-herdsman/<uid>/pi-herdsman-<uid>`,
+regardless of inherited `TMPDIR`. Managed Core children receive the private
+base `/run/pi-herdsman/<uid>` as `TMPDIR`; the image does not export it for
+ordinary shells or Pi. An ordinary Pi process can still report `/tmp`.
+Native hosts and older images without the capability keep OS temporary-directory
+behavior; on an older image, direct Core setup still requires preparing a
+private, canonical temporary directory shared by the cooperating processes.
+
+The image creates a missing default `~/.pi/agent/sessions` as `herdsman`
+with mode `0700` when the default profile and its ancestors are safe. It
+leaves safe existing directories (including mode `0755`) and package
+selections in place. In an existing home, check the effective profile and
+session directory: Core requires canonical directories owned by the login
+user and not writable by group or others. If you override Pi's profile or
+session location, prepare and validate the actual directories yourself. The
+image skips unsafe paths and does not repair mounted home permissions or
+prepare custom session paths.
+
+### Diagnose a remote Core connection
+
+A relay EOF alone does not establish an executable mismatch. Check the SSH
+connection and look for the actual listener on the Core endpoint the client
+uses. If you have a Core terminal shell, `HC_TERMINAL_SOCKET` indicates the
+endpoint to inspect, not proof of the listener's identity.
+Noninteractive SSH's `command -v herdr-core` should report
+`/opt/herdr-core/herdr-core`; that checks lookup for new startup only.
+Inside the container, use `ss -xlpn` to identify the process listening on
+that exact Unix socket. Inspect its `/proc/<pid>/exe` target and compare its
+device and inode with the image executable. Core verification requires both
+the image path and the same executable file; a matching version or identical
+bytes in the home directory are not enough.
+
+If the listener is stale or incompatible, get its owners' consent and let
+active sessions and Agents settle before stopping that exact server or
+replacing the image. For an image server you started directly, after confirming
+its identity on the default endpoint and that nobody still needs it, run
+`timeout 10s /opt/herdr-core/herdr-core server stop` from the original shell.
+Verify the old process and listener are gone before reconnecting. A disconnect
+or stop timeout is not proof of shutdown. A refused binding does not stop or
+replace the listener or retry against another executable. A server restart
+changes execution identity even if terminals reappear; [ordinary Lead restore](herdr-core.md#restore-a-stopped-ordinary-lead)
+does not cross server generations.
 
 ## Update the container image
 
-To update the image-owned Pi and Herdr runtimes, finish active work first,
-then run from the same Compose project directory:
+Before changing the image or package, coordinate with the owners and finish
+active work. When adopting the runtime layout, stop all old Herdsman
+participants using the writable home before starting any with the new layout.
+Do not run old and new lock namespaces concurrently or copy locks between
+them. Validate the selected package, Pi runtime and effective directories
+before resuming coordination.
+
+To update the image-owned Pi and Herdr runtimes, run from the same Compose
+project directory:
 
 ```sh
 docker compose config --quiet

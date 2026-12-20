@@ -46,6 +46,43 @@ if [ "$puid" != "$current_uid" ]; then
   usermod -d "$home" herdsman
 fi
 
+# Only create missing entries under trusted parents. Never adopt or repair existing state.
+if ! node - "$puid" "$pgid" <<'NODE'
+const fs = require("node:fs");
+const [uid, gid] = process.argv.slice(2).map(Number);
+const root = "/run/pi-herdsman";
+const leaf = `${root}/${uid}`;
+
+function directory(path, uid, gid, mode) {
+  const entry = fs.lstatSync(path);
+  if (!entry.isDirectory() || entry.uid !== uid ||
+      (mode === undefined ? entry.mode & 0o022 : entry.gid !== gid || (entry.mode & 0o7777) !== mode)) {
+    const expected = mode === undefined ? "root-owned and not group/other writable" :
+      `owned by ${uid}:${gid} with mode ${mode.toString(8)}`;
+    throw new Error(`${path} must be a real directory ${expected}`);
+  }
+}
+
+process.umask(0o022);
+try {
+  directory("/", 0);
+  directory("/run", 0);
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })) fs.mkdirSync(root, { mode: 0o755 });
+  directory(root, 0, 0, 0o755);
+  if (!fs.lstatSync(leaf, { throwIfNoEntry: false })) {
+    fs.mkdirSync(leaf, { mode: 0o700 });
+    fs.lchownSync(leaf, uid, gid);
+  }
+  directory(leaf, uid, gid, 0o700);
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}
+NODE
+then
+  echo "Pi Herdsman runtime directory unavailable. Inspect /run/pi-herdsman and its ancestors, then restart with an image-owned /run; do not mount it as shared state. SSH recovery remains available." >&2
+fi
+
 home_uid="$(stat -c %u "$home")"
 home_mode="$(stat -c %a "$home")"
 
@@ -99,9 +136,10 @@ elif [ ! -s "$client_key" ] || [ ! -s "$client_key.pub" ]; then
   exit 1
 fi
 
+profile_status=0
 runuser -u herdsman -- \
   env HOME="$home" PATH="$PATH" USER=herdsman LOGNAME=herdsman \
-  node - "$home" <<'NODE'
+  node - "$home" <<'NODE' || profile_status=$?
 const { spawnSync } = require("node:child_process");
 const { randomUUID, createHash } = require("node:crypto");
 const fs = require("node:fs");
@@ -131,15 +169,49 @@ function readJson(file) {
   }
 }
 
+const uid = process.getuid();
+const defaultAgentDir = path.join(home, ".pi", "agent");
+
 function agentDirectory() {
   let directory = process.env.PI_CODING_AGENT_DIR;
-  if (!directory) return path.join(home, ".pi", "agent");
+  if (!directory) return defaultAgentDir;
   if (directory === "~") return home;
   if (directory.startsWith("~/"))
     directory = path.join(home, directory.slice(2));
   if (directory.startsWith("file://"))
     return path.resolve(fileURLToPath(directory));
   return path.resolve(directory);
+}
+
+// Paths are inspected from the root down so lstat never crosses an existing link.
+function profileDirectory(directory, owners, create = false) {
+  let entry = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (!entry && create) {
+    fs.mkdirSync(directory, { mode: 0o700 });
+    entry = fs.lstatSync(directory);
+  }
+  if (!entry?.isDirectory() || !owners.includes(entry.uid) || (entry.mode & 0o022))
+    fail(`${directory} must be a real directory owned by UID ${owners.join(" or ")} and not writable by group or others`);
+}
+
+function prepareDefaultProfile() {
+  profileDirectory("/", [0]);
+  profileDirectory(path.dirname(home), [0]);
+  profileDirectory(home, [0, uid]);
+  profileDirectory(path.dirname(defaultAgentDir), [0, uid], true);
+  profileDirectory(defaultAgentDir, [uid], true);
+}
+
+function prepareDefaultSessions(settings) {
+  if (process.env.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_SESSION_DIR || settings.sessionDir) {
+    console.error("Pi sessions directory not provisioned: profile or session directory override is set. Prepare the configured path as herdsman if using Core.");
+    return;
+  }
+  try {
+    profileDirectory(path.join(defaultAgentDir, "sessions"), [uid], true);
+  } catch (error) {
+    console.error(`Pi sessions directory not provisioned: ${error.message}. Prepare the default sessions path as herdsman before using Core.`);
+  }
 }
 
 function packageSource(entry) {
@@ -340,7 +412,17 @@ try {
   const packageDirectory = path.join(npmDirectory, "node_modules", "pi-herdsman");
   const settingsPath = path.join(agentDir, "settings.json");
   const seedAttemptPath = path.join(agentDir, ".pi-herdsman-seed-attempt.json");
-  fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  if (process.env.PI_CODING_AGENT_DIR) {
+    fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  } else {
+    try {
+      prepareDefaultProfile();
+    } catch (error) {
+      console.error(`Default Pi profile not provisioned: ${error.message}. Inspect the profile path and restart; SSH recovery remains available.`);
+      // Do not seed packages or install the integration through an unsafe profile.
+      process.exit(78);
+    }
+  }
 
   let settings = {};
   let settingsStat;
@@ -354,6 +436,7 @@ try {
   }
   if (!settings || typeof settings !== "object" || Array.isArray(settings))
     fail(`Pi settings ${settingsPath} must contain a JSON object`);
+  prepareDefaultSessions(settings);
   const currentPackages = settings.packages === undefined ? [] : settings.packages;
   if (!Array.isArray(currentPackages))
     fail(`Pi settings ${settingsPath} has a non-array packages value`);
@@ -518,9 +601,15 @@ try {
 }
 NODE
 
-runuser -u herdsman -- \
-  env HOME="$home" USER=herdsman LOGNAME=herdsman \
-  /usr/local/bin/herdr integration install pi
+case "$profile_status" in
+  0)
+    runuser -u herdsman -- \
+      env HOME="$home" USER=herdsman LOGNAME=herdsman \
+      /usr/local/bin/herdr integration install pi
+    ;;
+  78) ;; # The default profile is unsafe; leave it untouched and start sshd.
+  *) exit "$profile_status" ;;
+esac
 
 /usr/sbin/sshd -t -f /etc/ssh/sshd_config
 
