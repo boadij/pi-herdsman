@@ -90,6 +90,7 @@ test("the Linux image capability selects a private UID directory and never silen
     Object.defineProperty(process, "getgid", { value: () => 34567, configurable: true });
     const unavailable = /Herdsman runtime directory unavailable/;
     assert.throws(storage.runtimeTempBase, unavailable, "redirected ancestry is not absence");
+    entries.set("/usr/local", entry("dir", 0, 0o2775, 50)); // root:staff
     entries.delete(markerDir);
     assert.equal(storage.runtimeTempBase(), tmpdir(), "older image may have no marker directory");
     entries.set(markerDir, parent);
@@ -99,6 +100,8 @@ test("the Linux image capability selects a private UID directory and never silen
     absentCode = "ENOENT";
     entries.set(marker, capability);
     entries.set(base, leaf);
+    assert.throws(storage.runtimeTempBase, /\/usr\/local must be a real root-controlled directory/);
+    entries.set("/usr/local", parent);
     assert.equal(storage.runtimeTempBase(), base);
     assert.equal(storage.herdsmanTempRoot(), join(base, "pi-herdsman-23456"));
 

@@ -423,15 +423,8 @@ function runtimeEntry(path: string, allowAbsent = false) {
   }
 }
 
-function checkRuntimeParents(paths: readonly string[], allowAbsent = false): boolean {
-  // Check top-down so ENOENT below a redirected ancestor cannot look like absence.
-  for (const path of paths) {
-    const directory = runtimeEntry(path, allowAbsent);
-    if (!directory) return false;
-    if (!directory.isDirectory() || directory.uid !== 0 || directory.mode & 0o022)
-      throw runtimeDirectoryError(path, "must be a real root-controlled directory");
-  }
-  return true;
+function rootControlled(directory: Stats): boolean {
+  return directory.uid === 0 && !(directory.mode & 0o022);
 }
 
 function checkProvisionedDirectory(path: string, uid: number, gid: number, mode: number) {
@@ -452,17 +445,21 @@ function checkProvisionedDirectory(path: string, uid: number, gid: number, mode:
 export function runtimeTempBase(): string {
   if (process.platform !== "linux") return tmpdir();
   const allowAbsent = !runtimeCapabilityObserved;
-  if (
-    !checkRuntimeParents(
-      ["/", "/usr", "/usr/local", "/usr/local/share", "/usr/local/share/pi-herdsman"],
-      allowAbsent,
-    )
-  )
-    return tmpdir();
+  // Reject redirects top-down, but native hosts need not have image permissions.
+  let unsafeParent: string | undefined;
+  const parents = ["/", "/usr", "/usr/local", "/usr/local/share", dirname(RUNTIME_MARKER)];
+  for (const path of parents) {
+    const parent = runtimeEntry(path, allowAbsent);
+    if (!parent) return tmpdir();
+    if (!parent.isDirectory()) throw runtimeDirectoryError(path, "must be a real directory");
+    if (!rootControlled(parent)) unsafeParent ??= path;
+  }
   const marker = runtimeEntry(RUNTIME_MARKER, allowAbsent);
   if (!marker) return tmpdir();
   // Remember capability observation, not validation of the writable leaf.
   runtimeCapabilityObserved = true;
+  if (unsafeParent)
+    throw runtimeDirectoryError(unsafeParent, "must be a real root-controlled directory");
   if (!marker.isFile() || marker.uid !== 0 || (marker.mode & 0o7777) !== 0o444 || marker.size !== 0)
     throw runtimeDirectoryError(
       RUNTIME_MARKER,
@@ -473,7 +470,9 @@ export function runtimeTempBase(): string {
   const gid = process.getgid?.();
   if (!uid || !gid)
     throw runtimeDirectoryError(RUNTIME_DIRECTORY, "requires a non-root UID and GID");
-  checkRuntimeParents(["/run"]);
+  const run = runtimeEntry("/run");
+  if (!run?.isDirectory() || !rootControlled(run))
+    throw runtimeDirectoryError("/run", "must be a real root-controlled directory");
   checkProvisionedDirectory(RUNTIME_DIRECTORY, 0, 0, 0o755);
   const base = `${RUNTIME_DIRECTORY}/${uid}`;
   checkProvisionedDirectory(base, uid, gid, 0o700);
