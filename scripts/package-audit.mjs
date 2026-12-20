@@ -3,32 +3,50 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
-import { nativeFiles, verifyObservers } from "./package-observers.mjs";
+import {
+  imageObserver,
+  nativeFiles,
+  provenance,
+  verifyImageObserver,
+  verifyObservers,
+} from "./package-observers.mjs";
 import { discoverAndLoadExtensions, loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 
 const root = process.cwd();
 const normalize = (path) => path.replace(/^package\//u, "");
 const npmExecPath = process.env.npm_execpath;
 if (!npmExecPath) throw new Error("package audit must run through npm");
-const [mode, sha, tarball, installed] = process.argv.slice(2);
-assert(mode === undefined || (mode === "--native" && sha), "expected --native SHA [tarball]");
+const [mode, identity, tarball, installed, extra] = process.argv.slice(2);
+const image = mode === "--image";
+assert(
+  extra === undefined &&
+    (mode === undefined || (mode === "--native" && identity) || (image && tarball)),
+  "expected --native SHA [tarball [installed]] or --image TARGET tarball [installed]",
+);
+const observers = image ? [imageObserver(identity)] : mode ? nativeFiles : [];
+function verifyDistribution(directory) {
+  const dist = resolve(directory, "dist");
+  if (image) verifyImageObserver(dist, resolve(root, "dist"), identity);
+  else if (mode) verifyObservers(dist, identity, process.platform !== "win32");
+}
 const unpacked = tarball && mkdtempSync(resolve(tmpdir(), "pi-herdsman-packed-audit-"));
 if (unpacked) process.on("exit", () => rmSync(unpacked, { recursive: true, force: true }));
 const contentRoot = unpacked ? resolve(unpacked, "package") : root;
 // GNU tar interprets Windows drive-letter archive paths as remote hosts.
 const archive = tarball && readFileSync(resolve(tarball));
-const packed = unpacked
-  ? []
-  : JSON.parse(
-      execFileSync(
-        process.execPath,
-        [npmExecPath, "pack", "--dry-run", "--json", "--ignore-scripts"],
-        {
-          cwd: root,
-          encoding: "utf8",
-        },
-      ),
-    );
+const packed =
+  unpacked && !image
+    ? []
+    : JSON.parse(
+        execFileSync(
+          process.execPath,
+          [npmExecPath, "pack", "--dry-run", "--json", "--ignore-scripts"],
+          {
+            cwd: root,
+            encoding: "utf8",
+          },
+        ),
+      );
 const files = unpacked
   ? execFileSync("tar", ["-tzf", "-"], { input: archive, encoding: "utf8" })
       .trimEnd()
@@ -51,7 +69,13 @@ if (unpacked) {
     types.length === files.length && types.every((line) => line.startsWith("-")),
     "expected regular tar entries",
   );
-  for (const name of nativeFiles.filter((name) => name !== "herdr-core-observers.json")) {
+  if (image)
+    assert.deepEqual(
+      files.map(({ path }) => normalize(path)).sort(),
+      packed[0].files.map(({ path }) => path).sort(),
+      "image tarball does not match package file set",
+    );
+  for (const name of observers.filter((name) => name !== provenance)) {
     const path = "package/dist/" + name;
     assert(
       types.some((line) => line.startsWith("-rwxr-xr-x") && line.endsWith(" " + path)),
@@ -101,9 +125,9 @@ const expectedDist = new Set([
   "dist/peer-bridge.js",
   "dist/peer-bridge.js.map",
   ...expectedDefinitions,
-  ...(mode ? nativeFiles.map((name) => "dist/" + name) : []),
+  ...observers.map((name) => "dist/" + name),
 ]);
-if (mode) verifyObservers(resolve(contentRoot, "dist"), sha, process.platform !== "win32");
+verifyDistribution(contentRoot);
 for (const path of expectedRoot)
   if (!files.some((entry) => normalize(entry.path) === path)) {
     console.error(`missing package path: ${path}`);
@@ -155,9 +179,7 @@ for (const entry of files) {
   const absolute = resolve(contentRoot, path);
   const data = readFileSync(absolute);
   const nativeObserver =
-    mode &&
-    nativeFiles.includes(path.slice("dist/".length)) &&
-    path.startsWith("dist/herdr-core-observer-");
+    observers.includes(path.slice("dist/".length)) && path.startsWith("dist/herdr-core-observer-");
   if (data.includes(0) && !nativeObserver) continue;
   let text = data.toString("utf8");
   if (nativeObserver) text = text.replace(/[^ -~]+/gu, "\n");
@@ -181,7 +203,7 @@ for (const entry of files) {
 
 if (process.exitCode) process.exit(process.exitCode);
 if (unpacked) {
-  console.log(`packed native audit passed: ${files.length} files`);
+  console.log(`packed ${mode.slice(2)} audit passed: ${files.length} files`);
   if (!installed) process.exit(0);
   for (const { path } of files) {
     const relative = normalize(path);
@@ -192,7 +214,7 @@ if (unpacked) {
       "installed bytes differ: " + relative,
     );
   }
-  if (process.platform !== "win32") verifyObservers(resolve(installed, "dist"), sha);
+  if (process.platform !== "win32") verifyDistribution(installed);
 }
 const loadRoot = installed ? resolve(installed) : root;
 

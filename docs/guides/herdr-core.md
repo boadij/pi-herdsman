@@ -1,7 +1,18 @@
 # Experimental Herdr Core
 
-On macOS with Pi 1.9.1, Core 0.1.23 and Herdr App 0.1.20, open a shell in the
-App and run this from the trusted Herdsman development checkout:
+## Installed package in the Linux container
+
+Follow the [interactive Core setup](container-deployment.md#try-experimental-herdr-core)
+to start a Core terminal with the image's `hc attach` client and run Pi with the
+installed Herdsman package. The image seeds the native observer for its Linux
+architecture. No checkout, Rust toolchain or graphical App is needed for this
+path. See [Core compatibility](container-maintenance.md#core-compatibility)
+before updating an existing home.
+
+## Development checkout on macOS
+
+With Pi 1.10.0 and Core 0.1.23, open a shell in Herdr App and run this from
+the trusted Herdsman development checkout:
 
 ```sh
 npm run build
@@ -10,16 +21,19 @@ pi -ne -e .
 
 The development build requires Rust and pins an immutable bundle and native
 helper. Keep that generation while the Lead or its Agents may still use it.
-Normal ordinary admission uses the current Pi profile and starts a fresh,
+Portable packaging and Herdr TUI do not require Rust. Use
+`npm run build -- --portable` for a Herdr TUI development build without Rust.
+
+## Working in Core
+
+Ordinary admission uses the current Pi profile and starts a fresh,
 persistent Pi session. Explicit restore is described below. Flexible and
 Orchestrator use the same profiles, default setting,
 and `/lead`, `/lead-flexible`, and `/lead-orchestrate` commands as Herdr TUI.
 Switching mode changes the Lead's instructions and tool policy, not its role
 or session identity. The shared menus use Pi's selection keybindings.
-Portable packaging and Herdr TUI do not require Rust. Use
-`npm run build -- --portable` for a Herdr TUI development build without Rust.
 
-Core uses native App layout. The verified Core/App pair has no supported API to
+Core uses native layout. Core 0.1.23 with App 0.1.20 has no supported API to
 place an existing verified terminal in an exact destination; tab, subtree and
 split placement are unavailable under Core. Refusal leaves placement settings
 unchanged and does not dispatch an Agent. Herdr TUI placement is unchanged.

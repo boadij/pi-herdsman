@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
-import { provenance, targets, verifyArchitecture, verifyObservers } from "./package-observers.mjs";
+import {
+  imageObserver,
+  provenance,
+  targets,
+  verifyArchitecture,
+  verifyObservers,
+} from "./package-observers.mjs";
 
 function header(target) {
   const data = Buffer.alloc(64);
@@ -57,3 +64,48 @@ test("observer provenance binds the complete executable set to its source and by
   writeFileSync(path, Buffer.concat([header(targets[0]), Buffer.from("changed")]));
   assert.throws(() => verifyObservers(dist, sha, false));
 });
+
+test("image observers are limited to Linux build targets", () => {
+  for (const target of ["linux-arm64", "linux-x64"])
+    assert.equal(imageObserver(target), "herdr-core-observer-" + target);
+  for (const target of ["darwin-x64", "linux-amd64", "linux-ia32", ""])
+    assert.throws(() => imageObserver(target), /unsupported image target/);
+});
+
+test(
+  "image audit binds the packed observer to the build",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const root = mkdtempSync(join(tmpdir(), "herdsman-image-audit-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    for (const name of ["package.json", "README.md", "CHANGELOG.md", "LICENSE", "skills"])
+      cpSync(name, join(root, name), { recursive: true });
+    for (const name of ["agents", "coordinators"]) {
+      for (const directory of ["extension", "dist"])
+        cpSync(join("extension", name), join(root, directory, name), { recursive: true });
+    }
+    for (const name of ["index.js", "index.js.map", "peer-bridge.js", "peer-bridge.js.map"])
+      writeFileSync(join(root, "dist", name), "");
+    const target = "linux-arm64";
+    const helper = join(root, "dist", imageObserver(target));
+    writeFileSync(helper, header(target), { mode: 0o755 });
+    const run = (file, args) =>
+      execFileSync(file, args, { cwd: root, encoding: "utf8", stdio: "pipe" });
+    const pack = () => run("npm", ["pack", "--silent", "--ignore-scripts"]).trim();
+    const tarball = pack();
+    const audit = () =>
+      run(process.execPath, [resolve("scripts/package-audit.mjs"), "--image", target, tarball]);
+    assert.match(audit(), /packed image audit passed/);
+    writeFileSync(helper, Buffer.concat([header(target), Buffer.from("changed")]));
+    assert.throws(audit, /image observer differs from build/);
+    chmodSync(helper, 0o644);
+    pack();
+    chmodSync(helper, 0o755);
+    assert.throws(audit, /expected archived executable mode/);
+    writeFileSync(join(root, "dist", imageObserver("linux-x64")), header("linux-x64"), {
+      mode: 0o755,
+    });
+    pack();
+    assert.throws(audit, /unexpected package path: dist\/herdr-core-observer-linux-x64/);
+  },
+);

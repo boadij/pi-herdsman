@@ -183,6 +183,7 @@ function classify(paths) {
     }
 
     if (path === "scripts/smoke.mjs" || path === "scripts/smoke-faux.mjs") {
+      smoke();
       tests = true;
       smokeTui = true;
       smokeCore = true;
@@ -212,6 +213,7 @@ function classify(paths) {
       path === ".github/workflows/npm-prepare.yml" ||
       path === "scripts/package-observers.mjs"
     ) {
+      if (path === "scripts/package-observers.mjs") smoke();
       tests = true;
       packageCheck = true;
       packageNative = true;
@@ -219,6 +221,7 @@ function classify(paths) {
     }
 
     if (path === "scripts/package-audit.mjs") {
+      smoke();
       packageCheck = true;
       peer = true;
       continue;
@@ -236,7 +239,7 @@ function classify(paths) {
       continue;
     }
 
-    if (path === "scripts/container-smoke.sh") {
+    if (path === "scripts/container-smoke.sh" || path === "scripts/container-core-smoke.sh") {
       smoke();
       continue;
     }
@@ -715,7 +718,7 @@ if (process.argv[2] === "--self-test") {
     format: true,
     tests: true,
     package: true,
-    container: "none",
+    container: "smoke",
     smoke_tui: true,
     smoke_core: true,
     smoke_cross: true,
@@ -908,13 +911,24 @@ if (process.argv[2] === "--self-test") {
     "scripts/worktree-hook.test.mjs",
   ])
     expectOnly(path, { format: true, tests: true });
-  for (const path of [
-    ".github/workflows/preview.yml",
-    ".github/workflows/npm-prepare.yml",
-    "scripts/package-observers.mjs",
-  ])
+  for (const path of [".github/workflows/preview.yml", ".github/workflows/npm-prepare.yml"])
     expectOnly(path, { format: true, tests: true, package: true, package_native: true });
+  expectOnly("scripts/container-core-smoke.sh", { container: "smoke" });
+  expectOnly("scripts/package-audit.mjs", {
+    format: true,
+    package: true,
+    peer: true,
+    container: "smoke",
+  });
+  expectOnly("scripts/package-observers.mjs", {
+    format: true,
+    tests: true,
+    package: true,
+    package_native: true,
+    container: "smoke",
+  });
   expectOnly("scripts/smoke-faux.mjs", {
+    container: "smoke",
     package: true,
     format: true,
     tests: true,

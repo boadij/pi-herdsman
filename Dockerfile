@@ -7,6 +7,7 @@ ARG MISE_VERSION=2026.12.14
 FROM ${NODE_IMAGE} AS metadata
 WORKDIR /src
 COPY package.json package-lock.json ./
+ARG TARGETARCH
 RUN node -e '\
 const fs = require("node:fs"); \
 const manifest = require("./package.json"); \
@@ -16,6 +17,16 @@ if (!runtime?.pi || !runtime.herdr?.version || !runtime.herdr?.sha256) \
   throw new Error("runtime metadata missing"); \
 if (lock.version !== manifest.version || lock.packages[""].version !== manifest.version) \
   throw new Error("package and lockfile versions differ"); \
+const arch = { amd64: "x64", arm64: "arm64" }[process.env.TARGETARCH]; \
+if (!arch || arch !== process.arch) throw new Error("unsupported target architecture"); \
+const target = "linux-" + arch; \
+const {version, archives} = runtime.herdrCore; \
+const {name, sha256} = archives[target]; \
+if (!/^[0-9]+[.][0-9]+[.][0-9]+$/.test(version) || !/^[a-zA-Z0-9._-]+[.]tar[.]gz$/.test(name) || !/^[a-f0-9]{64}$/.test(sha256)) \
+  throw new Error("invalid Core archive pin"); \
+fs.writeFileSync("/core-target", target); \
+fs.writeFileSync("/core-runtime.json", JSON.stringify({version, name, sha256})); \
+fs.writeFileSync("/image-contract.json", JSON.stringify({schemaVersion: 1, piVersion: runtime.pi, coreVersion: version}), {mode: 0o444}); \
 fs.writeFileSync("/pi-version", runtime.pi); \
 fs.writeFileSync("/herdr-runtime.json", JSON.stringify(runtime.herdr)); \
 manifest.version = lock.version = lock.packages[""].version = "0.0.0"; \
@@ -23,9 +34,21 @@ fs.mkdirSync("/deps"); \
 fs.writeFileSync("/deps/package.json", JSON.stringify(manifest)); \
 fs.writeFileSync("/deps/package-lock.json", JSON.stringify(lock));'
 
+FROM rust:1.96.1-slim-trixie AS observer
+WORKDIR /src
+COPY extension/native/herdr-core-observer/ extension/native/herdr-core-observer/
+COPY scripts/build-herdr-core-observer.sh scripts/
+# Use the same isolated staging layout as native npm preparation.
+RUN cargo fetch --locked --manifest-path extension/native/herdr-core-observer/Cargo.toml \
+ && mkdir /observer && touch /observer/index.js \
+ && RUSTFLAGS="--remap-path-prefix=$PWD=/source --remap-path-prefix=$CARGO_HOME=/cargo" \
+    sh scripts/build-herdr-core-observer.sh /observer \
+ && install -Dm 0644 "$CARGO_HOME"/registry/src/*/libc-*/LICENSE-MIT /licenses/herdr-core-observer-libc-LICENSE-MIT
+
 FROM ${NODE_IMAGE} AS package
 
-WORKDIR /src
+# Keep the audited checkout path distinct from standard Rust /src paths.
+WORKDIR /build/pi-herdsman
 
 COPY --from=metadata /deps/ ./
 RUN npm ci
@@ -40,8 +63,13 @@ COPY docs ./docs
 COPY skills ./skills
 
 RUN npm run build -- --portable \
- && npm run package:audit \
+ && npm run package:audit
+
+COPY --from=metadata /core-target /core-target
+COPY --from=observer --chmod=0755 /observer/herdr-core-observer-* ./dist/
+RUN target="$(cat /core-target)" \
  && tarball="$(npm pack --ignore-scripts --silent)" \
+ && npm run package:audit -- --image "$target" "$tarball" \
  && mv "$tarball" /pi-herdsman-seed.tgz \
  && mkdir /package \
  && tar -xzf /pi-herdsman-seed.tgz -C /package --strip-components=1
@@ -54,7 +82,8 @@ FROM package AS seeds
 COPY --from=companions /optional-seeds /optional-seeds
 COPY --from=companions /optional-unpacked /optional-unpacked
 COPY docker/bundled-extensions.cjs /bundled-extensions.cjs
-RUN node /bundled-extensions.cjs assemble
+RUN node /bundled-extensions.cjs assemble \
+ && npm run package:audit -- --image "$(cat /core-target)" /pi-herdsman-seed.tgz /npm-seed/node_modules/pi-herdsman
 
 # Only build-time utilities; the independently refreshed system stage below
 # owns the actual Debian packages shipped to users.
@@ -84,6 +113,23 @@ RUN set -eu; \
     rm -f /tmp/SHA256SUMS "/tmp/$asset"; \
     mkdir -p /licenses; \
     curl -fsSL "https://raw.githubusercontent.com/earendil-works/pi/v${pi_version}/LICENSE" -o /licenses/pi-LICENSE
+
+FROM artifact-tools AS herdr-core
+COPY --from=metadata /core-runtime.json /tmp/core-runtime.json
+RUN set -eu; \
+    version="$(node -p 'require("/tmp/core-runtime.json").version')"; \
+    name="$(node -p 'require("/tmp/core-runtime.json").name')"; \
+    sha256="$(node -p 'require("/tmp/core-runtime.json").sha256')"; \
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
+      "https://releases.herdr.dev/core/$version/$name" -o /tmp/core.tar.gz; \
+    printf '%s  %s\n' "$sha256" /tmp/core.tar.gz | sha256sum -c -; \
+    tar -xzf /tmp/core.tar.gz -C /tmp herdr-core LICENSE THIRD-PARTY-NOTICES; \
+    install -Dm 0755 /tmp/herdr-core /opt/herdr-core/herdr-core; \
+    test "$(/opt/herdr-core/herdr-core --version)" = "hc $version"; \
+    for notice in LICENSE THIRD-PARTY-NOTICES; do \
+      test -s "/tmp/$notice"; \
+      install -Dm 0644 "/tmp/$notice" "/licenses/herdr-core-$notice"; \
+    done
 
 FROM artifact-tools AS herdr
 ARG TARGETARCH
@@ -211,7 +257,11 @@ COPY --link docker/mise.toml docker/mise.lock /opt/pi-herdsman-cli/
 COPY --link docker/cli-go-NOTICES.txt docker/cli-rust-NOTICES.txt docker/fd-jemalloc-COPYING.txt /usr/share/doc/pi-herdsman/third-party/
 RUN git lfs install --system --skip-repo
 
-COPY --link --from=pi /opt/pi /opt/pi
+COPY --link --from=herdr-core /opt/herdr-core /opt/herdr-core
+COPY --link --from=herdr-core /licenses/ /usr/share/doc/pi-herdsman/third-party/
+COPY --link --from=observer /licenses/ /usr/share/doc/pi-herdsman/third-party/
+COPY --link --from=metadata /image-contract.json /usr/local/share/pi-herdsman/image-contract.json
+COPY --link --from=pi --chown=0:0 /opt/pi /opt/pi
 COPY --link --from=pi /licenses/ /usr/share/doc/pi-herdsman/third-party/
 COPY --link --chmod=0755 docker/pi /usr/local/bin/pi
 COPY --link --chmod=0755 docker/pi-container-update /usr/local/bin/pi-container-update
