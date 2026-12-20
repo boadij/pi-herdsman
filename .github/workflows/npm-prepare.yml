@@ -75,7 +75,7 @@ jobs:
 
   pack:
     needs: observers
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       integrity: ${{ steps.pack.outputs.integrity }}
       node_version: ${{ steps.pack.outputs.node_version }}
@@ -226,7 +226,7 @@ jobs:
   accepted:
     needs: [pack, package-installed]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       integrity: ${{ needs.pack.outputs.integrity }}
     steps:
