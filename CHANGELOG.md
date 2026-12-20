@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.60.1](https://github.com/boadij/pi-herdsman/compare/v0.60.0...v0.60.1) (2026-12-20)
+
+
+### Fixes
+
+* **container:** start trusted Core for remote App terminals ([#1407](https://github.com/boadij/pi-herdsman/issues/1407)) ([@boadij](https://github.com/boadij)) ([124bae8](https://github.com/boadij/pi-herdsman/commit/124bae8fcb32d43c8b19ad97d111879e0b104851))
+
+
+### Other Changes
+
+* **deps:** update dependency ubuntu to v26 ([#1408](https://github.com/boadij/pi-herdsman/issues/1408)) ([@renovate](https://github.com/renovate)[bot]) ([8cf30df](https://github.com/boadij/pi-herdsman/commit/8cf30dffb732262a336f4be379fba724178a1bce))
+
 ## [0.60.0](https://github.com/boadij/pi-herdsman/compare/v0.59.3...v0.60.0) (2026-12-20)
 
 
