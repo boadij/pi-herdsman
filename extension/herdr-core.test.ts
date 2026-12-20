@@ -23,6 +23,7 @@ import test, { mock } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as coreInstallation from "./core-installation.ts";
 import * as nativeProcess from "./herdr-core-process.ts";
+import { herdsmanTempRoot } from "./storage.ts";
 import type {
   CoreProcessDetail,
   CoreProcessObservation,
@@ -226,8 +227,10 @@ test(
     const sessions = join(lane, "sessions");
     const run = join(lane, "run");
     const tmp = join(lane, "tmp");
+    const tmpAlias = join(lane, "tmp-alias");
     const home = realpathSync(userInfo().homedir);
     for (const dir of [profile, sessions, run, tmp]) mkdirSync(dir, { mode: 0o700 });
+    symlinkSync(tmp, tmpAlias);
     const endpoint = join(run, "core.sock");
     helperFile = join(lane, "helper");
     terminalArgv[0] = helperFile;
@@ -324,6 +327,7 @@ test(
               assert.equal(request.params.on, undefined);
               assert.equal(request.params.cwd, launchCwd);
               assert.equal({ HOME: "/core-default-home", ...request.params.env }.HOME, home);
+              assert.equal(request.params.env.TMPDIR, tmp);
               if (ordinaryLaunch) {
                 assert.ok(
                   authorized,
@@ -407,10 +411,11 @@ test(
         HC_TERMINAL_SOCKET: endpoint,
         PI_CODING_AGENT_DIR: profile,
         PI_CODING_AGENT_SESSION_DIR: sessions,
-        TMPDIR: tmp,
+        TMPDIR: tmpAlias,
         HOME: home,
         PATH: "/usr/bin:/bin",
       });
+      assert.equal(herdsmanTempRoot(), join(tmpAlias, `pi-herdsman-${process.getuid!()}`));
       delete process.env.PI_HERDSMAN_CORE_PROFILE_PROOF;
       await assert.rejects(observeManagedCoreSession(ctx), /missing exact managed profile/);
       process.env.PI_HERDSMAN_CORE_PROFILE_PROOF = profileProof;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   chmodSync as realChmodSync,
   mkdirSync,
@@ -40,6 +41,106 @@ import {
   persistPeerAttachment,
   persistPeerResultArtifact,
 } from "./storage.ts";
+
+test("the Linux image capability selects a private UID directory and never silently downgrades", async (t) => {
+  const markerDir = "/usr/local/share/pi-herdsman";
+  const marker = markerDir + "/runtime-dir-v1";
+  const runtime = "/run/pi-herdsman";
+  const base = runtime + "/23456";
+  const entry = (kind: "dir" | "file" | "link", uid: number, mode: number, gid = 0, size = 0) => ({
+    isDirectory: () => kind === "dir",
+    isFile: () => kind === "file",
+    uid,
+    gid,
+    mode,
+    size,
+  });
+  const parent = entry("dir", 0, 0o755);
+  const capability = entry("file", 0, 0o444);
+  const leaf = entry("dir", 23456, 0o700, 34567);
+  const entries = new Map(
+    ["/", "/usr", "/usr/local", "/usr/local/share", markerDir, "/run", runtime].map((path) => [
+      path,
+      parent,
+    ]),
+  );
+  const storage = (await import(
+    new URL("./storage.ts?runtime-layout", import.meta.url).href
+  )) as typeof import("./storage.ts");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const getuid = Object.getOwnPropertyDescriptor(process, "getuid");
+  const getgid = Object.getOwnPropertyDescriptor(process, "getgid");
+  let uid = 23456;
+  let absentCode = "ENOENT";
+  const lstat = t.mock.method(fs, "lstatSync", (path: string) => {
+    const value = entries.get(path);
+    if (value) return value;
+    throw Object.assign(new Error("fixture lstat failed"), { code: absentCode });
+  });
+  const mkdir = t.mock.method(fs, "mkdirSync", () => {
+    assert.fail("the runtime resolver must not provision directories");
+  });
+  syncBuiltinESMExports();
+  try {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    entries.set(markerDir, entry("link", 0, 0o777));
+    assert.equal(storage.runtimeTempBase(), tmpdir(), "non-Linux ignores image paths");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    Object.defineProperty(process, "getuid", { value: () => uid, configurable: true });
+    Object.defineProperty(process, "getgid", { value: () => 34567, configurable: true });
+    const unavailable = /Herdsman runtime directory unavailable/;
+    assert.throws(storage.runtimeTempBase, unavailable, "redirected ancestry is not absence");
+    entries.delete(markerDir);
+    assert.equal(storage.runtimeTempBase(), tmpdir(), "older image may have no marker directory");
+    entries.set(markerDir, parent);
+    assert.equal(storage.runtimeTempBase(), tmpdir(), "older image may have no marker");
+    absentCode = "EACCES";
+    assert.throws(storage.runtimeTempBase, unavailable, "inaccessible marker is not absence");
+    absentCode = "ENOENT";
+    entries.set(marker, capability);
+    entries.set(base, leaf);
+    assert.equal(storage.runtimeTempBase(), base);
+    assert.equal(storage.herdsmanTempRoot(), join(base, "pi-herdsman-23456"));
+
+    for (const [path, invalid] of [
+      [marker, entry("link", 0, 0o777)],
+      [marker, entry("file", 23456, 0o444)],
+      [marker, entry("file", 0, 0o644)],
+      [marker, entry("file", 0, 0o444, 0, 1)],
+      [markerDir, entry("dir", 0, 0o775)],
+      ["/run", entry("link", 0, 0o777)],
+      [runtime, entry("dir", 23456, 0o755)],
+      [runtime, entry("dir", 0, 0o755, 34567)],
+      [runtime, entry("dir", 0, 0o700)],
+      [base, entry("link", 23456, 0o777, 34567)],
+      [base, entry("dir", 1000, 0o700, 34567)],
+      [base, entry("dir", 23456, 0o700, 1000)],
+      [base, entry("dir", 23456, 0o750, 34567)],
+    ] as const) {
+      const valid = entries.get(path)!;
+      entries.set(path, invalid);
+      assert.throws(storage.herdsmanTempRoot, unavailable, path);
+      entries.set(path, valid);
+    }
+    uid = 0;
+    assert.throws(storage.runtimeTempBase, /requires a non-root UID/);
+    uid = 23456;
+    entries.delete(base);
+    assert.throws(storage.runtimeTempBase, unavailable, "missing runtime leaf");
+    entries.set(base, leaf);
+    entries.delete(marker);
+    assert.throws(storage.runtimeTempBase, unavailable, "observed marker disappeared");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    if (getuid) Object.defineProperty(process, "getuid", getuid);
+    else Reflect.deleteProperty(process, "getuid");
+    if (getgid) Object.defineProperty(process, "getgid", getgid);
+    else Reflect.deleteProperty(process, "getgid");
+    mkdir.mock.restore();
+    lstat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("Node-only agent directory resolution matches Pi 1.3.0", () => {
   const original = process.env.PI_CODING_AGENT_DIR;

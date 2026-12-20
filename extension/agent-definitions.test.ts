@@ -71,6 +71,7 @@ import {
   type Frontmatter,
 } from "./agent-definitions.ts";
 import { registerSkillLoader } from "./skill-loader.ts";
+import { herdsmanTempRoot } from "./storage.ts";
 
 function discoverRoleDefinition(name: string, options?: Parameters<typeof resolveDefinition>[2]) {
   return resolveDefinition(
@@ -2025,9 +2026,10 @@ test("transports complex prompts through a private temporary file", () => {
   try {
     assert.equal(readFileSync(promptPath, "utf8"), body);
     assertPosixMode(promptPath, 0o600);
-    const tempRoot = join(tmpdir(), `pi-herdsman-${process.getuid?.() ?? "user"}`);
+    const tempRoot = herdsmanTempRoot();
+    assert.equal(dirname(promptPath), join(tempRoot, "prompts"));
     assertPosixMode(tempRoot, 0o700);
-    assertPosixMode(join(tempRoot, "prompts"), 0o700);
+    assertPosixMode(dirname(promptPath), 0o700);
     const launch = agentLaunchArgs(
       {
         category: "agent" as const,

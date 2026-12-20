@@ -403,8 +403,85 @@ export function herdsmanConfigPath(): string {
   return join(herdsmanDataRoot(), "config.json");
 }
 
+const RUNTIME_MARKER = "/usr/local/share/pi-herdsman/runtime-dir-v1";
+const RUNTIME_DIRECTORY = "/run/pi-herdsman";
+let runtimeCapabilityObserved = false;
+
+function runtimeDirectoryError(path: string, detail: string, cause?: unknown) {
+  return new Error(
+    `Herdsman runtime directory unavailable: ${path} ${detail}. Check container startup diagnostics and restore the image runtime layout.`,
+    { cause },
+  );
+}
+
+function runtimeEntry(path: string, allowAbsent = false) {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (allowAbsent && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw runtimeDirectoryError(path, "could not be inspected", error);
+  }
+}
+
+function checkRuntimeParents(paths: readonly string[], allowAbsent = false): boolean {
+  // Check top-down so ENOENT below a redirected ancestor cannot look like absence.
+  for (const path of paths) {
+    const directory = runtimeEntry(path, allowAbsent);
+    if (!directory) return false;
+    if (!directory.isDirectory() || directory.uid !== 0 || directory.mode & 0o022)
+      throw runtimeDirectoryError(path, "must be a real root-controlled directory");
+  }
+  return true;
+}
+
+function checkProvisionedDirectory(path: string, uid: number, gid: number, mode: number) {
+  const directory = runtimeEntry(path);
+  if (
+    !directory?.isDirectory() ||
+    directory.uid !== uid ||
+    directory.gid !== gid ||
+    (directory.mode & 0o7777) !== mode
+  )
+    throw runtimeDirectoryError(
+      path,
+      `must be a real directory owned by ${uid}:${gid} with mode 0${mode.toString(8)}`,
+    );
+}
+
+/** Resolve shared image storage independently of Core or the inherited shell environment. */
+export function runtimeTempBase(): string {
+  if (process.platform !== "linux") return tmpdir();
+  const allowAbsent = !runtimeCapabilityObserved;
+  if (
+    !checkRuntimeParents(
+      ["/", "/usr", "/usr/local", "/usr/local/share", "/usr/local/share/pi-herdsman"],
+      allowAbsent,
+    )
+  )
+    return tmpdir();
+  const marker = runtimeEntry(RUNTIME_MARKER, allowAbsent);
+  if (!marker) return tmpdir();
+  // Remember capability observation, not validation of the writable leaf.
+  runtimeCapabilityObserved = true;
+  if (!marker.isFile() || marker.uid !== 0 || (marker.mode & 0o7777) !== 0o444 || marker.size !== 0)
+    throw runtimeDirectoryError(
+      RUNTIME_MARKER,
+      "must be an empty root-owned regular file with mode 0444",
+    );
+
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (!uid || !gid)
+    throw runtimeDirectoryError(RUNTIME_DIRECTORY, "requires a non-root UID and GID");
+  checkRuntimeParents(["/run"]);
+  checkProvisionedDirectory(RUNTIME_DIRECTORY, 0, 0, 0o755);
+  const base = `${RUNTIME_DIRECTORY}/${uid}`;
+  checkProvisionedDirectory(base, uid, gid, 0o700);
+  return base;
+}
+
 export function herdsmanTempRoot(): string {
-  return join(tmpdir(), `pi-herdsman-${process.getuid?.() ?? "user"}`);
+  return join(runtimeTempBase(), `pi-herdsman-${process.getuid?.() ?? "user"}`);
 }
 
 function validateResultId(requestId: string): void {

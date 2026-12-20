@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, normalize } from "node:path";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { readPiSessionHeaderIdentity } from "./herdr.ts";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
@@ -23,6 +23,7 @@ import {
 } from "./core-installation.ts";
 import { freshTerminalRootSessionId } from "./mailbox.ts";
 import { sessionActivationLockPath } from "./lock.ts";
+import { runtimeTempBase } from "./storage.ts";
 import { TerminalLaunchUnverified, type ExecutionObservation } from "./terminal-backend.ts";
 import packageMetadata from "../package.json" with { type: "json" };
 
@@ -345,7 +346,7 @@ function normalSettings(
 ): CoreLaunchConfig {
   const { core, pi, profile, proof } = installed;
   const home = realpathSync(userInfo().homedir);
-  const tmp = realpathSync(tmpdir());
+  const tmp = realpathSync(runtimeTempBase());
   const uid = process.getuid?.();
   const path = process.env.PATH;
   check(uid && process.env.HOME === home, "noncanonical Pi home");

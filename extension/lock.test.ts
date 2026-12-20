@@ -1,5 +1,7 @@
 import { deepEqual, equal, throws } from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { fork } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   lstatSync,
@@ -21,6 +23,7 @@ import { test } from "node:test";
 import {
   acquireCoordinatorAdmission,
   acquireProcessLock,
+  acquireSessionActivationLock,
   claimProcessLock,
   coordinatorAdmissionClaimIsCurrent,
   coordinatorAdmissionLockPath,
@@ -37,6 +40,52 @@ const metadataNames = [".DS_Store", "desktop.ini", "Thumbs.db", ".directory"];
 function temporaryPath(): string {
   return join(mkdtempSync(join(tmpdir(), "pi-herdsman-lock-")), "lock");
 }
+
+test("session activation contends across processes with distinct inherited TMPDIRs", async () => {
+  const profile = realpathSync(mkdtempSync(join(tmpdir(), "activation-profile-")));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = profile;
+  const session = join(profile, "session.jsonl");
+  const otherTmp = join(profile, "other-tmp");
+  try {
+    const image =
+      process.platform === "linux" &&
+      lstatSync("/usr/local/share/pi-herdsman/runtime-dir-v1", { throwIfNoEntry: false });
+    writeFileSync(session, "");
+    writeFileSync(join(profile, "other.jsonl"), "");
+    // Native hosts need two aliases of one physical temp directory. The image
+    // must coordinate even when the two OS temp directories are unrelated.
+    if (image) {
+      mkdirSync(otherTmp);
+      const uid = process.getuid!();
+      equal(herdsmanTempRoot(), `/run/pi-herdsman/${uid}/pi-herdsman-${uid}`);
+    } else symlinkSync(realpathSync(tmpdir()), otherTmp, "junction");
+    const lease = acquireSessionActivationLock(session, true);
+    try {
+      const child = fork(new URL("./lock-contender.ts", import.meta.url), [session], {
+        env: { ...process.env, TMPDIR: otherTmp, TEMP: otherTmp },
+        execArgv: [],
+        timeout: 5000,
+      });
+      const closed = once(child, "close");
+      try {
+        deepEqual(await Promise.race([once(child, "message"), closed]), ["occupied", undefined]);
+        lease.release();
+        child.send("released");
+        deepEqual(await closed, [0, null]);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await closed;
+      }
+    } finally {
+      lease.release();
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
 
 test("claim wrapper publishes a complete claim and releases exactly", () => {
   const path = temporaryPath();
@@ -197,6 +246,12 @@ test("Coordinator admission namespaces verified Core identities independently of
         /HERDR_SOCKET_PATH is required/,
       );
       throws(() => acquireCoordinatorAdmission(profile, coreA), /Coordinator admission is busy/);
+      const herdrLease = acquireCoordinatorAdmission(profile, coreA.endpoint);
+      try {
+        equal(coordinatorAdmissionClaimIsCurrent(herdrLease.claim, profile, coreA.endpoint), true);
+      } finally {
+        herdrLease.release();
+      }
     } finally {
       lease.release();
     }

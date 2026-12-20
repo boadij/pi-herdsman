@@ -27,6 +27,7 @@ if (!/^[0-9]+[.][0-9]+[.][0-9]+$/.test(version) || !/^[a-zA-Z0-9._-]+[.]tar[.]gz
 fs.writeFileSync("/core-target", target); \
 fs.writeFileSync("/core-runtime.json", JSON.stringify({version, name, sha256})); \
 fs.writeFileSync("/image-contract.json", JSON.stringify({schemaVersion: 1, piVersion: runtime.pi, coreVersion: version}), {mode: 0o444}); \
+fs.writeFileSync("/runtime-dir-v1", ""); \
 fs.writeFileSync("/pi-version", runtime.pi); \
 fs.writeFileSync("/herdr-runtime.json", JSON.stringify(runtime.herdr)); \
 manifest.version = lock.version = lock.packages[""].version = "0.0.0"; \
@@ -233,14 +234,15 @@ RUN groupmod -n herdsman node \
 
 RUN cat >> /etc/bash.bashrc <<'EOF'
 
-# Open Herdr for direct interactive access. Herdr panes set HERDR_ENV=1.
+# Open Herdr for direct interactive access, not inside Herdr TUI or Core.
 if [ "$(id -un)" = herdsman ]; then
   export HOME=/home/herdsman
   export USER=herdsman
   export LOGNAME=herdsman
-  export PATH=/home/herdsman/.local/share/mise/shims:/home/herdsman/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  export PATH=/opt/herdr-core:/home/herdsman/.local/share/mise/shims:/home/herdsman/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-  if [ -t 0 ] && [ -t 1 ] && [ "${HERDR_ENV:-}" != 1 ] && command -v herdr >/dev/null 2>&1; then
+  if [ -t 0 ] && [ -t 1 ] && [ "${HERDR_ENV:-}" != 1 ] &&
+    [[ ! -v HC_TERMINAL_ID && ! -v HC_TERMINAL_SOCKET ]] && command -v herdr >/dev/null 2>&1; then
     herdr
   fi
 fi
@@ -261,6 +263,7 @@ COPY --link --from=herdr-core /opt/herdr-core /opt/herdr-core
 COPY --link --from=herdr-core /licenses/ /usr/share/doc/pi-herdsman/third-party/
 COPY --link --from=observer /licenses/ /usr/share/doc/pi-herdsman/third-party/
 COPY --link --from=metadata /image-contract.json /usr/local/share/pi-herdsman/image-contract.json
+COPY --link --from=metadata --chown=0:0 --chmod=0444 /runtime-dir-v1 /usr/local/share/pi-herdsman/runtime-dir-v1
 COPY --link --from=pi --chown=0:0 /opt/pi /opt/pi
 COPY --link --from=pi /licenses/ /usr/share/doc/pi-herdsman/third-party/
 COPY --link --chmod=0755 docker/pi /usr/local/bin/pi
