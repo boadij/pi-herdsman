@@ -14,7 +14,7 @@ const optionalPackages = [
   },
   {
     name: "pi-bots",
-    version: "0.15.0",
+    version: "0.15.1",
     extension: "./extensions/index.ts",
     file: "extensions/index.ts",
   },
