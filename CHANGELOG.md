@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.60.0](https://github.com/boadij/pi-herdsman/compare/v0.59.3...v0.60.0) (2026-12-20)
+
+
+### Features
+
+* **core:** integrate native Core with modular orchestration ([#1281](https://github.com/boadij/pi-herdsman/issues/1281)) ([@boadij](https://github.com/boadij)) ([d339eed](https://github.com/boadij/pi-herdsman/commit/d339eed0c5f7f38e21d805fc02a96684ad7ffb24))
+
+
+### Fixes
+
+* **smoke:** pin owned peer keys and verify SSH readiness ([#1387](https://github.com/boadij/pi-herdsman/issues/1387)) ([@boadij](https://github.com/boadij)) ([33bd730](https://github.com/boadij/pi-herdsman/commit/33bd73091bab53b45b1946e9c55fe0265c692f59))
+
+
+### CI
+
+* classify mailbox test support as test-only ([#1386](https://github.com/boadij/pi-herdsman/issues/1386)) ([@boadij](https://github.com/boadij)) ([5acb8c0](https://github.com/boadij/pi-herdsman/commit/5acb8c05993689bbc05f5317cb792a37997d3c24))
+
+
+### Other Changes
+
+* **deps:** update dependency pi-bots to v0.15.1 ([#1393](https://github.com/boadij/pi-herdsman/issues/1393)) ([@renovate](https://github.com/renovate)[bot]) ([7bb2196](https://github.com/boadij/pi-herdsman/commit/7bb2196d911f543eb3b7f49547dd24655e345b94))
+* **deps:** update dependency pi-bots to v0.16.0 ([#1397](https://github.com/boadij/pi-herdsman/issues/1397)) ([@renovate](https://github.com/renovate)[bot]) ([6cde539](https://github.com/boadij/pi-herdsman/commit/6cde53979611d2b1962c5f55b578edb7407bd811))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.13 ([#1385](https://github.com/boadij/pi-herdsman/issues/1385)) ([@renovate](https://github.com/renovate)[bot]) ([a6b25a9](https://github.com/boadij/pi-herdsman/commit/a6b25a9890d24fdd7b9a0fc670687ec9ab68490b))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.14 ([#1394](https://github.com/boadij/pi-herdsman/issues/1394)) ([@renovate](https://github.com/renovate)[bot]) ([1722d7b](https://github.com/boadij/pi-herdsman/commit/1722d7bf4136b047f540fe5a2297c390181c4e43))
+* **deps:** update rust crate libc to v0.2.192 ([#1403](https://github.com/boadij/pi-herdsman/issues/1403)) ([@renovate](https://github.com/renovate)[bot]) ([ad128bc](https://github.com/boadij/pi-herdsman/commit/ad128bca465348a1477890532293a8aa48b09df8))
+* **deps:** update rust docker tag to v1.100.1 ([#1404](https://github.com/boadij/pi-herdsman/issues/1404)) ([@renovate](https://github.com/renovate)[bot]) ([104a4ba](https://github.com/boadij/pi-herdsman/commit/104a4ba70e0b0099fd8ac8985a085e677e3d3962))
+
 ## [0.59.3](https://github.com/boadij/pi-herdsman/compare/v0.59.2...v0.59.3) (2026-12-18)
 
 
