@@ -35,6 +35,7 @@ const clientEnv = {
   XDG_CONFIG_HOME: join(client, "config"),
   PATH: "/usr/bin:/bin",
 };
+const clientSocket = join(clientEnv.XDG_STATE_HOME, "herdr-core/default/default.sock");
 const sshConfig = join(client, "ssh_config");
 const herdr = "/usr/local/bin/herdr";
 const tuiStatus = async () => JSON.parse(await ssh("server", herdr + " status --json")).server;
@@ -46,6 +47,8 @@ const label = herdrCoreCases[0].labels[0];
 let provider;
 let observedChild;
 let owned;
+let attached = false;
+let clientServer;
 
 const run = async (command, args) =>
   (await exec(command, args, { env: clientEnv, timeout: 10000 })).stdout;
@@ -75,16 +78,20 @@ async function processGeneration(pid) {
   }
 }
 
-async function listener(exe) {
-  const socket = await lstat(endpoint);
+async function listener(exe, socketPath = endpoint) {
+  const socket = await lstat(socketPath);
   assert.ok(socket.isSocket() && socket.uid === process.getuid());
   const rows = (await readFile("/proc/net/unix", "utf8"))
     .trim()
     .split("\n")
     .map((row) => row.trim().split(/\s+/u))
-    .filter((row) => row[3] === "00010000" && row[7] === endpoint);
+    .filter((row) => row[3] === "00010000" && row[7] === socketPath);
   assert.equal(rows.length, 1, "one default listening Unix socket");
-  const { pid, core: identity } = JSON.parse(await ssh("server", path + " server status"));
+  const { pid, core: identity } = JSON.parse(
+    socketPath === endpoint
+      ? await ssh("server", path + " server status")
+      : await core("server", "status"),
+  );
   const start = await processGeneration(pid);
   assert.ok(start && /^[a-f0-9]{32}$/u.test(identity.id));
   assert.equal(await readlink("/proc/" + pid + "/exe"), exe);
@@ -106,16 +113,39 @@ async function listener(exe) {
   return { pid, start, id: identity.id, inode: rows[0][6], exe };
 }
 
-async function stop() {
-  assert.deepEqual(await listener(owned.exe), owned, "refusing to stop another generation");
-  await ssh("server", owned.exe + " server stop");
-  await wait(
-    "owned default Core server exit and socket removal",
-    async () =>
-      (await processGeneration(owned.pid)) !== owned.start &&
-      !lstatSync(endpoint, { throwIfNoEntry: false }),
+async function verifyClient() {
+  assert.deepEqual(
+    await listener(path, clientSocket),
+    clientServer,
+    "isolated Core client changed",
   );
-  owned = undefined;
+}
+
+async function waitForExit(target, socket, name) {
+  await wait(
+    name + " exit and socket removal",
+    async () =>
+      (await processGeneration(target.pid)) !== target.start &&
+      !lstatSync(socket, { throwIfNoEntry: false }),
+  );
+}
+
+async function detach() {
+  if (!attached) return;
+  await verifyClient();
+  await core("machine", "rm", "server");
+  attached = false;
+}
+
+async function stop() {
+  // Detach first to avoid a client redial during remote shutdown.
+  const target = owned;
+  owned = undefined; // Never retry a failed stop during final cleanup.
+  await detach();
+  if (!target) return;
+  assert.deepEqual(await listener(target.exe), target, "refusing to stop another generation");
+  await ssh("server", target.exe + " server stop");
+  await waitForExit(target, endpoint, "owned default Core server");
 }
 
 async function ordinarySsh() {
@@ -173,6 +203,7 @@ async function ordinarySsh() {
 
 async function addMachine() {
   await core("machine", "add", "--name", "server", "--via", "ssh -F " + sshConfig + " server");
+  attached = true;
 }
 
 async function shell(name) {
@@ -324,7 +355,10 @@ async function managed(lead) {
   assert.equal(child.argv[child.argv.indexOf("--session") + 1], receipt.piSessionFile);
 }
 
+const failures = [];
 try {
+  await core("server", "start");
+  clientServer = await listener(path, clientSocket);
   await writeFile(
     sshConfig,
     [
@@ -369,7 +403,7 @@ try {
   );
   if (mode !== "damaged") {
     // Remove and re-add the local machine connection; no server action in between.
-    await core("machine", "rm", "server");
+    await detach();
     await addMachine();
     assert.deepEqual(
       await listener(path),
@@ -380,7 +414,6 @@ try {
     if (mode === "full") {
       console.log("stage: simulated managed launch from the SSH-created Lead");
       await managed(lead);
-      await core("machine", "rm", "server");
       await stop();
       console.log("stage: refusal of preexisting home Core server");
       await ssh("server", competitor + " server start");
@@ -395,8 +428,28 @@ try {
       );
     }
   }
-} finally {
-  provider?.close();
-  if (owned) await stop();
-  await rm(client, { recursive: true });
+} catch (error) {
+  failures.push(error);
 }
+
+try {
+  provider?.close();
+} catch (error) {
+  failures.push(error);
+}
+await stop().catch((error) => failures.push(error));
+// If startup was uncertain, leave the state to disposable container teardown.
+if (clientServer) {
+  try {
+    if (lstatSync(clientSocket, { throwIfNoEntry: false })) {
+      await verifyClient();
+      await core("server", "stop");
+    }
+    await waitForExit(clientServer, clientSocket, "isolated Core client");
+    await rm(client, { recursive: true });
+  } catch (error) {
+    failures.push(error);
+  }
+}
+if (failures.length === 1) throw failures[0];
+if (failures.length) throw new AggregateError(failures, "Remote Core smoke and cleanup failed");
