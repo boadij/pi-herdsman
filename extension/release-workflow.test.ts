@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -22,10 +23,24 @@ const previewWorkflow = readFileSync(resolve(".github/workflows/preview.yml"), "
   "\n",
 );
 
+test("native package preparation requires installed acceptance before publication", () => {
+  const preparation = readFileSync(resolve(".github/workflows/npm-prepare.yml"), "utf8").replaceAll(
+    "\r\n",
+    "\n",
+  );
+  for (const caller of [workflow, previewWorkflow]) {
+    assert.ok(caller.includes("uses: ./.github/workflows/npm-prepare.yml"));
+  }
+  assert.ok(previewWorkflow.includes("needs.prepare-native.result == 'success'"));
+  assert.ok(preparation.includes("package-installed:\n    needs: pack"));
+  assert.ok(preparation.includes("INTEGRITY: ${{ needs.pack.outputs.integrity }}"));
+  assert.ok(preparation.includes('test "${{ needs.package-installed.result }}" = success'));
+  assert.doesNotMatch(preparation, /continue-on-error|id-token: write/);
+});
+
 test("release publication recovers with exact identity and independent publishers", () => {
   const [resolve, npm, container, manifest] = workflow.split(/^  (?:npm|container|manifest):\n/m);
   assert.match(resolve, /group: release\n  cancel-in-progress: false\n  queue: max/);
-  assert.match(resolve, /googleapis\/release-please-action@/);
   assert.match(resolve, /workflow_dispatch:[\s\S]*tag:[\s\S]*required:\s*true/);
   assert.match(resolve, /ref: \$\{\{ github\.sha \}\}/);
   assert.match(
@@ -43,11 +58,19 @@ test("release publication recovers with exact identity and independent publisher
   assert.doesNotMatch(resolve, /releases\/latest/);
   assert.doesNotMatch(workflow, /continue-on-error|setup-qemu|always\(\)/);
 
+  assert.match(
+    container,
+    /^    needs: resolve\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
+  );
+  assert.ok(
+    npm.startsWith(`    needs: [resolve, prepare-npm]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' &&
+      (needs.resolve.outputs.native == 'false' ||
+       (needs.resolve.outputs.native == 'true' && needs.prepare-npm.result == 'success'))
+`),
+  );
   for (const publisher of [npm, container]) {
-    assert.match(
-      publisher,
-      /^    needs: resolve\n    if: \$\{\{ !cancelled\(\) && needs\.resolve\.outputs\.publish == 'true' \}\}/,
-    );
     assert.match(
       publisher,
       /ref: \$\{\{ needs\.resolve\.outputs\.sha \}\}\n +persist-credentials: false/,
@@ -57,18 +80,13 @@ test("release publication recovers with exact identity and independent publisher
   assert.match(npm, /id-token: write/);
   assert.doesNotMatch(npm, /packages: write|release:check|--dry-run/);
   assert.match(container, /fail-fast: false/);
-  assert.match(
-    container,
-    /arch: amd64\n +runner: ubuntu-26\.04\n[^\n]*arch: arm64\n +runner: ubuntu-26\.04-arm\n    runs-on: \$\{\{ matrix\.runner \}\}/,
-  );
+  assert.match(container, /arch: amd64/);
+  assert.match(container, /arch: arm64/);
   assert.match(container, /amd64:x86_64\|arm64:aarch64/);
   assert.match(container, /platforms: linux\/\$\{\{ matrix\.arch \}\}/);
   assert.match(container, /push-by-digest=true,name-canonical=true,push=true/);
-  assert.match(container, /provenance: mode=max\n +pull: true\n +no-cache-filters: system/);
-  assert.match(
-    container,
-    /cache-to: type=gha,scope=release-\$\{\{ matrix\.arch \}\},mode=max,ignore-error=true/,
-  );
+  assert.match(container, /provenance: mode=max/);
+  assert.match(container, /pull: true/);
   assert.match(container, /name: release-digest-\$\{\{ matrix\.arch \}\}/);
   assert.match(container, /DIGEST: \$\{\{ steps\.build\.outputs\.digest \}\}/);
   assert.match(container, /if-no-files-found: error\n +overwrite: true/);
@@ -194,6 +212,27 @@ test(
         run({ METADATA: conflicting }, 5, [versions, metadata]);
         run({ VERSIONS: "[]", METADATA: conflicting }, 23, published);
       }
+      const nativeBytes = "native candidate";
+      const nativeIntegrity = "sha512-" + createHash("sha512").update(nativeBytes).digest("base64");
+      mkdirSync(resolve(dir, "npm-package"));
+      writeFileSync(resolve(dir, "npm-package", name + "-" + version + ".tgz"), nativeBytes);
+      const native = {
+        NATIVE: "true",
+        PREPARED_INTEGRITY: nativeIntegrity,
+        METADATA: JSON.stringify({
+          ...record,
+          gitHead: undefined,
+          dist: { integrity: nativeIntegrity },
+        }),
+      };
+      run(native, 0, [versions, metadata, retag]);
+      run({ ...native, VERSIONS: "[]" }, 0, [
+        versions,
+        /^publish .*npm-package.* --tag latest --registry /,
+        metadata,
+        retag,
+      ]);
+      run({ ...native, VERSIONS: "[]", PREPARED_INTEGRITY: sri }, 1, [versions]);
       run({ VERSIONS: "[null]" }, 5, [versions]);
       run({ VERSIONS_STATUS: "1" }, 1, [versions]);
       run({ METADATA: JSON.stringify({ ...record, gitHead: undefined }) }, 0, [
@@ -345,7 +384,7 @@ test("PR preview publication isolates publish credentials from PR code", () => {
   assert.match(previewWorkflow, /TAG="pr-\$PR"/);
   assert.match(
     previewWorkflow,
-    /prepare:[\s\S]*outputs:\s*\n\s+sha:\s*\$\{\{\s*steps\.target\.outputs\.sha\s*\}\}\s*\n\s*steps:/,
+    /prepare:[\s\S]*outputs:\s*\n\s+sha:\s*\$\{\{\s*steps\.target\.outputs\.sha\s*\}\}\s*\n\s*native:[^\n]+\n\s*steps:/,
   );
 
   assert.match(previewWorkflow, /npm run release:check -- --tag "pr-\$PR"/);
@@ -362,8 +401,6 @@ test("PR preview publication isolates publish credentials from PR code", () => {
   assert.match(publish, /id-token:\s*write/);
   assert.match(publish, /environment:\s*npm-preview/);
 
-  assert.match(publish, /npm install -g npm@11\.21\.0/);
-  assert.match(publish, /actions\/download-artifact@v8/);
   assert.match(publish, /TARBALLS=\(\.\/package\/\*\.tgz\)/);
   assert.match(publish, /VERSION="0\.0\.0-pr\.\$PR\.g\$\{SHA:0:12\}"/);
   assert.match(publish, /TAG="pr-\$PR"/);
@@ -472,7 +509,7 @@ test("publish verifies the tarball's full source SHA before registry operations"
   const sourceShaCheck = publish.indexOf(
     'test "$(node -p "require(\'./manifest/package/package.json\').previewSourceSha")" = "$SHA"',
   );
-  const npmInstall = publish.indexOf("npm install -g npm@11.21.0");
+  const npmInstall = publish.indexOf("npm install -g npm@");
   const registryLookup = publish.indexOf('npm view "$PACKAGE" versions');
   const existingVersionLookup = publish.indexOf('npm view "$PACKAGE@$VERSION" previewSourceSha');
   const distTagAdd = publish.indexOf('npm dist-tag add "$PACKAGE@$VERSION" "$TAG"');

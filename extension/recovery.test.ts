@@ -100,7 +100,7 @@ const agentTool = (pi: ReturnType<typeof fakePi>, name: string) =>
       )[name],
   )!;
 
-test("recovery delivers Manager-owned results and asks only to the exact owner", async () => {
+test("recovery delivers Manager-owned results and asks only to the exact owner", async (t) => {
   setLeadEnvironment();
   const managerSessionId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
   const managerResult = {
@@ -159,9 +159,11 @@ test("recovery delivers Manager-owned results and asks only to the exact owner",
     createdAt: Date.now(),
   });
   const entries: unknown[] = [];
+  const controllerExec164 = agentControllerExecutor(parent, states.slice(1));
+  t.after(() => controllerExec164.stopMailboxConsumer());
   const pi = fakePi({
     entries,
-    exec: agentControllerExecutor(parent, states.slice(1)),
+    exec: controllerExec164,
     sendMessage: (message) => {
       entries.push(message);
     },
@@ -204,7 +206,7 @@ test("recovery delivers Manager-owned results and asks only to the exact owner",
   }
 });
 
-test("combined status reports a completed agent as pending, not active", async () => {
+test("combined status reports a completed agent as pending, not active", async (t) => {
   setAgentEnvironment("status-pending-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("status-pending-parent");
@@ -265,9 +267,11 @@ test("combined status reports a completed agent as pending, not active", async (
       },
     },
   ];
+  const controllerExec270 = agentControllerExecutor(parent, [trigger, pending, settling]);
+  t.after(() => controllerExec270.stopMailboxConsumer());
   const pi = fakePi({
     entries,
-    exec: agentControllerExecutor(parent, [trigger, pending, settling]),
+    exec: controllerExec270,
     sendMessage: (message) => {
       entries.push(message);
     },
@@ -473,6 +477,51 @@ test("conflicting same-request entries do not suppress an exact combined result"
     pi.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(childMailbox);
   }
+});
+
+test("Herdr TUI recovery preserves a fresh-terminal result despite matching Herdr inventory", async (t) => {
+  setLeadEnvironment();
+  const label = "wrong-terminal-recovery";
+  const state = {
+    ...managedState(label, undefined, recoveryIdentity(label)),
+    workspaceId: "core-" + "a".repeat(32) + "-" + LEAD_SESSION_ID,
+    completedRequestId: REQUEST_ID,
+  };
+  process.env.HERDR_WORKSPACE_ID = state.workspaceId;
+  const mailbox = agentMailboxPath(state.workspaceId, label);
+  const lifecycle = cascadeExecutor([state]);
+  const pi = fakePi({ exec: lifecycle.exec, persistMessages: true });
+  t.after(() => {
+    pi.events.get("session_shutdown")?.[0]();
+    realFs.rmSync(mailbox, { recursive: true, force: true });
+    process.env.HERDR_WORKSPACE_ID = WORKSPACE;
+  });
+  writeAgentState(mailbox, state);
+  writeResult(mailbox, {
+    version: 5,
+    runId: state.runId,
+    requestId: REQUEST_ID,
+    ownerSessionId: state.ownerSessionId,
+    workspaceId: state.workspaceId,
+    agentLabel: label,
+    paneId: state.paneId,
+    status: "completed",
+    text: "must not replay through Herdr",
+    completedAt: Date.now(),
+  });
+  registerExtension!(pi.pi as never);
+  await pi.events.get("session_start")![0](undefined, fakeContext(pi.entries));
+  assert.ok(
+    pi.entries.some(
+      (entry: any) =>
+        entry.customType === "pi_herdsman_recovery_error" &&
+        String(entry.data?.error).includes("Herdr TUI cannot recover this execution"),
+    ),
+  );
+  assert.equal(pi.sent.length, 0);
+  assert.deepEqual(lifecycle.closeOrder, []);
+  assert.ok(readResult(mailbox, REQUEST_ID));
+  assert.deepEqual(readAgentState(mailbox), state);
 });
 
 test("reload result recovery rejects wrong owners and replacement identities", async () => {
@@ -2268,7 +2317,7 @@ test("recovered no-live result removal retry never cleans up a replacement", asy
   }
 });
 
-test("controller reply submits the normal request and preserves the assignment", async () => {
+test("controller reply submits the normal request and preserves the assignment", async (t) => {
   setLeadEnvironment();
   const label = "reply-controller-agent";
   const identity = recoveryIdentity(label);
@@ -2295,31 +2344,31 @@ test("controller reply submits the normal request and preserves the assignment",
   const replyFile = join(testTmpRoot, `${label}-decision.md`);
   realFs.writeFileSync(replyFile, "decision evidence");
   let submitted: RequestRecord | undefined;
-  const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      (requestMailbox, marker) => {
-        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-        submitted = readRequest(requestMailbox, requestId);
-        const current = readAgentState(requestMailbox)!;
-        writeAgentState(requestMailbox, {
-          ...current,
-          ...(submitted?.kind === "reply" ? { pendingAskId: undefined } : {}),
-          lastAck: {
-            requestId,
-            accepted: true,
-            acknowledgedAt: Date.now(),
-          },
-          updatedAt: Date.now(),
-        });
-        if (submitted?.kind === "reply") removeAsk(requestMailbox);
-      },
-      identity.piSessionId,
-      identity,
-    ),
-  });
+  const replyLead = leadExec(
+    label,
+    "working",
+    identity.piSessionId,
+    (requestMailbox, marker) => {
+      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+      submitted = readRequest(requestMailbox, requestId);
+      const current = readAgentState(requestMailbox)!;
+      writeAgentState(requestMailbox, {
+        ...current,
+        ...(submitted?.kind === "reply" ? { pendingAskId: undefined } : {}),
+        lastAck: {
+          requestId,
+          accepted: true,
+          acknowledgedAt: Date.now(),
+        },
+        updatedAt: Date.now(),
+      });
+      if (submitted?.kind === "reply") removeAsk(requestMailbox);
+    },
+    identity.piSessionId,
+    identity,
+  );
+  t.after(() => replyLead.stopMailboxConsumer());
+  const pi = fakePi({ exec: replyLead });
   registerExtension!(pi.pi as never);
   const context = fakeContext();
   const waitingList = await agentTool(pi, "list").execute(
@@ -2396,7 +2445,7 @@ test("controller reply submits the normal request and preserves the assignment",
   realFs.rmSync(replyFile, { force: true });
 });
 
-test("controller cleanup barrier blocks newer work until stale acknowledgement cleanup succeeds", async () => {
+test("controller cleanup barrier blocks newer work until stale acknowledgement cleanup succeeds", async (t) => {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "lead-pane";
   const label = "cleanup-barrier-agent";
@@ -2427,25 +2476,25 @@ test("controller cleanup barrier blocks newer work until stale acknowledgement c
     createdAt: Date.now(),
   });
   let submitted: RequestRecord | undefined;
-  const pi = fakePi({
-    exec: leadExec(
-      label,
-      "working",
-      identity.piSessionId,
-      (requestMailbox, marker) => {
-        const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
-        submitted = readRequest(requestMailbox, requestId);
-        const current = readAgentState(requestMailbox)!;
-        writeAgentState(requestMailbox, {
-          ...current,
-          lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
-          updatedAt: Date.now(),
-        });
-      },
-      identity.piSessionId,
-      identity,
-    ),
-  });
+  const cleanupLead = leadExec(
+    label,
+    "working",
+    identity.piSessionId,
+    (requestMailbox, marker) => {
+      const requestId = marker.slice("__PI_HERDSMAN_AGENT_V5__:".length);
+      submitted = readRequest(requestMailbox, requestId);
+      const current = readAgentState(requestMailbox)!;
+      writeAgentState(requestMailbox, {
+        ...current,
+        lastAck: { requestId, accepted: true, acknowledgedAt: Date.now() },
+        updatedAt: Date.now(),
+      });
+    },
+    identity.piSessionId,
+    identity,
+  );
+  t.after(() => cleanupLead.stopMailboxConsumer());
+  const pi = fakePi({ exec: cleanupLead });
   registerExtension!(pi.pi as never);
   const context = fakeContext(pi.entries);
   (context as any).isIdle = () => false;
@@ -3796,13 +3845,17 @@ test("mixed-build owner notification still gates completed-result mailbox cleanu
   }
 });
 
-test("live result cleanup keeps a later request owned by the mailbox", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const durableSecondResult of [false, true]) {
-    if (durableSecondResult) t.mock.timers.enable({ apis: ["setTimeout"] });
+test("live and lost result cleanup keeps a later request owned by the mailbox", async (t) => {
+  for (const live of [true, false]) {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     setLeadEnvironment();
-    const label = `root-result-race-${durableSecondResult ? "result" : "request"}`;
-    const state = managedState(label, REQUEST_ID);
+    const label = live ? "live-result-race" : "lost-result-race";
+    const state = live
+      ? managedState(label, REQUEST_ID)
+      : {
+          ...managedState(label, undefined, recoveryIdentity(label)),
+          completedRequestId: REQUEST_ID,
+        };
     const mailbox = agentMailboxPath(WORKSPACE, label);
     const secondRequestId = randomUUID();
     resetAgentMailbox(mailbox);
@@ -3819,7 +3872,7 @@ test("live result cleanup keeps a later request owned by the mailbox", async (t)
       text: "delivered root result",
       completedAt: Date.now(),
     });
-    const lifecycle = cascadeExecutor([state]);
+    const lifecycle = cascadeExecutor(live ? [state] : []);
     const entries: unknown[] = [];
     let secondRequestWritten = false;
     const pi = fakePi({
@@ -3844,7 +3897,7 @@ test("live result cleanup keeps a later request owned by the mailbox", async (t)
             text: "later request",
             createdAt: Date.now(),
           });
-          if (durableSecondResult)
+          if (!live)
             writeResult(mailbox, {
               version: 5,
               runId: state.runId,
@@ -3863,28 +3916,48 @@ test("live result cleanup keeps a later request owned by the mailbox", async (t)
     registerExtension!(pi.pi as never);
     try {
       await pi.events.get("session_start")![0](undefined, fakeContext(entries));
-      writeAgentState(mailbox, {
-        ...state,
-        activeRequestId: undefined,
-        completedRequestId: REQUEST_ID,
-      });
+      if (live)
+        writeAgentState(mailbox, {
+          ...state,
+          activeRequestId: undefined,
+          completedRequestId: REQUEST_ID,
+        });
       t.mock.timers.tick(250);
-      for (let index = 0; index < 5; index++)
-        await new Promise<void>((resolve) => setImmediate(resolve));
+      await t.waitFor(() =>
+        assert.ok(
+          entries.some(
+            (entry: any) =>
+              entry.customType === "pi_herdsman_cleanup_error" &&
+              /newer mailbox work/.test(String(entry.data?.error)),
+          ),
+        ),
+      );
       assert.ok(readAgentState(mailbox));
       assert.ok(readResult(mailbox, REQUEST_ID));
       assert.ok(readRequest(mailbox, secondRequestId));
       assert.deepEqual(lifecycle.closeOrder, []);
+      if (!live) {
+        assert.ok(readResult(mailbox, secondRequestId));
+        const listed = await agentTool(pi, "list").execute(
+          "id",
+          {},
+          undefined,
+          undefined,
+          fakeContext(entries),
+        );
+        assert.equal(
+          listed.details.agents.find((agent: any) => agent.agent === label).state,
+          "settling",
+        );
+      }
 
       removeRequest(mailbox, secondRequestId);
-      if (durableSecondResult) removeResult(mailbox, secondRequestId);
+      if (!live) removeResult(mailbox, secondRequestId);
       t.mock.timers.tick(250);
-      for (let index = 0; index < 5; index++)
-        await new Promise<void>((resolve) => setImmediate(resolve));
       await advanceMockTimersUntil(t, () => readAgentState(mailbox) === undefined);
       assert.equal(readAgentState(mailbox), undefined);
       assert.equal(readResult(mailbox, REQUEST_ID), undefined);
-      assert.deepEqual(lifecycle.closeOrder, [label]);
+      assert.deepEqual(lifecycle.closeOrder, live ? [label] : []);
     } finally {
       pi.events.get("session_shutdown")?.[0]();
       resetAgentMailbox(mailbox);
@@ -3892,189 +3965,9 @@ test("live result cleanup keeps a later request owned by the mailbox", async (t)
   }
 });
 
-test("lost result cleanup keeps a later request owned by the mailbox", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const durableSecondResult of [false, true]) {
-    setLeadEnvironment();
-    const label = `lost-result-race-${durableSecondResult ? "result" : "request"}`;
-    const state = {
-      ...managedState(label, undefined, recoveryIdentity(label)),
-      completedRequestId: REQUEST_ID,
-    };
-    const mailbox = agentMailboxPath(WORKSPACE, label);
-    const secondRequestId = randomUUID();
-    resetAgentMailbox(mailbox);
-    writeAgentState(mailbox, state);
-    writeResult(mailbox, {
-      version: 5,
-      runId: state.runId,
-      requestId: REQUEST_ID,
-      ownerSessionId: state.ownerSessionId,
-      workspaceId: state.workspaceId,
-      agentLabel: state.agentLabel,
-      paneId: state.paneId,
-      status: "completed",
-      text: "delivered root result",
-      completedAt: Date.now(),
-    });
-    const entries: unknown[] = [];
-    let secondRequestWritten = false;
-    const pi = fakePi({
-      entries,
-      exec: cascadeExecutor([]).exec,
-      sendMessage: (message) => {
-        entries.push({
-          customType: "pi-herdsman-agent-result",
-          details: resultEntryDetails(state, REQUEST_ID),
-        });
-        if (!secondRequestWritten && (message as any).customType === "pi-herdsman-agent-result") {
-          secondRequestWritten = true;
-          writeRequest(mailbox, {
-            version: 5,
-            runId: state.runId,
-            requestId: secondRequestId,
-            ownerSessionId: state.ownerSessionId,
-            workspaceId: state.workspaceId,
-            agentLabel: state.agentLabel,
-            paneId: state.paneId,
-            kind: "task",
-            text: "later request",
-            createdAt: Date.now(),
-          });
-          if (durableSecondResult)
-            writeResult(mailbox, {
-              version: 5,
-              runId: state.runId,
-              requestId: secondRequestId,
-              ownerSessionId: state.ownerSessionId,
-              workspaceId: state.workspaceId,
-              agentLabel: state.agentLabel,
-              paneId: state.paneId,
-              status: "completed",
-              text: "later result",
-              completedAt: Date.now(),
-            });
-        }
-      },
-    });
-    registerExtension!(pi.pi as never);
-    try {
-      await pi.events.get("session_start")![0](undefined, fakeContext(entries));
-      t.mock.timers.tick(250);
-      for (let index = 0; index < 8; index++)
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      assert.ok(readAgentState(mailbox));
-      assert.ok(readResult(mailbox, REQUEST_ID));
-      assert.ok(readRequest(mailbox, secondRequestId));
-      assert.deepEqual(
-        (
-          await agentTool(pi, "list").execute("id", {}, undefined, undefined, fakeContext(entries))
-        ).details.agents.find((agent: any) => agent.agent === label).state,
-        "settling",
-      );
-
-      removeRequest(mailbox, secondRequestId);
-      if (durableSecondResult) removeResult(mailbox, secondRequestId);
-      t.mock.timers.tick(250);
-      for (let index = 0; index < 8; index++)
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      assert.equal(readAgentState(mailbox), undefined);
-      assert.equal(readResult(mailbox, REQUEST_ID), undefined);
-    } finally {
-      pi.events.get("session_shutdown")?.[0]();
-      resetAgentMailbox(mailbox);
-    }
-  }
-});
-
-test("parent cascade keeps a later parent request during result cleanup", async () => {
-  setLeadEnvironment();
-  const parent = {
-    ...managedState(
-      "cascade-result-race-parent",
-      undefined,
-      recoveryIdentity("cascade-result-race-parent"),
-    ),
-    piSessionId: PARENT_SESSION_ID,
-    piSessionFile: join(testTmpRoot, "cascade-result-race-parent.jsonl"),
-    completedRequestId: REQUEST_ID,
-  };
-  writeFileSync(parent.piSessionFile, "{}", "utf8");
-  const child = {
-    ...managedState(
-      "cascade-result-race-child",
-      undefined,
-      recoveryIdentity("cascade-result-race-child"),
-    ),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: randomUUID(),
-    piSessionFile: join(testTmpRoot, "cascade-result-race-child.jsonl"),
-  };
-  writeFileSync(child.piSessionFile, "{}", "utf8");
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const childMailbox = agentMailboxPath(WORKSPACE, child.agentLabel);
-  const secondRequestId = randomUUID();
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(childMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(childMailbox, child);
-  writeResult(parentMailbox, {
-    version: 5,
-    runId: parent.runId,
-    requestId: REQUEST_ID,
-    ownerSessionId: parent.ownerSessionId,
-    workspaceId: parent.workspaceId,
-    agentLabel: parent.agentLabel,
-    paneId: parent.paneId,
-    status: "completed",
-    text: "delivered parent result",
-    completedAt: Date.now(),
-  });
-  const lifecycle = cascadeExecutor([child]);
-  const entries: unknown[] = [];
-  const pi = fakePi({
-    entries,
-    exec: lifecycle.exec,
-    sendMessage: (message) => {
-      entries.push({
-        customType: "pi-herdsman-agent-result",
-        details: resultEntryDetails(parent, REQUEST_ID),
-      });
-      if ((message as any).customType === "pi-herdsman-agent-result")
-        writeRequest(parentMailbox, {
-          version: 5,
-          runId: parent.runId,
-          requestId: secondRequestId,
-          ownerSessionId: parent.ownerSessionId,
-          workspaceId: parent.workspaceId,
-          agentLabel: parent.agentLabel,
-          paneId: parent.paneId,
-          kind: "task",
-          text: "later parent request",
-          createdAt: Date.now(),
-        });
-    },
-  });
-  registerExtension!(pi.pi as never);
-  try {
-    await pi.events.get("session_start")![0](undefined, fakeContext(entries));
-    for (let index = 0; index < 8; index++)
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.ok(readAgentState(parentMailbox));
-    assert.ok(readResult(parentMailbox, REQUEST_ID));
-    assert.ok(readRequest(parentMailbox, secondRequestId));
-    assert.deepEqual(lifecycle.closeOrder, []);
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(parentMailbox);
-    resetAgentMailbox(childMailbox);
-    realFs.rmSync(parent.piSessionFile!, { force: true });
-    realFs.rmSync(child.piSessionFile!, { force: true });
-  }
-});
-
-test("completed lost parent cleanup resolves descendants before its mailbox", async () => {
+test("completed lost parent cleanup resolves descendants before its mailbox", async (t) => {
   for (const childLive of [true, false]) {
+    const secondRequestId = randomUUID();
     setLeadEnvironment();
     const suffix = childLive ? "live-child" : "lost-child";
     const parent = {
@@ -4127,16 +4020,43 @@ test("completed lost parent cleanup resolves descendants before its mailbox", as
           customType: "pi-herdsman-agent-result",
           details: resultEntryDetails(parent, REQUEST_ID),
         });
-        void message;
+        if (childLive && (message as any).customType === "pi-herdsman-agent-result")
+          writeRequest(parentMailbox, {
+            version: 5,
+            runId: parent.runId,
+            requestId: secondRequestId,
+            ownerSessionId: parent.ownerSessionId,
+            workspaceId: parent.workspaceId,
+            agentLabel: parent.agentLabel,
+            paneId: parent.paneId,
+            kind: "task",
+            text: "later parent request",
+            createdAt: Date.now(),
+          });
       },
     });
     registerExtension!(pi.pi as never);
     try {
       await pi.events.get("session_start")![0](undefined, fakeContext(entries));
-      for (let index = 0; index < 8; index++)
-        await new Promise<void>((resolve) => setImmediate(resolve));
+      if (childLive) {
+        await t.waitFor(() =>
+          assert.ok(
+            entries.some(
+              (entry: any) =>
+                entry.customType === "pi_herdsman_cleanup_error" &&
+                /newer mailbox work/.test(String(entry.data?.error)),
+            ),
+          ),
+        );
+        assert.ok(readRequest(parentMailbox, secondRequestId));
+        assert.ok(readAgentState(parentMailbox));
+        assert.ok(readResult(parentMailbox, REQUEST_ID));
+        assert.ok(readAgentState(childMailbox));
+        assert.deepEqual(lifecycle.closeOrder, []);
+        removeRequest(parentMailbox, secondRequestId);
+      }
+      await t.waitFor(() => assert.equal(readAgentState(parentMailbox), undefined));
       assert.equal(readResult(parentMailbox, REQUEST_ID), undefined);
-      assert.equal(readAgentState(parentMailbox), undefined);
       assert.equal(readAgentState(childMailbox), undefined);
       assert.deepEqual(lifecycle.closeOrder, childLive ? [child.agentLabel] : []);
     } finally {
@@ -4351,7 +4271,7 @@ test("automatic close invokes the exact lifecycle only after live identity proof
   }
 });
 
-test("managed child automatic cleanup respects the parent delegation lock", async () => {
+test("managed child automatic cleanup respects the parent delegation lock", async (t) => {
   setAgentEnvironment("cleanup-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("cleanup-parent");
@@ -4392,6 +4312,7 @@ test("managed child automatic cleanup respects the parent delegation lock", asyn
     },
   ];
   const lifecycle = delegatedLifecycleExecutor(parent, [child]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({
     entries,
     exec: lifecycle.exec,
@@ -4460,7 +4381,9 @@ test("owner retains the exact interrupt through acknowledgement timeout or an ov
     const state = managedState(label, REQUEST_ID, defaultFixtureIdentity);
     const mailbox = agentMailboxPath(WORKSPACE, label);
     writeAgentState(mailbox, state);
-    const pi = fakePi({ exec: leadExec(label, "working", DEFAULT_PI_SESSION_ID, () => {}) });
+    const lead = leadExec(label, "working", DEFAULT_PI_SESSION_ID, () => {});
+    t.after(() => lead.stopMailboxConsumer());
+    const pi = fakePi({ exec: lead });
     const published: RequestRecord[] = [];
     const accept = (request: RequestRecord) => {
       writeAgentState(mailbox, {
@@ -4734,6 +4657,7 @@ test("busy owner observes direct and nested interruption recovery but only deliv
     return marker;
   });
   const controller = agentControllerExecutor(parent, [child]);
+  t.after(() => controller.stopMailboxConsumer());
   let inventories = 0;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -5111,6 +5035,7 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   });
   const sent: unknown[] = [];
   const baseExec = agentControllerExecutor(parent, [child, unrelated]);
+  t.after(() => baseExec.stopMailboxConsumer());
   const unwantedCalls: string[][] = [];
   const exec = (command: string, args: string[], options?: any) => {
     if (
@@ -5215,8 +5140,10 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   for (const state of [parent, child, unrelated])
     writeAgentState(agentMailboxPath(WORKSPACE, state.agentLabel), state);
   const rootSent: unknown[] = [];
+  const controllerExec5140 = agentControllerExecutor(parent, [child, unrelated]);
+  t.after(() => controllerExec5140.stopMailboxConsumer());
   const rootPi = fakePi({
-    exec: agentControllerExecutor(parent, [child, unrelated]),
+    exec: controllerExec5140,
     sendMessage: (message) => {
       rootSent.push(message);
     },
@@ -5237,7 +5164,7 @@ test("delegation parent notifies only its direct stale child", async (t) => {
   for (const state of [parent, child, unrelated]) nativeSessions.delete(state.piSessionFile!);
 });
 
-test("stale scanner revalidates physical state before publication", async () => {
+test("stale scanner revalidates physical state before publication", async (t) => {
   setLeadEnvironment();
   const label = "stale-physical-race";
   const state = {
@@ -5247,6 +5174,7 @@ test("stale scanner revalidates physical state before publication", async () => 
   const mailbox = agentMailboxPath(WORKSPACE, label);
   writeAgentState(mailbox, state);
   const baseExec = agentControllerExecutor(state);
+  t.after(() => baseExec.stopMailboxConsumer());
   let snapshots = 0;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -5299,6 +5227,7 @@ test("stale working parents remain visible while waiting parents project blocked
 
   let parentLifecycle: "working" | "idle" = "working";
   const controller = agentControllerExecutor(parent, [child]);
+  t.after(() => controller.stopMailboxConsumer());
   const exec = (command: string, args: string[], options?: any) => {
     const result = controller(command, args, options);
     if (command !== "herdr" || (!isAgentList(args) && !isApiSnapshot(args))) return result;
@@ -5980,107 +5909,7 @@ test("lost managed agents remain visible and repeatedly notify their owner", asy
   }
 });
 
-test("lost parent health attention omits close when a descendant has an unread durable result", async () => {
-  setLeadEnvironment();
-  const parent = {
-    ...managedState(
-      "lost-health-result-parent",
-      undefined,
-      recoveryIdentity("lost-health-result-parent"),
-    ),
-    piSessionId: PARENT_SESSION_ID,
-  };
-  const child = {
-    ...managedState(
-      "lost-health-result-child",
-      undefined,
-      recoveryIdentity("lost-health-result-child"),
-    ),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: CHILD_SESSION_ID,
-    completedRequestId: REQUEST_ID,
-  };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const childMailbox = agentMailboxPath(WORKSPACE, child.agentLabel);
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(childMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(childMailbox, child);
-  writeResult(childMailbox, {
-    version: 5,
-    runId: child.runId,
-    requestId: REQUEST_ID,
-    ownerSessionId: child.ownerSessionId,
-    workspaceId: child.workspaceId,
-    agentLabel: child.agentLabel,
-    paneId: child.paneId,
-    status: "completed",
-    text: "child durable result",
-    completedAt: Date.now(),
-  });
-  const pi = fakePi({ exec: cascadeExecutor([child]).exec });
-  registerExtension!(pi.pi as never);
-  try {
-    await pi.events.get("session_start")![0](undefined, fakeContext());
-    for (let index = 0; index < 5; index++)
-      await new Promise<void>((resolve) => setImmediate(resolve));
-
-    const attention = pi.sent.find(
-      (message: any) => message.customType === "pi-herdsman-agent-lost",
-    ) as any;
-    assert.equal(attention?.details.agentLabel, parent.agentLabel);
-    assert.equal(attention?.details.availableActions.includes("stop"), false);
-    assert.match(String(attention?.content), /stop_agent is not currently available/);
-    assert.doesNotMatch(String(attention?.content), /Close this lost generation|Use close/);
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(parentMailbox);
-    resetAgentMailbox(childMailbox);
-  }
-});
-
-test("live agents with an unread durable result do not advertise close", async () => {
-  setLeadEnvironment();
-  const label = "live-result-agent";
-  const state = {
-    ...managedState(label, undefined, recoveryIdentity(label)),
-    completedRequestId: REQUEST_ID,
-  };
-  const mailbox = agentMailboxPath(WORKSPACE, label);
-  resetAgentMailbox(mailbox);
-  writeAgentState(mailbox, state);
-  writeResult(mailbox, {
-    version: 5,
-    runId: state.runId,
-    requestId: REQUEST_ID,
-    ownerSessionId: state.ownerSessionId,
-    workspaceId: state.workspaceId,
-    agentLabel: state.agentLabel,
-    paneId: state.paneId,
-    status: "completed",
-    text: "durable result",
-    completedAt: Date.now(),
-  });
-  const pi = fakePi({ exec: cascadeExecutor([state]).exec });
-  registerExtension!(pi.pi as never);
-  try {
-    const listed = await agentTool(pi, "list").execute(
-      "id",
-      {},
-      undefined,
-      undefined,
-      fakeContext(),
-    );
-    const agent = listed.details.agents.find((candidate: any) => candidate.agent === label);
-    assert.equal(agent.state, "settling");
-    assert.equal(agent.available_tools.includes("stop_agent"), false);
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(mailbox);
-  }
-});
-
-test("lead list hides close when a descendant has an unread durable result", async () => {
+test("stop is unavailable and refused when a descendant has an unread durable result", async () => {
   setLeadEnvironment();
   const parent = {
     ...managedState("cascade-result-parent", undefined, recoveryIdentity("cascade-result-parent")),
@@ -6110,9 +5939,8 @@ test("lead list hides close when a descendant has an unread durable result", asy
     text: "child durable result",
     completedAt: Date.now(),
   });
-  const pi = fakePi({
-    exec: cascadeExecutor([parent, child]).exec,
-  });
+  const lifecycle = cascadeExecutor([parent, child]);
+  const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
   try {
     const result = await agentTool(pi, "list").execute(
@@ -6126,6 +5954,17 @@ test("lead list hides close when a descendant has an unread durable result", asy
       (agent: any) => agent.agent === parent.agentLabel,
     );
     assert.equal(listedParent.available_tools.includes("stop_agent"), false);
+    const stopped = await agentTool(pi, "stop").execute(
+      "id",
+      { agent: parent.agentLabel },
+      undefined,
+      undefined,
+      fakeContext(),
+    );
+    assert.equal(stopped.details.error.category, "target_ambiguous");
+    assert.deepEqual(lifecycle.closeOrder, []);
+    assert.ok(readAgentState(parentMailbox));
+    assert.ok(readResult(childMailbox, REQUEST_ID));
   } finally {
     pi.events.get("session_shutdown")?.[0]();
     resetAgentMailbox(parentMailbox);
@@ -6158,17 +5997,6 @@ test("lost agents with an unread durable result cannot be closed", async () => {
   const pi = fakePi({ exec: cascadeExecutor([]).exec });
   registerExtension!(pi.pi as never);
   try {
-    const listed = await agentTool(pi, "list").execute(
-      "id",
-      {},
-      undefined,
-      undefined,
-      fakeContext(),
-    );
-    const agent = listed.details.agents.find((candidate: any) => candidate.agent === label);
-    assert.equal(agent.state, "settling");
-    assert.deepEqual(agent.available_tools, []);
-
     const closed = await agentTool(pi, "stop").execute(
       "id",
       { agent: label },
@@ -6593,159 +6421,6 @@ test("a lost parent retains its live child ancestry and closes child-first", asy
   }
 });
 
-test("unknown descendants refuse a lost-parent cascade", async () => {
-  setLeadEnvironment();
-  const parent = {
-    ...managedState("unknown-child-parent", undefined, recoveryIdentity("unknown-child-parent")),
-    piSessionId: PARENT_SESSION_ID,
-  };
-  const child = {
-    ...managedState("unknown-child", undefined, recoveryIdentity("unknown-child")),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: CHILD_SESSION_ID,
-  };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const childMailbox = agentMailboxPath(WORKSPACE, child.agentLabel);
-  resetAgentMailbox(parentMailbox);
-  resetAgentMailbox(childMailbox);
-  writeAgentState(parentMailbox, parent);
-  writeAgentState(childMailbox, child);
-  const lifecycle = cascadeExecutor([child], {
-    mismatchSessionLabel: child.agentLabel,
-  });
-  const pi = fakePi({ exec: lifecycle.exec });
-  registerExtension!(pi.pi as never);
-  try {
-    const result = await agentTool(pi, "stop").execute(
-      "id",
-      { agent: parent.agentLabel },
-      undefined,
-      undefined,
-      fakeContext(),
-    );
-    assert.equal(result.details.error.category, "target_ambiguous");
-    assert.deepEqual(lifecycle.closeOrder, []);
-    assert.ok(readAgentState(parentMailbox));
-    assert.ok(readAgentState(childMailbox));
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(parentMailbox);
-    resetAgentMailbox(childMailbox);
-  }
-});
-
-test("mixed live and unknown descendants preflight before closing", async () => {
-  setLeadEnvironment();
-  const parent = {
-    ...managedState(
-      "mixed-live-unknown-parent",
-      undefined,
-      recoveryIdentity("mixed-live-unknown-parent"),
-    ),
-    piSessionId: PARENT_SESSION_ID,
-  };
-  const liveChild = {
-    ...managedState("mixed-live-child", undefined, recoveryIdentity("mixed-live-child")),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: CHILD_SESSION_ID,
-  };
-  const unknownChild = {
-    ...managedState("mixed-unknown-child", undefined, recoveryIdentity("mixed-unknown-child")),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: "11111111-1111-4111-8111-111111111111",
-  };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const liveMailbox = agentMailboxPath(WORKSPACE, liveChild.agentLabel);
-  const unknownMailbox = agentMailboxPath(WORKSPACE, unknownChild.agentLabel);
-  for (const mailbox of [parentMailbox, liveMailbox, unknownMailbox]) resetAgentMailbox(mailbox);
-  for (const [mailbox, state] of [
-    [parentMailbox, parent],
-    [liveMailbox, liveChild],
-    [unknownMailbox, unknownChild],
-  ] as const)
-    writeAgentState(mailbox, state);
-  const lifecycle = cascadeExecutor([liveChild, unknownChild], {
-    mismatchSessionLabel: unknownChild.agentLabel,
-  });
-  const pi = fakePi({ exec: lifecycle.exec });
-  registerExtension!(pi.pi as never);
-  try {
-    const result = await agentTool(pi, "stop").execute(
-      "id",
-      { agent: parent.agentLabel },
-      undefined,
-      undefined,
-      fakeContext(),
-    );
-    assert.equal(result.details.error.category, "target_ambiguous");
-    assert.deepEqual(lifecycle.closeOrder, []);
-    assert.ok(readAgentState(parentMailbox));
-    assert.ok(readAgentState(liveMailbox));
-    assert.ok(readAgentState(unknownMailbox));
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const mailbox of [parentMailbox, liveMailbox, unknownMailbox]) resetAgentMailbox(mailbox);
-  }
-});
-
-test("mixed lost and unknown descendants preflight before removing mailboxes", async () => {
-  setLeadEnvironment();
-  const parent = {
-    ...managedState(
-      "mixed-lost-unknown-parent",
-      undefined,
-      recoveryIdentity("mixed-lost-unknown-parent"),
-    ),
-    piSessionId: PARENT_SESSION_ID,
-  };
-  const lostChild = {
-    ...managedState("mixed-lost-child", undefined, recoveryIdentity("mixed-lost-child")),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: CHILD_SESSION_ID,
-  };
-  const unknownChild = {
-    ...managedState(
-      "mixed-lost-unknown-child",
-      undefined,
-      recoveryIdentity("mixed-lost-unknown-child"),
-    ),
-    ownerSessionId: parent.piSessionId,
-    piSessionId: "11111111-1111-4111-8111-111111111111",
-  };
-  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-  const lostMailbox = agentMailboxPath(WORKSPACE, lostChild.agentLabel);
-  const unknownMailbox = agentMailboxPath(WORKSPACE, unknownChild.agentLabel);
-  for (const mailbox of [parentMailbox, lostMailbox, unknownMailbox]) resetAgentMailbox(mailbox);
-  for (const [mailbox, state] of [
-    [parentMailbox, parent],
-    [lostMailbox, lostChild],
-    [unknownMailbox, unknownChild],
-  ] as const)
-    writeAgentState(mailbox, state);
-  const lifecycle = cascadeExecutor([unknownChild], {
-    mismatchSessionLabel: unknownChild.agentLabel,
-  });
-  const pi = fakePi({ exec: lifecycle.exec });
-  registerExtension!(pi.pi as never);
-  try {
-    const result = await agentTool(pi, "stop").execute(
-      "id",
-      { agent: parent.agentLabel },
-      undefined,
-      undefined,
-      fakeContext(),
-    );
-    assert.equal(result.details.error.category, "target_ambiguous");
-    assert.deepEqual(lifecycle.closeOrder, []);
-    assert.ok(readAgentState(parentMailbox));
-    assert.ok(readAgentState(lostMailbox));
-    assert.ok(readAgentState(unknownMailbox));
-  } finally {
-    pi.events.get("session_shutdown")?.[0]();
-    for (const mailbox of [parentMailbox, lostMailbox, unknownMailbox]) resetAgentMailbox(mailbox);
-  }
-});
-
 test("nested cascades resolve every descendant deepest-first", async () => {
   for (const childLive of [true, false]) {
     setLeadEnvironment();
@@ -6807,7 +6482,7 @@ test("nested cascades resolve every descendant deepest-first", async () => {
   }
 });
 
-test("nested unknown descendants refuse the cascade before any mutation", async () => {
+test("uncertain descendant prevents both live closure and lost mailbox deletion", async () => {
   setLeadEnvironment();
   const parent = {
     ...managedState("nested-unknown-parent", undefined, recoveryIdentity("nested-unknown-parent")),
@@ -6827,14 +6502,21 @@ test("nested unknown descendants refuse the cascade before any mutation", async 
     ownerSessionId: child.piSessionId,
     piSessionId: "11111111-1111-4111-8111-111111111111",
   };
-  const states = [parent, child, grandchild];
+  const sibling = (label: string) => ({
+    ...managedState(label, undefined, recoveryIdentity(label)),
+    ownerSessionId: child.piSessionId,
+    piSessionId: randomUUID(),
+  });
+  const live = sibling("nested-live");
+  const lost = sibling("nested-lost");
+  const states = [parent, child, live, lost, grandchild];
   const mailboxes = states.map((state) => agentMailboxPath(WORKSPACE, state.agentLabel));
   for (const mailbox of mailboxes) resetAgentMailbox(mailbox);
   for (const [mailbox, state] of mailboxes.map(
     (mailbox, index) => [mailbox, states[index]] as const,
   ))
     writeAgentState(mailbox, state);
-  const lifecycle = cascadeExecutor([child, grandchild], {
+  const lifecycle = cascadeExecutor([child, live, grandchild], {
     mismatchSessionLabel: grandchild.agentLabel,
   });
   const pi = fakePi({ exec: lifecycle.exec });

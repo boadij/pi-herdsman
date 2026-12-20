@@ -14,19 +14,14 @@ function fixture(fn) {
     writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages }));
   const packageAt = (root, marker = "local", name = "pi-herdsman") => {
     mkdirSync(join(root, "dist"), { recursive: true });
-    writeFileSync(
-      join(root, "package.json"),
-      JSON.stringify({
-        name,
-        version: "1.0.0",
-        pi: { extensions: ["./dist/index.js"] },
-      }),
-    );
+    const manifest = { name, version: "1.0.0", pi: { extensions: ["./dist/index.js"] } };
+    writeFileSync(join(root, "package.json"), JSON.stringify(manifest));
     writeFileSync(join(root, "dist/index.js"), "");
     writeFileSync(
       join(root, "dist/peer-bridge.js"),
       `process.stdout.write(${JSON.stringify(marker)} + JSON.stringify(process.argv.slice(2))); process.stdin.pipe(process.stderr); process.exitCode = 17;`,
     );
+    return manifest;
   };
   const run = (dir = "") =>
     spawnSync("sh", [resolve("docker/pi-herdsman-peer"), "one", "two words"], {
@@ -120,8 +115,9 @@ test("launcher resolves selected local packages and rejects ambiguous selections
       [local, second],
     ]) {
       settings(packages);
-      assert.match(run().stderr, /multiple Herdsman package sources/);
-      assert.equal(run().status, 1);
+      const result = run();
+      assert.match(result.stderr, /multiple Herdsman package sources/);
+      assert.equal(result.status, 1);
     }
     for (const extensions of ["./dist/index.js", ["+dist/index.js", 1]]) {
       settings([{ source: local, extensions }]);
@@ -143,42 +139,35 @@ test("launcher resolves selected local packages and rejects ambiguous selections
 });
 
 test("launcher rejects selected manifests without the runtime identity and declaration", () => {
-  for (const local of [false, true])
-    fixture(({ home, agent, settings, packageAt, run }) => {
-      const root = local ? join(home, "local") : join(agent, "npm/node_modules/pi-herdsman");
-      packageAt(root);
-      settings([local ? root : "npm:pi-herdsman"]);
-      for (const manifest of [
-        { name: "pi-herdsman" },
-        {
-          name: "pi-herdsman",
-          version: "",
-          pi: { extensions: ["./dist/index.js"] },
-        },
-        {
-          name: "pi-herdsman",
-          version: 1,
-          pi: { extensions: ["./dist/index.js"] },
-        },
-        { name: "pi-herdsman", version: "1.0.0" },
-        {
-          name: "pi-herdsman",
-          version: "1.0.0",
-          pi: { extensions: "./dist/index.js" },
-        },
-        {
-          name: "pi-herdsman",
-          version: "1.0.0",
-          pi: { extensions: ["./other.js"] },
-        },
-      ]) {
+  fixture(({ home, agent, settings, packageAt, run }) => {
+    const local = join(home, "local");
+    for (const [source, root, invalid] of [
+      [
+        "npm:pi-herdsman",
+        join(agent, "npm/node_modules/pi-herdsman"),
+        [
+          { name: "other" },
+          { version: "" },
+          { version: 1 },
+          { pi: undefined },
+          { pi: { extensions: "./dist/index.js" } },
+          { pi: { extensions: ["./other.js"] } },
+        ],
+      ],
+      [local, local, [{ version: undefined }]],
+    ]) {
+      const valid = packageAt(root);
+      settings([source]);
+      for (const fields of invalid) {
+        const manifest = { ...valid, ...fields };
         writeFileSync(join(root, "package.json"), JSON.stringify(manifest));
         const result = run();
         assert.equal(result.status, 1, JSON.stringify(manifest));
         assert.equal(result.stdout, "");
         assert.match(result.stderr, /invalid package manifest/);
       }
-    });
+    }
+  });
 });
 
 test("launcher rejects invalid builds and symlinks in selected package paths", () => {

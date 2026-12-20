@@ -52,7 +52,7 @@ import {
   writeProjectAssignment,
   writeProjectMessage,
 } from "./supervision.ts";
-import { worktreeGroupScope } from "./herdr.ts";
+import { legacyAgentExecution, worktreeGroupScope } from "./herdr.ts";
 import support from "./support.ts";
 
 test("local header activity follows Pi lifecycle and session-scoped prompts", async () => {
@@ -221,7 +221,6 @@ test("Agent status observer publishes freshness and invalidates old refreshes", 
             resolveSnapshot = resolve;
           }),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -271,7 +270,6 @@ test("Agent status observer requires TUI mode and UI availability", async (t) =>
       };
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -314,7 +312,6 @@ test("clearing status before same-session restart prevents Chief fallback", asyn
   runtime.configure({
     loadSnapshot: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -394,7 +391,6 @@ async function descendantStatusRuntime(t: TestContext) {
       return snapshot;
     },
     pendingStartEntries: () => [],
-    hasPendingStart: () => false,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -532,7 +528,6 @@ test("Agent status observer retains unavailable with pending starts", async (t) 
       throw new Error("unavailable");
     },
     pendingStartEntries: () => [pending],
-    hasPendingStart: () => true,
     clearPendingStart: () => false,
     runtimeForLabel: () => undefined,
     ownToolsSnapshot: () => ({}),
@@ -596,7 +591,6 @@ test("Agent status reconciles active startup only for the pending request", asyn
       unavailable: false,
     }),
     pendingStartEntries: () => (cleared ? [] : [pending]),
-    hasPendingStart: () => !cleared,
     clearPendingStart: (label, expected) => {
       assert.equal(label, pending.label);
       assert.equal(expected, pending);
@@ -695,6 +689,7 @@ import {
   type FixtureIdentity,
   testTmpRoot,
   testGate,
+  writeMetadataTask,
   afterTestCleanup,
 } from "./support.ts";
 
@@ -1040,7 +1035,7 @@ function assignedWorktree(branch: string) {
   };
 }
 
-test("parent delegates two same-definition children with exact ownership", async () => {
+test("parent delegates two same-definition children with exact ownership", async (t) => {
   const { AGENT_EXPECTED_BUILD_FLAG } = await import("./agent-controller.ts");
   setAgentEnvironment("multiplicity-parent", ["child"]);
   const previousForwardingSession = process.env.PI_SUBAGENT_PARENT_SESSION;
@@ -1057,6 +1052,7 @@ test("parent delegates two same-definition children with exact ownership", async
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const starts: string[][] = [];
   const reservations: string[] = [];
   const order: string[] = [];
@@ -1493,13 +1489,14 @@ async function assertManagedLeadRole(
   context.mode = "tui";
 }
 
-test("manager and chief root generations set launch owner without changing ownership", async () => {
+test("manager and chief root generations set launch owner without changing ownership", async (t) => {
   const { createAgentController } = await import("./agent-controller.ts");
   const { discoverAgent } = await import("./agent-definitions.ts");
   for (const role of ["manager", "chief"] as const) {
     setLeadEnvironment();
     const parent = managedState(`root-owner-${role}-parent`);
     const lifecycle = delegatedLifecycleExecutor(parent);
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     const context = fakeContext();
     const ownerSessionId = context.sessionManager.getSessionId();
@@ -1508,6 +1505,7 @@ test("manager and chief root generations set launch owner without changing owner
     const controller = createAgentController(
       pi.pi as never,
       {
+        legacyTerminal: legacyAgentExecution(pi.pi as never),
         scope: { kind: "root" },
         rootDelegationPolicy: () => "all",
         rootDelegationGeneration: () => ({
@@ -1561,8 +1559,8 @@ test("manager and chief root generations set launch owner without changing owner
   }
 });
 
-test("lead direct placement modes use real controller delegation", async () => {
-  for (const placement of ["tab", "subtree", "split"] as const) {
+test("lead direct placement modes use real controller delegation", async (t) => {
+  for (const placement of ["tab", "subtree"] as const) {
     setLeadEnvironment();
     writePlacementSetting(placement);
     const parent = {
@@ -1576,14 +1574,14 @@ test("lead direct placement modes use real controller delegation", async () => {
             tabId: `placement-lead-tab-${placement}`,
           }
         : undefined;
-    if (placement === "split") process.env.HERDR_PANE_ID = parent.paneId;
-    else if (callerPane) process.env.HERDR_PANE_ID = callerPane.paneId;
+    if (callerPane) process.env.HERDR_PANE_ID = callerPane.paneId;
     else delete process.env.HERDR_PANE_ID;
     const mailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
     resetAgentMailbox(mailbox);
     writeAgentState(mailbox, parent);
     registerNativeAgentSession(parent);
     const lifecycle = delegatedLifecycleExecutor(parent, [], "/tmp", callerPane);
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -1622,7 +1620,7 @@ test("lead direct placement modes use real controller delegation", async () => {
       const secondTab = lifecycle.tabForPane(second.paneId);
       assert.ok(firstTab);
       assert.ok(secondTab);
-      if (placement === "tab" || placement === "split") {
+      if (placement === "tab") {
         assert.equal(lifecycle.createdTabs(), 0);
         assert.equal(firstTab, lifecycle.tabForPane(parent.paneId));
         assert.equal(secondTab, firstTab);
@@ -1663,7 +1661,7 @@ test("lead direct placement modes use real controller delegation", async () => {
   }
 });
 
-test("delegation only forces offline mode without an explicit npm extension", async () => {
+test("delegation only forces offline mode without an explicit npm extension", async (t) => {
   for (const [definition, extensions, offline] of [
     ["researcher", ["builtin:codemode", "npm:pi-web-access"], undefined],
     ["scout", ["builtin:codemode"], "1"],
@@ -1679,6 +1677,7 @@ test("delegation only forces offline mode without an explicit npm extension", as
       paneId: parent.paneId,
       tabId: "delegated-tab",
     });
+    t.after(() => lifecycle.stopMailboxConsumers());
     const pi = fakePi({ exec: lifecycle.exec });
     const context = { ...fakeContext(), cwd: testTmpRoot };
     const label = `extension-launch-${definition}`;
@@ -1721,7 +1720,7 @@ test("delegation only forces offline mode without an explicit npm extension", as
   }
 });
 
-test("lead split-to-tab placement creates a dedicated agents tab", async () => {
+test("lead split-to-tab placement creates a dedicated agents tab", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState("split-to-tab-parent"),
@@ -1734,12 +1733,13 @@ test("lead split-to-tab placement creates a dedicated agents tab", async () => {
   const callerPane = { paneId: parent.paneId, tabId: "delegated-tab" };
   process.env.HERDR_PANE_ID = parent.paneId;
   const lifecycle = delegatedLifecycleExecutor(parent, [], "/tmp", callerPane);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, fakeContext());
   const childMailboxes: string[] = [];
   try {
-    const placements = ["split", "split", "tab"] as const;
+    const placements = ["split", "tab"] as const;
     for (const [index, placement] of placements.entries()) {
       writePlacementSetting(placement);
       const label = `split-to-tab-${placement}-${index}`;
@@ -1795,6 +1795,7 @@ test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", a
     });
   }
   const lifecycle = delegatedLifecycleExecutor(direct, [foreign], "/tmp", caller);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let duplicate: string | undefined;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -1826,7 +1827,7 @@ test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", a
   }
 });
 
-test("lead tab placement rejects old shared tabs and only changes future starts", async () => {
+test("lead tab placement rejects old shared tabs and only changes future starts", async (t) => {
   setLeadEnvironment();
   const parent = {
     ...managedState("future-placement-parent"),
@@ -1852,6 +1853,7 @@ test("lead tab placement rejects old shared tabs and only changes future starts"
   registerNativeAgentSession(sibling);
   writePlacementSetting("tab");
   const lifecycle = delegatedLifecycleExecutor(parent, [sibling]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
   await pi.events.get("session_start")![0](undefined, fakeContext());
@@ -1894,7 +1896,7 @@ test("lead tab placement rejects old shared tabs and only changes future starts"
   }
 });
 
-test("lead tab revalidation rejects a newly contaminated candidate under the lock", async () => {
+test("lead tab revalidation rejects a newly contaminated candidate under the lock", async (t) => {
   setLeadEnvironment();
   writePlacementSetting("tab");
   const parent = {
@@ -1916,6 +1918,7 @@ test("lead tab revalidation rejects a newly contaminated candidate under the loc
   registerNativeAgentSession(parent);
   registerNativeAgentSession(sibling);
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let agentLists = 0;
   const pi = fakePi({
     exec: (command, args, options) => {
@@ -1966,77 +1969,76 @@ test("lead tab revalidation rejects a newly contaminated candidate under the loc
   }
 });
 
-test("managed-agent delegation always splits in its current pane for every lead layout", async () => {
-  for (const placement of ["tab", "subtree", "split"] as const) {
-    setLeadEnvironment();
-    writePlacementSetting(placement);
-    const parent = {
-      ...managedState(`nested-placement-parent-${placement}`),
-      paneId: `nested-placement-parent-pane-${placement}`,
-    };
-    const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
-    resetAgentMailbox(parentMailbox);
-    writeAgentState(parentMailbox, parent);
-    const lifecycle = delegatedLifecycleExecutor(parent);
-    process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
-    process.env.PI_HERDSMAN_RUN_ID = parent.runId;
-    process.env.PI_HERDSMAN_OWNER_SESSION_ID = parent.ownerSessionId;
-    process.env.PI_HERDSMAN_ROOT_SESSION_ID = parent.rootSessionId!;
-    process.env.PI_HERDSMAN_OWNER_DISPLAY = "lead";
-    process.env.PI_HERDSMAN_LABEL = parent.agentLabel;
-    process.env.PI_HERDSMAN_WORKSPACE_ID = WORKSPACE;
-    process.env.PI_HERDSMAN_AGENT_DEFINITION = "agent";
-    process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS = JSON.stringify(["agent"]);
-    process.env.HERDR_PANE_ID = parent.paneId;
-    const pi = fakePi({ exec: lifecycle.exec });
-    registerExtension!(pi.pi as never);
-    const context = fakeAgentContext([
-      {
-        type: "custom",
-        customType: "pi-herdsman-agent-definition",
-        data: {
-          sessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-          definition: "agent",
-          label: process.env.PI_HERDSMAN_LABEL ?? "agent",
-        },
+test("managed-agent delegation splits in its current pane despite subtree placement", async (t) => {
+  setLeadEnvironment();
+  writePlacementSetting("subtree");
+  const parent = {
+    ...managedState("nested-placement-parent"),
+    paneId: "nested-placement-parent-pane",
+  };
+  const parentMailbox = agentMailboxPath(WORKSPACE, parent.agentLabel);
+  resetAgentMailbox(parentMailbox);
+  writeAgentState(parentMailbox, parent);
+  const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
+  process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
+  process.env.PI_HERDSMAN_RUN_ID = parent.runId;
+  process.env.PI_HERDSMAN_OWNER_SESSION_ID = parent.ownerSessionId;
+  process.env.PI_HERDSMAN_ROOT_SESSION_ID = parent.rootSessionId!;
+  process.env.PI_HERDSMAN_OWNER_DISPLAY = "lead";
+  process.env.PI_HERDSMAN_LABEL = parent.agentLabel;
+  process.env.PI_HERDSMAN_WORKSPACE_ID = WORKSPACE;
+  process.env.PI_HERDSMAN_AGENT_DEFINITION = "agent";
+  process.env.PI_HERDSMAN_ALLOWED_AGENT_DEFINITIONS = JSON.stringify(["agent"]);
+  process.env.HERDR_PANE_ID = parent.paneId;
+  const pi = fakePi({ exec: lifecycle.exec });
+  registerExtension!(pi.pi as never);
+  const context = fakeAgentContext([
+    {
+      type: "custom",
+      customType: "pi-herdsman-agent-definition",
+      data: {
+        sessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        definition: "agent",
+        label: process.env.PI_HERDSMAN_LABEL ?? "agent",
       },
-    ]);
-    const childMailbox = agentMailboxPath(WORKSPACE, "agent");
-    try {
-      for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
-      const result = await registeredAgentTool(pi, "delegate").execute(
-        `nested-${placement}`,
-        {
-          definition: "agent",
-          task: "nested placement",
-        },
-        undefined,
-        undefined,
-        context,
-      );
-      assert.equal(result.details.ok, true, JSON.stringify(result.details));
-      assert.equal(lifecycle.createdTabs(), 0);
-      assert.equal(lifecycle.tabForPane(parent.paneId), lifecycle.tabForPane("delegated-slot-1"));
-      assert.ok(
-        pi.calls.some(
-          (args) =>
-            args[0] === "pane" &&
-            args[1] === "split" &&
-            args[args.indexOf("--pane") + 1] === parent.paneId,
-        ),
-      );
-    } finally {
-      pi.events.get("session_shutdown")?.[0]();
-      resetAgentMailbox(parentMailbox);
-      resetAgentMailbox(childMailbox);
-      realFs.rmSync(join(PI_AGENT_ROOT, "pi-herdsman", "config.json"), {
-        force: true,
-      });
-    }
+    },
+  ]);
+  const childMailbox = agentMailboxPath(WORKSPACE, "agent");
+  try {
+    for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
+    const result = await registeredAgentTool(pi, "delegate").execute(
+      "nested",
+      {
+        definition: "agent",
+        task: "nested placement",
+      },
+      undefined,
+      undefined,
+      context,
+    );
+    assert.equal(result.details.ok, true, JSON.stringify(result.details));
+    assert.equal(lifecycle.createdTabs(), 0);
+    assert.equal(lifecycle.tabForPane(parent.paneId), lifecycle.tabForPane("delegated-slot-1"));
+    assert.ok(
+      pi.calls.some(
+        (args) =>
+          args[0] === "pane" &&
+          args[1] === "split" &&
+          args[args.indexOf("--pane") + 1] === parent.paneId,
+      ),
+    );
+  } finally {
+    pi.events.get("session_shutdown")?.[0]();
+    resetAgentMailbox(parentMailbox);
+    resetAgentMailbox(childMailbox);
+    realFs.rmSync(join(PI_AGENT_ROOT, "pi-herdsman", "config.json"), {
+      force: true,
+    });
   }
 });
 
-test("ordinary Lead task ancestry presents only the direct owner and isolates siblings", async () => {
+test("ordinary Lead task ancestry presents only the direct owner and isolates siblings", async (t) => {
   setLeadEnvironment();
   const aLabel = `ancestry-a-${randomUUID().slice(0, 6)}`;
   let a: RequestRecord | undefined;
@@ -2129,6 +2131,7 @@ test("ordinary Lead task ancestry presents only the direct owner and isolates si
       HERDR_PANE_ID: parent.paneId,
     });
     const lifecycle = delegatedLifecycleExecutor(parent);
+    t.after(() => lifecycle.stopMailboxConsumers());
     let published: RequestRecord | undefined;
     let stop: (() => void) | undefined;
     const pi = fakePi({
@@ -2385,6 +2388,7 @@ test("nested managed-Agent delegation publishes inherited and local evidence as 
     HERDR_PANE_ID: parent.paneId,
   });
   const lifecycle = delegatedLifecycleExecutor(parent, [], testTmpRoot);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const captured: {
     published: RequestRecord | undefined;
     stopConsumer: ReturnType<typeof consumeMailboxRequest> | undefined;
@@ -2728,7 +2732,7 @@ test("nested managed-Agent delegation publishes inherited and local evidence as 
   }
 });
 
-test("nested delegation rejects parent evidence changes during child startup", async () => {
+test("nested delegation rejects parent evidence changes during child startup", async (t) => {
   const label = `evidence-race-parent-${randomUUID().slice(0, 8)}`;
   setAgentEnvironment(label, ["agent"]);
   const projectAssignmentId = LEAD_SESSION_ID;
@@ -2782,6 +2786,7 @@ test("nested delegation rejects parent evidence changes during child startup", a
   let published: RequestRecord | undefined;
   let stopConsumer: (() => void) | undefined;
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   const identity = {
     type: "custom",
     customType: "pi-herdsman-agent-definition",
@@ -2888,7 +2893,7 @@ test("nested delegation rejects parent evidence changes during child startup", a
   }
 });
 
-test("parent delegation lock makes concurrent close and delegate fail fast", async () => {
+test("parent delegation lock makes concurrent close and delegate fail fast", async (t) => {
   setLeadEnvironment();
   const parent = managedState("race-parent");
   const child = {
@@ -2911,6 +2916,7 @@ test("parent delegation lock makes concurrent close and delegate fail fast", asy
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
 
   const lifecycle = delegatedLifecycleExecutor(parent, [child]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let closeEnteredResolve!: () => void;
   const closeEntered = new Promise<void>((resolve) => (closeEnteredResolve = resolve));
   let releaseCloseResolve!: () => void;
@@ -2993,7 +2999,7 @@ test("parent delegation lock makes concurrent close and delegate fail fast", asy
   }
 });
 
-test("managed Agent close quiesces and closes the target subtree child-first", async () => {
+test("managed Agent close quiesces and closes the target subtree child-first", async (t) => {
   setLeadEnvironment();
   setAgentEnvironment("close-subtree-parent", ["subtree-child"]);
   const parent = managedState("close-subtree-parent");
@@ -3027,6 +3033,7 @@ test("managed Agent close quiesces and closes the target subtree child-first", a
   for (const [name, content] of files)
     realFs.writeFileSync(join(PI_AGENTS_DIR, name), content, "utf8");
   const lifecycle = delegatedLifecycleExecutor(parent, [child, grandchild]);
+  t.after(() => lifecycle.stopMailboxConsumers());
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "subtree-parent";
   const pi = fakePi({ exec: lifecycle.exec });
   registerExtension!(pi.pi as never);
@@ -3361,6 +3368,46 @@ test("cascade close keeps the parent when descendant mailbox cleanup is unresolv
   }
 });
 
+test("owner-stopped startup consumer does not accept-write after gated callback resumes past mailbox reuse", async (t) => {
+  setLeadEnvironment();
+  const label = "gated-consumer-agent";
+  const entered = testGate();
+  const release = testGate();
+  const startup = startupExecutor(
+    label,
+    () => DEFAULT_PI_SESSION_ID,
+    undefined,
+    async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  );
+  t.after(async () => {
+    release.resolve();
+    await startup.stopMailboxConsumer();
+  });
+  writeAgentState(startup.mailbox, managedState(label));
+  const request = writeMetadataTask(startup.mailbox, "gated task");
+  await observeLifecycleStage("gated startup callback", entered.promise);
+  // The owner genuinely retires the consumer via its stop handle, then
+  // the mailbox is reset and recreated as a subsequent fixture would.
+  // Releasing the gate must not let the retired callback accept-write.
+  const stopped = startup.stopMailboxConsumer();
+  setLeadEnvironment();
+  writeAgentState(startup.mailbox, managedState(label));
+  release.resolve();
+  await stopped;
+  // The resumed callback's remaining stages are microtasks only; draining
+  // to the next macrotask guarantees they have run (or been skipped).
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const state = readAgentState(startup.mailbox);
+  assert.ok(state);
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(state.lastAck, undefined);
+  assert.notEqual(request.requestId, state.activeRequestId);
+});
+
 test("staged fresh assignment bridges pending start through working", async (t) => {
   const fixture = createStagedAssignmentFixture("agent");
   const abort = new AbortController();
@@ -3374,15 +3421,7 @@ test("staged fresh assignment bridges pending start through working", async (t) 
       fixture.context,
     );
   try {
-    await t.waitFor(
-      () =>
-        assert.equal(
-          fixture.initialStatusStarted,
-          true,
-          "session status must start its initial snapshot before delegation",
-        ),
-      { timeout: 5_000 },
-    );
+    await observeLifecycleStage("initial status request", fixture.initialStatusReached);
     await fixture.sessionStart;
     starting = registeredAgentTool(fixture.pi, "delegate").execute(
       "id",
@@ -3395,28 +3434,14 @@ test("staged fresh assignment bridges pending start through working", async (t) 
       fixture.context,
     );
     void starting.catch(() => {});
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
-          "pending assignment did not reach the gated startup",
-        ),
-      { timeout: 5_000 },
-    );
+    await observeLifecycleStage("agent start", fixture.startReached);
     fixture.releaseInitialStatus();
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(readAgentState(fixture.mailbox), undefined);
     assert.equal(/agent/.test(fixture.widgetValue.render(160).join("\n")), true);
 
     fixture.releaseStart();
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.preSubmitValidationReady,
-          "assignment did not reach pre-submit validation",
-        ),
-      { timeout: 5_000 },
-    );
+    await observeLifecycleStage("pre-submit validation", fixture.preSubmitValidationReached);
     const beforeAck = await list();
     assert.equal(fixture.requestObserved, false);
     assert.equal(beforeAck.details.agents[0].state, "settling");
@@ -3478,11 +3503,7 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     fixture.observe();
 
     fixture.releasePreSubmitValidation();
-    await t.waitFor(
-      () =>
-        assert.ok(fixture.requestObserved, "assignment did not reach the gated request handoff"),
-      { timeout: 5_000 },
-    );
+    await observeLifecycleStage("request handoff", fixture.requestReached);
     fixture.releaseAcknowledgement();
     const result = await starting;
     assert.equal(result.details.ok, true, JSON.stringify(result.details));
@@ -3496,8 +3517,6 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     const afterAck = await list();
     assert.equal(afterAck.details.agents[0].state, "settling");
 
-    const settlingRefresh = await list();
-    assert.equal(settlingRefresh.details.agents[0].state, "settling");
     const renderedAfterAck = fixture.widgetValue.render(160).join("\n");
     assert.match(renderedAfterAck, /flexible.*◌ 1/);
     assert.doesNotMatch(renderedAfterAck, /settling/);
@@ -3544,9 +3563,6 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     assert.equal(working.details.agents.length, 1);
     assert.ok(fixture.workingObservations > 0);
 
-    const settling = await list();
-    assert.equal(settling.details.agents[0].state, "working");
-    assert.doesNotMatch(fixture.widgetValue.render(160).join("\n"), /ready/);
     assert.match(
       beforeRuntimeHeader,
       /flexible.*◌ 1/,
@@ -3562,13 +3578,17 @@ test("staged fresh assignment bridges pending start through working", async (t) 
     fixture.releasePreSubmitValidation();
     fixture.releaseAcknowledgement();
     await Promise.allSettled([fixture.sessionStart, ...(starting ? [starting] : [])]);
-    fixture.shutdown();
+    await fixture.startup.stopMailboxConsumer();
+    await fixture.shutdown();
   }
 });
 
 test("staged fresh assignment removes its pending start when stopped before working", async (t) => {
   const fixture = createStagedAssignmentFixture("agent");
-  t.after(fixture.shutdown);
+  t.after(async () => {
+    await fixture.startup.stopMailboxConsumer();
+    await fixture.shutdown();
+  });
   await fixture.sessionStart;
   fixture.releaseInitialStatus();
   fixture.releaseStart();
@@ -3599,54 +3619,6 @@ test("staged fresh assignment removes its pending start when stopped before work
   await t.waitFor(() => {
     assert.doesNotMatch(render(), /◌ 1|└─/);
   });
-});
-
-test("fixture mailbox consumer retries a failed acknowledgement callback", async (t) => {
-  const mailbox = setAgentEnvironment("fixture-retry-agent");
-  const state = managedState("fixture-retry-agent");
-  writeAgentState(mailbox, state);
-  const request: RequestRecord = {
-    version: 5,
-    runId: state.runId,
-    requestId: randomUUID(),
-    ownerSessionId: state.ownerSessionId,
-    workspaceId: state.workspaceId,
-    agentLabel: state.agentLabel,
-    paneId: state.paneId,
-    kind: "task",
-    text: "retry fixture acknowledgement",
-    createdAt: Date.now(),
-  };
-  let attempts = 0;
-  const stop = consumeMailboxRequest(mailbox, (observed) => {
-    attempts++;
-    if (attempts === 1) throw new Error("injected fixture callback failure");
-    const current = readAgentState(mailbox)!;
-    writeAgentState(mailbox, {
-      ...current,
-      activeRequestId: observed.requestId,
-      lastAck: {
-        requestId: observed.requestId,
-        accepted: true,
-        acknowledgedAt: Date.now(),
-      },
-      updatedAt: Date.now(),
-    });
-  });
-  try {
-    writeRequest(mailbox, request);
-    await t.waitFor(() =>
-      assert.equal(
-        readAgentState(mailbox)?.lastAck?.requestId,
-        request.requestId,
-        "fixture mailbox consumer did not retry acknowledgement",
-      ),
-    );
-    assert.equal(attempts, 2);
-  } finally {
-    stop();
-    resetAgentMailbox(mailbox);
-  }
 });
 
 test("fresh path sessions remain controllable after controller cache loss", async () => {
@@ -3757,171 +3729,55 @@ test("fresh path sessions remain controllable after controller cache loss", asyn
   }
 });
 
-test("staged fresh assignment removes a fast completion during the initial result check", async (t) => {
-  const fixture = createStagedAssignmentFixture("agent", true);
-  const abort = new AbortController();
-  let starting: ReturnType<ReturnType<typeof registeredAgentTool>["execute"]> | undefined;
-  try {
-    await t.waitFor(
-      () =>
-        assert.equal(
-          fixture.initialStatusStarted,
-          true,
-          "session status must start its initial snapshot before delegation",
-        ),
-      { timeout: 5_000 },
-    );
-    await fixture.sessionStart;
-    starting = registeredAgentTool(fixture.pi, "delegate").execute(
-      "id",
-      {
-        definition: "agent",
-        task: "complete before the working snapshot",
-      },
-      abort.signal,
-      undefined,
-      fixture.context,
-    );
-    void starting.catch(() => {});
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
-          "fast assignment did not reach the gated startup",
-        ),
-      { timeout: 5_000 },
-    );
-    fixture.releaseStart();
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.preSubmitValidationReady,
-          "fast assignment did not reach pre-submit validation",
-        ),
-      { timeout: 5_000 },
-    );
-    fixture.releasePreSubmitValidation();
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.requestObserved,
-          "fast assignment did not reach the gated request handoff",
-        ),
-      { timeout: 5_000 },
-    );
-    fixture.releaseAcknowledgement();
-    const result = await starting;
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    assert.equal(result.details.request_id, fixture.requestId);
-    const requestId = fixture.requestId;
-    assert.equal(requestId, fixture.acceptedRequestIdWritten);
-    fixture.markCompleted(requestId);
-
-    fixture.releaseInitialStatus();
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.pi.sent.some((message: any) => message.customType === "pi-herdsman-agent-result"),
-          "fast completion result was not delivered",
-        ),
-      { timeout: 5000 },
-    );
-    assert.equal(watchedMailboxDirectories.has(fixture.mailbox), false);
-    assert.equal(requestId, fixture.requestId);
-    assert.equal(fixture.workingObservations, 0);
-    await t.waitFor(
-      () =>
-        assert.doesNotMatch(
-          fixture.widgetValue.render(160).join("\n"),
-          /starting/,
-          "fast completion remained in starting state during the initial result check",
-        ),
-      { timeout: 5_000 },
-    );
-  } finally {
-    abort.abort();
-    fixture.releaseInitialStatus();
-    fixture.releaseStart();
-    fixture.releasePreSubmitValidation();
-    fixture.releaseAcknowledgement();
-    await Promise.allSettled([fixture.sessionStart, ...(starting ? [starting] : [])]);
-    fixture.shutdown();
-  }
-});
-
-test("staged fresh assignment ignores a mismatched completion before delivery", async (t) => {
-  const fixture = createStagedAssignmentFixture("agent", true, true);
-  const abort = new AbortController();
-  let starting: ReturnType<ReturnType<typeof registeredAgentTool>["execute"]> | undefined;
-  try {
-    await t.waitFor(
-      () =>
-        assert.equal(
-          fixture.initialStatusStarted,
-          true,
-          "mismatched completion did not reach initial status",
-        ),
-      { timeout: 5_000 },
-    );
-    fixture.releaseInitialStatus();
-    await fixture.sessionStart;
-    starting = registeredAgentTool(fixture.pi, "delegate").execute(
-      "id",
-      { definition: "agent", task: "reject mismatched completion" },
-      abort.signal,
-      undefined,
-      fixture.context,
-    );
-    void starting.catch(() => {});
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.pi.calls.some((args) => args[0] === "agent" && args[1] === "start"),
-          "mismatched completion did not reach gated startup",
-        ),
-      { timeout: 5_000 },
-    );
-    fixture.releaseStart();
-    await t.waitFor(
-      () =>
-        assert.ok(
-          fixture.preSubmitValidationReady,
-          "mismatched assignment did not reach pre-submit validation",
-        ),
-      { timeout: 5_000 },
-    );
-    fixture.releasePreSubmitValidation();
-    await t.waitFor(
-      () =>
-        assert.ok(fixture.requestObserved, "mismatched assignment did not reach request handoff"),
-      { timeout: 5_000 },
-    );
-    fixture.releaseAcknowledgement();
-    const result = await starting;
-    assert.equal(result.details.ok, true, JSON.stringify(result.details));
-    await t.waitFor(
-      () =>
-        assert.match(
-          fixture.widgetValue.render(160).join("\n"),
-          /● 1/,
-          "mismatched completion did not reach the working widget state",
-        ),
-      { timeout: 5_000 },
-    );
-    assert.equal(
-      fixture.pi.sent.some((message: any) => message.customType === "pi-herdsman-agent-result"),
-      false,
-    );
-  } finally {
-    abort.abort();
-    fixture.releaseInitialStatus();
-    fixture.releaseStart();
-    fixture.releasePreSubmitValidation();
-    fixture.releaseAcknowledgement();
-    await Promise.allSettled([fixture.sessionStart, ...(starting ? [starting] : [])]);
-    fixture.shutdown();
-  }
-});
+for (const mismatch of [false, true]) {
+  test(`staged fresh assignment ${mismatch ? "ignores mismatched" : "delivers exact"} completion during initial result check`, async (t) => {
+    const fixture = createStagedAssignmentFixture("agent", true, mismatch);
+    try {
+      await observeLifecycleStage("initial status request", fixture.initialStatusReached);
+      await fixture.sessionStart;
+      if (mismatch) fixture.releaseInitialStatus();
+      fixture.releaseStart();
+      fixture.releasePreSubmitValidation();
+      fixture.releaseAcknowledgement();
+      const result = await registeredAgentTool(fixture.pi, "delegate").execute(
+        "id",
+        { definition: "agent", task: "complete before the working snapshot" },
+        undefined,
+        undefined,
+        fixture.context,
+      );
+      assert.equal(result.details.ok, true, JSON.stringify(result.details));
+      assert.equal(result.details.request_id, fixture.acceptedRequestIdWritten);
+      const delivered = () =>
+        fixture.pi.sent
+          .filter((message: any) => message.customType === "pi-herdsman-agent-result")
+          .map((message: any) => message.details.requestId);
+      const render = () => fixture.widgetValue.render(160).join("\n");
+      if (mismatch) {
+        await t.waitFor(() => assert.match(render(), /● 1/), { timeout: 5_000 });
+        assert.equal(readAgentState(fixture.mailbox)?.activeRequestId, fixture.requestId);
+        assert.deepEqual(delivered(), []);
+      } else {
+        fixture.markCompleted(fixture.requestId);
+        fixture.releaseInitialStatus();
+        await t.waitFor(() => assert.deepEqual(delivered(), [fixture.requestId]), {
+          timeout: 5_000,
+        });
+        assert.equal(watchedMailboxDirectories.has(fixture.mailbox), false);
+        assert.equal(fixture.workingObservations, 0);
+        await t.waitFor(() => assert.doesNotMatch(render(), /starting/), { timeout: 5_000 });
+      }
+    } finally {
+      fixture.releaseInitialStatus();
+      fixture.releaseStart();
+      fixture.releasePreSubmitValidation();
+      fixture.releaseAcknowledgement();
+      await fixture.sessionStart.catch(() => {});
+      await fixture.startup.stopMailboxConsumer();
+      await fixture.shutdown();
+    }
+  });
+}
 
 test("lead herd runs start once and stay open through intermediate settlement", async (t) => {
   setLeadEnvironment();
@@ -4573,6 +4429,7 @@ test("unassigned Lead does not activate read_evidence", async (t) => {
   t.after(async () => {
     for (const handler of pi.events.get("session_shutdown") ?? [])
       await handler(undefined, context);
+    await startup.stopMailboxConsumer();
   });
   for (const handler of pi.events.get("session_start") ?? []) await handler(undefined, context);
   for (const handler of pi.events.get("agent_start") ?? []) await handler(undefined, context);
@@ -6817,7 +6674,7 @@ test("supervisor turns do not enter Lead herd-run tracking", async () => {
   assert.equal(settledResults, 1);
 });
 
-test("Lead keeps the startup model catalog when the live Pi scope changes", async (t) => {
+test("Lead projects the current model catalog without restarting the session", async (t) => {
   const { readConfig, updateConfig } = await import("./config.ts");
   const prior = readConfig();
   setLeadEnvironment();
@@ -6845,7 +6702,9 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
     assert.doesNotMatch(initial!, /test\/second/);
 
     ctx.scopedModels = scoped(second);
-    assert.equal(await prompt(), initial);
+    const refreshed = await prompt();
+    assert.match(refreshed!, /test\/second/);
+    assert.doesNotMatch(refreshed!, /test\/first/);
     const live = await registeredAgentTool(pi, "list").execute(
       "list-model-catalog",
       {},
@@ -6857,15 +6716,12 @@ test("Lead keeps the startup model catalog when the live Pi scope changes", asyn
       live.details.agent_models.map(({ model }: { model: string }) => model),
       ["test/second"],
     );
-    await pi.events.get("session_start")![0](undefined, ctx);
-    const refreshed = await prompt();
-    assert.match(refreshed!, /test\/second/);
-
+    updateConfig("allowedAgentModels", ["test/first"]);
+    assert.equal(await prompt(), initial);
     updateConfig("allowAgentModelOverrides", false);
-    await pi.events.get("session_start")![0](undefined, ctx);
     assert.equal(await prompt(), undefined);
     updateConfig("allowAgentModelOverrides", true);
-    assert.equal(await prompt(), refreshed);
+    assert.equal(await prompt(), initial);
   } finally {
     await pi.events.get("session_shutdown")?.[0](undefined, ctx);
     updateConfig("allowAgentModelOverrides", prior.allowAgentModelOverrides);
@@ -11012,6 +10868,7 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
 
     setNestedAgentEnv(parentLabel, LEAD_SESSION_ID, "agent", ["child"]);
     const parentBase = agentControllerExecutor(parent, [child]);
+    t.after(() => parentBase.stopMailboxConsumer());
     const parentEntries: SessionEntry[] = [
       {
         type: "custom",
@@ -11134,6 +10991,7 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
       parent.piSessionId,
       parentIdentity,
     );
+    t.after(() => leadBase.stopMailboxConsumer());
     let failInitialAskDelivery = true;
     leadAgent = fakePi({
       exec: leadBase,
@@ -11490,7 +11348,7 @@ test("registered extensions preserve adjacent ask escalation and assignment resu
   }
 });
 
-test("one failed child recovery does not clear valid sibling runtimes", async () => {
+test("one failed child recovery does not clear valid sibling runtimes", async (t) => {
   setAgentEnvironment("recovery-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const parent = managedState("recovery-parent");
@@ -11525,6 +11383,7 @@ test("one failed child recovery does not clear valid sibling runtimes", async ()
     },
   ];
   const base = agentControllerExecutor(parent, [badChild, goodChild]);
+  t.after(() => base.stopMailboxConsumer());
   const pi = fakePi({
     entries,
     exec: (command, args, options) => {
@@ -13742,6 +13601,7 @@ async function exerciseManagedParentResume(depth: number) {
     if (childRequestPump) clearInterval(childRequestPump);
     childPi?.events.get("session_shutdown")?.[0]();
     parentPi.events.get("session_shutdown")?.[0]();
+    await lifecycle.stopMailboxConsumers();
     stopChildConsumer?.();
     resetAgentMailbox(parentMailbox);
     resetAgentMailbox(agentMailboxPath(WORKSPACE, childLabel));

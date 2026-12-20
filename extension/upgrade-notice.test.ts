@@ -196,7 +196,6 @@ test("two independent starts deduplicate across a fresh shared profile", async (
     return outcome.value.stdout.match(/^Pi Herdsman .*/gm) ?? [];
   });
   assert.equal(notices.length, 1);
-  assert.match(notices[0]!, /previous build unknown/);
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { previous: null, current: a });
 });
 

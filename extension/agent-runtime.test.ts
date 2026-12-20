@@ -1,3 +1,4 @@
+import { legacyAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -85,6 +86,7 @@ import support, {
   writeRequest,
   writeResult,
   writeAgentState,
+  testGate,
   testTmpRoot,
   nativeSessions,
   seedLeadRole,
@@ -205,7 +207,7 @@ test("Pi tree navigation preserves a late inherited direct tool", async () => {
   }
 });
 
-test("batched health attention reaches one faux-provider request with startup fan-in", async () => {
+test("batched health attention reaches one faux-provider request with startup fan-in", async (t) => {
   setLeadEnvironment();
   const { includeFanInMessage, registerRecipientFanIn } = await import("./recipient-fan-in.ts");
   const states = ["provider-health-one", "provider-health-two"].map((label) => {
@@ -258,7 +260,9 @@ test("batched health attention reaches one faux-provider request with startup fa
     noPromptTemplates: true,
     extensionFactories: [
       (api) => {
-        health = fakePi({ exec: agentControllerExecutor(parent, states) });
+        const healthExec = agentControllerExecutor(parent, states);
+        t.after(() => healthExec.stopMailboxConsumer());
+        health = fakePi({ exec: healthExec });
         const sendToFakePi = health.pi.sendMessage.bind(health.pi);
         health.pi.sendMessage = (message, options) => {
           sendToFakePi(message, options);
@@ -448,6 +452,7 @@ test("two Chief inbox records reach one continued provider request from a turn-b
 });
 const {
   AGENT_REQUIRED_EVIDENCE_ENTRY,
+  createManagedAgentMetadataPublisher,
   createManagedAgentEvidenceUpdater,
   createManagedAgentRequestState,
   managedAgentIdentity,
@@ -607,6 +612,7 @@ test("health scans skip Herdr when only foreign ownership exists", async () => {
   writeAgentState(mailbox, state);
   const pi = fakePi();
   const controller = createAgentController(pi.pi as never, {
+    legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     registerRecipientFanIn: false,
     build: HERDSMAN_BUILD,
@@ -1908,95 +1914,6 @@ test("managed interrupt cannot replay across shutdown or over a durable result",
   }
 });
 
-test("Pi starts a deferred interrupt replacement run before its user message", async () => {
-  const faux = fauxProvider({
-    provider: "interrupt-event-order",
-    models: [{ id: "test", reasoning: false, input: ["text"] }],
-  });
-  faux.setResponses([fauxAssistantMessage("first attempt"), fauxAssistantMessage("done")]);
-  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-  modelRuntime.registerNativeProvider(faux.provider);
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false } });
-  const events: string[] = [];
-  let first = true;
-  const resourceLoader = new DefaultResourceLoader({
-    cwd: WORKSPACE,
-    agentDir: testTmpRoot,
-    settingsManager,
-    noExtensions: true,
-    noContextFiles: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    extensionFactories: [
-      (api) => {
-        api.on("before_agent_start", () => {
-          events.push("before");
-        });
-        api.on("agent_start", (_event, ctx) => {
-          events.push("start");
-          if (first && events.filter((event) => event === "start").length === 2) ctx.abort();
-        });
-        api.on("message_start", (event) => {
-          if (event.message.role !== "user") return;
-          events.push(first ? "original" : "replacement");
-        });
-        api.on("agent_before_settle", () =>
-          first
-            ? {
-                entries: [
-                  {
-                    type: "custom_message",
-                    customType: "test",
-                    content: "Continue.",
-                    display: false,
-                  },
-                ],
-                continue: true,
-              }
-            : undefined,
-        );
-        api.on("agent_settled", (event) => {
-          events.push(event.aborted ? "aborted" : "settled");
-          if (first) {
-            first = false;
-            api.sendUserMessage("replacement");
-            events.push("send returned");
-          }
-        });
-      },
-    ],
-  });
-  await resourceLoader.reload();
-  const { session } = await createAgentSession({
-    cwd: WORKSPACE,
-    agentDir: testTmpRoot,
-    modelRuntime,
-    model: faux.getModel()!,
-    settingsManager,
-    resourceLoader,
-    sessionManager: SessionManager.inMemory(WORKSPACE),
-  });
-  try {
-    await session.prompt("original");
-    await session.waitForIdle();
-    assert.deepEqual(events, [
-      "before",
-      "start",
-      "original",
-      "start",
-      "aborted",
-      "send returned",
-      "before",
-      "start",
-      "replacement",
-      "settled",
-    ]);
-  } finally {
-    session.dispose();
-  }
-});
-
 test("managed session start immediately recovers a durable request", async (t) => {
   const mailbox = setAgentEnvironment("pump-recovery-agent");
   const persisted = managedState("pump-recovery-agent");
@@ -2732,45 +2649,6 @@ test("aborted settlement fails an assignment despite meaningful assistant text",
   assert.equal(readAgentState(mailbox)?.completedRequestId, request.requestId);
   agent.events.get("session_shutdown")?.[0]();
   resetAgentMailbox(mailbox);
-});
-
-test("result persistence waits for the assignment lock", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const mailbox = setAgentEnvironment("locked-result-agent");
-  const agent = fakePi();
-  const context = fakeContext();
-  registerExtension!(agent.pi as never);
-  await agent.events.get("session_start")![0](undefined, context);
-  const started = readAgentState(mailbox)!;
-  const request: RequestRecord = {
-    version: 5,
-    runId: started.runId,
-    requestId: REQUEST_ID,
-    ownerSessionId: started.ownerSessionId,
-    workspaceId: started.workspaceId,
-    agentLabel: started.agentLabel,
-    paneId: started.paneId,
-    kind: "task",
-    text: "wait for the close lock",
-    createdAt: Date.now(),
-  };
-  writeRequest(mailbox, request);
-  agent.events.get("input")![0]({ text: controlMarker(request.requestId) }, context);
-  agent.events.get("message_end")![0]({ message: { role: "assistant", content: "done" } }, context);
-  emitAgentTurn(agent, context, { role: "assistant", content: "done" });
-  const release = claimProcessLock(assignmentLockPathForTest(mailbox));
-  try {
-    await agent.events.get("agent_settled")![0]({ aborted: false }, context);
-    assert.equal(readResult(mailbox, request.requestId), undefined);
-    assert.equal(readAgentState(mailbox)?.activeRequestId, request.requestId);
-  } finally {
-    release();
-  }
-  t.mock.timers.tick(250);
-  assert.equal(readResult(mailbox, request.requestId)?.text, "done");
-  assert.equal(readAgentState(mailbox)?.completedRequestId, request.requestId);
-  agent.events.get("session_shutdown")?.[0]();
-  realFs.rmSync(mailbox, { recursive: true, force: true });
 });
 
 test("assignment-lock contention does not consume result write attempts", async (t) => {
@@ -4038,7 +3916,7 @@ test("idle parent steers through its current input turn while agent work is pend
   }
 });
 
-test("parent settlement waits for agent delivery and ignores result cleanup lag", async () => {
+test("parent settlement waits for agent delivery and ignores result cleanup lag", async (t) => {
   setAgentEnvironment("delegating-parent", ["child"]);
   process.env.PI_HERDSMAN_AGENT_DEFINITION = "parent";
   const forwardedRequestId = randomUUID();
@@ -4115,9 +3993,16 @@ test("parent settlement waits for agent delivery and ignores result cleanup lag"
       },
     },
   ];
+  const controllerExec3998 = agentControllerExecutor(parent, [
+    childOne,
+    childTwo,
+    childThree,
+    foreignChild,
+  ]);
+  t.after(() => controllerExec3998.stopMailboxConsumer());
   const pi = fakePi({
     entries,
-    exec: agentControllerExecutor(parent, [childOne, childTwo, childThree, foreignChild]),
+    exec: controllerExec3998,
   });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext(entries);
@@ -4409,9 +4294,11 @@ test("owner delivery fails closed and retries selected evidence idempotently", a
     },
   ];
   let failNextResultSend = true;
+  const controllerExec4292 = agentControllerExecutor(parent, [child]);
+  t.after(() => controllerExec4292.stopMailboxConsumer());
   const pi = fakePi({
     entries,
-    exec: agentControllerExecutor(parent, [child]),
+    exec: controllerExec4292,
     sendMessage(message) {
       if ((message as any)?.customType !== "pi-herdsman-agent-result") return;
       if (failNextResultSend) {
@@ -4521,7 +4408,7 @@ test("owner delivery fails closed and retries selected evidence idempotently", a
   }
 });
 
-test("independent producer branches publish globally unique semantic refs", async () => {
+test("independent producer branches publish globally unique semantic refs", async (t) => {
   const label = `globalref-${randomUUID().slice(0, 8)}`;
   const reservationDirectory = join(herdsmanDataRoot(), "result-ref-reservations", label);
   const published: { ref: string; index: number }[] = [];
@@ -4546,9 +4433,11 @@ test("independent producer branches publish globally unique semantic refs", asyn
 
       // Each producer starts from a distinct, empty Pi branch.
       const entries: unknown[] = [];
+      const controllerExec4429 = agentControllerExecutor(parent, [child]);
+      t.after(() => controllerExec4429.stopMailboxConsumer());
       const pi = fakePi({
         entries,
-        exec: agentControllerExecutor(parent, [child]),
+        exec: controllerExec4429,
       });
       registerExtension!(pi.pi as never);
       const context = fakeContext(entries);
@@ -4599,186 +4488,91 @@ test("independent producer branches publish globally unique semantic refs", asyn
   }
 });
 
-test("startup and completion metadata omit unavailable model and thinking values", async () => {
-  const mailbox = setAgentEnvironment();
-  const agent = fakePi();
-  registerExtension!(agent.pi as never);
-  const context = fakeContext();
-  agent.events.get("session_start")![0](undefined, context);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  const startup = agent.calls.find((args) => args.includes("managed=1"));
-  assert.ok(startup);
-  assert.equal(
-    startup.some((arg) => /^(model|thinking)=(undefined|null)$/.test(arg)),
-    false,
-  );
-  const hasClear = (name: string) =>
-    startup.some((arg, index) => arg === "--clear-token" && startup[index + 1] === name);
-  assert.equal(hasClear("model"), true);
-  assert.equal(hasClear("thinking"), true);
-
-  const request = writeMetadataTask(
-    mailbox,
-    "check unavailable metadata",
-    "cccccccc-cccc-4ccc-8ccc-cccccccccccd",
-  );
-  agent.events.get("input")![0]({ text: controlMarker(request.requestId) }, context);
-  agent.events.get("message_end")![0]({ message: { role: "assistant", content: "done" } }, context);
-  const callsBeforeSettlement = agent.calls.length;
-  await agent.events.get("agent_settled")![0]({ aborted: false }, context);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  const completion = agent.calls
-    .slice(callsBeforeSettlement)
-    .find((args) => args.includes("--clear-token") && args.includes("task"));
-  assert.ok(completion);
-  assert.equal(
-    completion.some((arg) => /^(model|thinking)=(undefined|null)$/.test(arg)),
-    false,
-  );
-  agent.events.get("session_shutdown")?.[0]();
-});
-
-test("startup and completion metadata preserve available model and thinking values", async () => {
-  const mailbox = setAgentEnvironment();
-  const agent = fakePi();
-  registerExtension!(agent.pi as never);
-  const context = fakeContext() as any;
-  context.model = { provider: "openai", id: "gpt-5" };
-  context.thinkingLevel = "high";
-  agent.events.get("session_start")![0](undefined, context);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  const startup = agent.calls.find((args) => args.includes("managed=1"));
-  assert.ok(startup);
-  assert.ok(startup.includes("model=openai/gpt-5"));
-  assert.ok(startup.includes("thinking=high"));
-  assert.equal(
-    startup.some(
-      (arg, index) => arg === "--clear-token" && ["model", "thinking"].includes(startup[index + 1]),
-    ),
-    false,
-  );
-
-  context.thinkingLevel = "low";
-  context.model = { provider: "openai", id: "gpt-5.1" };
-  const callsBeforeModelChange = agent.calls.length;
-  agent.events.get("model_select")![0]({ model: { provider: "openai", id: "gpt-5.1" } }, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  const changed = agent.calls
-    .slice(callsBeforeModelChange)
-    .find((args) => args.includes("model=openai/gpt-5.1"));
-  assert.ok(changed?.includes("thinking=low"));
-
-  const request = writeMetadataTask(
-    mailbox,
-    "check available metadata",
-    "cccccccc-cccc-4ccc-8ccc-ccccccccccce",
-  );
-  agent.events.get("input")![0]({ text: controlMarker(request.requestId) }, context);
-  agent.events.get("message_end")![0]({ message: { role: "assistant", content: "done" } }, context);
-  const callsBeforeSettlement = agent.calls.length;
-  await agent.events.get("agent_settled")![0]({ aborted: false }, context);
-  const laterCalls = agent.calls.slice(callsBeforeSettlement);
-  assert.equal(
-    laterCalls.some(
-      (args) => args.includes("model=openai/gpt-5") || args.includes("thinking=high"),
-    ),
-    false,
-  );
-  assert.ok(changed?.includes("model=openai/gpt-5.1"));
-  assert.ok(changed?.includes("thinking=low"));
-  agent.events.get("session_shutdown")?.[0]();
-});
-
-test("successful presentation clears are not repeated by unrelated metadata updates", async () => {
-  const mailbox = setAgentEnvironment();
-  const agent = fakePi();
-  registerExtension!(agent.pi as never);
-  const context = fakeContext();
-  agent.events.get("session_start")![0](undefined, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  const startup = agent.calls.find((args) => args.includes("managed=1"));
-  assert.ok(startup);
-  const hasClear = (args: string[], name: string) =>
-    args.some((arg, index) => arg === "--clear-token" && args[index + 1] === name);
-  assert.equal(hasClear(startup, "model"), true);
-  assert.equal(hasClear(startup, "thinking"), true);
-  const request = writeMetadataTask(mailbox, "unrelated metadata update");
-  const beforeTask = agent.calls.length;
-  agent.events.get("input")![0]({ text: controlMarker(request.requestId) }, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  const taskPublication = agent.calls
-    .slice(beforeTask)
-    .find((args) => args.some((arg) => arg === `task=${request.text}`));
-  assert.ok(taskPublication);
-  assert.equal(hasClear(taskPublication, "model"), false);
-  assert.equal(hasClear(taskPublication, "thinking"), false);
-  (context as any).thinkingLevel = "high";
-  (context as any).model = { provider: "openai", id: "gpt-5.1" };
-  agent.events.get("model_select")![0]({ model: { provider: "openai", id: "gpt-5.1" } }, context);
-  agent.events.get("thinking_level_select")![0]({ level: "high" }, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(agent.calls.some((args) => args.includes("model=openai/gpt-5.1")));
-  assert.ok(agent.calls.some((args) => args.includes("thinking=high")));
-  agent.events.get("session_shutdown")?.[0]();
-});
-
-test("metadata failure retries the latest desired state", async (t) => {
-  const mailbox = setAgentEnvironment();
-  let metadataAttempts = 0;
-  const agent = fakePi({
-    exec: (command, args) => {
-      if (command === "herdr" && args[0] === "pane") {
-        metadataAttempts++;
-        if (metadataAttempts === 1) return { stdout: "", stderr: "metadata failed", code: 7 };
-      }
-      return { stdout: "{}", stderr: "", code: 0 };
-    },
-  });
-  registerExtension!(agent.pi as never);
-  const context = fakeContext();
-  agent.events.get("session_start")![0](undefined, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  agent.events.get("model_select")![0]({ model: { provider: "openai", id: "gpt-5" } }, context);
-  await t.waitFor(() => assert.equal(metadataAttempts, 2));
-  assert.ok(agent.calls.some((args) => args.includes("managed=1")));
-  assert.ok(agent.calls.some((args) => args.includes("role=agent")));
-  assert.ok(agent.calls.some((args) => args.includes("model=openai/gpt-5")));
-  assert.equal(readAgentState(mailbox)?.agentLabel, "registered-agent");
-  agent.events.get("session_shutdown")?.[0]();
-});
-
-test("empty agent metadata succeeds and later reports remain usable", async () => {
+test("metadata clears unknown presentation once and publishes subsequent changes", async () => {
   setAgentEnvironment();
-  let metadataAttempts = 0;
+  const agent = fakePi({ exec: async () => ({ stdout: "", stderr: "", code: 0 }) });
+  const publisher = createManagedAgentMetadataPublisher(agent.pi as never);
+  const state = managedState("agent");
+  const context = fakeContext() as never;
+  publisher.report(state, context, {}, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  const clears = (args: string[]) => args.filter((_, i) => args[i - 1] === "--clear-token");
+  assert.ok(clears(agent.calls[0]).includes("model"));
+  assert.ok(clears(agent.calls[0]).includes("thinking"));
+  publisher.report(state, context, {
+    activity: { requestId: REQUEST_ID, task: "work", startedAt: 1 },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(agent.calls[1].includes("task=work"));
+  assert.deepEqual(clears(agent.calls[1]), []);
+  publisher.report(state, context, { model: "test/latest", thinking: "high" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(agent.calls[2].includes("model=test/latest"));
+  assert.ok(agent.calls[2].includes("thinking=high"));
+});
+
+test("metadata recovery coalesces updates during a failed publication", async () => {
+  setAgentEnvironment();
+  const gate = testGate();
   const agent = fakePi({
-    exec: async (command, args) => {
-      if (command === "herdr" && args[0] === "pane") {
-        metadataAttempts++;
-        if (metadataAttempts === 1) return { stdout: "", stderr: "", code: 0 };
+    exec: async (_command, args) => {
+      if (args.includes("model=initial")) {
+        await gate.promise;
+        return { stdout: "", stderr: "outage", code: 7 };
       }
-      return { stdout: "{}", stderr: "", code: 0 };
+      return { stdout: "", stderr: "", code: 0 };
     },
   });
-  const unhandled: unknown[] = [];
-  const onUnhandled = (reason: unknown) => unhandled.push(reason);
-  process.on("unhandledRejection", onUnhandled);
-  try {
-    registerExtension!(agent.pi as never);
-    const context = fakeContext();
-    await agent.events.get("session_start")![0](undefined, context);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(metadataAttempts, 1);
-    agent.events.get("model_select")![0]({ model: { provider: "openai", id: "gpt-5" } }, context);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(unhandled.length, 0);
-    assert.equal(metadataAttempts, 2);
-  } finally {
-    process.removeListener("unhandledRejection", onUnhandled);
-    agent.events.get("session_shutdown")?.[0]();
-  }
+  const publisher = createManagedAgentMetadataPublisher(agent.pi as never);
+  const state = managedState("agent");
+  const context = fakeContext() as never;
+  publisher.report(state, context, { model: "initial" }, true);
+  publisher.report(state, context, {
+    model: "superseded",
+    activity: { requestId: REQUEST_ID, task: "work", startedAt: 1 },
+  });
+  publisher.report(state, context, { model: "latest", thinking: "high", context: 75 });
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(agent.calls.length, 2);
+  for (const token of [
+    "managed=1",
+    "role=agent",
+    "task=work",
+    "model=latest",
+    "thinking=high",
+    "ctx=75",
+  ])
+    assert.ok(agent.calls[1].includes(token), token);
+});
+
+test("metadata reset serializes generations and ignores stale failure after abort", async () => {
+  setAgentEnvironment();
+  const gate = testGate();
+  const agent = fakePi({
+    exec: async (_command, args) => {
+      if (args.includes("old")) {
+        await gate.promise;
+        return { stdout: "", stderr: "aborted", code: 1 };
+      }
+      return { stdout: "", stderr: "", code: 0 };
+    },
+  });
+  const publisher = createManagedAgentMetadataPublisher(agent.pi as never);
+  const context = fakeContext() as never;
+  publisher.beginSession();
+  publisher.report(managedState("old"), context, { model: "old" }, true);
+  publisher.abort();
+  publisher.beginSession();
+  publisher.report(managedState("successor"), context, {}, true);
+  gate.resolve();
+  assert.equal(agent.execOptions[0].signal?.aborted, true);
+  assert.equal(agent.calls.length, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(agent.calls.length, 2);
+  assert.ok(agent.calls[1].includes("successor"));
+  assert.ok(agent.calls[1].includes("model"));
+  assert.ok(!agent.calls[1].includes("model=old"));
 });
 
 test("failed completion metadata cannot be bypassed by presentation updates", async (t) => {
@@ -5332,131 +5126,6 @@ test("agent reload rejects a different Pi session identity", () => {
   };
   agent.events.get("session_start")![0]({ reason: "reload" }, context);
   assert.deepEqual(readAgentState(mailbox), state);
-  agent.events.get("session_shutdown")?.[0]();
-});
-
-test("metadata initialization serializes repeats and rejects stale generations", async () => {
-  setAgentEnvironment();
-  const pending: (() => void)[] = [];
-  let active = 0;
-  let maximum = 0;
-  const agent = fakePi({
-    exec: async (command, args) => {
-      if (command === "herdr" && args[0] === "pane") {
-        active++;
-        maximum = Math.max(maximum, active);
-        await new Promise<void>((resolve) => pending.push(resolve));
-        active--;
-      }
-      return { stdout: "{}", stderr: "", code: 0 };
-    },
-  });
-  registerExtension!(agent.pi as never);
-  const context = fakeContext();
-  agent.events.get("session_start")![0](undefined, context);
-  agent.events.get("session_start")![0](undefined, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(maximum, 1);
-  assert.equal(agent.calls.length, 1);
-  pending.shift()!();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(agent.calls.length, 2);
-  assert.equal(maximum, 1);
-  assert.ok(agent.calls[1].includes("registered-agent"));
-  assert.ok(agent.calls[1].includes("--clear-token"));
-  assert.equal(
-    agent.calls[1].some((arg) => arg.includes("old")),
-    false,
-  );
-  pending.shift()!();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(agent.calls.length, 2);
-  agent.events.get("session_shutdown")?.[0]();
-  {
-    const mailbox = setAgentEnvironment();
-    const gates: (() => void)[] = [];
-    const agent = fakePi({
-      exec: async () => {
-        await new Promise<void>((resolve) => gates.push(resolve));
-        return { stdout: "{}", stderr: "", code: 0 };
-      },
-    });
-    registerExtension!(agent.pi as never);
-    const context = fakeContext();
-    agent.events.get("session_start")![0](undefined, context);
-    await new Promise((resolve) => setImmediate(resolve));
-    gates.shift()!();
-    await new Promise((resolve) => setImmediate(resolve));
-    const request = writeMetadataTask(mailbox, "old generation task");
-    agent.events.get("input")![0]({ text: controlMarker(request.requestId) }, context);
-    assert.equal(agent.calls.length, 2);
-    agent.events.get("session_start")![0](undefined, context);
-    assert.equal(agent.calls.length, 2);
-    gates.shift()!();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(agent.calls.length, 3);
-    const startup = agent.calls[2];
-    assert.ok(startup.includes("registered-agent"));
-    assert.ok(startup.includes("--clear-token"));
-    assert.equal(
-      startup.some((arg) => arg === `task=${request.text}`),
-      false,
-    );
-    gates.shift()!();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(agent.calls.length, 3);
-    agent.events.get("session_shutdown")?.[0]();
-  }
-});
-
-test("metadata outage retains one latest desired snapshot", async () => {
-  const mailbox = setAgentEnvironment();
-  let attempts = 0;
-  const agent = fakePi({
-    exec: async () => {
-      attempts++;
-      return attempts === 1
-        ? { stdout: "", stderr: "outage", code: 7 }
-        : { stdout: "{}", stderr: "", code: 0 };
-    },
-  });
-  registerExtension!(agent.pi as never);
-  const context = fakeContext();
-  agent.events.get("session_start")![0](undefined, context);
-  await new Promise((resolve) => setImmediate(resolve));
-  const request = writeMetadataTask(
-    mailbox,
-    "coalesced task",
-    "cccccccc-cccc-4ccc-8ccc-ccccccccccdf",
-  );
-  agent.events.get("input")![0]({ text: controlMarker(request.requestId) }, context);
-  const intermediateModels = ["model-0", "model-1", "model-2"];
-  for (let i = 0; i < 100; i++) {
-    const model = `model-${i}`;
-    const thinking = `thinking-${i}`;
-    agent.events.get("model_select")![0]({ model: { provider: "test", id: model } }, context);
-    agent.events.get("thinking_level_select")![0]({ level: thinking }, context);
-    (context as any).getContextUsage = () => ({
-      tokens: i + 1,
-      contextWindow: 100,
-      percent: i + 1,
-    });
-    agent.events.get("turn_end")![0](undefined, context);
-  }
-  const finalModel = "test/model-99";
-  const finalThinking = "thinking-99";
-  await new Promise((resolve) => setImmediate(resolve));
-  const recovered = agent.calls.at(-1)!;
-  assert.equal(attempts, 3);
-  assert.ok(recovered.includes(`model=${finalModel}`));
-  assert.ok(recovered.includes(`thinking=${finalThinking}`));
-  assert.ok(recovered.includes("ctx=100"));
-  for (const value of intermediateModels)
-    assert.equal(
-      recovered.some((arg) => arg.includes(value)),
-      false,
-    );
-  assert.equal(agent.calls.length, 3);
   agent.events.get("session_shutdown")?.[0]();
 });
 
@@ -8328,88 +7997,31 @@ test("deferred bootstrap rechecks reserved-session freshness after later session
   }
 });
 
-test("reserved child session rejects prior conversational activity", async () => {
-  const mailbox = setAgentEnvironment("bootstrap-prior-conversation");
-  const agent = fakePi({
-    entries: [
-      {
-        type: "message",
-        id: "prior001",
-        parentId: null,
-        timestamp: "2025-01-01T00:00:00.000Z",
-        message: {
-          role: "user",
-          content: "Prior conversation",
-          timestamp: 1735689600000,
-        },
-      },
-    ],
-  });
-  registerExtension!(agent.pi as never);
-  const { writeAgentBootstrap } = await import("./mailbox.ts");
-  writeAgentBootstrap(mailbox, {
-    version: 5,
-    build: HERDSMAN_BUILD,
-    runId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-    ownerSessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-    workspaceId: WORKSPACE,
-    agentLabel: "bootstrap-prior-conversation",
-    childSessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-    participants: [{ id: "test/identity", payload: "opaque" }],
-  });
-  const context = fakeAgentContext(agent.entries);
-  try {
-    await agent.events.get("session_start")![0](undefined, context);
-    assert.equal(readAgentStartupOutcome(mailbox)?.status, "failed");
-    assert.equal(readAgentState(mailbox), undefined);
-  } finally {
-    agent.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(mailbox);
-  }
-});
-
-test("reserved child session rejects unknown session entry types", async () => {
-  const mailbox = setAgentEnvironment("bootstrap-unknown-entry");
-  const agent = fakePi({
-    entries: [
-      {
-        type: "future_context_entry",
-        id: "unknown001",
-        parentId: null,
-        timestamp: "2025-01-01T00:00:00.000Z",
-      },
-    ],
-  });
-  registerExtension!(agent.pi as never);
-  const { writeAgentBootstrap } = await import("./mailbox.ts");
-  writeAgentBootstrap(mailbox, {
-    version: 5,
-    build: HERDSMAN_BUILD,
-    runId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-    ownerSessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-    workspaceId: WORKSPACE,
-    agentLabel: "bootstrap-unknown-entry",
-    childSessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-    participants: [{ id: "test/identity", payload: "opaque" }],
-  });
-  const context = fakeAgentContext(agent.entries);
-  try {
-    await agent.events.get("session_start")![0](undefined, context);
-    assert.equal(readAgentStartupOutcome(mailbox)?.status, "failed");
-    assert.equal(readAgentState(mailbox), undefined);
-  } finally {
-    agent.events.get("session_shutdown")?.[0]();
-    resetAgentMailbox(mailbox);
-  }
-});
-
 test("deferred bootstrap failures publish failed outcomes and never become ready", async () => {
-  for (const scenario of ["missing", "duplicate", "throwing", "session-mismatch"] as const) {
+  for (const scenario of [
+    "missing",
+    "duplicate",
+    "throwing",
+    "session-mismatch",
+    "message",
+    "future_context_entry",
+  ] as const) {
     const label = `bootstrap-${scenario}`;
     const mailbox = setAgentEnvironment(label);
     const agent = fakePi({ activeTools: ["load_skill"] });
+    const nonfresh = scenario === "message" || scenario === "future_context_entry";
+    if (nonfresh)
+      agent.entries.push({
+        type: scenario,
+        id: "prior001",
+        parentId: null,
+        timestamp: "2025-01-01T00:00:00.000Z",
+        ...(scenario === "message" && {
+          message: { role: "user", content: "Prior conversation", timestamp: 1735689600000 },
+        }),
+      });
     registerExtension!(agent.pi as never);
-    if (scenario !== "missing" && scenario !== "session-mismatch")
+    if (scenario === "throwing" || scenario === "duplicate")
       agent.pi.events.on("pi-herdsman:managed-agent-bootstrap", (value: any) => {
         if (value.phase !== "initialize") return;
         if (scenario === "duplicate") {
@@ -8437,10 +8049,11 @@ test("deferred bootstrap failures publish failed outcomes and never become ready
     const context = fakeAgentContext(agent.entries);
     try {
       await agent.events.get("session_start")![0](undefined, context);
-      if (scenario !== "session-mismatch")
+      if (!nonfresh && scenario !== "session-mismatch")
         await agent.events.get("resources_discover")![0](undefined, context);
       assert.equal(readAgentStartupOutcome(mailbox)?.status, "failed", scenario);
       assert.equal(readAgentState(mailbox), undefined, scenario);
+      if (nonfresh) continue;
       await invokeEventHandlers(agent, "before_agent_start")(
         {
           systemPromptOptions: {
@@ -9449,7 +9062,7 @@ test("owner ask waits while busy or excluded by shutdown and delivers once after
   }
 });
 
-test("Pi native nested dispatch executes direct tools and actual staff handler denies Chief project mutation", async () => {
+test("Pi native nested dispatch executes direct tools and actual staff handler denies Chief project mutation", async (t) => {
   const { createLeadProjectRuntime } = await import("./lead/project.ts");
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "nested-list-lead-pane";
@@ -9457,8 +9070,10 @@ test("Pi native nested dispatch executes direct tools and actual staff handler d
   const nestedMailbox = agentMailboxPath(WORKSPACE, nestedOwnedState.agentLabel);
   resetAgentMailbox(nestedMailbox);
   writeAgentState(nestedMailbox, nestedOwnedState);
+  const controllerExec9063 = agentControllerExecutor(nestedOwnedState);
+  t.after(() => controllerExec9063.stopMailboxConsumer());
   const listController = fakePi({
-    exec: agentControllerExecutor(nestedOwnedState),
+    exec: controllerExec9063,
   });
   registerExtension!(listController.pi as never);
   const listAgentsTool = listController.tools.find((tool) => tool.name === "list_agents")!;

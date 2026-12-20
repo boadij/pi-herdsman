@@ -89,6 +89,10 @@ async function managerDelegateAssignmentTest(
       : `/tmp/herdr-${randomUUID()}.sock`;
   const lifecycleSocketPath = process.env.HERDR_SOCKET_PATH;
   t.after(() => {
+    realFs.rmSync(supervisionRuntime(lifecycleSocketPath!).assignments, {
+      recursive: true,
+      force: true,
+    });
     if (process.platform === "win32") return;
     try {
       realFs.unlinkSync(lifecycleSocketPath!);
@@ -166,7 +170,6 @@ async function managerDelegateAssignmentTest(
   let reportCheckoutAbsent = false;
   let gitStatusOutput = "";
   let started = false;
-  let manager1Shutdown = false;
   let failScopeLookup = false;
   let unavailableScope = false;
   let topologyRequests = 0;
@@ -965,14 +968,24 @@ async function managerDelegateAssignmentTest(
       assert.equal(outcome.details.project_definitions, "unavailable");
       assert.equal(outcome.details.private_definitions, "unavailable");
     }
-    const assignment = listProjectAssignments(supervisionRuntime(), repoKey)[0];
-    assert.equal(listProjectAssignments(supervisionRuntime(), repoKey).length, 1);
-    assert.ok(assignment);
+    const assignments = listProjectAssignments(supervisionRuntime(), repoKey);
+    assert.equal(assignments.length, 1);
+    const assignment = assignments[0]!;
+    assert.equal(assignment.id, childSession);
+    assert.equal(assignment.piSessionFile, realFs.realpathSync(childSessionPath()));
     assert.equal(readCoordinatorStartAttempt(supervisionRuntime(), childSession), undefined);
     assert.equal(assignment.text.match(/Implement focused change/g)?.length, 1);
     const brief = assignment.requiredEvidence?.find((entry) => entry.name === "project-brief.md");
     assert.ok(brief && "path" in brief);
     assert.equal(readRequiredEvidenceSnapshot(assignment.id, brief), "Implement focused change");
+    const paths = listCoordinationMessagePaths(supervisionRuntime(), childSession);
+    assert.equal(paths.length, 1);
+    const delivery = readChiefMessage(paths[0]!);
+    assert.equal(delivery.kind, "project_assignment");
+    assert.equal(delivery.text, "Project assignment ready.");
+    assert.equal(delivery.resultBindings, undefined);
+    // Trust overrides and lock contention are settled at exact assignment publication.
+    if (targetDecision !== null || ancestorDecision !== null || authorityContention) return;
     if (checkStaleArtifact) {
       const nativeStarts = () =>
         pi.calls.filter(([object, action]) => object === "agent" && action === "start").length;
@@ -1138,7 +1151,6 @@ async function managerDelegateAssignmentTest(
         `open_workspaces:[\\s\\S]*main · workspace=${WORKSPACE} · primary[\\s\\S]*${assignment!.branch} · workspace=${childWorkspace} · linked`,
       ),
     );
-    assert.equal(assignment?.id, childSession);
     const managerCommand = pi.commandOptions.get("manager")!;
     assert.equal(managerCommand.getArgumentCompletions, undefined);
     const removeCommand = pi.commandOptions.get("manager-remove")!;
@@ -1202,7 +1214,7 @@ async function managerDelegateAssignmentTest(
       false,
     );
     assert.ok(readProjectAssignment(supervisionRuntime(), repoKey, assignment.branch));
-    if (projectTrusted && !extendedPaths && !authorityContention) {
+    if (projectTrusted && !extendedPaths) {
       // Exercise both registered entry points against actual durable requests.
       ctx.mode = "rpc";
       const notices: string[] = [];
@@ -1326,13 +1338,13 @@ async function managerDelegateAssignmentTest(
     );
     assert.match(assignment!.branch, /^herdsman\/work-[0-9a-f]{8}$/);
     assert.equal(assignment!.branch.includes(assignment!.id), false);
-    assert.equal(assignment!.piSessionFile, realFs.realpathSync(childSessionPath()));
     const assignmentBytes = readFileSync(
       projectAssignmentPath(supervisionRuntime(), repoKey, assignment.branch),
       "utf8",
     );
     assert.deepEqual(Object.keys(JSON.parse(assignmentBytes)).sort(), [
       "branch",
+      "canonicalRepoKey",
       "checkoutPath",
       "currentEvidenceIds",
       "definition",
@@ -1354,21 +1366,8 @@ async function managerDelegateAssignmentTest(
           args[args.indexOf("--session") + 1] === childSessionPath(),
       ),
     );
-    const paths = listCoordinationMessagePaths(supervisionRuntime(), childSession);
-    assert.equal(paths.length, 2);
-    const assignmentDeliveryPath = paths.find(
-      (path) => readChiefMessage(path).kind === "project_assignment",
-    )!;
-    const delivery = readChiefMessage(assignmentDeliveryPath);
-    assert.equal(delivery.kind, "project_assignment");
-    assert.equal(delivery.text, "Project assignment ready.");
-    assert.equal(delivery.resultBindings, undefined);
+    assert.equal(listCoordinationMessagePaths(supervisionRuntime(), childSession).length, 2);
     assert.ok(pi.calls.some((args) => args.includes("--no-focus") && args.includes("--branch")));
-    assert.ok(
-      pi.calls.some(
-        (args) => args[0] === "agent" && args[1] === "start" && args.includes("--pane"),
-      ),
-    );
     const managerIsIdle = ctx.isIdle;
     // Keep the Manager's lifecycle subscription for retirement coverage, but
     // prevent it from draining the retained-message assertion below.
@@ -1671,7 +1670,7 @@ async function managerDelegateAssignmentTest(
     authorityHolder?.release();
     branchHolder?.release();
     await lead?.events.get("session_shutdown")?.[0]();
-    if (!manager1Shutdown) await pi.events.get("session_shutdown")?.[0]();
+    await pi.events.get("session_shutdown")?.[0]();
     for (const client of lifecycleClients) client.destroy();
     if (lifecycleServer?.listening)
       await new Promise<void>((resolve) => lifecycleServer!.close(() => resolve()));

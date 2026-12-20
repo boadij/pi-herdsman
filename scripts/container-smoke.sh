@@ -74,6 +74,7 @@ echo 'stage: build'
 docker build --platform linux/amd64 -t "$image" .
 docker run --rm -i --network none --user herdsman \
   --entrypoint /bin/sh "$image" -s < docker/cli-smoke.sh
+bash scripts/container-core-smoke.sh "$image"
 
 # Exercise the actual installer against an isolated Compose project and named volumes.
 echo 'stage: real guided Docker setup authorization'
@@ -670,7 +671,7 @@ for mode in failure interrupt; do
     sleep 1
   done
   test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-  if [ "$mode" = failure ]; then docker logs "$name" 2>&1 | grep -q 'offline npm seed install failed with code 42'; fi
+  if [ "$mode" = failure ]; then docker logs "$name" 2>&1 | grep -F 'offline npm seed install failed with code 42' >/dev/null; fi
   docker rm "$name" >/dev/null
   # A package subsequently created while the marker is stale is never deleted.
   docker run --rm --network none --user herdsman -e HOME=/home/herdsman --entrypoint /bin/sh \
@@ -686,7 +687,7 @@ for mode in failure interrupt; do
     sleep 1
   done
   test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-  docker logs "$name" 2>&1 | grep -q 'unfinished npm seed'
+  docker logs "$name" 2>&1 | grep -F 'unfinished npm seed' >/dev/null
   docker rm "$name" >/dev/null
   docker run --rm --network none --entrypoint /bin/sh -v "$interrupted_home:/home/herdsman:ro" "$image" -c '
     test "$(cat /home/herdsman/.pi/agent/npm/node_modules/pi-herdsman/package.json)" = later
@@ -781,7 +782,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-docker logs "$name" 2>&1 | grep -q 'npm:pi-herdsman installation is invalid: missing dist/index.js'
+docker logs "$name" 2>&1 | grep -F 'npm:pi-herdsman installation is invalid: missing dist/index.js' >/dev/null
 docker rm "$name" >/dev/null
 docker run --rm --network none --entrypoint /bin/sh \
   -v "$damaged_home:/home/herdsman:ro" "$image" \
@@ -817,7 +818,7 @@ for target in package index dist bridge manifest npm node_modules; do
     sleep 1
   done
   test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-  docker logs "$name" 2>&1 | grep -q 'npm:pi-herdsman installation is invalid:'
+  docker logs "$name" 2>&1 | grep -F 'npm:pi-herdsman installation is invalid:' >/dev/null
   docker rm "$name" >/dev/null
   docker run --rm --network none --entrypoint /bin/sh \
     -v "$damaged_home:/home/herdsman:ro" "$image" -c 'test -e /home/herdsman/outside'
@@ -836,7 +837,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 test "$(docker inspect -f '{{.State.Status}}' "$name")" = exited
-docker logs "$name" 2>&1 | grep -q 'unfinished npm seed'
+docker logs "$name" 2>&1 | grep -F 'unfinished npm seed' >/dev/null
 docker rm "$name" >/dev/null
 docker run --rm --network none --user herdsman -e HOME=/home/herdsman \
   --entrypoint /bin/sh -v "$offline_home:/home/herdsman" "$image" -c '
@@ -965,7 +966,8 @@ remote 'node -e '\''const fs=require("fs");const p=process.env.HOME+"/.pi/agent/
 docker restart "$name" >/dev/null
 wait_after_restart
 wait_for_ssh
-docker logs "$name" 2>&1 | grep -q 'Pi Herdsman package selection is ambiguous; SSH recovery remains available'
+# Drain the logs so an early match cannot make Docker fail with SIGPIPE under pipefail.
+docker logs "$name" 2>&1 | grep -F 'Pi Herdsman package selection is ambiguous; SSH recovery remains available' >/dev/null
 remote 'node -e '\''const fs=require("fs");const p=process.env.HOME+"/.pi/agent/settings.json";const s=JSON.parse(fs.readFileSync(p));if(!s.packages.includes("npm:pi-herdsman"))throw Error("conflict was modified");s.packages=s.packages.filter(e=>(typeof e==="string"?e:e?.source)!=="npm:pi-herdsman");fs.writeFileSync(p,JSON.stringify(s,null,2)+"\n")'\'''
 docker restart "$name" >/dev/null
 wait_after_restart
@@ -1006,7 +1008,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 test "$(docker inspect -f '{{.State.ExitCode}}' "$name")" -ne 0
-docker logs "$name" 2>&1 | grep -q 'SSH_AUTHORIZED_KEYS is required on first start'
+docker logs "$name" 2>&1 | grep -F 'SSH_AUTHORIZED_KEYS is required on first start' >/dev/null
 docker rm "$name" >/dev/null
 
 if [ "$(uname -s)" = Darwin ]; then

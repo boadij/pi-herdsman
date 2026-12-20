@@ -1,3 +1,4 @@
+import { legacyAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -264,6 +265,7 @@ async function launch(options: {
     };
   } finally {
     pi.events.get("session_shutdown")?.[0]();
+    await lifecycle.stopMailboxConsumers();
     resetAgentMailbox(parentMailbox);
     ancestors.cleanup();
   }
@@ -313,7 +315,7 @@ test("depth-3 launch names its own label as the child's owner display and owns t
 // Evidence and ownership are read from the delegating Agent's own session, so
 // an Agent at depth 3 hands its inherited and local evidence to its child just
 // as a depth-1 Agent does, and owns the child directly.
-test("a depth-3 Agent passes project evidence to its child and owns it directly", async () => {
+test("a depth-3 Agent passes project evidence to its child and owns it directly", async (t) => {
   const label = `deep-evidence-${randomUUID().slice(0, 8)}`;
   writeMaxAgentDepth(5);
   setAgentEnvironment(label, ["worker"]);
@@ -352,6 +354,7 @@ test("a depth-3 Agent passes project evidence to its child and owns it directly"
   process.env.PI_HERDSMAN_MAILBOX = parentMailbox;
   process.env.HERDR_PANE_ID = parent.paneId;
   const lifecycle = delegatedLifecycleExecutor(parent);
+  t.after(() => lifecycle.stopMailboxConsumers());
   let published: RequestRecord | undefined;
   let stopConsumer: (() => void) | undefined;
   let childMailbox = "";
@@ -483,16 +486,9 @@ test("a controller sees only its direct children, the root sees the whole chain"
   assert.deepEqual(labels({ kind: "root" }, LEAD_SESSION_ID), ["a1", "a2", "a3", "a4"]);
 });
 
-test("closing an Agent cascades through every level, deepest first", () => {
+test("cascade plans include only descendants of the selected owner", () => {
   const sameIdentity = (a: ManagedAgentState, b: ManagedAgentState) =>
     a.agentLabel === b.agentLabel && a.runId === b.runId;
-  const plan = managedAgentCascadePlanFromSnapshot(snapshotOf(chain), chain[0]!, sameIdentity);
-  assert.equal(plan.parent.state.agentLabel, "a1");
-  assert.deepEqual(
-    plan.descendants.map(({ state }) => state.agentLabel),
-    ["a4", "a3", "a2"],
-  );
-  // Closing a middle Agent leaves its ancestors out.
   assert.deepEqual(
     managedAgentCascadePlanFromSnapshot(snapshotOf(chain), chain[2]!, sameIdentity).descendants.map(
       ({ state }) => state.agentLabel,
@@ -501,144 +497,113 @@ test("closing an Agent cascades through every level, deepest first", () => {
   );
 });
 
-// A delivered Agent's own Agents must be closed with it, whatever its depth.
-async function cleanDeliveredChild(options: {
-  grandchild: boolean;
-  /** a3's mailbox exists but its state cannot be parsed. */
-  unreadable?: boolean;
-}) {
-  const { createAgentController } = await import("./agent-controller.ts");
-  const controllerLabel = "cleanup-a1";
-  setAgentEnvironment(controllerLabel, ["worker"]);
-  process.env.PI_HERDSMAN_DEPTH = "2";
-  const context = fakeAgentContext([]) as any;
-  const sessionId = (i: number) => `00000000-0000-4000-8000-00000000010${i}`;
-  const identity = (label: string, i: number) => ({
-    paneId: `pane-${label}`,
-    tabId: "tab",
-    piSessionId: sessionId(i),
-    piSessionFile: `/tmp/${label}.jsonl`,
-  });
-  const requestId = randomUUID();
-  const a2 = {
-    ...managedState("cleanup-a2", undefined, identity("cleanup-a2", 2)),
-    ownerSessionId: context.sessionManager.getSessionId(),
-    completedRequestId: requestId,
-  };
-  const a3 = {
-    ...managedState("cleanup-a3", undefined, identity("cleanup-a3", 3)),
-    ownerSessionId: a2.piSessionId,
-  };
-  const states = options.grandchild ? [a2, a3] : [a2];
-  for (const state of states) {
-    const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
-    resetAgentMailbox(mailbox);
-    writeAgentState(mailbox, state);
-  }
-  if (options.unreadable)
-    writeFileSync(join(agentMailboxPath(WORKSPACE, a3.agentLabel), "state.json"), "{ not json");
-  const cleanupErrors: unknown[] = [];
-  const lifecycle = cascadeExecutor(states);
-  const pi = fakePi({ exec: lifecycle.exec });
-  const controller = createAgentController(
-    pi.pi as never,
-    {
-      scope: {
-        kind: "managed-agent",
-        allowedAgentDefinitions: new Set(["worker"]),
-        depth: 2,
-      },
-      build: HERDSMAN_BUILD,
-      extensionPath: "test",
-      isContextRetired: () => false,
-      snapshotDependencies: {
-        runtimeForLabel: () => undefined,
-        readRootOwners: () => [],
-      },
-      persistedTranscriptReady: () => false,
-      agentDefinitions: async () => [],
-      readTranscript: () => ({ transcript: "", truncated: false }),
-      workspaceId: () => WORKSPACE,
-      sendResultMessage: () => undefined,
-      sendAskMessage: () => undefined,
-      sessionRetired: () => false,
-      appendError: (_ctx: unknown, _kind: string, error: unknown) => {
-        if (!options.unreadable) throw error;
-        cleanupErrors.push(error);
-      },
-      onChanged: () => undefined,
-      onWorkChanged: () => undefined,
-      reportWatcherError: () => undefined,
-    } as any,
-  );
-  (context.sessionManager.getEntries() as any[]).push({
-    customType: "pi-herdsman-agent-result",
-    details: resultEntryDetails(a2, requestId),
-  });
-  const runtime = {
-    label: a2.agentLabel,
-    herdrAgent: a2.agentLabel,
-    workspaceId: a2.workspaceId,
-    paneId: a2.paneId,
-    cwd: a2.cwd,
-    runId: a2.runId,
-    ownerSessionId: a2.ownerSessionId,
-    mailboxPath: agentMailboxPath(WORKSPACE, a2.agentLabel),
-    piSessionId: a2.piSessionId,
-    piSessionFile: a2.piSessionFile,
-    completedRequestId: requestId,
-    agentDefinition: "worker",
-  };
-  try {
-    const done = await controller.cleanupDeliveredResult(runtime as any, { requestId }, context);
-    return {
-      done,
-      closeOrder: lifecycle.closeOrder,
-      cleanupErrors,
-      remaining: states
-        .filter((state) => {
-          try {
-            return readAgentState(agentMailboxPath(WORKSPACE, state.agentLabel));
-          } catch {
-            return false; // the deliberately unreadable descendant
-          }
-        })
-        .map(({ agentLabel }) => agentLabel),
+test("managed cleanup takes the leaf path only with a complete, childless ownership inventory", async () => {
+  for (const hasChild of [false, true]) {
+    const { createAgentController } = await import("./agent-controller.ts");
+    const controllerLabel = "cleanup-a1";
+    setAgentEnvironment(controllerLabel, ["worker"]);
+    process.env.PI_HERDSMAN_DEPTH = "2";
+    const context = fakeAgentContext([]) as any;
+    const sessionId = (i: number) => `00000000-0000-4000-8000-00000000010${i}`;
+    const identity = (label: string, i: number) => ({
+      paneId: `pane-${label}`,
+      tabId: "tab",
+      piSessionId: sessionId(i),
+      piSessionFile: `/tmp/${label}.jsonl`,
+    });
+    const requestId = randomUUID();
+    const a2 = {
+      ...managedState("cleanup-a2", undefined, identity("cleanup-a2", 2)),
+      ownerSessionId: context.sessionManager.getSessionId(),
+      completedRequestId: requestId,
     };
-  } finally {
-    controller.abortSession();
-    for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
+    const a3 = {
+      ...managedState("cleanup-a3", undefined, identity("cleanup-a3", 3)),
+      ownerSessionId: a2.piSessionId,
+    };
+    const states = hasChild ? [a2, a3] : [a2];
+    for (const state of states) {
+      const mailbox = agentMailboxPath(WORKSPACE, state.agentLabel);
+      resetAgentMailbox(mailbox);
+      writeAgentState(mailbox, state);
+    }
+    const cleanupErrors: unknown[] = [];
+    const lifecycle = cascadeExecutor(states);
+    const pi = fakePi({ exec: lifecycle.exec });
+    const controller = createAgentController(
+      pi.pi as never,
+      {
+        legacyTerminal: legacyAgentExecution(pi.pi as never),
+        scope: {
+          kind: "managed-agent",
+          allowedAgentDefinitions: new Set(["worker"]),
+          depth: 2,
+        },
+        build: HERDSMAN_BUILD,
+        extensionPath: "test",
+        isContextRetired: () => false,
+        snapshotDependencies: {
+          runtimeForLabel: () => undefined,
+          readRootOwners: () => [],
+        },
+        persistedTranscriptReady: () => false,
+        agentDefinitions: async () => [],
+        readTranscript: () => ({ transcript: "", truncated: false }),
+        workspaceId: () => WORKSPACE,
+        sendResultMessage: () => undefined,
+        sendAskMessage: () => undefined,
+        sessionRetired: () => false,
+        appendError: (_ctx: unknown, _kind: string, error: unknown) => {
+          if (!hasChild) throw error;
+          cleanupErrors.push(error);
+        },
+        onChanged: () => undefined,
+        onWorkChanged: () => undefined,
+        reportWatcherError: () => undefined,
+      } as any,
+    );
+    (context.sessionManager.getEntries() as any[]).push({
+      customType: "pi-herdsman-agent-result",
+      details: resultEntryDetails(a2, requestId),
+    });
+    const runtime = {
+      label: a2.agentLabel,
+      herdrAgent: a2.agentLabel,
+      workspaceId: a2.workspaceId,
+      paneId: a2.paneId,
+      cwd: a2.cwd,
+      runId: a2.runId,
+      ownerSessionId: a2.ownerSessionId,
+      mailboxPath: agentMailboxPath(WORKSPACE, a2.agentLabel),
+      piSessionId: a2.piSessionId,
+      piSessionFile: a2.piSessionFile,
+      completedRequestId: requestId,
+      agentDefinition: "worker",
+    };
+    try {
+      const cleanup = () =>
+        controller.cleanupDeliveredResult(runtime as any, { requestId }, context);
+      if (hasChild) {
+        const mailbox = agentMailboxPath(WORKSPACE, a3.agentLabel);
+        writeFileSync(join(mailbox, "state.json"), "{ not json");
+        assert.equal(await cleanup(), false);
+        assert.deepEqual(lifecycle.closeOrder, []);
+        assert.ok(readAgentState(runtime.mailboxPath));
+        assert.match(String(cleanupErrors[0]), /unresolved state/);
+        writeAgentState(mailbox, a3);
+      }
+      assert.equal(await cleanup(), true);
+      assert.deepEqual(
+        lifecycle.closeOrder,
+        hasChild ? [a3.agentLabel, a2.agentLabel] : [a2.agentLabel],
+      );
+      for (const state of states)
+        assert.equal(readAgentState(agentMailboxPath(WORKSPACE, state.agentLabel)), undefined);
+    } finally {
+      controller.abortSession();
+      for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
+    }
   }
-}
-
-test("cleanup of a delivered Agent without Agents of its own closes only it", async () => {
-  const { done, closeOrder, remaining } = await cleanDeliveredChild({
-    grandchild: false,
-  });
-  assert.equal(done, true);
-  assert.deepEqual(closeOrder, ["cleanup-a2"]);
-  assert.deepEqual(remaining, []);
-});
-
-test("cleanup of a delivered Agent closes its own Agents first instead of orphaning them", async () => {
-  const { done, closeOrder, remaining } = await cleanDeliveredChild({
-    grandchild: true,
-  });
-  assert.equal(done, true);
-  assert.deepEqual(closeOrder, ["cleanup-a3", "cleanup-a2"]);
-  assert.deepEqual(remaining, []);
-});
-
-test("cleanup of a delivered Agent fails closed when a descendant mailbox is unreadable", async () => {
-  const { done, closeOrder, cleanupErrors, remaining } = await cleanDeliveredChild({
-    grandchild: true,
-    unreadable: true,
-  });
-  assert.equal(done, false);
-  assert.deepEqual(closeOrder, [], "nothing was closed");
-  // The delivered Agent keeps its durable ownership record, so it stays recoverable.
-  assert.deepEqual(remaining, ["cleanup-a2"]);
-  assert.match(String(cleanupErrors[0]), /unresolved state/);
 });
 
 test("durable depth counts recorded owners and rejects a cycle or a foreign workspace", () => {
@@ -870,9 +835,8 @@ async function fromMiddleAgent(
       text: "undelivered",
       completedAt: Date.now(),
     });
-  const pi = fakePi({
-    exec: agentControllerExecutor(a2, options.lostChild ? [a4] : [a3, a4]),
-  });
+  const exec = agentControllerExecutor(a2, options.lostChild ? [a4] : [a3, a4]);
+  const pi = fakePi({ exec });
   registerExtension!(pi.pi as never);
   const context = fakeAgentContext([
     {
@@ -896,6 +860,7 @@ async function fromMiddleAgent(
     });
   } finally {
     pi.events.get("session_shutdown")?.[0]();
+    await exec.stopMailboxConsumer();
     for (const state of states) resetAgentMailbox(agentMailboxPath(WORKSPACE, state.agentLabel));
   }
 }

@@ -9,6 +9,12 @@ For shared observation, targeting and messaging, see [Staff tools](staff.md).
 
 These sequential tools require current, verified Chief authority when called.
 
+The table describes Herdr TUI placement. With [experimental Herdr Core](../guides/herdr-core.md),
+Chief can use `start_coordinator` with `role: "manager"`, the exact canonical
+primary Git `checkout` path (trusted in the current Pi profile), and optional
+`definition`. A Core Chief can list and message its verified Core Managers;
+workspace operations, ordinary Lead startup, and Manager recovery are not available.
+
 | Tool                 | Parameters                                                                                  | Behavior                                                                        |
 | -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | `list_environment`   | None                                                                                        | Discover workspaces, checkouts, project folders, and observed Manager status.   |

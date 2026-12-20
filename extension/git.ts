@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { devNull } from "node:os";
 
 export const gitInventoryLimit = 100;
+export const gitDiscoveryTimeoutMs = 5_000;
 export const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 // A command can exceed the byte budget before reaching the record limit. In
@@ -189,7 +190,7 @@ export function privateRepositoryRoot(projectRoot: string): string | undefined {
         // The catch below matches Git's English diagnostic.
         env: { ...process.env, LC_ALL: "C" },
         encoding: "utf8",
-        timeout: 2_000,
+        timeout: gitDiscoveryTimeoutMs,
         maxBuffer: 8_192,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,

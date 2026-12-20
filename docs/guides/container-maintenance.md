@@ -62,6 +62,38 @@ Run `/reload` in each affected Pi session to adopt the update; running sessions
 do not adopt it automatically. No container restart is needed. If builds
 overlap, incompatible coordination fails closed rather than proceeding.
 
+## Core compatibility
+
+The [interactive Core path](container-deployment.md#try-experimental-herdr-core)
+uses the immutable, root-owned image record at
+`/usr/local/share/pi-herdsman/image-contract.json`. The image fixes Core at
+`/opt/herdr-core/herdr-core` and bundled Pi at `/opt/pi/pi`. An invalid
+record or a Core version that differs from the package pin blocks admission.
+Update these root-owned files by replacing the image, not by pointing `PATH`
+at another installation.
+
+- Only an absent `~/.local/share/pi-herdsman/pi/current` selects bundled Pi.
+  Its image version must match the installed Herdsman package's Pi pin.
+- A persistent selection must be the updater's symlink to a direct release
+  under `releases/` with the exact pinned version and release suffix. Core
+  checks the running Pi executable and version, not just the directory name.
+  A broken link, redirected executable, untrusted path or version mismatch
+  blocks Core without fallback. A normal Pi update can therefore leave TUI
+  working but Core unavailable. Check `pi --version` and the selection before
+  deciding whether to [restore bundled Pi](#restore-the-image-bundled-pi).
+- If the native Core observer is unavailable, check `pi list`. An older
+  portable package may lack the executable `dist/herdr-core-observer-linux-x64`
+  or `dist/herdr-core-observer-linux-arm64` beside `dist/index.js`. Replacing
+  the image does not upgrade a selected package. For an npm selection, choose
+  a compatible native release before [updating Herdsman](#update-herdsman).
+  Keep user-selected local packages intact; use TUI or a separate fresh home
+  with the image seed rather than copying in a helper from another build.
+
+Finish Core work before updating. A server restart changes execution identity,
+even if terminals reappear. A container restart also ends running processes.
+Neither permits [ordinary Lead restore](herdr-core.md#restore-a-stopped-ordinary-lead)
+across server generations.
+
 ## Update the container image
 
 To update the image-owned Pi and Herdr runtimes, finish active work first,
@@ -101,7 +133,7 @@ selection. Other installation validation failures still block container startup.
 `pi install .` selects the checkout in place rather than copying it into Pi's
 npm package directory. The image-owned `pi-herdsman-peer` command resolves the
 bridge from the selected user-global Herdsman package on every invocation. In a
-local checkout, `npm run build` refreshes both the extension and the bridge
+local checkout, `npm run build -- --portable` refreshes both the extension and the bridge — portable real files, because the launcher and entrypoint deliberately reject symlink layouts
 without replacing the image. Run `/reload` in each existing Pi session (or
 restart it) before resuming coordination. Exact runtime-build compatibility
 checks still apply. The local package author is responsible for the checkout

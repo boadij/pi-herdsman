@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { snapshotTextFiles } from "./core.ts";
-import { privateRepositoryRoot } from "./git.ts";
+import { gitDiscoveryTimeoutMs, privateRepositoryRoot } from "./git.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 import {
   CHIEF_DEFINITION_NAME,
@@ -1366,7 +1366,7 @@ function contextProjectRoot(cwd: string): string {
       cwd: canonicalCwd,
       env: { ...process.env, LC_ALL: "C" },
       encoding: "utf8",
-      timeout: 2_000,
+      timeout: gitDiscoveryTimeoutMs,
       maxBuffer: 8_192,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,

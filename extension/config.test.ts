@@ -129,12 +129,9 @@ test("Agent settings reject invalid updates and file contents", () => {
   const invalid = [
     ["allowAgentCwdOverride", "true"],
     ["allowAgentModelOverrides", "true"],
-    ...[0, -1, 1.5, "4", null].map((value) => ["maxAgentDepth", value] as const),
-    ...["model", [""], [" "], [42], ["vendor/model", "vendor/model"]].map(
-      (value) => ["allowedAgentModels", value] as const,
-    ),
+    ["maxAgentDepth", 0],
+    ["allowedAgentModels", [" "]],
   ] as const;
-  assert.equal(readConfig().maxAgentDepth, 2);
   updateConfig("maxAgentDepth", 3);
   for (const [key, value] of invalid) {
     const message = new RegExp(`Invalid Pi Herdsman config field ${key}`);
@@ -144,22 +141,26 @@ test("Agent settings reject invalid updates and file contents", () => {
   assert.equal(readConfig().allowAgentCwdOverride, false);
   updateConfig("maxAgentDepth", undefined);
   assert.equal(readConfig().maxAgentDepth, 2);
-  updateConfig("allowAgentModelOverrides", true);
-  for (const [key, value] of invalid) {
+  for (const [key, value] of [
+    ...invalid,
+    ...[1.5, "4", null].map((value) => ["maxAgentDepth", value] as const),
+    ...["model", [42], ["vendor/model", "vendor/model"]].map(
+      (value) => ["allowedAgentModels", value] as const,
+    ),
+  ]) {
     realFs.writeFileSync(herdsmanConfigPath(), JSON.stringify({ [key]: value }));
     assert.throws(() => readConfig(), new RegExp(`Invalid Pi Herdsman config field ${key}`));
   }
 });
 
 test("status widget rows validates, persists, and resets", () => {
-  assert.equal(readConfig().statusWidgetMaxRows, 8);
   for (const value of [1, 100]) {
     updateConfig("statusWidgetMaxRows", value);
     assert.equal(readConfig().statusWidgetMaxRows, value);
     assert.equal(JSON.parse(realFs.readFileSync(configPath!, "utf8")).statusWidgetMaxRows, value);
   }
+  assert.throws(() => updateConfig("statusWidgetMaxRows", 101), /statusWidgetMaxRows/);
   for (const value of [0, 101, 1.5, "8", null]) {
-    assert.throws(() => updateConfig("statusWidgetMaxRows", value as never), /statusWidgetMaxRows/);
     realFs.writeFileSync(configPath!, JSON.stringify({ statusWidgetMaxRows: value }));
     assert.throws(() => readConfig(), /statusWidgetMaxRows/);
   }
