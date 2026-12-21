@@ -150,7 +150,7 @@ const { optionalPackages, validateOptionalPackage, validateSeedMetadata } =
   require("/opt/pi-herdsman-bundled-extensions.cjs");
 
 const home = process.argv[2];
-const legacySource = "/opt/pi-herdsman";
+const { inspect } = require("/usr/local/bin/herdsman-package.cjs");
 const npmSource = "npm:pi-herdsman";
 const bundledPackage = "/opt/pi-herdsman";
 const seedRoot = "/opt/pi-herdsman-npm-seed";
@@ -219,45 +219,6 @@ function packageSource(entry) {
   if (entry && typeof entry === "object" && !Array.isArray(entry))
     return entry.source;
   return undefined;
-}
-
-function isNpmHerdsman(source) {
-  return (
-    source === npmSource ||
-    (typeof source === "string" && source.startsWith(`${npmSource}@`))
-  );
-}
-
-function configuredLocalHerdsman(agentDir, sources) {
-  const roots = new Set();
-  for (const source of sources) {
-    if (typeof source !== "string" || !source || source === legacySource ||
-        /^(?:[a-z][a-z0-9+.-]*:|git@)/i.test(source)) continue;
-    const root = path.resolve(agentDir, source === "~" ? home :
-      source.startsWith("~/") ? path.join(home, source.slice(2)) : source);
-    try {
-      if (JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).name === "pi-herdsman")
-        roots.add(root);
-    } catch {
-      // A missing or unrelated local package cannot be identified as Herdsman.
-    }
-  }
-  return [...roots];
-}
-
-function validateLocalHerdsman(root) {
-  for (const [relative, directory] of [["", true], ["package.json", false], ["dist", true], ["dist/index.js", false], ["dist/peer-bridge.js", false]]) {
-    try {
-      const stat = fs.lstatSync(path.join(root, relative));
-      if (directory ? !stat.isDirectory() : !stat.isFile()) throw new Error();
-    } catch {
-      fail(`local pi-herdsman installation is invalid: ${relative || "package root"} must be a real ${directory ? "directory" : "file"}`);
-    }
-  }
-  const manifest = readJson(path.join(root, "package.json"));
-  if (manifest.name !== "pi-herdsman" || typeof manifest.version !== "string" || !manifest.version ||
-      !Array.isArray(manifest.pi?.extensions) || !manifest.pi.extensions.includes("./dist/index.js"))
-    fail("local pi-herdsman installation has an invalid package manifest");
 }
 
 function validateManagedPackage(packageDirectory, npmDirectory) {
@@ -441,20 +402,20 @@ try {
   if (!Array.isArray(currentPackages))
     fail(`Pi settings ${settingsPath} has a non-array packages value`);
 
-  const sources = currentPackages.map(packageSource);
-  const hasNpmSelection = sources.some(isNpmHerdsman);
   try {
     fs.lstatSync(seedAttemptPath);
     fail(`unfinished npm seed at ${seedAttemptPath}; inspect the saved npm directories before manual recovery`);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const localSelections = configuredLocalHerdsman(agentDir, sources);
-  if (localSelections.length) {
-    if (localSelections.length !== 1 || hasNpmSelection || sources.includes(legacySource))
-      fail("conflicting Herdsman package selections; remove all but one source");
-    validateLocalHerdsman(localSelections[0]);
-  } else {
+  const selection = inspect(agentDir, currentPackages);
+  if (["conflict", "invalid-local", "uncertain"].includes(selection.kind)) {
+    const problem = selection.kind === "conflict" ? "selection is ambiguous" : "is unavailable";
+    console.error(`Pi Herdsman package ${problem}; SSH recovery remains available: ${selection.reason}. Repair the package or selection and restart.`);
+    process.exit(78);
+  }
+  if (selection.kind !== "local") {
+  const hasNpmSelection = selection.kind === "npm";
   let packageExists = false;
   try {
     fs.lstatSync(packageDirectory);
@@ -551,30 +512,17 @@ try {
     fs.renameSync(stagingDirectory, npmDirectory);
   }
 
-  const legacyIndexes = sources
-    .map((source, index) => (source === legacySource ? index : -1))
-    .filter((index) => index >= 0);
-  const npmIndexes = sources
-    .map((source, index) => (isNpmHerdsman(source) ? index : -1))
-    .filter((index) => index >= 0);
+  const { legacy } = selection;
   let nextPackages = currentPackages;
-  if (legacyIndexes.length || !npmIndexes.length) {
-    if (npmIndexes.length) {
-      nextPackages = currentPackages.filter(
-        (entry) => packageSource(entry) !== legacySource,
-      );
-    } else if (legacyIndexes.length) {
-      const firstLegacy = legacyIndexes[0];
-      nextPackages = currentPackages
-        .map((entry, index) => {
-          if (index !== firstLegacy) return entry;
-          if (typeof entry === "string") return npmSource;
-          return { ...entry, source: npmSource };
-        })
-        .filter((entry, index) => index === firstLegacy || packageSource(entry) !== legacySource);
-    } else {
-      nextPackages = [...currentPackages, npmSource];
-    }
+  if (legacy.size) {
+    const first = legacy.values().next().value;
+    nextPackages = currentPackages.flatMap((entry, index) => {
+      if (!legacy.has(index)) return [entry];
+      if (hasNpmSelection || index !== first) return [];
+      return [typeof entry === "string" ? npmSource : { ...entry, source: npmSource }];
+    });
+  } else if (!hasNpmSelection) {
+    nextPackages = [...currentPackages, npmSource];
   }
   for (const { name } of optionalSeeds) {
     const source = "npm:" + name;
@@ -592,12 +540,8 @@ try {
   }
   }
 } catch (error) {
-  if (error.message === "conflicting Herdsman package selections; remove all but one source") {
-    console.error(`Pi Herdsman package selection is ambiguous; SSH recovery remains available: ${error.message}`);
-  } else {
-    console.error(`Pi Herdsman package initialization failed: ${error.message}`);
-    process.exitCode = 1;
-  }
+  console.error(`Pi Herdsman package initialization failed: ${error.message}`);
+  process.exitCode = 1;
 }
 NODE
 
@@ -607,7 +551,7 @@ case "$profile_status" in
       env HOME="$home" USER=herdsman LOGNAME=herdsman \
       /usr/local/bin/herdr integration install pi
     ;;
-  78) ;; # The default profile is unsafe; leave it untouched and start sshd.
+  78) ;; # Skip integration for profile or package recovery.
   *) exit "$profile_status" ;;
 esac
 

@@ -32,7 +32,7 @@ update_home="${name}-pi-update-home"
 
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true
-  docker image rm -f "$replacement_image" >/dev/null 2>&1 || true
+  docker image rm -f "$replacement_image" "$name-native" >/dev/null 2>&1 || true
   docker volume rm \
     "$home" "$ssh_state" "$offline_home" "$offline_ssh" "$filtered_home" "$filtered_ssh" \
     "$migration_home" "$migration_ssh" "$damaged_home" "$damaged_ssh" "$update_home" \
@@ -855,15 +855,20 @@ start() {
     -v "$ssh_state:/var/lib/herdsman/ssh" \
     "$image" >/dev/null
 
+  pin_host
   wait_for_ssh
+}
+
+pin_host() {
+  wait_after_restart
+  docker exec "$name" ssh-keygen -y -f /var/lib/herdsman/ssh/ssh_host_ed25519_key |
+    awk '{print "127.0.0.1", $0}' > "$tmp/known_hosts"
 }
 
 wait_for_ssh() {
   for _ in $(seq 1 60); do
     port="$(docker port "$name" 22/tcp | sed 's/.*://')"
-    if [ -n "$port" ] && ssh -F /dev/null -i "$tmp/id" -p "$port" \
-      -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null herdsman@127.0.0.1 true 2>/dev/null; then
+    if [ -n "$port" ] && remote true 2>/dev/null; then
       return
     fi
     sleep 1
@@ -875,8 +880,9 @@ wait_for_ssh() {
 
 remote() {
   ssh -F /dev/null -i "$tmp/id" -p "$port" \
-    -o BatchMode=yes -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null herdsman@127.0.0.1 "$@"
+    -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes -o IdentityAgent=none \
+    -o StrictHostKeyChecking=yes -o HostKeyAlias=127.0.0.1 -o GlobalKnownHostsFile=/dev/null \
+    -o UserKnownHostsFile="$tmp/known_hosts" herdsman@127.0.0.1 "$@"
 }
 
 verify_runtime() {
@@ -910,6 +916,7 @@ saved_ssh_state="$ssh_state"
 home="${name}-local-home"
 ssh_state="${name}-local-ssh"
 start
+verify_seeded_package
 remote 'set -e
   cp -R ~/.pi/agent/npm ~/npm-smoke-backup
   mkdir -p ~/local-herdsman
@@ -945,7 +952,7 @@ verify_local_selection() {
   remote 'pi list' | grep -F local-herdsman
 }
 verify_probe() {
-  remote 'pi-herdsman-peer probe' | node -e '
+  remote 'timeout 30 pi-herdsman-peer probe' | node -e '
     let input = "";
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", chunk => input += chunk);
@@ -982,6 +989,122 @@ remote 'set -e
   node -e '\''const fs=require("fs"); const p=process.env.HOME+"/.pi/agent/settings.json"; const s=JSON.parse(fs.readFileSync(p)); s.packages.push("npm:pi-herdsman"); fs.writeFileSync(p,JSON.stringify(s,null,2)+"\n")'\'''
 verify_seeded_package
 verify_probe
+
+# Build with the production Dockerfile's cached npm ci, Node, Rust and locked crates.
+# Only this disposable stage includes the source diagnostics and the remote driver.
+echo 'stage: native checkout build'
+native_start=$SECONDS
+{
+  cat Dockerfile
+  cat <<'DOCKER'
+
+FROM observer AS native-smoke
+COPY --from=package /usr/local/bin/node /usr/local/bin/node
+COPY --from=package /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
+COPY --from=package /build/pi-herdsman/ ./
+COPY scripts/*.mjs scripts/*.ts ./scripts/
+RUN sed -i '2i import { writeFileSync as smokeWrite, realpathSync as smokeReal } from "node:fs"; smokeWrite("/tmp/loaded-" + smokeReal(new URL(import.meta.url)).split("/").pop(), smokeReal(new URL(import.meta.url)));' extension/index.ts bin/peer-bridge.ts \
+ && timeout 300 npm run build \
+ && test -L dist/index.js && test -L dist/peer-bridge.js
+DOCKER
+} | docker build --platform linux/amd64 -t "$name-native" -f - .
+docker run --rm --network none "$name-native" tar --exclude=.core-build/cargo-target -cf - . |
+  remote 'mkdir native-a && tar -xf - -C native-a && cp -a native-a native-b'
+echo "stage: native checkout build and transfer took $((SECONDS-native_start))s"
+
+restart_selection() {
+  docker restart "$name" >/dev/null
+  wait_after_restart
+  wait_for_ssh
+}
+verify_identity() {
+  remote 'set -e; rm -f /tmp/loaded-{index,peer-bridge}.js; timeout 60 pi --offline --help >/tmp/pi-help 2>&1; ! grep -F "Failed to load extension" /tmp/pi-help'
+  verify_probe
+  remote "bash -se -- $1" <<'SH'
+for file in index.js peer-bridge.js; do
+  test "$(cat /tmp/loaded-$file)" = "$(realpath "$HOME/$1/dist/$file")"
+done
+test "$(cat ~/.pi/agent/sessions/sentinel)" = preserved
+SH
+  verify_optional_packages
+}
+remote 'set -e; echo preserved > ~/.pi/agent/sessions/sentinel; timeout 90 pi remove npm:pi-herdsman'
+for checkout in native-a native-b; do
+  echo "stage: select $checkout"
+  remote "cd ~/$checkout && timeout 90 pi install ."
+  remote "node - $checkout" <<'NODE'
+const fs = require('node:fs'), path = require('node:path');
+const agent = path.join(process.env.HOME, '.pi/agent');
+const file = path.join(agent, 'settings.json');
+const settings = JSON.parse(fs.readFileSync(file));
+const selected = settings.packages.filter(p => path.resolve(agent, p.source ?? p) === path.join(process.env.HOME, process.argv[2]));
+if (selected.length !== 1 || settings.packages.some(p => /^npm:pi-herdsman(@|$)/.test(p.source ?? p))) throw Error('unexpected selection');
+settings.packages[settings.packages.indexOf(selected[0])] = {source: selected[0].source ?? selected[0], extensions: ['+dist/index.js'], skills: ['+skills/agent-definitions/SKILL.md']};
+if (process.argv[2] === 'native-a') settings.userSetting = 'preserve';
+else if (settings.userSetting !== 'preserve') throw Error('lost user setting');
+fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
+NODE
+  snapshot=$(remote 'sha256sum ~/.pi/agent/settings.json')
+  restart_selection
+  test "$(remote 'sha256sum ~/.pi/agent/settings.json')" = "$snapshot"
+  verify_identity "$checkout"
+  if [[ $checkout == native-a ]]; then
+    echo 'stage: native plain Pi Core admission over SSH'
+    remote 'mkdir -m 700 /tmp/core-smoke && umask 077 && cat > /tmp/core-smoke/id' < "$tmp/id"
+    remote 'cat > /tmp/core-smoke/known_hosts' < "$tmp/known_hosts"
+    remote 'timeout -k 10 180 node ~/native-a/scripts/container-core-remote-smoke.mjs /opt/pi/pi restart'
+  else
+    # Break the index target, then hide only the manifest (keep skills and dist).
+    target=$(remote 'realpath ~/native-b/dist/index.js')
+    for leaf in "$target" package.json; do
+      echo "stage: SSH repair of missing $leaf"
+      remote "cd ~/native-b && mv '$leaf' /tmp/checkout-leaf"
+      restart_selection
+      test "$(remote 'sha256sum ~/.pi/agent/settings.json')" = "$snapshot"
+      remote 'set -e; test ! -e ~/.pi/agent/npm/node_modules/pi-herdsman
+        status=0; timeout 30 pi-herdsman-peer probe || status=$?
+        test "$status" = 1'
+      remote "cd ~/native-b && mv /tmp/checkout-leaf '$leaf'"
+      verify_identity "$checkout"
+    done
+  fi
+  remote "timeout 90 pi remove ~/$checkout"
+done
+
+# Give real pi install a loopback npm registry for this exact revision, even
+# when it isn't published. Bundle dependencies from the image to stay offline.
+echo 'stage: return to npm over SSH'
+remote 'timeout 120 bash -se' <<'SH'
+cp -R /opt/pi-herdsman ~/registry
+cd ~/registry
+cp -R /opt/pi-herdsman-npm-seed/node_modules .
+npm pkg set 'bundleDependencies[0]=proper-lockfile'
+sed -i '2i import { writeFileSync as smokeWrite, realpathSync as smokeReal } from "node:fs"; smokeWrite("/tmp/loaded-" + smokeReal(new URL(import.meta.url)).split("/").pop(), smokeReal(new URL(import.meta.url)));' dist/index.js dist/peer-bridge.js
+npm pack --offline --ignore-scripts --silent
+cd ~
+node <<'NODE'
+const {createServer} = require('node:http');
+const {spawn} = require('node:child_process');
+const pkg = require('./registry/package.json');
+const tarball = require('node:fs').readFileSync('./registry/pi-herdsman-' + pkg.version + '.tgz');
+const server = createServer((req, res) => {
+  if (req.url === '/seed.tgz') return res.end(tarball);
+  if (req.url !== '/pi-herdsman') return res.writeHead(404).end();
+  res.end(JSON.stringify({name: pkg.name, 'dist-tags': {latest: pkg.version}, versions: {[pkg.version]: pkg}}));
+}).listen(0, '127.0.0.1', () => {
+  const registry = 'http://127.0.0.1:' + server.address().port;
+  pkg.dist = {tarball: registry + '/seed.tgz'};
+  spawn('pi', ['install', 'npm:pi-herdsman'], {
+    env: {...process.env, npm_config_registry: registry, npm_config_fetch_retries: '0'}, stdio: 'inherit',
+  }).on('exit', code => { process.exitCode = code ?? 1; server.close(); });
+});
+NODE
+SH
+restart_selection
+remote "jq -e '.userSetting == \"preserve\" and (.packages | map(.source? // .) | index(\"npm:pi-herdsman\") != null)' ~/.pi/agent/settings.json"
+verify_identity .pi/agent/npm/node_modules/pi-herdsman
+echo "stage: native checkout tests including build took $((SECONDS-native_start))s"
 docker rm -f "$name" >/dev/null
 docker volume rm "$home" "$ssh_state" >/dev/null
 home="$saved_home"
@@ -1055,6 +1178,7 @@ docker run -d \
   -e SSH_AUTHORIZED_KEYS="$(cat "$tmp/id.pub")" \
   -v "$custom_home:/home/herdsman" \
   "$image" >/dev/null
+pin_host
 port="$(docker port "$name" 22/tcp | sed 's/.*://')"
 for _ in $(seq 1 30); do
   if remote true >/dev/null 2>&1; then
