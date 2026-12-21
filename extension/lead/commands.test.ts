@@ -2080,8 +2080,10 @@ test("ordinary Agent Details order native and appended context by launch mode", 
   }
 });
 
-test("inactive Managed Lead Details include Working directory exactly once", async () => {
-  const choices = ["roles", "lead:managed-lead", "details", undefined, undefined];
+test("Managed Lead Details separate the active snapshot from the disk profile", async () => {
+  const choices = ["roles", "lead:managed-lead", "details"];
+  let active = false;
+  const sharedPath = "/workspace/.pi/coordinators/leads/_shared.md";
   let details: any;
   let selectedCwd: string | undefined;
   const definition = {
@@ -2094,7 +2096,7 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
       inheritAncestorContext: false,
       inheritProjectContext: true,
     },
-    body: "Managed Lead instructions",
+    body: "Updated disk instructions",
   };
   const runtime = createLeadCommandRuntime({
     selectMenu: async () => choices.shift(),
@@ -2103,15 +2105,28 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
     getSystemPromptOptions: () => ({ contextFiles: [] }),
     inspectDefinition: () => ({
       definition,
-      layers: [],
-      bodyFragments: [{ path: definition.path, scope: "bundled", body: definition.body }],
+      layers: [
+        {
+          scope: "project",
+          audience: "leads",
+          path: sharedPath,
+          supplied: { thinking: "high" },
+          after: { thinking: "high" },
+          body: definition.body,
+          bodyAction: "replace",
+        },
+      ],
+      bodyFragments: [{ path: sharedPath, scope: "project", body: definition.body }],
     }),
     expandDefinitionBodyFragments: (fragments: Array<{ body: string }>) =>
       fragments.map(({ body }) => body),
     roleActive: () => false,
     isCurrentChief: () => false,
     leadExecutionPresentation: () => ({ managed: false, mode: "flexible" }),
-    leadExecutionDefinition: () => undefined,
+    leadExecutionDefinition: () =>
+      active ? { ...definition, body: "Saved instructions" } : undefined,
+    expandAgentBodyFiles: (body: string) => body,
+    roleCharter: () => "Active role contract",
     selectedAgentContextFiles: (_definition: unknown, cwd: string) => {
       selectedCwd = cwd;
       return [{ path: "/workspace/AGENTS.md", content: "project context" }];
@@ -2122,13 +2137,15 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
       details = data;
     },
   } as any);
-  await runtime.openDefinitionsMenu({
-    mode: "tui",
-    cwd: "/workspace",
-    isProjectTrusted: () => true,
-    ui: { notify: () => undefined },
-  } as any);
+  const inspect = () =>
+    runtime.openDefinitionsMenu({
+      mode: "tui",
+      cwd: "/workspace",
+      isProjectTrusted: () => true,
+      ui: { notify: () => undefined },
+    } as any);
 
+  await inspect();
   assert.ok(details, "Details should be appended for the prospective Managed Lead");
   assert.equal(selectedCwd, "/workspace");
   assert.match(details.inspector.summary.join("\n"), /Preview cwd: \/workspace/u);
@@ -2148,6 +2165,21 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
     false,
   );
   assert.match(details.inspector.summary.join("\n"), /Known-input preview only/u);
+  const section = (title: string) =>
+    details.inspector.sections.find((item: any) => item.title === title);
+  assert.equal(section("Managed Lead definition · future launch").content, definition.body);
+  assert.equal(section("Managed Lead body"), undefined);
+
+  active = true;
+  choices.push("roles", "lead:managed-lead", "details");
+  await inspect();
+  assert.equal(section("Managed Lead body").content, "Saved instructions");
+  assert.equal(section("Runtime role contract").content, "Active role contract");
+  const disk = section("Effective Managed Lead profile on disk · may differ from active snapshot");
+  assert.ok(disk, "Active Details should also show the on-disk profile");
+  assert.equal(disk.content, definition.body);
+  assert.equal(disk.source, sharedPath);
+  assert.ok(disk.changes.includes(`project · shared: leads · ${sharedPath}`));
 });
 
 test("same-named Lead and Manager entries expose only applicable settings", async (t) => {

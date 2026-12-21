@@ -1354,6 +1354,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                       add("Herdsman shared guidance", "Managed launch input.");
                       addContexts();
                       add("Runtime role contract", currentRoleCharter ?? "", undefined, "text");
+                      appendDefinition(
+                        "Effective Managed Lead profile on disk · may differ from active snapshot",
+                      );
                     } else {
                       appendDefinition("Managed Lead definition · future launch");
                       add("Herdsman shared guidance", "Managed Lead launch input.");
