@@ -1367,8 +1367,10 @@ test("Core recovery recognizes only an exact historical settlement pair after na
   const errors: unknown[] = [];
   let nativeChecks = 0;
   let durableChecks = 0;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   for (const scenario of [
     "native",
+    "same build",
     "exact",
     "receipt",
     "marker",
@@ -1454,14 +1456,41 @@ test("Core recovery recognizes only an exact historical settlement pair after na
     );
     try {
       await controller.recoverRuntimes(ctx, new AbortController().signal);
+      const historical = scenario === "exact" || scenario === "same build";
       assert.equal(
         controller.canFinalizeOwnedHerd(ctx, ownerSessionId),
-        scenario === "native" || scenario === "exact",
+        scenario === "native" || historical,
         scenario,
       );
-      assert.equal(nativeChecks, scenario === "exact" ? 0 : 1, scenario);
-      assert.equal(durableChecks, scenario === "exact" ? 1 : 0, scenario);
-      if (scenario === "native" || scenario === "exact") assert.deepEqual(errors, []);
+      assert.equal(nativeChecks, historical ? 0 : 1, scenario);
+      assert.equal(durableChecks, historical ? 1 : 0, scenario);
+      if (historical) {
+        const runtime = controller.runtimeForLabel(identity.agentLabel)!;
+        assert.equal(runtime.exitExecution?.binding, undefined);
+        assert.ok(realMailbox.readResult(mailbox, requestId));
+        assert.equal(runtime.cleanupError, undefined);
+        await controller.settleResults(ctx);
+        assert.equal(runtime.cleanupError, undefined, scenario);
+        const submitted = await controller.drainReadyOwnerNotifications(ctx, "turn", {
+          count: 0,
+          bytes: 0,
+        });
+        assert.equal(submitted, 0);
+        assert.equal(runtime.cleanupError, undefined, scenario);
+        assert.deepEqual(entries, prior);
+        if (scenario === "same build") {
+          // Changing the current history must invalidate the historical shortcut.
+          entries.pop();
+          await controller.settleResults(ctx);
+          assert.match(runtime.cleanupError!, /Core binding refused/);
+          entries.push(prior[1]);
+          await controller.settleResults(ctx);
+          assert.equal(runtime.cleanupError, undefined);
+        }
+        t.mock.timers.tick(30_000);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      if (scenario === "native" || historical) assert.deepEqual(errors, []);
       else assert.match(String(errors[0]), /terminal record pruned/);
       assert.equal(deliveries, 1, scenario);
     } finally {
