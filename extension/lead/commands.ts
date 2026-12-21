@@ -1,6 +1,6 @@
+import { editSharedMarkdown } from "./shared-markdown.ts";
 import { formatShutdownOutcome, type createHierarchyShutdown } from "./shutdown.ts";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { basename } from "node:path";
 import { formatRuntimeBuild, type RuntimeBuild } from "../compatibility.ts";
 import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import type { SelectItem } from "@earendil-works/pi-tui";
@@ -15,7 +15,12 @@ import {
   setManagerGitPushPreapproved,
 } from "../config.ts";
 import {
-  discoverGlobalAgentDefinition,
+  NEW_SHARED_CONTENT,
+  commitSharedEdit,
+  patchSharedSetting,
+  prepareSharedEdit,
+  readSharedEditSnapshot,
+  sharedEditTargets,
   notifyDefinitionWarning,
   discoverRoleDefinitions,
   expandDefinitionBodyFragments,
@@ -628,23 +633,251 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       );
       return compactMatches.length === 1 ? compactMatches[0] : undefined;
     },
+    async selectLaunchSetting(
+      ctx: ExtensionContext,
+      field: "model" | "thinking",
+      local: unknown,
+      modelValue: unknown,
+      shared = false,
+    ) {
+      await ctx.modelRegistry.refresh();
+      if (field === "model") {
+        const models = ctx.modelRegistry.getAvailable();
+        const tokens = [...new Set(models.map((item: Model<Api>) => modelToken(item)))].sort();
+        const configured = typeof local === "string" ? local : undefined;
+        if (configured && !tokens.includes(configured)) {
+          const resolved = this.resolveConfiguredModel(ctx, configured);
+          const resolvedToken = resolved ? modelToken(resolved) : configured;
+          if (!tokens.includes(resolvedToken)) tokens.push(resolvedToken);
+        }
+        const idCounts = new Map<string, number>();
+        for (const token of tokens) {
+          const id = compactModelToken(token);
+          idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+        }
+        const resolvedConfigured = configured
+          ? this.resolveConfiguredModel(ctx, configured)
+          : undefined;
+        const modelsByToken = new Map(models.map((item: Model<Api>) => [modelToken(item), item]));
+        if (resolvedConfigured)
+          modelsByToken.set(modelToken(resolvedConfigured), resolvedConfigured);
+        const modelItems = tokens.map((token) => {
+          const id = compactModelToken(token);
+          return {
+            value: token,
+            label: idCounts.get(id) === 1 ? id : token,
+            searchText: `${id} ${token} ${modelsByToken.get(token)?.name ?? ""}`,
+          };
+        });
+        return host.selectMenu(
+          ctx,
+          "Model",
+          [
+            {
+              value: "inherit",
+              label: "Remove local override",
+              searchText: "Remove local override inherit",
+            },
+            ...modelItems,
+          ],
+          configured
+            ? resolvedConfigured
+              ? modelToken(resolvedConfigured)
+              : configured
+            : "inherit",
+        );
+      }
+      const configured = typeof modelValue === "string" ? modelValue : undefined;
+      const model = configured
+        ? this.resolveConfiguredModel(ctx, configured)
+        : shared
+          ? undefined
+          : ctx.model;
+      const levels = model ? getSupportedThinkingLevels(model) : [...host.validThinkingLevels];
+      const configuredThinking =
+        local === false ? "off" : typeof local === "string" ? local : undefined;
+      const thinkingItems = [
+        { value: "inherit", label: "Remove local override" },
+        ...levels.map((level: string) => ({
+          value: level,
+          label: level,
+        })),
+      ];
+      if (configuredThinking && !levels.includes(configuredThinking))
+        thinkingItems.push({
+          value: configuredThinking,
+          label: configuredThinking,
+        });
+      return host.selectMenu(ctx, "Thinking", thinkingItems, configuredThinking ?? "inherit");
+    },
+    async openSharedSettings(ctx: ExtensionCommandContext) {
+      const rolesOnly = () => {
+        const role = host.coreMenuRole?.(ctx);
+        return role === "chief" || role === "manager";
+      };
+      const context = () => ({
+        core: !!host.nativeLayout || !!host.coreMenuRole,
+        projectRoot: ctx.isProjectTrusted() ? ctx.cwd : undefined,
+      });
+      const visibility = {
+        global: "Global user settings",
+        project: "Project file · visible to collaborators if committed",
+        private: "Private to this clone · shared by linked worktrees",
+      };
+      try {
+        const targets = sharedEditTargets(context());
+        const scope = await host.selectMenu(
+          ctx,
+          "Shared settings · scope",
+          [...new Set(targets.map((target) => target.scope))].map((value) => ({
+            value,
+            label:
+              value === "private"
+                ? "Private repository"
+                : value === "project"
+                  ? "Project"
+                  : "Global",
+            description: visibility[value],
+          })),
+        );
+        if (!scope) return;
+        const restricted = rolesOnly();
+        const available = targets.filter(
+          (target) => target.scope === scope && (!restricted || target.audience !== "agents"),
+        );
+        const labels = {
+          all: "All definitions",
+          agents: "Agents",
+          coordinators: "Coordinators",
+          leads: "Leads",
+          managers: "Managers",
+        };
+        const audience = await host.selectMenu(
+          ctx,
+          "Shared settings · audience",
+          available.map((target) => ({
+            value: target.audience,
+            label: labels[target.audience],
+            description: target.path,
+            help: target.readOnly,
+          })),
+        );
+        const selected = available.find((target) => target.audience === audience);
+        if (!selected || (rolesOnly() && selected.audience === "agents")) return;
+        const snapshot = readSharedEditSnapshot(context(), selected);
+        const { target, content, frontmatter, diagnostic } = snapshot;
+        const title = `${labels[target.audience]} · ${target.path}`;
+        const state = content === null ? "Absent" : diagnostic ? "Invalid" : "Present";
+        const declarations = Object.entries(frontmatter).map(([field, value]) =>
+          field === "permission" ? "permission: configured" : `${field}: ${JSON.stringify(value)}`,
+        );
+        const summary = [
+          title,
+          state,
+          visibility[target.scope],
+          diagnostic,
+          !diagnostic && `Local settings: ${declarations.join(" · ") || "none"}`,
+          target.readOnly && `Read only: ${target.readOnly}`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        if (target.readOnly) {
+          ctx.ui.notify(summary, diagnostic ? "warning" : "info");
+          return;
+        }
+        const fields = [
+          "model",
+          "thinking",
+          ...(["all", "agents"].includes(target.audience) ? ["enabled"] : []),
+        ];
+        const action = await host.selectMenu(ctx, summary, [
+          {
+            value: "markdown",
+            label:
+              content === null
+                ? "Create Markdown…"
+                : diagnostic
+                  ? "Repair Markdown…"
+                  : "Edit Markdown…",
+          },
+          ...(diagnostic
+            ? []
+            : fields.map((field) => ({
+                value: field,
+                label: field[0]!.toUpperCase() + field.slice(1),
+                description: String(frontmatter[field] ?? "unset"),
+              }))),
+          ...(content === null ? [] : [{ value: "remove", label: "Remove file…" }]),
+          { value: "cancel", label: "Cancel" },
+        ]);
+        let proposed: string | null | undefined;
+        if (action === "markdown")
+          proposed = await editSharedMarkdown(ctx, title, content ?? NEW_SHARED_CONTENT);
+        else if (action === "remove" && content !== null) proposed = null;
+        else if (action === "model" || action === "thinking" || action === "enabled") {
+          if (diagnostic || !fields.includes(action)) return;
+          const local = frontmatter[action];
+          const choice =
+            action === "enabled"
+              ? await host.selectMenu(
+                  ctx,
+                  "Enabled · Agents only",
+                  [
+                    { value: "inherit", label: "Remove local override" },
+                    { value: "true", label: "On" },
+                    { value: "false", label: "Off" },
+                  ],
+                  String(local ?? "inherit"),
+                )
+              : await this.selectLaunchSetting(ctx, action, local, frontmatter.model, true);
+          if (!choice || (choice === "inherit" && local === undefined)) return;
+          proposed = patchSharedSetting(
+            snapshot,
+            action,
+            choice === "inherit" ? undefined : action === "enabled" ? choice === "true" : choice,
+          );
+        }
+        if (proposed === undefined || ctx.signal?.aborted) return;
+        const editContext = () => {
+          if (rolesOnly()) throw new Error("Shared settings are read only for this Core role.");
+          return context();
+        };
+        const proposal = prepareSharedEdit(snapshot, proposed, editContext());
+        if (!proposal.changed) return;
+        if (proposal.content === null || proposal.replacement) {
+          const confirmed = await ctx.ui.confirm(
+            proposal.content === null
+              ? "Remove shared settings file?"
+              : "Replace earlier instructions for this audience?",
+            title,
+            { signal: ctx.signal },
+          );
+          if (!confirmed) return;
+        }
+        if (ctx.signal?.aborted) return;
+        const result = commitSharedEdit(editContext(), proposal);
+        ctx.ui.notify(
+          `${result.content === null ? "Removed" : "Saved"} ${target.path}. Running sessions are unchanged.`,
+        );
+        if (result.diagnostic) ctx.ui.notify(result.diagnostic, "warning");
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
     async openDefinitionsMenu(
       ctx: ExtensionCommandContext,
       initialSection?: "agents" | "roles",
     ): Promise<void> {
       const coreRole = host.coreMenuRole?.(ctx);
-      if (coreRole && coreRole !== "lead") initialSection = "roles";
-      let selectedSection = "agents";
+      const rolesOnly = coreRole && coreRole !== "lead";
+      if (rolesOnly) initialSection = undefined;
+      let selectedSection = rolesOnly ? "roles" : "agents";
       const selectedDefinitions: Record<string, string | undefined> = {};
-      const loadDefinitions = async (
-        section: string,
-        includeProject = true,
-        onWarning?: (message: string) => void,
-      ) =>
+      const loadDefinitions = async (section: string, onWarning?: (message: string) => void) =>
         section === "agents"
           ? (await host.contextAgentDefinitions(ctx, onWarning)).definitions
           : discoverRoleDefinitions({
-              ...(includeProject && ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
+              ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
               onWarning: (message) => {
                 notifyDefinitionWarning(ctx, message);
                 onWarning?.(message);
@@ -665,11 +898,15 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             ctx,
             "Agents & Coordinators",
             [
-              {
-                value: "agents",
-                label: "Agent definitions",
-                help: "Definitions available for Agent delegation.",
-              },
+              ...(rolesOnly
+                ? []
+                : [
+                    {
+                      value: "agents",
+                      label: "Agent definitions",
+                      help: "Definitions available for Agent delegation.",
+                    },
+                  ]),
               {
                 value: "roles",
                 label: "Coordinator profiles",
@@ -677,15 +914,22 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   ? "Inspect Lead, Manager and Chief profiles without editing them. Profiles do not grant authority."
                   : "Profiles for existing Lead, Manager, and Chief roles; these do not grant authority.",
               },
+              { value: "shared", label: "Shared settings" },
             ],
             selectedSection,
           ));
-        if (section !== "agents" && section !== "roles") return;
+        if (section === "shared") {
+          selectedSection = section;
+          await this.openSharedSettings(ctx);
+          continue;
+        }
+        if ((section !== "agents" && section !== "roles") || (rolesOnly && section === "agents"))
+          return;
 
         selectedSection = section;
         definitionList: while (true) {
           const warnings: string[] = [];
-          const availableDefinitions = await loadDefinitions(section, true, (message) =>
+          const availableDefinitions = await loadDefinitions(section, (message) =>
             warnings.push(message),
           );
           if (!availableDefinitions.length && !warnings.length) {
@@ -708,7 +952,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             const launchSettings = supportsDefinitionLaunchSettings(definition);
             const description = [
               ...(launchSettings ? [model, thinking] : []),
-              sources,
+              sources && `named: ${sources}`,
               ...(!coordinator && !host.agentDefinitionEnabled(definition) ? ["disabled"] : []),
             ]
               .filter(Boolean)
@@ -778,25 +1022,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             })();
             const snapshot = "snapshot" in snapshotResult ? snapshotResult.snapshot : undefined;
             const snapshotError = "error" in snapshotResult ? snapshotResult.error : undefined;
-            const globalDefinition =
-              category !== "agent"
-                ? (await loadDefinitions("roles", false)).find(
-                    (candidate) =>
-                      candidate.category === category && candidate.name === definition.name,
-                  )
-                : discoverGlobalAgentDefinition(definition.name);
-            const projectSnapshot = selectedScope === "project" ? snapshot : undefined;
-            const valueAtScope = (field: "model" | "thinking" | "enabled") =>
-              selectedScope === "private"
-                ? definition.frontmatter[field]
-                : selectedScope === "project"
-                  ? (projectSnapshot?.frontmatter[field] ?? globalDefinition?.frontmatter[field])
-                  : globalDefinition?.frontmatter[field];
             const effectiveHere = (field: "model" | "thinking" | "enabled") =>
               field === "enabled"
                 ? host.agentDefinitionEnabled(definition)
                 : definition.frontmatter[field];
-            const enabledAtScope = valueAtScope("enabled") ?? true;
             const scopeLabel = selectedScope === "private" ? "private repo" : selectedScope;
             const thinkingValue = (value: unknown) =>
               value === false ? "off" : typeof value === "string" ? value : "inherit";
@@ -905,7 +1134,6 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 break;
               }
               definition = current;
-              const metadata = host.agentDefinitionMetadata(current);
               if (ctx.mode === "tui") {
                 try {
                   const promptOptions =
@@ -915,6 +1143,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                     current.name,
                     ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {},
                   );
+                  current = inspection.definition;
                   const expandedFragments: ExpandedDefinitionBodyPart[][] =
                     host.expandDefinitionBodyFragmentsWithSources?.(
                       inspection.bodyFragments,
@@ -931,7 +1160,6 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   const fragments = expandedFragments.map((parts) =>
                     parts.map(({ text }) => text).join(""),
                   );
-                  const sources = inspection.layers.map(({ scope }) => scope);
                   const roleProfile = category !== "agent";
                   const selectedLead =
                     category === "lead" ? host.leadExecutionDefinition() : undefined;
@@ -1037,7 +1265,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   };
                   const appendDefinition = (title: string) => {
                     const provenance = inspection.layers.flatMap((layer) => [
-                      `${layer.scope} · ${basename(layer.path)}`,
+                      `${layer.scope} · ${layer.audience ? `shared: ${layer.audience}` : "named"} · ${layer.path}`,
                       ...summarizeDefinitionLayerChanges(layer).map((change) => `  ${change}`),
                     ]);
                     const fragments = inspection.bodyFragments;
@@ -1162,10 +1390,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   if (roleProfile && !activeRole && !managedLeadProfile && category !== "chief")
                     add("Working directory", ctx.cwd);
                   host.appendDefinitionsEntry({
-                    definitions: [metadata],
+                    definitions: [host.agentDefinitionMetadata(current)],
                     inspector: {
                       summary: [
-                        `${roleProfile ? rolePreview : "Future Agent launch"} · ${sources.length} source(s) · ${contextCount} Pi context files`,
+                        `${roleProfile ? rolePreview : "Future Agent launch"} · ${inspection.layers.length} source(s) · ${contextCount} Pi context files`,
                         `${managedLeadProfile && !activeRole ? "Preview cwd" : "Context"}: ${ctx.cwd} · ${contextMode}`,
                         "Known-input preview only; provider/runtime transformations may add inputs.",
                       ],
@@ -1180,7 +1408,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                   );
                 }
               } else {
-                ctx.ui.notify(host.formatAgentDefinitions([metadata]).join("\n"));
+                ctx.ui.notify(
+                  host.formatAgentDefinitions([host.agentDefinitionMetadata(current)]).join("\n"),
+                );
               }
               continue;
             }
@@ -1188,105 +1418,34 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               if (snapshotError) ctx.ui.notify(String(snapshotError), "warning");
               continue;
             }
-            let field: "model" | "thinking" | "enabled";
+            if (action !== "enabled" && action !== "model" && action !== "thinking") continue;
+            const field = action;
             let value: string | boolean | undefined;
-            if (action === "model") {
-              field = "model";
-              await ctx.modelRegistry.refresh();
-              const models = ctx.modelRegistry.getAvailable();
-              const tokens = [
-                ...new Set(models.map((item: Model<Api>) => modelToken(item))),
-              ].sort();
-              const configured =
-                typeof localValue("model") === "string"
-                  ? (localValue("model") as string)
-                  : undefined;
-              if (configured && !tokens.includes(configured)) {
-                const resolved = this.resolveConfiguredModel(ctx, configured);
-                const resolvedToken = resolved ? modelToken(resolved) : configured;
-                if (!tokens.includes(resolvedToken)) tokens.push(resolvedToken);
-              }
-              const idCounts = new Map<string, number>();
-              for (const token of tokens) {
-                const id = compactModelToken(token);
-                idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
-              }
-              const resolvedConfigured = configured
-                ? this.resolveConfiguredModel(ctx, configured)
-                : undefined;
-              const modelsByToken = new Map(
-                models.map((item: Model<Api>) => [modelToken(item), item]),
-              );
-              if (resolvedConfigured)
-                modelsByToken.set(modelToken(resolvedConfigured), resolvedConfigured);
-              const modelItems = tokens.map((token) => {
-                const id = compactModelToken(token);
-                return {
-                  value: token,
-                  label: idCounts.get(id) === 1 ? id : token,
-                  searchText: `${id} ${token} ${modelsByToken.get(token)?.name ?? ""}`,
-                };
-              });
-              const selectedModel = await host.selectMenu(
+            const { layers } = host.inspectDefinition(
+              category,
+              selectedName,
+              ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {},
+            );
+            const atScope = layers
+              .filter(
+                ({ scope }) =>
+                  scope === "bundled" ||
+                  scope === "global" ||
+                  scope === selectedScope ||
+                  selectedScope === "private",
+              )
+              .at(-1)?.after;
+            if (field === "enabled") value = atScope?.enabled === false;
+            else {
+              const selected = await this.selectLaunchSetting(
                 ctx,
-                "Model",
-                [
-                  {
-                    value: "inherit",
-                    label: "Remove local override",
-                    searchText: "Remove local override inherit",
-                  },
-                  ...modelItems,
-                ],
-                configured
-                  ? resolvedConfigured
-                    ? modelToken(resolvedConfigured)
-                    : configured
-                  : "inherit",
+                field,
+                localValue(field),
+                atScope?.model,
               );
-              if (!selectedModel) continue;
-              value = selectedModel === "inherit" ? undefined : selectedModel;
-            } else if (action === "thinking") {
-              field = "thinking";
-              await ctx.modelRegistry.refresh();
-              const configured =
-                typeof valueAtScope("model") === "string"
-                  ? (valueAtScope("model") as string)
-                  : undefined;
-              const model = configured ? this.resolveConfiguredModel(ctx, configured) : ctx.model;
-              const levels = model
-                ? getSupportedThinkingLevels(model)
-                : [...host.validThinkingLevels];
-              const configuredThinking =
-                localValue("thinking") === false
-                  ? "off"
-                  : typeof localValue("thinking") === "string"
-                    ? (localValue("thinking") as string)
-                    : undefined;
-              const thinkingItems = [
-                { value: "inherit", label: "Remove local override" },
-                ...levels.map((level: string) => ({
-                  value: level,
-                  label: level,
-                })),
-              ];
-              if (configuredThinking && !levels.includes(configuredThinking))
-                thinkingItems.push({
-                  value: configuredThinking,
-                  label: configuredThinking,
-                });
-              const selectedThinking = await host.selectMenu(
-                ctx,
-                "Thinking",
-                thinkingItems,
-                configuredThinking ?? "inherit",
-              );
-              if (!selectedThinking) continue;
-              value = selectedThinking === "inherit" ? undefined : selectedThinking;
-            } else if (action === "enabled") {
-              field = "enabled";
-              value = enabledAtScope === false;
-            } else continue;
+              if (!selected) continue;
+              value = selected === "inherit" ? undefined : selected;
+            }
             const latest = await reloadDefinition(category, selectedName);
             if (
               !latest ||
@@ -2301,12 +2460,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               value: "coordinator-profiles",
               label: "Coordinator profiles",
             },
+            { value: "shared", label: "Shared settings" },
           ],
           selectedSection,
         );
         if (!selected) return;
         selectedSection = selected;
-        if (selected === "agent-definitions") await this.openDefinitionsMenu(ctx, "agents");
+        if (selected === "shared") await this.openSharedSettings(ctx);
+        else if (selected === "agent-definitions") await this.openDefinitionsMenu(ctx, "agents");
         else if (selected === "coordinator-profiles") await this.openDefinitionsMenu(ctx, "roles");
       }
     },

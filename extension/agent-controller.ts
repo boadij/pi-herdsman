@@ -3755,21 +3755,27 @@ function resolveDelegationCwd(value: unknown, controllerCwd: string) {
 }
 
 export function validateAssignmentCwd(
-  definition: {
-    name: string;
-    projectSource?: string;
-    privateRepositorySource?: string;
-  },
+  definition: Pick<
+    AgentDefinition,
+    | "name"
+    | "projectSource"
+    | "projectSharedSource"
+    | "privateRepositorySource"
+    | "privateRepositorySharedSource"
+  >,
   agentCwd: string,
   controllerCwd: string,
   scope: ControllerScope,
   operation: "delegate" | "continue",
   verifiedCrossDirectory?: boolean,
 ): void {
-  const privateSource = operation === "delegate" && definition.privateRepositorySource;
-  if (!definition.projectSource && !privateSource && scope.kind === "root") return;
+  const projectSource = definition.projectSource || definition.projectSharedSource;
+  const privateSource =
+    operation === "delegate" &&
+    (definition.privateRepositorySource || definition.privateRepositorySharedSource);
+  if (!projectSource && !privateSource && scope.kind === "root") return;
   if (!(verifiedCrossDirectory ?? !sameCwd(agentCwd, controllerCwd))) return;
-  if (definition.projectSource)
+  if (projectSource)
     fail(
       "invalid_request",
       `Project agent ${definition.name} belongs to ${resolve(controllerCwd)}`,

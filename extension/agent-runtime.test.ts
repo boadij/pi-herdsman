@@ -1,5 +1,6 @@
 import { legacyAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -1073,6 +1074,9 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
     "missing",
     "invalid",
     "project-overlay",
+    "project-shared",
+    "private-shared",
+    "shared-local",
     "revoked",
     "replaced",
     "assigned-root",
@@ -1098,6 +1102,22 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
           "---\nname: agent\n---\nproject instructions",
         );
       }
+      if (
+        scenario === "project-shared" ||
+        scenario === "private-shared" ||
+        scenario === "shared-local"
+      ) {
+        if (scenario === "private-shared") execFileSync("git", ["init", "-q", source]);
+        const definitions =
+          scenario === "private-shared"
+            ? join(source, ".git", "pi-herdsman", "agents")
+            : join(source, ".pi", "agents");
+        realFs.mkdirSync(definitions, { recursive: true });
+        realFs.writeFileSync(
+          join(definitions, "_shared.md"),
+          "---\nthinking: medium\ntools: []\n---\n",
+        );
+      }
       realFs.symlinkSync(scenario === "alias" ? source : target, link, "junction");
       const descendant = join(target, "child");
       const neighbor = join(root, "target-neighbor");
@@ -1106,7 +1126,7 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
       const expected = realFs.realpathSync.native(
         scenario === "assigned-neighbor"
           ? neighbor
-          : scenario === "inherit" || scenario === "alias"
+          : scenario === "inherit" || scenario === "alias" || scenario === "shared-local"
             ? source
             : target,
       );
@@ -1229,6 +1249,9 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
           missing: "missing",
           invalid: "target\n",
           "project-overlay": target,
+          "project-shared": target,
+          "private-shared": target,
+          "shared-local": source,
           revoked: link,
           replaced: link,
           "assigned-root": link,
@@ -1255,6 +1278,8 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
           missing: /readable directory/,
           invalid: /without control characters/,
           "project-overlay": /Project agent agent belongs to/,
+          "project-shared": /Project agent agent belongs to/,
+          "private-shared": /private-repository definition configuration/,
           revoked: /disabled during preflight/,
           replaced: /changed during preflight/,
           "assigned-root": /inside a Manager-assigned checkout/,
@@ -1285,6 +1310,19 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
           assert.equal(placement[placement.indexOf("--cwd") + 1], expected);
           const start = launchCalls.find((args) => args[0] === "agent")!;
           assert.ok(start);
+          if (scenario === "shared-local") {
+            assert.equal(start[start.indexOf("--thinking") + 1], "medium");
+            assert.ok(start.includes("--no-tools"));
+            const tools = start[start.indexOf("--tools") + 1]!.split(",");
+            for (const required of [
+              "await_owner",
+              "notify_owner",
+              "read_evidence",
+              "attach_handoff",
+              "load_skill",
+            ])
+              assert.ok(tools.includes(required), required);
+          }
           if (
             scenario === "relative" ||
             scenario === "absolute" ||
@@ -1317,7 +1355,7 @@ test("fresh delegation verifies explicit cwd before launching in the owner works
   }
 });
 
-test("private-repository definitions cannot cross cwd on fresh delegation", async () => {
+test("private-repository definitions cannot cross cwd on fresh delegation but only project sources block continuation", async () => {
   const { validateAssignmentCwd } = await import("./agent-controller.ts");
   const definition = { name: "agent", privateRepositorySource: "private.md" };
   const scope = { kind: "root" } as const;
@@ -1330,6 +1368,19 @@ test("private-repository definitions cannot cross cwd on fresh delegation", asyn
   );
   validateAssignmentCwd(definition, controllerCwd, controllerCwd, scope, "delegate");
   validateAssignmentCwd(definition, foreignCwd, controllerCwd, scope, "continue");
+  const shared = { name: "agent", privateRepositorySharedSource: true };
+  validateAssignmentCwd(shared, foreignCwd, controllerCwd, scope, "continue");
+  assert.throws(
+    () =>
+      validateAssignmentCwd(
+        { ...shared, projectSharedSource: true },
+        foreignCwd,
+        controllerCwd,
+        scope,
+        "continue",
+      ),
+    /Project agent agent belongs to/,
+  );
 });
 
 test("imported semantic result refs remain usable in the next handoff", async () => {

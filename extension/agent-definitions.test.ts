@@ -53,6 +53,12 @@ import {
   discoverRoleDefinitions,
   definitionEditTargets,
   readDefinitionEditSnapshot,
+  sharedEditTargets,
+  readSharedEditSnapshot,
+  patchSharedSetting,
+  prepareSharedEdit,
+  commitSharedEdit,
+  NEW_SHARED_CONTENT,
   FLEXIBLE_LEAD_DEFINITION_NAME,
   ORCHESTRATOR_LEAD_DEFINITION_NAME,
   MANAGED_LEAD_DEFINITION_NAME,
@@ -1638,6 +1644,132 @@ test("preserves role-required tools through native allowlists and exclusions", (
   assert.equal(closed[required + 1], "message_manager,load_skill,mcp__");
 });
 
+test("shared settings follow scope before specificity without creating identities", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, ".pi");
+  const global = join(root, "global");
+  const options = { projectRoot: root };
+  const put = (path: string, fields: string, body = "") => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "---\n" + fields + "\n---\n" + body);
+  };
+  withPiAgentDir(global, () => {
+    const roster = discoverAgentDefinitions().map(({ name }) => name);
+    put(join(global, "_shared.md"), "thinking: low\nenabled: false", "@./discarded.txt");
+    const shared = join(global, "agents", "_shared.md");
+    put(shared, "tools: []", "Cite sources\n@./policy.txt");
+    writeFileSync(join(dirname(shared), "policy.txt"), "Policy");
+    assert.deepEqual(
+      discoverAgentDefinitions().map(({ name }) => name),
+      roster,
+    );
+    const auditor = join(project, "agents", "custom.md");
+    put(auditor, "name: auditor\ntools: [+read]", "Check permissions");
+    put(join(project, "agents", "scout.md"), "name: scout", "Scout only");
+    const inspection = inspectAgentDefinition("auditor", options);
+    assert.deepEqual(
+      inspection.bodyFragments.map(({ path }) => path),
+      [shared, auditor],
+    );
+    assert.equal(
+      expandAgentBodyFiles(inspection.definition.body, [], "test"),
+      "Cite sources\nPolicy\n\nCheck permissions",
+    );
+    assert.deepEqual(inspection.definition.frontmatter.tools, ["read"]);
+    assert.equal(discoverAgent("scout", options).body, "Scout only");
+    put(auditor, "name: auditor\nbodyMode: append");
+    assert.throws(() => discoverAgent("auditor", options), /bodyMode.*only valid/u);
+    put(auditor, "name: auditor");
+
+    const managers = join(global, "coordinators", "managers");
+    put(join(global, "coordinators", "_shared.md"), "bodyMode: replace", "Coordinate");
+    put(join(managers, "_shared.md"), "bodyMode: append", "Manage");
+    put(join(managers, "manager.md"), "name: manager\nthinking: high");
+    put(join(managers, "broken.md"), "name: broken\nunknown: true");
+    put(join(project, "_shared.md"), "thinking: medium", "Project");
+    const globalManager = resolveDefinition("manager", "manager");
+    assert.equal(globalManager.frontmatter.thinking, "high");
+    assert.equal(globalManager.body, "Coordinate\n\nManage");
+    const manager = inspectDefinition("manager", "manager", options);
+    assert.equal(manager.definition.frontmatter.thinking, "medium");
+    assert.equal(manager.definition.body, "Project");
+    assert.ok(manager.layers.find((layer) => layer.audience === "all")?.skipped?.enabled);
+    assert.deepEqual(
+      manager.layers.map((layer) => layer.audience),
+      [undefined, "all", "coordinators", "managers", undefined, "all"],
+    );
+    put(join(project, "coordinators", "managers", "other.md"), "name: manager\nthinking: max");
+    assert.equal(resolveDefinition("manager", "manager", options).frontmatter.thinking, "max");
+    assert.equal(resolveDefinition("chief", "chief", options).body, "Coordinate");
+    const flexible = inspectDefinition("lead", FLEXIBLE_LEAD_DEFINITION_NAME, options);
+    assert.ok(flexible.layers.at(-1)?.skipped?.thinking);
+    assert.equal(flexible.definition.frontmatter.thinking, undefined);
+    const reviewer = discoverAgent("reviewer", options);
+    assert.equal(reviewer.projectSharedSource, true);
+    assert.equal(reviewer.projectSource, undefined);
+    assert.equal(reviewer.overrideSource, undefined);
+    assert.deepEqual(definitionEditTargets(reviewer), [
+      { scope: "global", path: join(global, "agents", "reviewer.md") },
+    ]);
+  });
+});
+
+test("shared validation precedes applicability and preserves recipient constraints", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-validation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "_shared.md");
+  withPiAgentDir(root, () => {
+    for (const fields of [
+      "thinking: bad",
+      "unknown: true",
+      "skills: [false]",
+      "bodyMode: bad",
+      "tools: [-load_skill]",
+    ]) {
+      writeFileSync(path, "---\n" + fields + "\n---");
+      assert.throws(() => resolveDefinition("chief", "chief"), /_shared\.md field/u);
+    }
+    writeFileSync(path, "---\nsystemPromptMode: replace\n---");
+    assert.throws(
+      () => resolveDefinition("manager", "manager"),
+      /_shared\.md.*manager.*systemPromptMode/u,
+    );
+    writeFileSync(path, "---\nagents: [+scout]\n---");
+    assert.throws(
+      () => resolveDefinition("lead", FLEXIBLE_LEAD_DEFINITION_NAME),
+      /_shared\.md.*flexible-lead.*agents.*allowlist/u,
+    );
+  });
+});
+
+test("reserved shared paths require rename, not a change of identity", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-reserved-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const agents = join(root, "agents");
+  mkdirSync(join(agents, "nested"), { recursive: true });
+  withPiAgentDir(root, () => {
+    const reserved = join(agents, "_shared.md");
+    const named = "---\nname: _Shared\n---";
+    writeFileSync(reserved, named);
+    assert.throws(() => discoverAgentDefinitions(), /_shared\.md.*rename/u);
+    unlinkSync(reserved);
+    writeFileSync(join(agents, "alternate.md"), named);
+    const definition = discoverAgent("_Shared");
+    assert.throws(
+      () =>
+        definitionEditTargets({
+          ...definition,
+          overrideSource: undefined,
+          extensionSource: definition.path,
+        }),
+      /another filename/u,
+    );
+    writeFileSync(join(agents, "nested", "_SHARED.md"), "---\n---");
+    assert.throws(() => discoverAgentDefinitions(), /move shared settings.*_shared\.md/u);
+  });
+});
+
 test("composes all definition layers with provenance and whole-array replacement", () => {
   const project = mkdtempSync(join(tmpdir(), "pi-herdsman-layered-project-"));
   const projectAgentDir = join(project, ".pi", "agents");
@@ -1794,7 +1926,21 @@ test("private repository definitions overlay trusted linked worktrees without cr
       assert.equal(privateLead.privateRepositorySource, privateTestLead);
       assert.equal(privateLead.body, "PRIVATE_TEST_LEAD_BODY");
     }
+    write(join(linked, ".pi", "_shared.md"), "---\nthinking: medium\n---");
+    write(join(privateRoot, "agents", "_shared.md"), "---\nthinking: low\n---");
+    const sharedOnly = withPiAgentDir(global, () =>
+      discoverAgent("scout", { projectRoot: linked }),
+    );
+    assert.equal(sharedOnly.frontmatter.thinking, "low");
+    assert.equal(sharedOnly.projectSharedSource, true);
+    assert.equal(sharedOnly.privateRepositorySharedSource, true);
+    assert.equal(sharedOnly.projectSource, undefined);
+    assert.equal(sharedOnly.privateRepositorySource, undefined);
     const cloneGlobal = join(root, "clone-global");
+    assert.equal(
+      withPiAgentDir(cloneGlobal, () => discoverAgent("scout")).privateRepositorySharedSource,
+      undefined,
+    );
     mkdirSync(join(cloneGlobal, "agents"), { recursive: true });
     assert.equal(
       withPiAgentDir(cloneGlobal, () => discoverAgent("reviewer", { projectRoot: clone }))
@@ -3258,6 +3404,173 @@ test("merges effective frontmatter and preserves narrow override mutations", () 
   );
   assert.equal(enabledReset.changed, true);
   assert.doesNotMatch(readFileSync(disabled.path, "utf8"), /^enabled:/m);
+});
+
+test("shared quick edits preserve local Markdown and modes, and confirm replacement separately", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-write-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(root, () => {
+    const context = { core: true };
+    const targets = sharedEditTargets(context);
+    assert.deepEqual(
+      targets.map(({ audience }) => audience),
+      ["all", "agents", "coordinators", "leads", "managers"],
+    );
+    const target = targets.find((entry) => !entry.readOnly)!;
+    assert.equal(target.audience, "agents");
+    const read = () => readSharedEditSnapshot(context, target);
+    const absent = read();
+    assert.equal(absent.content, null);
+    assert.throws(() => patchSharedSetting(absent, "thinking", undefined), /No local setting/u);
+    const create = prepareSharedEdit(
+      absent,
+      patchSharedSetting(absent, "thinking", "high"),
+      context,
+    );
+    assert.equal(create.replacement, false);
+    assert.equal(statSync(dirname(target.path), { throwIfNoEntry: false }), undefined);
+    assert.equal(
+      commitSharedEdit(context, create).content,
+      "---\nbodyMode: append\nthinking: high\n---\n",
+    );
+    assertPosixMode(target.path, 0o600);
+    const original =
+      "\uFEFF---\r\n# Keep\r\nmodel: provider/old  # local\r\nthinking: low\r\n---\r\n\r\n  Rules  \r\n";
+    writeFileSync(target.path, original);
+    chmodSync(target.path, 0o640);
+    const snapshot = read();
+    const change = prepareSharedEdit(
+      snapshot,
+      patchSharedSetting(snapshot, "model", "provider/new"),
+      context,
+    );
+    assert.equal(change.replacement, true);
+    commitSharedEdit(context, change);
+    assertPosixMode(target.path, 0o640);
+    assert.equal(read().content, original.replace("provider/old", "provider/new"));
+    const reset = patchSharedSetting(read(), "thinking", undefined);
+    assert.equal(reset, change.content!.replace("thinking: low\r\n", ""));
+    const remove = prepareSharedEdit(read(), null, context);
+    assert.equal(remove.replacement, false);
+    commitSharedEdit(context, remove);
+    assert.equal(read().content, null);
+  });
+});
+
+test("shared proposals enforce mandatory Coordinator tools without assuming session-only routes", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-coordinator-tools-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(root, () => {
+    const context = { core: false };
+    const targets = sharedEditTargets(context);
+    const propose = (audience: string, field: string) => {
+      const target = targets.find((entry) => entry.audience === audience)!;
+      return prepareSharedEdit(
+        readSharedEditSnapshot(context, target),
+        "---\n" + field + "\n---",
+        context,
+      );
+    };
+    assert.throws(
+      () => propose("leads", "excludeTools: [delegate_*]"),
+      /required tool "delegate_agent"/u,
+    );
+    assert.throws(() => propose("leads", "tools: [-list_peers]"), /required tool "list_peers"/u);
+    assert.throws(
+      () => propose("managers", "excludeTools: [git_*]"),
+      /required tool "git_inspect"/u,
+    );
+    assert.throws(
+      () => propose("coordinators", "excludeTools: [start_*]"),
+      /required tool "start_coordinator"/u,
+    );
+    assert.equal(
+      propose("leads", "excludeTools: [message_chi*, delegate_agent]").diagnostic,
+      undefined,
+    );
+  });
+});
+
+test("shared repair checks affected composition without requiring a healthy inventory", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-repair-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(root, () => {
+    const context = { core: false };
+    const target = sharedEditTargets(context).find((entry) => entry.audience === "all")!;
+    const read = () => readSharedEditSnapshot(context, target);
+    mkdirSync(join(root, "agents"));
+    const sibling = join(root, "agents", "broken.md");
+    writeFileSync(sibling, "---\nname: [bad\n---");
+    writeFileSync(target.path, "---\nthinking: [\n---");
+    const broken = read();
+    assert.match(broken.diagnostic!, /_shared\.md/u);
+    assert.throws(() => patchSharedSetting(broken, "thinking", "high"));
+    for (const [field, problem] of [
+      ["systemPromptMode: replace", /systemPromptMode.*append/u],
+      ["agents: [+scout]", /explicit agents allowlist/u],
+      ["agents: [unknown]", /missing agent definition unknown/u],
+      ["excludeTools: [await_*]", /required tool/u],
+      ["name: hidden", /rename/u],
+    ] as const) {
+      assert.throws(() => prepareSharedEdit(broken, "---\n" + field + "\n---", context), problem);
+    }
+    const proposal = prepareSharedEdit(broken, "---\nthinking: medium\n---\nRules", context);
+    assert.equal(proposal.replacement, true);
+    assert.match(commitSharedEdit(context, proposal).diagnostic!, /broken\.md/u);
+    assert.throws(() => discoverAgentDefinitions(), /broken\.md/u);
+    assert.equal(read().frontmatter.thinking, "medium");
+    writeFileSync(target.path, "---\nsystemPromptMode: replace\n---");
+    assert.throws(
+      () => prepareSharedEdit(read(), "---\nsystemPromptMode: replace\n---\nRules", context),
+      /must be append/u,
+    );
+    writeFileSync(target.path, "---\nname: named\n---");
+    const collision = read();
+    assert.match(collision.target.readOnly!, /rename/u);
+    assert.throws(() => prepareSharedEdit(collision, null, context), /rename/u);
+    assert.throws(() => prepareSharedEdit(collision, NEW_SHARED_CONTENT, context), /rename/u);
+  });
+});
+
+test("shared commits recheck authority, original bytes and redirects before mutation", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-guards-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(join(root, "global"), () => {
+    const context = { core: false, projectRoot: root };
+    const target = sharedEditTargets(context).find(
+      (entry) => entry.scope === "project" && entry.audience === "leads",
+    )!;
+    const read = () => readSharedEditSnapshot(context, target);
+    const absent = read();
+    const proposal = prepareSharedEdit(absent, "---\n---\nRules", context);
+    assert.equal(proposal.content, NEW_SHARED_CONTENT + "Rules");
+    assert.throws(() => commitSharedEdit({ core: false }, proposal), /changed/u);
+    assert.throws(() => commitSharedEdit({ ...context, core: true }, proposal), /changed/u);
+    const core = { ...context, core: true };
+    assert.throws(
+      () => prepareSharedEdit(readSharedEditSnapshot(core, target), NEW_SHARED_CONTENT, core),
+      /Core/u,
+    );
+    mkdirSync(dirname(target.path), { recursive: true });
+    writeFileSync(target.path, NEW_SHARED_CONTENT);
+    assert.throws(() => commitSharedEdit(context, proposal), /changed/u);
+    const remove = prepareSharedEdit(read(), null, context);
+    writeFileSync(target.path, NEW_SHARED_CONTENT + "Changed");
+    assert.throws(() => commitSharedEdit(context, remove), /changed/u);
+    const update = prepareSharedEdit(read(), NEW_SHARED_CONTENT, context);
+    unlinkSync(target.path);
+    assert.throws(() => commitSharedEdit(context, update), /changed/u);
+    const redirected = prepareSharedEdit(read(), NEW_SHARED_CONTENT, context);
+    const outside = join(root, "other");
+    writeFileSync(outside, "keep");
+    symlinkSync(outside, target.path);
+    assert.throws(() => commitSharedEdit(context, redirected), /symlink/u);
+    assert.equal(readFileSync(outside, "utf8"), "keep");
+    rmSync(join(root, ".pi", "coordinators"), { recursive: true });
+    symlinkSync(root, join(root, ".pi", "coordinators"), "dir");
+    assert.throws(() => commitSharedEdit(context, redirected), /parent/u);
+    assert.equal(statSync(join(root, "leads"), { throwIfNoEntry: false }), undefined);
+  });
 });
 
 test("definition edits target existing sources and reject stale or linked files", () => {

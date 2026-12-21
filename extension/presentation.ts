@@ -79,11 +79,17 @@ export function summarizeDefinitionLayerChanges(layer: DefinitionLayerTrace): st
     "inheritProjectContext",
     "inheritSkills",
   ] as const;
-  const lines: string[] = [];
+  const lines = Object.entries(layer.skipped ?? {}).map(
+    ([field, reason]) => `Skipped ${field}: ${reason}`,
+  );
   for (const field of fields) {
     const before = layer.before?.[field];
     const after = layer.after[field];
-    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    if (JSON.stringify(before) === JSON.stringify(after)) {
+      if (after !== undefined && Object.hasOwn(layer.supplied, field) && !layer.skipped?.[field])
+        lines.push(`= ${field}: ${Array.isArray(after) ? JSON.stringify(after) : String(after)}`);
+      continue;
+    }
     if (
       field === "tools" ||
       field === "skills" ||
@@ -104,7 +110,7 @@ export function summarizeDefinitionLayerChanges(layer: DefinitionLayerTrace): st
       const beforeArray = Array.isArray(before) ? before : undefined;
       const afterArray = Array.isArray(after) ? after : [];
       if (beforeArray === undefined) {
-        if (afterArray.length) lines.push(`~ ${field}: set to ${afterArray.join(", ")}`);
+        lines.push(`~ ${field}: set to ${afterArray.join(", ") || "[]"}`);
         continue;
       }
       const removed = beforeArray.filter((entry) => !afterArray.includes(entry));

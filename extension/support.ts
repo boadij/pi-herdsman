@@ -162,6 +162,7 @@ process.env.TMPDIR = testTmpRoot;
 const testAccount = os.userInfo();
 mock.method(os, "userInfo", () => ({ ...testAccount, homedir: PI_AGENT_ROOT }));
 const {
+  Editor: tuiEditor,
   Key: tuiKey,
   fuzzyFilter: tuiFuzzyFilter,
   matchesKey: tuiMatchesKey,
@@ -213,6 +214,7 @@ mock.module("node:fs", {
       if (path === join(PI_AGENT_ROOT, "pi-herdsman", "config.json")) configReadHook?.();
       return realFs.existsSync(path);
     },
+    fchmodSync: realFs.fchmodSync,
     fstatSync: realFs.fstatSync,
     fsyncSync: (fd: number) => {
       if (failRetirementSync) {
@@ -221,6 +223,7 @@ mock.module("node:fs", {
       }
       return realFs.fsyncSync(fd);
     },
+    linkSync: realFs.linkSync,
     mkdirSync: realFs.mkdirSync,
     lstatSync: new Proxy(realFs.lstatSync, {
       apply(target, _thisArg, args) {
@@ -632,6 +635,7 @@ mock.module("@earendil-works/pi-tui", {
     },
     fuzzyFilter: tuiFuzzyFilter,
     truncateToWidth: (text: string, width: number) => text.slice(0, width),
+    Editor: tuiEditor,
     Key: tuiKey,
     matchesKey: tuiMatchesKey,
     visibleWidth: tuiVisibleWidth,

@@ -14,7 +14,10 @@ this skill does not define another schema or management API.
 1. Inspect the selected definition and its applicable configuration layers.
    - Frontmatter `name` plus category determines identity; never infer it from
      the filename. Resolve matching layers in precedence order:
-     `bundled < global < trusted project < private repository`.
+     `bundled < global < trusted project < trusted private repository`.
+     Within each scope apply root, category and applicable subcategory
+     `_shared.md` files before the named source. Shared files omit `name`
+     and create no identities.
    - Project definitions apply only when Pi trusts the project. Private
      repository definitions are shared by linked worktrees in one clone under
      `git rev-parse --path-format=absolute --git-common-dir`.
@@ -29,10 +32,12 @@ this skill does not define another schema or management API.
    - The category directory classifies the definition; it does not grant
      authority. Chief is bundled and global only. Only canonical locations
      participate in discovery.
-   - Use an existing editable project or private file when appropriate. The
-     Definitions UI defaults to the most specific existing source and does not
-     create missing project or private files. Project edits may appear in Git;
-     private files remain local to the clone.
+   - Keep individual edits on named sources. Rename a named file at the
+     reserved `_shared.md` path without changing its identity. Project edits
+     may appear in Git; private files remain local to the clone.
+   - For shared edits choose scope and audience in **Shared settings**.
+     Inspect local declarations or repair Markdown even if inventory fails.
+     Core edits only `agents/_shared.md`; report read-only repair paths.
 
 3. Consult the canonical schema for applicable fields and runtime behavior:
    - `../../docs/reference/agent-definition-schema.md`
@@ -48,6 +53,9 @@ this skill does not define another schema or management API.
    - Prefer a partial overlay and preserve unrelated frontmatter, body content,
      and user files. Keep relative body assets beside their declaring source and
      preserve their contents.
+   - Empty bodies inherit. Nonempty shared and matching named overrides
+     replace unless that layer declares `bodyMode: append`. The first named
+     body follows surviving shared text and cannot declare `bodyMode`.
    - Plain arrays replace inherited values; `+name` and `-name` modify arrays
      where supported. Modifier-only `tools` policies inherit Pi's selected
      tools; plain `tools` arrays are closed allowlists.
@@ -55,6 +63,8 @@ this skill does not define another schema or management API.
      enforce that policy itself. Tool filtering is not an extension sandbox.
 
 5. Reapply and validate through the appropriate runtime operation.
+   - Inspect affected named definitions for effective values, surviving body
+     fragments and explained skips. Invalid settings are errors, not skips.
    - Validate Agent inventory through normal discovery or `list_agents` when
      available. Resolve Coordinator profiles through the relevant operation;
      full inventory discovery remains strict.

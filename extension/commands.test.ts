@@ -17907,7 +17907,7 @@ test("Herdsman Agents row opens the definitions menu", async () => {
     const menu = menus.find(({ label }) => label === "Agents & definitions");
     assert.deepEqual(
       menu?.options.map((option) => option.replace(/\s{2,}.*/u, "")),
-      ["Agent definitions", "Coordinator profiles"],
+      ["Agent definitions", "Coordinator profiles", "Shared settings"],
     );
   } finally {
     await pi.events.get("session_shutdown")?.[0]();
@@ -18782,7 +18782,11 @@ test("Definitions exposes managed Lead settings without Agent discovery", async 
     await command.handler("", context);
     const categoryMenu = prompts.find(({ label }) => label === "Agents & Coordinators");
     const definitionMenu = prompts.find(({ label }) => label === "Coordinators");
-    assert.deepEqual(categoryMenu?.options, ["Agent definitions", "Coordinator profiles"]);
+    assert.deepEqual(categoryMenu?.options, [
+      "Agent definitions",
+      "Coordinator profiles",
+      "Shared settings",
+    ]);
     assert.deepEqual(
       definitionMenu?.options.slice(0, 5).map((option) => option.split("  ")[0]),
       [

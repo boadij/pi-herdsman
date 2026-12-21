@@ -13,6 +13,21 @@ global, trusted project, then trusted private repository (Git common
 directory). Match identity within category; unmatched names are standalone.
 Unsupported paths are not compatibility sources.
 
+Only named sources establish identities. Within each scope, apply nameless
+`_shared.md` settings from the scope root, category and applicable Coordinator
+subcategory, then the matching named source. Scope outranks specificity so
+local policy can specialize even a global named definition. Use one resolver
+for both backends and inspection. Explain unsupported shared fields per
+recipient; invalid settings and policy violations remain errors. The first
+named body follows surviving shared instructions. For shared sources and
+later named overrides, empty bodies inherit and nonempty bodies replace
+unless that source explicitly selects append.
+
+Keep shared provenance separate from named edit paths. Retain contributing
+scopes for directory authorization even when later sources replace their
+values. Allow source repair independently of inventory discovery, without
+widening write authority: Core can edit only Agent-specific shared files.
+
 Ordinary Flexible and Orchestrate Lead profiles are independent strategies,
 not roles. Flexible preserves ordinary Pi execution by default; Orchestrate
 defaults to coordination-only ordinary tools. A project assignment selects a

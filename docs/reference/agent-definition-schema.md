@@ -9,8 +9,19 @@ Coordinator profiles.
 
 ## File format
 
-A definition requires frontmatter beginning on the first line and a closing
-frontmatter delimiter:
+A source requires frontmatter beginning on the first line and a closing
+frontmatter delimiter. For example, put this in `<agentDir>/agents/_shared.md`
+to add instructions to all Agents:
+
+```markdown
+---
+bodyMode: append
+---
+
+Cite sources.
+```
+
+A named definition also declares its identity:
 
 ```markdown
 ---
@@ -124,7 +135,7 @@ coordinators/
 ```
 
 The directory determines the category; there is no YAML `role` field.
-Identity is the category and frontmatter `name`. Only matching identities
+Identity is the category and frontmatter `name`. Only matching named sources
 layer together. The same custom name can be used in different categories;
 reserved names remain specific to their categories.
 
@@ -134,10 +145,8 @@ Global definitions by default:
 ~/.pi/agent/agents/
 ```
 
-A matching definition overlays the lower-precedence definition in the order
-`bundled < global < trusted project < private repository`.
-
-An unmatched project or global definition is standalone. Project definitions
+Apply scopes in order: `bundled < global < trusted project < trusted private repository`.
+The first named source for each identity is standalone. Project definitions
 are loaded from `<cwd>/.pi/agents/` when Pi considers the project trusted.
 Private Agent definitions are loaded from
 `<git-common-dir>/pi-herdsman/agents/` only when a trusted project root is
@@ -152,6 +161,62 @@ trusted project may replace `enabled`, `tools`, `agents`, and the opaque
 `permission` mapping; private definitions can specialize the project layer.
 Herdsman-owned authority and required coordination tools
 remain protected by runtime policy.
+
+### Shared settings
+
+Within each scope, start at the parent of the Agent and Coordinator directories
+in the table above. Apply these files in order, then the named source:
+
+| Relative path                      | Applies to               |
+| ---------------------------------- | ------------------------ |
+| `_shared.md`                       | All eligible definitions |
+| `agents/_shared.md`                | Agents                   |
+| `coordinators/_shared.md`          | Coordinators             |
+| `coordinators/leads/_shared.md`    | Leads                    |
+| `coordinators/managers/_shared.md` | Managers                 |
+
+There is no parent search. Chief reads only bundled and global root and
+Coordinator settings. Project and private shared settings never target Chief.
+Untrusted project and private sources are not read.
+
+Shared files omit `name`. They contribute to existing and future identities
+without creating any. The filename `_shared.md` is reserved, including for
+case-insensitive filename collisions. Rename a named file at that path,
+keeping its frontmatter name. Move misplaced shared files to a listed path.
+
+Scope wins over specificity. A project's root `thinking: medium` overrides a
+global named Manager's `thinking: high`. A project named Manager can override
+it again. Omitted settings inherit; supplied scalars replace. The same array
+rules apply to shared and named sources.
+
+Validate shared fields and values before applying the table under
+[Coordinator definitions](#coordinator-definitions). For example, shared
+`thinking` skips the ordinary reserved Lead modes and Chief. A Manager cannot
+accept `systemPromptMode: replace`: the field applies but that value is illegal.
+Unknown fields, invalid combinations and mandatory-tool violations are errors,
+not skips. Named sources must use only fields supported by their recipient.
+
+Inspect a named definition for effective values, source paths and audiences,
+skipped fields and reasons, and surviving body fragments. Project and private
+shared contributions count for the same working-directory restrictions as
+named sources, even when later settings replace them.
+
+In **Shared settings**, choose a scope and audience to see local declarations,
+not a merged definition. Quick settings change individual declarations;
+unsetting one removes it. Full Markdown repair and separately confirmed removal
+are available even when invalid files block inventory. Core can edit only
+`agents/_shared.md`; inspect read-only paths for manual repair. New shared
+files created in the menu include `bodyMode: append` even for quick settings.
+Editing an existing file does not add it automatically. Confirm a nonempty
+replacement before saving. Saving does not reconfigure running sessions.
+
+### Concurrent edits
+
+Herdsman checks named and shared files against a snapshot without locking them.
+If it detects a change, reopen the file before editing again. Another writer
+can still change the file between the final check and replacement or deletion.
+
+### Discovery and validation
 
 All effective Agent definitions are sorted and validated together, including
 every `agents` reference. Only the canonical directories above participate in
@@ -201,13 +266,12 @@ Ordinary reserved Lead profiles and the Chief profile configure runtime
 behavior, not Pi launch settings. Chief-launched Managers may select a named Manager
 definition; its launch settings apply when the exact Pi session starts, while
 its body is applied by the runtime profile. Runtime-only Manager behavior
-includes `name`, `description`, `body`, `bodyMode` on matching overlays,
+includes `name`, `description`, `body`, `bodyMode` on overlays,
 `tools`, `excludeTools`, and `agents` as the direct-delegation allowlist.
 Manager launch settings include `model`, `thinking`, tools and capability
 policy, skills, extensions, and context inheritance. The launch prompt must
 remain append-only. `enabled` and `permission` are not supported. Chief profiles remain runtime-only and reject
-launch settings. `bodyMode` is valid only on a matching overlay as described
-below.
+launch settings. See [body composition](#body-composition) for `bodyMode`.
 
 An omitted `tools` field inherits the value from lower-precedence definition
 layers. The bundled Flexible Lead selects `tools: [+codemode]`,
@@ -224,8 +288,8 @@ that selection. `excludeTools` is applied after the ordinary allowlist.
 Herdsman's coordination tools cannot be activated through this policy;
 role-required coordination tools are restored after filtering and cannot be
 excluded. Unregistered configured tools remain unavailable rather than widening
-the selected policy. Manager overlays can be trusted-project or
-global; Chief accepts global overlays only because Chief is workspace-neutral.
+the selected policy. Manager overlays can be global, trusted project or
+private repository; Chief accepts global overlays only because Chief is workspace-neutral.
 A project-local `chief` definition is rejected with guidance to configure it
 globally instead. Manager and Chief profiles resolve when activated or restored,
 and `/manager-refresh` or `/chief-refresh` refreshes the active profile after
@@ -322,13 +386,13 @@ Coordinator profiles do not support `enabled`.
 
 | Field                    | Accepted value                                                        | Omitted/default behavior                                          | Runtime/composition behavior                                                                                                                                                                            |
 | ------------------------ | --------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                   | non-empty string                                                      | required                                                          | Effective definition identity.                                                                                                                                                                          |
+| `name`                   | non-empty string                                                      | required for named sources                                        | Required for named sources; forbidden in shared files.                                                                                                                                                  |
 | `enabled`                | boolean                                                               | `true`                                                            | `false` makes `delegate_agent` and `resume_agent` unavailable; it does not mutate an active agent.                                                                                                      |
 | `description`            | string                                                                | absent                                                            | Display/selection description.                                                                                                                                                                          |
 | `model`                  | non-empty string                                                      | immediate controller for `delegate_agent` and `resume_agent`      | Explicit value is passed as Pi model selection.                                                                                                                                                         |
 | `thinking`               | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `false` | immediate controller for `delegate_agent` and `resume_agent`      | Explicit value wins; `false` launches as `off`.                                                                                                                                                         |
 | `systemPromptMode`       | `append` or `replace`                                                 | `append`                                                          | Controls whether the effective body is appended to or replaces Pi's base system prompt. `replace` is an explicit escape hatch for ordinary custom definitions; assigned Lead launch profiles reject it. |
-| `bodyMode`               | `append` or `replace`                                                 | `replace` for non-empty matching overlay body                     | Valid only when overlaying an existing lower-precedence definition; consumed during body composition.                                                                                                   |
+| `bodyMode`               | `append` or `replace`                                                 | `replace` for non-empty overlay body                              | Shared sources and matching named overrides only; consumed at that layer.                                                                                                                               |
 | `noTools`                | boolean                                                               | Pi normal tool policy                                             | `true` emits `--no-tools`; managed `await_owner` and `notify_owner` remain infrastructure.                                                                                                              |
 | `noBuiltinTools`         | boolean                                                               | Pi normal built-in tool policy                                    | `true` emits `--no-builtin-tools`.                                                                                                                                                                      |
 | `tools`                  | array of non-empty strings                                            | no explicit allowlist                                             | Passed to Pi as a source-agnostic tool-name allowlist; matching overlay replaces whole array.                                                                                                           |
@@ -402,9 +466,6 @@ other launch inputs are not filtered by these flags. Context inheritance is not
 a security boundary: available filesystem tools and explicitly supplied
 instructions remain independent. Runtime-only Lead, Manager, and Chief
 profiles are not launch definitions and do not gain these inheritance fields.
-
-Arrays supplied by an override replace the complete inherited array, including
-an explicit `[]`.
 
 Managed-Agent child references must be enabled: a delegating Agent that
 references a disabled child is omitted from runtime definition discovery and
@@ -508,7 +569,13 @@ include the configuration-only `agent` name.
 
 The body is text after the closing `---`, trimmed at its outer boundaries.
 
-For matching project and global overlays:
+The first named source cannot declare `bodyMode`. Its body follows any
+surviving shared text, separated by a blank line. For example, with the global
+Agent example above, a new project Auditor with “Check permissions” gets both
+“Cite sources” and “Check permissions”. The same project body for an existing
+Scout replaces earlier instructions unless it explicitly selects append.
+
+For every shared source and every subsequent named source, independently:
 
 ```text
 empty overlay body
@@ -521,7 +588,7 @@ non-empty overlay body, bodyMode append
     → lower-layer body + "\n\n" + overlay body
 ```
 
-Standalone definitions cannot declare `bodyMode`.
+`bodyMode` never carries forward or changes `systemPromptMode`.
 
 ## Body file references
 
@@ -539,8 +606,8 @@ On Windows, native backslash forms are also accepted, including `@.\relative`,
 paths. References use the host platform's native path classification and
 resolution rules.
 
-Before bundled/global body composition, relative references are resolved from
-the definition file that declared them.
+Relative references resolve from the shared or named file that declared them.
+Only surviving fragments are expanded.
 
 When a new agent generation is constructed:
 
@@ -646,7 +713,7 @@ enabled: false
 ```
 
 The `/herdsman-definitions` menu exposes the same enable and disable operations.
-Removing the `enabled` line inherits the bundled value; when no source declares
+Removing the `enabled` line inherits the preceding value; when no source declares
 the field, the effective value is `true`.
 
 ## See also
