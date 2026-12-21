@@ -2,8 +2,10 @@ import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, realpathSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
-import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { canonicalCwd, sameCwd, sameDirectory } from "./directory-identity.ts";
+import { gitRepositoryScope } from "./git.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 import { requireCurrentLaunchArtifact, type RuntimeBuild } from "./compatibility.ts";
 import { fail, OperationError } from "./errors.ts";
@@ -571,32 +573,6 @@ export type WorktreeGroupScope = Readonly<{
   workspaceIds: readonly string[];
 }>;
 
-export function sameDirectory(left: string, right: string): boolean {
-  try {
-    const leftPath = realpathSync.native(left);
-    const rightPath = realpathSync.native(right);
-    const leftStat = statSync(leftPath, { bigint: true });
-    const rightStat = statSync(rightPath, { bigint: true });
-    if (!leftStat.isDirectory() || !rightStat.isDirectory()) return false;
-    if (leftStat.dev !== 0n && rightStat.dev !== 0n && leftStat.ino !== 0n && rightStat.ino !== 0n)
-      return leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino;
-    return leftPath === rightPath;
-  } catch {
-    return false;
-  }
-}
-
-/** Compare persisted checkout paths even after the directory has been removed. */
-export function sameAssignmentCheckoutPath(left: string, right: string): boolean {
-  const a = resolve(left);
-  const b = resolve(right);
-  return (
-    a === b ||
-    (process.platform === "win32" && toNamespacedPath(a) === toNamespacedPath(b)) ||
-    sameDirectory(a, b)
-  );
-}
-
 /** Resolve an assignment only from its persisted physical checkout provenance. */
 export function resolveAssignmentCheckout<T extends HerdrRecord>(
   assignment: { checkoutPath?: string },
@@ -625,61 +601,6 @@ export function resolveAssignmentCheckout<T extends HerdrRecord>(
       reason: "assigned checkout placement is not uniquely verified",
     };
   return { status: "matched", worktree: matches[0]!, path };
-}
-
-async function gitPath(
-  pi: Pick<ExtensionAPI, "exec">,
-  cwd: string,
-  argument: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", argument], {
-    cwd,
-    signal,
-    timeout: 10_000,
-  });
-  const path = String(result.stdout ?? "").trim();
-  if (
-    result.code !== 0 ||
-    result.killed ||
-    result.truncated ||
-    result.stderr?.trim() ||
-    !isAbsolute(path)
-  )
-    throw new Error("Git local repository identity is unavailable");
-  return realpathSync.native(path);
-}
-
-export function gitCommonDirectory(
-  pi: Pick<ExtensionAPI, "exec">,
-  cwd: string,
-  signal?: AbortSignal,
-) {
-  return gitPath(pi, cwd, "--git-common-dir", signal);
-}
-
-export async function gitRepositoryScope(
-  pi: Pick<ExtensionAPI, "exec">,
-  cwd: string,
-  signal?: AbortSignal,
-) {
-  const [checkoutPath, gitDir, commonDir] = await Promise.all([
-    gitPath(pi, cwd, "--show-toplevel", signal),
-    gitPath(pi, cwd, "--git-dir", signal),
-    gitCommonDirectory(pi, cwd, signal),
-  ]);
-  const isPrimary = sameDirectory(gitDir, commonDir);
-  return { checkoutPath, canonicalRepoKey: commonDir, isPrimary };
-}
-
-export async function gitManagerRepositoryScope(
-  pi: Pick<ExtensionAPI, "exec">,
-  cwd: string,
-  signal?: AbortSignal,
-) {
-  const scope = await gitRepositoryScope(pi, cwd, signal);
-  if (!scope.isPrimary) throw new Error("Manager activation requires the primary checkout");
-  return { ...scope, repoKey: scope.canonicalRepoKey, repoName: basename(scope.checkoutPath) };
 }
 
 export async function localRepositoryScope(
@@ -839,18 +760,6 @@ export function herdrAgentAlias(workspaceId: string, label: string, runId: strin
   return alias(workspaceId, label, runId);
 }
 
-export function canonicalCwd(value: string): string {
-  const resolved = resolve(value);
-  try {
-    return realpathSync.native(resolved);
-  } catch {
-    return resolved;
-  }
-}
-export function sameCwd(observed: unknown, expected: string): boolean {
-  if (typeof observed !== "string") return false;
-  return canonicalCwd(observed) === canonicalCwd(expected);
-}
 type PaneIdentity = Pick<StartedHerdrAgent, "paneId" | "workspaceId" | "tabId" | "terminalId">;
 
 function matchesAttemptTerminal(pane: any, attempt: PaneIdentity): boolean {

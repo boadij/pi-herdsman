@@ -1,14 +1,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { sameDirectory } from "./directory-identity.ts";
+import { gitRepositoryScope } from "./git.ts";
 import {
   ensurePrimaryWorkspace,
   findPrimaryWorkspace,
-  gitRepositoryScope,
   herdrSessionSnapshot,
   lockLifecycleForWorkspace,
   runHerdr,
-  sameDirectory,
   type HerdrRecord,
   type HerdrSessionSnapshot,
 } from "./herdr.ts";

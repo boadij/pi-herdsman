@@ -46,7 +46,7 @@ import {
   registerExtensionForTest,
   setLeadEnvironment,
 } from "./support.ts";
-import { sameDirectory } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
 import { OperationError } from "./errors.ts";
 
 const { COORDINATOR_LAUNCH_FLAG } = await import("./coordinator-startup.ts");

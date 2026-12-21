@@ -7013,7 +7013,7 @@ for (const fresh of [false, true])
       serverId: binding.server.id,
     };
     const runtime = supervisionRuntime(identity);
-    const { gitManagerRepositoryScope } = await import("./herdr.ts");
+    const { gitManagerRepositoryScope } = await import("./git.ts");
     let inventoryReads = 0;
     let unavailableInventoryRead = 1;
     let loseAuthorityOnInventoryRead = 0;

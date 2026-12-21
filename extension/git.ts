@@ -1,7 +1,64 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { devNull } from "node:os";
+import { sameDirectory } from "./directory-identity.ts";
+
+async function gitPath(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  argument: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", argument], {
+    cwd,
+    signal,
+    timeout: 10_000,
+  });
+  const path = String(result.stdout ?? "").trim();
+  if (
+    result.code !== 0 ||
+    result.killed ||
+    result.truncated ||
+    result.stderr?.trim() ||
+    !isAbsolute(path)
+  )
+    throw new Error("Git local repository identity is unavailable");
+  return realpathSync.native(path);
+}
+
+export function gitCommonDirectory(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  return gitPath(pi, cwd, "--git-common-dir", signal);
+}
+
+export async function gitRepositoryScope(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  const [checkoutPath, gitDir, commonDir] = await Promise.all([
+    gitPath(pi, cwd, "--show-toplevel", signal),
+    gitPath(pi, cwd, "--git-dir", signal),
+    gitCommonDirectory(pi, cwd, signal),
+  ]);
+  const isPrimary = sameDirectory(gitDir, commonDir);
+  return { checkoutPath, canonicalRepoKey: commonDir, isPrimary };
+}
+
+export async function gitManagerRepositoryScope(
+  pi: Pick<ExtensionAPI, "exec">,
+  cwd: string,
+  signal?: AbortSignal,
+) {
+  const scope = await gitRepositoryScope(pi, cwd, signal);
+  if (!scope.isPrimary) throw new Error("Manager activation requires the primary checkout");
+  return { ...scope, repoKey: scope.canonicalRepoKey, repoName: basename(scope.checkoutPath) };
+}
 
 export const gitInventoryLimit = 100;
 export const gitDiscoveryTimeoutMs = 5_000;

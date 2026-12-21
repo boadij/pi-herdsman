@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, parse } from "node:path";
-import { gitRepositoryScope, sameDirectory } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
+import { gitRepositoryScope } from "./git.ts";
 import {
   absolutePath,
   hasControls,

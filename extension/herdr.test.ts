@@ -17,6 +17,8 @@ import nodeTest, { type TestContext, type TestOptions } from "node:test";
 import { dirname, join, toNamespacedPath } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { sameCwd, sameDirectory } from "./directory-identity.ts";
+import { gitManagerRepositoryScope } from "./git.ts";
 import {
   HerdrStartFailure,
   herdrAgentAlias,
@@ -27,7 +29,6 @@ import {
   worktreeGroupScope,
   worktreeGroupScopeFromTopology,
   localRepositoryScope,
-  gitManagerRepositoryScope,
   watchHerdrLifecycle,
   leadMetadataArgs,
   reportLeadMetadata,
@@ -36,8 +37,6 @@ import {
   sameShellProcessOwner,
   sameRunningProcessOwner,
   terminalOccupierSurvived,
-  sameCwd,
-  sameDirectory,
   stopHerdrAgentPreservingPane,
   closeHerdrPane,
   closeRetainedHerdrPane,

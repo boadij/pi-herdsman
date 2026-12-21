@@ -38,6 +38,8 @@ import {
   reconcileCoordinatorStartup,
   coordinatorLaunchArgs,
 } from "./coordinator-startup.ts";
+import { sameDirectory } from "./directory-identity.ts";
+import { gitRepositoryScope } from "./git.ts";
 import {
   HerdrManagerPreparationFailure,
   HerdrStartFailure,
@@ -51,10 +53,8 @@ import {
   herdrSessionId,
   worktreeGroupScope,
   primaryWorkspaceRepository,
-  gitRepositoryScope,
   requireHerdrPiIntegration,
   runHerdr,
-  sameDirectory,
   sameObservedSessionPath,
   startHerdrManagerInPane,
   type HerdrManagerPaneSelection,

@@ -10,7 +10,7 @@ import {
   provisionGitWorktree,
   readGitWorktreeInventory,
 } from "./git-worktree.ts";
-import { sameDirectory } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
 
 test("Git worktree porcelain inventory rejects incomplete or ambiguous records", () => {
   const hash = "a".repeat(40);

@@ -62,7 +62,7 @@ Paths are relative to `extension/` unless stated otherwise.
 | Project discovery and work       | `project-discovery.ts`, `workspace-lifecycle.ts`, `lead/project.ts`, `lead/shutdown.ts`                                                 |
 | Authority and assignment state   | `supervision.ts`, `lock.ts`                                                                                                             |
 | Definitions and config           | `agent-definitions.ts`, `definition-identity.ts`, `config.ts`, `agents/`, `coordinators/`                                               |
-| Herdr and Git                    | `herdr.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts`                                        |
+| Herdr and Git                    | `herdr.ts`, `directory-identity.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts`               |
 | Durable handoff and evidence     | `mailbox.ts`, `storage.ts`, `core.ts`                                                                                                   |
 | Communication                    | `lead/coordination.ts`, `peer-transport.ts`, `peer-correspondence.ts`, `../bin/peer-bridge.ts`                                          |
 | Presentation and commands        | `presentation.ts`, `lead/commands.ts`, `lead/shared-markdown.ts`                                                                        |

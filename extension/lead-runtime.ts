@@ -116,13 +116,12 @@ import {
   type DeliveryBudget,
   type DeliveryPhase,
 } from "./recipient-fan-in.ts";
+import { sameDirectory, sameAssignmentCheckoutPath } from "./directory-identity.ts";
+import { gitRepositoryScope } from "./git.ts";
 import {
   localRepositoryScope,
-  gitRepositoryScope,
-  sameDirectory,
   sameObservedSessionPath,
   readAssignmentSessionCheckout,
-  sameAssignmentCheckoutPath,
   resolveAssignmentCheckout,
   verifiedHerdrAgent,
   matchesCoordinatorObservation,

@@ -1,7 +1,7 @@
 import { parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { sameDirectory } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
 import { readCoordinatorDefinitionBinding, sessionLeadRoleState } from "./supervision.ts";
 
 export function readSavedManagerSession(

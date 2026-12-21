@@ -4,8 +4,9 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { lstat, opendir } from "node:fs/promises";
 import { devNull } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { gitRepositoryScope, sameDirectory } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
 import {
+  gitRepositoryScope,
   boundedInventory,
   gitNulRecords,
   gitOid,

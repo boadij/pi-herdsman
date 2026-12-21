@@ -2,7 +2,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { canonicalCwd, sameDirectory } from "./herdr.ts";
+import { canonicalCwd, sameDirectory } from "./directory-identity.ts";
 
 function syncPath(path: string, flags: "r" | "r+"): void {
   const fd = openSync(path, flags);
