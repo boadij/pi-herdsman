@@ -73,7 +73,7 @@ async function processGeneration(pid) {
     const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
     return fields[0] !== "Z" && fields[19]; // stat fields 3 (state) and 22 (starttime)
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
     return false;
   }
 }
