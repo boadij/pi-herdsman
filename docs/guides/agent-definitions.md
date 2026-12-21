@@ -5,6 +5,25 @@
 An Agent definition is a Markdown file that describes a specialist's
 responsibility and capabilities, not a mandatory workflow.
 
+## Share instructions across Agents
+
+To add a reporting rule for current and future Agents, save this as
+`~/.pi/agent/agents/_shared.md` with Pi's default agent directory:
+
+```markdown
+---
+bodyMode: append
+---
+
+Cite the file and line for each finding.
+```
+
+This file has no `name` and creates no Agent. A new Agent's first named body
+follows any surviving shared instructions. Don't set `bodyMode` on that first
+named definition. In shared files and later named overrides, a nonempty body
+**replaces** earlier instructions unless that file explicitly selects append.
+An empty body keeps them.
+
 ## Create a standalone definition
 
 Save this as `~/.pi/agent/agents/docs-reviewer.md` when using Pi's default
@@ -97,18 +116,38 @@ Choose the scope that matches the change:
 | Trusted project                           | `.pi/agents/`                          |
 | Trusted clone, shared by linked worktrees | `<git-common-dir>/pi-herdsman/agents/` |
 
-Matching definitions overlay bundled defaults by precedence
-`bundled < global < trusted project < private repository`.
+Apply scopes in order: `bundled < global < trusted project < trusted private repository`.
+Within each scope, apply `_shared.md` at the scope root, then
+`agents/_shared.md`, then the matching named Agent. A trusted project shared
+setting can therefore override a global named setting. Project and private
+shared sources count toward the same working-directory restrictions as named
+sources.
 Use a partial overlay for a bundled Agent; don't edit bundled files.
 [Sources and precedence](../reference/agent-definition-schema.md#sources-and-precedence)
 owns the exact directory, trust and layering rules, including how to find the
 Git common directory. For Coordinator profiles, see
 [Customizing Coordinators](customizing-coordinators.md).
 
+## Edit or repair shared settings
+
+In `/herdsman-definitions`, open **Shared settings** and choose a scope and
+audience. Choose Agents to avoid changing Coordinators. Quick settings show
+only that file's declarations. Unset a field to remove just that declaration.
+The menu includes `bodyMode: append` in new shared files, even for quick
+settings. It does not add it to existing files. Review the affected audience
+before confirming a nonempty replacement.
+
+If discovery fails, open **Shared settings** directly to repair the Markdown
+or separately confirm removal. In Core, only Agent-only shared files are
+editable; use the displayed path for manual repairs elsewhere. If a named
+file uses the reserved filename `_shared.md`, rename the file, not its
+frontmatter identity. Saving does not reconfigure a running Agent.
+
 ## Inspect effective definitions
 
 Open `/herdsman-definitions` and select **Agent definitions**. The UI shows
-configuration and contributing sources, including disabled definitions. The
+effective values and contributing sources, including disabled definitions.
+Check which fields were skipped, why, and which body fragments survived. The
 model-facing `list_agents` instead exposes the current eligible capability
 roster and live Agents, not complete configuration or source paths.
 

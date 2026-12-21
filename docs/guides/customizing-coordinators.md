@@ -21,6 +21,33 @@ override uses `<agentDir>/coordinators/`; a trusted project uses
 `.pi/coordinators/`. See [canonical locations](../reference/agent-definition-schema.md#sources-and-precedence)
 for all layers and applicability.
 
+## Share settings across profiles
+
+To add instructions for Leads and Managers in a trusted project, create
+`.pi/coordinators/_shared.md`:
+
+```markdown
+---
+thinking: medium
+bodyMode: append
+---
+
+Include the checks performed in each handoff.
+```
+
+The instructions apply to ordinary Leads too, but their reserved profiles
+skip `thinking`. For a Manager launch, this project value overrides even a
+global named profile's `thinking: high`. Narrow the rule to Managers with
+`.pi/coordinators/managers/_shared.md` or override it for one Manager in a
+project named profile.
+
+Within each scope, apply root, Coordinator, then Lead or Manager shared files
+before the named profile. Chief reads only bundled and global root and
+Coordinator settings. Shared files never create profiles. A first named body
+follows surviving shared text; omit `bodyMode` there. Nonempty shared and
+subsequent named bodies replace by default; append applies only in the file
+that declares it. Empty bodies inherit.
+
 ## Lead execution profiles
 
 For example, to restrict ordinary Orchestrate Lead delegation, create
@@ -137,7 +164,9 @@ for precise scope and defaults.
 Use `/herdsman-definitions` and choose **Coordinator profiles** to inspect
 effective definitions. Launch definitions expose applicable launch settings;
 runtime profiles expose Details. Validate the specific profile through the
-appropriate operation. Full inventory discovery remains strict.
+appropriate operation. Full inventory discovery remains strict. If a shared
+file blocks discovery, use [Shared settings](agent-definitions.md#edit-or-repair-shared-settings)
+to locate and repair the source. Core cannot edit Coordinator or root files.
 
 The [definition schema](../reference/agent-definition-schema.md) owns exact
 field applicability, resolution, tool policy and composition rules.

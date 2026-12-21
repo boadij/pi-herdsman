@@ -64,7 +64,7 @@ Paths are relative to `extension/` unless stated otherwise.
 | Herdr and Git                    | `herdr.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts`                                        |
 | Durable handoff and evidence     | `mailbox.ts`, `storage.ts`, `core.ts`                                                                                                   |
 | Communication                    | `lead/coordination.ts`, `peer-transport.ts`, `peer-correspondence.ts`, `../bin/peer-bridge.ts`                                          |
-| Presentation and commands        | `presentation.ts`, `lead/commands.ts`                                                                                                   |
+| Presentation and commands        | `presentation.ts`, `lead/commands.ts`, `lead/shared-markdown.ts`                                                                        |
 | Runtime compatibility            | `compatibility.ts`, `upgrade-notice.ts`, `errors.ts`                                                                                    |
 | Tests                            | `*.test.ts`, `lead/*.test.ts`, `support.ts`, `../bin/*.test.ts`, `../scripts/*.test.mjs`                                                |
 

@@ -109,6 +109,19 @@ test("definition layer summaries show only safe, authoritative field changes", (
   assert.deepEqual(
     summarizeDefinitionLayerChanges({
       ...layer,
+      audience: "all",
+      supplied: { thinking: "high", agents: [], permission: { token: "secret" } },
+      before: { thinking: "high" },
+      after: { thinking: "high", agents: [] },
+      skipped: { permission: "Agent-only setting" },
+      body: "",
+      bodyAction: "inherit",
+    }),
+    ["Skipped permission: Agent-only setting", "= thinking: high", "~ agents: set to []"],
+  );
+  assert.deepEqual(
+    summarizeDefinitionLayerChanges({
+      ...layer,
       supplied: { tools: ["+codemode", "-bash"] },
       before: { tools: ["read"] },
       after: { tools: ["read", "codemode"] },
