@@ -42,6 +42,10 @@ type ProcessRecord = {
   candidateExtensionArgMatch?: boolean;
   integrationExtensionArgMatch?: boolean;
   cmdlinePresent?: boolean;
+  cmdlineNonempty?: boolean;
+  supportedInvocation?: boolean;
+  candidateExtensionCmdlineMatch?: boolean;
+  integrationExtensionCmdlineMatch?: boolean;
 };
 type SanitizedProcessRecord = {
   paneId: string | null;
@@ -830,6 +834,14 @@ export function initialPromptForScenario(
 ): string | undefined;
 export function runScenario(ctx: unknown, scenario: string): Promise<void>;
 export function listedPanes(value: unknown): { paneId: string }[];
+export function candidateStartObserver(
+  ctx: OpenRecord,
+): (records?: readonly ProcessRecord[], matches?: readonly { pid: number }[]) => { pids: number[] };
+export function crashOperation<T>(
+  ctx: OpenRecord,
+  stage: string,
+  operation: (stage: string) => Awaitable<T>,
+): Promise<T>;
 export function inspectPaneProcesses(
   panes: readonly (string | { paneId: string })[],
   rootPaneId: string | null,
@@ -989,6 +1001,7 @@ export function sanitizedFailureEvidence(
     gateRootObservation: OpenRecord | null;
     correlation: OpenRecord | null;
   } | null;
+  tuiDiagnostics?: { candidate?: OpenRecord; restartFailure?: OpenRecord };
   candidateStartObservation?: {
     processRecords: SanitizedProcessRecord[] | null;
   } | null;
