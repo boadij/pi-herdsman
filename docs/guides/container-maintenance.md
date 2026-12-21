@@ -182,27 +182,33 @@ Herdr runtime.
 
 ## Local development package details
 
-Remove any other conflicting Herdsman package declarations: the SSH peer
-launcher requires one selected user-global npm or local package and rejects
-distinct selections. It does not resolve project-local, temporary, or Git
-package selections. A missing local directory cannot always be identified as
-a Herdsman selection at container startup; the peer launcher will not execute
-a missing or invalid package. If both local and npm Herdsman sources are selected,
-the container keeps SSH available for recovery without changing Pi settings.
-Pi and the peer launcher may remain unusable until you remove the conflicting
-selection. Other installation validation failures still block container startup.
+Pi's user-global settings are the only selection record. Keep one distinct
+Herdsman source: npm or a local checkout. Project-local, temporary and Git
+selections do not configure the SSH peer launcher. `pi install .` selects the
+checkout in place. The launcher resolves the bridge on every invocation;
+reload or restart existing Pi sessions after a rebuild or switch. Exact
+runtime-build compatibility checks still apply.
 
-`pi install .` selects the checkout in place rather than copying it into Pi's
-npm package directory. The image-owned `pi-herdsman-peer` command resolves the
-bridge from the selected user-global Herdsman package on every invocation. In a
-local checkout, `npm run build -- --portable` refreshes both the extension and the bridge — portable real files, because the launcher and entrypoint deliberately reject symlink layouts
-without replacing the image. Run `/reload` in each existing Pi session (or
-restart it) before resuming coordination. Exact runtime-build compatibility
-checks still apply. The local package author is responsible for the checkout
-and its installed dependencies.
+For portable builds, both `dist/index.js` and `dist/peer-bridge.js` must be
+regular files. For native builds, both must link directly to their matching
+files in the same `.core-build/normal-<suffix>` directory using the relative
+links created by the build. Keep the checkout, build directories and target
+files owned by the container user or root and not writable by group or others.
+These checks validate layout, not the trustworthiness of the code.
 
-When the launcher itself changes, recreate the container with an updated image,
-preserving the deployment's existing Compose files and persistent volumes.
+### Recover a local selection over SSH
+
+If Herdsman sources conflict or a selected checkout fails validation, startup
+logs the problem and leaves SSH available without changing the selection or
+substituting npm. If no Herdsman source is identifiable, even an unrelated
+local package with a missing or unreadable manifest can defer automatic npm
+installation. The peer launcher refuses to run without one valid selection.
+
+Check the container logs, then connect over SSH and inspect the package
+entries in `~/.pi/agent/settings.json`. Restore a missing mount or manifest,
+finish or repeat an incomplete build, or remove conflicting selections before
+starting Pi. Restart the container to retry startup integration. These recovery
+rules do not bypass SSH, profile or npm installation safety checks.
 
 See [switching to a local checkout](container-deployment.md#use-a-local-development-package)
 for the commands to install and switch back.

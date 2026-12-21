@@ -1,13 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
+import resolver from "./herdsman-package.cjs";
+
 function fixture(fn) {
-  const home = mkdtempSync(join(tmpdir(), "peer-launcher-"));
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "peer-launcher-"));
   const agent = join(home, ".pi/agent");
   mkdirSync(agent, { recursive: true });
   const settings = (packages) =>
@@ -113,6 +124,8 @@ test("launcher resolves selected local packages and rejects ambiguous selections
     for (const packages of [
       ["npm:pi-herdsman", local],
       [local, second],
+      [local, "/opt/pi-herdsman"],
+      ["npm:pi-herdsman", "/opt/pi-herdsman"],
     ]) {
       settings(packages);
       const result = run();
@@ -135,6 +148,124 @@ test("launcher resolves selected local packages and rejects ambiguous selections
     assert.match(run().stderr, /no supported Herdsman/);
     writeFileSync(join(agent, "settings.json"), "{");
     assert.equal(run().status, 1);
+  });
+});
+
+test("unresolved local packages defer selection unless a supported source is explicit", () => {
+  fixture(({ home, agent, settings, packageAt, run }) => {
+    const local = join(home, "checkout");
+    const other = join(home, "pi-herdsman");
+    packageAt(other, "other", "other");
+    packageAt(join(agent, "npm/node_modules/pi-herdsman"), "npm");
+    assert.equal(resolver.inspect(agent, [other]).kind, "none");
+    mkdirSync(local);
+    for (const manifest of [undefined, "{"]) {
+      if (manifest) writeFileSync(join(local, "package.json"), manifest);
+      assert.equal(resolver.inspect(agent, [other, local]).kind, "uncertain");
+      settings([other, local]);
+      const failed = run();
+      assert.equal(failed.status, 1);
+      assert.equal(failed.stdout, "");
+      settings([local, "npm:pi-herdsman"]);
+      assert.equal(run().stdout, 'npm["one","two words"]');
+    }
+  });
+});
+
+function publish(root) {
+  const cache = join(root, ".core-build");
+  chmodSync(root, 0o700);
+  chmodSync(join(root, "package.json"), 0o600);
+  mkdirSync(cache, { recursive: true, mode: 0o700 });
+  const generation = mkdtempSync(join(cache, "normal-"));
+  const dist = join(root, "dist");
+  chmodSync(dist, 0o700);
+  for (const name of ["index.js", "peer-bridge.js"]) {
+    const link = join(dist, name);
+    rmSync(link, { force: true });
+    const target = join(generation, name);
+    writeFileSync(target, "process.stdout.write(process.argv[1])", { mode: 0o600 });
+    symlinkSync(relative(dist, target), link);
+  }
+  return generation;
+}
+
+test("launcher executes the concrete bridge from the current native generation after each build", () => {
+  fixture(({ home, agent, settings, packageAt, run }) => {
+    const root = join(home, "checkout");
+    packageAt(root);
+    settings(["~/checkout"]);
+    for (let build = 0; build < 2; build++) {
+      const generation = publish(root);
+      const selected = resolver.inspect(agent, [root]);
+      assert.equal(selected.kind, "local");
+      assert.equal(selected.index, join(generation, "index.js"));
+      assert.equal(selected.bridge, join(generation, "peer-bridge.js"));
+      const result = run();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, selected.bridge);
+    }
+  });
+});
+
+test("native entries require direct links into one intact, trusted generation", () => {
+  fixture(({ home, agent, settings, packageAt, run }) => {
+    const root = join(home, "checkout");
+    packageAt(root);
+    settings([root]);
+    const dist = join(root, "dist");
+    const link = join(dist, "index.js");
+    const previous = publish(root);
+    const generation = publish(root);
+    const index = join(generation, "index.js");
+    const reject = (reason) =>
+      assert.equal(resolver.inspect(agent, [root]).kind, "invalid-local", reason);
+    const outside = join(home, "index.js");
+    writeFileSync(outside, "");
+    rmSync(link);
+    writeFileSync(link, "");
+    reject("mixed portable and native");
+    for (const target of [
+      index,
+      relative(dist, outside),
+      relative(dist, join(previous, "index.js")),
+      relative(dist, join(generation, "peer-bridge.js")),
+      "./" + relative(dist, index),
+    ]) {
+      rmSync(link);
+      symlinkSync(target, link);
+      reject(target);
+    }
+    rmSync(link);
+    symlinkSync(relative(dist, index), link);
+    assert.equal(resolver.inspect(agent, [root]).kind, "local");
+    for (const path of [
+      home,
+      root,
+      dist,
+      join(root, ".core-build"),
+      generation,
+      index,
+      join(generation, "peer-bridge.js"),
+    ]) {
+      chmodSync(path, 0o770);
+      reject(path);
+      chmodSync(path, 0o700);
+    }
+    assert.equal(resolver.inspect(agent, [root]).kind, "local");
+    rmSync(index);
+    reject("broken index");
+    const result = run();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    symlinkSync(outside, index);
+    reject("redirected leaf");
+    rmSync(index);
+    writeFileSync(index, "", { mode: 0o600 });
+    const moved = join(home, "moved");
+    renameSync(generation, moved);
+    symlinkSync(moved, generation);
+    reject("redirected generation");
   });
 });
 

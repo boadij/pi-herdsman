@@ -283,6 +283,7 @@ COPY --link --from=seeds /npm-seed /opt/pi-herdsman-npm-seed
 COPY --link --from=seeds /npm-seed-cache /opt/pi-herdsman-npm-cache
 COPY --link --from=package /pi-herdsman-seed.tgz /opt/pi-herdsman-seed.tgz
 COPY --link docker/bundled-extensions.cjs /opt/pi-herdsman-bundled-extensions.cjs
+COPY --link --chmod=0444 docker/herdsman-package.cjs /usr/local/bin/herdsman-package.cjs
 COPY --link --chmod=0755 docker/pi-herdsman-peer /usr/local/bin/pi-herdsman-peer
 COPY --link --chmod=0444 docker/AGENTS.md /AGENTS.md
 COPY --link --chmod=0755 docker/entrypoint.sh /usr/local/bin/container-entrypoint

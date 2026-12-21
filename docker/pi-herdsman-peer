@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { homedir } = require("node:os");
 const { fileURLToPath } = require("node:url");
-try {
+function resolveBridge() {
   let dir = process.env.PI_CODING_AGENT_DIR;
   if (!dir) dir = path.join(homedir(), ".pi", "agent");
   else if (dir === "~") dir = homedir();
@@ -16,35 +16,14 @@ try {
   if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
       (settings.packages !== undefined && !Array.isArray(settings.packages)))
     throw new Error("invalid Pi settings");
-  const selected = new Map();
-  for (const entry of settings.packages ?? []) {
-    const source = typeof entry === "string" ? entry : entry && !Array.isArray(entry) && entry.source;
-    if (typeof source !== "string" || !source) throw new Error("invalid package declaration");
-    const npm = source === "npm:pi-herdsman" || source.startsWith("npm:pi-herdsman@");
-    let root;
-    if (npm) root = path.resolve(dir, "npm/node_modules/pi-herdsman");
-    else {
-      // Only filesystem sources are supported; Pi also accepts npm, git and URLs.
-      if (!path.isAbsolute(source) && /^(?:[a-z][a-z0-9+.-]*:|git@)/i.test(source)) continue;
-      root = path.resolve(dir, source === "~" ? homedir() : source.startsWith("~/") ? path.join(homedir(), source.slice(2)) : source);
-      let manifest;
-      try {
-        manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-      } catch {
-        continue;
-      }
-      if (manifest.name !== "pi-herdsman") continue;
-    }
-    // Pi interprets resource filters; the launcher only resolves the package.
-    if (typeof entry === "object" && Object.hasOwn(entry, "extensions") &&
-        (!Array.isArray(entry.extensions) || !entry.extensions.every((pattern) => typeof pattern === "string")))
-      throw new Error("invalid Herdsman extension filter");
-    selected.set(npm ? "npm" : `local:${root}`, { root, npm });
-  }
-  if (selected.size !== 1)
-    throw new Error(selected.size ? "multiple Herdsman package sources configured; remove conflicting selections" : "no supported Herdsman package source configured");
-  const { root: pkg, npm } = selected.values().next().value;
-  const directories = npm ? [path.resolve(dir, "npm"), path.dirname(pkg), pkg, path.join(pkg, "dist")] : [pkg, path.join(pkg, "dist")];
+  const { inspect } = require(path.join(path.dirname(fs.realpathSync(process.argv[1])), "herdsman-package.cjs"));
+  const selection = inspect(dir, settings.packages ?? []);
+  if (selection.kind === "local") return selection.bridge;
+  if (selection.kind !== "npm")
+    throw new Error(selection.reason ?? "no supported Herdsman package source configured");
+  if (selection.legacy.size) throw new Error("multiple Herdsman package sources configured; remove conflicting selections");
+  const pkg = path.resolve(dir, "npm/node_modules/pi-herdsman");
+  const directories = [path.resolve(dir, "npm"), path.dirname(pkg), pkg, path.join(pkg, "dist")];
   for (const directory of directories) {
     if (!fs.lstatSync(directory).isDirectory()) throw new Error(`not a real directory: ${directory}`);
   }
@@ -56,10 +35,13 @@ try {
   if (manifest.name !== "pi-herdsman" || typeof manifest.version !== "string" || !manifest.version ||
       !Array.isArray(manifest.pi?.extensions) || !manifest.pi.extensions.includes("./dist/index.js"))
     throw new Error("invalid package manifest");
-  process.stdout.write(bridge);
+  return bridge;
+}
+try {
+  process.stdout.write(resolveBridge());
 } catch (error) {
   console.error(`pi-herdsman-peer: invalid or missing installed package: ${error.message}`);
   process.exit(1);
 }
-') || exit $?
+' -- "$0") || exit $?
 exec node "$target" "$@"
