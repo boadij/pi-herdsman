@@ -1177,11 +1177,10 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     processRole === "lead" ? { kind: "root" } : undefined;
   const controllerServices: Omit<
     AgentControllerOptions,
-    "scope" | "build" | "onWorkChanged" | "onWorktreeRemoved"
+    "scope" | "build" | "execution" | "onWorkChanged" | "onWorktreeRemoved"
   > = {
     supportsDelegationCwd: terminalEnvironment === "herdr",
     afterRequestPublishedForTest: lockHooks?.afterRequestPublished,
-    legacyTerminal: legacyAgentExecution(pi),
     extensionPath: HERDSMAN_EXTENSION_PATH,
     isContextRetired: (manager) => retiredManagedSession(manager),
     snapshotDependencies: {
@@ -3550,14 +3549,17 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         controllerServices: {
           ...controllerServices,
           rootAgentAdmissionBlocked: hierarchyShutdown.blocksRootAgents,
-          ...(coreLead && {
-            freshTerminal: {
-              restoredOrdinary: !!coreRestore,
-              owner: () => coreOwner,
-              assertLaunchSupported: assertCoreLaunchSupported,
-            },
-            workspaceId: () => coreOwner?.workspaceId ?? "",
-          }),
+          execution: coreLead
+            ? {
+                kind: "core",
+                terminal: {
+                  restoredOrdinary: !!coreRestore,
+                  owner: () => coreOwner,
+                  assertLaunchSupported: assertCoreLaunchSupported,
+                },
+              }
+            : { kind: "tui", terminal: legacyAgentExecution(pi) },
+          ...(coreLead && { workspaceId: () => coreOwner?.workspaceId ?? "" }),
         },
         identityHost: {
           build: HERDSMAN_BUILD,

@@ -1399,39 +1399,42 @@ test("Core recovery recognizes only an exact historical settlement pair after na
         build: scenario === "exact" ? { ...build, sha256: "f".repeat(64) } : build,
         scope: { kind: "root" },
         registerRecipientFanIn: false,
-        freshTerminal: {
-          owner: () => ({
-            sessionId: ownerSessionId,
-            async verify() {},
-            verifyHistoricalAssignment(workspace: string, target: object, observed: object) {
-              durableChecks++;
-              assert.equal(workspace, identity.workspaceId);
-              assert.deepEqual(observed, startup);
-              assert.deepEqual(target, {
-                paneId: identity.paneId,
-                cwd: ctx.cwd,
-                session: { id, path },
-              });
-            },
-            async recoverSettled(workspace: string, target: object, observed: object) {
-              nativeChecks++;
-              if (scenario !== "native") throw new Error("terminal record pruned");
-              assert.equal(workspace, identity.workspaceId);
-              assert.deepEqual(observed, startup);
-              assert.deepEqual(target, {
-                paneId: identity.paneId,
-                cwd: ctx.cwd,
-                session: { id, path },
-              });
-              return {
-                ...target,
-                verifyStartup() {},
-                async observeExecution() {
-                  return "clean_exit";
-                },
-              };
-            },
-          }),
+        execution: {
+          kind: "core",
+          terminal: {
+            owner: () => ({
+              sessionId: ownerSessionId,
+              async verify() {},
+              verifyHistoricalAssignment(workspace: string, target: object, observed: object) {
+                durableChecks++;
+                assert.equal(workspace, identity.workspaceId);
+                assert.deepEqual(observed, startup);
+                assert.deepEqual(target, {
+                  paneId: identity.paneId,
+                  cwd: ctx.cwd,
+                  session: { id, path },
+                });
+              },
+              async recoverSettled(workspace: string, target: object, observed: object) {
+                nativeChecks++;
+                if (scenario !== "native") throw new Error("terminal record pruned");
+                assert.equal(workspace, identity.workspaceId);
+                assert.deepEqual(observed, startup);
+                assert.deepEqual(target, {
+                  paneId: identity.paneId,
+                  cwd: ctx.cwd,
+                  session: { id, path },
+                });
+                return {
+                  ...target,
+                  verifyStartup() {},
+                  async observeExecution() {
+                    return "clean_exit";
+                  },
+                };
+              },
+            }),
+          },
         },
         sessionRetired: () => false,
         onChanged() {},
@@ -1552,7 +1555,7 @@ test("restored Core steering rechecks exact authority and assignment at publicat
       build,
       scope: { kind: "root" },
       registerRecipientFanIn: false,
-      freshTerminal: { restoredOrdinary: true, owner: () => owner },
+      execution: { kind: "core", terminal: { restoredOrdinary: true, owner: () => owner } },
       onChanged() {},
       onWorkChanged() {},
       appendError: (_ctx: unknown, _kind: string, error: unknown) => errors.push(error),
@@ -1698,7 +1701,10 @@ test("Core result delivery reports retry exhaustion without releasing ownership 
     support.fakePi().pi as never,
     {
       build,
-      freshTerminal: { owner: () => ({ sessionId: ownerSessionId, async verify() {} }) },
+      execution: {
+        kind: "core",
+        terminal: { owner: () => ({ sessionId: ownerSessionId, async verify() {} }) },
+      },
       scope: { kind: "root" },
       registerRecipientFanIn: false,
       appendError: (_ctx: unknown, kind: string, error: unknown) => {
@@ -1761,7 +1767,7 @@ test("Core status distinguishes nested loss, unknown and durable settlement in b
   const parentFile = join(sessionDir, support.PARENT_SESSION_ID + ".jsonl");
   const { CURRENT_SESSION_VERSION } = await import("@earendil-works/pi-coding-agent");
   const { coreTerminalOwner } = await import("./herdr-core-execution.ts");
-  const { legacyAgentExecution } = await import("./herdr.ts");
+
   let historicalProof = true;
   const owner = {
     ...coreTerminalOwner(binding),
@@ -1773,10 +1779,13 @@ test("Core status distinguishes nested loss, unknown and durable settlement in b
   const pi = support.fakePi().pi as never;
   const controller = createAgentController(pi, {
     build,
-    legacyTerminal: legacyAgentExecution(pi),
-    freshTerminal: {
-      owner: () => owner,
-      assertLaunchSupported: realCore.assertCoreLaunchSupported,
+
+    execution: {
+      kind: "core",
+      terminal: {
+        owner: () => owner,
+        assertLaunchSupported: realCore.assertCoreLaunchSupported,
+      },
     },
     scope: { kind: "root" },
     workspaceId: () => workspaceId,
@@ -1949,8 +1958,8 @@ test("Core status distinguishes nested loss, unknown and durable settlement in b
   const nestedOwner = { ...owner, sessionId: support.PARENT_SESSION_ID };
   const nestedController = createAgentController(pi, {
     build,
-    legacyTerminal: legacyAgentExecution(pi),
-    freshTerminal: { owner: () => nestedOwner },
+
+    execution: { kind: "core", terminal: { owner: () => nestedOwner } },
     scope: { kind: "managed-agent" },
     managedAgentRootSessionId: () => rootSessionId,
     workspaceId: () => workspaceId,
@@ -2080,6 +2089,39 @@ test("Core keeps valid Flexible tool restrictions when Agent discovery fails", a
       (entry) => (entry as { customType?: string }).customType === "pi_herdsman_definition_error",
     ),
   );
+});
+
+test("nested Core delegation refuses owner revocation while claiming delegation authority", async (t) => {
+  const { createAgentController, claimDelegationLock } = await import("./agent-controller.ts");
+  const ctx = support.fakeContext();
+  const sessionId = ctx.sessionManager.getSessionId();
+  const workspaceId = realCore.coreWorkspace(coreId, sessionId);
+  let owner: { sessionId: string } | undefined = { sessionId };
+  const pi = support.fakePi({ exec: async () => assert.fail("unexpected TUI command") });
+  const controller = createAgentController(
+    pi.pi as never,
+    {
+      scope: { kind: "managed-agent" },
+      execution: { kind: "core", terminal: { owner: () => owner, assertLaunchSupported() {} } },
+      workspaceId() {
+        owner = undefined;
+        return workspaceId;
+      },
+      registerRecipientFanIn: false,
+    } as unknown as AgentControllerOptions,
+  );
+  t.after(() => controller.shutdown());
+  controller.setReady(true);
+  await assert.rejects(
+    controller.action(ctx as never, {
+      action: "delegate",
+      definition: "scout",
+      task: "Read only.",
+    }),
+    /Core requires a verified delegation owner/,
+  );
+  assert.equal(owner, undefined);
+  claimDelegationLock(workspaceId, sessionId)();
 });
 
 test("Core launch refusal leaves no delegation locks, mailbox, evidence or reserved session", async (t) => {
@@ -2820,7 +2862,17 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
   ctx.ui.notify = (message) => {
     notices.push(message);
   };
-  support.registerExtension!(lead.pi as never);
+  const wait = new AbortController();
+  const publications: { mailbox: string; request: RequestRecord }[] = [];
+  support.registerExtensionForTest(lead.pi as never, {
+    afterRequestPublished(mailbox, request) {
+      if (request.agentLabel === "late-ack") {
+        publications.push({ mailbox, request });
+        wait.abort();
+      }
+      return undefined;
+    },
+  });
   try {
     for (const start of lead.events.get("session_start") ?? [])
       await start({ reason: "startup" }, ctx);
@@ -3034,6 +3086,7 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
       await stopConsumer?.();
     });
     let refusedMailbox = "";
+    let lateDispatches = 0;
     coordinatorLaunch = async (parent, session, runId, _ext, _args, env, _signal, authority) => {
       assert.deepEqual(parent, assignedObservation);
       const value = (key: string) =>
@@ -3048,12 +3101,14 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
         session,
         process: {
           ...parent.process,
-          address: agentLabel === "guarded" ? "t3" : "t4",
+          address: agentLabel === "guarded" ? "t3" : agentLabel === "late-ack" ? "t5" : "t4",
           created: 3,
           birth: "agent",
         },
       };
-      authority.dispatchIfAuthorized(() => {});
+      authority.dispatchIfAuthorized(() => {
+        if (agentLabel === "late-ack") lateDispatches++;
+      });
       const identity = {
         version: 5 as const,
         build: support.HERDSMAN_BUILD,
@@ -3087,23 +3142,57 @@ test("Core Assigned Lead publishes readiness and guards Agent assignment without
             lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
           });
         });
-      } else {
+      } else if (agentLabel !== "late-ack") {
         refusedMailbox = mailbox;
         storage.removeProjectAssignment(runtime, common, "project");
       }
       return child;
     };
     const delegate = lead.tools.find(({ name }) => name === "delegate_agent")!;
-    const run = (label: string) =>
+    const run = (label: string, signal?: AbortSignal) =>
       delegate.execute(
         label,
         { definition: "agent", label, task: "Test only." },
-        undefined,
+        signal,
         undefined,
         ctx,
       );
     const accepted = await run("guarded");
     assert.equal(accepted.details.ok, true, JSON.stringify(accepted.details));
+    const interrupted = await run("late-ack", wait.signal);
+    assert.equal(interrupted.details.ok, false);
+    assert.match(interrupted.details.error.message, /preserving lane evidence/i);
+    assert.equal(interrupted.details.error.rollbackOccurred, false);
+    assert.equal(interrupted.details.error.retryAttempted, false);
+    assert.equal(lateDispatches, 1);
+    assert.equal(publications.length, 1);
+    const { mailbox, request } = publications[0]!;
+    assert.equal(request.kind, "task");
+    const state = realMailbox.readAgentState(mailbox);
+    assert.ok(state?.piSessionFile && support.realFs.existsSync(state.piSessionFile));
+    assert.equal(realMailbox.readAgentStartupOutcome(mailbox)?.status, "ready");
+    assert.equal(
+      realMailbox.readUnacknowledgedRequest(mailbox, state)?.requestId,
+      request.requestId,
+    );
+
+    // Acceptance becomes durable only after the owner has returned failure.
+    realMailbox.writeAgentState(mailbox, {
+      ...state,
+      activeRequestId: request.requestId,
+      lastAck: { requestId: request.requestId, accepted: true, acknowledgedAt: Date.now() },
+      updatedAt: Date.now(),
+    });
+    assert.ok(realMailbox.readRequest(mailbox, request.requestId));
+    assert.equal(
+      realMailbox.unacknowledgedRequestExists(mailbox, realMailbox.readAgentState(mailbox)),
+      false,
+    );
+    const duplicate = await run("late-ack");
+    assert.match(duplicate.details.error.message, /label already exists/);
+    assert.equal(lateDispatches, 1);
+    assert.equal(publications.length, 1);
+
     const refused = await run("changed");
     assert.match(
       refused.details.error.message,
