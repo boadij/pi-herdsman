@@ -19,13 +19,20 @@ supervise multiple projects.
 Start with one Agent. Scale when your work calls for it.
 
 Pi handles model conversations, [Herdr](https://github.com/herdrdev/herdr)
-manages terminal sessions and workspaces, and Herdsman coordinates the work.
+provides the terminal and workspace infrastructure, and Herdsman coordinates the work.
+
+Run your herd in **Herdr TUI** or explore experimental native support for
+[Herdr Core](https://github.com/herdrdev/herdr-core) and
+[Herdr App](https://github.com/herdrdev/herdr-app), locally or on remote machines.
 
 [![Live demo: parallel coding agents and hierarchical agent fleet orchestration](https://github.com/user-attachments/assets/e1355ace-aaba-418e-a1d0-1246f1840fc6)](https://github.com/user-attachments/assets/d6ee6687-a96d-493e-ae75-429f586be393)
 
-_Live demonstration of a Manager → Lead → Agent workflow._
+_Live demonstration of a Manager → Lead → Agent workflow in Herdr TUI._
 
 ## Quick start
+
+Get started with Herdr TUI, the established and fully supported environment for
+Pi Herdsman.
 
 **Linux/macOS** (Node.js 22.19+ and npm):
 
@@ -61,6 +68,23 @@ Use `/herdsman` to explore available controls.
 
 [Installation and first use](docs/getting-started.md) ·
 [Docker deployment](docs/guides/container-deployment.md)
+
+## Choose your Herdr environment
+
+**[Herdr TUI](https://github.com/herdrdev/herdr)**
+
+The established terminal-based experience with the full Herdsman feature set.
+
+**[Herdr Core](https://github.com/herdrdev/herdr-core) + [Herdr App](https://github.com/herdrdev/herdr-app) (experimental)**
+
+Native orchestration with background Agents, parallel delegation, Git worktrees
+and hierarchical supervision. Work locally or connect to remote machines through
+Herdr App. Core also supports direct terminal attachment without the App.
+
+Actively evolving toward first-class support. Not all TUI features are available yet.
+
+[Get started with Herdr Core](docs/guides/herdr-core.md) ·
+[Remote container deployment](docs/guides/container-deployment.md)
 
 ## Work at your own scale
 
@@ -139,6 +163,7 @@ predefined orchestration graph.
 | Share evidence and results   | [Evidence](docs/reference/evidence.md)                                                    |
 | Connect sessions or machines | [Peer communication](docs/reference/peer.md)                                              |
 | Integrate with Herdsman      | [Coordination API](docs/coordination-api.md)                                              |
+| Try Herdr Core and App       | [Experimental Herdr Core](docs/guides/herdr-core.md)                                      |
 | Diagnose a problem           | [Recovery](docs/guides/recovery.md)                                                       |
 
 [Complete documentation](docs/README.md)
