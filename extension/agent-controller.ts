@@ -6848,31 +6848,94 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   });
   const resultKey = (runtime: Runtime, requestId: string) =>
     JSON.stringify(Object.values(resultIdentity(runtime, requestId)));
-  const hasDeliveredResult = (entries: readonly unknown[], expected: Record<string, unknown>) =>
-    entries.some((entry) => {
-      const details = agentResultDetails(entry);
-      return !!details && Object.entries(expected).every(([key, value]) => details[key] === value);
-    });
-  const hasCoreSettlement = (
+  const matchesResult = (entry: unknown, expected: Record<string, unknown>) => {
+    const details = agentResultDetails(entry);
+    return !!details && Object.entries(expected).every(([key, value]) => details[key] === value);
+  };
+  // Session history determines remaining work, not authority to act on a terminal.
+  const resultWork = (
     entries: readonly unknown[],
     runtime: Parameters<typeof resultIdentity>[0],
     requestId: string,
+    historicalCore = false,
   ) => {
     const expected = resultIdentity(runtime, requestId);
-    return entries.some((entry, index) => {
-      if (!entry || typeof entry !== "object") return false;
+    let delivered = false;
+    for (const entry of entries) {
+      if (!delivered) {
+        if (!matchesResult(entry, expected)) continue;
+        if (!historicalCore) return "finalize";
+        delivered = true;
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
       const marker = entry as { type?: string; customType?: string; data?: unknown };
-      return (
+      if (
         marker.type === "custom" &&
         marker.customType === "pi_herdsman_core_settled" &&
         isDeepStrictEqual(marker.data, {
           runId: runtime.runId,
           requestId,
           address: runtime.paneId,
-        }) &&
-        hasDeliveredResult(entries.slice(0, index), expected)
-      );
-    });
+        })
+      )
+        return "settled";
+    }
+    return delivered ? "finalize" : "deliver";
+  };
+  const coreRecoveryProof = (
+    state: ManagedAgentState,
+    path: string,
+    owner: string,
+    terminal: FreshTerminalOwner | undefined,
+  ) => {
+    const startup = readAgentStartupOutcome(path);
+    const live = !!state.activeRequestId;
+    const recover = live ? terminal?.liveRecovery?.recover : terminal?.recoverSettled;
+    if (
+      !recover ||
+      terminal?.sessionId !== owner ||
+      state.rootSessionId !== owner ||
+      !state.piSessionFile ||
+      !state.piSessionId ||
+      !state.agentDefinition ||
+      !state.lastAck?.accepted ||
+      (live ? !!state.completedRequestId : !state.completedRequestId) ||
+      state.lastAck.requestId !== (state.activeRequestId ?? state.completedRequestId) ||
+      startup?.status !== "ready" ||
+      !sameAgentLaunch(startup, state)
+    )
+      throw new Error("Incomplete exact Core Agent recovery evidence");
+    const target = {
+      paneId: state.paneId,
+      cwd: state.cwd,
+      session: { id: state.piSessionId, path: state.piSessionFile },
+    };
+    return { startup, live, recover, target, terminal };
+  };
+  const verifiedHistoricalResult = (
+    entries: readonly unknown[],
+    runtime: Runtime,
+    state: ManagedAgentState,
+    { terminal, live, target, startup }: ReturnType<typeof coreRecoveryProof>,
+    inventory?: Parameters<typeof assertUniqueCoreMailbox>[1],
+  ) => {
+    const requestId = state.completedRequestId;
+    if (
+      live ||
+      runtime.activeRequestId ||
+      !requestId ||
+      requestId !== runtime.completedRequestId ||
+      !terminal.verifyHistoricalAssignment ||
+      !state.build ||
+      !sameRuntimeBuild(startup.build, state.build) ||
+      resultWork(entries, runtime, requestId, true) !== "settled"
+    )
+      return false;
+    const current = assertUniqueCoreMailbox(runtime, inventory);
+    if (!isDeepStrictEqual(current, state)) return false;
+    terminal.verifyHistoricalAssignment(state.workspaceId, target, startup);
+    return true;
   };
   const recoverRuntimes = async (context: ExtensionContext, signal: AbortSignal): Promise<void> => {
     recoveryComplete = false;
@@ -6956,42 +7019,14 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           runtime.resultReadError = resultReadFailures.get(failureKey);
         }
         if (core) {
-          const startup = readAgentStartupOutcome(path);
-          const live = !!state.activeRequestId;
-          const recover = live ? terminal?.liveRecovery?.recover : terminal?.recoverSettled;
+          const proof = coreRecoveryProof(state, path, owner, terminal);
+          const { startup, live, recover, target } = proof;
           if (
-            !recover ||
-            terminal?.sessionId !== owner ||
-            state.rootSessionId !== owner ||
-            !state.piSessionFile ||
-            !state.piSessionId ||
-            !state.agentDefinition ||
-            !state.lastAck?.accepted ||
-            (live ? !!state.completedRequestId : !state.completedRequestId) ||
-            state.lastAck.requestId !== (state.activeRequestId ?? state.completedRequestId) ||
-            startup?.status !== "ready" ||
-            !sameAgentLaunch(startup, state)
-          )
-            throw new Error("Incomplete exact Core Agent recovery evidence");
-          const target = {
-            paneId: state.paneId,
-            cwd: state.cwd,
-            session: { id: state.piSessionId, path: state.piSessionFile },
-          };
-          const requestId = state.completedRequestId;
-          if (
-            !live &&
-            requestId &&
-            terminal.verifyHistoricalAssignment &&
-            state.build &&
-            sameRuntimeBuild(startup.build, state.build) &&
-            hasCoreSettlement(entries, runtime, requestId)
-          ) {
-            assertUniqueCoreMailbox(runtime, {
+            verifiedHistoricalResult(entries, runtime, state, proof, {
               states: snapshot.mailboxes,
               issues: snapshot.stateIssues,
-            });
-            terminal.verifyHistoricalAssignment(state.workspaceId, target, startup);
+            })
+          ) {
             // Durable receipts settle historical work but cannot authorize live operations.
             runtime.exitExecution = { settled: true };
             runtimes.set(runtime.label, runtime);
@@ -7054,7 +7089,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           if (signal.aborted) return;
           continue;
         }
-        if (!hasDeliveredResult(entries, resultIdentity(runtime, requestId)))
+        if (resultWork(entries, runtime, requestId) === "deliver")
           throw new Error(`Direct agent ${state.agentLabel} has no matching durable result entry`);
         if (!(await finalizeDeliveredResult(runtime, { requestId }, context, signal))) {
           if (signal.aborted) return;
@@ -7117,17 +7152,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         }
         if (
           state.completedRequestId &&
-          !hasDeliveredResult(entries, {
-            runId: state.runId,
-            requestId: state.completedRequestId,
-            ownerSessionId: state.ownerSessionId,
-            workspaceId: state.workspaceId,
-            agentLabel: state.agentLabel,
-            paneId: state.paneId,
-            cwd: state.cwd,
-            piSessionId: state.piSessionId,
-            piSessionFile: state.piSessionFile,
-          })
+          resultWork(entries, { ...state, label: state.agentLabel }, state.completedRequestId) ===
+            "deliver"
         )
           pendingDirectResultCount++;
       }
@@ -7496,7 +7522,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
   const resultCleanupReady = (runtime: Runtime, requestId: string, context: ExtensionContext) => {
     if (
       runtime.ownerSessionId !== context.sessionManager.getSessionId() ||
-      !hasDeliveredResult(context.sessionManager.getEntries(), resultIdentity(runtime, requestId))
+      resultWork(context.sessionManager.getEntries(), runtime, requestId) === "deliver"
     )
       return false;
     let state = readAgentState(runtime.mailboxPath);
@@ -7743,7 +7769,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     resultDeliveryInFlight.add(key);
     let submitted = false;
     try {
-      const expected = resultIdentity(runtime, result.requestId);
       const persistedState = readAgentState(runtime.mailboxPath);
       const identityMismatch =
         runtimes.get(runtime.label) !== runtime ||
@@ -7766,6 +7791,28 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           !persistedState.lastAck.accepted
         )
           return false;
+        if (runtime.exitExecution?.settled && !runtime.exitExecution.binding) {
+          const proof = coreRecoveryProof(
+            persistedState,
+            runtime.mailboxPath,
+            runtime.ownerSessionId,
+            coreTerminal.owner(),
+          );
+          if (
+            context.sessionManager.getSessionId() === runtime.ownerSessionId &&
+            persistedState.cwd === runtime.cwd &&
+            verifiedHistoricalResult(
+              context.sessionManager.getEntries(),
+              runtime,
+              persistedState,
+              proof,
+            )
+          ) {
+            clearCleanupError(runtime, "Result delivery failed;");
+            cancelResultRetry(resultDeliveryRetries, runtime, result.requestId);
+            return false;
+          }
+        }
         requireCompatibleBuild(options.build, persistedState.build, "result", "Core managed state");
         const child = await verifyFreshAssignment(runtime, context);
         const observed = await child.observeExecution(signal);
@@ -7775,8 +7822,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         if (!active || runtimes.get(runtime.label) !== runtime) return false;
       } else deliverOwnerMessages(runtime, context, signal, false, budget);
       let entries = context.sessionManager.getEntries();
-      const evidenceKey = JSON.stringify(Object.values(expected));
-      if (!hasDeliveredResult(entries, expected) && !resultDeliveryEvidence.has(evidenceKey)) {
+      const evidenceKey = resultKey(runtime, result.requestId);
+      if (
+        resultWork(entries, runtime, result.requestId) === "deliver" &&
+        !resultDeliveryEvidence.has(evidenceKey)
+      ) {
         const forwardedResultBindings =
           result.status === "completed" ? (result.resultBindings ?? []) : [];
         if (forwardedResultBindings.length) {
@@ -7994,7 +8044,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       }
       clearResultReadFailure(runtime, runtime.completedRequestId);
       if (!result) continue;
-      if (!hasDeliveredResult(entries, resultIdentity(runtime, result.requestId)))
+      if (resultWork(entries, runtime, result.requestId) === "deliver")
         resultDeliveryEvidence.delete(resultKey(runtime, result.requestId));
       await deliverResult(runtime, context, result, signal);
     }
@@ -11769,7 +11819,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
                           )
                         : [];
                   if (
-                    hasCoreSettlement(entries, { ...state, label: state.agentLabel }, completed)
+                    resultWork(entries, { ...state, label: state.agentLabel }, completed, true) ===
+                    "settled"
                   ) {
                     assertUniqueCoreMailbox(
                       { ...state, label: state.agentLabel, mailboxPath: path },
