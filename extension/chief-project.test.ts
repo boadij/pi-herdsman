@@ -24,7 +24,8 @@ import { createChiefProjectRuntime, listUnsettledManagerLaunches } from "./chief
 import { runtimeBuild } from "./compatibility.ts";
 import { OperationError } from "./errors.ts";
 import { reserveCoordinatorSession } from "./coordinator-session.ts";
-import { sameDirectory, sameObservedSessionPath } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
+import { sameObservedSessionPath } from "./herdr.ts";
 import { acquireProcessLock, readProcessLockStatus } from "./lock.ts";
 import { updateConfig } from "./config.ts";
 import { AGENT_COORDINATION_TOOLS } from "./agent-definitions.ts";

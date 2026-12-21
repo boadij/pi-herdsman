@@ -1,6 +1,6 @@
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { resolve } from "node:path";
-import { canonicalCwd } from "./herdr.ts";
+import { canonicalCwd } from "./directory-identity.ts";
 import { reservePiSession } from "./pi-session.ts";
 import {
   COORDINATOR_DEFINITION_ENTRY,

@@ -61,11 +61,11 @@ const {
 const { claimManagerLease, supervisionRuntime } = await import("../supervision.ts");
 const { getAgentDir, ProjectTrustStore, SessionManager, SettingsManager } =
   await import("@earendil-works/pi-coding-agent");
+const { sameDirectory } = await import("../directory-identity.ts");
 const {
   HerdrStartFailure,
   herdrAgentAlias,
   herdrSessionId,
-  sameDirectory,
   sameObservedSessionPath,
   sessionIdentity,
   startHerdrCoordinatorInPane,

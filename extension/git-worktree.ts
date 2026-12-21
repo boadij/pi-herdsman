@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { sameDirectory } from "./herdr.ts";
+import { sameDirectory } from "./directory-identity.ts";
 
 export function parseGitWorktreeInventory(output: string):
   | {

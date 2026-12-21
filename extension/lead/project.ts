@@ -67,19 +67,16 @@ import {
   coordinatorLaunchArgs,
 } from "../coordinator-startup.ts";
 import { OperationError } from "../errors.ts";
+import { canonicalCwd, sameDirectory, sameAssignmentCheckoutPath } from "../directory-identity.ts";
+import { gitManagerRepositoryScope, gitRepositoryScope } from "../git.ts";
 import {
-  canonicalCwd,
   localRepositoryScope,
-  gitManagerRepositoryScope,
-  gitRepositoryScope,
   herdrAgentAlias,
   verifiedHerdrAgent,
   matchesExpectedSession,
   matchesCoordinatorObservation,
-  sameDirectory,
   sameObservedSessionPath,
   readAssignmentSessionCheckout,
-  sameAssignmentCheckoutPath,
   resolveAssignmentCheckout,
   requireHerdrPiIntegration,
   prepareHerdrCoordinatorPane,

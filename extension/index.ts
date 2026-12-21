@@ -94,7 +94,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { scanAgentStates } from "./mailbox.ts";
-import { gitManagerRepositoryScope, gitRepositoryScope } from "./herdr.ts";
+import { gitManagerRepositoryScope, gitRepositoryScope } from "./git.ts";
 import type { OwnerMessageRecord } from "./mailbox.ts";
 import {
   prepareMessageInput,
@@ -123,6 +123,7 @@ import {
 } from "./agent-definitions.ts";
 import { DEFINITION_NAME_PATTERN } from "./definition-identity.ts";
 import { agentModelCatalog } from "./agent-model-overrides.ts";
+import { sameCwd } from "./directory-identity.ts";
 import {
   captureStartupDiagnostic,
   legacyAgentExecution,
@@ -137,7 +138,6 @@ import {
   supervisedSessionFile,
   matchesExpectedSession,
   sameObservedSessionPath,
-  sameCwd,
   inspectHerdrAgent,
   stopHerdrAgentPreservingPane,
   startHerdrCoordinatorInPane,

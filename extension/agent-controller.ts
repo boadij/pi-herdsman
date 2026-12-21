@@ -141,6 +141,7 @@ import {
   validateMessageFiles,
 } from "./core.ts";
 import { globalProjectAssignmentSnapshot, normalizeHerdrLifecycleState } from "./supervision.ts";
+import { sameCwd } from "./directory-identity.ts";
 import {
   herdrAgentAlias,
   herdrSessionSnapshot,
@@ -163,7 +164,6 @@ import {
   closeRetainedHerdrPane,
   matchesExpectedSession,
   herdrAliasMatchesIfReported,
-  sameCwd,
   sessionIdentity,
   type ExpectedSession,
   type HerdrStartPlacement,

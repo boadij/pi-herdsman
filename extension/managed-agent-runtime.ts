@@ -76,7 +76,8 @@ import {
   type AgentControllerOptions,
   type AgentBreadcrumbSnapshot,
 } from "./agent-controller.ts";
-import { herdrSessionId, listAllHerdrAgents, runHerdr, sameCwd } from "./herdr.ts";
+import { sameCwd } from "./directory-identity.ts";
+import { herdrSessionId, listAllHerdrAgents, runHerdr } from "./herdr.ts";
 import {
   displayIdentity,
   FILE_HANDOFF_GUIDANCE,

@@ -3651,7 +3651,7 @@ test("Manager authority spans profiles and repository aliases, but discovery and
   const checkout = repository("repo");
   const alias = join(directory, "repo-alias");
   symlinkSync(checkout, alias, process.platform === "win32" ? "junction" : "dir");
-  const { gitRepositoryScope } = await import("./herdr.ts");
+  const { gitRepositoryScope } = await import("./git.ts");
   const pi: Parameters<typeof gitRepositoryScope>[0] = {
     async exec(command, args, options) {
       const result = spawnSync(command, args, {

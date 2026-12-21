@@ -5,12 +5,12 @@ import { dirname, isAbsolute, join } from "node:path";
 import { readConfig } from "./config.ts";
 import { OperationError } from "./errors.ts";
 import { readGitWorktreeInventory } from "./git-worktree.ts";
+import { sameDirectory } from "./directory-identity.ts";
+import { gitRepositoryScope } from "./git.ts";
 import {
-  gitRepositoryScope,
   herdrSessionSnapshot,
   runHerdr,
   worktreeGroupScopeFromTopology,
-  sameDirectory,
   type HerdrSessionSnapshot,
 } from "./herdr.ts";
 import { readManagerLockStatus } from "./lock.ts";
