@@ -18732,7 +18732,8 @@ test("Definitions edits standalone definitions through the shared override write
     assert.ok(
       prompts.some(
         ({ label, options }) =>
-          label === "Agents" && options.some((option) => /docs-reviewer.*global/iu.test(option)),
+          label === "Agents" &&
+          options.some((option) => /docs-reviewer.*model · medium/iu.test(option)),
       ),
     );
     assert.equal(
@@ -18770,7 +18771,7 @@ test("Definitions exposes managed Lead settings without Agent discovery", async 
     if (label === "Agents & Coordinators") return visit === 0 ? "Coordinator profiles" : undefined;
     if (label === "Coordinators")
       return visit === 0 ? options.find((option) => option.includes("managed-lead")) : undefined;
-    if (label === "managed-lead")
+    if (label === "managed-lead · Editing global")
       return visit < 2
         ? options.find((option) => option.startsWith(visit === 0 ? "Model" : "Thinking"))
         : undefined;
@@ -18798,12 +18799,12 @@ test("Definitions exposes managed Lead settings without Agent discovery", async 
       ],
     );
     assert.ok(
-      definitionMenu?.options.some((option) => /managed-lead.*bundled/iu.test(option)),
+      definitionMenu?.options.some((option) => /managed-lead.*inherit/iu.test(option)),
       JSON.stringify(definitionMenu),
     );
     assert.ok(
       prompts
-        .filter(({ label }) => label === "managed-lead")
+        .filter(({ label }) => label === "managed-lead · Editing global")
         .every(({ options }) => !options.some((option) => option.startsWith("Enabled"))),
     );
     assert.match(realFs.readFileSync(overridePath, "utf8"), /model: new\/model/u);
@@ -18853,20 +18854,14 @@ test("Definitions contextual help distinguishes managed Lead and Agent launches 
         selectTuiItem(component, "managed-lead");
       } else if (customCall === 2) {
         customCall++;
-        assert.ok(
-          lines().some((line) =>
-            line.includes(
-              "Model for future managed Lead launches. Changes do not affect a running Lead.",
-            ),
-          ),
+        assert.match(
+          lines().join(" "),
+          /inherited from controller.*Future managed Lead launches only/u,
         );
         moveTo("Thinking");
-        assert.ok(
-          lines().some((line) =>
-            line.includes(
-              "Thinking level for future managed Lead launches. Changes do not affect a running Lead.",
-            ),
-          ),
+        assert.match(
+          lines().join(" "),
+          /inherited from controller.*Future managed Lead launches only/u,
         );
         component.handleInput("\u001b");
       } else if (customCall === 3) {
@@ -18883,20 +18878,14 @@ test("Definitions contextual help distinguishes managed Lead and Agent launches 
         selectTuiItem(component, "generalist");
       } else if (customCall === 7) {
         customCall++;
-        assert.ok(
-          lines().some((line) =>
-            line.includes(
-              "Model for future Agent generations. When unset, fresh delegation inherits the spawning controller and continuation restores the saved session model.",
-            ),
-          ),
+        assert.match(
+          lines().join(" "),
+          /inherited from controller.*Future Agent generations only/u,
         );
         moveTo("Thinking");
-        assert.ok(
-          lines().some((line) =>
-            line.includes(
-              "Thinking level for future Agent generations. When unset, fresh delegation inherits the spawning controller and continuation restores the saved session level.",
-            ),
-          ),
+        assert.match(
+          lines().join(" "),
+          /inherited from controller.*Future Agent generations only/u,
         );
         component.handleInput("\u001b");
       } else {
@@ -19102,7 +19091,7 @@ test("Definitions Details in RPC reports metadata without expanding instructions
     const currentSelection = selection++;
     if (currentSelection === 0) return "Agent definitions";
     if (currentSelection === 1) return options.find((option) => option.includes("details-rpc"));
-    if (label === "details-rpc" && currentSelection === 2)
+    if (label === "details-rpc · Editing global" && currentSelection === 2)
       return options.find((option) => option.startsWith("Details"));
     return undefined;
   };
@@ -19218,11 +19207,11 @@ test("Definitions cancellation navigates one menu level at a time", async () => 
       [
         "Agents & Coordinators",
         "Agents",
-        "implementer",
+        "implementer · Editing global",
         "Model",
-        "implementer",
+        "implementer · Editing global",
         "Thinking",
-        "implementer",
+        "implementer · Editing global",
         "Agents",
         "Agents & Coordinators",
       ],
@@ -19306,17 +19295,13 @@ test("Definitions toggles enabled state for bundled definitions", async () => {
       case 1:
         return options.find((option) => option.includes("implementer"));
       case 2:
-        assert.equal(label, "implementer");
-        assert.ok(options.some((option) => /^Thinking \(global\)\s+off\b/u.test(option)));
-        assert.ok(
-          options.some((option) =>
-            /^Enabled \(global\)\s+inherit · Effective here: on\b/u.test(option),
-          ),
-        );
+        assert.equal(label, "implementer · Editing global");
+        assert.ok(options.some((option) => /^Thinking\s+off$/u.test(option)));
+        assert.ok(options.some((option) => /^Enabled\s+on$/u.test(option)));
         return options.find((option) => option.startsWith("Enabled"));
       case 3:
         assert.equal(discoverAgent("implementer").frontmatter.enabled, false);
-        assert.ok(options.some((option) => /^Enabled \(global\)\s+off\b/u.test(option)));
+        assert.ok(options.some((option) => /^Enabled\s+off\b/u.test(option)));
         return options.find((option) => option.startsWith("Enabled"));
       case 4:
         assert.equal(discoverAgent("implementer").frontmatter.enabled, true);
@@ -19384,37 +19369,21 @@ test("Definitions edits global values without claiming masked project changes", 
       case 0:
         return "Agent definitions";
       case 1:
-        assert.ok(options.some((option) => option.includes("private repo")));
+        assert.ok(
+          options.some((option) => /implementer\s+disabled · private-model · off/u.test(option)),
+        );
         return options.find((option) => option.includes("implementer"));
       case 2:
-        assert.ok(options.some((option) => option.startsWith("Edit scope")));
-        assert.ok(options.some((option) => option.startsWith("Model (private repo)")));
+        assert.ok(options.some((option) => /^Edit scope\s+private repo$/u.test(option)));
         return options.find((option) => option.startsWith("Edit scope"));
       case 3:
         assert.equal(label, "Edit scope");
         return options.find((option) => option.startsWith("Global"));
       case 4:
-        assert.ok(options.some((option) => option.includes("global/model")));
-        assert.ok(
-          options.some(
-            (option) =>
-              option.includes("Thinking (global)") && option.includes("high · Effective here: off"),
-          ),
-        );
-        assert.ok(
-          options.some(
-            (option) =>
-              option.includes("Model (global)") &&
-              option.includes("global/model · Effective here: provider/private-model"),
-          ),
-        );
-        assert.ok(
-          options.some(
-            (option) =>
-              option.includes("Enabled (global)") && option.includes("on · Effective here: off"),
-          ),
-        );
-        return options.find((option) => option.startsWith("Model (global)"));
+        assert.ok(options.some((option) => /^Edit scope\s+global$/u.test(option)));
+        assert.ok(options.some((option) => /^Thinking\s+off · project$/u.test(option)));
+        assert.ok(options.some((option) => /^Enabled\s+off · private$/u.test(option)));
+        return options.find((option) => /^Model\s+private-model · private$/u.test(option));
       case 5:
         return options.find((option) => option.includes("new/model"));
       case 6:
@@ -19487,27 +19456,15 @@ test("Definitions shows inherited private values and keeps scope selection avail
       case 1:
         return options.find((option) => option.includes("implementer"));
       case 2:
-        assert.ok(options.some((option) => option.startsWith("Edit scope")));
-        assert.ok(
-          options.some(
-            (option) =>
-              option.includes("Thinking (private repo)") &&
-              option.includes("inherit · Effective here: high"),
-          ),
-        );
-        assert.ok(
-          options.some(
-            (option) =>
-              option.includes("Model (private repo)") &&
-              option.includes("inherit · Effective here: provider/global"),
-          ),
-        );
+        assert.ok(options.some((option) => /^Edit scope\s+private repo$/u.test(option)));
+        assert.ok(options.some((option) => /^Thinking\s+high$/u.test(option)));
+        assert.ok(options.some((option) => /^Model\s+global$/u.test(option)));
         return options.find((option) => option.startsWith("Edit scope"));
       case 3:
         return options.find((option) => option.startsWith("Project"));
       case 4:
-        assert.ok(options.some((option) => option.startsWith("Model (project)")));
-        return options.find((option) => option.startsWith("Model (project)"));
+        assert.ok(options.some((option) => /^Edit scope\s+project$/u.test(option)));
+        return options.find((option) => option.startsWith("Model"));
       case 5:
         return undefined;
       default:
@@ -19576,15 +19533,14 @@ test("Definitions can edit a regular lower scope when the default source is a sy
       case 1:
         return options.find((option) => option.includes("scope-test"));
       case 2:
-        assert.ok(options.some((option) => option.startsWith("Edit scope")));
-        assert.ok(options.some((option) => option.startsWith("Model (private repo)")));
+        assert.ok(options.some((option) => /^Edit scope\s+private repo$/u.test(option)));
         return options.find((option) => option.startsWith("Edit scope"));
       case 3:
         assert.equal(label, "Edit scope");
         return options.find((option) => option.startsWith("Project"));
       case 4:
-        assert.ok(options.some((option) => option.startsWith("Model (project)")));
-        return options.find((option) => option.startsWith("Model (project)"));
+        assert.ok(options.some((option) => /^Edit scope\s+project$/u.test(option)));
+        return options.find((option) => option.startsWith("Model"));
       case 5:
         return options.find((option) => option === "model");
       case 6:
@@ -19882,7 +19838,7 @@ test("Definitions preserves Unicode names and model/thinking metadata", async ()
   }
 });
 
-test("Definitions separates Agent definitions and preserves provenance", async () => {
+test("Definitions separates Agent definitions and keeps named sources out of Browse", async () => {
   setLeadEnvironment();
   const definitionPaths = [
     join(PI_AGENTS_DIR, "group-custom.md"),
@@ -19908,11 +19864,18 @@ test("Definitions separates Agent definitions and preserves provenance", async (
     await command.handler("", context);
     assert.deepEqual(
       prompts.map(({ label }) => label),
-      ["Agents & Coordinators", "Agents", "group:Custom", "Agents", "Agents & Coordinators"],
+      [
+        "Agents & Coordinators",
+        "Agents",
+        "group:Custom · Editing global",
+        "Agents",
+        "Agents & Coordinators",
+      ],
     );
     const definitions = prompts[1]!.options;
-    assert.ok(definitions.some((option) => /group:Custom.*global/u.test(option)));
-    assert.ok(definitions.some((option) => /implementer.*bundled \+ global/u.test(option)));
+    assert.ok(definitions.some((option) => /group:Custom.*inherit/u.test(option)));
+    assert.ok(definitions.some((option) => /implementer.*high/u.test(option)));
+    assert.ok(definitions.every((option) => !/named:|bundled|global/u.test(option)));
     assert.ok(definitions.every((option) => !option.startsWith("---")));
     assert.ok(definitions.every((option) => !/\[project\]|\*/u.test(option)));
   } finally {
