@@ -84,6 +84,10 @@ test("launcher resolves selected local packages and rejects ambiguous selections
     packageAt(local);
     packageAt(other, "other", "other");
     packageAt(second);
+    // Both native and slash-separated drive paths must resolve like the file URL.
+    for (const source of new Set([local, local.replaceAll("\\", "/"), pathToFileURL(local).href])) {
+      assert.equal(resolver.inspect(agent, [source]).bridge, join(local, "dist/peer-bridge.js"));
+    }
     const rel = relative(agent, local);
     for (const [packages, marker] of [
       [[local], "local"],
@@ -172,6 +176,12 @@ test("unresolved local packages defer selection unless a supported source is exp
   });
 });
 
+const nativeLayout = {
+  skip:
+    process.platform === "win32" &&
+    "Container builds require POSIX symlink targets, UID and mode checks",
+};
+
 function publish(root) {
   const cache = join(root, ".core-build");
   chmodSync(root, 0o700);
@@ -190,84 +200,92 @@ function publish(root) {
   return generation;
 }
 
-test("launcher executes the concrete bridge from the current native generation after each build", () => {
-  fixture(({ home, agent, settings, packageAt, run }) => {
-    const root = join(home, "checkout");
-    packageAt(root);
-    settings(["~/checkout"]);
-    for (let build = 0; build < 2; build++) {
-      const generation = publish(root);
-      const selected = resolver.inspect(agent, [root]);
-      assert.equal(selected.kind, "local");
-      assert.equal(selected.index, join(generation, "index.js"));
-      assert.equal(selected.bridge, join(generation, "peer-bridge.js"));
-      const result = run();
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.stdout, selected.bridge);
-    }
-  });
-});
+test(
+  "launcher executes the concrete bridge from the current native generation after each build",
+  nativeLayout,
+  () => {
+    fixture(({ home, agent, settings, packageAt, run }) => {
+      const root = join(home, "checkout");
+      packageAt(root);
+      settings(["~/checkout"]);
+      for (let build = 0; build < 2; build++) {
+        const generation = publish(root);
+        const selected = resolver.inspect(agent, [root]);
+        assert.equal(selected.kind, "local");
+        assert.equal(selected.index, join(generation, "index.js"));
+        assert.equal(selected.bridge, join(generation, "peer-bridge.js"));
+        const result = run();
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout, selected.bridge);
+      }
+    });
+  },
+);
 
-test("native entries require direct links into one intact, trusted generation", () => {
-  fixture(({ home, agent, settings, packageAt, run }) => {
-    const root = join(home, "checkout");
-    packageAt(root);
-    settings([root]);
-    const dist = join(root, "dist");
-    const link = join(dist, "index.js");
-    const previous = publish(root);
-    const generation = publish(root);
-    const index = join(generation, "index.js");
-    const reject = (reason) =>
-      assert.equal(resolver.inspect(agent, [root]).kind, "invalid-local", reason);
-    const outside = join(home, "index.js");
-    writeFileSync(outside, "");
-    rmSync(link);
-    writeFileSync(link, "");
-    reject("mixed portable and native");
-    for (const target of [
-      index,
-      relative(dist, outside),
-      relative(dist, join(previous, "index.js")),
-      relative(dist, join(generation, "peer-bridge.js")),
-      "./" + relative(dist, index),
-    ]) {
+test(
+  "native entries require direct links into one intact, trusted generation",
+  nativeLayout,
+  () => {
+    fixture(({ home, agent, settings, packageAt, run }) => {
+      const root = join(home, "checkout");
+      packageAt(root);
+      settings([root]);
+      const dist = join(root, "dist");
+      const link = join(dist, "index.js");
+      const previous = publish(root);
+      const generation = publish(root);
+      const index = join(generation, "index.js");
+      const reject = (reason) =>
+        assert.equal(resolver.inspect(agent, [root]).kind, "invalid-local", reason);
+      const outside = join(home, "index.js");
+      writeFileSync(outside, "");
       rmSync(link);
-      symlinkSync(target, link);
-      reject(target);
-    }
-    rmSync(link);
-    symlinkSync(relative(dist, index), link);
-    assert.equal(resolver.inspect(agent, [root]).kind, "local");
-    for (const path of [
-      home,
-      root,
-      dist,
-      join(root, ".core-build"),
-      generation,
-      index,
-      join(generation, "peer-bridge.js"),
-    ]) {
-      chmodSync(path, 0o770);
-      reject(path);
-      chmodSync(path, 0o700);
-    }
-    assert.equal(resolver.inspect(agent, [root]).kind, "local");
-    rmSync(index);
-    reject("broken index");
-    const result = run();
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, "");
-    symlinkSync(outside, index);
-    reject("redirected leaf");
-    rmSync(index);
-    writeFileSync(index, "", { mode: 0o600 });
-    const moved = join(home, "moved");
-    renameSync(generation, moved);
-    symlinkSync(moved, generation);
-    reject("redirected generation");
-  });
-});
+      writeFileSync(link, "");
+      reject("mixed portable and native");
+      for (const target of [
+        index,
+        relative(dist, outside),
+        relative(dist, join(previous, "index.js")),
+        relative(dist, join(generation, "peer-bridge.js")),
+        "./" + relative(dist, index),
+      ]) {
+        rmSync(link);
+        symlinkSync(target, link);
+        reject(target);
+      }
+      rmSync(link);
+      symlinkSync(relative(dist, index), link);
+      assert.equal(resolver.inspect(agent, [root]).kind, "local");
+      for (const path of [
+        home,
+        root,
+        dist,
+        join(root, ".core-build"),
+        generation,
+        index,
+        join(generation, "peer-bridge.js"),
+      ]) {
+        chmodSync(path, 0o770);
+        reject(path);
+        chmodSync(path, 0o700);
+      }
+      assert.equal(resolver.inspect(agent, [root]).kind, "local");
+      rmSync(index);
+      reject("broken index");
+      const result = run();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      symlinkSync(outside, index);
+      reject("redirected leaf");
+      rmSync(index);
+      writeFileSync(index, "", { mode: 0o600 });
+      const moved = join(home, "moved");
+      renameSync(generation, moved);
+      symlinkSync(moved, generation);
+      reject("redirected generation");
+    });
+  },
+);
 
 test("launcher rejects selected manifests without the runtime identity and declaration", () => {
   fixture(({ home, agent, settings, packageAt, run }) => {

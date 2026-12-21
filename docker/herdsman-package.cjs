@@ -77,11 +77,11 @@ function candidate(agentDir, value) {
   if (/^npm:\s*pi-herdsman(?:@|$)/.test(value)) return { kind: "npm" };
   try {
     if (value.startsWith("file://")) value = fileURLToPath(value);
-    else if (/^(?:[a-z][a-z0-9+.-]*:|git@)/i.test(value)) return;
+    else if (!path.isAbsolute(value) && /^(?:[a-z][a-z0-9+.-]*:|git@)/i.test(value)) return;
     else if (value === "~") value = homedir();
     else if (value.startsWith("~/")) value = path.join(homedir(), value.slice(2));
     const root = path.resolve(agentDir, value);
-    if (root === "/opt/pi-herdsman") return { kind: "legacy" };
+    if (value === "/opt/pi-herdsman" || root === "/opt/pi-herdsman") return { kind: "legacy" };
     if (fs.statSync(root).isFile()) return;
     const file = path.join(root, "package.json");
     const stat = fs.statSync(file, { throwIfNoEntry: false });
