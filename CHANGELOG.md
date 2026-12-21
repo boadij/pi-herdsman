@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.60.2](https://github.com/boadij/pi-herdsman/compare/v0.60.1...v0.60.2) (2026-12-21)
+
+
+### Fixes
+
+* **container:** support native local Herdsman builds across restarts ([#1410](https://github.com/boadij/pi-herdsman/issues/1410)) ([@boadij](https://github.com/boadij)) ([672fe0f](https://github.com/boadij/pi-herdsman/commit/672fe0ff12c2f6d99875da2cc6376d8ec982b371))
+
+
+### Documentation
+
+* introduce experimental Herdr Core and App support ([#1411](https://github.com/boadij/pi-herdsman/issues/1411)) ([@boadij](https://github.com/boadij)) ([ec7aaaf](https://github.com/boadij/pi-herdsman/commit/ec7aaaf58dda2a5ae5ea91cea4bdb3528d337d86))
+
 ## [0.60.1](https://github.com/boadij/pi-herdsman/compare/v0.60.0...v0.60.1) (2026-12-20)
 
 
