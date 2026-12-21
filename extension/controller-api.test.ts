@@ -6781,7 +6781,7 @@ test("project agent discovery is gated by Pi project trust", async () => {
     realFs.mkdirSync(agents, { recursive: true });
     realFs.writeFileSync(
       join(agents, "project-only.md"),
-      "---\nname: project-only\n---\nproject policy",
+      "---\nname: project-only\nthinking: high\n---\nproject policy",
     );
     pi = fakePi();
     registerExtension!(pi.pi as never);
@@ -6805,6 +6805,7 @@ test("project agent discovery is gated by Pi project trust", async () => {
       selections.at(-2)?.some((value) => value.includes("project-only")),
       true,
     );
+    assert.ok(selections.at(-2)?.some((value) => value.startsWith("scout ")));
     realFs.writeFileSync(
       join(PI_AGENTS_DIR, "project-only.md"),
       "---\nname: project-only\nmodel: global/model\n---\nglobal policy",
@@ -6819,12 +6820,12 @@ test("project agent discovery is gated by Pi project trust", async () => {
     );
     await command.handler("", context);
     const options = selections.at(-2) ?? [];
-    assert.ok(
-      options.some((value) => value.includes("project-only") && value.includes("global + project")),
-    );
-    assert.ok(
-      options.some((value) => value.includes("scout") && value.includes("bundled + global")),
-    );
+    const projectRows = options.filter((value) => value.startsWith("project-only "));
+    assert.equal(projectRows.length, 1);
+    assert.match(projectRows[0]!, /^project-only\s+model · high$/u);
+    const scoutRows = options.filter((value) => value.startsWith("scout "));
+    assert.equal(scoutRows.length, 1);
+    assert.match(scoutRows[0]!, /^scout\s+model ·/u);
     assert.ok(options.some((value) => value.startsWith("standalone-global")));
     assert.equal(
       options.some((value) => value.startsWith("standalone-global *")),

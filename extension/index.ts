@@ -766,7 +766,7 @@ export default function (pi: ExtensionAPI): void {
   registerExtensionImpl(pi);
 }
 
-type MenuItem = SelectItem & { help?: string; searchText?: string };
+type MenuItem = SelectItem & { help?: string; compactHelp?: string; searchText?: string };
 const selectMenu = async (
   ctx: ExtensionContext,
   title: string,
@@ -785,29 +785,26 @@ const selectMenu = async (
     (tui: any, theme: any, keybindings: any, done: (value: unknown) => void) => {
       const input = new Input();
       const listContainer = new Container();
-      const maxHelpCharacters = 280;
-      const helpArea = items.some((item) => collapseDisplayText(item.help, maxHelpCharacters))
-        ? new Container()
-        : undefined;
       const helpText = new TuiText("", 1, 0);
-      const emptyHelp = new Spacer(1);
-      const updateHelp = (item: SelectItem | null): void => {
-        if (!helpArea) return;
-        const help = collapseDisplayText((item as MenuItem | null)?.help, maxHelpCharacters);
-        helpArea.clear();
-        if (help) {
-          helpText.setText(theme.fg("dim", help));
-          helpArea.addChild(helpText);
-        } else {
-          helpArea.addChild(emptyHelp);
-        }
-      };
-      const maxPrimaryColumnWidth = Math.max(
-        12,
-        ...items.map((item) => visibleWidth(item.label) + 2),
-      );
-      let filtered: MenuItem[] = [...items];
+      let primaryColumnWidth = 12;
+      let filtered: MenuItem[] = [];
       let list: SelectList | undefined;
+      const hasHelp = items.some((item) => collapseDisplayText(item.help) || item.compactHelp);
+      const renderHelp = (width: number): readonly string[] => {
+        const item: MenuItem | null | undefined = list?.getSelectedItem();
+        // SelectList reserves two columns on each side and needs >10 left for a description.
+        const available = width - primaryColumnWidth - 4;
+        const compact =
+          item?.compactHelp &&
+          (width <= 40 || available <= 10 || visibleWidth(item.description ?? "") > available);
+        const help = collapseDisplayText(
+          compact ? item.compactHelp : item?.help,
+          item?.compactHelp ? Infinity : 280,
+        );
+        if (!help) return [""];
+        helpText.setText(theme.fg("dim", help));
+        return helpText.render(width);
+      };
       let previousQuery = input.getValue();
       const rebuildList = (): void => {
         const query = input.getValue();
@@ -820,20 +817,18 @@ const selectMenu = async (
         if (!filtered.length) {
           list = undefined;
           listContainer.addChild(new TuiText(theme.fg("muted", "No matching options"), 1, 0));
-          updateHelp(null);
           return;
         }
+        primaryColumnWidth = Math.max(12, ...filtered.map((item) => visibleWidth(item.label) + 2));
         list = new SelectList(filtered, 8, getSelectListTheme(), {
           minPrimaryColumnWidth: 12,
-          maxPrimaryColumnWidth,
+          maxPrimaryColumnWidth: primaryColumnWidth,
         });
         const index = query.trim() ? 0 : filtered.findIndex((item) => item.value === selectedValue);
         list.setSelectedIndex(index >= 0 ? index : 0);
         list.onSelect = (item) => done(item.value);
         list.onCancel = () => done(undefined);
-        list.onSelectionChange = updateHelp;
         listContainer.addChild(list);
-        updateHelp(list.getSelectedItem());
       };
       input.onSubmit = () => {
         const selected = list?.getSelectedItem();
@@ -852,7 +847,7 @@ const selectMenu = async (
         title,
         body,
         "Type to filter · ↑↓ navigate · Enter select · Esc back",
-        helpArea,
+        hasHelp ? { render: renderHelp, invalidate: () => helpText.invalidate() } : undefined,
       );
       return {
         get focused() {
@@ -879,7 +874,6 @@ const selectMenu = async (
                   ? 0
                   : index + 1;
               list.setSelectedIndex(next);
-              updateHelp(list.getSelectedItem());
             }
           } else if (keybindings.matches(data, "tui.select.confirm")) {
             const selected = list?.getSelectedItem();

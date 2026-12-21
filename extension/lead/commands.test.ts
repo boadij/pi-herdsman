@@ -25,6 +25,14 @@ import { fakeContext, HERDSMAN_BUILD, WORKSPACE } from "../support.ts";
 import { createLeadCommandRuntime } from "./commands.ts";
 import { pickOverrideModels } from "./override-model-picker.ts";
 
+type MenuRow = {
+  value: string;
+  compactHelp?: string;
+  description?: string;
+  help?: string;
+  searchText?: string;
+};
+
 const overridePickerModels = [
   { provider: "group/one", id: "first", name: "Alpha" },
   { provider: "group/one", id: "second", name: "Beta" },
@@ -533,7 +541,7 @@ test("Agents & definitions skips discovery before rendering and retains its sele
   assert.deepEqual(selections, ["agent-definitions", "coordinator-profiles", "agent-definitions"]);
 });
 
-test("Named project toggle inverts the enabled value inherited from project shared settings", async (t) => {
+test("Named toggles follow the selected scope while rows show each winning source", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "herdsman-project-toggle-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = root;
@@ -545,13 +553,55 @@ test("Named project toggle inverts the enabled value inherited from project shar
   const project = join(root, ".pi", "agents");
   mkdirSync(project, { recursive: true });
   mkdirSync(join(root, "agents"));
-  writeFileSync(join(root, "agents", "audit.md"), "---\nname: audit\nenabled: true\n---\n");
-  writeFileSync(join(project, "_shared.md"), "---\nenabled: false\n---\n");
+  const global = join(root, "agents", "audit.md");
+  writeFileSync(global, "---\nname: audit\nenabled: true\n---\n");
+  const shared = "---\nenabled: false\nthinking: false\nmodel: provider/alpha\n---\n";
+  writeFileSync(join(project, "_shared.md"), shared);
   const named = join(project, "audit.md");
-  writeFileSync(named, "---\nname: audit\n---\n");
-  const choices = ["agents", "audit", "enabled"];
+  writeFileSync(named, "---\nname: audit\nmodel: provider/alpha\n---\n");
+  const choices = [
+    "agents",
+    "audit",
+    "scope",
+    "global",
+    "enabled",
+    "enabled",
+    "scope",
+    "project",
+    "enabled",
+  ];
   const runtime = createLeadCommandRuntime({
-    selectMenu: async () => choices.shift(),
+    selectMenu: async (_ctx: unknown, title: string, items: MenuRow[]) => {
+      const choice = choices.shift();
+      const row = (value: string) => items.find((item) => item.value === value)!;
+      if (choice === "audit") {
+        assert.match(row("audit").description!, /^disabled.*alpha.*off/iu);
+        assert.doesNotMatch(row("audit").description!, /global|project|provider/u);
+        assert.match(row("audit").searchText!, /global.*project/u);
+      }
+      if (choice === "enabled") {
+        assert.equal(title, "audit");
+        const enabled = row("enabled");
+        assert.match(enabled.help!, /project.*agents\/_shared\.md/iu);
+        if (row("scope").description === "global") {
+          assert.equal(row("model").description, "alpha · project");
+          assert.match(row("model").help!, /provider\/alpha.*project.*audit\.md/iu);
+          assert.equal(row("thinking").description, "off · project shared");
+          assert.equal(enabled.description, "off · project shared");
+          if (choices[0] === "enabled") {
+            assert.match(enabled.help!, /global.*\bon\b.*Enter.*global.*off.*project.*off/iu);
+          } else {
+            assert.match(readFileSync(global, "utf8"), /enabled: false/u);
+            assert.match(enabled.help!, /Enter.*global.*\bon\b.*project.*off/iu);
+          }
+        } else {
+          assert.equal(row("scope").description, "project");
+          assert.equal(enabled.description, "off · shared");
+          assert.match(enabled.help!, /Enter.*\bon\b/iu);
+        }
+      }
+      return choice;
+    },
     contextAgentDefinitions: async () => ({
       definitions: discoverAgentDefinitions({ projectRoot: root }),
     }),
@@ -565,7 +615,56 @@ test("Named project toggle inverts the enabled value inherited from project shar
     isProjectTrusted: () => true,
     ui: { notify: () => {} },
   } as any);
+  assert.match(readFileSync(global, "utf8"), /enabled: true/u);
   assert.match(readFileSync(named, "utf8"), /enabled: true/u);
+  assert.equal(readFileSync(join(project, "_shared.md"), "utf8"), shared);
+});
+
+test("A changed inherited Enabled toggle is previewed again before any named write", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-toggle-preview-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(join(root, "agents"));
+  const named = join(root, "agents", "audit.md");
+  const original = "---\nname: audit\n---\n";
+  writeFileSync(named, original);
+  mkdirSync(join(root, ".pi", "agents"), { recursive: true });
+  writeFileSync(join(root, ".pi", "agents", "_shared.md"), "---\nthinking: false\n---\n");
+  const previews: string[] = [];
+  const choices = ["agents", "audit", "enabled"];
+  const runtime = createLeadCommandRuntime({
+    selectMenu: async (_ctx: unknown, _title: string, items: MenuRow[]) => {
+      const choice = choices.shift();
+      const enabled = items.find((item) => item.value === "enabled");
+      if (enabled) previews.push(enabled.help!);
+      if (choice === "enabled") {
+        const thinking = items.find((item) => item.value === "thinking")!;
+        assert.match(thinking.description!, /inherit/iu);
+        assert.match(thinking.help!, /controller/iu);
+        assert.equal(enabled?.description, "on");
+        writeFileSync(join(root, "agents", "_shared.md"), "---\nenabled: false\n---\n");
+      }
+      return choice;
+    },
+    contextAgentDefinitions: async () => ({ definitions: discoverAgentDefinitions() }),
+    getThinkingLevel: () => "high",
+    agentDefinitionEnabled,
+    inspectDefinition,
+    updateAgentOverride,
+  } as any);
+  await runtime.openDefinitionsMenu({
+    cwd: root,
+    isProjectTrusted: () => false,
+    ui: { notify: () => {} },
+  } as any);
+  assert.equal(readFileSync(named, "utf8"), original);
+  assert.match(previews[0], /Enter.*\boff\b/iu);
+  assert.match(previews[1], /_shared\.md.*Enter.*\bon\b/iu);
 });
 
 test("Shared settings repair bypasses broken inventory and confirms replacement and removal", async (t) => {
@@ -1824,6 +1923,7 @@ test("Definitions retains the last selected Agent when returning to its list", a
   const second = {
     category: "agent",
     name: "second",
+    overrideSource: "/missing/second.md",
     frontmatter: { name: "second" },
   } as any;
   const first = {
@@ -1839,14 +1939,20 @@ test("Definitions retains the last selected Agent when returning to its list", a
       roleDefinitions: [],
       projectTrusted: true,
     }),
-    selectMenu: async (_ctx: unknown, title: string, _items: any[], selected?: string) => {
+    selectMenu: async (_ctx: unknown, title: string, items: MenuRow[], selected?: string) => {
+      if (selections.length === 2) {
+        assert.match(items.find(({ value }) => value === "model")!.help!, /unavailable/iu);
+        assert.ok(items.some(({ value }) => value === "details"));
+      }
       selections.push({ title, selected });
       return results.shift();
     },
+    inspectDefinition: () => ({ definition: second, layers: [] }),
     agentDefinitionEnabled: () => true,
     getThinkingLevel: () => "high",
   } as any);
   await runtime.openDefinitionsMenu({
+    isProjectTrusted: () => false,
     ui: { notify: () => undefined },
   } as any);
   assert.deepEqual(
@@ -2087,9 +2193,7 @@ test("Managed Lead Details separate the active snapshot from the disk profile", 
   let details: any;
   let selectedCwd: string | undefined;
   const definition = {
-    category: "lead" as const,
-    name: "managed-lead",
-    path: "/managed-lead.md",
+    ...inspectDefinition("lead", "managed-lead").definition,
     frontmatter: {
       name: "managed-lead",
       inheritGlobalContext: false,
@@ -2207,8 +2311,12 @@ test("same-named Lead and Manager entries expose only applicable settings", asyn
   ];
   const profileMenus: string[][] = [];
   const runtime = createLeadCommandRuntime({
-    selectMenu: async (_ctx: unknown, title: string, items: { value: string; label: string }[]) => {
+    selectMenu: async (_ctx: unknown, title: string, items: (MenuRow & { label: string })[]) => {
       if (title === "Coordinators") {
+        for (const row of items.filter(({ value }) => value.endsWith(":shared"))) {
+          assert.equal(row.description, "automatic · automatic");
+          assert.equal(row.compactHelp, row.description);
+        }
         assert.ok(
           items.some(({ value, label }) => value === "lead:shared" && label === "shared (lead)"),
         );
@@ -2218,12 +2326,26 @@ test("same-named Lead and Manager entries expose only applicable settings", asyn
           ),
         );
       }
-      if (title === "shared") profileMenus.push(items.map(({ value }) => value));
+      if (title.startsWith("shared")) {
+        assert.match(title, /global/iu);
+        const source =
+          profileMenus.length === 0
+            ? /Manager.*fresh.*saved session.*resume/iu
+            : /Pi.*launch.*resume/iu;
+        for (const row of items.slice(0, 2)) {
+          assert.equal(row.description, "automatic");
+          assert.match(row.help!, source);
+          assert.equal(row.compactHelp, row.help);
+        }
+        profileMenus.push(items.map(({ value }) => value));
+      }
       return choices.shift();
     },
+    inspectDefinition,
     getThinkingLevel: () => "high",
   } as any);
   await runtime.openDefinitionsMenu({
+    model: { provider: "example", id: "demo" },
     isProjectTrusted: () => false,
     ui: { notify: () => undefined },
   } as any);
@@ -2238,8 +2360,16 @@ test("Coordinator Details show current prompt inputs in composition order", asyn
   const menus: { title: string; value?: string }[] = [];
   let displayed: string[] | undefined;
   const runtime = createLeadCommandRuntime({
-    selectMenu: async (_ctx: unknown, title: string) => {
+    nativeLayout: () => {},
+    selectMenu: async (_ctx: unknown, title: string, items: MenuRow[]) => {
       const value = choices.shift();
+      if (value === "details") {
+        assert.doesNotMatch(title, /editing/iu);
+        assert.deepEqual(
+          items.map((item) => item.value),
+          ["details"],
+        );
+      }
       menus.push({ title, value });
       return value;
     },
@@ -2250,9 +2380,7 @@ test("Coordinator Details show current prompt inputs in composition order", asyn
     }),
     inspectDefinition: () => ({
       definition: {
-        category: "manager" as const,
-        name: "manager",
-        path: "/profile.md",
+        ...inspectDefinition("manager", "manager").definition,
         frontmatter: { name: "manager" },
         body: "Manager profile",
       },
@@ -2329,9 +2457,7 @@ test("Chief Details use the prompt producer with global-only context", async () 
     getSystemPromptOptions: () => promptOptions,
     inspectDefinition: () => ({
       definition: {
-        category: "chief" as const,
-        name: "chief",
-        path: "/profile.md",
+        ...inspectDefinition("chief", "chief").definition,
         frontmatter: { name: "chief" },
         body: "Chief profile sentinel",
       },

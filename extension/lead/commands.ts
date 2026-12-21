@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { editSharedMarkdown } from "./shared-markdown.ts";
 import { formatShutdownOutcome, type createHierarchyShutdown } from "./shutdown.ts";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -39,6 +40,7 @@ import {
 } from "../agent-definitions.ts";
 import { isLeadExecutionMode, type LeadExecutionMode, type SpawnPlacement } from "../core.ts";
 import {
+  collapseDisplayText,
   compactModelToken,
   managedExecutionLabel,
   summarizeDefinitionLayerChanges,
@@ -63,7 +65,7 @@ type LeadCommandHost = {
   selectMenu(
     ctx: ExtensionContext,
     title: string,
-    items: readonly (SelectItem & { help?: string })[],
+    items: readonly (SelectItem & { help?: string; compactHelp?: string; searchText?: string })[],
     selectedValue?: string,
   ): Promise<string | undefined>;
   updateConfig(
@@ -603,25 +605,6 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         }
       }
     },
-    executionSettings(
-      ctx: ExtensionContext,
-      definition: AgentDefinition,
-    ): { model: string; thinking: string } {
-      return {
-        model:
-          typeof definition.frontmatter.model === "string"
-            ? compactModelToken(definition.frontmatter.model)
-            : ctx.model
-              ? `inherit · ${compactModelToken(modelToken(ctx.model))}`
-              : "inherit",
-        thinking:
-          definition.frontmatter.thinking === false
-            ? "off"
-            : typeof definition.frontmatter.thinking === "string"
-              ? definition.frontmatter.thinking
-              : `inherit · ${host.getThinkingLevel()}`,
-      };
-    },
     resolveConfiguredModel(ctx: ExtensionContext, configured: string): Model<Api> | undefined {
       const models = ctx.modelRegistry.getAll();
       const canonical = models.find(
@@ -939,7 +922,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             break definitionList;
           }
           const options = availableDefinitions.map((definition) => {
-            const { model, thinking } = this.executionSettings(ctx, definition);
+            const role = definition.frontmatter.description;
+            const help = typeof role === "string" ? collapseDisplayText(role, 280) : undefined;
             const sources = [
               definition.extensionSource ? "bundled" : undefined,
               definition.overrideSource ? "global" : undefined,
@@ -950,20 +934,37 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               .join(" + ");
             const coordinator = definition.category !== "agent";
             const launchSettings = supportsDefinitionLaunchSettings(definition);
-            const description = [
-              ...(launchSettings ? [model, thinking] : []),
-              sources && `named: ${sources}`,
-              ...(!coordinator && !host.agentDefinitionEnabled(definition) ? ["disabled"] : []),
-            ]
-              .filter(Boolean)
-              .join(" · ");
+            const disabled = !coordinator && !host.agentDefinitionEnabled(definition);
+            const { model, thinking } = definition.frontmatter;
+            const configured = typeof model === "string";
+            const fullModel = configured
+              ? model
+              : coordinator
+                ? "automatic"
+                : ctx.model
+                  ? modelToken(ctx.model)
+                  : undefined;
+            const level =
+              thinking === false
+                ? "off"
+                : typeof thinking === "string"
+                  ? thinking
+                  : coordinator
+                    ? "automatic"
+                    : `inherit · ${host.getThinkingLevel()}`;
+            const summary = (token?: string) =>
+              [disabled && "disabled", !coordinator && !configured && "inherit", token, level]
+                .filter(Boolean)
+                .join(" · ");
             return {
               value: definitionKey(definition),
               label: coordinator ? `${definition.name} (${definition.category})` : definition.name,
-              description,
-              ...(typeof definition.frontmatter.description === "string"
-                ? { help: definition.frontmatter.description }
+              description: launchSettings ? summary(compactModelToken(fullModel)) : "",
+              help,
+              ...(launchSettings
+                ? { compactHelp: [summary(fullModel), help].filter(Boolean).join(" · ") }
                 : {}),
+              ...(sources ? { searchText: `named: ${sources}` } : {}),
             };
           });
           let warningValue = "__definition_warnings__";
@@ -997,21 +998,40 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           selectedDefinitions[section] = definitionKey(selectedEntry);
           let definition = selectedEntry;
           const { category, name: selectedName } = definition;
-          const readOnly = !!host.nativeLayout && category !== "agent";
+          const launchSettings = supportsDefinitionLaunchSettings(definition);
+          const readOnly = !launchSettings || (!!host.nativeLayout && category !== "agent");
+          const inspect = () => {
+            try {
+              return host.inspectDefinition(
+                category,
+                selectedName,
+                ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {},
+              );
+            } catch (error) {
+              ctx.ui.notify(String(error), "warning");
+              return undefined;
+            }
+          };
           let selectedScope = definitionEditTargets(definition)[0]?.scope ?? "global";
           let selectedAction = readOnly ? "details" : "model";
           while (true) {
+            const previous = definitionEditTargets(definition).find(
+              ({ scope }) => scope === selectedScope,
+            );
+            const inspection = inspect();
+            if (!inspection) break;
+            definition = inspection.definition;
             const targets = definitionEditTargets(definition);
-            if (!targets.some((candidate) => candidate.scope === selectedScope)) {
+            const target = targets.find(({ scope }) => scope === selectedScope);
+            if (!readOnly && (!target || target.path !== previous?.path)) {
               ctx.ui.notify(
                 `The ${selectedScope} definition source is no longer available.`,
                 "warning",
               );
               break;
             }
-            const target = targets.find((candidate) => candidate.scope === selectedScope)!;
             const snapshotResult = (() => {
-              if (readOnly) return {};
+              if (readOnly || !target) return {};
               try {
                 return {
                   snapshot: readDefinitionEditSnapshot(definition, target),
@@ -1022,71 +1042,93 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             })();
             const snapshot = "snapshot" in snapshotResult ? snapshotResult.snapshot : undefined;
             const snapshotError = "error" in snapshotResult ? snapshotResult.error : undefined;
-            const effectiveHere = (field: "model" | "thinking" | "enabled") =>
-              field === "enabled"
-                ? host.agentDefinitionEnabled(definition)
-                : definition.frontmatter[field];
             const scopeLabel = selectedScope === "private" ? "private repo" : selectedScope;
-            const thinkingValue = (value: unknown) =>
-              value === false ? "off" : typeof value === "string" ? value : "inherit";
-            const localValue = (field: "model" | "thinking" | "enabled") =>
-              snapshot ? snapshot.frontmatter[field] : undefined;
-            const localValueLabel = (field: "model" | "thinking" | "enabled") =>
-              snapshotError
-                ? "unavailable"
-                : typeof localValue(field) === "string" || typeof localValue(field) === "boolean"
-                  ? String(localValue(field))
-                  : "inherit";
-            const managedDefinition =
-              category === "lead" && supportsDefinitionLaunchSettings(definition);
-            const launchSettings = supportsDefinitionLaunchSettings(definition);
+            const managedDefinition = category === "lead" && launchSettings;
+            const throughTarget = (scope: string) =>
+              scope === "bundled" ||
+              scope === "global" ||
+              scope === selectedScope ||
+              selectedScope === "private";
+            const atScope = ({ layers }: DefinitionInspection) =>
+              layers.filter(({ scope }) => throughTarget(scope)).at(-1)?.after;
+            const nextEnabled = atScope(inspection)?.enabled === false;
+            const display = (value: unknown) =>
+              value === false
+                ? "off"
+                : value === true
+                  ? "on"
+                  : typeof value === "string"
+                    ? value
+                    : "inherit";
+            const setting = (field: "model" | "thinking" | "enabled", label: string) => {
+              const winner = inspection.layers
+                .filter((layer) => Object.hasOwn(layer.supplied, field) && !layer.skipped?.[field])
+                .at(-1);
+              const masked = winner && !throughTarget(winner.scope);
+              const effective = display(
+                field === "enabled"
+                  ? host.agentDefinitionEnabled(definition)
+                  : (definition.frontmatter[field] ??
+                      (category === "agent" ? undefined : "automatic")),
+              );
+              const local = display(snapshot?.frontmatter[field]);
+              const origin = [masked && winner.scope, winner?.audience && "shared"]
+                .filter(Boolean)
+                .join(" ");
+              const source = winner
+                ? `${winner.scope} ${winner.audience && winner.audience !== "all" ? winner.audience + "/" : ""}${basename(winner.path)}`
+                : field === "enabled"
+                  ? "enabled by default"
+                  : category === "agent"
+                    ? "inherited from controller"
+                    : managedDefinition
+                      ? "Manager on fresh delegation, saved session on resume"
+                      : "Pi decides at launch or resume";
+              const action = !snapshot
+                ? "Edit unavailable."
+                : field === "enabled"
+                  ? `${scopeLabel} is ${display(!nextEnabled)}${local === "inherit" ? " (inherited)" : ""}. Enter turns ${scopeLabel} ${display(nextEnabled)}.`
+                  : `${masked ? `${scopeLabel}: ${local === effective ? "same value" : local}. ` : ""}Enter edits the named ${scopeLabel} override.`;
+              const unchanged = masked
+                ? field === "enabled"
+                  ? `${winner.scope} stays ${effective}.`
+                  : `${winner.scope} still wins.`
+                : "";
+              const future =
+                field === "enabled"
+                  ? "New assignments only."
+                  : category === "agent"
+                    ? "Future Agent generations only."
+                    : `Future ${managedDefinition ? "managed Lead" : "Manager"} launches only.`;
+              const help = `${effective} · ${source} · ${[action, unchanged, future].filter(Boolean).join(" ")}`;
+              return {
+                value: field,
+                label,
+                description: [field === "model" ? compactModelToken(effective) : effective, origin]
+                  .filter(Boolean)
+                  .join(" · "),
+                searchText: [scopeLabel, effective, local, source].join(" "),
+                help,
+                compactHelp: help,
+              };
+            };
             const action = await host.selectMenu(
               ctx,
-              definition.name,
+              !readOnly && targets.length === 1
+                ? `${definition.name} · Editing ${scopeLabel}`
+                : definition.name,
               [
                 ...(!readOnly && targets.length > 1
                   ? [
                       {
                         value: "scope",
                         label: "Edit scope",
-                        description: selectedScope,
+                        description: scopeLabel,
                       },
                     ]
                   : []),
-                ...(!readOnly && launchSettings
-                  ? [
-                      {
-                        value: "model",
-                        label: `Model (${scopeLabel})`,
-                        description: `${localValueLabel("model")}${typeof effectiveHere("model") === "string" ? ` · Effective here: ${effectiveHere("model")}` : ""}`,
-                        help: managedDefinition
-                          ? "Model for future managed Lead launches. Changes do not affect a running Lead."
-                          : "Model for future Agent generations. Removing a local override reveals any lower-layer value. If the effective definition omits model, fresh and resumed Agents inherit it from their immediate controller.",
-                      },
-                    ]
-                  : []),
-                ...(!readOnly && launchSettings
-                  ? [
-                      {
-                        value: "thinking",
-                        label: `Thinking (${scopeLabel})`,
-                        description: `${snapshotError ? "unavailable" : thinkingValue(localValue("thinking"))}${effectiveHere("thinking") !== undefined ? ` · Effective here: ${thinkingValue(effectiveHere("thinking"))}` : ""}`,
-                        help: managedDefinition
-                          ? "Thinking level for future managed Lead launches. Changes do not affect a running Lead."
-                          : "Thinking level for future Agent generations. Removing a local override reveals any lower-layer value. If the effective definition omits thinking, fresh and resumed Agents inherit it from their immediate controller.",
-                      },
-                    ]
-                  : []),
-                ...(category === "agent"
-                  ? [
-                      {
-                        value: "enabled",
-                        label: `Enabled (${scopeLabel})`,
-                        description: `${snapshotError ? "unavailable" : localValue("enabled") === undefined ? "inherit" : localValue("enabled") === false ? "off" : "on"} · Effective here: ${effectiveHere("enabled") === false ? "off" : "on"}`,
-                        help: "Control whether this Agent definition is available for new assignments. Running Agents are unchanged.",
-                      },
-                    ]
-                  : []),
+                ...(!readOnly ? [setting("model", "Model"), setting("thinking", "Thinking")] : []),
+                ...(category === "agent" ? [setting("enabled", "Enabled")] : []),
                 {
                   value: "details",
                   label: "Details…",
@@ -1417,34 +1459,25 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               }
               continue;
             }
-            if (!snapshot) {
+            if (!snapshot || !target) {
               if (snapshotError) ctx.ui.notify(String(snapshotError), "warning");
               continue;
             }
             if (action !== "enabled" && action !== "model" && action !== "thinking") continue;
             const field = action;
             let value: string | boolean | undefined;
-            const { layers } = host.inspectDefinition(
-              category,
-              selectedName,
-              ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {},
-            );
-            const atScope = layers
-              .filter(
-                ({ scope }) =>
-                  scope === "bundled" ||
-                  scope === "global" ||
-                  scope === selectedScope ||
-                  selectedScope === "private",
-              )
-              .at(-1)?.after;
-            if (field === "enabled") value = atScope?.enabled === false;
-            else {
+            const fresh = inspect();
+            if (!fresh) break;
+            const currentScope = atScope(fresh);
+            if (field === "enabled") {
+              value = currentScope?.enabled === false;
+              if (value !== nextEnabled) continue;
+            } else {
               const selected = await this.selectLaunchSetting(
                 ctx,
                 field,
-                localValue(field),
-                atScope?.model,
+                snapshot.frontmatter[field],
+                currentScope?.model,
               );
               if (!selected) continue;
               value = selected === "inherit" ? undefined : selected;

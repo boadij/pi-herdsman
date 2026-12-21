@@ -197,14 +197,24 @@ Ordinary usage retains its owned-session warning.
 
 Opens the native `Agents & Coordinators` category menu with `Agent definitions` and
 `Coordinator profiles`. Coordinator definitions are distinguished by category.
-Project definitions are included when Pi
-considers the project trusted. Each definition shows contributing `bundled`,
-`global`, `project`, and/or `private repo` sources. Settings default to the
-most specific existing editable source (private repository, project, then
-global); bundled-only definitions create a global override. When multiple
-sources exist, `Edit scope` lets you choose among them. Project edits affect
-the current worktree and may be included in a Git commit; private edits are
-shared by trusted linked worktrees in the same clone.
+Project definitions are included when Pi considers the project trusted.
+The list shows model and thinking for launch definitions and flags disabled
+Agents. Type `bundled`, `global`, `project`, or `private repo` to filter by
+named definition sources.
+
+Open a definition to see effective settings. A `shared` marker means a shared
+file supplies that field, not the whole definition. Highlight a setting to see
+its source and what `Enter` does. Edits apply to the named definition
+at the selected scope. A higher-priority source such as `project shared`
+can keep the effective value unchanged when you edit global settings.
+Use `Shared settings` to edit shared files or expand `Details…` with `Ctrl+O`
+to trace the full source chain.
+
+Edits default to the most specific editable named source (private repository,
+project, then global). Editing a bundled-only definition creates a global
+override. When multiple targets exist, `Edit scope` lets you choose among them.
+Project edits affect the current worktree and may be included in a Git commit;
+private edits are shared by trusted linked worktrees in the same clone.
 
 Coordinator profiles are not Agents and remain excluded as
 delegation targets. Manager/Chief profiles may nevertheless list ordinary
