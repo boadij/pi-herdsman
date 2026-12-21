@@ -57,6 +57,7 @@ Paths are relative to `extension/` unless stated otherwise.
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | Extension and role selection     | `index.ts`, `lead-runtime.ts`                                                                                                           |
 | Agent execution and recovery     | `agent-controller.ts`, `managed-agent-runtime.ts`                                                                                       |
+| Pi session identity parsing      | `pi-session-identity.ts`                                                                                                                |
 | Coordinator startup and recovery | `chief-project.ts`, `pi-session.ts`, `coordinator-session.ts`, `coordinator-startup.ts`, `coordinator-target.ts`, `manager-recovery.ts` |
 | Project discovery and work       | `project-discovery.ts`, `workspace-lifecycle.ts`, `lead/project.ts`, `lead/shutdown.ts`                                                 |
 | Authority and assignment state   | `supervision.ts`, `lock.ts`                                                                                                             |

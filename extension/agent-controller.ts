@@ -5,6 +5,7 @@ import {
   type PreparedAgentInvocation,
 } from "./terminal-backend.ts";
 import { reservePiSession } from "./pi-session.ts";
+import { sessionAgentIdentity, type AgentSessionIdentity } from "./pi-session-identity.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -1118,7 +1119,6 @@ function agentToolName(action: string): string {
 }
 
 export const AGENT_EXPECTED_BUILD_FLAG = "herdsman-expected-build";
-export const AGENT_DEFINITION_ENTRY = "pi-herdsman-agent-definition";
 export const AGENT_EXECUTION_OWNERSHIP_GUIDANCE =
   "Each unresolved unit of work has one executor. Using delegate_agent transfers that assignment's execution ownership to the Agent until it resolves. After delegation succeeds, stop executing, inspecting, or analyzing that delegated scope locally; do not assign overlapping work. Continue only concrete, necessary work clearly outside the delegated scope that you still own.";
 const AGENT_UNRESOLVED_NAVIGATION_GUIDANCE =
@@ -1766,12 +1766,6 @@ function closedAssignmentChildren(
   return [...closed.values()];
 }
 
-export type AgentSessionIdentity = {
-  sessionId: string;
-  definition: string;
-  label: string;
-};
-
 export type ManagedAgentPresence =
   | { kind: "live"; agent: any }
   | { kind: "unknown"; diagnostic: string; relatedAgents: any[] }
@@ -2054,48 +2048,6 @@ export function statusBreadcrumb(
         ]
       : [{ text: "?" }, ...definitions.reverse()];
   }
-}
-
-export function sessionAgentIdentity(
-  entries: readonly unknown[],
-  sessionId: string,
-): AgentSessionIdentity | undefined {
-  const typed = entries as ReadonlyArray<{
-    type?: unknown;
-    customType?: unknown;
-    data?: unknown;
-  }>;
-  let identity: AgentSessionIdentity | undefined;
-  for (const entry of typed) {
-    if (entry.type !== "custom" || entry.customType !== AGENT_DEFINITION_ENTRY) continue;
-    const data = entry.data;
-    if (!data || typeof data !== "object") continue;
-    const candidateSessionId = (data as { sessionId?: unknown }).sessionId;
-    if (typeof candidateSessionId !== "string" || candidateSessionId.trim() !== sessionId) continue;
-    if (
-      Object.keys(data).length !== 3 ||
-      typeof (data as { definition?: unknown }).definition !== "string" ||
-      typeof (data as { label?: unknown }).label !== "string" ||
-      !(data as { definition: string }).definition.trim() ||
-      !(data as { label: string }).label.trim()
-    )
-      throw new Error("invalid pi-herdsman-agent-definition entry");
-    const candidate = {
-      sessionId: (data as { sessionId: string }).sessionId.trim(),
-      definition: (data as { definition: string }).definition.trim(),
-      label: (data as { label: string }).label.trim(),
-    };
-    if (candidate.sessionId !== sessionId) continue;
-    if (
-      identity !== undefined &&
-      (identity.sessionId !== candidate.sessionId ||
-        identity.definition !== candidate.definition ||
-        identity.label !== candidate.label)
-    )
-      throw new Error("conflicting pi-herdsman-agent-definition entries");
-    identity = candidate;
-  }
-  return identity;
 }
 
 export function validateManagedAgentControllerIdentity(

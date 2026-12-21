@@ -171,7 +171,6 @@ import {
   collectSessionUsage,
   openOwnedAssignmentSession,
   ownedAssignmentChildren,
-  sessionAgentIdentity,
   persistedTranscriptReady as controllerPersistedTranscriptReady,
   readAgentTranscript as controllerReadAgentTranscript,
   readPersistedTranscript as controllerReadPersistedTranscript,
@@ -181,6 +180,7 @@ import {
   type AgentControllerOptions,
   visibleAgentCapabilities,
 } from "./agent-controller.ts";
+import { sessionAgentIdentity } from "./pi-session-identity.ts";
 import {
   acquireCoordinatorAdmission,
   acquireProcessLock,

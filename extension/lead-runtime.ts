@@ -127,11 +127,10 @@ import {
   verifiedHerdrAgent,
   matchesCoordinatorObservation,
   matchesExpectedSession,
-  readPiSessionHeaderId,
-  readPiSessionHeaderIdentity,
   worktreeGroupScopeFromTopology,
   runHerdr,
 } from "./herdr.ts";
+import { readPiSessionHeaderId, readPiSessionHeaderIdentity } from "./pi-session-identity.ts";
 import { verifyCoreCoordinatorOwner } from "./herdr-core.ts";
 import {
   acquireCoordinatorAdmission,

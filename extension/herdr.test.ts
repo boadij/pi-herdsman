@@ -51,7 +51,6 @@ import {
   startHerdrManagerInPane,
   matchesExpectedSession,
   readAssignmentSessionCheckout,
-  readPiSessionHeaderId,
   sameObservedSessionPath,
   sessionIdentity,
   herdrSessionId,
@@ -63,6 +62,7 @@ import {
   type HerdrStartPlacement,
   type RemovedHerdrWorktree,
 } from "./herdr.ts";
+import { readPiSessionHeaderId } from "./pi-session-identity.ts";
 import { claimProcessLock } from "./lock.ts";
 import { runtimeBuild } from "./compatibility.ts";
 import { OperationError } from "./errors.ts";

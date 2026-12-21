@@ -69,7 +69,6 @@ import support, {
   resetAgentMailbox,
   resultEntryDetails,
   leadExec,
-  sessionAgentIdentity,
   sessionContextRetired,
   registerManagedAgentContextHandlers,
   setLeadEnvironment,
@@ -92,6 +91,7 @@ import support, {
   nativeSessions,
   seedLeadRole,
 } from "./support.ts";
+import { sessionAgentIdentity } from "./pi-session-identity.ts";
 const { EXPECTED_STARTUP_MODEL_ENV } = await import("./agent-model-overrides.ts");
 const { readConfig, updateConfig } = await import("./config.ts");
 

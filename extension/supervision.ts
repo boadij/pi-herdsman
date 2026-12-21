@@ -43,7 +43,8 @@ import {
   type RequiredEvidence,
   type ResultBinding,
 } from "./storage.ts";
-import { readAssignmentSessionCheckout, readPiSessionHeaderId } from "./herdr.ts";
+import { readAssignmentSessionCheckout } from "./herdr.ts";
+import { readPiSessionHeaderId } from "./pi-session-identity.ts";
 import { isRuntimeBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
 import type { ExtensionActions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {

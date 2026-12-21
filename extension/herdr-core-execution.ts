@@ -45,8 +45,7 @@ import {
   type CoordinatorStartAttempt,
   type SupervisionRuntime,
 } from "./supervision.ts";
-import { readPiSessionHeaderIdentity } from "./herdr.ts";
-import { sessionAgentIdentity } from "./agent-controller.ts";
+import { readPiSessionHeaderIdentity, sessionAgentIdentity } from "./pi-session-identity.ts";
 import { TerminalLaunchUnverified } from "./terminal-backend.ts";
 import type {
   ExitVerifiedExecution,

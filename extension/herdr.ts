@@ -1,22 +1,13 @@
 import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  accessSync,
-  closeSync,
-  constants,
-  mkdirSync,
-  openSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
+import { accessSync, constants, mkdirSync, realpathSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 import { requireCurrentLaunchArtifact, type RuntimeBuild } from "./compatibility.ts";
 import { fail, OperationError } from "./errors.ts";
+import { readPiSessionHeaderId, readPiSessionHeaderIdentity } from "./pi-session-identity.ts";
 import { herdsmanTempRoot } from "./storage.ts";
 import type { PreparedAgentInvocation, TerminalExecution } from "./terminal-backend.ts";
 
@@ -3251,66 +3242,6 @@ export function sameObservedSessionPath(left: string, right: string): boolean {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw new Error(`could not canonicalize exact Pi session path ${left}: ${String(error)}`);
   }
-}
-// Missing/empty prospective files are unresolved; invalid content and I/O errors
-// throw so ownership matching cannot mistake them for prospective files.
-// Match Pi's 4 KiB chunks and 1 MiB scan budget, stopping at the first newline.
-// An unterminated header at the limit is accepted only after a one-byte EOF probe.
-const PI_SESSION_HEADER_BYTE_LIMIT = 1024 * 1024;
-const PI_SESSION_HEADER_READ_CHUNK_SIZE = 4 * 1024;
-export function readPiSessionHeaderId(path: string): string | undefined {
-  return readPiSessionHeaderIdentity(path)?.id;
-}
-
-export function readPiSessionHeaderIdentity(
-  path: string,
-): { id: string; cwd?: string } | undefined {
-  let fd: number;
-  try {
-    fd = openSync(path, "r");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  let content: string;
-  try {
-    const buffer = Buffer.allocUnsafe(PI_SESSION_HEADER_READ_CHUNK_SIZE);
-    const decoder = new StringDecoder("utf8");
-    content = "";
-    let length = 0;
-    let newline = -1;
-    while (length < PI_SESSION_HEADER_BYTE_LIMIT) {
-      const bytes = readSync(
-        fd,
-        buffer,
-        0,
-        Math.min(buffer.length, PI_SESSION_HEADER_BYTE_LIMIT - length),
-        length,
-      );
-      if (bytes === 0) break;
-      newline = buffer.subarray(0, bytes).indexOf(0x0a);
-      content += decoder.write(buffer.subarray(0, newline === -1 ? bytes : newline));
-      if (newline !== -1) break;
-      length += bytes;
-    }
-    if (
-      newline === -1 &&
-      length === PI_SESSION_HEADER_BYTE_LIMIT &&
-      readSync(fd, buffer, 0, 1, length) !== 0
-    )
-      throw new Error("Pi session header exceeds 1 MiB read limit");
-    if (newline === -1 && length === 0) return undefined;
-    content += decoder.end();
-  } finally {
-    closeSync(fd);
-  }
-  const header = JSON.parse(content);
-  if (header?.type !== "session" || typeof header.id !== "string" || header.id.length === 0)
-    throw new Error("Invalid Pi session header");
-  return {
-    id: header.id,
-    ...(typeof header.cwd === "string" ? { cwd: header.cwd } : {}),
-  };
 }
 export function readAssignmentSessionCheckout(assignment: {
   id: string;
