@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.61.0](https://github.com/boadij/pi-herdsman/compare/v0.60.2...v0.61.0) (2026-12-21)
+
+
+### Features
+
+* **config:** support hierarchical shared definition overlays ([#1413](https://github.com/boadij/pi-herdsman/issues/1413)) ([@boadij](https://github.com/boadij)) ([3b25aaa](https://github.com/boadij/pi-herdsman/commit/3b25aaa1b71064d1a5c7474e9011bbf2e6494d21))
+* **ui:** show shared setting origins in compact definition menus ([#1416](https://github.com/boadij/pi-herdsman/issues/1416)) ([@boadij](https://github.com/boadij)) ([37f3b2a](https://github.com/boadij/pi-herdsman/commit/37f3b2a2ab9232c9efe86f22f4fef62ce0f38d02))
+
+
+### Fixes
+
+* **smoke:** treat vanished procfs processes as gone during Core cleanup ([#1414](https://github.com/boadij/pi-herdsman/issues/1414)) ([@boadij](https://github.com/boadij)) ([5fe85bc](https://github.com/boadij/pi-herdsman/commit/5fe85bc5c8a84107197a966ad624796457ab24dd))
+
 ## [0.60.2](https://github.com/boadij/pi-herdsman/compare/v0.60.1...v0.60.2) (2026-12-21)
 
 
