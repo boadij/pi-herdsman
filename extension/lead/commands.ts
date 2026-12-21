@@ -48,6 +48,8 @@ import {
 } from "../presentation.ts";
 
 type LeadCommandHost = {
+  definitionEditing(ctx: ExtensionContext): "tui" | "core-lead" | "restricted";
+  supportsDelegationCwd: boolean;
   nativeLayout?(ctx: ExtensionContext): void;
   coreManager?: boolean;
   coreChief?: boolean;
@@ -179,6 +181,8 @@ export type RoleTarget =
 
 export type LeadCommandBaseHost = Omit<
   LeadCommandHost,
+  | "definitionEditing"
+  | "supportsDelegationCwd"
   | "isLead"
   | "openSupervisionOverview"
   | "roleActive"
@@ -694,12 +698,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       return host.selectMenu(ctx, "Thinking", thinkingItems, configuredThinking ?? "inherit");
     },
     async openSharedSettings(ctx: ExtensionCommandContext) {
-      const rolesOnly = () => {
-        const role = host.coreMenuRole?.(ctx);
-        return role === "chief" || role === "manager";
-      };
-      const context = () => ({
-        core: !!host.nativeLayout || !!host.coreMenuRole,
+      const context = (editing = host.definitionEditing(ctx)) => ({
+        core: editing !== "tui",
         projectRoot: ctx.isProjectTrusted() ? ctx.cwd : undefined,
       });
       const visibility = {
@@ -724,7 +724,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           })),
         );
         if (!scope) return;
-        const restricted = rolesOnly();
+        const restricted = host.definitionEditing(ctx) === "restricted";
         const available = targets.filter(
           (target) => target.scope === scope && (!restricted || target.audience !== "agents"),
         );
@@ -746,8 +746,9 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           })),
         );
         const selected = available.find((target) => target.audience === audience);
-        if (!selected || (rolesOnly() && selected.audience === "agents")) return;
-        const snapshot = readSharedEditSnapshot(context(), selected);
+        const editing = host.definitionEditing(ctx);
+        if (!selected || (editing === "restricted" && selected.audience === "agents")) return;
+        const snapshot = readSharedEditSnapshot(context(editing), selected);
         const { target, content, frontmatter, diagnostic } = snapshot;
         const title = `${labels[target.audience]} · ${target.path}`;
         const state = content === null ? "Absent" : diagnostic ? "Invalid" : "Present";
@@ -822,8 +823,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         }
         if (proposed === undefined || ctx.signal?.aborted) return;
         const editContext = () => {
-          if (rolesOnly()) throw new Error("Shared settings are read only for this Core role.");
-          return context();
+          const current = host.definitionEditing(ctx);
+          if (current === "restricted")
+            throw new Error("Shared settings are read only for this Core role.");
+          return context(current);
         };
         const proposal = prepareSharedEdit(snapshot, proposed, editContext());
         if (!proposal.changed) return;
@@ -851,10 +854,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       ctx: ExtensionCommandContext,
       initialSection?: "agents" | "roles",
     ): Promise<void> {
-      const coreRole = host.coreMenuRole?.(ctx);
-      const rolesOnly = coreRole && coreRole !== "lead";
-      if (rolesOnly) initialSection = undefined;
-      let selectedSection = rolesOnly ? "roles" : "agents";
+      const canEdit = (definition: AgentDefinition) => {
+        const editing = host.definitionEditing(ctx);
+        return (
+          supportsDefinitionLaunchSettings(definition) &&
+          (editing === "tui" || (editing === "core-lead" && definition.category === "agent"))
+        );
+      };
+      let selectedSection = "agents";
       const selectedDefinitions: Record<string, string | undefined> = {};
       const loadDefinitions = async (section: string, onWarning?: (message: string) => void) =>
         section === "agents"
@@ -875,6 +882,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         );
       };
       while (true) {
+        const editing = host.definitionEditing(ctx);
+        const rolesOnly = editing === "restricted";
+        if (rolesOnly) initialSection = undefined;
+        if (rolesOnly && selectedSection === "agents") selectedSection = "roles";
         const section =
           initialSection ??
           (await host.selectMenu(
@@ -893,9 +904,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               {
                 value: "roles",
                 label: "Coordinator profiles",
-                help: host.nativeLayout
-                  ? "Inspect Lead, Manager and Chief profiles without editing them. Profiles do not grant authority."
-                  : "Profiles for existing Lead, Manager, and Chief roles; these do not grant authority.",
+                help:
+                  editing !== "tui"
+                    ? "Inspect Lead, Manager and Chief profiles without editing them. Profiles do not grant authority."
+                    : "Profiles for existing Lead, Manager, and Chief roles; these do not grant authority.",
               },
               { value: "shared", label: "Shared settings" },
             ],
@@ -906,7 +918,10 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           await this.openSharedSettings(ctx);
           continue;
         }
-        if ((section !== "agents" && section !== "roles") || (rolesOnly && section === "agents"))
+        if (
+          (section !== "agents" && section !== "roles") ||
+          (section === "agents" && host.definitionEditing(ctx) === "restricted")
+        )
           return;
 
         selectedSection = section;
@@ -999,7 +1014,6 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
           let definition = selectedEntry;
           const { category, name: selectedName } = definition;
           const launchSettings = supportsDefinitionLaunchSettings(definition);
-          const readOnly = !launchSettings || (!!host.nativeLayout && category !== "agent");
           const inspect = () => {
             try {
               return host.inspectDefinition(
@@ -1013,7 +1027,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             }
           };
           let selectedScope = definitionEditTargets(definition)[0]?.scope ?? "global";
-          let selectedAction = readOnly ? "details" : "model";
+          let selectedAction = "model";
           while (true) {
             const previous = definitionEditTargets(definition).find(
               ({ scope }) => scope === selectedScope,
@@ -1021,6 +1035,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             const inspection = inspect();
             if (!inspection) break;
             definition = inspection.definition;
+            const readOnly = !canEdit(definition);
             const targets = definitionEditTargets(definition);
             const target = targets.find(({ scope }) => scope === selectedScope);
             if (!readOnly && (!target || target.path !== previous?.path)) {
@@ -1128,16 +1143,16 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                     ]
                   : []),
                 ...(!readOnly ? [setting("model", "Model"), setting("thinking", "Thinking")] : []),
-                ...(category === "agent" ? [setting("enabled", "Enabled")] : []),
+                ...(!readOnly && category === "agent" ? [setting("enabled", "Enabled")] : []),
                 {
                   value: "details",
                   label: "Details…",
                   help: "Show effective definition metadata and expanded instructions.",
                 },
               ],
-              selectedAction,
+              readOnly ? "details" : selectedAction,
             );
-            if (!action || (readOnly && action !== "details")) break;
+            if (!action || (action !== "details" && (readOnly || !canEdit(definition)))) break;
             selectedAction = action;
             if (action === "scope") {
               const chosen = await host.selectMenu(
@@ -1495,6 +1510,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               );
               break;
             }
+            if (!canEdit(latest)) return;
             const result = host.updateAgentOverride(latest, field, value, {
               scope: selectedScope,
               expectedContent: snapshot.content,
@@ -1695,16 +1711,19 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 : "Global";
           return `${enabled ? "On" : "Off"} · ${source}`;
         };
-        const available = (value: string) =>
-          !host.nativeLayout ||
-          ![
-            "agent-layout",
-            "cwd-override",
-            "auto-activate-manager",
-            "manager-git-management",
-            "manager-merge",
-            "removal-confirmation",
-          ].includes(value);
+        const available = (value: string) => {
+          if (value === "cwd-override") return host.supportsDelegationCwd;
+          return (
+            !host.nativeLayout ||
+            ![
+              "agent-layout",
+              "auto-activate-manager",
+              "manager-git-management",
+              "manager-merge",
+              "removal-confirmation",
+            ].includes(value)
+          );
+        };
         const selected = await host.selectMenu(
           ctx,
           category === "sessions"
@@ -2487,6 +2506,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     async openAgentsMenu(ctx: ExtensionCommandContext): Promise<void> {
       let selectedSection = "agent-definitions";
       while (!ctx.signal?.aborted) {
+        if (host.definitionEditing(ctx) === "restricted")
+          return this.openDefinitionsMenu(ctx, "roles");
         const selected = await host.selectMenu(
           ctx,
           "Agents & definitions",
@@ -2510,12 +2531,7 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
     openHerdsmanMenu(ctx: ExtensionCommandContext): Promise<void> {
       return openHerdsmanMenu(ctx, host, {
         execution: () => this.openExecutionMenu(ctx),
-        agents: () => {
-          const role = host.coreMenuRole?.(ctx);
-          return role && role !== "lead"
-            ? this.openDefinitionsMenu(ctx, "roles")
-            : this.openAgentsMenu(ctx);
-        },
+        agents: () => this.openAgentsMenu(ctx),
         ...(!host.nativeLayout && {
           "stop-hierarchy": () => this.confirmAndStopHierarchy(ctx),
           manager: () => this.openRoleMenu("manager", ctx),

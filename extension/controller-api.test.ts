@@ -6560,6 +6560,7 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
   resetAgentMailbox(mailbox);
   let discovered = false;
   const controller = createAgentController(pi.pi as never, {
+    supportsDelegationCwd: true,
     legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
@@ -6639,6 +6640,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const grandchildMailbox = agentMailboxPath(WORKSPACE, "immediate-child");
   const nestedContext = fakeContext();
   const nested = createAgentController(pi.pi as never, {
+    supportsDelegationCwd: true,
     legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
     scope: {
@@ -6653,6 +6655,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   let nestedResult: Promise<Record<string, unknown>> | undefined;
   let quiesced: Promise<void> | undefined;
   const controller = createAgentController(pi.pi as never, {
+    supportsDelegationCwd: true,
     legacyTerminal: legacyAgentExecution(pi.pi as never),
     ...services,
     scope: { kind: "root" },
@@ -13176,6 +13179,7 @@ test("listing and transcript action retain distinct transcript-readiness callbac
     ),
   });
   const controller = createAgentController(pi.pi as never, {
+    supportsDelegationCwd: true,
     legacyTerminal: legacyAgentExecution(pi.pi as never),
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
@@ -13514,6 +13518,7 @@ test("root assignments reject stale ownership and unauthorized cross-directory r
   const controller = createAgentController(
     pi.pi as never,
     {
+      supportsDelegationCwd: true,
       legacyTerminal: legacyAgentExecution(pi.pi as never),
       scope: { kind: "root" },
       rootDelegationPolicy: () => "all",

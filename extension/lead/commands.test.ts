@@ -496,6 +496,7 @@ test("Settings retain category selection and Agents & definitions lists its dest
 
   const agentCalls: string[][] = [];
   const agents = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     selectMenu: async (_ctx: unknown, _title: string, items: any[]) => {
       agentCalls.push(items.map((item) => item.label));
       return undefined;
@@ -510,6 +511,7 @@ test("Agents & definitions skips discovery before rendering and retains its sele
   let statusReads = 0;
   let loadedDefinitions = 0;
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     controller: { sessionSignal: () => undefined },
     loadStatusSnapshot: async () => {
       statusReads++;
@@ -571,6 +573,7 @@ test("Named toggles follow the selected scope while rows show each winning sourc
     "enabled",
   ];
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "core-lead",
     selectMenu: async (_ctx: unknown, title: string, items: MenuRow[]) => {
       const choice = choices.shift();
       const row = (value: string) => items.find((item) => item.value === value)!;
@@ -638,6 +641,7 @@ test("A changed inherited Enabled toggle is previewed again before any named wri
   const previews: string[] = [];
   const choices = ["agents", "audit", "enabled"];
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     selectMenu: async (_ctx: unknown, _title: string, items: MenuRow[]) => {
       const choice = choices.shift();
       const enabled = items.find((item) => item.value === "enabled");
@@ -665,6 +669,75 @@ test("A changed inherited Enabled toggle is previewed again before any named wri
   assert.equal(readFileSync(named, "utf8"), original);
   assert.match(previews[0], /Enter.*\boff\b/iu);
   assert.match(previews[1], /_shared\.md.*Enter.*\bon\b/iu);
+});
+
+test("Core Lead editing is rechecked after named input and shared removal confirmation", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-edit-policy-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(join(root, "agents"));
+  const named = join(root, "agents", "audit.md");
+  const original = "---\nname: audit\n---\n";
+  writeFileSync(named, original);
+  let restricted = false;
+  const choices = ["agents", "audit", "thinking", "high"];
+  const notices: string[] = [];
+  const ctx = {
+    cwd: root,
+    modelRegistry: { refresh: async () => {} },
+    isProjectTrusted: () => false,
+    ui: {
+      notify: (message: string) => notices.push(message),
+      confirm: async () => {
+        restricted = true;
+        return true;
+      },
+    },
+  } as any;
+  const runtime = createLeadCommandRuntime({
+    definitionEditing: () => (restricted ? "restricted" : "core-lead"),
+    selectMenu: async (_ctx: unknown, title: string, items: MenuRow[]) => {
+      const choice = choices.shift();
+      if (choice)
+        assert.ok(
+          items.some(({ value }) => value === choice),
+          title,
+        );
+      if (title === "Thinking") restricted = true;
+      return choice;
+    },
+    contextAgentDefinitions: async () => ({ definitions: discoverAgentDefinitions() }),
+    validThinkingLevels: ["high"],
+    getThinkingLevel: () => "off",
+    agentDefinitionEnabled,
+    inspectDefinition,
+    updateAgentOverride,
+  } as any);
+  await runtime.openDefinitionsMenu(ctx);
+  assert.ok(restricted);
+  assert.equal(readFileSync(named, "utf8"), original);
+
+  restricted = false;
+  for (const audience of ["all", "coordinators"]) {
+    choices.push("global", audience);
+    await runtime.openSharedSettings(ctx);
+    assert.match(notices.pop()!, /Read only: Core/u);
+  }
+  choices.push("global", "agents", "enabled", "false");
+  await runtime.openSharedSettings(ctx);
+  const shared = join(root, "agents", "_shared.md");
+  const created = readFileSync(shared, "utf8");
+  assert.match(created, /enabled: false/u);
+  choices.push("global", "agents", "remove");
+  await runtime.openSharedSettings(ctx);
+  assert.ok(restricted);
+  assert.match(notices.at(-1)!, /read only/iu);
+  assert.equal(readFileSync(shared, "utf8"), created);
 });
 
 test("Shared settings repair bypasses broken inventory and confirms replacement and removal", async (t) => {
@@ -701,6 +774,7 @@ test("Shared settings repair bypasses broken inventory and confirms replacement 
     },
   } as any;
   const host = {
+    definitionEditing: () => "tui",
     selectMenu: async (_ctx: unknown, title: string, items: { value: string }[]) => {
       menus.push({ title, values: items.map((item) => item.value) });
       return choices.shift();
@@ -762,6 +836,7 @@ test("Shared settings repair bypasses broken inventory and confirms replacement 
   menus.length = 0;
   const core = createLeadCommandRuntime({
     ...host,
+    definitionEditing: () => "restricted",
     nativeLayout: () => {},
     coreMenuRole: () => "manager",
   } as any);
@@ -1189,6 +1264,7 @@ test("Settings categories expose canonical rows, values and contextual help", as
   let selectedCategory: { value: string; label: string } | undefined;
   const displayedRows: [string, string][] = [];
   const host = {
+    supportsDelegationCwd: true,
     readConfig: () => DEFAULT_CONFIG,
     placementSettings: async () => ({ effective: "tab" }),
     messageLimits: async () => ({
@@ -1453,6 +1529,8 @@ test("Delegate Agents to other directories (cwd) shows the current choice and pe
   const notices: string[] = [];
   const attempts = ["off", "on", "off", undefined];
   const runtime = createLeadCommandRuntime({
+    supportsDelegationCwd: true,
+    nativeLayout: () => {},
     readConfig: () => ({ ...config }),
     updateConfig: (key: string, value: boolean) => {
       writes.push([key, value]);
@@ -1512,6 +1590,22 @@ test("Delegate Agents to other directories (cwd) shows the current choice and pe
         `Delegate Agents to other directories (cwd): ${value}. Applies to subsequent delegations and model turns.`,
     ),
   );
+});
+
+test("Unsupported delegation cwd stays hidden and rejects a stale selection without layout", async () => {
+  const menus: string[] = [];
+  const runtime = createLeadCommandRuntime({
+    supportsDelegationCwd: false,
+    readConfig: () => ({ ...DEFAULT_CONFIG, allowAgentCwdOverride: true }),
+    selectMenu: async (_ctx: unknown, title: string, items: MenuRow[]) => {
+      menus.push(title);
+      assert.ok(!items.some(({ value }) => value === "cwd-override"));
+      return menus.length === 1 ? "cwd-override" : undefined;
+    },
+    updateConfig: () => assert.fail("unsupported cwd setting changed"),
+  } as any);
+  await runtime.openSettingsCategory({ isProjectTrusted: () => false } as any, "delegation");
+  assert.deepEqual(menus, ["Delegation options"]);
 });
 
 test("Communication settings preserve the federation preference while inactive", async () => {
@@ -1934,6 +2028,7 @@ test("Definitions retains the last selected Agent when returning to its list", a
   const selections: { title: string; selected?: string }[] = [];
   const results = ["agents", "second", undefined, undefined, undefined];
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     contextAgentDefinitions: async () => ({
       definitions: [first, second],
       roleDefinitions: [],
@@ -2069,6 +2164,7 @@ test("ordinary Agent Details order native and appended context by launch mode", 
       body: "definition body",
     };
     const runtime = createLeadCommandRuntime({
+      definitionEditing: () => "tui",
       selectMenu: async () => choices.shift(),
       getThinkingLevel: () => "high",
       agentDefinitionEnabled: () => true,
@@ -2203,6 +2299,7 @@ test("Managed Lead Details separate the active snapshot from the disk profile", 
     body: "Updated disk instructions",
   };
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     selectMenu: async () => choices.shift(),
     getThinkingLevel: () => "high",
     agentDefinitionEnabled: () => true,
@@ -2311,6 +2408,8 @@ test("same-named Lead and Manager entries expose only applicable settings", asyn
   ];
   const profileMenus: string[][] = [];
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
+    nativeLayout: () => {},
     selectMenu: async (_ctx: unknown, title: string, items: (MenuRow & { label: string })[]) => {
       if (title === "Coordinators") {
         for (const row of items.filter(({ value }) => value.endsWith(":shared"))) {
@@ -2360,7 +2459,7 @@ test("Coordinator Details show current prompt inputs in composition order", asyn
   const menus: { title: string; value?: string }[] = [];
   let displayed: string[] | undefined;
   const runtime = createLeadCommandRuntime({
-    nativeLayout: () => {},
+    definitionEditing: () => "core-lead",
     selectMenu: async (_ctx: unknown, title: string, items: MenuRow[]) => {
       const value = choices.shift();
       if (value === "details") {
@@ -2451,6 +2550,7 @@ test("Chief Details use the prompt producer with global-only context", async () 
     ],
   };
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     selectMenu: async () => choices.shift(),
     getThinkingLevel: () => "high",
     agentDefinitionEnabled: () => true,
@@ -2530,6 +2630,7 @@ test("Definitions lists and displays misplaced-definition warnings without editi
   const notices: [string, string | undefined][] = [];
   const results = ["agents", "__definition_warnings__", undefined, undefined];
   const runtime = createLeadCommandRuntime({
+    definitionEditing: () => "tui",
     contextAgentDefinitions: async (_ctx: unknown, onWarning?: (message: string) => void) => {
       onWarning?.(warning);
       return {

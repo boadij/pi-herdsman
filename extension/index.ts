@@ -1179,6 +1179,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     AgentControllerOptions,
     "scope" | "build" | "onWorkChanged" | "onWorktreeRemoved"
   > = {
+    supportsDelegationCwd: terminalEnvironment === "herdr",
     afterRequestPublishedForTest: lockHooks?.afterRequestPublished,
     legacyTerminal: legacyAgentExecution(pi),
     extensionPath: HERDSMAN_EXTENSION_PATH,

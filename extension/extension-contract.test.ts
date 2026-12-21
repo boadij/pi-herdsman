@@ -343,6 +343,44 @@ async function invokeBeforeAgentStart(
     : result;
 }
 
+test("Core root omits and refuses explicit delegate cwd even with the global opt-in", async (t) => {
+  setLeadEnvironment();
+  const keys = [
+    ...Object.keys(process.env).filter((key) => key.startsWith("HERDR_")),
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "PI_SUBAGENT_CHILD",
+    "PI_SUBAGENT_PARENT_SESSION",
+  ];
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  const configPath = join(PI_AGENT_ROOT, "pi-herdsman", "config.json");
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    realFs.rmSync(configPath, { force: true });
+  });
+  for (const key of keys) delete process.env[key];
+  process.env.HC_TERMINAL_ID = "t1";
+  process.env.HC_TERMINAL_SOCKET = join(testTmpRoot, "core.sock");
+  realFs.mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, JSON.stringify({ allowAgentCwdOverride: true }));
+  const pi = fakePi();
+  registerExtension!(pi.pi as never);
+  const delegate = pi.tools.find((tool) => tool.name === "delegate_agent")!;
+  assert.ok(!("cwd" in delegate.parameters.properties));
+  const denied = await delegate.execute(
+    "core-cwd",
+    { definition: "agent", task: "work", cwd: "." },
+    undefined,
+    undefined,
+    fakeContext(),
+  );
+  assert.equal(denied.details.error.category, "invalid_request");
+  assert.match(denied.details.error.message, /Operation not supported by Core/);
+});
+
 async function assertLiveDelegateSchema(
   pi: ReturnType<typeof fakePi>,
   context: ExtensionContext,
