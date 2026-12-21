@@ -53,6 +53,8 @@ import {
   candidateArgs,
   promptContinuationRoot,
   candidateStartObservationError,
+  candidateStartObserver,
+  crashOperation,
   distinctPaneCount,
   parseToolSnapshots,
   chiefTreeBranchPlan,
@@ -479,6 +481,95 @@ test("core failure retains bounded process observation without raw errors", () =
     correlation: null,
   });
   assert.doesNotMatch(JSON.stringify(evidence), /PRIVATE/);
+});
+
+test("candidate diagnostics distinguish missing and mismatched evidence without extending the stall", async () => {
+  const ctx = { scenario: "agent-terminal-failure" };
+  const observe = candidateStartObserver(ctx);
+  const inspect = async (processes: unknown[]) =>
+    (
+      await inspectPaneProcesses(
+        ["PRIVATE-pane"],
+        null,
+        async () => ({ process_info: { foreground_processes: processes } }),
+        "/PRIVATE/candidate",
+        "/PRIVATE/integration",
+        "candidate-start",
+      )
+    ).records;
+  observe(await inspect([{ pid: 987654, name: "PRIVATE-name" }]));
+  observe();
+  const mismatch = await inspect([
+    { pid: 987654, argv: ["pi", "--extension", "/PRIVATE/candidate"] },
+  ]);
+  let polls = 0;
+  await assert.rejects(
+    waitForEvidence(
+      ctx,
+      "candidate-start",
+      () => {
+        polls++;
+        return { done: false, progress: observe(mismatch) };
+      },
+      { timeoutMs: 1000, stallMs: 20, pollMs: 1 },
+    ),
+    { code: "SMOKE_STALLED" },
+  );
+  const summary = sanitizedFailureEvidence(ctx, null, "STALLED", "PASS").tuiDiagnostics?.candidate;
+  assert.ok(summary && isRecord(summary.first) && isRecord(summary.last));
+  assert.equal(summary.first.category, "missing");
+  assert.equal(summary.last.category, "mismatched");
+  assert.equal(summary.last.supportedInvocation, true);
+  assert.equal(summary.last.candidateExtensionMatch, true);
+  assert.equal(summary.last.integrationExtensionMatch, false);
+  assert.equal(summary.witnessEnabled, false);
+  assert.equal(summary.unavailable, 1);
+  assert.equal(summary.mismatched, polls);
+  assert.equal(summary.observations, polls + 2);
+  assert.ok(polls > 1);
+  for (let i = 0; i < 100_001; i++) observe(mismatch);
+  const records = await inspect([
+    { pid: 987654, cmdline: "pi --extension /PRIVATE/candidate --extension /PRIVATE/integration" },
+  ]);
+  assert.deepEqual(observe(records, [{ pid: 987654 }]), { pids: [987654] });
+  const success = sanitizedFailureEvidence(ctx, null, "SCENARIO_FAIL", "PASS").tuiDiagnostics
+    ?.candidate;
+  assert.equal(success?.observations, 100_000);
+  assert.equal(success?.matchSource, "cmdline");
+  assert.ok(JSON.stringify(success).length < 600);
+  assert.doesNotMatch(JSON.stringify(success), /PRIVATE|987654/);
+});
+
+test("restart failure diagnostics retain the operation and rethrow without exposing arbitrary command output", async () => {
+  for (const [stage, code, signal, herdrCode, category] of [
+    ["crash-recovery-owner-tab-create", 7, null, "workspace_not_found", "exit"],
+    ["crash-recovery-server-start", null, "SIGTERM", "PRIVATE", "signal"],
+    ["crash-recovery-server-status", 987654, null, "PRIVATE", "unclassified"],
+    ["crash-recovery-owner-reopened", "SMOKE_STALLED", null, "PRIVATE", "SMOKE_STALLED"],
+  ] as const) {
+    const ctx = { scenario: "agent-crash-recovery" };
+    const error = Object.assign(new Error("PRIVATE session /PRIVATE/path"), {
+      code,
+      signal,
+      stderr: JSON.stringify({ error: { code: herdrCode, message: "PRIVATE" } }),
+    });
+    await assert.rejects(
+      crashOperation(ctx, stage, () => {
+        throw error;
+      }),
+      (caught) => caught === error,
+    );
+    const evidence = sanitizedFailureEvidence(ctx, { error }, "SCENARIO_FAIL", "PASS");
+    const failure = evidence.tuiDiagnostics?.restartFailure;
+    assert.equal(evidence.stage, stage);
+    assert.equal(failure?.stage, stage);
+    assert.equal(failure?.category, category);
+    assert.equal(failure?.exit, code === 7 ? 7 : null);
+    assert.equal(failure?.signal, signal);
+    assert.equal(failure?.herdrCode, herdrCode === "PRIVATE" ? null : herdrCode);
+    assert.ok(typeof failure?.elapsedMs === "number" && failure.elapsedMs >= 0);
+    assert.doesNotMatch(JSON.stringify(failure), /PRIVATE|987654/);
+  }
 });
 
 test("crash-recovery failure evidence bounds continuation category and recovery path", () => {
@@ -5273,6 +5364,23 @@ test("crash-recovery preserves server restart without local Herdr PID signaling"
   assert.ok(restartStart >= 0 && restartEnd > restartStart, "nested Herdr restart helper missing");
   const restart = source.slice(restartStart, restartEnd);
   assert.doesNotMatch(restart, /process\.kill\(/);
+  assert.deepEqual(
+    Array.from(
+      (restart + body).matchAll(/crashOperation\(\s*ctx,\s*"crash-recovery-([a-z-]+)"/gu),
+      (match) => match[1],
+    ),
+    [
+      "server-stop",
+      "server-stopped",
+      "server-start",
+      "server-ready",
+      "server-status",
+      "owner-tab-create",
+      "owner-pane-launch",
+      "owner-reopened",
+      "owner-prompt",
+    ],
+  );
 });
 
 test("crash-recovery uses the latest successful list_agents result after restart prompt", () => {

@@ -40,6 +40,8 @@ import {
   initialCoreEvidence,
   sanitizedFailureEvidence,
   observeCoreManagerActivation,
+  checkCoreManagerActivation,
+  classifySmokeFailure,
   coreManagerDescriptorMatches,
   coreProfileManagerObserver,
   stopHerdrCoreServer,
@@ -990,6 +992,49 @@ test("Core Manager screen errors redact paths with spaces through the end of the
       );
       assert.ok(diagnostic.includes(placeholder));
     }
+  }
+});
+
+test("Core Manager activation failures expose only bounded allowlisted reasons", () => {
+  const message = "/private/project session-123 PRIVATE_SCREEN " + "x".repeat(10_000);
+  function verify(result, reason) {
+    assert.throws(
+      () => checkCoreManagerActivation(result),
+      (error) => {
+        assert.equal(classifySmokeFailure("scenario", error), "SCENARIO_FAIL");
+        assert.equal(error.reason, reason);
+        const diagnostic = formatSmokeFailure(error, "core-manager-activation");
+        assert.ok(diagnostic.includes("reason: " + reason));
+        assert.ok(diagnostic.length <= 8192);
+        assert.doesNotMatch(diagnostic, /private|session-123|PRIVATE_SCREEN|PrivateError|xxxxx/u);
+        return true;
+      },
+    );
+  }
+  for (const reason of [
+    "provider-verification-failed",
+    "manager-status-malformed",
+    "manager-status-unavailable",
+    "terminal-read-missing-text",
+    "terminal-read-failed",
+  ])
+    verify({ errors: [reason] }, reason);
+  verify({ errors: [message] }, "observation-unknown");
+  for (const category of [
+    "socket-path-required",
+    "manager-requirement",
+    "manager-conflict",
+    "repository-unverified",
+    "manager-identity-changed",
+    "coordination-persist-failed",
+    message,
+  ]) {
+    const indicators = { transitionError: { category, name: "PrivateError", message } };
+    verify({ errors: [], indicators }, category === message ? "transition-unknown" : category);
+    checkCoreManagerActivation({ errors: [], indicators, status: { live: true } });
+  }
+  for (const stage of ["core-manager-marker-write", "core-manager-readiness-send"]) {
+    assert.ok(formatSmokeFailure(new Error(message), stage).startsWith("stage: " + stage + "\n"));
   }
 });
 

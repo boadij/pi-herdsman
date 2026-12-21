@@ -471,7 +471,49 @@ export async function observeCoreManagerActivation({ verifyProvider, readStatus,
 }
 
 const SMOKE_DIAGNOSTIC_LIMIT = 8192;
+const CORE_OBSERVATION_REASONS = new Set([
+  "provider-verification-failed",
+  "manager-status-malformed",
+  "manager-status-unavailable",
+  "terminal-read-missing-text",
+  "terminal-read-failed",
+]);
+const CORE_TRANSITION_REASONS = new Set([
+  "socket-path-required",
+  "manager-requirement",
+  "manager-conflict",
+  "repository-unverified",
+  "manager-identity-changed",
+  "coordination-persist-failed",
+]);
+
+export function checkCoreManagerActivation({ errors, status, indicators }) {
+  if (errors.length) {
+    const error = new Error(
+      "Core Manager activation observation unavailable: " + errors.join(", "),
+    );
+    error.reason = CORE_OBSERVATION_REASONS.has(errors[0]) ? errors[0] : "observation-unknown";
+    throw error;
+  }
+  if (!status && indicators?.transitionError) {
+    const { category, name, message } = indicators.transitionError;
+    const error = new Error(
+      "Core Manager activation surfaced " +
+        category +
+        (name ? " (" + name + ")" : "") +
+        ": " +
+        message,
+    );
+    error.reason = CORE_TRANSITION_REASONS.has(category) ? category : "transition-unknown";
+    throw error;
+  }
+}
+
 const SMOKE_SAFE_CODES = new Set([
+  ...CORE_OBSERVATION_REASONS,
+  ...CORE_TRANSITION_REASONS,
+  "observation-unknown",
+  "transition-unknown",
   "request-validation-refused",
   "request-correlation-refused",
   "request-size-refused",
@@ -574,6 +616,8 @@ const SMOKE_STAGE_LABELS = new Set([
   "core-chief-profile-startup",
   "core-chief-profile-shutdown",
   "core-manager-activation",
+  "core-manager-marker-write",
+  "core-manager-readiness-send",
   "core-manager-lead-identity",
   "core-manager-ordinary-lead-admission",
   "core-manager-readonly-preflight",
@@ -585,10 +629,17 @@ const SMOKE_STAGE_LABELS = new Set([
   "crash-recovery-new-generation",
   "crash-recovery-outcome",
   "crash-recovery-owner-reopened",
+  "crash-recovery-owner-prompt",
   "crash-recovery-parent-steer-result",
   "crash-recovery-ready",
   "crash-recovery-restored-controller-list",
+  "crash-recovery-server-stop",
   "crash-recovery-server-stopped",
+  "crash-recovery-server-start",
+  "crash-recovery-server-ready",
+  "crash-recovery-server-status",
+  "crash-recovery-owner-tab-create",
+  "crash-recovery-owner-pane-launch",
   "crash-recovery-stop-receipt-persisted",
   "deep-chain-delegation",
   "descendant-cleanup",
@@ -4255,10 +4306,10 @@ export async function promptContinuationRoot(
   await prompt(ctx, ["agent", "prompt", ctx.rootPaneId, ctx.initialPrompt]);
 }
 
-async function waitForNestedHerdr(ctx) {
+async function waitForNestedHerdr(ctx, stage = "nested-herdr-ready") {
   return waitForEvidence(
     ctx,
-    "nested-herdr-ready",
+    stage,
     async () => {
       const result = await tryNestedCommand(ctx, ["pane", "list"]);
       return result.ok
@@ -4342,11 +4393,13 @@ async function startCandidate(ctx) {
   });
   const simulatedCore = ctx.scenario === "herdr-tui" && ctx.simulated;
 
+  const observeStart = candidateStartObserver(ctx);
   const started = await waitForEvidence(
     ctx,
     "candidate-start",
     async () => {
       const observed = await observeCandidatePane(ctx, paneId);
+      if (!observed.ok) observeStart();
       const observationError = candidateStartObservationError(observed, paneId);
       if (observationError) return observationError;
       const matches = candidateProcess(
@@ -4372,12 +4425,7 @@ async function startCandidate(ctx) {
       return {
         done: simulatedCore ? !!root : matches.length > 0,
         value: simulatedCore ? root : paneId,
-        progress: {
-          pids: matches
-            .map((proc) => proc.pid)
-            .filter(Boolean)
-            .sort(),
-        },
+        progress: observeStart(inspection.records, matches),
         evidence: {
           processRecords: sanitizedProcessRecords(inspection.records),
         },
@@ -7050,6 +7098,70 @@ function supportedPiInvocation(proc) {
   );
 }
 
+// Only summaries built here are shared by the private artifact and the console.
+const tuiDiagnostics = Symbol("tuiDiagnostics");
+const matchSources = ["argv", "cmdline", "process-title", "mac-startup"];
+
+function diagnosticElapsed(start) {
+  return Math.min(3_600_000, Math.max(0, Date.now() - start));
+}
+
+export function candidateStartObserver(ctx) {
+  const started = Date.now();
+  const enabled = ["agent-terminal-failure", "agent-crash-recovery"].includes(ctx.scenario);
+  const summary = {
+    witnessEnabled: !!ctx.macStartup,
+    observations: 0,
+    missing: 0,
+    mismatched: 0,
+    unavailable: 0,
+    matched: 0,
+  };
+  if (enabled) ctx[tuiDiagnostics] = { candidate: summary };
+  return (records, matches = []) => {
+    if (enabled) {
+      const source = records?.find((r) =>
+        matchSources.includes(r.processMatchSource),
+      )?.processMatchSource;
+      const category = !records
+        ? "unavailable"
+        : source
+          ? "matched"
+          : records.some((r) => (r.argvPresent ? r.argvLength > 0 : r.cmdlineNonempty))
+            ? "mismatched"
+            : "missing";
+      summary.observations = Math.min(100_000, summary.observations + 1);
+      summary[category] = Math.min(100_000, summary[category] + 1);
+      summary.last = {
+        category,
+        elapsedMs: diagnosticElapsed(started),
+        supportedInvocation: records?.some((r) => r.supportedInvocation === true) ?? false,
+        candidateExtensionMatch:
+          records?.some((r) =>
+            r.argvPresent
+              ? r.candidateExtensionArgMatch === true
+              : r.candidateExtensionCmdlineMatch === true,
+          ) ?? false,
+        integrationExtensionMatch:
+          records?.some((r) =>
+            r.argvPresent
+              ? r.integrationExtensionArgMatch === true
+              : r.integrationExtensionCmdlineMatch === true,
+          ) ?? false,
+      };
+      summary.first ??= summary.last;
+      if (source) summary.matchSource = source;
+    }
+    // Only matched PIDs count as progress, never diagnostic activity.
+    return {
+      pids: matches
+        .map((proc) => proc.pid)
+        .filter(Boolean)
+        .sort(),
+    };
+  };
+}
+
 function candidateProcessMatch(proc, extension, integration) {
   if (proc[verifiedMacStartup]) return "mac-startup";
   if (Array.isArray(proc.argv)) {
@@ -7160,6 +7272,14 @@ export async function inspectPaneProcesses(
               integrationExtensionArgMatch:
                 Array.isArray(proc.argv) && hasExtensionArg(proc.argv, integration),
               cmdlinePresent: typeof proc.cmdline === "string",
+              ...(stage === "candidate-start"
+                ? {
+                    cmdlineNonempty: typeof proc.cmdline === "string" && !!proc.cmdline.trim(),
+                    integrationExtensionCmdlineMatch:
+                      typeof proc.cmdline === "string" &&
+                      commandLineHasPath(proc.cmdline, integration),
+                  }
+                : {}),
               supportedInvocation: supportedPiInvocation(proc),
               candidateExtensionCmdlineMatch:
                 typeof proc.cmdline === "string" && commandLineHasPath(proc.cmdline, extension),
@@ -7456,34 +7576,85 @@ async function smokeManagedAgentRecords(ctx, agents) {
   );
 }
 
+export async function crashOperation(ctx, stage, operation) {
+  markStage(ctx, stage);
+  const started = Date.now();
+  try {
+    return await operation(stage);
+  } catch (error) {
+    const code = error?.code;
+    const herdrCode = herdrErrorCode(error);
+    const exit = Number.isInteger(code) && code >= 0 && code <= 255 ? code : null;
+    const signal = error?.signal
+      ? ["SIGTERM", "SIGKILL", "SIGINT"].includes(error.signal)
+        ? error.signal
+        : "other"
+      : null;
+    const diagnostics = (ctx[tuiDiagnostics] ??= {});
+    diagnostics.restartFailure = {
+      stage: smokeErrorLabel(stage, "unknown"),
+      elapsedMs: diagnosticElapsed(started),
+      category: [
+        "SMOKE_STALLED",
+        "SMOKE_TIMEOUT",
+        "SMOKE_PROTOCOL",
+        "SMOKE_EVIDENCE",
+        "ERR_ASSERTION",
+      ].includes(code)
+        ? code
+        : signal
+          ? "signal"
+          : exit !== null
+            ? "exit"
+            : "unclassified",
+      exit,
+      signal,
+      herdrCode: ["pane_not_found", "workspace_not_found", "tab_not_found"].includes(herdrCode)
+        ? herdrCode
+        : null,
+    };
+    throw error;
+  }
+}
+
 async function restartNestedHerdr(ctx) {
-  await run("herdr", ["server", "stop"], {
-    env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
+  await crashOperation(ctx, "crash-recovery-server-stop", async () => {
+    await run("herdr", ["server", "stop"], {
+      env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
+    });
   });
-  await waitForEvidence(
-    ctx,
-    "crash-recovery-server-stopped",
-    async () => {
-      const status = await tryHerdr(["status", "--json"], {
-        env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
-        timeout: OBSERVATION_TIMEOUT_MS,
-      });
-      return {
-        done: !status.ok || status.value?.server?.running === false,
-        observationError: status.ok ? undefined : status.error,
-        evidence: status.ok ? status.value?.server : undefined,
-      };
-    },
-    { timeoutMs: 30_000, stallMs: CONTROL_STALL_MS, pollMs: 200 },
-  );
-  await run(
-    "herdr",
-    ["pane", "run", ctx.owned.hostPaneId, shellCommand(["herdr", "--session", ctx.sessionName])],
-    { env: ctx.parentEnv },
-  );
-  await waitForNestedHerdr(ctx);
-  const status = await nestedCommand(ctx, ["status", "--json"]);
-  requireNestedHerdrServer(status, ctx.sessionName, ctx.nestedServerVersion);
+  await crashOperation(ctx, "crash-recovery-server-stopped", async (stage) => {
+    await waitForEvidence(
+      ctx,
+      stage,
+      async () => {
+        const status = await tryHerdr(["status", "--json"], {
+          env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
+          timeout: OBSERVATION_TIMEOUT_MS,
+        });
+        return {
+          done: !status.ok || status.value?.server?.running === false,
+          observationError: status.ok ? undefined : status.error,
+          evidence: status.ok ? status.value?.server : undefined,
+        };
+      },
+      { timeoutMs: 30_000, stallMs: CONTROL_STALL_MS, pollMs: 200 },
+    );
+  });
+  await crashOperation(ctx, "crash-recovery-server-start", async () => {
+    await run(
+      "herdr",
+      ["pane", "run", ctx.owned.hostPaneId, shellCommand(["herdr", "--session", ctx.sessionName])],
+      { env: ctx.parentEnv },
+    );
+  });
+  await crashOperation(ctx, "crash-recovery-server-ready", async (stage) => {
+    await waitForNestedHerdr(ctx, stage);
+  });
+  await crashOperation(ctx, "crash-recovery-server-status", async () => {
+    const status = await nestedCommand(ctx, ["status", "--json"]);
+    requireNestedHerdrServer(status, ctx.sessionName, ctx.nestedServerVersion);
+  });
 }
 
 async function runAgentCrashRecoverySmoke(ctx) {
@@ -7592,56 +7763,64 @@ async function runAgentCrashRecoverySmoke(ctx) {
     "captured target mailbox owner identity mismatch",
   );
   await restartNestedHerdr(ctx);
-  const created = await nestedCommand(ctx, [
-    "tab",
-    "create",
-    "--workspace",
-    ctx.rootWorkspaceId,
-    "--cwd",
-    ctx.rootCwd,
-    "--label",
-    "smoke-crash-owner-reopen",
-    "--no-focus",
-  ]);
-  const ownerPane = created.root_pane;
-  assert.ok(ownerPane?.pane_id, "could not create isolated owner controller pane");
-  ctx.rootPaneId = ownerPane.pane_id;
-  const restartPrompt = `PI_HERDSMAN_CRASH_RECOVERY_AFTER_RESTART target session: ${ctx.crashRecovery.target.sessionPath}. Inspect list_agents. If smoke-crash-parent lists steer_agent, try steering it once and verify the receiverless request is rejected; do not retry. Do not stop or continue any Agent until the harness authorizes one exact recovery action.`;
-  const args = candidateArgs({
-    candidateExtension: ctx.candidateExtension,
-    herdrStateExtension: ctx.herdrStateExtension,
-    simulatedProviderExtension: ctx.simulatedProviderExtension,
-    model: ctx.model,
+  await crashOperation(ctx, "crash-recovery-owner-tab-create", async () => {
+    const created = await nestedCommand(ctx, [
+      "tab",
+      "create",
+      "--workspace",
+      ctx.rootWorkspaceId,
+      "--cwd",
+      ctx.rootCwd,
+      "--label",
+      "smoke-crash-owner-reopen",
+      "--no-focus",
+    ]);
+    const ownerPane = created.root_pane;
+    assert.ok(ownerPane?.pane_id, "could not create isolated owner controller pane");
+    ctx.rootPaneId = ownerPane.pane_id;
   });
-  await run(
-    "herdr",
-    [
-      "pane",
-      "run",
-      ctx.rootPaneId,
-      rootCandidateCommand(
-        worktreePiCommand([...args, "--session", ctx.crashRecovery.ownerSessionPath]),
-      ),
-    ],
-    { env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName) },
-  );
-  await waitForEvidence(
-    ctx,
-    "crash-recovery-owner-reopened",
-    async () => {
-      const agents = await tryNestedCommand(ctx, ["agent", "list"]);
-      if (!agents.ok) return { done: false, observationError: agents.error };
-      const owner = (agents.value.agents ?? []).find(
-        (agent) =>
-          agent.pane_id === ctx.rootPaneId &&
-          agent.agent_session?.kind === "path" &&
-          resolve(agent.agent_session.value) === ctx.crashRecovery.ownerSessionPath,
-      );
-      return { done: !!owner, value: owner };
-    },
-    { timeoutMs: 30_000, stallMs: CONTROL_STALL_MS, pollMs: 200 },
-  );
-  await nestedCommand(ctx, ["agent", "prompt", ctx.rootPaneId, restartPrompt]);
+  const restartPrompt = `PI_HERDSMAN_CRASH_RECOVERY_AFTER_RESTART target session: ${ctx.crashRecovery.target.sessionPath}. Inspect list_agents. If smoke-crash-parent lists steer_agent, try steering it once and verify the receiverless request is rejected; do not retry. Do not stop or continue any Agent until the harness authorizes one exact recovery action.`;
+  await crashOperation(ctx, "crash-recovery-owner-pane-launch", async () => {
+    const args = candidateArgs({
+      candidateExtension: ctx.candidateExtension,
+      herdrStateExtension: ctx.herdrStateExtension,
+      simulatedProviderExtension: ctx.simulatedProviderExtension,
+      model: ctx.model,
+    });
+    await run(
+      "herdr",
+      [
+        "pane",
+        "run",
+        ctx.rootPaneId,
+        rootCandidateCommand(
+          worktreePiCommand([...args, "--session", ctx.crashRecovery.ownerSessionPath]),
+        ),
+      ],
+      { env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName) },
+    );
+  });
+  await crashOperation(ctx, "crash-recovery-owner-reopened", async (stage) => {
+    await waitForEvidence(
+      ctx,
+      stage,
+      async () => {
+        const agents = await tryNestedCommand(ctx, ["agent", "list"]);
+        if (!agents.ok) return { done: false, observationError: agents.error };
+        const owner = (agents.value.agents ?? []).find(
+          (agent) =>
+            agent.pane_id === ctx.rootPaneId &&
+            agent.agent_session?.kind === "path" &&
+            resolve(agent.agent_session.value) === ctx.crashRecovery.ownerSessionPath,
+        );
+        return { done: !!owner, value: owner };
+      },
+      { timeoutMs: 30_000, stallMs: CONTROL_STALL_MS, pollMs: 200 },
+    );
+  });
+  await crashOperation(ctx, "crash-recovery-owner-prompt", async () => {
+    await nestedCommand(ctx, ["agent", "prompt", ctx.rootPaneId, restartPrompt]);
+  });
 
   const reopenedOwner = await waitForEvidence(
     ctx,
@@ -14841,9 +15020,7 @@ function sanitizedProcessRecords(records) {
     parentPid: pid(record?.parentPid),
     processName: ["pi", "node", "other"].includes(record?.processName) ? record.processName : null,
     processMatch: record?.processMatch === true,
-    processMatchSource: ["argv", "cmdline", "process-title", "mac-startup"].includes(
-      record?.processMatchSource,
-    )
+    processMatchSource: matchSources.includes(record?.processMatchSource)
       ? record.processMatchSource
       : null,
     ...(["candidate-start", "core-gate"].includes(record?.stage)
@@ -15086,6 +15263,7 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
     mode: ctx.simulated ? "simulated" : "live",
     outcome,
     stage: ctx.stage ?? "setup",
+    ...(ctx[tuiDiagnostics] ? { tuiDiagnostics: ctx[tuiDiagnostics] } : {}),
     errorCode: SMOKE_SAFE_ERROR_CODES.has(failure?.error?.code)
       ? failure.error.code
       : failure?.error?.code === undefined
@@ -16212,24 +16390,9 @@ export default (pi) => {
           ctx.managerScenario.activationObservations.push(observation);
           ctx.managerScenario.activationObservations =
             ctx.managerScenario.activationObservations.slice(-32);
-          if (result.errors.length)
-            throw new Error(
-              "Core Manager activation observation unavailable: " + result.errors.join(", "),
-            );
+          checkCoreManagerActivation(result);
           const status = result.status;
-          if (!status) {
-            if (observation.indicators?.transitionError)
-              throw new Error(
-                "Core Manager activation surfaced " +
-                  observation.indicators.transitionError.category +
-                  (observation.indicators.transitionError.name
-                    ? " (" + observation.indicators.transitionError.name + ")"
-                    : "") +
-                  ": " +
-                  observation.indicators.transitionError.message,
-              );
-            return { done: false };
-          }
+          if (!status) return { done: false };
           if (!result.indicators?.commandFeedback.includes("manager-activated"))
             return { done: false };
           requireSmokeEvidence(
@@ -16256,6 +16419,7 @@ export default (pi) => {
             managerSessionId: rootId,
             sessionFile: managerLease.piSessionFile,
           });
+          markStage(ctx, "core-manager-marker-write");
           await writeFile(
             join(paths.root, "manager-active.json"),
             JSON.stringify({
@@ -16270,6 +16434,7 @@ export default (pi) => {
         },
         timing,
       );
+      markStage(ctx, "core-manager-readiness-send");
       await send("CORE_MANAGER_READINESS_TURN");
       await waitForEvidence(
         ctx,
@@ -17992,6 +18157,7 @@ async function main() {
         reportSuccessEvidenceWriteError(error);
       }
     }
+    if (ctx[tuiDiagnostics]) console.log(`TUI diagnostics: ${JSON.stringify(ctx[tuiDiagnostics])}`);
     if (failure && ctx.failureArtifact) await reportFinalFailureEvidence(ctx.failureArtifact);
     if (!failure && !cleanupError) console.log(`smoke ${scenario}: PASS`);
     if (failure || ctx.evidenceSaveFailed) process.exitCode = 1;
