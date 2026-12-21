@@ -6,6 +6,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import {
+  agentDefinitionEnabled,
+  discoverAgentDefinitions,
+  inspectDefinition,
+  updateAgentOverride,
+} from "../agent-definitions.ts";
 import { claimDelegationLock } from "../agent-controller.ts";
 import {
   DEFAULT_CONFIG,
@@ -488,7 +494,7 @@ test("Settings retain category selection and Agents & definitions lists its dest
     },
   } as any);
   await agents.openAgentsMenu({} as any);
-  assert.deepEqual(agentCalls[0], ["Agent definitions", "Coordinator profiles"]);
+  assert.deepEqual(agentCalls[0], ["Agent definitions", "Coordinator profiles", "Shared settings"]);
 });
 
 test("Agents & definitions skips discovery before rendering and retains its selection", async () => {
@@ -525,6 +531,147 @@ test("Agents & definitions skips discovery before rendering and retains its sele
   assert.equal(statusReads, 0);
   assert.equal(loadedDefinitions, 1);
   assert.deepEqual(selections, ["agent-definitions", "coordinator-profiles", "agent-definitions"]);
+});
+
+test("Named project toggle inverts the enabled value inherited from project shared settings", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-project-toggle-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const project = join(root, ".pi", "agents");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(join(root, "agents"));
+  writeFileSync(join(root, "agents", "audit.md"), "---\nname: audit\nenabled: true\n---\n");
+  writeFileSync(join(project, "_shared.md"), "---\nenabled: false\n---\n");
+  const named = join(project, "audit.md");
+  writeFileSync(named, "---\nname: audit\n---\n");
+  const choices = ["agents", "audit", "enabled"];
+  const runtime = createLeadCommandRuntime({
+    selectMenu: async () => choices.shift(),
+    contextAgentDefinitions: async () => ({
+      definitions: discoverAgentDefinitions({ projectRoot: root }),
+    }),
+    getThinkingLevel: () => "off",
+    agentDefinitionEnabled,
+    inspectDefinition,
+    updateAgentOverride,
+  } as any);
+  await runtime.openDefinitionsMenu({
+    cwd: root,
+    isProjectTrusted: () => true,
+    ui: { notify: () => {} },
+  } as any);
+  assert.match(readFileSync(named, "utf8"), /enabled: true/u);
+});
+
+test("Shared settings repair bypasses broken inventory and confirms replacement and removal", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-menu-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const folder = join(root, "agents");
+  mkdirSync(folder);
+  const path = join(folder, "_shared.md");
+  const sibling = join(folder, "broken.md");
+  writeFileSync(sibling, "---\nname: broken\nthinking: invalid\n---");
+  const menus: { title: string; values: string[] }[] = [];
+  const notices: string[] = [];
+  const confirmations: string[] = [];
+  const choices: string[] = [];
+  let edited: string | undefined;
+  let approve = false;
+  let trusted = false;
+  const ctx = {
+    cwd: root,
+    isProjectTrusted: () => trusted,
+    ui: {
+      custom: async () => edited,
+      notify: (message: string) => notices.push(message),
+      confirm: async (question: string, detail: string) => {
+        confirmations.push(question + detail);
+        return approve;
+      },
+    },
+  } as any;
+  const host = {
+    selectMenu: async (_ctx: unknown, title: string, items: { value: string }[]) => {
+      menus.push({ title, values: items.map((item) => item.value) });
+      return choices.shift();
+    },
+  };
+  const runtime = createLeadCommandRuntime(host as any);
+  const open = async (...actions: string[]) => {
+    choices.push("shared", "global", "agents", ...actions);
+    await runtime.openDefinitionsMenu(ctx);
+    assert.deepEqual(choices, []);
+  };
+  await open("markdown");
+  assert.equal(existsSync(path), false);
+  assert.deepEqual(menus[1]?.values, ["global"]);
+  assert.match(menus[3]!.title, /Absent/u);
+  choices.push("shared", "global", "agents", "enabled", "false");
+  await runtime.openAgentsMenu(ctx);
+  const created = readFileSync(path, "utf8");
+  assert.match(created, /bodyMode: append/u);
+  assert.match(created, /enabled: false/u);
+  assert.ok(
+    notices.some((message) => message.includes("broken.md")),
+    notices.join("\n"),
+  );
+  await open("enabled", "inherit");
+  assert.equal(readFileSync(path, "utf8"), "---\nbodyMode: append\n---\n");
+  const invalid = "---\nunknown: true\n---\n";
+  writeFileSync(path, invalid);
+  edited = "---\nthinking: high\n---\nReplacement  \n";
+  await open("markdown");
+  assert.deepEqual(menus.find((menu) => menu.title.includes("Invalid"))?.values, [
+    "markdown",
+    "remove",
+    "cancel",
+  ]);
+  assert.equal(readFileSync(path, "utf8"), invalid);
+  assert.ok(
+    confirmations[0]?.includes("Replace earlier instructions") && confirmations[0].includes(path),
+  );
+  approve = true;
+  await open("markdown");
+  assert.equal(readFileSync(path, "utf8"), edited, notices.join("\n"));
+  approve = false;
+  await open("remove");
+  assert.equal(readFileSync(path, "utf8"), edited);
+  approve = true;
+  ctx.ui.confirm = async () => {
+    trusted = true;
+    return true;
+  };
+  await open("remove");
+  assert.equal(readFileSync(path, "utf8"), edited);
+  assert.match(notices.at(-1)!, /Definition changed while editing/u);
+  await open("remove");
+  assert.ok(confirmations.at(-1)?.includes("Remove shared settings file"));
+  assert.equal(existsSync(path), false);
+  assert.ok(existsSync(sibling));
+
+  menus.length = 0;
+  const core = createLeadCommandRuntime({
+    ...host,
+    nativeLayout: () => {},
+    coreMenuRole: () => "manager",
+  } as any);
+  choices.push("shared", "project", "all");
+  await core.openDefinitionsMenu(ctx, "roles");
+  assert.deepEqual(menus[0]?.values, ["roles", "shared"]);
+  assert.equal(menus[2]?.values.includes("agents"), false);
+  assert.match(notices.at(-1)!, /Read only: Core/u);
+  assert.ok(notices.at(-1)?.includes(join(root, ".pi", "_shared.md")));
 });
 
 test("Role menus retain selection and refresh active state after operations", async () => {
@@ -1774,6 +1921,25 @@ test("ordinary Agent Details order native and appended context by launch mode", 
       layers: [
         {
           scope: "global",
+          audience: "all",
+          path: "/profile/_shared.md",
+          supplied: { model: "old-model" },
+          after: { model: "old-model" },
+          body: "",
+          bodyAction: "inherit",
+        },
+        {
+          scope: "global",
+          audience: "agents",
+          path: "/profile/agents/_shared.md",
+          supplied: { description: "Original" },
+          before: { model: "old-model" },
+          after: { description: "Original", model: "old-model" },
+          body: "",
+          bodyAction: "inherit",
+        },
+        {
+          scope: "global",
           path: "/reviewer.md",
           supplied: { description: "Updated", model: "new-model" },
           before: { description: "Original", model: "old-model" },
@@ -1892,7 +2058,11 @@ test("ordinary Agent Details order native and appended context by launch mode", 
         (section) => section.title === "Herdsman definition",
       );
       assert.deepEqual(definitionSection?.changes, [
-        "global · reviewer.md",
+        "global · shared: all · /profile/_shared.md",
+        "  + model: old-model",
+        "global · shared: agents · /profile/agents/_shared.md",
+        "  + description: Original",
+        "global · named · /reviewer.md",
         "  ~ description: Original → Updated",
         "  ~ model: old-model → new-model",
       ]);
@@ -1910,8 +2080,10 @@ test("ordinary Agent Details order native and appended context by launch mode", 
   }
 });
 
-test("inactive Managed Lead Details include Working directory exactly once", async () => {
-  const choices = ["roles", "lead:managed-lead", "details", undefined, undefined];
+test("Managed Lead Details separate the active snapshot from the disk profile", async () => {
+  const choices = ["roles", "lead:managed-lead", "details"];
+  let active = false;
+  const sharedPath = "/workspace/.pi/coordinators/leads/_shared.md";
   let details: any;
   let selectedCwd: string | undefined;
   const definition = {
@@ -1924,7 +2096,7 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
       inheritAncestorContext: false,
       inheritProjectContext: true,
     },
-    body: "Managed Lead instructions",
+    body: "Updated disk instructions",
   };
   const runtime = createLeadCommandRuntime({
     selectMenu: async () => choices.shift(),
@@ -1933,15 +2105,28 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
     getSystemPromptOptions: () => ({ contextFiles: [] }),
     inspectDefinition: () => ({
       definition,
-      layers: [],
-      bodyFragments: [{ path: definition.path, scope: "bundled", body: definition.body }],
+      layers: [
+        {
+          scope: "project",
+          audience: "leads",
+          path: sharedPath,
+          supplied: { thinking: "high" },
+          after: { thinking: "high" },
+          body: definition.body,
+          bodyAction: "replace",
+        },
+      ],
+      bodyFragments: [{ path: sharedPath, scope: "project", body: definition.body }],
     }),
     expandDefinitionBodyFragments: (fragments: Array<{ body: string }>) =>
       fragments.map(({ body }) => body),
     roleActive: () => false,
     isCurrentChief: () => false,
     leadExecutionPresentation: () => ({ managed: false, mode: "flexible" }),
-    leadExecutionDefinition: () => undefined,
+    leadExecutionDefinition: () =>
+      active ? { ...definition, body: "Saved instructions" } : undefined,
+    expandAgentBodyFiles: (body: string) => body,
+    roleCharter: () => "Active role contract",
     selectedAgentContextFiles: (_definition: unknown, cwd: string) => {
       selectedCwd = cwd;
       return [{ path: "/workspace/AGENTS.md", content: "project context" }];
@@ -1952,13 +2137,15 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
       details = data;
     },
   } as any);
-  await runtime.openDefinitionsMenu({
-    mode: "tui",
-    cwd: "/workspace",
-    isProjectTrusted: () => true,
-    ui: { notify: () => undefined },
-  } as any);
+  const inspect = () =>
+    runtime.openDefinitionsMenu({
+      mode: "tui",
+      cwd: "/workspace",
+      isProjectTrusted: () => true,
+      ui: { notify: () => undefined },
+    } as any);
 
+  await inspect();
   assert.ok(details, "Details should be appended for the prospective Managed Lead");
   assert.equal(selectedCwd, "/workspace");
   assert.match(details.inspector.summary.join("\n"), /Preview cwd: \/workspace/u);
@@ -1978,6 +2165,21 @@ test("inactive Managed Lead Details include Working directory exactly once", asy
     false,
   );
   assert.match(details.inspector.summary.join("\n"), /Known-input preview only/u);
+  const section = (title: string) =>
+    details.inspector.sections.find((item: any) => item.title === title);
+  assert.equal(section("Managed Lead definition · future launch").content, definition.body);
+  assert.equal(section("Managed Lead body"), undefined);
+
+  active = true;
+  choices.push("roles", "lead:managed-lead", "details");
+  await inspect();
+  assert.equal(section("Managed Lead body").content, "Saved instructions");
+  assert.equal(section("Runtime role contract").content, "Active role contract");
+  const disk = section("Effective Managed Lead profile on disk · may differ from active snapshot");
+  assert.ok(disk, "Active Details should also show the on-disk profile");
+  assert.equal(disk.content, definition.body);
+  assert.equal(disk.source, sharedPath);
+  assert.ok(disk.changes.includes(`project · shared: leads · ${sharedPath}`));
 });
 
 test("same-named Lead and Manager entries expose only applicable settings", async (t) => {

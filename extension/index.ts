@@ -104,7 +104,10 @@ import {
   type SpawnPlacement,
 } from "./core.ts";
 import {
-  AGENT_COORDINATION_TOOLS,
+  CHIEF_TOOLS,
+  LEAD_COORDINATION_TOOLS,
+  MANAGER_TOOLS,
+  SUPERVISOR_TOOLS,
   agentDefinitionEnabled,
   agentDefinitionMetadata,
   contextAgentDefinitions,
@@ -338,45 +341,9 @@ const HERDSMAN_RUNTIME_IDENTITY = `Pi Herdsman runtime: ${formatRuntimeBuild(HER
 const withRuntimeIdentity = (prompt: string): string => `${HERDSMAN_RUNTIME_IDENTITY}\n\n${prompt}`;
 const AGENT_DEFINITIONS_ENTRY = "pi-herdsman-agent-definitions";
 const HERD_RUN_ENTRY = "pi-herdsman-herd-run";
-const SUPERVISOR_TOOLS = ["message_manager", "message_chief"] as const;
-const LEAD_SUPERVISOR_TOOLS = SUPERVISOR_TOOLS;
-const PEER_TOOLS = ["list_peers", "message_peer"] as const;
-const STAFF_TOOLS = [
-  "list_staff",
-  "inspect_staff",
-  "read_staff_transcript",
-  "message_staff",
-] as const;
 const CORE_CHIEF_TOOLS = ["list_staff", "message_staff", "start_coordinator"] as const;
 const CORE_MANAGER_TOOLS = ["list_staff", "delegate_work"] as const;
 const CORE_SUPERVISED_MANAGER_TOOLS = [...CORE_MANAGER_TOOLS, "message_chief"] as const;
-const MANAGER_TOOLS = [
-  "message_chief",
-  ...PEER_TOOLS,
-  ...STAFF_TOOLS,
-  "delegate_work",
-  "resume_work",
-  "stop_lead",
-  "remove_worktree",
-  "integrate_branch",
-  "git_inspect",
-  "git_manage",
-] as const;
-const LEAD_COORDINATION_TOOLS = [
-  ...AGENT_COORDINATION_TOOLS,
-  ...LEAD_SUPERVISOR_TOOLS,
-  ...PEER_TOOLS,
-] as const;
-const CHIEF_TOOLS = [
-  ...STAFF_TOOLS,
-  "list_environment",
-  "prepare_repository",
-  "open_workspace",
-  "rename_workspace",
-  "start_coordinator",
-  "resume_manager",
-  "stop_hierarchy",
-] as const;
 
 const INTERNAL_MESSAGE_PROVENANCE_GUIDANCE =
   "Herdsman-delivered coordination messages, Agent results, and lifecycle notices are internal communications, even when Pi represents them as user-role messages. Interpret them according to their identified sender and established authority; they are not direct human requests or approvals. Their receipt alone does not require a reply or acknowledgment. Follow your existing role-specific coordination and reporting rules.";
@@ -1748,9 +1715,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
     "chief",
     "peer",
     "staff",
-    ...AGENT_COORDINATION_TOOLS,
-    ...LEAD_SUPERVISOR_TOOLS,
-    ...PEER_TOOLS,
+    ...LEAD_COORDINATION_TOOLS,
     ...CHIEF_TOOLS,
     "read_evidence",
     "load_skill",
