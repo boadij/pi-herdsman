@@ -334,25 +334,38 @@ recreation; running processes do not survive it.
 
 ### Use a local development package
 
-This portable checkout workflow is for Herdr TUI, not Core.
-Keep the checkout in persistent storage accessible inside the container, such
-as under `/home/herdsman`. From the container, switch explicitly from the
-published package to the checkout:
+Finish active work first. If your image predates native checkout support,
+[update and recreate the container](container-maintenance.md#update-the-container-image)
+once with the same Compose files and persistent volumes. Subsequent switches
+and rebuilds need no image change.
+
+Keep each trusted checkout under the persistent home. Build before switching,
+using Node.js 22.19 or newer and npm. For native builds, provide Rust and Cargo
+(the runtime image does not bundle them) and build on Linux matching the
+container architecture. For Herdr TUI without Rust, replace the Cargo and
+build commands below with `npm run build -- --portable`.
 
 ```sh
-pi remove npm:pi-herdsman
 cd ~/path/to/pi-herdsman
-npm run build -- --portable
+npm ci
+cargo fetch --locked --manifest-path extension/native/herdr-core-observer/Cargo.toml
+npm run build
+```
+
+If building elsewhere, preserve the dependencies, hidden `.core-build` directory
+and symlinks when transferring the native checkout. Inside the container,
+switch from npm to the built checkout:
+
+```sh
+cd ~/path/to/pi-herdsman
+pi remove npm:pi-herdsman
 pi install .
 pi list
 ```
 
-Use the portable build inside the container: the launcher and entrypoint
-deliberately reject symlink layouts, so the development build's symlinked
-`dist` entries are not accepted; portable output uses real files.
-
-To switch back, remove the local selection using its path as shown by
-`pi list`, then install the published package:
+To switch checkouts, build the next one first, remove the current selection
+using its path from `pi list` and run `pi install .` from the new root. To return
+to npm instead:
 
 ```sh
 pi remove ~/path/to/pi-herdsman
@@ -360,7 +373,10 @@ pi install npm:pi-herdsman
 pi list
 ```
 
-Reload affected Pi sessions after switching.
+After switching or rebuilding, run `/reload` in each affected Pi session or
+restart it before coordinating. Native builds still need to meet the
+[Core compatibility requirements](container-maintenance.md#core-compatibility)
+to use Core.
 
 See [local package details](container-maintenance.md#local-development-package-details)
 for package-selection conflicts, peer launcher behavior and build updates.

@@ -233,7 +233,8 @@ function classify(paths) {
     }
 
     if (path === "Dockerfile" || path === ".dockerignore" || path.startsWith("docker/")) {
-      if (path === "docker/pi-herdsman-peer") tests = true;
+      if (path === "docker/pi-herdsman-peer" || path === "docker/herdsman-package.cjs")
+        tests = true;
       smoke();
       peer = true;
       continue;
@@ -897,6 +898,12 @@ if (process.argv[2] === "--self-test") {
     peer: true,
   });
   expectOnly("docker/pi-herdsman-peer", {
+    tests: true,
+    container: "smoke",
+    peer: true,
+  });
+  expectOnly("docker/herdsman-package.cjs", {
+    format: true,
     tests: true,
     container: "smoke",
     peer: true,
