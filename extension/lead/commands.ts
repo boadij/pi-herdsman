@@ -937,15 +937,23 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
             const disabled = !coordinator && !host.agentDefinitionEnabled(definition);
             const { model, thinking } = definition.frontmatter;
             const configured = typeof model === "string";
-            const fullModel = configured ? model : ctx.model ? modelToken(ctx.model) : undefined;
+            const fullModel = configured
+              ? model
+              : coordinator
+                ? "automatic"
+                : ctx.model
+                  ? modelToken(ctx.model)
+                  : undefined;
             const level =
               thinking === false
                 ? "off"
                 : typeof thinking === "string"
                   ? thinking
-                  : `inherit · ${host.getThinkingLevel()}`;
+                  : coordinator
+                    ? "automatic"
+                    : `inherit · ${host.getThinkingLevel()}`;
             const summary = (token?: string) =>
-              [disabled && "disabled", !configured && "inherit", token, level]
+              [disabled && "disabled", !coordinator && !configured && "inherit", token, level]
                 .filter(Boolean)
                 .join(" · ");
             return {
@@ -1060,7 +1068,8 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               const effective = display(
                 field === "enabled"
                   ? host.agentDefinitionEnabled(definition)
-                  : definition.frontmatter[field],
+                  : (definition.frontmatter[field] ??
+                      (category === "agent" ? undefined : "automatic")),
               );
               const local = display(snapshot?.frontmatter[field]);
               const origin = [masked && winner.scope, winner?.audience && "shared"]
@@ -1070,7 +1079,11 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
                 ? `${winner.scope} ${winner.audience && winner.audience !== "all" ? winner.audience + "/" : ""}${basename(winner.path)}`
                 : field === "enabled"
                   ? "enabled by default"
-                  : "inherited from controller";
+                  : category === "agent"
+                    ? "inherited from controller"
+                    : managedDefinition
+                      ? "Manager on fresh delegation, saved session on resume"
+                      : "Pi decides at launch or resume";
               const action = !snapshot
                 ? "Edit unavailable."
                 : field === "enabled"

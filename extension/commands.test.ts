@@ -18799,7 +18799,9 @@ test("Definitions exposes managed Lead settings without Agent discovery", async 
       ],
     );
     assert.ok(
-      definitionMenu?.options.some((option) => /managed-lead.*inherit/iu.test(option)),
+      definitionMenu?.options.some((option) =>
+        /managed-lead.*automatic · automatic/iu.test(option),
+      ),
       JSON.stringify(definitionMenu),
     );
     assert.ok(
@@ -18856,12 +18858,12 @@ test("Definitions contextual help distinguishes managed Lead and Agent launches 
         customCall++;
         assert.match(
           lines().join(" "),
-          /inherited from controller.*Future managed Lead launches only/u,
+          /Manager on fresh delegation, saved session on resume.*Future managed Lead launches only/u,
         );
         moveTo("Thinking");
         assert.match(
           lines().join(" "),
-          /inherited from controller.*Future managed Lead launches only/u,
+          /Manager on fresh delegation, saved session on resume.*Future managed Lead launches only/u,
         );
         component.handleInput("\u001b");
       } else if (customCall === 3) {

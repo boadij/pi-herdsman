@@ -25,7 +25,13 @@ import { fakeContext, HERDSMAN_BUILD, WORKSPACE } from "../support.ts";
 import { createLeadCommandRuntime } from "./commands.ts";
 import { pickOverrideModels } from "./override-model-picker.ts";
 
-type MenuRow = { value: string; description?: string; help?: string; searchText?: string };
+type MenuRow = {
+  value: string;
+  compactHelp?: string;
+  description?: string;
+  help?: string;
+  searchText?: string;
+};
 
 const overridePickerModels = [
   { provider: "group/one", id: "first", name: "Alpha" },
@@ -2305,8 +2311,12 @@ test("same-named Lead and Manager entries expose only applicable settings", asyn
   ];
   const profileMenus: string[][] = [];
   const runtime = createLeadCommandRuntime({
-    selectMenu: async (_ctx: unknown, title: string, items: { value: string; label: string }[]) => {
+    selectMenu: async (_ctx: unknown, title: string, items: (MenuRow & { label: string })[]) => {
       if (title === "Coordinators") {
+        for (const row of items.filter(({ value }) => value.endsWith(":shared"))) {
+          assert.equal(row.description, "automatic · automatic");
+          assert.equal(row.compactHelp, row.description);
+        }
         assert.ok(
           items.some(({ value, label }) => value === "lead:shared" && label === "shared (lead)"),
         );
@@ -2318,6 +2328,15 @@ test("same-named Lead and Manager entries expose only applicable settings", asyn
       }
       if (title.startsWith("shared")) {
         assert.match(title, /global/iu);
+        const source =
+          profileMenus.length === 0
+            ? /Manager.*fresh.*saved session.*resume/iu
+            : /Pi.*launch.*resume/iu;
+        for (const row of items.slice(0, 2)) {
+          assert.equal(row.description, "automatic");
+          assert.match(row.help!, source);
+          assert.equal(row.compactHelp, row.help);
+        }
         profileMenus.push(items.map(({ value }) => value));
       }
       return choices.shift();
@@ -2326,6 +2345,7 @@ test("same-named Lead and Manager entries expose only applicable settings", asyn
     getThinkingLevel: () => "high",
   } as any);
   await runtime.openDefinitionsMenu({
+    model: { provider: "example", id: "demo" },
     isProjectTrusted: () => false,
     ui: { notify: () => undefined },
   } as any);
