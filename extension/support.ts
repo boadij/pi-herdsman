@@ -689,7 +689,7 @@ mock.module("typebox", {
   },
 });
 
-const { resolveAssignmentSession: resolveOwnedAssignmentSession, sessionAgentIdentity } =
+const { resolveAssignmentSession: resolveOwnedAssignmentSession } =
   await import("./agent-controller.ts");
 const { sessionContextRetired, registerManagedAgentContextHandlers } =
   await import("./managed-agent-runtime.ts");
@@ -708,7 +708,6 @@ export function resolveAssignmentSession(
       sessionContextRetired(manager.getEntries(), manager.getSessionId()),
   });
 }
-export { sessionAgentIdentity };
 export { registerExtension };
 export { registerExtensionForTest };
 export { sessionContextRetired };

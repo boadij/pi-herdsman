@@ -10201,7 +10201,8 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     cwd: fixtureCheckout,
     tokens: { pi_herdsman_role: "lead" },
   };
-  const { herdrSessionId, readPiSessionHeaderId } = await import("./herdr.ts");
+  const { herdrSessionId } = await import("./herdr.ts");
+  const { readPiSessionHeaderId } = await import("./pi-session-identity.ts");
   assert.equal(
     JSON.parse(realFs.readFileSync(ordinarySessionPath, "utf8").split("\n")[0]).id,
     ordinaryLeadSession,

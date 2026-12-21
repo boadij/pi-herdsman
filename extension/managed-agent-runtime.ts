@@ -54,14 +54,13 @@ import {
 } from "./mailbox.ts";
 import { contentText } from "@earendil-works/pi-ai";
 import {
-  AGENT_DEFINITION_ENTRY,
   AGENT_EXPECTED_BUILD_FLAG,
   DELEGATING_AGENT_SCOPE_DESCRIPTION,
-  sessionAgentIdentity,
   validateManagedAgentControllerIdentity,
   validId,
   type Runtime,
 } from "./agent-controller.ts";
+import { AGENT_DEFINITION_ENTRY, sessionAgentIdentity } from "./pi-session-identity.ts";
 import {
   buildAgentStatusSnapshot,
   statusBreadcrumb,

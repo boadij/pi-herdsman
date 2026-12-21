@@ -5,7 +5,7 @@ import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-ag
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { userInfo } from "node:os";
-import { readPiSessionHeaderIdentity } from "./herdr.ts";
+import { readPiSessionHeaderIdentity } from "./pi-session-identity.ts";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
   CORE_VERSION,
