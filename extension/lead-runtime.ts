@@ -4223,17 +4223,19 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     queueLeadPresentation: options.queueLeadPresentation,
     appendDurableError: options.herdRunServices.appendDurableError,
   });
+  const coreMenuRole = (ctx: ExtensionContext) => {
+    const role = hasOrdinaryTerminalAdmission(ctx) && verifiedActiveRootRole();
+    if (!role) throw new Error("This menu requires a verified ordinary Lead or active Core role");
+    return role;
+  };
   const commandRuntime = createLeadCommandRuntime({
     ...options.commandHost,
-    ...(ordinaryTerminal && {
-      nativeLayout: assertOrdinaryTerminal,
-      coreMenuRole(ctx: ExtensionContext) {
-        const role = hasOrdinaryTerminalAdmission(ctx) && verifiedActiveRootRole();
-        if (!role)
-          throw new Error("This menu requires a verified ordinary Lead or active Core role");
-        return role;
-      },
-    }),
+    supportsDelegationCwd: options.controllerServices.supportsDelegationCwd,
+    definitionEditing(ctx) {
+      if (!ordinaryTerminal) return "tui";
+      return coreMenuRole(ctx) === "lead" ? "core-lead" : "restricted";
+    },
+    ...(ordinaryTerminal && { nativeLayout: assertOrdinaryTerminal, coreMenuRole }),
     coreManager: !!ordinaryTerminal?.managerScope,
     coreChief: !!ordinaryTerminal && !ordinaryTerminal.coordinatorRole,
     managerProfileName: (ctx) => currentSupervisoryProfile(ctx, "manager")?.definition.name,

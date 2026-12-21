@@ -4433,6 +4433,7 @@ export type ManagerEvidenceScope = {
 };
 
 export type AgentControllerOptions = {
+  supportsDelegationCwd: boolean;
   legacyTerminal: LegacyAgentExecution;
   freshTerminal?: FreshTerminal;
   /** Disable standalone boundary hooks when the owning recipient composes its drains. */
@@ -8033,6 +8034,10 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     }
     return submitted;
   };
+  const delegationCwdEnabled = (config?: ReturnType<typeof readConfig>) =>
+    options.supportsDelegationCwd &&
+    options.scope?.kind === "root" &&
+    (config ?? readConfig()).allowAgentCwdOverride;
   const actionUnsafe = async (
     ctx: ExtensionContext,
     p: Params,
@@ -8045,7 +8050,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     if (p.action === "delegate" && scope?.kind === "root" && Object.hasOwn(p, "retain"))
       fail("invalid_request", "retain is available only to managed Agents", p.action);
     const explicitCwd = p.action === "delegate" && Object.hasOwn(p, "cwd");
-    if (explicitCwd && (scope?.kind !== "root" || !readConfig().allowAgentCwdOverride))
+    if (explicitCwd && !delegationCwdEnabled())
       fail("invalid_request", "Working directory override is unavailable", "delegate");
     const rootAssignment =
       (p.action === "delegate" || p.action === "continue") && scope?.kind === "root";
@@ -9337,7 +9342,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
             const legacy = new Map<string, Set<string>>();
             if (!verifiedCwd) return legacy;
             assertRootDelegationAllowed();
-            if (!readConfig().allowAgentCwdOverride)
+            if (!delegationCwdEnabled())
               fail(
                 "invalid_request",
                 "Working directory override was disabled during preflight; retry delegation",
@@ -10465,8 +10470,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     const readDelegateGates = () => {
       const config = readConfig();
       return {
-        cwd:
-          !options.freshTerminal && controllerScope.kind === "root" && config.allowAgentCwdOverride,
+        cwd: delegationCwdEnabled(config),
         model:
           (!options.freshTerminal || controllerScope.kind === "root") &&
           config.allowAgentModelOverrides,
