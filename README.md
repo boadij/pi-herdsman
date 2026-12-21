@@ -81,7 +81,9 @@ Native orchestration with background Agents, parallel delegation, Git worktrees
 and hierarchical supervision. Work locally or connect to remote machines through
 Herdr App. Core also supports direct terminal attachment without the App.
 
-Actively evolving toward first-class support. Not all TUI features are available yet.
+> [!NOTE]
+> Herdr Core and App support is experimental and actively evolving toward
+> first-class support. Not all Herdr TUI features are available yet.
 
 [Get started with Herdr Core](docs/guides/herdr-core.md) ·
 [Remote container deployment](docs/guides/container-deployment.md)
