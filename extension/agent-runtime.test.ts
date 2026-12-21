@@ -614,7 +614,7 @@ test("health scans skip Herdr when only foreign ownership exists", async () => {
   const pi = fakePi();
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    legacyTerminal: legacyAgentExecution(pi.pi as never),
+    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
     scope: { kind: "root" },
     registerRecipientFanIn: false,
     build: HERDSMAN_BUILD,

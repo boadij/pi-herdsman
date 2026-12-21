@@ -6561,7 +6561,7 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
   let discovered = false;
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    legacyTerminal: legacyAgentExecution(pi.pi as never),
+    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -6641,7 +6641,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const nestedContext = fakeContext();
   const nested = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    legacyTerminal: legacyAgentExecution(pi.pi as never),
+    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
     ...services,
     scope: {
       kind: "managed-agent",
@@ -6656,7 +6656,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   let quiesced: Promise<void> | undefined;
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    legacyTerminal: legacyAgentExecution(pi.pi as never),
+    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
     ...services,
     scope: { kind: "root" },
     rootDelegationPolicy: () => "all",
@@ -13180,7 +13180,7 @@ test("listing and transcript action retain distinct transcript-readiness callbac
   });
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    legacyTerminal: legacyAgentExecution(pi.pi as never),
+    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -13262,7 +13262,7 @@ test("root assignments fail closed when delegation authority callbacks are missi
       pi.pi as never,
       {
         ...options,
-        legacyTerminal: legacyAgentExecution(pi.pi as never),
+        execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
       } as any,
     );
     for (const params of [
@@ -13317,7 +13317,7 @@ test("root discovery fails closed without policy and preserves explicit unrestri
   const discover = async (rootDelegationPolicy?: () => "all") => {
     const pi = fakePi().pi as never;
     const controller = createAgentController(pi, {
-      legacyTerminal: legacyAgentExecution(pi),
+      execution: { kind: "tui", terminal: legacyAgentExecution(pi) },
       ...baseOptions,
       rootDelegationPolicy,
     } as any);
@@ -13350,7 +13350,7 @@ test("read_evidence revalidates project authority at execution and denies stale 
   const controller = createAgentController(
     pi.pi as never,
     {
-      legacyTerminal: legacyAgentExecution(pi.pi as never),
+      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -13416,7 +13416,7 @@ test("root read_evidence reads same-root published results without project assig
   const controller = createAgentController(
     pi.pi as never,
     {
-      legacyTerminal: legacyAgentExecution(pi.pi as never),
+      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -13519,7 +13519,7 @@ test("root assignments reject stale ownership and unauthorized cross-directory r
     pi.pi as never,
     {
       supportsDelegationCwd: true,
-      legacyTerminal: legacyAgentExecution(pi.pi as never),
+      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
       scope: { kind: "root" },
       rootDelegationPolicy: () => "all",
       rootDelegationGeneration: () => generation,

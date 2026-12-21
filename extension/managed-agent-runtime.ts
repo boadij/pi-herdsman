@@ -77,7 +77,7 @@ import {
   type AgentBreadcrumbSnapshot,
 } from "./agent-controller.ts";
 import { sameCwd } from "./directory-identity.ts";
-import { herdrSessionId, listAllHerdrAgents, runHerdr } from "./herdr.ts";
+import { herdrSessionId, legacyAgentExecution, listAllHerdrAgents, runHerdr } from "./herdr.ts";
 import {
   displayIdentity,
   FILE_HANDOFF_GUIDANCE,
@@ -2831,7 +2831,7 @@ export function registerManagedAgentRuntime(
     build: RuntimeBuild;
     shellTimeoutSeconds: number;
     statusRuntime: ReturnType<typeof createAgentStatusRuntime>;
-    controllerOptions: Omit<AgentControllerOptions, "scope" | "build">;
+    controllerOptions: Omit<AgentControllerOptions, "scope" | "build" | "execution">;
     activityWriteMinMs: number;
     resultWriteMaxAttempts: number;
     tryClaimAssignmentLock(mailbox: string): (() => void) | undefined;
@@ -2897,12 +2897,15 @@ export function registerManagedAgentRuntime(
   const controller = delegationEnabled
     ? createAgentController(pi, {
         ...options.controllerOptions,
-        ...(terminalAdmission && {
-          freshTerminal: {
-            owner: () => execution.terminalOwner,
-            assertLaunchSupported: terminalAdmission.assertLaunchSupported,
-          },
-        }),
+        execution: terminalAdmission
+          ? {
+              kind: "core",
+              terminal: {
+                owner: () => execution.terminalOwner,
+                assertLaunchSupported: terminalAdmission.assertLaunchSupported,
+              },
+            }
+          : { kind: "tui", terminal: legacyAgentExecution(pi) },
         managedAgentRootSessionId: (ctx) => {
           const rootSessionId = managedAgentControllerIdentity(ctx).rootSessionId;
           if (!rootSessionId?.trim())

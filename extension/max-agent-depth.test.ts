@@ -533,7 +533,7 @@ test("managed cleanup takes the leaf path only with a complete, childless owners
     const controller = createAgentController(
       pi.pi as never,
       {
-        legacyTerminal: legacyAgentExecution(pi.pi as never),
+        execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
         scope: {
           kind: "managed-agent",
           allowedAgentDefinitions: new Set(["worker"]),

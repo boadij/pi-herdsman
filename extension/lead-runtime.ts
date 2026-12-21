@@ -2212,6 +2212,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     description: "Herdsman supervised Coordinator launch intent",
   });
   const ordinaryTerminal = options.ordinaryTerminal;
+  const { execution } = options.controllerServices;
+  const coreTerminal = execution.kind === "core" ? execution.terminal : undefined;
   let releaseTerminalAdmission: (() => void) | undefined;
   const hasOrdinaryTerminalAdmission = (ctx: ExtensionContext) =>
     !!releaseTerminalAdmission &&
@@ -2494,7 +2496,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         ordinaryTerminal &&
         (!releaseTerminalAdmission ||
           leadExecutionPending ||
-          !options.controllerServices.freshTerminal?.owner() ||
+          !coreTerminal?.owner() ||
           !leadToolState
             .projectLeadTools(leadToolState.getLeadTools() ?? [], leadExecution.definition)
             .includes("delegate_agent"))
@@ -2508,8 +2510,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (role === "manager" || role === "chief") {
       if (
         ordinaryTerminal &&
-        (!releaseTerminalAdmission ||
-          options.controllerServices.freshTerminal?.owner()?.sessionId !== sessionKind.sessionId)
+        (!releaseTerminalAdmission || coreTerminal?.owner()?.sessionId !== sessionKind.sessionId)
       )
         return new Set<string>();
       const profile = currentSupervisoryProfile(leadRuntime.leadContext!, role);
@@ -2568,8 +2569,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (
       ordinaryTerminal &&
       (!releaseTerminalAdmission ||
-        options.controllerServices.freshTerminal?.owner()?.sessionId !==
-          ctx.sessionManager.getSessionId() ||
+        coreTerminal?.owner()?.sessionId !== ctx.sessionManager.getSessionId() ||
         !verifiedActiveRootRole())
     )
       return [];
@@ -5778,7 +5778,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         }
         if (ordinaryTerminal.assignedLead) return;
         ctx.ui.notify(
-          options.controllerServices.freshTerminal?.owner()
+          coreTerminal?.owner()
             ? "Core ordinary Lead binding verified."
             : "Ordinary Core Pi binding verified (admission only; delegation unavailable).",
           "info",

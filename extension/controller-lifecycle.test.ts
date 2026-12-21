@@ -1505,7 +1505,7 @@ test("manager and chief root generations set launch owner without changing owner
     const controller = createAgentController(
       pi.pi as never,
       {
-        legacyTerminal: legacyAgentExecution(pi.pi as never),
+        execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
         scope: { kind: "root" },
         rootDelegationPolicy: () => "all",
         rootDelegationGeneration: () => ({
@@ -1816,6 +1816,7 @@ test("lead tab reuse vetoes ambiguous direct roots and foreign-herd evidence", a
       build: HERDSMAN_BUILD,
       workspaceId: () => WORKSPACE,
       snapshotDependencies: { runtimeForLabel: () => undefined, readRootOwners: () => [] },
+      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
     } as any,
   );
   t.after(() => controller.abortSession());
