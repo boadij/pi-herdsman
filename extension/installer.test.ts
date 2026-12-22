@@ -356,6 +356,21 @@ test("released runtime metadata matches locked Pi packages and has Herdr checksu
     assert.equal(packageJson.devDependencies[name], runtime?.pi);
     assert.equal(packageLock.packages[`node_modules/${name}`]?.version, runtime?.pi);
   }
+  assert.deepEqual(Object.keys(runtime?.piArchives ?? {}).sort(), [
+    "darwin-arm64",
+    "darwin-x64",
+    "linux-arm64",
+    "linux-x64",
+  ]);
+  const piArchives = runtime.piArchives as Record<
+    string,
+    { name: string; version: string; sha256: string }
+  >;
+  for (const [platform, archive] of Object.entries(piArchives)) {
+    assert.equal(archive.name, `pi-${platform}.tar.gz`);
+    assert.equal(archive.version, `v${runtime.pi}`);
+    assert.match(archive.sha256, /^[0-9a-f]{64}$/u);
+  }
   assert.match(runtime?.herdr?.version ?? "", /^\d+\.\d+\.\d+$/u);
   assert.deepEqual(Object.keys(runtime?.herdr?.sha256 ?? {}).sort(), [
     "linux-aarch64",

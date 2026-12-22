@@ -89,7 +89,9 @@ test: cover interrupted delegation
 
 Renovate proposes separate updates for Pi, Herdr, and each container-bundled
 extension. Keep the three Pi SDK development pins, published runtime baseline,
-and lockfile aligned; the installer tests enforce this invariant.
+lockfile, and per-archive Pi pins aligned: each `piArchives` entry carries the
+`v`-prefixed release tag and that archive's SHA-256, updated together in the
+grouped Pi runtime and SDK proposal; the installer tests enforce this invariant.
 
 Herdr proposals update the version only. On a maintainer-owned adoption branch,
 update all four SHA-256 pins using the corresponding named release assets from
