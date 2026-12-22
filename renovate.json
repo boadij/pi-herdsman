@@ -34,9 +34,10 @@
       "matchPackageNames": [
         "@earendil-works/pi-ai",
         "@earendil-works/pi-coding-agent",
-        "@earendil-works/pi-tui"
+        "@earendil-works/pi-tui",
+        "earendil-works/pi"
       ],
-      "matchDepTypes": ["devDependencies", "runtime"],
+      "matchDepTypes": ["devDependencies", "runtime", "piArchives"],
       "groupName": "Pi runtime and SDK",
       "groupSlug": "pi-runtime",
       "separateMajorMinor": false,
@@ -70,6 +71,17 @@
       "packageNameTemplate": "@earendil-works/pi-coding-agent",
       "datasourceTemplate": "npm",
       "depTypeTemplate": "runtime"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^package\\.json$/"],
+      "matchStrings": [
+        "\"name\"\\s*:\\s*\"(?<depName>pi-(?:darwin|linux)-(?:arm64|x64)\\.tar\\.gz)\"\\s*,\\s*\"version\"\\s*:\\s*\"(?<currentValue>v\\d+\\.\\d+\\.\\d+)\"\\s*,\\s*\"sha256\"\\s*:\\s*\"(?<currentDigest>[0-9a-f]{64})\""
+      ],
+      "packageNameTemplate": "earendil-works/pi",
+      "datasourceTemplate": "github-release-attachments",
+      "depTypeTemplate": "piArchives",
+      "versioningTemplate": "semver"
     },
     {
       "customType": "regex",
