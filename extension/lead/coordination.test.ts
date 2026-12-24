@@ -600,6 +600,7 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
   );
   const presences = [managerPresence, leadPresence];
   const written: any[] = [];
+  let managerNonGitTopology = false;
   let topologyFailure = false;
   const makeRuntime = (selfRole: "lead" | "manager") => {
     const selfId = selfRole === "manager" ? managerId : leadId;
@@ -682,6 +683,7 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
       currentManager: async () => (selfRole === "manager" ? managerLease.descriptor : undefined),
       currentWorktreeScope: async () => {
         if (topologyFailure) throw new Error("herdr topology unavailable");
+        if (selfRole === "manager" && managerNonGitTopology) return null;
         return selfRole === "manager"
           ? {
               repoKey: managerRepo,
@@ -804,6 +806,9 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
     written,
     setTopologyFailure: (value: boolean) => {
       topologyFailure = value;
+    },
+    setManagerNonGitTopology: (value: boolean) => {
+      managerNonGitTopology = value;
     },
     close,
   };
@@ -1290,4 +1295,55 @@ test("pending Manager publication defers mixed delivery instead of rejecting it"
     await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
     true,
   );
+});
+
+test("mixed Manager reply requires live topology evidence", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  updateConfig("peerFederationEnabled", true);
+  const correspondenceId = randomUUID();
+  storePeerCorrespondence({
+    id: correspondenceId,
+    capability: "e".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: fixture.leadId,
+    originGeneration: fixture.leadPresence.claim.id,
+    recipientSession: fixture.managerId,
+    recipientGeneration: fixture.managerPresence.claim.id,
+    acceptanceId: randomUUID(),
+    replies: [],
+  } as any);
+  const target = rememberCoordinatorTarget(
+    fixture.managerSide.pi,
+    fixture.managerSide.ctx,
+    "lead",
+    fixture.leadId,
+  );
+  const reply = () =>
+    fixture.managerSide.runtime.peerMessage(
+      "send",
+      { action: "message", target, message: "manager reply" },
+      undefined,
+      undefined,
+      fixture.managerSide.ctx,
+    );
+  await reply();
+  assert.equal(readPeerCorrespondence(correspondenceId)?.replies.length, 1);
+  fixture.setManagerNonGitTopology(true);
+  try {
+    await assert.rejects(reply(), /Peer correspondence authority changed/u);
+    assert.equal(readPeerCorrespondence(correspondenceId)?.replies.length, 1);
+  } finally {
+    fixture.setManagerNonGitTopology(false);
+  }
+  fixture.setTopologyFailure(true);
+  try {
+    await assert.rejects(reply(), /temporarily unavailable/i);
+    assert.equal(readPeerCorrespondence(correspondenceId)?.replies.length, 1);
+  } finally {
+    fixture.setTopologyFailure(false);
+  }
+  await reply();
+  assert.equal(readPeerCorrespondence(correspondenceId)?.replies.length, 2);
 });

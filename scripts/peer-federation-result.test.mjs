@@ -868,3 +868,10 @@ test("federated Lead B gates after listing on revocation and requires the send t
     /unexpectedly succeeded/u,
   );
 });
+
+test("mixed revoke gate is created by the fixture user and direction 2 needs no return correspondence", () => {
+  const smokeSource = readFileSync(new URL("./peer-federation-smoke.mjs", import.meta.url), "utf8");
+  assert.match(smokeSource, /revokeGate[\s\S]{0,200}--user", "herdsman", \.\.\.herdrEnv\("b"\)/u);
+  assert.doesNotMatch(smokeSource, /findCorrespondence\("a", mixedLeadRequest\.id/u);
+  assert.match(smokeSource, /correlatedReceipt: true/u);
+});

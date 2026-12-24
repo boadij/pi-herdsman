@@ -1943,7 +1943,15 @@ try {
       // commit-time recheck without being queued or delivered.
       const managerTarget = coordinatorTarget("manager", coreSessions.a.sessionId);
       const revokeGate = `${resources.b.runtime.piAgentDir}/pi-herdsman/runtime/peer-mixed-revoke`;
-      exec("b", ["sh", "-c", `rm -rf ${revokeGate} && mkdir -p ${revokeGate}`]);
+      // The gate directory must belong to the fixture user: the Lead runs
+      // unprivileged and touches "ready" inside it. A default (root) Docker
+      // exec here made the directory root-owned, the Lead's touch failed,
+      // and B settled without ever arming the gate (Review #2 finding 1).
+      exec(
+        "b",
+        ["sh", "-c", `rm -rf ${revokeGate} && mkdir -p ${revokeGate}`],
+        ["--user", "herdsman", ...herdrEnv("b")],
+      );
       herdr("b", [
         "pane",
         "send-text",
@@ -1951,24 +1959,50 @@ try {
         `PEER_E2E_B_MIXED_REVOKE_SEND expectedTarget=${managerTarget}`,
       ]);
       herdr("b", ["pane", "send-keys", resources.b.ordinaryLead.pane, "Enter"]);
+      const gateFailure = (entries) =>
+        entries
+          .slice(-60)
+          .find(
+            (entry) =>
+              entry.message?.role === "toolResult" &&
+              entry.message.toolName === "bash" &&
+              entry.message.isError &&
+              /peer-mixed-revoke|Permission denied/u.test(
+                JSON.stringify(entry.message.content ?? ""),
+              ),
+          );
       const revokeArmed = waitFor(() => {
         try {
           exec("b", ["test", "-f", `${revokeGate}/ready`]);
-          return true;
+          return { armed: true };
         } catch {
-          return undefined;
+          const failed = gateFailure(readCoreEntries("b"));
+          return failed ? { armed: false, failed } : undefined;
         }
       }, 120_000);
-      if (!revokeArmed) {
+      if (!revokeArmed?.armed) {
         setFederation("b", true);
-        exec("b", ["touch", `${revokeGate}/release`]);
+        try {
+          exec("b", ["touch", `${revokeGate}/release`], ["--user", "herdsman", ...herdrEnv("b")]);
+        } catch {}
+        let gateStat = "unavailable";
+        try {
+          gateStat = exec("b", [
+            "sh",
+            "-c",
+            `stat -c '%U %a %n' ${revokeGate} ${revokeGate}/ready 2>&1 || true`,
+          ]).slice(0, 400);
+        } catch {}
+        const failedText = revokeArmed?.failed
+          ? JSON.stringify(revokeArmed.failed.message?.content ?? "").slice(0, 400)
+          : "no bash gate error observed";
         throw new Error(
-          `B mixed revoke gate never armed after listing; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+          `B mixed revoke gate never armed after listing; gateStat=${gateStat}; bashError=${failedText}; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
         );
       }
       setFederation("b", false);
       stage("mixed-revoke-armed-after-list", {});
-      exec("b", ["touch", `${revokeGate}/release`]);
+      exec("b", ["touch", `${revokeGate}/release`], ["--user", "herdsman", ...herdrEnv("b")]);
       const revokeRejected = waitFor(() => {
         const entries = readCoreEntries("b");
         return hasAssistantMarker(entries, "PEER_E2E_B_MIXED_REVOKE_REJECTED")
@@ -1993,8 +2027,12 @@ try {
         throw new Error("A Manager received a peer message sent after post-list revocation");
       stage("mixed-post-list-revoke-rejected", { restored: true });
 
-      // Direction 2: ordinary Lead B initiates to Manager A, A replies, and
-      // B receives the reply through the return correspondence.
+      // Direction 2: ordinary Lead B initiates to Manager A and A replies.
+      // A already discovered B in direction 1, so production may validly
+      // deliver A's reply over that cached direct route instead of the
+      // return correspondence; assert the exact correlated Pi receipt on B
+      // (same durable id A queued) rather than a route this fixture does
+      // not control.
       const bSend = captureCorePrompt("b", `PEER_E2E_B_MIXED_SEND expectedTarget=${managerTarget}`);
       verifyCoreSession("b", bSend);
       mixedLeadRequest = waitFor(
@@ -2046,14 +2084,6 @@ try {
         requestId: mixedLeadRequest.id,
         replyId: mixedLeadReply.id,
       });
-      const leadCorrespondence = waitFor(
-        () => findCorrespondence("a", mixedLeadRequest.id, "lead", "manager", mixedLeadReply.id),
-        30_000,
-      );
-      if (!leadCorrespondence || leadCorrespondence.value.replies.length !== 1)
-        throw new Error(
-          `A reply correspondence missing, duplicated, or uncorrelated: ${mixedLeadReply.id}`,
-        );
       const bReplyReceived = waitFor(() => {
         const entries = readCoreEntries("b");
         const deliveredIndex = entries.findIndex(
@@ -2073,24 +2103,11 @@ try {
         throw new Error(
           `B Lead did not persist and complete A reply ${mixedLeadReply.id}; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
         );
-      const leadAcknowledged = waitFor(() => {
-        try {
-          const current = JSON.parse(exec("a", ["cat", leadCorrespondence.file]));
-          return current.replies?.find((reply) => reply.id === mixedLeadReply.id)?.acknowledged ===
-            true
-            ? current
-            : undefined;
-        } catch {
-          return undefined;
-        }
-      }, 30_000);
-      if (!leadAcknowledged)
-        throw new Error(`A reply acknowledgement missing for ${mixedLeadReply.id}`);
       stage("mixed-lead-initiated-accepted", {
         requestId: mixedLeadRequest.id,
         replyId: mixedLeadReply.id,
         assistantAfterReply: true,
-        acknowledged: true,
+        correlatedReceipt: true,
       });
     }
     console.log(
@@ -2100,15 +2117,19 @@ try {
               phase,
               managers: { a: coreSessions.a.sessionId },
               ordinaryLeads: { b: coreSessions.b.sessionId },
-              managerToLead: { requestId: request.id, replyId: bReply.id },
+              managerToLead: {
+                requestId: request.id,
+                replyId: bReply.id,
+                acknowledged: true,
+              },
               leadToManager: {
                 requestId: mixedLeadRequest?.id,
                 replyId: mixedLeadReply?.id,
+                correlatedReceipt: true,
               },
               replyReturnedWithoutReverseMachine: true,
               postListRevokeRejected: true,
               assistantAfterReply: true,
-              acknowledged: true,
             }
           : {
               phase,

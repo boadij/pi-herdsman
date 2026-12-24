@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { peerAttachmentPath } from "./storage.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2239,4 +2241,130 @@ test("incomplete Lead scan is diagnosed for Managers and retains verified routes
     f.context,
   );
   assert.equal(leadSend.details.accepted, true);
+});
+
+test("revocation during poll writes no reply files, inbox entry, or ACK", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  correspondences.push({
+    id: "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    capability: "f".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: self,
+    originGeneration: "local-generation",
+    recipientSession: "peer-C",
+    recipientGeneration: "peer-C-generation",
+    acceptanceId: "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    finalized: false,
+    replies: [],
+  });
+  const attachment = {
+    name: "notes.txt",
+    marker: "<notes>",
+    text: "reply evidence",
+    sha256: createHash("sha256").update("reply evidence", "utf8").digest("hex"),
+  };
+  pendingCReply = {
+    id: "reply-with-attachment",
+    text: "see <notes>",
+    digest: realTransport.peerPayloadDigest({ text: "see <notes>", attachments: [attachment] }),
+    attachments: [attachment],
+    createdAt: 9,
+    acknowledged: false,
+  } as never;
+  const snapC = snapshot([
+    {
+      role: "manager",
+      piSessionId: "peer-C",
+      claim: { id: "peer-C-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  let revoking: ReturnType<typeof supervision.claimManagerLease> | undefined;
+  t.after(() => {
+    try {
+      revoking?.release();
+    } catch {}
+  });
+  let revokeArmed = true;
+  onEndpointCall = (action) => {
+    if (action === "poll" && revokeArmed) {
+      revokeArmed = false;
+      revoking = claimRevokingManagerLease(f);
+    }
+  };
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(existsSync(peerAttachmentPath("notes.txt", "reply evidence")), false);
+  assert.deepEqual(deliveredReplies, []);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "ack"),
+    false,
+  );
+  revoking!.release();
+  revoking = undefined;
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(existsSync(peerAttachmentPath("notes.txt", "reply evidence")), true);
+  assert.equal(deliveredReplies.length, 1);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "ack"),
+    true,
+  );
+});
+
+test("revocation during async recovery prevents polling", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  correspondences.push({
+    id: "ccccccc3-cccc-4ccc-8ccc-cccccccccccc",
+    capability: "f".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: self,
+    originGeneration: "local-generation",
+    recipientSession: "peer-C",
+    recipientGeneration: "stale-generation",
+    acceptanceId: "ddddddd4-dddd-4ddd-8ddd-dddddddddddd",
+    finalized: false,
+    replies: [],
+  });
+  const snapC = snapshot([
+    {
+      role: "manager",
+      piSessionId: "peer-C",
+      claim: { id: "peer-C-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  let revoking: ReturnType<typeof supervision.claimManagerLease> | undefined;
+  t.after(() => {
+    try {
+      revoking?.release();
+    } catch {}
+  });
+  onEndpointCall = (action) => {
+    if (action === "recover-recipient" && !revoking) revoking = claimRevokingManagerLease(f);
+  };
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "poll"),
+    false,
+  );
+  assert.deepEqual(deliveredReplies, []);
+  revoking!.release();
+  revoking = undefined;
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(deliveredReplies.length, 1);
 });

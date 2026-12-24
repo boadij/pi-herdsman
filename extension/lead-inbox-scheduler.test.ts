@@ -685,10 +685,25 @@ test("Manager peer reconciliation is automatic, fixed-cadence, and single-flight
   }
 });
 
-test("mixed peer delivery re-resolves eligibility at submission and senderTarget binds actual roles", async () => {
+// Shared local fixture for the two mixed-role cases below. The caller picks
+// the local role (which binds the context session, worktree scope, and the
+// Manager lease descriptor) and any correspondence seeded after the Manager
+// lease is claimed; each case keeps only its discriminating assertions.
+const createMixedPeerFixture = (fixtureOptions: {
+  rootPrefix: string;
+  lockName: string;
+  activeRole: "lead" | "manager";
+  leadInstanceId: string;
+  afterManagerLease?: (seed: {
+    managerId: string;
+    leadId: string;
+    managerPresence: CoordinatorPresence;
+    leadPresence: CoordinatorPresence;
+  }) => void;
+}) => {
   const previousSocket = process.env.HERDR_SOCKET_PATH;
   const previousData = process.env.PI_CODING_AGENT_DIR;
-  const root = mkdtempSync(join(tmpdir(), "lead-inbox-mixed-"));
+  const root = mkdtempSync(join(tmpdir(), fixtureOptions.rootPrefix));
   const socket = join(root, "herdr.sock");
   process.env.PI_CODING_AGENT_DIR = root;
   process.env.HERDR_SOCKET_PATH = socket;
@@ -705,7 +720,7 @@ test("mixed peer delivery re-resolves eligibility at submission and senderTarget
     paneId: string,
   ) => {
     const claim = acquireProcessLock(peerLeadLockPath(peerRuntime(), sessionId), {
-      name: "mixed delivery fixture",
+      name: fixtureOptions.lockName,
     });
     claims.push(claim);
     const record: CoordinatorPresence = {
@@ -760,10 +775,12 @@ test("mixed peer delivery re-resolves eligibility at submission and senderTarget
     },
     supervisionRuntime(socket),
   );
+  fixtureOptions.afterManagerLease?.({ managerId, leadId, managerPresence, leadPresence });
   let revokingLease: ReturnType<typeof claimManagerLease> | undefined;
   const entries: any[] = [];
   const context = fakeContext(entries);
-  context.sessionManager.getSessionId = () => leadId;
+  context.sessionManager.getSessionId = () =>
+    fixtureOptions.activeRole === "lead" ? leadId : managerId;
   const sent: unknown[] = [];
   let peerOptions: any;
   const peerInboxRuntime = peerRuntime();
@@ -774,9 +791,12 @@ test("mixed peer delivery re-resolves eligibility at submission and senderTarget
       sessionGeneration: 0,
       chiefModeGeneration: 0,
       managerModeGeneration: 0,
+      ...(fixtureOptions.activeRole === "manager"
+        ? { managerLease: { descriptor: managerLease.descriptor } }
+        : {}),
     },
-    leadInstanceId: () => "44444444-4444-4444-8444-444444444444",
-    activeRole: () => "lead",
+    leadInstanceId: () => fixtureOptions.leadInstanceId,
+    activeRole: () => fixtureOptions.activeRole,
     controllerScope: { kind: "root" },
     supervisionRuntime: () => supervisionRuntime(socket),
     peerRuntime: () => peerInboxRuntime,
@@ -825,306 +845,184 @@ test("mixed peer delivery re-resolves eligibility at submission and senderTarget
     }),
     describePeerResultConflicts: () => "",
     importResultBindings: () => {},
-    currentWorktreeScope: async () => ({
-      repoKey: leadRepo,
-      repoName: "lead",
-      primaryWorkspaceId: "lead-ws",
-      workspaceIds: ["lead-ws"],
-    }),
+    currentWorktreeScope: async () =>
+      fixtureOptions.activeRole === "lead"
+        ? {
+            repoKey: leadRepo,
+            repoName: "lead",
+            primaryWorkspaceId: "lead-ws",
+            workspaceIds: ["lead-ws"],
+          }
+        : {
+            repoKey: managerRepo,
+            repoName: "manager",
+            primaryWorkspaceId: "manager-ws",
+            workspaceIds: ["manager-ws"],
+          },
     drainProjectMessages: async () => 0,
   } as any);
-  const record = {
-    version: 2 as const,
-    build: HERDSMAN_BUILD,
-    id: randomUUID(),
-    leaseId: managerPresence.claim.id,
-    kind: "peer_message" as const,
-    fromSessionId: managerId,
-    toSessionId: leadId,
-    leadSessionId: managerId,
-    peerSource: { role: "manager" as const },
-    recipientRole: "lead" as const,
-    text: "mixed hello",
-    createdAt: Date.now(),
-  };
-  try {
-    updateConfig("peerCommunicationEnabled", true);
-    runtime.beginSession();
-    runtime.start(context as any);
-    await flush();
-    assert.ok(peerOptions, "peer inbox options were passed to the drain");
-    // senderTarget binds the actual origin role and requires the expected
-    // recipient role to be this Lead.
-    assert.match(peerOptions.senderTarget(record), /^manager:/u);
-    assert.throws(
-      () => peerOptions.senderTarget({ ...record, recipientRole: "manager" }),
-      /Peer sender role is unavailable/u,
-    );
-    const send = async (messageRecord: typeof record) => {
+  return {
+    managerId,
+    leadId,
+    claims,
+    managerPresence,
+    leadPresence,
+    sent,
+    get peerOptions() {
+      return peerOptions;
+    },
+    start: async () => {
+      updateConfig("peerCommunicationEnabled", true);
+      runtime.beginSession();
+      runtime.start(context as any);
+      await flush();
+      assert.ok(peerOptions, "peer inbox options were passed to the drain");
+    },
+    send: async <T extends { text: string }>(messageRecord: T) => {
       const token = peerOptions.transaction.begin(messageRecord);
       try {
         await peerOptions.sendMessage(messageRecord.text, { triggerTurn: false }, messageRecord);
       } finally {
         peerOptions.transaction.clear(token);
       }
-    };
-    await send(record);
-    assert.deepEqual(sent, ["mixed hello"]);
-    // A Manager descriptor for the Lead's repository revokes independence
-    // between authorization and the locked submission.
-    revokingLease = claimManagerLease(
-      {
-        build: HERDSMAN_BUILD,
-        piSessionId: randomUUID(),
-        paneId: "revoking-pane",
-        tabId: "revoking-tab",
-        workspaceId: "lead-ws",
-        repoKey: leadRepo,
-        canonicalRepoKey: leadRepo,
-      },
-      supervisionRuntime(socket),
-    );
-    await assert.rejects(
-      send({ ...record, id: randomUUID() }),
-      /Peer eligibility changed before delivery/u,
-    );
-    assert.deepEqual(sent, ["mixed hello"]);
-    revokingLease.release();
-    revokingLease = undefined;
-    // Accepted sender offline: the retained manager source still resolves
-    // against the current assignment snapshot and recipient facts.
-    claims[0]!.release();
-    await send({ ...record, id: randomUUID() });
-    assert.deepEqual(sent, ["mixed hello", "mixed hello"]);
-  } finally {
-    try {
+    },
+    claimRevokingLease: () => {
+      revokingLease = claimManagerLease(
+        {
+          build: HERDSMAN_BUILD,
+          piSessionId: randomUUID(),
+          paneId: "revoking-pane",
+          tabId: "revoking-tab",
+          workspaceId: "lead-ws",
+          repoKey: leadRepo,
+          canonicalRepoKey: leadRepo,
+        },
+        supervisionRuntime(socket),
+      );
+      return revokingLease;
+    },
+    releaseRevokingLease: () => {
       revokingLease?.release();
-    } catch {}
-    try {
-      managerLease.release();
-    } catch {}
-    for (const claim of claims) {
+      revokingLease = undefined;
+    },
+    cleanup: () => {
       try {
-        claim.release();
+        revokingLease?.release();
       } catch {}
-    }
-    runtime.beginShutdown();
-    runtime.shutdown();
-    updateConfig("peerCommunicationEnabled", undefined);
-    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
-    else process.env.HERDR_SOCKET_PATH = previousSocket;
-    if (previousData === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousData;
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("Manager receives a pulled one-way Lead reply through Pi submission", async () => {
-  const previousSocket = process.env.HERDR_SOCKET_PATH;
-  const previousData = process.env.PI_CODING_AGENT_DIR;
-  const root = mkdtempSync(join(tmpdir(), "lead-inbox-pulled-reply-"));
-  const socket = join(root, "herdr.sock");
-  process.env.PI_CODING_AGENT_DIR = root;
-  process.env.HERDR_SOCKET_PATH = socket;
-  const managerRepo = join(root, "manager-repo");
-  const leadRepo = join(root, "lead-repo");
-  const managerId = randomUUID();
-  const leadId = randomUUID();
-  const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
-  const addPresence = (
-    sessionId: string,
-    role: "lead" | "manager",
-    workspaceId: string,
-    group: CoordinatorPresence["group"],
-    paneId: string,
-  ) => {
-    const claim = acquireProcessLock(peerLeadLockPath(peerRuntime(), sessionId), {
-      name: "pulled reply fixture",
-    });
-    claims.push(claim);
-    const record: CoordinatorPresence = {
-      version: 2,
-      build: HERDSMAN_BUILD,
-      role,
-      instanceId: randomUUID(),
-      sessionKind: "ordinary",
-      piSessionId: sessionId,
-      paneId,
-      tabId: `tab-${sessionId.slice(0, 8)}`,
-      workspaceId,
-      socket,
-      group,
-      claim: claim.claim,
-      updatedAt: Date.now(),
-    };
-    writeLeadCoordinationState(supervisionRuntime(socket), {
-      version: 1,
-      build: HERDSMAN_BUILD,
-      role,
-      piSessionId: sessionId,
-      instanceId: record.instanceId,
-      updatedAt: 1,
-    });
-    writePeerLeadRecord(peerRuntime(), record);
-    return record;
+      try {
+        managerLease.release();
+      } catch {}
+      for (const claim of claims) {
+        try {
+          claim.release();
+        } catch {}
+      }
+      runtime.beginShutdown();
+      runtime.shutdown();
+      updateConfig("peerCommunicationEnabled", undefined);
+      if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+      else process.env.HERDR_SOCKET_PATH = previousSocket;
+      if (previousData === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousData;
+      rmSync(root, { recursive: true, force: true });
+    },
   };
-  const managerPresence = addPresence(
-    managerId,
-    "manager",
-    "manager-ws",
-    { repoKey: managerRepo, primaryWorkspaceId: "manager-ws" },
-    "manager-pane",
-  );
-  const leadPresence = addPresence(
-    leadId,
-    "lead",
-    "lead-ws",
-    { repoKey: leadRepo, primaryWorkspaceId: "lead-ws" },
-    "lead-pane",
-  );
-  const managerLease = claimManagerLease(
-    {
-      build: HERDSMAN_BUILD,
-      piSessionId: managerId,
-      paneId: "manager-pane",
-      tabId: managerPresence.tabId,
-      workspaceId: "manager-ws",
-      repoKey: managerRepo,
-      canonicalRepoKey: managerRepo,
-    },
-    supervisionRuntime(socket),
-  );
-  // The sole correspondence is Manager-origin -> Lead-recipient; the Lead's
-  // pulled reply travels in the reverse direction over the same binding.
-  storePeerCorrespondence({
-    id: randomUUID(),
-    capability: "d".repeat(64),
-    originRole: "manager",
-    recipientRole: "lead",
-    originSession: managerId,
-    originGeneration: managerPresence.claim.id,
-    recipientSession: leadId,
-    recipientGeneration: leadPresence.claim.id,
-    acceptanceId: randomUUID(),
-    replies: [],
-  } as any);
-  const entries: any[] = [];
-  const context = fakeContext(entries);
-  context.sessionManager.getSessionId = () => managerId;
-  const sent: unknown[] = [];
-  let peerOptions: any;
-  const peerInboxRuntime = peerRuntime();
-  const runtime = createLeadInboxRuntime({
-    leadRuntime: {
-      chiefMode: "inactive",
-      roleSuspended: false,
-      sessionGeneration: 0,
-      chiefModeGeneration: 0,
-      managerModeGeneration: 0,
-      managerLease: { descriptor: managerLease.descriptor },
-    },
-    leadInstanceId: () => "55555555-5555-4555-8555-555555555555",
-    activeRole: () => "manager",
-    controllerScope: { kind: "root" },
-    supervisionRuntime: () => supervisionRuntime(socket),
-    peerRuntime: () => peerInboxRuntime,
-    pi: {
-      sendMessage: (message: unknown) => sent.push(message),
-      appendEntry: (customType: string, data: unknown) =>
-        entries.push({ type: "custom", customType, data }),
-      getSessionName: () => undefined,
-    },
-    coordinationHealthy: () => true,
-    assertCurrentLeadCoordination: () => {},
-    managerDiagnostic: () => {},
-    managerDiagnosticEnabled: () => false,
-    appendDurableError: () => {},
-    listChiefMessagePaths: () => [],
-    drainCoordinationInbox: async (options: any) => {
-      if (options.runtime === peerInboxRuntime) peerOptions = options;
-      return 0;
-    },
-    authorizePeerRecord: async () => true,
-    livePeerLead: async (_ctx: unknown, id: string) =>
-      id === managerId ? managerPresence : leadPresence,
-    peerContext: async (record: CoordinatorPresence) =>
-      record.piSessionId === managerId
-        ? {
-            role: "manager" as const,
-            activeManager: true,
-            sessionId: managerId,
-            instanceId: managerPresence.instanceId,
-            workspaceScope: scopedPeerWorkspace("local:" + socket, "manager-ws"),
-          }
-        : {
-            role: "lead" as const,
-            socket,
-            group: leadPresence.group,
-            managed: false,
-            independentLead: true,
-            sessionId: leadId,
-            instanceId: leadPresence.instanceId,
-            workspaceScope: scopedPeerWorkspace("local:" + socket, "lead-ws"),
-          },
-    currentPeerPresenceValid: async () => true,
-    resolvePeerResultBindings: (_ctx: unknown, bindings: unknown[]) => ({
-      bindings,
-      conflicts: [],
-    }),
-    describePeerResultConflicts: () => "",
-    importResultBindings: () => {},
-    currentWorktreeScope: async () => ({
-      repoKey: managerRepo,
-      repoName: "manager",
-      primaryWorkspaceId: "manager-ws",
-      workspaceIds: ["manager-ws"],
-    }),
-    drainProjectMessages: async () => 0,
-  } as any);
+};
+
+test("mixed peer delivery re-resolves eligibility at submission and senderTarget binds actual roles", async () => {
+  const fixture = createMixedPeerFixture({
+    rootPrefix: "lead-inbox-mixed-",
+    lockName: "mixed delivery fixture",
+    activeRole: "lead",
+    leadInstanceId: "44444444-4444-4444-8444-444444444444",
+  });
   const record = {
     version: 2 as const,
     build: HERDSMAN_BUILD,
     id: randomUUID(),
-    leaseId: leadPresence.claim.id,
+    leaseId: fixture.managerPresence.claim.id,
     kind: "peer_message" as const,
-    fromSessionId: leadId,
-    toSessionId: managerId,
-    leadSessionId: leadId,
+    fromSessionId: fixture.managerId,
+    toSessionId: fixture.leadId,
+    leadSessionId: fixture.managerId,
+    peerSource: { role: "manager" as const },
+    recipientRole: "lead" as const,
+    text: "mixed hello",
+    createdAt: Date.now(),
+  };
+  try {
+    await fixture.start();
+    // senderTarget binds the actual origin role and requires the expected
+    // recipient role to be this Lead.
+    assert.match(fixture.peerOptions.senderTarget(record), /^manager:/u);
+    assert.throws(
+      () => fixture.peerOptions.senderTarget({ ...record, recipientRole: "manager" }),
+      /Peer sender role is unavailable/u,
+    );
+    await fixture.send(record);
+    assert.deepEqual(fixture.sent, ["mixed hello"]);
+    // A Manager descriptor for the Lead's repository revokes independence
+    // between authorization and the locked submission.
+    fixture.claimRevokingLease();
+    await assert.rejects(
+      fixture.send({ ...record, id: randomUUID() }),
+      /Peer eligibility changed before delivery/u,
+    );
+    assert.deepEqual(fixture.sent, ["mixed hello"]);
+    fixture.releaseRevokingLease();
+    // Accepted sender offline: the retained manager source still resolves
+    // against the current assignment snapshot and recipient facts.
+    fixture.claims[0]!.release();
+    await fixture.send({ ...record, id: randomUUID() });
+    assert.deepEqual(fixture.sent, ["mixed hello", "mixed hello"]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("Manager receives a pulled one-way Lead reply through Pi submission", async () => {
+  const fixture = createMixedPeerFixture({
+    rootPrefix: "lead-inbox-pulled-reply-",
+    lockName: "pulled reply fixture",
+    activeRole: "manager",
+    leadInstanceId: "55555555-5555-4555-8555-555555555555",
+    afterManagerLease: ({ managerId, leadId, managerPresence, leadPresence }) => {
+      // The sole correspondence is Manager-origin -> Lead-recipient; the Lead's
+      // pulled reply travels in the reverse direction over the same binding.
+      storePeerCorrespondence({
+        id: randomUUID(),
+        capability: "d".repeat(64),
+        originRole: "manager",
+        recipientRole: "lead",
+        originSession: managerId,
+        originGeneration: managerPresence.claim.id,
+        recipientSession: leadId,
+        recipientGeneration: leadPresence.claim.id,
+        acceptanceId: randomUUID(),
+        replies: [],
+      } as any);
+    },
+  });
+  const record = {
+    version: 2 as const,
+    build: HERDSMAN_BUILD,
+    id: randomUUID(),
+    leaseId: fixture.leadPresence.claim.id,
+    kind: "peer_message" as const,
+    fromSessionId: fixture.leadId,
+    toSessionId: fixture.managerId,
+    leadSessionId: fixture.leadId,
     peerSource: { role: "lead" as const, remoteOrdinary: true as const },
     recipientRole: "manager" as const,
     text: "pulled lead reply",
     createdAt: Date.now(),
   };
   try {
-    updateConfig("peerCommunicationEnabled", true);
-    runtime.beginSession();
-    runtime.start(context as any);
-    await flush();
-    assert.ok(peerOptions, "peer inbox options were passed to the drain");
-    assert.match(peerOptions.senderTarget(record), /^lead:/u);
-    const token = peerOptions.transaction.begin(record);
-    try {
-      await peerOptions.sendMessage(record.text, { triggerTurn: false }, record);
-    } finally {
-      peerOptions.transaction.clear(token);
-    }
-    assert.deepEqual(sent, ["pulled lead reply"]);
+    await fixture.start();
+    assert.match(fixture.peerOptions.senderTarget(record), /^lead:/u);
+    await fixture.send(record);
+    assert.deepEqual(fixture.sent, ["pulled lead reply"]);
   } finally {
-    try {
-      managerLease.release();
-    } catch {}
-    for (const claim of claims) {
-      try {
-        claim.release();
-      } catch {}
-    }
-    runtime.beginShutdown();
-    runtime.shutdown();
-    updateConfig("peerCommunicationEnabled", undefined);
-    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
-    else process.env.HERDR_SOCKET_PATH = previousSocket;
-    if (previousData === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousData;
-    rmSync(root, { recursive: true, force: true });
+    fixture.cleanup();
   }
 });
