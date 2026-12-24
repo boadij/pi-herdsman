@@ -18,6 +18,13 @@ import {
   removePeerCorrespondence,
   storePeerCorrespondence,
   updatePeerOriginGeneration,
+  updatePeerRecipientGeneration,
+  verifyPeerCorrespondence,
+  assertPeerCorrespondenceRoles,
+  effectivePeerCorrespondenceRoles,
+  peerCorrespondenceBindsDelivery,
+  normalizePeerCorrespondence,
+  readPeerCorrespondence,
 } from "./peer-correspondence.ts";
 
 const WORKER_DIAGNOSTIC = "HERDSMAN_WORKER:";
@@ -274,11 +281,18 @@ test("correspondence role is validated and immutable with legacy Manager default
   );
   const legacy = JSON.parse(readFileSync(legacyPath, "utf8"));
   delete legacy.role;
+  delete legacy.originRole;
+  delete legacy.recipientRole;
   writeFileSync(legacyPath, `${JSON.stringify(legacy)}\n`);
-  assert.equal(listPeerCorrespondences().find((item) => item.id === manager.id)?.role, undefined);
+  const legacyRead = listPeerCorrespondences().find((item) => item.id === manager.id);
+  assert.deepEqual(effectivePeerCorrespondenceRoles(legacyRead!), {
+    originRole: "manager",
+    recipientRole: "manager",
+  });
+  assert.equal(legacyRead?.role, "manager");
   assert.throws(
     () => storePeerCorrespondence({ ...manager, role: "lead" }),
-    /conflicting peer correspondence role/,
+    /invalid peer correspondence/,
   );
   assert.doesNotThrow(() => storePeerCorrespondence(manager));
 
@@ -293,7 +307,7 @@ test("correspondence role is validated and immutable with legacy Manager default
   assert.equal(lead.role, "lead");
   assert.throws(
     () => storePeerCorrespondence({ ...lead, role: "manager" }),
-    /conflicting peer correspondence role/,
+    /invalid peer correspondence/,
   );
   assert.throws(
     () => storePeerCorrespondence({ ...lead, role: "chief" } as any),
@@ -303,6 +317,127 @@ test("correspondence role is validated and immutable with legacy Manager default
   removePeerCorrespondence(lead.id);
 });
 
+test("separate origin and recipient roles bind mixed correspondences and reject substitution", () => {
+  const mixed = createPeerCorrespondence({
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: randomUUID(),
+    originGeneration: randomUUID(),
+    recipientSession: randomUUID(),
+    recipientGeneration: randomUUID(),
+    acceptanceId: randomUUID(),
+  });
+  assert.equal(mixed.originRole, "lead");
+  assert.equal(mixed.recipientRole, "manager");
+  assert.equal(mixed.role, undefined);
+  assert.deepEqual(effectivePeerCorrespondenceRoles(readPeerCorrespondence(mixed.id)!), {
+    originRole: "lead",
+    recipientRole: "manager",
+  });
+  assert.deepEqual(normalizePeerCorrespondence({ ...mixed, role: undefined }).role, undefined);
+  // Partial or conflicting new bindings are invalid at creation.
+  for (const extra of [
+    { originRole: "lead" as const },
+    { recipientRole: "manager" as const },
+    { originRole: "lead" as const, recipientRole: "manager" as const, role: "lead" as const },
+    { originRole: "chief" as never, recipientRole: "manager" as const },
+  ]) {
+    assert.throws(
+      () =>
+        createPeerCorrespondence({
+          originSession: randomUUID(),
+          originGeneration: randomUUID(),
+          recipientSession: randomUUID(),
+          recipientGeneration: randomUUID(),
+          acceptanceId: randomUUID(),
+          ...extra,
+        }),
+      /invalid peer correspondence/,
+    );
+  }
+  // Role substitution fails even when every exact session and generation matches.
+  assert.throws(
+    () => storePeerCorrespondence({ ...mixed, recipientRole: "lead" }),
+    /conflicting peer correspondence role/,
+  );
+  assert.throws(
+    () => storePeerCorrespondence({ ...mixed, originRole: "manager" }),
+    /conflicting peer correspondence role/,
+  );
+  assert.throws(
+    () => verifyPeerCorrespondence({ ...mixed, originRole: "manager", recipientRole: "lead" }),
+    /conflicting peer correspondence/,
+  );
+  assert.throws(
+    () => assertPeerCorrespondenceRoles(mixed, { originRole: "lead", recipientRole: "lead" }),
+    /conflicting peer correspondence role/,
+  );
+  assert.throws(
+    () => assertPeerCorrespondenceRoles(mixed, { originRole: "lead" }),
+    /conflicting peer correspondence role/,
+  );
+  assert.doesNotThrow(() => verifyPeerCorrespondence(mixed));
+  assert.doesNotThrow(() => storePeerCorrespondence(mixed));
+  // Legitimate same-session generation recovery still works for the mixed binding.
+  const newOriginGeneration = randomUUID();
+  updatePeerOriginGeneration(
+    mixed.id,
+    mixed.capability,
+    mixed.originSession,
+    mixed.originGeneration,
+    newOriginGeneration,
+  );
+  const recovered = readPeerCorrespondence(mixed.id)!;
+  assert.equal(recovered.originGeneration, newOriginGeneration);
+  assert.equal(recovered.originRole, "lead");
+  const newRecipientGeneration = randomUUID();
+  updatePeerRecipientGeneration(
+    mixed.id,
+    mixed.capability,
+    mixed.recipientSession,
+    mixed.recipientGeneration,
+    newRecipientGeneration,
+  );
+  assert.equal(readPeerCorrespondence(mixed.id)!.recipientGeneration, newRecipientGeneration);
+  // Legacy role-only files normalize to that same role for both endpoints.
+  const legacyLead = createPeerCorrespondence({
+    role: "lead",
+    originSession: randomUUID(),
+    originGeneration: randomUUID(),
+    recipientSession: randomUUID(),
+    recipientGeneration: randomUUID(),
+    acceptanceId: randomUUID(),
+  });
+  const legacyPath = join(
+    herdsmanDataRoot(),
+    "runtime",
+    "peer-correspondences",
+    legacyLead.id + ".json",
+  );
+  const legacyFile = JSON.parse(readFileSync(legacyPath, "utf8"));
+  delete legacyFile.originRole;
+  delete legacyFile.recipientRole;
+  writeFileSync(legacyPath, JSON.stringify(legacyFile) + "\n");
+  assert.deepEqual(effectivePeerCorrespondenceRoles(readPeerCorrespondence(legacyLead.id)!), {
+    originRole: "lead",
+    recipientRole: "lead",
+  });
+  assert.doesNotThrow(() =>
+    verifyPeerCorrespondence({ ...legacyLead, originRole: "lead", recipientRole: "lead" }),
+  );
+  assert.throws(
+    () =>
+      verifyPeerCorrespondence({
+        ...legacyLead,
+        role: undefined,
+        originRole: "lead",
+        recipientRole: "manager",
+      }),
+    /conflicting peer correspondence/,
+  );
+  removePeerCorrespondence(mixed.id);
+  removePeerCorrespondence(legacyLead.id);
+});
 test("peer origin display metadata validates, persists, and enriches without breaking ID-only records", () => {
   const c = createPeerCorrespondence({
     originSession: randomUUID(),
@@ -759,4 +894,73 @@ test("peer worker reports cancellation and spawn errors only after close", async
     runPeerWorker("silent", "process.exitCode = 1"),
     /silent worker exit 1: unclassified/,
   );
+});
+
+test("delivery binding matches incoming requests and pulled replies in the correct directions only", () => {
+  const correspondence = (extra: object = {}) =>
+    ({
+      id: randomUUID(),
+      capability: "e".repeat(64),
+      originRole: "manager",
+      recipientRole: "lead",
+      originSession: "manager-session",
+      originGeneration: "manager-generation",
+      recipientSession: "lead-session",
+      recipientGeneration: "lead-generation",
+      acceptanceId: randomUUID(),
+      replies: [],
+      ...extra,
+    }) as never;
+  const request = {
+    fromSessionId: "manager-session",
+    toSessionId: "lead-session",
+    originRole: "manager" as const,
+    recipientRole: "lead" as const,
+  };
+  const pulledReply = {
+    fromSessionId: "lead-session",
+    toSessionId: "manager-session",
+    originRole: "lead" as const,
+    recipientRole: "manager" as const,
+  };
+  const bound = correspondence();
+  // Incoming request and pulled one-way reply over the same correspondence.
+  assert.equal(peerCorrespondenceBindsDelivery(bound, request), true);
+  assert.equal(peerCorrespondenceBindsDelivery(bound, pulledReply), true);
+  // Reversed roles under the same endpoints bind neither direction.
+  assert.equal(
+    peerCorrespondenceBindsDelivery(bound, {
+      ...request,
+      originRole: "lead",
+      recipientRole: "manager",
+    }),
+    false,
+  );
+  assert.equal(
+    peerCorrespondenceBindsDelivery(bound, {
+      ...pulledReply,
+      originRole: "manager",
+      recipientRole: "lead",
+    }),
+    false,
+  );
+  // Unrelated sessions never bind, and finalized correspondences bind nothing.
+  assert.equal(
+    peerCorrespondenceBindsDelivery(bound, { ...request, fromSessionId: "other-session" }),
+    false,
+  );
+  assert.equal(
+    peerCorrespondenceBindsDelivery(correspondence({ finalized: true }), pulledReply),
+    false,
+  );
+  // The opposite initiation direction binds its own request/reply pair.
+  const leadOrigin = correspondence({
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: "lead-session",
+    recipientSession: "manager-session",
+  });
+  assert.equal(peerCorrespondenceBindsDelivery(leadOrigin, pulledReply), true);
+  // The same wire shape is that correspondence's pulled reply direction.
+  assert.equal(peerCorrespondenceBindsDelivery(leadOrigin, request), true);
 });

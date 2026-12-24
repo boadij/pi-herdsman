@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { updateConfig } from "../extension/config.ts";
@@ -30,6 +30,7 @@ import {
   writePeerLeadRecord as writePresence,
   writeLeadCoordinationState,
   writeProjectAssignment,
+  claimManagerLease,
   supervisionRuntime,
   peerLeadLockPath,
   removePeerLeadRecord,
@@ -45,6 +46,63 @@ import {
 import { resolveRemotePeerOutboundRetry } from "../extension/peer-transport.ts";
 
 const id = () => randomUUID();
+
+/**
+ * Manager authority records live under the OS account home, which support.ts
+ * remaps to a tmp root in this test process. The bridge subprocess resolves
+ * the real account home, so lease fixtures that the bridge must observe are
+ * claimed (and released) under the real home, then the support remap is
+ * restored for in-process state.
+ */
+const withRealAccountHome = <T>(operation: () => T): T => {
+  const mocked = os.userInfo;
+  const realHome = os.homedir();
+  os.userInfo = (() => ({ ...mocked(), homedir: realHome })) as typeof os.userInfo;
+  try {
+    return operation();
+  } finally {
+    os.userInfo = mocked;
+  }
+};
+
+/**
+ * Isolated agent dir and bridge subprocess environment shared by the
+ * mixed-role scenarios below. cleanup restores the ambient environment
+ * and removes the directory; each test releases its own claims and
+ * authority fixtures before calling it.
+ */
+const peerBridgeFixture = (prefix: string, { ssh = false }: { ssh?: boolean } = {}) => {
+  const previous = [
+    ["PI_CODING_AGENT_DIR", process.env.PI_CODING_AGENT_DIR],
+    ["HERDR_SOCKET_PATH", process.env.HERDR_SOCKET_PATH],
+    ["SSH_CONNECTION", process.env.SSH_CONNECTION],
+  ] as const;
+  const agentDir = mkdtempSync(join(tmpdir(), prefix));
+  const socket = join(agentDir, "herdr.sock");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.HERDR_SOCKET_PATH = socket;
+  if (ssh) process.env.SSH_CONNECTION = "test-ssh-connection";
+  const runBridge = (action: string, payload?: unknown) =>
+    spawnSync(process.execPath, ["--experimental-strip-types", "bin/peer-bridge.ts", action], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: agentDir,
+        HERDR_SOCKET_PATH: socket,
+        ...(ssh ? { SSH_CONNECTION: "test-ssh-connection" } : {}),
+      },
+      input: payload === undefined ? undefined : JSON.stringify(payload),
+      encoding: "utf8",
+    });
+  const cleanup = () => {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+  };
+  return { agentDir, socket, runBridge, cleanup };
+};
 const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
   writeLeadCoordinationState(supervisionRuntime(presence.socket), {
     version: 1,
@@ -134,6 +192,7 @@ test("bridge recovers after process death at both durable acceptance cut points"
           : `message ${cut} ${consumed ? "consumed" : "queued"}`,
         ...(withAttachments ? { resultBindings: [binding] } : {}),
         peerSource: { role: "manager" as const },
+        recipientRole: "manager" as const,
         createdAt: Date.now(),
       };
       const acceptedRecord = withAttachments
@@ -735,6 +794,7 @@ test("partial pending-marker write leaves no final marker and identical retry su
       leadSessionId: sessionId,
       text: "retry after partial marker write",
       peerSource: { role: "manager" as const },
+      recipientRole: "manager" as const,
       createdAt: Date.now(),
     };
     const transfer = {
@@ -883,6 +943,7 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
       leadSessionId: sessionId,
       text: "ordinary Lead acceptance",
       peerSource: { role: "lead", remoteOrdinary: true },
+      recipientRole: "lead",
       createdAt: Date.now(),
     };
     const correspondence: PeerCorrespondence = {
@@ -1018,6 +1079,473 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
     if (previousConnection === undefined) delete process.env.SSH_CONNECTION;
     else process.env.SSH_CONNECTION = previousConnection;
     rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("bridge binds mixed roles on accept and rejects wrong-role recovery for the same sessions", () => {
+  const { agentDir, socket, runBridge, cleanup } = peerBridgeFixture("peer-bridge-mixed-roles-", {
+    ssh: true,
+  });
+  const managerId = id();
+  const leadId = id();
+  const managerOrigin = id();
+  const leadOrigin = id();
+  const managerLease = id();
+  const leadLease = id();
+  let managerClaimRelease: (() => void) | undefined;
+  const managerClaim = acquireProcessLock(peerLeadLockPath(peerRuntime(), managerId), {
+    name: "mixed test Manager",
+  });
+  const leadClaim = acquireProcessLock(peerLeadLockPath(peerRuntime(), leadId), {
+    name: "mixed test Lead",
+  });
+  try {
+    updateConfig("peerFederationEnabled", true);
+    const runtime = peerRuntime();
+    const presence = (session: string, role: "manager" | "lead", claim: typeof managerClaim) => ({
+      version: 2 as const,
+      build: HERDSMAN_BUILD,
+      role,
+      instanceId: randomUUID(),
+      sessionKind: "ordinary" as const,
+      piSessionId: session,
+      paneId: "pane-" + role + "-" + session.slice(0, 8),
+      tabId: "tab",
+      workspaceId: "workspace",
+      socket,
+      group:
+        role === "manager"
+          ? { repoKey: join(agentDir, "repo"), primaryWorkspaceId: "workspace" }
+          : null,
+      claim: claim.claim,
+      updatedAt: Date.now(),
+    });
+    writePeerLeadRecord(runtime, presence(managerId, "manager", managerClaim));
+    writePeerLeadRecord(runtime, presence(leadId, "lead", leadClaim));
+    // Active-Manager authority is the strict live descriptor bound to the
+    // exact presence session/placement/repository, not presence alone.
+    const managerAuthority = withRealAccountHome(() =>
+      claimManagerLease(
+        {
+          build: HERDSMAN_BUILD,
+          piSessionId: managerId,
+          paneId: "pane-manager-" + managerId.slice(0, 8),
+          tabId: "tab",
+          workspaceId: "workspace",
+          repoKey: join(agentDir, "repo"),
+          canonicalRepoKey: join(agentDir, "repo"),
+        },
+        supervisionRuntime(socket),
+      ),
+    );
+    managerClaimRelease = () => withRealAccountHome(() => managerAuthority.release());
+    const transferFor = (kind: "managerToLead" | "leadToManager") => {
+      const toLead = kind === "managerToLead";
+      const record = {
+        version: 2 as const,
+        build: HERDSMAN_BUILD,
+        id: id(),
+        leaseId: toLead ? managerLease : leadLease,
+        kind: "peer_message" as const,
+        fromSessionId: toLead ? managerOrigin : leadOrigin,
+        toSessionId: toLead ? leadId : managerId,
+        leadSessionId: toLead ? leadId : managerId,
+        text: kind,
+        peerSource: toLead
+          ? { role: "manager" as const }
+          : { role: "lead" as const, remoteOrdinary: true as const },
+        recipientRole: (toLead ? "lead" : "manager") as "lead" | "manager",
+        createdAt: Date.now(),
+      };
+      const correspondence = {
+        id: id(),
+        capability: "d".repeat(64),
+        originRole: (toLead ? "manager" : "lead") as "manager" | "lead",
+        recipientRole: (toLead ? "lead" : "manager") as "lead" | "manager",
+        originSession: record.fromSessionId,
+        originGeneration: record.leaseId,
+        recipientSession: record.toSessionId,
+        recipientGeneration: (toLead ? leadClaim : managerClaim).claim.id,
+        acceptanceId: record.id,
+        replies: [] as never[],
+      };
+      return {
+        record,
+        attachments: [] as never[],
+        correspondence,
+        recipientClaimId: correspondence.recipientGeneration,
+        expectedDataRoot: herdsmanDataRoot(),
+      };
+    };
+    for (const kind of ["managerToLead", "leadToManager"] as const) {
+      const transfer = transferFor(kind);
+      const accepted = runBridge("accept", transfer);
+      assert.equal(accepted.status, 0, accepted.stderr);
+      assert.deepEqual(
+        readCoordinationMessage(
+          chiefMessagePath(runtime, transfer.record.toSessionId, transfer.record.id),
+        ),
+        transfer.record,
+      );
+      const stored = listPeerCorrespondences().find(
+        (item) => item.id === transfer.correspondence.id,
+      );
+      assert.equal(stored?.originRole, kind === "managerToLead" ? "manager" : "lead");
+      assert.equal(stored?.recipientRole, kind === "managerToLead" ? "lead" : "manager");
+    }
+    // Substituting either bound role for the exact same sessions is rejected before publication.
+    const substituted = transferFor("managerToLead");
+    const badCorrespondence = runBridge("accept", {
+      ...substituted,
+      record: { ...substituted.record, id: id() },
+      correspondence: { ...substituted.correspondence, id: id(), recipientRole: "manager" },
+    });
+    assert.notEqual(badCorrespondence.status, 0);
+    assert.match(badCorrespondence.stderr, /peer source role does not match correspondence role/);
+    const badRecord = transferFor("leadToManager");
+    const badRecordRun = runBridge("accept", {
+      ...badRecord,
+      record: { ...badRecord.record, recipientRole: "lead" },
+    });
+    assert.notEqual(badRecordRun.status, 0);
+    assert.match(badRecordRun.stderr, /peer source role does not match correspondence role/);
+    assert.equal(
+      existsSync(chiefMessagePath(runtime, badRecord.record.toSessionId, badRecord.record.id)),
+      false,
+    );
+    const partial = transferFor("managerToLead");
+    const { recipientRole: _drop, ...partialCorrespondence } = partial.correspondence;
+    const partialRun = runBridge("accept", { ...partial, correspondence: partialCorrespondence });
+    assert.notEqual(partialRun.status, 0);
+    assert.match(partialRun.stderr, /peer source role does not match correspondence role/);
+    // Recovery for the exact sessions fails with wrong stated roles, then
+    // succeeds with the bound roles and again with a legacy role-free request.
+    const storedMixed = listPeerCorrespondences().find(
+      (item) => item.originSession === managerOrigin,
+    );
+    assert.ok(storedMixed);
+    const newOriginGeneration = id();
+    const recoverRequest = (roles: object, fromGeneration: string, toGeneration: string) => ({
+      id: storedMixed.id,
+      expectedDataRoot: herdsmanDataRoot(),
+      capability: storedMixed.capability,
+      originSession: storedMixed.originSession,
+      originGeneration: toGeneration,
+      previousOriginGeneration: fromGeneration,
+      recipientSession: storedMixed.recipientSession,
+      recipientGeneration: storedMixed.recipientGeneration,
+      ...roles,
+    });
+    const wrongRole = runBridge(
+      "recover",
+      recoverRequest(
+        { originRole: "lead", recipientRole: "lead" },
+        storedMixed.originGeneration,
+        newOriginGeneration,
+      ),
+    );
+    assert.notEqual(wrongRole.status, 0);
+    assert.match(wrongRole.stderr, /exact correspondence recipient is not live or authorized/);
+    const recovered = runBridge(
+      "recover",
+      recoverRequest(
+        { originRole: "manager", recipientRole: "lead" },
+        storedMixed.originGeneration,
+        newOriginGeneration,
+      ),
+    );
+    assert.equal(recovered.status, 0, recovered.stderr);
+    const legacyRecovered = runBridge(
+      "recover",
+      recoverRequest({}, newOriginGeneration, storedMixed.originGeneration),
+    );
+    assert.equal(legacyRecovered.status, 0, legacyRecovered.stderr);
+    const wrongRolePoll = runBridge("poll", {
+      id: storedMixed.id,
+      expectedDataRoot: herdsmanDataRoot(),
+      capability: storedMixed.capability,
+      originSession: storedMixed.originSession,
+      originGeneration: storedMixed.originGeneration,
+      recipientSession: storedMixed.recipientSession,
+      recipientGeneration: storedMixed.recipientGeneration,
+      originRole: "manager",
+      recipientRole: "manager",
+    });
+    assert.notEqual(wrongRolePoll.status, 0);
+  } finally {
+    managerClaimRelease?.();
+    managerClaim.release();
+    leadClaim.release();
+    cleanup();
+  }
+});
+test("bridge withholds mixed accept without owner-verified recipient eligibility", () => {
+  const { agentDir, socket, runBridge, cleanup } = peerBridgeFixture("peer-bridge-eligibility-", {
+    ssh: true,
+  });
+  const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
+  try {
+    updateConfig("peerFederationEnabled", true);
+    const runtime = peerRuntime();
+    const repoKey = join(agentDir, "repo");
+    const addPresence = (
+      session: string,
+      role: "manager" | "lead",
+      group: { repoKey: string; primaryWorkspaceId: string } | null | undefined,
+      workspaceId = "workspace",
+    ) => {
+      const claim = acquireProcessLock(peerLeadLockPath(runtime, session), {
+        name: "eligibility test peer",
+      });
+      claims.push(claim);
+      writePeerLeadRecord(runtime, {
+        version: 2 as const,
+        build: HERDSMAN_BUILD,
+        role,
+        instanceId: randomUUID(),
+        sessionKind: "ordinary" as const,
+        piSessionId: session,
+        paneId: "pane-" + role + "-" + session.slice(0, 8),
+        tabId: "tab",
+        workspaceId,
+        socket,
+        ...(group === undefined ? {} : { group }),
+        claim: claim.claim,
+        updatedAt: Date.now(),
+      });
+      return claim.claim.id;
+    };
+    const transferFor = (
+      originRole: "manager" | "lead",
+      recipientSession: string,
+      recipientClaimId: string,
+      recipientRole: "lead" | "manager",
+    ) => {
+      const record = {
+        version: 2 as const,
+        build: HERDSMAN_BUILD,
+        id: id(),
+        leaseId: id(),
+        kind: "peer_message" as const,
+        fromSessionId: id(),
+        toSessionId: recipientSession,
+        leadSessionId: recipientSession,
+        text: "eligibility",
+        peerSource:
+          originRole === "manager"
+            ? ({ role: "manager" } as const)
+            : ({ role: "lead", remoteOrdinary: true } as const),
+        recipientRole,
+        createdAt: Date.now(),
+      };
+      const correspondence = {
+        id: id(),
+        capability: "e".repeat(64),
+        originRole,
+        recipientRole,
+        originSession: record.fromSessionId,
+        originGeneration: record.leaseId,
+        recipientSession,
+        recipientGeneration: recipientClaimId,
+        acceptanceId: record.id,
+        replies: [] as never[],
+      };
+      return {
+        record,
+        attachments: [] as never[],
+        correspondence,
+        recipientClaimId,
+        expectedDataRoot: herdsmanDataRoot(),
+      };
+    };
+    const linkedLead = id();
+    const linkedClaim = addPresence(linkedLead, "lead", {
+      repoKey,
+      primaryWorkspaceId: "other-ws",
+    });
+    const linkedTransfer = transferFor("manager", linkedLead, linkedClaim, "lead");
+    const linkedRun = runBridge("accept", linkedTransfer);
+    assert.notEqual(linkedRun.status, 0);
+    assert.match(linkedRun.stderr, /exact correspondence recipient is not live or authorized/);
+    assert.equal(
+      existsSync(chiefMessagePath(runtime, linkedLead, linkedTransfer.record.id)),
+      false,
+    );
+    const unknownLead = id();
+    const unknownClaim = addPresence(unknownLead, "lead", undefined);
+    const unknownRun = runBridge(
+      "accept",
+      transferFor("manager", unknownLead, unknownClaim, "lead"),
+    );
+    assert.notEqual(unknownRun.status, 0);
+    const primaryLead = id();
+    const primaryClaim = addPresence(primaryLead, "lead", {
+      repoKey,
+      primaryWorkspaceId: "workspace",
+    });
+    const primaryTransfer = transferFor("manager", primaryLead, primaryClaim, "lead");
+    const primaryRun = runBridge("accept", primaryTransfer);
+    assert.equal(primaryRun.status, 0, primaryRun.stderr);
+    assert.deepEqual(
+      readCoordinationMessage(chiefMessagePath(runtime, primaryLead, primaryTransfer.record.id)),
+      primaryTransfer.record,
+    );
+    const linkedManager = id();
+    const linkedManagerClaim = addPresence(linkedManager, "manager", {
+      repoKey,
+      primaryWorkspaceId: "other-ws",
+    });
+    const linkedManagerRun = runBridge(
+      "accept",
+      transferFor("lead", linkedManager, linkedManagerClaim, "manager"),
+    );
+    assert.notEqual(linkedManagerRun.status, 0);
+    assert.match(
+      linkedManagerRun.stderr,
+      /exact correspondence recipient is not live or authorized/,
+    );
+    const sameRoleTransfer = transferFor("lead", linkedLead, linkedClaim, "lead");
+    const sameRoleRun = runBridge("accept", sameRoleTransfer);
+    assert.equal(sameRoleRun.status, 0, sameRoleRun.stderr);
+  } finally {
+    for (const claim of claims) claim.release();
+    cleanup();
+  }
+});
+
+test("probe reports only owner-verified mixed eligibility flags", () => {
+  const { agentDir, socket, runBridge, cleanup } = peerBridgeFixture(
+    "peer-bridge-probe-eligibility-",
+  );
+  let managerAuthorityRelease: (() => void) | undefined;
+  const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
+  try {
+    updateConfig("peerFederationEnabled", true);
+    const runtime = peerRuntime();
+    const addPresence = (
+      session: string,
+      role: "manager" | "lead",
+      group: { repoKey: string; primaryWorkspaceId: string } | null | undefined,
+      workspaceId = "workspace",
+    ) => {
+      const claim = acquireProcessLock(peerLeadLockPath(runtime, session), {
+        name: "probe eligibility peer",
+      });
+      claims.push(claim);
+      writePeerLeadRecord(runtime, {
+        version: 2 as const,
+        build: HERDSMAN_BUILD,
+        role,
+        instanceId: randomUUID(),
+        sessionKind: "ordinary" as const,
+        piSessionId: session,
+        paneId: "pane-" + role + "-" + session.slice(0, 8),
+        tabId: "tab",
+        workspaceId,
+        socket,
+        ...(group === undefined ? {} : { group }),
+        claim: claim.claim,
+        updatedAt: Date.now(),
+      });
+    };
+    const nonGitLead = id();
+    const primaryLead = id();
+    const linkedLead = id();
+    const unknownLead = id();
+    const activeManager = id();
+    const plainManager = id();
+    const unboundManager = id();
+    addPresence(nonGitLead, "lead", null);
+    addPresence(
+      primaryLead,
+      "lead",
+      { repoKey: join(agentDir, "repo-p"), primaryWorkspaceId: "ws-p" },
+      "ws-p",
+    );
+    addPresence(
+      linkedLead,
+      "lead",
+      { repoKey: join(agentDir, "repo-p"), primaryWorkspaceId: "ws-p" },
+      "ws-linked",
+    );
+    addPresence(unknownLead, "lead", undefined);
+    addPresence(
+      activeManager,
+      "manager",
+      { repoKey: join(agentDir, "repo-m"), primaryWorkspaceId: "ws-m" },
+      "ws-m",
+    );
+    addPresence(plainManager, "manager", undefined);
+    addPresence(
+      unboundManager,
+      "manager",
+      { repoKey: join(agentDir, "repo-u"), primaryWorkspaceId: "ws-u" },
+      "ws-u",
+    );
+    const boundManagerAuthority = withRealAccountHome(() =>
+      claimManagerLease(
+        {
+          build: HERDSMAN_BUILD,
+          piSessionId: activeManager,
+          paneId: "pane-manager-" + activeManager.slice(0, 8),
+          tabId: "tab",
+          workspaceId: "ws-m",
+          repoKey: join(agentDir, "repo-m"),
+          canonicalRepoKey: join(agentDir, "repo-m"),
+        },
+        supervisionRuntime(socket),
+      ),
+    );
+    managerAuthorityRelease = () => withRealAccountHome(() => boundManagerAuthority.release());
+    const probe = runBridge("probe");
+    assert.equal(probe.status, 0, probe.stderr);
+    const result = JSON.parse(probe.stdout);
+    assert.equal(result.ordinaryLeadsComplete, true);
+    const bySession = new Map<
+      string,
+      { piSessionId: string; independentLead?: boolean; activeManager?: boolean }
+    >(
+      result.peers.map(
+        (peer: { piSessionId: string; independentLead?: boolean; activeManager?: boolean }) => [
+          peer.piSessionId,
+          peer,
+        ],
+      ),
+    );
+    assert.equal(bySession.get(nonGitLead)?.independentLead, true);
+    assert.equal(bySession.get(primaryLead)?.independentLead, true);
+    assert.equal(Object.hasOwn(bySession.get(linkedLead) ?? {}, "independentLead"), false);
+    assert.equal(Object.hasOwn(bySession.get(unknownLead) ?? {}, "independentLead"), false);
+    assert.equal(bySession.get(activeManager)?.activeManager, true);
+    assert.equal(Object.hasOwn(bySession.get(plainManager) ?? {}, "activeManager"), false);
+    // A primary Manager presence without its bound live descriptor is not
+    // reported active: fixture difficulty must not weaken the owner check.
+    assert.equal(Object.hasOwn(bySession.get(unboundManager) ?? {}, "activeManager"), false);
+    const allowed = new Set([
+      "role",
+      "sessionKind",
+      "piSessionId",
+      "claim",
+      "build",
+      "paneId",
+      "tabId",
+      "workspaceId",
+      "name",
+      "cwd",
+      "repo",
+      "branch",
+      "workspaceLabel",
+      "independentLead",
+      "activeManager",
+    ]);
+    for (const peer of result.peers) {
+      assert.deepEqual(Object.keys(peer.claim), ["id"]);
+      for (const key of Object.keys(peer)) assert.equal(allowed.has(key), true, key);
+    }
+  } finally {
+    managerAuthorityRelease?.();
+    for (const claim of claims) claim.release();
+    cleanup();
   }
 });
 
@@ -1490,6 +2018,7 @@ test("short writes complete before publication and accepted EEXIST race cleans t
         leadSessionId: sessionId,
         text,
         peerSource: role === "lead" ? { role, remoteOrdinary: true as const } : { role },
+        recipientRole: role,
         createdAt: Date.now(),
       };
       return {

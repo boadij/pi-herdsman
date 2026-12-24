@@ -103,9 +103,26 @@ recovery checks. The default comprehensive Manager recovery phase likewise
 retains explicit `/manager` activation and its existing lifecycle coverage.
 Neither comprehensive scenario is replaced by the focused core gate.
 
+The mixed-role core phase (`mixed-core`) runs one active Manager on machine
+A against one ordinary, unassigned Lead in a primary checkout on machine B;
+each side runs its own Herdr server and socket, so the exchange also proves
+separate-socket endpoints over the federated transport. It proves Manager to
+Lead initiation and the Lead's reply returned without a reverse saved
+machine (origin pull over the Manager-to-Lead SSH route), a post-list
+revocation on the Lead (the Manager is listed, federation is then disabled
+on the Lead, and the queued send must be rejected and restored), and
+independent Lead to Manager initiation with the Manager's reply. The
+existing same-role `manager-core` and `lead-core` phases remain unchanged
+and are the same-role preservation proof; local same-host separate-socket
+mixed-role eligibility is covered by the focused coordination tests rather
+than duplicated here.
+
 Run the focused phases with
-`PEER_SMOKE_PHASE=manager-core node scripts/peer-federation-smoke.mjs` and
-`PEER_SMOKE_PHASE=lead-core node scripts/peer-federation-smoke.mjs`.
+`PEER_SMOKE_PHASE=manager-core node scripts/peer-federation-smoke.mjs`,
+`PEER_SMOKE_PHASE=lead-core node scripts/peer-federation-smoke.mjs`, and
+`PEER_SMOKE_PHASE=mixed-core node scripts/peer-federation-smoke.mjs`.
+The mixed phase requires Docker and the repository's Node, Pi, and Herdr
+runtime baselines (see Runtime preflight below).
 The comprehensive Manager recovery scenario remains the default and is
 manually runnable with
 `node scripts/peer-federation-smoke.mjs`. Run comprehensive ordinary-Lead

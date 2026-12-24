@@ -23,6 +23,10 @@ import type {
   WorkspaceProvenance,
   SessionRole,
   SenderEnvironment,
+  PeerContext,
+  PeerRole,
+  PeerSource,
+  LeadTopologyEvidence,
 } from "../supervision.ts";
 import {
   projectMessageEnvelope,
@@ -39,6 +43,15 @@ import {
   samePeerLeadAuthority,
   coordinatorPlacementKey,
   uniqueCoordinatorPlacements,
+  peerMessageOriginRole,
+  peerMessageRecipientRole,
+  resolveLeadIndependence,
+  resolveActiveManagerPresence,
+  peerDeliveryEligibleSync,
+  peerEndpointContextSync,
+  leadPeerContextFromIndependence,
+  managerPeerContextFromPresence,
+  scopedPeerWorkspace,
   canMessagePeer,
   isRemoteOrdinaryLead,
   supervisorStateMessage,
@@ -88,6 +101,8 @@ import {
   type SavedPeerMachine,
 } from "../peer-transport.ts";
 import {
+  effectivePeerCorrespondenceRoles,
+  peerCorrespondenceBindsDelivery,
   preparePeerCorrespondence,
   assertPeerDataRoot,
   listPeerCorrespondences,
@@ -562,7 +577,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
               primaryWorkspaceId: scope.primaryWorkspaceId,
             };
           } else {
-            group = null;
+            // group:null is reserved for an explicit not_git_worktree
+            // observation; missing workspace/scope evidence stays absent so
+            // owner resolvers treat the topology as unknown, never non-Git.
+            group = scope === null ? null : undefined;
           }
         } catch {
           group = undefined;
@@ -772,34 +790,171 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       return false;
     }
   };
-  const peerContext = async (
+  /**
+   * Topology lookup for one presence, keeping the three evidence kinds
+   * distinct: "live" (queried on this socket just now), "provenance" (the
+   * presence is intentionally on another socket, so only its
+   * generation-bound published group can be used), and "unavailable" (a
+   * same-socket query was required but failed or had no workspace). Only
+   * "provenance" may fall back to published group data; "unavailable" is
+   * uncertainty that withholds mixed eligibility and defers delivery
+   * instead of silently trusting stale provenance.
+   */
+  type PeerTopologyLookup =
+    | { kind: "live"; evidence: LeadTopologyEvidence }
+    | { kind: "provenance" }
+    | { kind: "unavailable" };
+  const fetchPeerTopologyLookup = async (
+    record: CoordinatorPresence,
+    ctx: ExtensionContext,
+    localSession: boolean,
+  ): Promise<PeerTopologyLookup> => {
+    // Topology can only be queried on this process's own socket. For a
+    // presence on another socket, querying here would observe an unrelated
+    // workspace that happens to share the id; the owner resolvers fall back
+    // to generation-bound provenance instead.
+    if (!localSession && record.socket !== (process.env.HERDR_SOCKET_PATH ?? "unknown-socket"))
+      return { kind: "provenance" };
+    try {
+      if (localSession) {
+        const scope = await currentWorktreeScope(ctx);
+        if (scope === null) return { kind: "live", evidence: { kind: "non_git" } };
+        if (scope)
+          return {
+            kind: "live",
+            evidence: {
+              kind: "git",
+              repoKey: scope.repoKey,
+              primaryWorkspaceId: scope.primaryWorkspaceId,
+            },
+          };
+        return { kind: "unavailable" };
+      }
+      const scope = await host.worktreeGroupScope(pi, ctx, record.workspaceId, ctx.signal);
+      if (!scope || !scope.workspaceIds?.includes(record.workspaceId))
+        return { kind: "unavailable" };
+      return {
+        kind: "live",
+        evidence: {
+          kind: "git",
+          repoKey: scope.repoKey,
+          primaryWorkspaceId: scope.primaryWorkspaceId,
+        },
+      };
+    } catch (error) {
+      if (error instanceof OperationError && error.detail.details?.herdrCode === "not_git_worktree")
+        return { kind: "live", evidence: { kind: "non_git" } };
+      return { kind: "unavailable" };
+    }
+  };
+  /** Persisted peerSource shape: decision-time evidence fields never persist. */
+  const localPeerSourceFromContext = (context: PeerContext): PeerSource =>
+    context.role === "manager"
+      ? { role: "manager" }
+      : {
+          role: "lead",
+          socket: context.socket,
+          group: context.group,
+          managed: context.managed,
+        };
+  type PeerContextDetailed = {
+    context: PeerContext | undefined;
+    uncertainty?: string;
+    topology?: LeadTopologyEvidence;
+  };
+  const peerContextDetailed = async (
     record: CoordinatorPresence,
     ctx: ExtensionContext,
     assignmentSnapshot?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
     requireFreshGroup = false,
-  ): Promise<import("../supervision.ts").PeerContext | undefined> => {
+    // When the counterpart role is known and equals this record's role, the
+    // plain same-role context is returned with no mixed-evidence work at
+    // all (no topology fetch, no descriptor scans). Template-only callers
+    // pass their own role here; authorization decisions pass the actual
+    // counterpart role so mixed pairs always enrich.
+    counterpartRole?: PeerRole,
+  ): Promise<PeerContextDetailed> => {
     const role = record.role ?? "lead";
-    if (record.sessionKind !== "ordinary" && record.sessionKind !== "managed") return undefined;
+    if (record.sessionKind !== "ordinary" && record.sessionKind !== "managed")
+      return { context: undefined };
     const socket = record.socket;
     const assignments =
       (assignmentSnapshot ?? globalProjectAssignmentSnapshot()).get(record.piSessionId) ?? [];
-    if (assignments.length > 1) return undefined;
-    if (role === "manager")
-      return record.sessionKind === "ordinary" && assignments.length === 0
-        ? { role: "manager" }
-        : undefined;
-    if (record.sessionKind === "managed" && assignments.length !== 1) return undefined;
-    if (record.sessionKind === "ordinary" && assignments.length !== 0) return undefined;
-    if (assignments.length === 0 && !requireFreshGroup) {
+    if (assignments.length > 1) return { context: undefined };
+    const localSession = record.piSessionId === ctx.sessionManager.getSessionId();
+    const localSocket = socket === (process.env.HERDR_SOCKET_PATH ?? "unknown-socket");
+    const sameSocket = localSession || localSocket;
+    if (role === "manager") {
+      if (record.sessionKind !== "ordinary" || assignments.length !== 0)
+        return { context: undefined };
+      const plain: PeerContext = { role: "manager" };
+      if (counterpartRole === "manager") return { context: plain };
+      const lookup: PeerTopologyLookup = sameSocket
+        ? await fetchPeerTopologyLookup(record, ctx, localSession)
+        : { kind: "provenance" };
+      if (lookup.kind === "unavailable")
+        return { context: plain, uncertainty: "topology_unavailable" };
+      if (lookup.kind === "live" && lookup.evidence.kind === "non_git")
+        return {
+          context: plain,
+          uncertainty: "topology_conflict",
+          topology: lookup.evidence,
+        };
+      const gitEvidence =
+        lookup.kind === "live" && lookup.evidence.kind === "git" ? lookup.evidence : undefined;
+      const resolved = resolveActiveManagerPresence(record, {
+        topology: gitEvidence,
+      });
+      const liveTopology = lookup.kind === "live" ? lookup.evidence : undefined;
+      if (resolved.kind !== "active")
+        return {
+          context: plain,
+          uncertainty: resolved.kind === "unknown" ? resolved.reason : undefined,
+          topology: liveTopology,
+        };
+      if (
+        localSession &&
+        (!leadRuntime.managerLease ||
+          !sameManagerDescriptor(leadRuntime.managerLease.descriptor, resolved.descriptor))
+      )
+        return { context: plain, uncertainty: "manager_lease_unbound", topology: liveTopology };
       return {
+        context: managerPeerContextFromPresence(resolved) ?? plain,
+        topology: liveTopology,
+      };
+    }
+    if (record.sessionKind === "managed" && assignments.length !== 1) return { context: undefined };
+    if (record.sessionKind === "ordinary" && assignments.length !== 0)
+      return { context: undefined };
+    const enrichLead = (
+      base: Extract<PeerContext, { role: "lead" }>,
+      topology?: LeadTopologyEvidence,
+    ): PeerContextDetailed => {
+      if (counterpartRole === "lead") return { context: base, topology };
+      const resolved = resolveLeadIndependence(
+        record,
+        new Map([[record.piSessionId, assignments]]),
+        { topology },
+      );
+      return {
+        context: leadPeerContextFromIndependence(resolved) ?? base,
+        uncertainty: resolved.kind === "unknown" ? resolved.reason : undefined,
+        topology,
+      };
+    };
+    if (assignments.length === 0 && !requireFreshGroup) {
+      const base: Extract<PeerContext, { role: "lead" }> = {
         role: "lead",
         socket,
         group: record.group ?? null,
         managed: false,
       };
+      if (counterpartRole === "lead" || !sameSocket) return enrichLead(base, undefined);
+      const lookup = await fetchPeerTopologyLookup(record, ctx, localSession);
+      if (lookup.kind === "unavailable")
+        return { context: base, uncertainty: "topology_unavailable" };
+      return enrichLead(base, lookup.kind === "live" ? lookup.evidence : undefined);
     }
-    const localSession = record.piSessionId === ctx.sessionManager.getSessionId();
-    const localSocket = socket === (process.env.HERDR_SOCKET_PATH ?? "unknown-socket");
     const scope = localSession
       ? await currentWorktreeScope(ctx)
       : localSocket && (record.group || requireFreshGroup)
@@ -816,15 +971,15 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       : !localSession && !localSocket && !requireFreshGroup
         ? record.group
         : undefined;
-    if (group === undefined) return undefined;
-    if (scope && !scope.workspaceIds.includes(record.workspaceId)) return undefined;
+    if (group === undefined) return { context: undefined };
+    if (scope && !scope.workspaceIds.includes(record.workspaceId)) return { context: undefined };
     if (
       record.group &&
       (!group ||
         group.repoKey !== record.group.repoKey ||
         group.primaryWorkspaceId !== record.group.primaryWorkspaceId)
     )
-      return undefined;
+      return { context: undefined };
     const assignment = assignments[0];
     if (
       assignment &&
@@ -832,14 +987,31 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         assignment.assignment.repoKey !== group.repoKey ||
         assignment.socketHash !== createHash("sha256").update(socket).digest("hex"))
     )
-      return undefined;
-    return {
-      role: "lead",
-      socket,
-      group,
-      managed: !!assignment,
-    };
+      return { context: undefined };
+    const topologyEvidence: LeadTopologyEvidence | undefined = scope
+      ? { kind: "git", repoKey: scope.repoKey, primaryWorkspaceId: scope.primaryWorkspaceId }
+      : localSession && scope === null
+        ? { kind: "non_git" }
+        : undefined;
+    return enrichLead(
+      {
+        role: "lead",
+        socket,
+        group,
+        managed: !!assignment,
+      },
+      topologyEvidence,
+    );
   };
+  const peerContext = async (
+    record: CoordinatorPresence,
+    ctx: ExtensionContext,
+    assignmentSnapshot?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
+    requireFreshGroup = false,
+    counterpartRole?: PeerRole,
+  ): Promise<PeerContext | undefined> =>
+    (await peerContextDetailed(record, ctx, assignmentSnapshot, requireFreshGroup, counterpartRole))
+      .context;
   const authorizePeerRecord = async (
     record: ChiefMessageRecord,
     ctx: ExtensionContext,
@@ -860,24 +1032,64 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         (await currentManager(ctx))?.leaseId !== leadRuntime.managerLease.descriptor.leaseId)
     )
       return false;
+    const originRole = peerMessageOriginRole(record);
+    const recipientRole = peerMessageRecipientRole(record);
+    if (!originRole || !recipientRole || recipientRole !== activeRole()) return false;
     const target = await livePeerLead(ctx, record.toSessionId);
     if (!target) throw new Error("Peer presence is temporarily unavailable");
-    if ((target.role ?? "lead") !== activeRole() || target.piSessionId !== record.toSessionId)
+    if ((target.role ?? "lead") !== recipientRole || target.piSessionId !== record.toSessionId)
       return false;
     const source = record.peerSource;
     if (source?.role === "lead" && "remoteOrdinary" in source) {
-      if (activeRole() !== "lead") return false;
-      const assignments = globalProjectAssignmentSnapshot();
-      return (
-        isRemoteOrdinaryLead(target, assignments) &&
-        target.piSessionId === ctx.sessionManager.getSessionId()
+      if (originRole !== "lead") return false;
+      if (recipientRole === "lead") {
+        const assignments = globalProjectAssignmentSnapshot();
+        return (
+          isRemoteOrdinaryLead(target, assignments) &&
+          target.piSessionId === ctx.sessionManager.getSessionId()
+        );
+      }
+      // Mixed federated acceptance: the accepted sender may be offline, so
+      // delivery matches the exact correspondence binding and this
+      // Manager's current descriptor-bound authority instead of requiring
+      // the sender to be live. No staff rerouting is involved. The binding
+      // covers both the incoming Lead -> Manager request and a pulled
+      // one-way Lead reply over a Manager-origin correspondence.
+      const recipientDetailed = await peerContextDetailed(
+        target,
+        ctx,
+        undefined,
+        false,
+        originRole,
       );
+      if (recipientDetailed.uncertainty)
+        throw new Error("Peer presence is temporarily unavailable");
+      if (!recipientDetailed.context) return false;
+      return peerDeliveryEligibleSync({
+        record,
+        recipient: target,
+        assignments: globalProjectAssignmentSnapshot(),
+        correspondenceBound: listPeerCorrespondences().some((item) =>
+          peerCorrespondenceBindsDelivery(item, {
+            fromSessionId: record.fromSessionId,
+            toSessionId: record.toSessionId,
+            originRole,
+            recipientRole,
+          }),
+        ),
+        topologies: {
+          managerGit:
+            recipientDetailed.topology?.kind === "git" ? recipientDetailed.topology : undefined,
+        },
+        managerLeaseDescriptor: leadRuntime.managerLease?.descriptor,
+      });
     }
+    if (!source || source.role !== originRole) return false;
     const assignmentSnapshot =
-      source?.role === "lead" ? globalProjectAssignmentSnapshot() : undefined;
+      source.role === "lead" ? globalProjectAssignmentSnapshot() : undefined;
     const sourceAssignments = assignmentSnapshot?.get(record.fromSessionId) ?? [];
     if (
-      source?.role === "lead" &&
+      source.role === "lead" &&
       (source.managed
         ? sourceAssignments.length !== 1 ||
           sourceAssignments[0].assignment.repoKey !== source.group?.repoKey ||
@@ -886,15 +1098,72 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         : sourceAssignments.length !== 0)
     )
       return false;
+    if (originRole !== recipientRole && source.role === "lead" && source.managed) return false;
     const targetAssignments = assignmentSnapshot?.get(target.piSessionId) ?? [];
-    const recipientContext = await peerContext(
+    const recipientDetailed = await peerContextDetailed(
       target,
       ctx,
       assignmentSnapshot,
-      source?.role === "lead" && (source.managed || targetAssignments.length > 0),
+      source.role === "lead" && (source.managed || targetAssignments.length > 0),
+      originRole,
     );
-    if (!recipientContext || !source) return false;
-    return canMessagePeer(source, recipientContext);
+    const recipientContext = recipientDetailed.context;
+    if (!recipientContext) return false;
+    if (originRole === recipientRole) return canMessagePeer(source, recipientContext);
+    // Mixed delivery on uncertain evidence defers instead of rejecting:
+    // the inbox quarantines a false result but retries a thrown one.
+    if (recipientDetailed.uncertainty) throw new Error("Peer presence is temporarily unavailable");
+    // Mixed delivery: current recipient eligibility is always rechecked. A
+    // live sender must still match the retained generation and re-resolve;
+    // an offline accepted sender is matched against the retained authorized
+    // source and the assignment snapshot above, never simply trusted. The
+    // eligibility predicate itself is the shared synchronous decision.
+    let senderPresence: CoordinatorPresence | undefined;
+    try {
+      senderPresence = await livePeerLead(ctx, record.fromSessionId);
+    } catch {
+      senderPresence = undefined;
+    }
+    let senderDetailed: PeerContextDetailed | undefined;
+    if (senderPresence) {
+      if (
+        (senderPresence.role ?? "lead") !== originRole ||
+        senderPresence.claim.id !== record.leaseId
+      )
+        return false;
+      try {
+        senderDetailed = await peerContextDetailed(
+          senderPresence,
+          ctx,
+          assignmentSnapshot,
+          originRole === "lead" && sourceAssignments.length > 0,
+          recipientRole,
+        );
+        if (senderDetailed.uncertainty) throw new Error("Peer presence is temporarily unavailable");
+      } catch {
+        throw new Error("Peer presence is temporarily unavailable");
+      }
+    }
+    const managerTopology =
+      originRole === "manager" ? senderDetailed?.topology : recipientDetailed.topology;
+    return peerDeliveryEligibleSync({
+      record,
+      recipient: target,
+      sender: senderPresence,
+      assignments: assignmentSnapshot ?? globalProjectAssignmentSnapshot(),
+      correspondenceBound: false,
+      topologies: {
+        lead: originRole === "lead" ? senderDetailed?.topology : recipientDetailed.topology,
+        managerGit: managerTopology?.kind === "git" ? managerTopology : undefined,
+      },
+      managerLeaseDescriptor:
+        recipientRole === "manager"
+          ? leadRuntime.managerLease?.descriptor
+          : originRole === "manager" &&
+              senderPresence?.piSessionId === ctx.sessionManager.getSessionId()
+            ? leadRuntime.managerLease?.descriptor
+            : undefined,
+    });
   };
   const queuePeerRecord = async (
     text: string,
@@ -940,7 +1209,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       !samePeerLeadGeneration(sender, expectedSender) ||
       !samePeerLeadGeneration(target, expectedTarget) ||
       (sender.role ?? "lead") !== activeRole() ||
-      (target.role ?? "lead") !== activeRole()
+      ((target.role ?? "lead") !== "lead" && (target.role ?? "lead") !== "manager")
     )
       throw new Error("Peer sender or target changed before the message was queued");
     const contextSnapshot =
@@ -950,8 +1219,20 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const senderAssignments = contextSnapshot?.get(sender.piSessionId) ?? [];
     const targetAssignments = contextSnapshot?.get(target.piSessionId) ?? [];
     const requireFreshGroup = senderAssignments.length > 0 || targetAssignments.length > 0;
-    let senderContext = await peerContext(sender, ctx, contextSnapshot, requireFreshGroup);
-    let targetContext = await peerContext(target, ctx, contextSnapshot, requireFreshGroup);
+    let senderContext = await peerContext(
+      sender,
+      ctx,
+      contextSnapshot,
+      requireFreshGroup,
+      target.role ?? "lead",
+    );
+    let targetContext = await peerContext(
+      target,
+      ctx,
+      contextSnapshot,
+      requireFreshGroup,
+      sender.role ?? "lead",
+    );
     if (!senderContext || !targetContext || !canMessagePeer(senderContext, targetContext))
       throw new Error(
         "Peer is unavailable or outside the permitted project scope. Run `list_peers` again.",
@@ -981,7 +1262,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       fromSessionId: sender.piSessionId,
       toSessionId: target.piSessionId,
       leadSessionId: sender.piSessionId,
-      peerSource: senderContext,
+      peerSource: localPeerSourceFromContext(senderContext),
+      recipientRole: targetContext.role,
       text,
       ...(senderEnvironment ? { senderEnvironment } : {}),
       ...(resultBindings.length ? { resultBindings: [...resultBindings] } : {}),
@@ -990,6 +1272,37 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const inventory = [sender, target].some((peer) => peer.socket === process.env.HERDR_SOCKET_PATH)
       ? await peerObservationInventory(ctx)
       : [];
+    // Mixed-role commit re-resolves owner evidence synchronously under the
+    // assignment authority lock below; topology gathering stays async here,
+    // before the lock, keyed to the same presence generations.
+    let leadTopologyEvidence: LeadTopologyEvidence | undefined;
+    let managerTopologyEvidence: Extract<LeadTopologyEvidence, { kind: "git" }> | undefined;
+    let mixedTopologyUnavailable = false;
+    if (senderContext.role !== targetContext.role) {
+      const leadPeer = senderContext.role === "lead" ? sender : target;
+      const managerPeer = senderContext.role === "manager" ? sender : target;
+      const leadLookup = await fetchPeerTopologyLookup(
+        leadPeer,
+        ctx,
+        leadPeer.piSessionId === ctx.sessionManager.getSessionId(),
+      );
+      leadTopologyEvidence = leadLookup.kind === "live" ? leadLookup.evidence : undefined;
+      if (leadLookup.kind === "unavailable") mixedTopologyUnavailable = true;
+      const managerLookup = await fetchPeerTopologyLookup(
+        managerPeer,
+        ctx,
+        managerPeer.piSessionId === ctx.sessionManager.getSessionId(),
+      );
+      managerTopologyEvidence =
+        managerLookup.kind === "live" && managerLookup.evidence.kind === "git"
+          ? managerLookup.evidence
+          : undefined;
+      if (
+        managerLookup.kind === "unavailable" ||
+        (managerLookup.kind === "live" && managerLookup.evidence.kind === "non_git")
+      )
+        mixedTopologyUnavailable = true;
+    }
     const publish = (
       snapshot?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
     ) => {
@@ -1009,6 +1322,29 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           matches[0].socketHash === createHash("sha256").update(peer.socket).digest("hex")
         );
       };
+      const mixedStillAuthorized = (): boolean => {
+        if (senderContext.role === targetContext.role) return true;
+        if (mixedTopologyUnavailable) return false;
+        if (!snapshot || !currentSender || !currentTarget) return false;
+        const managerPeer = senderContext.role === "manager" ? currentSender : currentTarget;
+        if (
+          managerPeer.piSessionId === ctx.sessionManager.getSessionId() &&
+          !leadRuntime.managerLease
+        )
+          return false;
+        return peerDeliveryEligibleSync({
+          record,
+          recipient: currentTarget,
+          sender: currentSender,
+          assignments: snapshot,
+          correspondenceBound: false,
+          topologies: { lead: leadTopologyEvidence, managerGit: managerTopologyEvidence },
+          managerLeaseDescriptor:
+            managerPeer.piSessionId === ctx.sessionManager.getSessionId()
+              ? leadRuntime.managerLease?.descriptor
+              : undefined,
+        });
+      };
       if (
         !currentSender ||
         !currentTarget ||
@@ -1018,7 +1354,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         !observedPeer(currentTarget, inventory) ||
         !stillCurrent(sender, senderContext) ||
         !stillCurrent(target, targetContext) ||
-        !canMessagePeer(senderContext, targetContext)
+        !canMessagePeer(senderContext, targetContext) ||
+        !mixedStillAuthorized()
       )
         throw new Error("Peer assignment changed before the message was queued");
       verifyEvidence?.();
@@ -1204,10 +1541,16 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
   const matchesReturnRecipient = (
     correspondence: PeerCorrespondence,
     recipient: CoordinatorPresence,
-  ) =>
-    !correspondence.finalized &&
-    correspondence.recipientSession === recipient.piSessionId &&
-    correspondence.recipientGeneration === recipient.claim.id;
+  ) => {
+    const roles = effectivePeerCorrespondenceRoles(correspondence);
+    return (
+      !!roles &&
+      roles.recipientRole === (recipient.role ?? "lead") &&
+      !correspondence.finalized &&
+      correspondence.recipientSession === recipient.piSessionId &&
+      correspondence.recipientGeneration === recipient.claim.id
+    );
+  };
   let latestPeerDiscovery = 0;
   // Refusals must also invalidate observations staged by overlapping lists.
   const discoveryRefusals = new Set<Set<string>>();
@@ -1524,14 +1867,15 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     await peerPresencePublication;
     const assignmentSnapshot = role === "manager" ? undefined : globalProjectAssignmentSnapshot();
     const own = await livePeerLead(ctx, self);
-    const ownContext =
-      own &&
-      (await peerContext(
-        own,
-        ctx,
-        assignmentSnapshot,
-        (assignmentSnapshot?.get(self)?.length ?? 0) > 0,
-      ));
+    const ownDetailed: PeerContextDetailed = own
+      ? await peerContextDetailed(
+          own,
+          ctx,
+          assignmentSnapshot,
+          (assignmentSnapshot?.get(self)?.length ?? 0) > 0,
+        )
+      : { context: undefined };
+    const ownContext = ownDetailed.context;
     if (!own || !ownContext || ownContext.role !== role)
       throw new Error("Peer eligibility could not be verified; retry list_peers.");
     const remoteDiscoveryEligible =
@@ -1540,16 +1884,21 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         (role === "lead" &&
           assignmentSnapshot !== undefined &&
           isRemoteOrdinaryLead(own, assignmentSnapshot)));
-    return { own, ownContext, assignmentSnapshot, remoteDiscoveryEligible };
+    return { own, ownContext, ownDetailed, assignmentSnapshot, remoteDiscoveryEligible };
   };
 
   const outstandingCorrespondences = (self: string, role: ReturnType<typeof activeRole>) =>
-    listPeerCorrespondences().filter(
-      (item) =>
+    listPeerCorrespondences().filter((item) => {
+      const roles = effectivePeerCorrespondenceRoles(item);
+      // Exact session-role pairing: a session counts only in the role the
+      // correspondence binds it in, never via the counterpart's role.
+      return (
+        !!roles &&
         !item.finalized &&
-        (item.role ?? "manager") === role &&
-        (item.originSession === self || item.recipientSession === self),
-    );
+        ((roles.originRole === role && item.originSession === self) ||
+          (roles.recipientRole === role && item.recipientSession === self))
+      );
+    });
 
   const repairPeerRecipients = (
     correspondences: PeerCorrespondence[],
@@ -1557,7 +1906,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
   ) => {
     const self = own.piSessionId;
     for (const correspondence of correspondences) {
+      const roles = effectivePeerCorrespondenceRoles(correspondence);
       if (
+        !!roles &&
+        roles.recipientRole === (own.role ?? "lead") &&
         !correspondence.finalized &&
         correspondence.recipientSession === self &&
         correspondence.recipientGeneration !== own.claim.id
@@ -1583,8 +1935,67 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     ctx: ExtensionContext,
     allowed: () => boolean,
     signal?: AbortSignal,
+    ownDetailed?: PeerContextDetailed,
   ) => {
     const self = own.piSessionId;
+    // Exact local-endpoint eligibility for retransmission, recovery, and
+    // reply commit: the origin session must still be bound in its own
+    // role, and mixed origins must still carry owner-verified eligibility
+    // on current evidence. Accepted-status cleanup below runs before this
+    // gate; uncertainty or revocation preserves pending work untouched.
+    // Live topology is fetched lazily on the first mixed operation only;
+    // same-role reconciliation never pays for it.
+    let ownLookupCache: PeerTopologyLookup | undefined;
+    const ownLookup = async () =>
+      (ownLookupCache ??= await fetchPeerTopologyLookup(own, ctx, true));
+    const syncOriginStillEligible = (
+      roles: { originRole: PeerRole; recipientRole: PeerRole },
+      topologyEvidence?: LeadTopologyEvidence,
+    ) => {
+      let currentOwn: CoordinatorPresence | undefined;
+      try {
+        currentOwn = readLivePeerLead(own.piSessionId);
+      } catch {
+        return false;
+      }
+      if (
+        !currentOwn ||
+        currentOwn.claim.id !== own.claim.id ||
+        (currentOwn.role ?? "lead") !== (own.role ?? "lead")
+      )
+        return false;
+      if (roles.originRole === roles.recipientRole) return true;
+      if (leadRuntime.controllerRole === "manager" && !leadRuntime.managerLease) return false;
+      let eligible = false;
+      withProjectAssignmentAuthority((assignments) => {
+        eligible = !!peerEndpointContextSync(currentOwn, assignments, {
+          topology: topologyEvidence,
+          managerLeaseDescriptor:
+            leadRuntime.controllerRole === "manager"
+              ? leadRuntime.managerLease?.descriptor
+              : undefined,
+        });
+      });
+      return eligible;
+    };
+    const originCommitAllowed = async (roles: {
+      originRole: PeerRole;
+      recipientRole: PeerRole;
+    }) => {
+      if ((own.role ?? "lead") !== roles.originRole) return false;
+      if (roles.originRole === roles.recipientRole) return syncOriginStillEligible(roles);
+      const lookup = await ownLookup();
+      if (ownDetailed?.uncertainty || lookup.kind === "unavailable") return false;
+      const context = ownDetailed?.context;
+      const flagged =
+        context?.role === "lead"
+          ? context.independentLead === true
+          : context?.role === "manager"
+            ? context.activeManager === true
+            : false;
+      if (!flagged) return false;
+      return syncOriginStillEligible(roles, lookup.kind === "live" ? lookup.evidence : undefined);
+    };
     for (const candidate of outbounds) {
       if (!allowed()) break;
       if (
@@ -1637,6 +2048,16 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         }
         if (retry.kind !== "retry") continue;
         if (!allowed()) break;
+        const retryParsed: unknown = JSON.parse(retry.envelope);
+        const retryCorrespondence =
+          retryParsed && typeof retryParsed === "object"
+            ? (retryParsed as { correspondence?: unknown }).correspondence
+            : undefined;
+        if (!retryCorrespondence || typeof retryCorrespondence !== "object") continue;
+        const envelopeRoles = effectivePeerCorrespondenceRoles(
+          retryCorrespondence as PeerCorrespondence,
+        );
+        if (!envelopeRoles || !(await originCommitAllowed(envelopeRoles))) continue;
         if (retry.envelope !== envelope) {
           envelope = retry.envelope;
           retargetRemotePeerOutbound(
@@ -1656,14 +2077,23 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     }
     for (const candidate of originating) {
       if (!allowed()) break;
-      if (candidate.originSession !== self || (candidate.role ?? "manager") !== activeRole())
+      const candidateRoles = effectivePeerCorrespondenceRoles(candidate);
+      if (
+        !candidateRoles ||
+        candidate.originSession !== self ||
+        candidateRoles.originRole !== activeRole()
+      )
         continue;
       const remote = snapshot.peers.find(
         (peer) =>
-          peer.role === (candidate.role ?? "manager") &&
-          ((candidate.role ?? "manager") !== "lead" ||
+          peer.role === candidateRoles.recipientRole &&
+          (candidateRoles.recipientRole !== "lead" ||
             (snapshot.ordinaryLeadsComplete === true && peer.sessionKind === "ordinary")) &&
-          peer.piSessionId === candidate.recipientSession,
+          peer.piSessionId === candidate.recipientSession &&
+          (candidateRoles.originRole === candidateRoles.recipientRole ||
+            (candidateRoles.recipientRole === "lead"
+              ? peer.independentLead === true
+              : peer.activeManager === true)),
       );
       if (!remote) continue;
       const correspondence = (() => {
@@ -1675,15 +2105,19 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       })();
       if (!correspondence) continue;
       try {
+        const correspondenceRoles = effectivePeerCorrespondenceRoles(correspondence);
         if (
+          !correspondenceRoles ||
+          correspondenceRoles.originRole !== candidateRoles.originRole ||
+          correspondenceRoles.recipientRole !== candidateRoles.recipientRole ||
           correspondence.finalized ||
           correspondence.capability !== candidate.capability ||
           correspondence.acceptanceId !== candidate.acceptanceId ||
           correspondence.originSession !== candidate.originSession ||
-          correspondence.recipientSession !== candidate.recipientSession ||
-          (correspondence.role ?? "manager") !== (candidate.role ?? "manager")
+          correspondence.recipientSession !== candidate.recipientSession
         )
           continue;
+        if (!(await originCommitAllowed(correspondenceRoles))) continue;
         if (remote.claim.id !== correspondence.recipientGeneration) {
           const recovery = JSON.parse(
             await runPeerEndpoint(
@@ -1693,6 +2127,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 id: correspondence.id,
                 expectedDataRoot: snapshot.dataRoot,
                 capability: correspondence.capability,
+                originRole: correspondenceRoles.originRole,
+                recipientRole: correspondenceRoles.recipientRole,
                 originSession: correspondence.originSession,
                 originGeneration: correspondence.originGeneration,
                 recipientSession: correspondence.recipientSession,
@@ -1722,6 +2158,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 {
                   id: correspondence.id,
                   capability: correspondence.capability,
+                  originRole: correspondenceRoles.originRole,
+                  recipientRole: correspondenceRoles.recipientRole,
                   originSession: correspondence.originSession,
                   originGeneration: own.claim.id,
                   previousOriginGeneration: correspondence.originGeneration,
@@ -1743,10 +2181,16 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           );
           correspondence.originGeneration = own.claim.id;
         }
+        // Recovery was asynchronous: eligibility may have been revoked
+        // while it was in flight. Recheck before polling so a revoked
+        // origin neither fetches nor commits replies this round.
+        if (!(await originCommitAllowed(correspondenceRoles))) continue;
         const request = JSON.stringify({
           id: correspondence.id,
           expectedDataRoot: snapshot.dataRoot,
           capability: correspondence.capability,
+          originRole: correspondenceRoles.originRole,
+          recipientRole: correspondenceRoles.recipientRole,
           originSession: correspondence.originSession,
           originGeneration: correspondence.originGeneration,
           recipientSession: correspondence.recipientSession,
@@ -1776,6 +2220,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         assertPeerDataRoot(response.dataRoot, snapshot.dataRoot);
         for (const reply of response.replies) {
           if (!allowed()) break;
+          // Poll was asynchronous: recheck before any attachment or
+          // artifact file is written for this reply.
+          if (!(await originCommitAllowed(correspondenceRoles))) break;
           if (
             typeof reply.id !== "string" ||
             typeof reply.text !== "string" ||
@@ -1837,6 +2284,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             : [];
           const resolution = resolvePeerResultBindings(ctx, resultBindings);
           replyText += describePeerResultConflicts(resolution.conflicts);
+          if (!(await originCommitAllowed(correspondenceRoles))) break;
           const record: ChiefMessageRecord = {
             version: 2,
             build: HERDSMAN_BUILD,
@@ -1847,9 +2295,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             toSessionId: self,
             leadSessionId: correspondence.recipientSession,
             peerSource:
-              (correspondence.role ?? "manager") === "lead"
+              correspondenceRoles.recipientRole === "lead"
                 ? { role: "lead", remoteOrdinary: true }
                 : { role: "manager" },
+            recipientRole: correspondenceRoles.originRole,
             text: `${replyText}${receivedRefs.length ? `\n\nForwardable received files:\n${receivedRefs.join("\n")}` : ""}`,
             ...(resolution.bindings.length ? { resultBindings: resolution.bindings } : {}),
             createdAt: reply.createdAt,
@@ -1950,7 +2399,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const allowed = () =>
       peerPolicy().remote && routeGeneration === remoteRouteGeneration && current();
     try {
-      const { own, remoteDiscoveryEligible } = await verifyPeerEligibility(ctx, operation);
+      const { own, ownDetailed, remoteDiscoveryEligible } = await verifyPeerEligibility(
+        ctx,
+        operation,
+      );
       if (!allowed() || own.role !== role) return;
       repairPeerRecipients(correspondences, own);
       const originating = correspondences.filter((item) => item.originSession === self);
@@ -1959,7 +2411,17 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         ctx,
         allowed,
         (machine, snapshot) =>
-          reconcileMachine(machine, snapshot, own, outbounds, originating, ctx, allowed, signal),
+          reconcileMachine(
+            machine,
+            snapshot,
+            own,
+            outbounds,
+            originating,
+            ctx,
+            allowed,
+            signal,
+            ownDetailed,
+          ),
         signal,
       );
     } catch (error) {
@@ -1970,7 +2432,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
   const discoverPeers = async (ctx: ExtensionContext, signal?: AbortSignal) => {
     const operation = peerOperation(ctx, signal);
     const { self, role, current, sameCoordinator } = operation;
-    const { own, ownContext, assignmentSnapshot, remoteDiscoveryEligible } =
+    const { own, ownContext, ownDetailed, assignmentSnapshot, remoteDiscoveryEligible } =
       await verifyPeerEligibility(ctx, operation);
     if (!current()) throw new Error("Peer discovery is no longer current; retry list_peers.");
     const correspondences =
@@ -1979,6 +2441,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const discovery = ++latestPeerDiscovery;
     const peers: {
       session: string;
+      role: "lead" | "manager";
       name: string;
       cwd: string;
       repo: string;
@@ -1988,8 +2451,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     }[] = [];
     const inventory = await peerObservationInventory(ctx);
     for (const record of uniqueCoordinatorPlacements(listPeerLeadRecords(peerRuntime()))) {
+      const recordRole = record.role ?? "lead";
       if (
-        (record.role ?? "lead") !== activeRole() ||
+        (recordRole !== "lead" && recordRole !== "manager") ||
         record.piSessionId === self ||
         !hasCurrentCoordinatorPresence(record) ||
         !observedPeer(record, inventory)
@@ -2001,13 +2465,18 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       const currentOwnContext = requireFreshGroup
         ? await peerContext(own, ctx, assignmentSnapshot, true)
         : ownContext;
-      const context = await peerContext(record, ctx, assignmentSnapshot, requireFreshGroup).catch(
-        () => undefined,
-      );
+      const context = await peerContext(
+        record,
+        ctx,
+        assignmentSnapshot,
+        requireFreshGroup,
+        role === "lead" || role === "manager" ? role : undefined,
+      ).catch(() => undefined);
       if (!context || !currentOwnContext || !canMessagePeer(currentOwnContext, context)) continue;
       peers.push({
         session: record.piSessionId,
-        name: record.name ?? (activeRole() === "manager" ? "Manager peer" : "Lead peer"),
+        role: recordRole,
+        name: record.name ?? (recordRole === "manager" ? "Manager peer" : "Lead peer"),
         cwd: record.cwd ?? "",
         repo: record.repo ?? "",
         branch: record.branch ?? "",
@@ -2062,6 +2531,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             ctx,
             remoteDiscoveryAllowed,
             signal,
+            ownDetailed,
           ),
         signal,
         {
@@ -2090,8 +2560,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             });
           },
           observed(machine, snapshot) {
-            const ordinaryLeadScanIncomplete =
-              activeRole() === "lead" && snapshot.ordinaryLeadsComplete !== true;
+            const ordinaryLeadScanIncomplete = snapshot.ordinaryLeadsComplete !== true;
             if (ordinaryLeadScanIncomplete) {
               machineDiscoveryIncomplete = true;
               addRemoteDiagnostic({
@@ -2114,10 +2583,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 } else discoveredRemotePeerRoutes.set(session, route);
               }
             for (const remote of snapshot.peers) {
-              const remoteRole = activeRole();
+              const remoteRole = remote.role;
               if (remoteRole !== "lead" && remoteRole !== "manager") continue;
               if (
-                remote.role !== remoteRole ||
                 (remoteRole === "lead" &&
                   (snapshot.ordinaryLeadsComplete !== true || remote.sessionKind !== "ordinary")) ||
                 remote.piSessionId === self ||
@@ -2126,6 +2594,33 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 discoveredAmbiguousSessions.has(remote.piSessionId)
               )
                 continue;
+              if (remoteRole !== activeRole()) {
+                // Mixed federated discovery requires the endpoint's verified
+                // eligibility flag, this endpoint's own verified eligibility,
+                // and distinct scoped workspaces (data root + workspace id,
+                // never presentation labels).
+                if (remoteRole === "lead" && remote.independentLead !== true) continue;
+                if (remoteRole === "manager" && remote.activeManager !== true) continue;
+                if (
+                  activeRole() === "lead" &&
+                  (ownContext.role !== "lead" || ownContext.independentLead !== true)
+                )
+                  continue;
+                if (
+                  activeRole() === "manager" &&
+                  (ownContext.role !== "manager" || ownContext.activeManager !== true)
+                )
+                  continue;
+                const remoteWorkspaceScope = remote.workspaceId
+                  ? scopedPeerWorkspace("remote:" + snapshot.dataRoot, remote.workspaceId)
+                  : undefined;
+                if (
+                  !ownContext.workspaceScope ||
+                  !remoteWorkspaceScope ||
+                  ownContext.workspaceScope === remoteWorkspaceScope
+                )
+                  continue;
+              }
               const peerHint = diagnosticLabel(
                 remote.name,
                 remoteRole === "lead" ? "Lead peer" : "Manager peer",
@@ -2163,6 +2658,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
               });
               peers.push({
                 session: remote.piSessionId,
+                role: remoteRole,
                 name: remote.name ?? (remoteRole === "lead" ? "Lead peer" : "Manager peer"),
                 machine,
                 cwd: remote.cwd ?? "",
@@ -2280,7 +2776,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           (activeRole() !== "lead" ||
             (!!own &&
               assignmentSnapshot !== undefined &&
-              isRemoteOrdinaryLead(own, assignmentSnapshot))) &&
+              (effectivePeerCorrespondenceRoles(entry[1])?.originRole === "lead"
+                ? isRemoteOrdinaryLead(own, assignmentSnapshot)
+                : ownContext.role === "lead" && ownContext.independentLead === true))) &&
           entry[0] !== self &&
           !discovered.has(entry[0]) &&
           !refusedSessions.has(entry[0]) &&
@@ -2289,6 +2787,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       )
       .map(([session, correspondence]) => ({
         session,
+        role: effectivePeerCorrespondenceRoles(correspondence)?.originRole ?? role,
         ...(correspondence.originDisplay?.name ? { name: correspondence.originDisplay.name } : {}),
         ...(correspondence.originDisplay?.workspaceLabel
           ? { workspace_label: correspondence.originDisplay.workspaceLabel }
@@ -2296,15 +2795,22 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       }));
     const presentedPayload = {
       self: { role },
-      peers: peers.map(({ session, machine, ...peer }) => ({
-        target: rememberCoordinatorTarget(pi, ctx, role as "lead" | "manager", session),
+      peers: peers.map(({ session, machine, role: peerRole, ...peer }) => ({
+        target: rememberCoordinatorTarget(pi, ctx, peerRole, session),
         ...peer,
         ...(machine ? { machine: machine.label } : {}),
       })),
       ...(replyOnly.length
         ? {
-            reply_only: replyOnly.map(({ session, ...peer }) => ({
-              target: rememberCoordinatorTarget(pi, ctx, role as "lead" | "manager", session),
+            reply_only: replyOnly.map(({ session, role: peerRole, ...peer }) => ({
+              target: rememberCoordinatorTarget(
+                pi,
+                ctx,
+                peerRole === "lead" || peerRole === "manager"
+                  ? peerRole
+                  : (role as "lead" | "manager"),
+                session,
+              ),
               ...peer,
             })),
           }
@@ -2344,8 +2850,6 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     if (params.action === "list") return discoverPeers(ctx, signal);
     await verifyPeerRole(ctx);
     const resolvedTarget = resolveCoordinatorTarget(ctx, params.target);
-    if (resolvedTarget.role !== activeRole())
-      throw new Error("Peer target role does not match the current role; run `list_peers` again.");
     const recipientSession = resolvedTarget.sessionId;
     const cachedRemote = remotePeerRoutes.has(recipientSession);
     requireLocalPeerCommunication();
@@ -2359,16 +2863,21 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const remoteRoute = remotePeerRoutes.get(recipientSession);
     const returnCorrespondences =
       (activeRole() === "manager" || activeRole() === "lead") && !remoteRoute
-        ? listPeerCorrespondences().filter(
-            (item) =>
-              (item.role ?? "manager") === activeRole() &&
+        ? listPeerCorrespondences().filter((item) => {
+            const roles = effectivePeerCorrespondenceRoles(item);
+            return (
+              !!roles &&
+              roles.recipientRole === activeRole() &&
+              roles.originRole === resolvedTarget.role &&
               matchesReturnRecipient(item, sender) &&
-              item.originSession === recipientSession,
-          )
+              item.originSession === recipientSession
+            );
+          })
         : [];
     const target = remoteRoute ? undefined : await livePeerLead(ctx, recipientSession);
     const noAuthorizedLocalTarget =
-      (!target || (target.role ?? "lead") !== activeRole()) && returnCorrespondences.length !== 1;
+      (!target || (target.role ?? "lead") !== resolvedTarget.role) &&
+      returnCorrespondences.length !== 1;
     requireLocalPeerCommunication();
     const routeGeneration = remoteRouteGeneration;
     const assertRemoteSubmission = () => {
@@ -2384,7 +2893,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       (sender.role ?? "lead") !== activeRole()
         ? "sender_role_changed"
         : remoteRoute
-          ? remoteRoute.role !== activeRole()
+          ? remoteRoute.role !== resolvedTarget.role
             ? "route_role_mismatch"
             : ambiguousRemoteSessions.has(recipientSession)
               ? "route_ambiguous"
@@ -2400,7 +2909,13 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       );
     const recordId = randomUUID();
     const createdAt = Date.now();
-    const submissionSource = await peerContext(sender, ctx);
+    const submissionSource = await peerContext(
+      sender,
+      ctx,
+      undefined,
+      false,
+      sender.role ?? "lead",
+    );
     if (!submissionSource)
       throw new Error(
         "Peer is unavailable or outside the permitted project scope. Run `list_peers` again.",
@@ -2430,10 +2945,12 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         fromSessionId: sender.piSessionId,
         toSessionId: target?.piSessionId ?? recipientSession,
         leadSessionId: sender.piSessionId,
-        peerSource:
-          remoteRoute && activeRole() === "lead"
+        peerSource: remoteRoute
+          ? submissionSource.role === "lead"
             ? { role: "lead", remoteOrdinary: true }
-            : submissionSource,
+            : { role: "manager" }
+          : localPeerSourceFromContext(submissionSource),
+        recipientRole: remoteRoute ? remoteRoute.role : resolvedTarget.role,
         text: candidate,
         ...(senderEnvironment ? { senderEnvironment } : {}),
         ...(resultBindings.length ? { resultBindings: [...resultBindings] } : {}),
@@ -2454,30 +2971,59 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           sha256: createHash("sha256").update(attachment.text, "utf8").digest("hex"),
         };
       });
+      const replyRoles = effectivePeerCorrespondenceRoles(correspondence);
+      const mixedReply = !!replyRoles && replyRoles.originRole !== activeRole();
+      const replySenderLookup = mixedReply
+        ? await fetchPeerTopologyLookup(sender, ctx, true)
+        : undefined;
+      if (replySenderLookup?.kind === "unavailable")
+        throw new Error("Peer topology is temporarily unavailable; run `list_peers` again.");
+      const replySenderTopology =
+        replySenderLookup?.kind === "live" ? replySenderLookup.evidence : undefined;
       const enqueueReply = (
         assignments?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
       ) => {
         const currentSender = readLivePeerLead(sender.piSessionId);
-        const currentCorrespondence = listPeerCorrespondences().filter(
-          (item) =>
+        const currentCorrespondence = listPeerCorrespondences().filter((item) => {
+          const roles = effectivePeerCorrespondenceRoles(item);
+          return (
             item.id === correspondence.id &&
             !item.finalized &&
-            (item.role ?? "manager") === activeRole() &&
+            !!roles &&
+            !!replyRoles &&
+            roles.originRole === replyRoles.originRole &&
+            roles.recipientRole === replyRoles.recipientRole &&
             item.originSession === correspondence.originSession &&
             item.originGeneration === correspondence.originGeneration &&
             item.recipientSession === correspondence.recipientSession &&
-            item.recipientGeneration === correspondence.recipientGeneration,
-        );
+            item.recipientGeneration === correspondence.recipientGeneration
+          );
+        });
         if (
           !currentSender ||
           !samePeerLeadAuthority(currentSender, sender) ||
-          (activeRole() === "lead" &&
-            (!assignments ||
-              !isRemoteOrdinaryLead(currentSender, assignments) ||
-              currentCorrespondence.length !== 1)) ||
-          (activeRole() !== "lead" && currentCorrespondence.length !== 1)
+          currentCorrespondence.length !== 1
         )
           throw new Error("Peer correspondence authority changed");
+        if (activeRole() === "lead") {
+          if (!assignments) throw new Error("Peer correspondence authority changed");
+          const eligible = mixedReply
+            ? !!peerEndpointContextSync(currentSender, assignments, {
+                topology: replySenderTopology,
+              })
+            : isRemoteOrdinaryLead(currentSender, assignments);
+          if (!eligible) throw new Error("Peer correspondence authority changed");
+        }
+        if (activeRole() === "manager" && mixedReply) {
+          if (
+            !leadRuntime.managerLease ||
+            !peerEndpointContextSync(currentSender, assignments ?? new Map(), {
+              topology: replySenderTopology,
+              managerLeaseDescriptor: leadRuntime.managerLease.descriptor,
+            })
+          )
+            throw new Error("Peer correspondence authority changed");
+        }
         assertRemoteSubmission();
         queuePeerReply(correspondence, replyId, prepared.transportText ?? prepared.text, {
           attachments: replyAttachments,
@@ -2494,12 +3040,12 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       };
       if (evidenceScope) await evidenceScope.revalidate(enqueue);
       else enqueue();
-      const recipientRole = correspondence.role ?? "manager";
+      const originRole = replyRoles?.originRole ?? resolvedTarget.role;
       return {
         content: [
           {
             type: "text",
-            text: `Reply queued for originating ${recipientRole === "lead" ? "Lead" : "Manager"} ${params.target} (${replyId}).`,
+            text: `Reply queued for originating ${originRole === "lead" ? "Lead" : "Manager"} ${params.target} (${replyId}).`,
           },
         ],
         details: { id: replyId, target: params.target, queued: true },
@@ -2521,7 +3067,11 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           peer.piSessionId === recipientSession &&
           peer.claim.id === remoteRoute.claimId &&
           (remoteRoute.role !== "lead" ||
-            (current.ordinaryLeadsComplete === true && peer.sessionKind === "ordinary")),
+            (current.ordinaryLeadsComplete === true && peer.sessionKind === "ordinary")) &&
+          (remoteRoute.role === activeRole() ||
+            (remoteRoute.role === "lead"
+              ? peer.independentLead === true
+              : peer.activeManager === true)),
       );
       if (!currentTarget || current.dataRoot !== remoteRoute.dataRoot)
         throw new Error("Remote Manager changed; run `list_peers` again.");
@@ -2543,9 +3093,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         toSessionId: recipientSession,
         leadSessionId: sender.piSessionId,
         peerSource:
-          remoteRoute.role === "lead"
+          submissionSource.role === "lead"
             ? { role: "lead", remoteOrdinary: true }
             : { role: "manager" },
+        recipientRole: remoteRoute.role,
         text: prepared.transportText ?? prepared.text,
         ...(prepared.resultBindings.length ? { resultBindings: [...prepared.resultBindings] } : {}),
         createdAt,
@@ -2567,34 +3118,64 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           ? { workspaceLabel: sender.workspaceLabel }
           : {}),
       };
+      const mixedRemote = remoteRoute.role !== activeRole();
+      const senderTopologyLookup = mixedRemote
+        ? await fetchPeerTopologyLookup(sender, ctx, true)
+        : undefined;
+      if (senderTopologyLookup?.kind === "unavailable")
+        throw new Error("Peer topology is temporarily unavailable; run `list_peers` again.");
+      const senderTopologyEvidence =
+        senderTopologyLookup?.kind === "live" ? senderTopologyLookup.evidence : undefined;
       const commitOutbound = (
         assignments?: Map<string, import("../supervision.ts").GlobalProjectAssignment[]>,
       ) => {
-        if (remoteRoute.role === "lead") {
+        if (activeRole() === "lead") {
           const currentSender = readLivePeerLead(sender.piSessionId);
           if (
             !currentSender ||
             !samePeerLeadAuthority(currentSender, sender) ||
             !assignments ||
-            !isRemoteOrdinaryLead(currentSender, assignments)
+            (mixedRemote
+              ? !peerEndpointContextSync(currentSender, assignments, {
+                  topology: senderTopologyEvidence,
+                })
+              : !isRemoteOrdinaryLead(currentSender, assignments))
           )
             throw new Error("Remote Lead sender authority changed");
         }
+        if (activeRole() === "manager" && mixedRemote) {
+          const currentSender = readLivePeerLead(sender.piSessionId);
+          if (
+            !currentSender ||
+            !samePeerLeadAuthority(currentSender, sender) ||
+            !leadRuntime.managerLease ||
+            !peerEndpointContextSync(currentSender, new Map(), {
+              topology: senderTopologyEvidence,
+              managerLeaseDescriptor: leadRuntime.managerLease.descriptor,
+            })
+          )
+            throw new Error("Remote Manager sender authority changed");
+        }
         const correspondence =
-          listPeerCorrespondences().find(
-            (item) =>
+          listPeerCorrespondences().find((item) => {
+            const roles = effectivePeerCorrespondenceRoles(item);
+            return (
               !item.finalized &&
-              (item.role ?? "manager") === remoteRoute.role &&
+              !!roles &&
+              roles.originRole === (sender.role ?? "lead") &&
+              roles.recipientRole === remoteRoute.role &&
               item.originSession === sender.piSessionId &&
-              item.recipientSession === recipientSession,
-          ) ??
+              item.recipientSession === recipientSession
+            );
+          }) ??
           preparePeerCorrespondence({
+            originRole: sender.role ?? "lead",
+            recipientRole: remoteRoute.role,
             originSession: sender.piSessionId,
             originGeneration: sender.claim.id,
             recipientSession,
             recipientGeneration: remoteRoute.claimId,
             acceptanceId: recordId,
-            role: remoteRoute.role,
             ...(Object.keys(originDisplay).length ? { originDisplay } : {}),
           });
         correspondence.recipientGeneration = remoteRoute.claimId;
@@ -2630,7 +3211,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       let envelope = "";
       const commit = () => {
         envelope =
-          remoteRoute.role === "lead" || evidenceScope
+          remoteRoute.role === "lead" || activeRole() === "lead" || evidenceScope
             ? withProjectAssignmentAuthority((assignments) => {
                 evidenceScope?.verify();
                 return commitOutbound(assignments);

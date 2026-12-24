@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { peerAttachmentPath } from "./storage.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -173,7 +176,7 @@ const self = "11111111-1111-4111-8111-111111111111";
 const assignment = {
   version: 2 as const,
   id: self,
-  repoKey: "route-test-repo",
+  repoKey: join(tmpdir(), "route-test-repo"),
   branch: "assigned-work",
   text: "assigned work",
 };
@@ -189,6 +192,7 @@ const machine = (id: string, reachable = true): Machine => ({
 const snapshot = (peers: Snapshot["peers"], root = dataRoot): Snapshot => ({
   dataRoot: root,
   peers,
+  ordinaryLeadsComplete: true,
 });
 const remote = (id: string, generation = `${id}-generation`, build?: unknown) => ({
   role: "manager",
@@ -262,7 +266,7 @@ function fixture(
   const sender = {
     version: 2 as const,
     build: support.HERDSMAN_BUILD,
-    instanceId: claim.id,
+    instanceId: "22222222-2222-4222-8222-222222222222",
     sessionKind: "ordinary" as "ordinary" | "managed",
     role,
     name: "Local Research Manager",
@@ -313,6 +317,7 @@ function fixture(
     },
     hasCurrentCoordinatorPresence: () => true,
     samePeerLeadGeneration: supervision.samePeerLeadGeneration,
+    sameManagerDescriptor: supervision.sameManagerDescriptor,
     currentManager: async () => manager,
     workspaceId: () => "route-test-workspace",
     currentWorktreeScope: async () => ({
@@ -351,6 +356,7 @@ function fixture(
     runtime,
     sender,
     leadRuntime,
+    manager,
     async close() {
       delete process.env.PI_CODING_AGENT_DIR;
       rmSync(root, { recursive: true, force: true });
@@ -1854,4 +1860,511 @@ test("fresh send-time probe rejects incompatible or missing build metadata", asy
     probeImpl = async () => snapshot([{ ...remote("peer"), build }]);
     await assert.rejects(send(f.runtime, f.context, "peer"), /incompatible|build/i);
   }
+});
+
+const writeSelfCoordinationState = (f: ReturnType<typeof fixture>, role: "lead" | "manager") => {
+  supervision.writeLeadCoordinationState(supervision.supervisionRuntime(f.sender.socket), {
+    version: 1,
+    build: support.HERDSMAN_BUILD,
+    role,
+    piSessionId: self,
+    instanceId: f.sender.instanceId,
+    updatedAt: 1,
+  });
+};
+
+const activateSelfManager = (f: ReturnType<typeof fixture>) => {
+  writeSelfCoordinationState(f, "manager");
+  const lease = supervision.claimManagerLease(
+    {
+      build: support.HERDSMAN_BUILD,
+      piSessionId: self,
+      paneId: f.sender.paneId,
+      tabId: f.sender.tabId,
+      workspaceId: f.sender.workspaceId,
+      repoKey: assignment.repoKey,
+      canonicalRepoKey: assignment.repoKey,
+    },
+    supervision.supervisionRuntime(f.sender.socket),
+  );
+  Object.assign(f.manager, lease.descriptor);
+  return lease;
+};
+
+test("mixed federated discovery and send from Manager to verified independent Lead", async (t) => {
+  const f = fixture("manager");
+  t.after(f.close);
+  const lease = activateSelfManager(f);
+  t.after(() => {
+    try {
+      lease.release();
+    } catch {}
+  });
+  machines.push(machine("one"));
+  const snap = {
+    ...snapshot([
+      {
+        role: "lead",
+        piSessionId: "remote-lead",
+        claim: { id: "remote-lead-generation" },
+        build: support.HERDSMAN_BUILD,
+        sessionKind: "ordinary" as const,
+        workspaceId: "remote-ws",
+        independentLead: true,
+      },
+    ]),
+    ordinaryLeadsComplete: true,
+  };
+  nextSnapshots = [snap, snap];
+  const listed = await list(f.runtime, f.context);
+  assert.equal(listed.details.peers.length, 1);
+  assert.match(listed.details.peers[0]!.target, /^lead:/u);
+  const result: any = await f.runtime.peerMessage(
+    "send",
+    { action: "message", target: listed.details.peers[0]!.target, message: "hello lead" },
+    undefined,
+    undefined,
+    f.context,
+  );
+  assert.equal(result.details.accepted, true);
+  const envelope = JSON.parse(acceptedEnvelopes[0]!);
+  assert.equal(envelope.record.peerSource.role, "manager");
+  assert.equal(envelope.record.recipientRole, "lead");
+  assert.equal(envelope.correspondence.originRole, "manager");
+  assert.equal(envelope.correspondence.recipientRole, "lead");
+});
+
+test("mixed federated discovery and send from independent Lead to active Manager", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  const snap = snapshot([
+    {
+      role: "manager",
+      piSessionId: "remote-manager",
+      claim: { id: "remote-manager-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  nextSnapshots = [snap, snap];
+  const listed = await list(f.runtime, f.context);
+  assert.equal(listed.details.peers.length, 1);
+  assert.match(listed.details.peers[0]!.target, /^manager:/u);
+  const result: any = await f.runtime.peerMessage(
+    "send",
+    { action: "message", target: listed.details.peers[0]!.target, message: "hello manager" },
+    undefined,
+    undefined,
+    f.context,
+  );
+  assert.equal(result.details.accepted, true);
+  const envelope = JSON.parse(acceptedEnvelopes[0]!);
+  assert.deepEqual(envelope.record.peerSource, { role: "lead", remoteOrdinary: true });
+  assert.equal(envelope.record.recipientRole, "manager");
+  assert.equal(envelope.correspondence.originRole, "lead");
+  assert.equal(envelope.correspondence.recipientRole, "manager");
+});
+
+test("mixed federated peers without verified endpoint flags are not discovered", async (t) => {
+  const f = fixture("manager");
+  t.after(f.close);
+  const lease = activateSelfManager(f);
+  t.after(() => {
+    try {
+      lease.release();
+    } catch {}
+  });
+  machines.push(machine("one"));
+  nextSnapshots = [
+    {
+      ...snapshot([
+        {
+          role: "lead",
+          piSessionId: "remote-lead",
+          claim: { id: "remote-lead-generation" },
+          build: support.HERDSMAN_BUILD,
+          sessionKind: "ordinary" as const,
+          workspaceId: "remote-ws",
+        },
+      ]),
+      ordinaryLeadsComplete: true,
+    },
+  ];
+  assert.deepEqual((await list(f.runtime, f.context)).details.peers, []);
+
+  const f2 = fixture("lead");
+  t.after(f2.close);
+  writeSelfCoordinationState(f2, "lead");
+  machines.push(machine("one"));
+  nextSnapshots = [
+    snapshot([
+      {
+        role: "manager",
+        piSessionId: "remote-manager",
+        claim: { id: "remote-manager-generation" },
+        build: support.HERDSMAN_BUILD,
+        workspaceId: "remote-ws",
+      },
+    ]),
+  ];
+  assert.deepEqual((await list(f2.runtime, f2.context)).details.peers, []);
+});
+
+const claimRevokingManagerLease = (f: ReturnType<typeof fixture>) =>
+  supervision.claimManagerLease(
+    {
+      build: support.HERDSMAN_BUILD,
+      piSessionId: randomUUID(),
+      paneId: "revoking-pane",
+      tabId: "revoking-tab",
+      workspaceId: "route-test-workspace",
+      repoKey: assignment.repoKey,
+      canonicalRepoKey: assignment.repoKey,
+    },
+    supervision.supervisionRuntime(f.sender.socket),
+  );
+
+test("reconciliation does not retransmit a queued mixed request after origin revocation", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  updateConfig("peerFederationEnabled", true);
+  machines.push(machine("one"));
+  const id = "44444444-4444-4444-8444-444444444444";
+  const record = {
+    version: 2 as const,
+    build: support.HERDSMAN_BUILD,
+    id,
+    leaseId: "local-generation",
+    kind: "peer_message" as const,
+    fromSessionId: self,
+    toSessionId: "peer-mgr",
+    leadSessionId: self,
+    peerSource: { role: "lead" as const, remoteOrdinary: true as const },
+    recipientRole: "manager" as const,
+    text: "queued while independent",
+    createdAt: 1,
+  };
+  const digest = realTransport.peerPayloadDigest({ record, attachments: [] });
+  const envelope = JSON.stringify({
+    record,
+    attachments: [],
+    recipientClaimId: "peer-mgr-generation",
+    correspondence: {
+      id: "55555555-5555-4555-8555-555555555555",
+      capability: "f".repeat(64),
+      originRole: "lead",
+      recipientRole: "manager",
+      originSession: self,
+      originGeneration: "local-generation",
+      recipientSession: "peer-mgr",
+      recipientGeneration: "peer-mgr-generation",
+      acceptanceId: id,
+      replies: [],
+    },
+  });
+  const candidate = {
+    id,
+    machine: machine("one"),
+    dataRoot,
+    session: self,
+    claimId: "local-generation",
+    recipientSession: "peer-mgr",
+    digest,
+    envelope,
+  };
+  realTransport.persistRemotePeerOutbound(candidate);
+  outboundInventory = [candidate];
+  currentOutbound = () => candidate;
+  outboundStatus = { dataRoot, id, digest, status: "absent" };
+  const snapMgr = snapshot([
+    {
+      role: "manager",
+      piSessionId: "peer-mgr",
+      claim: { id: "peer-mgr-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  const revoking = claimRevokingManagerLease(f);
+  t.after(() => {
+    try {
+      revoking.release();
+    } catch {}
+  });
+  try {
+    nextSnapshots = [snapMgr];
+    await f.runtime.reconcileRemotePeers(f.context);
+    assert.deepEqual(acceptedEnvelopes, [], "revoked origin must not retransmit");
+    assert.ok(realTransport.readRemotePeerOutbound(id), "pending outbound is preserved");
+    outboundStatus = { dataRoot, id, digest, status: "accepted" };
+    nextSnapshots = [snapMgr];
+    await f.runtime.reconcileRemotePeers(f.context);
+    assert.equal(realTransport.readRemotePeerOutbound(id), undefined);
+    assert.deepEqual(acceptedEnvelopes, []);
+  } finally {
+    revoking.release();
+  }
+  realTransport.persistRemotePeerOutbound(candidate);
+  outboundStatus = { dataRoot, id, digest, status: "absent" };
+  nextSnapshots = [snapMgr];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.deepEqual(acceptedEnvelopes, [envelope]);
+});
+
+test("reconciliation does not poll or commit replies after origin revocation", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  correspondences.push({
+    id: "66666666-6666-4666-8666-666666666666",
+    capability: "f".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: self,
+    originGeneration: "local-generation",
+    recipientSession: "peer-C",
+    recipientGeneration: "peer-C-generation",
+    acceptanceId: "77777777-7777-4777-8777-777777777777",
+    finalized: false,
+    replies: [],
+  });
+  const snapC = snapshot([
+    {
+      role: "manager",
+      piSessionId: "peer-C",
+      claim: { id: "peer-C-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  const revoking = claimRevokingManagerLease(f);
+  t.after(() => {
+    try {
+      revoking.release();
+    } catch {}
+  });
+  try {
+    nextSnapshots = [snapC];
+    await f.runtime.reconcileRemotePeers(f.context);
+    assert.equal(
+      endpointCalls.some((call) => call.action === "poll"),
+      false,
+    );
+    assert.deepEqual(deliveredReplies, []);
+  } finally {
+    revoking.release();
+  }
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(deliveredReplies.length, 1);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "ack"),
+    true,
+  );
+});
+
+test("changed-role recipient generations are not repaired", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  const changedRole = {
+    id: "88888888-8888-4888-8888-888888888888",
+    capability: "f".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: "other-lead-session",
+    originGeneration: "other-generation",
+    recipientSession: self,
+    recipientGeneration: "stale-gen",
+    acceptanceId: "99999999-9999-4999-8999-999999999999",
+    finalized: false,
+    replies: [],
+  };
+  correspondences.push(changedRole);
+  await list(f.runtime, f.context);
+  assert.equal(changedRole.recipientGeneration, "stale-gen");
+});
+
+test("incomplete Lead scan is diagnosed for Managers and retains verified routes", async (t) => {
+  const f = fixture("manager");
+  t.after(f.close);
+  const lease = activateSelfManager(f);
+  t.after(() => {
+    try {
+      lease.release();
+    } catch {}
+  });
+  machines.push(machine("one"));
+  const leadPeer = {
+    role: "lead",
+    piSessionId: "peer-lead",
+    claim: { id: "peer-lead-generation" },
+    build: support.HERDSMAN_BUILD,
+    sessionKind: "ordinary" as const,
+    workspaceId: "remote-ws",
+    independentLead: true,
+  };
+  const managerPeer = remote("peer-mgr");
+  const complete = { ...snapshot([leadPeer, managerPeer]), ordinaryLeadsComplete: true };
+  const incomplete = { ...snapshot([leadPeer, managerPeer]), ordinaryLeadsComplete: false };
+  probeImpl = async () => complete;
+  const first = await list(f.runtime, f.context);
+  assert.equal(first.details.peers.length, 2);
+  const leadTarget = first.details.peers.find((peer: any) =>
+    peer.target.startsWith("lead:"),
+  )!.target;
+  probeImpl = async () => incomplete;
+  const second = await list(f.runtime, f.context);
+  assert.deepEqual(
+    second.details.peers.map((peer: any) => peer.target),
+    [coordinatorTarget("manager", "peer-mgr")],
+  );
+  assert.ok(
+    second.details.remote_diagnostics?.some(
+      (diagnostic: any) =>
+        diagnostic.machine === "one" && diagnostic.reason === "eligibility_unverified",
+    ),
+    "incomplete Lead scan is diagnosed for Manager callers",
+  );
+  probeImpl = async () => complete;
+  const leadSend: any = await f.runtime.peerMessage(
+    "send",
+    { action: "message", target: leadTarget, message: "still verified" },
+    undefined,
+    undefined,
+    f.context,
+  );
+  assert.equal(leadSend.details.accepted, true);
+});
+
+test("revocation during poll writes no reply files, inbox entry, or ACK", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  correspondences.push({
+    id: "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    capability: "f".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: self,
+    originGeneration: "local-generation",
+    recipientSession: "peer-C",
+    recipientGeneration: "peer-C-generation",
+    acceptanceId: "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    finalized: false,
+    replies: [],
+  });
+  const attachment = {
+    name: "notes.txt",
+    marker: "<notes>",
+    text: "reply evidence",
+    sha256: createHash("sha256").update("reply evidence", "utf8").digest("hex"),
+  };
+  pendingCReply = {
+    id: "reply-with-attachment",
+    text: "see <notes>",
+    digest: realTransport.peerPayloadDigest({ text: "see <notes>", attachments: [attachment] }),
+    attachments: [attachment],
+    createdAt: 9,
+    acknowledged: false,
+  } as never;
+  const snapC = snapshot([
+    {
+      role: "manager",
+      piSessionId: "peer-C",
+      claim: { id: "peer-C-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  let revoking: ReturnType<typeof supervision.claimManagerLease> | undefined;
+  t.after(() => {
+    try {
+      revoking?.release();
+    } catch {}
+  });
+  let revokeArmed = true;
+  onEndpointCall = (action) => {
+    if (action === "poll" && revokeArmed) {
+      revokeArmed = false;
+      revoking = claimRevokingManagerLease(f);
+    }
+  };
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(existsSync(peerAttachmentPath("notes.txt", "reply evidence")), false);
+  assert.deepEqual(deliveredReplies, []);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "ack"),
+    false,
+  );
+  revoking!.release();
+  revoking = undefined;
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(existsSync(peerAttachmentPath("notes.txt", "reply evidence")), true);
+  assert.equal(deliveredReplies.length, 1);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "ack"),
+    true,
+  );
+});
+
+test("revocation during async recovery prevents polling", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  correspondences.push({
+    id: "ccccccc3-cccc-4ccc-8ccc-cccccccccccc",
+    capability: "f".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: self,
+    originGeneration: "local-generation",
+    recipientSession: "peer-C",
+    recipientGeneration: "stale-generation",
+    acceptanceId: "ddddddd4-dddd-4ddd-8ddd-dddddddddddd",
+    finalized: false,
+    replies: [],
+  });
+  const snapC = snapshot([
+    {
+      role: "manager",
+      piSessionId: "peer-C",
+      claim: { id: "peer-C-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  let revoking: ReturnType<typeof supervision.claimManagerLease> | undefined;
+  t.after(() => {
+    try {
+      revoking?.release();
+    } catch {}
+  });
+  onEndpointCall = (action) => {
+    if (action === "recover-recipient" && !revoking) revoking = claimRevokingManagerLease(f);
+  };
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(
+    endpointCalls.some((call) => call.action === "poll"),
+    false,
+  );
+  assert.deepEqual(deliveredReplies, []);
+  revoking!.release();
+  revoking = undefined;
+  nextSnapshots = [snapC];
+  await f.runtime.reconcileRemotePeers(f.context);
+  assert.equal(deliveredReplies.length, 1);
 });

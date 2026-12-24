@@ -24,10 +24,13 @@ import {
 } from "./peer-federation-result.mjs";
 
 const phase = process.env.PEER_SMOKE_PHASE ?? "";
-const corePhase = phase === "manager-core" || phase === "lead-core";
+const mixedPhase = phase === "mixed-core";
+const corePhase = mixedPhase || phase === "manager-core" || phase === "lead-core";
+const coreRoleFor = (side) =>
+  mixedPhase ? (side === "a" ? "manager" : "lead") : phase === "lead-core" ? "lead" : "manager";
 if (
   process.argv[2] !== "--cleanup" &&
-  !["", "delivery", "manager-core", "lead-core"].includes(phase)
+  !["", "delivery", "manager-core", "lead-core", "mixed-core"].includes(phase)
 )
   throw new Error(`Unknown peer smoke phase: ${phase}`);
 
@@ -1293,7 +1296,7 @@ try {
       ],
       ["--user", "herdsman"],
     );
-    if (phase === "lead-core") continue;
+    if (coreRoleFor(side) === "lead") continue;
     if (phase === "manager-core") {
       exec(
         side,
@@ -1396,7 +1399,7 @@ try {
 
   const startOrdinaryLead = (side) => {
     let pane;
-    if (phase === "lead-core") {
+    if (phase === "lead-core" || mixedPhase) {
       pane = resources[side].paneId;
     } else {
       const split = JSON.parse(
@@ -1564,10 +1567,11 @@ try {
     throw new Error(`Herdr did not report the created isolated machine ID: ${addedMachine}`);
   resources.a.savedPeer = { id: addedMachineId, output: addedMachine };
   if (phase === "lead-core") startOrdinaryLead("a");
-  if (phase === "manager-core" || phase === "lead-core") {
-    const role = phase === "lead-core" ? "lead" : "manager";
+  if (phase === "manager-core" || phase === "lead-core" || mixedPhase) {
+    const aRole = coreRoleFor("a");
+    const bRole = coreRoleFor("b");
     const paneFor = (side) =>
-      role === "manager" ? resources[side].paneId : resources[side].ordinaryLead.pane;
+      coreRoleFor(side) === "manager" ? resources[side].paneId : resources[side].ordinaryLead.pane;
     const coreSessions = {};
     const captureCorePrompt = (side, prompt) => {
       const output = herdr(side, [
@@ -1584,25 +1588,27 @@ try {
         typeof sessionPath === "string"
           ? sessionPath.match(/_([0-9a-f-]{36})\.jsonl$/u)?.[1]
           : undefined;
-      if (!sessionId) throw new Error(`${side}: ${role} prompt omitted its exact Pi session file`);
+      if (!sessionId)
+        throw new Error(`${side}: ${coreRoleFor(side)} prompt omitted its exact Pi session file`);
       return { output, sessionPath, sessionId };
     };
     const verifyCoreSession = (side, captured) => {
-      if (role === "lead" && captured.sessionId !== resources[side].ordinaryLead.sessionId)
+      const sideRole = coreRoleFor(side);
+      if (sideRole === "lead" && captured.sessionId !== resources[side].ordinaryLead.sessionId)
         throw new Error(`${side}: ordinary Lead session identity changed`);
       exec(side, ["test", "-f", captured.sessionPath]);
       const probe = JSON.parse(
         exec(side, ["pi-herdsman-peer", "probe"], ["--user", "herdsman", ...herdrEnv(side)]),
       );
       if (
-        role === "lead" &&
+        sideRole === "lead" &&
         Array.isArray(probe.peers) &&
         probe.peers.some((peer) => peer?.role === "manager")
       ) {
-        throw new Error(`${side}: lead-core unexpectedly started a Manager`);
+        throw new Error(`${side}: lead side unexpectedly started a Manager`);
       }
       let status;
-      if (role === "manager") {
+      if (sideRole === "manager") {
         status = managerAuthorityStatus(probe, {
           dataRoot: `${resources[side].runtime.piAgentDir}/pi-herdsman`,
           sessionId: captured.sessionId,
@@ -1634,21 +1640,21 @@ try {
       }
       if (status !== "established")
         throw new Error(
-          `${side}: captured session does not match the live ${role} identity (${status})`,
+          `${side}: captured session does not match the live ${sideRole} identity (${status})`,
         );
       coreSessions[side] = {
         sessionPath: captured.sessionPath,
         sessionId: captured.sessionId,
       };
-      if (role === "manager") {
+      if (sideRole === "manager") {
         resources[side].managerSessionFile = captured.sessionPath;
         resources[side].managerSessionId = captured.sessionId;
       }
     };
-    if (role === "manager")
+    if (bRole === "manager")
       verifyCoreSession("b", captureCorePrompt("b", "PEER_E2E_B_CAPTURE_SESSION"));
     else {
-      for (const side of ["a", "b"]) {
+      for (const side of ["a", "b"].filter((candidate) => coreRoleFor(candidate) === "lead")) {
         const deadline = Date.now() + 45_000;
         let ready = false;
         while (Date.now() < deadline) {
@@ -1726,10 +1732,10 @@ try {
       }
       return undefined;
     };
-    const expectedPeer = coordinatorTarget(role, coreSessions.b.sessionId);
+    const expectedPeer = coordinatorTarget(bRole, coreSessions.b.sessionId);
     const aSend = captureCorePrompt(
       "a",
-      `PEER_E2E_A_SINGLE_SEND role=${role} expectedTarget=${expectedPeer}`,
+      `PEER_E2E_A_SINGLE_SEND role=${bRole} expectedTarget=${expectedPeer}`,
     );
     verifyCoreSession("a", aSend);
     const request = waitFor(
@@ -1785,33 +1791,55 @@ try {
       requestId: request.id,
       replyId: bReply.id,
     });
-    const correspondenceDirectory = `${resources.b.runtime.piAgentDir}/pi-herdsman/runtime/peer-correspondences`;
-    const findCorrespondence = () => {
-      const files = exec("b", [
+    const findCorrespondence = (
+      side,
+      acceptanceId,
+      originRole,
+      recipientRole,
+      replyId,
+      originSession,
+      recipientSession,
+    ) => {
+      const directory = `${resources[side].runtime.piAgentDir}/pi-herdsman/runtime/peer-correspondences`;
+      const files = exec(side, [
         "sh",
         "-c",
-        `find ${correspondenceDirectory} -maxdepth 1 -type f -name '*.json' -print 2>/dev/null || true`,
+        `find ${directory} -maxdepth 1 -type f -name '*.json' -print 2>/dev/null || true`,
       ])
         .split("\n")
         .filter(Boolean);
       return files
         .map((file) => {
           try {
-            return { file, value: JSON.parse(exec("b", ["cat", file])) };
+            return { file, value: JSON.parse(exec(side, ["cat", file])) };
           } catch {
             return undefined;
           }
         })
         .find(
           (item) =>
-            item?.value.acceptanceId === request.id &&
-            item.value.originSession === coreSessions.a.sessionId &&
-            item.value.recipientSession === coreSessions.b.sessionId &&
-            (item.value.role ?? "manager") === role &&
-            item.value.replies?.some((reply) => reply.id === bReply.id),
+            item?.value.acceptanceId === acceptanceId &&
+            (!originSession || item.value.originSession === originSession) &&
+            (!recipientSession || item.value.recipientSession === recipientSession) &&
+            (item.value.originRole ?? item.value.role ?? "manager") === originRole &&
+            (item.value.recipientRole ?? item.value.originRole ?? item.value.role ?? "manager") ===
+              recipientRole &&
+            item.value.replies?.some((reply) => reply.id === replyId),
         );
     };
-    const correspondence = waitFor(findCorrespondence, 30_000);
+    const correspondence = waitFor(
+      () =>
+        findCorrespondence(
+          "b",
+          request.id,
+          aRole,
+          bRole,
+          bReply.id,
+          coreSessions.a.sessionId,
+          coreSessions.b.sessionId,
+        ),
+      30_000,
+    );
     if (!correspondence || correspondence.value.replies.length !== 1)
       throw new Error(`B reply correspondence missing, duplicated, or uncorrelated: ${bReply.id}`);
     const replyReceived = waitFor(() => {
@@ -1851,18 +1879,270 @@ try {
       assistantAfterReply: true,
       acknowledged: true,
     });
-    console.log(
-      `[peer-smoke-summary] ${JSON.stringify({
-        phase,
-        [role === "manager" ? "managers" : "ordinaryLeads"]: {
-          a: coreSessions.a.sessionId,
-          b: coreSessions.b.sessionId,
-        },
+    let mixedLeadRequest;
+    let mixedLeadReply;
+    if (mixedPhase) {
+      // Direction 1 above is Manager A -> ordinary Lead B. Its reply reached
+      // A while B had no saved Herdr machine for A, so the return path is
+      // origin-pull over A->B SSH through the reply correspondence, never a
+      // reverse B->A initiation.
+      const bMachinesBefore = herdr("b", ["machine", "list", "--json"]);
+      if (bMachinesBefore.includes(`${runId}-a`))
+        throw new Error("B unexpectedly had a saved machine for A before Lead initiation");
+      stage("mixed-reply-returned-without-reverse-machine", {
         requestId: request.id,
         replyId: bReply.id,
+      });
+      const addedB = herdr("b", [
+        "machine",
+        "add",
+        "ssh://herdsman@peer-a",
+        "--label",
+        `${runId}-a`,
+        "--remote-session",
+        resources.a.herdrSession,
+      ]);
+      const addedBId = addedB.match(/Saved SSH machine ([a-f0-9]+)/)?.[1];
+      if (!addedBId) throw new Error(`Herdr did not report B's saved A machine ID: ${addedB}`);
+      resources.b.savedPeer = { id: addedBId, output: addedB };
+      save();
+      stage("mixed-saved-machine-added-b", { machineId: addedBId });
+
+      const hasAssistantMarker = (entries, marker, afterIndex = -1) =>
+        entries
+          .slice(afterIndex + 1)
+          .some(
+            (entry) =>
+              entry.type === "message" &&
+              entry.message?.role === "assistant" &&
+              entry.message.content?.some(
+                (part) => part.type === "text" && part.text?.includes(marker),
+              ),
+          );
+      const deliveredPeerCount = (entries, id, marker) =>
+        entries.filter(
+          (entry) =>
+            entry.type === "custom_message" &&
+            entry.customType === "pi-herdsman-peer_message" &&
+            entry.details?.id === id &&
+            entry.content?.includes(marker),
+        ).length;
+      const setFederation = (side, enabled) =>
+        exec(
+          side,
+          [
+            "node",
+            "-e",
+            `const fs=require("node:fs"); const p=process.env.PI_CODING_AGENT_DIR+"/pi-herdsman/config.json"; let c={}; try{c=JSON.parse(fs.readFileSync(p,"utf8"))}catch{} c.peerFederationEnabled=${enabled}; fs.mkdirSync(require("node:path").dirname(p),{recursive:true}); fs.writeFileSync(p,JSON.stringify(c));`,
+          ],
+          ["--user", "herdsman", ...herdrEnv(side)],
+        );
+
+      // Post-list revoke in the same turn: B lists the Manager, waits at the
+      // gate, federation is revoked on B, then the send must fail its
+      // commit-time recheck without being queued or delivered.
+      const managerTarget = coordinatorTarget("manager", coreSessions.a.sessionId);
+      const revokeGate = `${resources.b.runtime.piAgentDir}/pi-herdsman/runtime/peer-mixed-revoke`;
+      // The gate directory must belong to the fixture user: the Lead runs
+      // unprivileged and touches "ready" inside it. A default (root) Docker
+      // exec here made the directory root-owned, the Lead's touch failed,
+      // and B settled without ever arming the gate (Review #2 finding 1).
+      exec(
+        "b",
+        ["sh", "-c", `rm -rf ${revokeGate} && mkdir -p ${revokeGate}`],
+        ["--user", "herdsman", ...herdrEnv("b")],
+      );
+      herdr("b", [
+        "pane",
+        "send-text",
+        resources.b.ordinaryLead.pane,
+        `PEER_E2E_B_MIXED_REVOKE_SEND expectedTarget=${managerTarget}`,
+      ]);
+      herdr("b", ["pane", "send-keys", resources.b.ordinaryLead.pane, "Enter"]);
+      const gateFailure = (entries) =>
+        entries
+          .slice(-60)
+          .find(
+            (entry) =>
+              entry.message?.role === "toolResult" &&
+              entry.message.toolName === "bash" &&
+              entry.message.isError &&
+              /peer-mixed-revoke|Permission denied/u.test(
+                JSON.stringify(entry.message.content ?? ""),
+              ),
+          );
+      const revokeArmed = waitFor(() => {
+        try {
+          exec("b", ["test", "-f", `${revokeGate}/ready`]);
+          return { armed: true };
+        } catch {
+          const failed = gateFailure(readCoreEntries("b"));
+          return failed ? { armed: false, failed } : undefined;
+        }
+      }, 120_000);
+      if (!revokeArmed?.armed) {
+        setFederation("b", true);
+        try {
+          exec("b", ["touch", `${revokeGate}/release`], ["--user", "herdsman", ...herdrEnv("b")]);
+        } catch {}
+        let gateStat = "unavailable";
+        try {
+          gateStat = exec("b", [
+            "sh",
+            "-c",
+            `stat -c '%U %a %n' ${revokeGate} ${revokeGate}/ready 2>&1 || true`,
+          ]).slice(0, 400);
+        } catch {}
+        const failedText = revokeArmed?.failed
+          ? JSON.stringify(revokeArmed.failed.message?.content ?? "").slice(0, 400)
+          : "no bash gate error observed";
+        throw new Error(
+          `B mixed revoke gate never armed after listing; gateStat=${gateStat}; bashError=${failedText}; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+        );
+      }
+      setFederation("b", false);
+      stage("mixed-revoke-armed-after-list", {});
+      exec("b", ["touch", `${revokeGate}/release`], ["--user", "herdsman", ...herdrEnv("b")]);
+      const revokeRejected = waitFor(() => {
+        const entries = readCoreEntries("b");
+        return hasAssistantMarker(entries, "PEER_E2E_B_MIXED_REVOKE_REJECTED")
+          ? entries
+          : undefined;
+      }, 120_000);
+      setFederation("b", true);
+      if (!revokeRejected)
+        throw new Error(
+          `B post-list revoked send was not rejected; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+        );
+      if (findSuccessfulSend(revokeRejected, "PEER_E2E_MIXED_REVOKE_REQUEST"))
+        throw new Error("B post-list revoked send unexpectedly queued a durable receipt");
+      if (
+        readCoreEntries("a").some(
+          (entry) =>
+            entry.type === "custom_message" &&
+            entry.customType === "pi-herdsman-peer_message" &&
+            entry.content?.includes("PEER_E2E_MIXED_REVOKE_REQUEST"),
+        )
+      )
+        throw new Error("A Manager received a peer message sent after post-list revocation");
+      stage("mixed-post-list-revoke-rejected", { restored: true });
+
+      // Direction 2: ordinary Lead B initiates to Manager A and A replies.
+      // A already discovered B in direction 1, so production may validly
+      // deliver A's reply over that cached direct route instead of the
+      // return correspondence; assert the exact correlated Pi receipt on B
+      // (same durable id A queued) rather than a route this fixture does
+      // not control.
+      const bSend = captureCorePrompt("b", `PEER_E2E_B_MIXED_SEND expectedTarget=${managerTarget}`);
+      verifyCoreSession("b", bSend);
+      mixedLeadRequest = waitFor(
+        () => findSuccessfulSend(readCoreEntries("b"), "PEER_E2E_MIXED_LEAD_REQUEST"),
+        60_000,
+      );
+      if (!mixedLeadRequest)
+        throw new Error(
+          `B Lead request queued: false; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+        );
+      if (mixedLeadRequest.target !== managerTarget)
+        throw new Error(`B sent to the wrong mixed peer target (${mixedLeadRequest.target})`);
+      const bEntriesAfterSend = readCoreEntries("b");
+      const mixedPromptIndex = bEntriesAfterSend.findLastIndex(
+        (entry) =>
+          entry.message?.role === "user" &&
+          JSON.stringify(entry.message.content ?? "").includes("PEER_E2E_B_MIXED_SEND"),
+      );
+      assertPeerInListPeersResult(bEntriesAfterSend.slice(mixedPromptIndex), managerTarget);
+      stage("mixed-lead-request-queued", { id: mixedLeadRequest.id });
+      const aMixedRequest = waitFor(
+        () =>
+          deliveredPeerCount(
+            readCoreEntries("a"),
+            mixedLeadRequest.id,
+            "PEER_E2E_MIXED_LEAD_REQUEST",
+          ) === 1
+            ? true
+            : undefined,
+        120_000,
+      );
+      if (!aMixedRequest)
+        throw new Error(
+          `A Manager did not persist B Lead request ${mixedLeadRequest.id}; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+        );
+      mixedLeadReply = waitFor(() => {
+        const entries = readCoreEntries("a");
+        const receipt = findSuccessfulSend(entries, "PEER_E2E_MIXED_LEAD_REPLY");
+        if (!receipt) return undefined;
+        return hasAssistantMarker(entries, "PEER_E2E_A_MIXED_REPLIED", receipt.resultIndex)
+          ? receipt
+          : undefined;
+      }, 120_000);
+      if (!mixedLeadReply)
+        throw new Error(
+          `A Manager reply queued: false; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+        );
+      stage("mixed-lead-reply-queued", {
+        requestId: mixedLeadRequest.id,
+        replyId: mixedLeadReply.id,
+      });
+      const bReplyReceived = waitFor(() => {
+        const entries = readCoreEntries("b");
+        const deliveredIndex = entries.findIndex(
+          (entry) =>
+            entry.type === "custom_message" &&
+            entry.customType === "pi-herdsman-peer_message" &&
+            entry.details?.id === mixedLeadReply.id &&
+            entry.content?.includes("PEER_E2E_MIXED_LEAD_REPLY"),
+        );
+        return deliveredIndex >= 0 &&
+          deliveredPeerCount(entries, mixedLeadReply.id, "PEER_E2E_MIXED_LEAD_REPLY") === 1 &&
+          hasAssistantMarker(entries, "PEER_E2E_B_MIXED_REPLY_RECEIVED", deliveredIndex)
+          ? entries
+          : undefined;
+      }, 120_000);
+      if (!bReplyReceived)
+        throw new Error(
+          `B Lead did not persist and complete A reply ${mixedLeadReply.id}; lifecycle=${JSON.stringify(resources.diagnosticsEnabled ? coreLifecycleDiagnostics() : [])}`,
+        );
+      stage("mixed-lead-initiated-accepted", {
+        requestId: mixedLeadRequest.id,
+        replyId: mixedLeadReply.id,
         assistantAfterReply: true,
-        acknowledged: true,
-      })}`,
+        correlatedReceipt: true,
+      });
+    }
+    console.log(
+      `[peer-smoke-summary] ${JSON.stringify(
+        mixedPhase
+          ? {
+              phase,
+              managers: { a: coreSessions.a.sessionId },
+              ordinaryLeads: { b: coreSessions.b.sessionId },
+              managerToLead: {
+                requestId: request.id,
+                replyId: bReply.id,
+                acknowledged: true,
+              },
+              leadToManager: {
+                requestId: mixedLeadRequest?.id,
+                replyId: mixedLeadReply?.id,
+                correlatedReceipt: true,
+              },
+              replyReturnedWithoutReverseMachine: true,
+              postListRevokeRejected: true,
+              assistantAfterReply: true,
+            }
+          : {
+              phase,
+              [aRole === "manager" && bRole === "manager" ? "managers" : "ordinaryLeads"]: {
+                a: coreSessions.a.sessionId,
+                b: coreSessions.b.sessionId,
+              },
+              requestId: request.id,
+              replyId: bReply.id,
+              assistantAfterReply: true,
+              acknowledged: true,
+            },
+      )}`,
     );
     if (process.env.PEER_SMOKE_KEEP !== "1") cleanup();
     process.exit(0);

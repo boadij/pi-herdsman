@@ -519,6 +519,9 @@ jobs:
             smoke_phase: lead-core
             diagnostics: "1"
             summary: "0"
+          - phase: Mixed Manager and Ordinary Lead
+            smoke_phase: mixed-core
+            diagnostics: "1"
     steps:
       - uses: actions/checkout@v7
         with:

@@ -2,22 +2,27 @@
 
 [Documentation index](../README.md) · [Coordination](../concepts/coordination.md)
 
-Peer communication connects live Coordinators of the same role without
-creating a supervision or ownership relationship.
+Peer communication connects eligible live Leads and Managers — within the
+same role, and in the one mixed case below — without creating a supervision
+or ownership relationship. A peer message grants no authority.
 
 ## Who can communicate?
 
-| Participants                                            | Eligible scope                                                                                                                                  |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ordinary Leads                                          | Local Lead-to-Lead communication across projects                                                                                                |
-| Managed or assigned Leads                               | Local Lead-to-Lead communication within the same verified Herdr worktree group and socket, with current exact assignment evidence               |
-| Managers                                                | Local Manager-to-Manager communication across projects                                                                                          |
-| Ordinary Leads and Managers across saved Herdr machines | Same-role communication with federation enabled and eligibility verified. Only verified ordinary, unassigned Leads qualify for Lead federation. |
-| Managed Agents and Chief                                | No peer communication                                                                                                                           |
+| Participants                                            | Eligible scope                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ordinary Leads                                          | Local Lead-to-Lead communication across projects                                                                                                                                                                                                                                                                                                                                                                              |
+| Managed or assigned Leads                               | Local Lead-to-Lead communication within the same verified Herdr worktree group and socket, with current exact assignment evidence                                                                                                                                                                                                                                                                                             |
+| Managers                                                | Local Manager-to-Manager communication across projects                                                                                                                                                                                                                                                                                                                                                                        |
+| Ordinary independent Leads and unrelated Managers       | Reciprocal Lead-to-Manager and Manager-to-Lead communication, locally including across Herdr sockets and, with federation enabled, across saved Herdr machines. The Lead must be ordinary and unassigned in a verified standalone non-Git workspace or primary checkout without project Manager supervision; the Manager must be active in a different workspace. Chief supervision of the Lead alone does not disqualify it. |
+| Ordinary Leads and Managers across saved Herdr machines | Eligible same-role communication, and the independent Lead–Manager pair above, with federation enabled and eligibility verified by the remote endpoint.                                                                                                                                                                                                                                                                       |
+| Managed Agents and Chief                                | No peer communication                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 If either Lead is assigned, both must meet the shared group and socket
 requirements. Unavailable or retired Managed Leads do not become ordinary
-global peers.
+global peers. Assigned or Manager-supervised Leads never qualify for
+Lead–Manager peer communication, even with an unrelated Manager, and
+linked-worktree Leads are excluded from it; the existing Lead-to-Lead group
+rules for linked worktrees are unchanged.
 
 Eligible peers can be discovered once initialized, before their first
 conversation. Communication settings and current identity checks still
@@ -107,16 +112,20 @@ never peer targets.
 ### Local and cross-socket verification
 
 The user-global peer runtime is independent of the socket-scoped supervision
-runtime. Same-role Coordinators on different local Herdr sockets share peer
-discovery and transport, subject to the project eligibility rules above.
+runtime. Coordinators on different local Herdr sockets share peer
+discovery and transport, subject to the project eligibility rules above,
+including the independent Lead–Manager pair.
 
 For a peer on the local Herdr socket, discovery and submission check its
 placement and native session against the current agent inventory. Assigned
 peer eligibility also checks current worktree topology. For a peer on another socket, Herdsman has no existing Pi
 primitive to query that socket's live topology: discovery and submission use
 the peer's generation-bound published group plus that socket's exact
-assignment namespace. The receiving Lead always rechecks its own current
-topology before delivery; this does not provide a cross-socket topology RPC.
+assignment namespace. The receiving endpoint always rechecks its own current
+facts before delivery; this does not provide a cross-socket topology RPC.
+For a mixed pair across sockets, eligibility is established from
+generation-bound provenance plus endpoint-local authority checks; missing
+or conflicting evidence withholds the pair.
 
 ## Peer tools
 
@@ -128,10 +137,11 @@ Initiate a peer message for concrete, task-relevant coordination another eligibl
 ```
 
 Returns this session separately from independently discovered eligible
-same-role sessions. A Lead or Manager may also receive an optional
-`reply_only` collection for originating sessions of its current role with an
-existing authorized return correspondence. Target-bearing entries have this
-form:
+peer sessions — same-role peers under the existing rules, plus any verified
+independent Lead–Manager counterpart. A Lead or Manager may also receive an
+optional `reply_only` collection for originating sessions of either peer
+role with an existing authorized return correspondence. Target-bearing
+entries have this form:
 
 ```json
 {
@@ -168,7 +178,7 @@ eligibility and correspondence checks. Missing reciprocal Herdr/SSH
 configuration does not prevent replies through an existing correspondence;
 reverse connectivity is needed only to independently initiate communication.
 Therefore, an empty `peers` list does not necessarily mean communication with
-known originating peers through current-role correspondences is impossible.
+known originating peers through existing correspondences is impossible.
 
 The current session is identified separately from `peers`. Peer targets are
 caller-session-scoped bindings, not portable aliases. An unresolved target is
@@ -178,14 +188,17 @@ labels are descriptive metadata, not target handles. The model-facing list has
 no `session_id`, `pane_id`, `tab_id`, or `workspace_id` fields.
 
 With federation enabled, an active Manager can also discover live Managers on
-enabled, reachable saved Herdr machines. An ordinary Lead similarly
-discovers only remote Leads verified as ordinary and unassigned by the remote
-machine's authoritative assignment scan. Managed or assigned Leads are not
-remote federation targets. Those entries use the same stable target format and
-include a `machine` display label. If remote Lead eligibility cannot be
-verified, that machine does not contribute Lead results; an incomplete scan
-does not mean that no eligible Leads exist. Labels are not authority. Remote
-transport requires an independently working noninteractive OpenSSH target with
+enabled, reachable saved Herdr machines, and remote independent Leads
+verified by that machine. An ordinary Lead similarly discovers only remote
+Leads verified as ordinary and unassigned by the remote machine's
+authoritative assignment scan, and may discover a remote active Manager only
+as the counterpart to its own verified independence. Managed or assigned
+Leads are not remote federation targets. Those entries use the same stable
+target format and include a `machine` display label. If remote Lead
+eligibility cannot be verified, that machine does not contribute Lead
+results; an incomplete scan does not mean that no eligible Leads exist.
+Labels are not authority. Remote transport requires an independently working
+noninteractive OpenSSH target with
 normal strict host-key verification. `ssh://` targets and SSH-config aliases
 are supported; Herdr-only temporary authentication is not. For authorized
 onboarding or reciprocal SSH setup, see the bundled
@@ -227,8 +240,9 @@ Each diagnostic has one of these reasons:
 - `build_unverified`: an observed peer has missing or invalid build evidence
   and is excluded from `peers`.
 - `eligibility_unverified`: a remote ordinary-Lead assignment scan was
-  incomplete. That machine contributes no Lead results; this does not assert
-  that it has no eligible Leads.
+  incomplete. That machine contributes no remote Lead results, including
+  mixed Lead–Manager pairs; this does not assert that it has no eligible
+  Leads.
 
 `machine` and optional `peer` values are bounded display hints, not target
 handles. Build fields appear only for validated build mismatches. Diagnostics
@@ -270,7 +284,8 @@ acceptance. Failed sends remain queued and retry automatically while the
 coordinator inbox is active and federation is enabled; `list_peers` also
 triggers reconciliation when federation is enabled. Acceptance is not delivery
 to Pi or completion of the requested work. An accepted request establishes a
-capability-scoped, durable return correspondence bound to the coordinator role.
+capability-scoped, durable return correspondence bound to the exact
+originating and recipient sessions and roles.
 The recipient can reply to the exact originating session with `message_peer`;
 the reply is queued at the recipient and retrieved automatically while the
 origin's inbox runtime is active and both endpoints allow federation. Replies

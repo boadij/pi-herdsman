@@ -318,10 +318,11 @@ and skills still require the package audit, including its private-material
 screening; Docker runtime instructions remain container inputs. Non-formatable
 assets skip formatting verification, and installer and release workflow edits select their
 existing tests. Federation acceptance exercises the actual containerized
-Pi/Herdr integration in separate Manager and ordinary Lead phases. Unknown
-changes select conservative checks. A skipped conditional job is valid only
-when the classifier says it is not required; the aggregate `CI` check fails
-closed for missing or unsuccessful required jobs. Local `npm run validate`
+Pi/Herdr integration in separate Manager, ordinary Lead, and mixed
+Manager–Lead phases. Unknown changes select conservative checks. A skipped
+conditional job is valid only when the classifier says it is not required;
+the aggregate `CI` check fails closed for missing or unsuccessful required
+jobs. Local `npm run validate`
 remains unchanged and does not replace hosted integration acceptance.
 
 Simulated acceptance uses real Pi, Herdsman, and Herdr processes without model

@@ -42,10 +42,15 @@ export function resolvePeerResultBindings(
   return { bindings: accepted, conflicts };
 }
 
+export type PeerRole = "manager" | "lead";
+
 export type PeerCorrespondence = {
   id: string;
   capability: string;
-  role?: "manager" | "lead";
+  /** Legacy same-role projection; authoritative bindings are originRole/recipientRole. */
+  role?: PeerRole;
+  originRole?: PeerRole;
+  recipientRole?: PeerRole;
   originSession: string;
   originGeneration: string;
   recipientSession: string;
@@ -109,13 +114,106 @@ function directory(): string {
   chmodSync(path, 0o700);
   return path;
 }
+export type PeerCorrespondenceRoles = { originRole: PeerRole; recipientRole: PeerRole };
+
+function validPeerRole(value: unknown): value is PeerRole {
+  return value === "manager" || value === "lead";
+}
+
+/**
+ * Effective separate origin/recipient roles for a correspondence binding.
+ * Legacy records carry only the role field (or nothing, defaulting to
+ * Manager) and were same-role only, so both roles equal that value. New
+ * bindings must set both roles; exactly one, an invalid value, or a legacy
+ * role that disagrees with either new role is partial/conflicting.
+ */
+export function effectivePeerCorrespondenceRoles(
+  c: Pick<PeerCorrespondence, "role" | "originRole" | "recipientRole">,
+): PeerCorrespondenceRoles | undefined {
+  const { role, originRole, recipientRole } = c;
+  if (role !== undefined && !validPeerRole(role)) return undefined;
+  if (originRole !== undefined && !validPeerRole(originRole)) return undefined;
+  if (recipientRole !== undefined && !validPeerRole(recipientRole)) return undefined;
+  if ((originRole === undefined) !== (recipientRole === undefined)) return undefined;
+  if (originRole !== undefined && recipientRole !== undefined) {
+    if (role !== undefined && (role !== originRole || role !== recipientRole)) return undefined;
+    return { originRole, recipientRole };
+  }
+  const legacy = role ?? "manager";
+  return { originRole: legacy, recipientRole: legacy };
+}
+
+/** Canonical in-memory form: both roles explicit, legacy role only when same-role. */
+export function normalizePeerCorrespondence(c: PeerCorrespondence): PeerCorrespondence {
+  const roles = effectivePeerCorrespondenceRoles(c);
+  if (!roles) return c;
+  const { role: _role, ...rest } = c;
+  return {
+    ...rest,
+    originRole: roles.originRole,
+    recipientRole: roles.recipientRole,
+    ...(roles.originRole === roles.recipientRole ? { role: roles.originRole } : {}),
+  };
+}
+
+/** Reject a request whose stated origin/recipient roles do not match the bound correspondence. */
+export function assertPeerCorrespondenceRoles(
+  c: PeerCorrespondence,
+  expected?: { originRole?: unknown; recipientRole?: unknown },
+): PeerCorrespondenceRoles {
+  const roles = effectivePeerCorrespondenceRoles(c);
+  if (!roles) throw new Error("invalid peer correspondence");
+  if (expected?.originRole !== undefined || expected?.recipientRole !== undefined) {
+    if (
+      expected.originRole === undefined ||
+      expected.recipientRole === undefined ||
+      expected.originRole !== roles.originRole ||
+      expected.recipientRole !== roles.recipientRole
+    )
+      throw new Error("conflicting peer correspondence role");
+  }
+  return roles;
+}
+
+/**
+ * The one correspondence binding check shared by every delivery stage. A
+ * non-finalized correspondence binds a delivery in exactly two directions:
+ * the incoming request (origin -> recipient, roles as bound) and the pulled
+ * one-way reply travelling back (recipient -> origin, endpoint roles
+ * reversed). Sessions and both roles must match exactly; a correspondence
+ * for the opposite initiation direction never binds the other direction's
+ * record under the same roles.
+ */
+export function peerCorrespondenceBindsDelivery(
+  c: PeerCorrespondence,
+  delivery: Readonly<{
+    fromSessionId: string;
+    toSessionId: string;
+    originRole: PeerRole;
+    recipientRole: PeerRole;
+  }>,
+): boolean {
+  const roles = effectivePeerCorrespondenceRoles(c);
+  if (!roles || c.finalized) return false;
+  return (
+    (c.originSession === delivery.fromSessionId &&
+      c.recipientSession === delivery.toSessionId &&
+      roles.originRole === delivery.originRole &&
+      roles.recipientRole === delivery.recipientRole) ||
+    (c.recipientSession === delivery.fromSessionId &&
+      c.originSession === delivery.toSessionId &&
+      roles.recipientRole === delivery.originRole &&
+      roles.originRole === delivery.recipientRole)
+  );
+}
+
 function valid(value: unknown): value is PeerCorrespondence {
   if (!value || typeof value !== "object") return false;
   const c = value as PeerCorrespondence;
   return (
     ID.test(c.id) &&
     /^[0-9a-f]{64}$/u.test(c.capability) &&
-    (c.role === undefined || c.role === "manager" || c.role === "lead") &&
+    effectivePeerCorrespondenceRoles(c) !== undefined &&
     [
       c.originSession,
       c.originGeneration,
@@ -186,15 +284,14 @@ function mutate<T>(id: string, action: (c: PeerCorrespondence) => T): T {
 export function preparePeerCorrespondence(
   input: Omit<PeerCorrespondence, "id" | "capability" | "replies">,
 ): PeerCorrespondence {
-  const c: PeerCorrespondence = {
+  const prepared: PeerCorrespondence = {
     ...input,
-    role: input.role ?? "manager",
     id: randomUUID(),
     capability: randomBytes(32).toString("hex"),
     replies: [],
   };
-  if (!valid(c)) throw new Error("invalid peer correspondence");
-  return c;
+  if (!valid(prepared)) throw new Error("invalid peer correspondence");
+  return normalizePeerCorrespondence(prepared);
 }
 export function createPeerCorrespondence(
   input: Parameters<typeof preparePeerCorrespondence>[0],
@@ -203,13 +300,21 @@ export function createPeerCorrespondence(
   save(c);
   return c;
 }
-export function storePeerCorrespondence(c: PeerCorrespondence): void {
-  if (!valid(c)) throw new Error("invalid peer correspondence");
+export function storePeerCorrespondence(input: PeerCorrespondence): void {
+  if (!valid(input)) throw new Error("invalid peer correspondence");
+  const c = normalizePeerCorrespondence(input);
   const existing = listPeerCorrespondences().find((item) => item.id === c.id);
   if (existing) {
     mutate(c.id, (current) => {
       if (current.finalized) throw new Error("peer correspondence is already finalized");
-      if ((current.role ?? "manager") !== (c.role ?? "manager"))
+      const currentRoles = effectivePeerCorrespondenceRoles(current);
+      const candidateRoles = effectivePeerCorrespondenceRoles(c);
+      if (
+        !currentRoles ||
+        !candidateRoles ||
+        currentRoles.originRole !== candidateRoles.originRole ||
+        currentRoles.recipientRole !== candidateRoles.recipientRole
+      )
         throw new Error("conflicting peer correspondence role");
       if (
         ["capability", "originSession", "originGeneration", "recipientSession"].some(
@@ -227,7 +332,7 @@ export function storePeerCorrespondence(c: PeerCorrespondence): void {
     });
     return;
   }
-  save({ ...c, role: c.role ?? "manager" });
+  save(c);
 }
 export function readPeerCorrespondence(id: string): PeerCorrespondence | undefined {
   if (!ID.test(id)) throw new Error("invalid peer correspondence id");
@@ -240,15 +345,20 @@ export function readPeerCorrespondence(id: string): PeerCorrespondence | undefin
     throw error;
   }
   if (!valid(current) || current.id !== id) throw new Error("invalid peer correspondence");
-  return current;
+  return normalizePeerCorrespondence(current);
 }
 export function verifyPeerCorrespondence(c: PeerCorrespondence): void {
   if (!valid(c)) throw new Error("invalid peer correspondence");
   const current = readPeerCorrespondence(c.id);
+  const currentRoles = current ? effectivePeerCorrespondenceRoles(current) : undefined;
+  const candidateRoles = effectivePeerCorrespondenceRoles(c);
   if (
-    !valid(current) ||
+    !current ||
     current.finalized ||
-    (current.role ?? "manager") !== (c.role ?? "manager") ||
+    !currentRoles ||
+    !candidateRoles ||
+    currentRoles.originRole !== candidateRoles.originRole ||
+    currentRoles.recipientRole !== candidateRoles.recipientRole ||
     [
       "capability",
       "originSession",
@@ -317,7 +427,7 @@ export function listPeerCorrespondences(): PeerCorrespondence[] {
     if (!ID.test(name.replace(/\.json$/u, "")) || !name.endsWith(".json")) return [];
     try {
       const c: unknown = JSON.parse(readFileSync(join(directory(), name), "utf8"));
-      return valid(c) ? [c] : [];
+      return valid(c) ? [normalizePeerCorrespondence(c)] : [];
     } catch {
       return [];
     }

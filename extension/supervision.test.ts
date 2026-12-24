@@ -86,10 +86,20 @@ const {
   samePeerLeadAuthority,
   canMessagePeer,
   isRemoteOrdinaryLead,
+  resolveLeadIndependence,
+  resolveActiveManagerPresence,
+  peerEndpointContextSync,
+  peerDeliveryEligibleSync,
+  leadPeerContextFromIndependence,
+  managerPeerContextFromPresence,
+  scopedPeerWorkspace,
   PROJECT_ASSIGNMENT_MAX_BYTES,
   projectAssignmentBytes,
   coordinationMessageBytes,
   coordinationMessageDigest,
+  peerMessageOriginRole,
+  peerMessageRecipientRole,
+  normalizePeerMessageRecord,
   coordinationMessagePath,
   drainCoordinationInbox,
   listCoordinationMessagePaths,
@@ -631,6 +641,266 @@ test("remote Lead eligibility requires an ordinary Lead with no assignments", ()
     fixture.release();
   }
 });
+test("mixed peer decision requires verified independent Lead and active Manager in distinct scopes", () => {
+  const lead = {
+    role: "lead" as const,
+    socket: "/socket-a",
+    group: { repoKey: "repo", primaryWorkspaceId: "ws-lead" },
+    managed: false,
+    independentLead: true,
+    sessionId: "lead-session",
+    instanceId: "lead-instance",
+    workspaceScope: scopedPeerWorkspace("local:/socket-a", "ws-lead"),
+  };
+  const manager = {
+    role: "manager" as const,
+    activeManager: true,
+    sessionId: "manager-session",
+    instanceId: "manager-instance",
+    workspaceScope: scopedPeerWorkspace("local:/socket-b", "ws-manager"),
+  };
+  assert.equal(canMessagePeer(lead, manager), true);
+  assert.equal(canMessagePeer(manager, lead), true);
+  assert.equal(canMessagePeer({ ...lead, independentLead: undefined }, manager), false);
+  assert.equal(canMessagePeer(lead, { ...manager, activeManager: undefined }), false);
+  assert.equal(canMessagePeer(lead, { ...manager, workspaceScope: lead.workspaceScope }), false);
+  assert.equal(canMessagePeer(lead, { ...manager, sessionId: lead.sessionId }), false);
+  assert.equal(canMessagePeer({ ...lead, managed: true }, manager), false);
+
+  const plainLead = { role: "lead" as const, socket: "/socket-a", group: null, managed: false };
+  const plainManager = { role: "manager" as const };
+  assert.equal(canMessagePeer(plainLead, plainManager), false);
+  assert.equal(canMessagePeer(plainManager, plainLead), false);
+  assert.equal(canMessagePeer(plainManager, manager), true);
+  assert.equal(canMessagePeer(lead, lead), true);
+});
+
+test("owner Lead independence resolves non-Git, primary, linked, supervised, pending, and unknown exactly", () => {
+  const releases: Array<() => void> = [];
+  const fixture = (extra: Partial<CoordinatorPresence> = {}, writeState = true) => {
+    const created = peerRecord(peerRuntime(socket()), undefined, { role: "lead", ...extra });
+    releases.push(created.release);
+    if (writeState)
+      writeLeadCoordinationState(supervisionRuntime(created.record.socket), {
+        version: 1,
+        build: BUILD,
+        role: created.record.role ?? "lead",
+        piSessionId: created.record.piSessionId,
+        instanceId: created.record.instanceId,
+        updatedAt: 1,
+      });
+    return created.record;
+  };
+  const empty = new Map<string, GlobalProjectAssignment[]>();
+  const primaryRepo = join(tmpdir(), "independence-" + id());
+  try {
+    const nonGit = fixture({ group: null });
+    const nonGitResult = resolveLeadIndependence(nonGit, empty);
+    assert.equal(nonGitResult.kind, "independent");
+    if (nonGitResult.kind === "independent") assert.equal(nonGitResult.topology, "non_git");
+    assert.equal(leadPeerContextFromIndependence(nonGitResult)?.independentLead, true);
+    const primary = fixture({
+      workspaceId: "ws-primary",
+      group: { repoKey: primaryRepo, primaryWorkspaceId: "ws-primary" },
+    });
+    const primaryResult = resolveLeadIndependence(primary, empty);
+    assert.equal(primaryResult.kind, "independent");
+    if (primaryResult.kind === "independent") assert.equal(primaryResult.topology, "primary");
+    const linked = fixture({
+      workspaceId: "ws-linked",
+      group: { repoKey: primaryRepo, primaryWorkspaceId: "ws-primary" },
+    });
+    assert.deepEqual(resolveLeadIndependence(linked, empty), {
+      kind: "ineligible",
+      sessionId: linked.piSessionId,
+      reason: "linked_worktree",
+    });
+    const unknownTopology = fixture();
+    assert.equal(resolveLeadIndependence(unknownTopology, empty).kind, "unknown");
+    assert.equal(
+      resolveLeadIndependence(unknownTopology, empty, { topology: { kind: "non_git" } }).kind,
+      "independent",
+    );
+    assert.equal(
+      resolveLeadIndependence(nonGit, empty, {
+        topology: { kind: "git", repoKey: primaryRepo, primaryWorkspaceId: "ws-primary" },
+      }).kind,
+      "unknown",
+    );
+    const assigned = fixture({ group: null });
+    assert.deepEqual(
+      resolveLeadIndependence(
+        assigned,
+        new Map([[assigned.piSessionId, [{} as GlobalProjectAssignment]]]),
+      ),
+      { kind: "supervised", sessionId: assigned.piSessionId, reason: "assigned" },
+    );
+    const managed = fixture({ group: null, sessionKind: "managed" });
+    assert.equal(resolveLeadIndependence(managed, empty).kind, "ineligible");
+    const managerRecord = fixture({ role: "manager", group: null });
+    assert.equal(resolveLeadIndependence(managerRecord, empty).kind, "ineligible");
+    const stale = fixture({ group: null }, false);
+    assert.equal(resolveLeadIndependence(stale, empty).kind, "unknown");
+    const primaryRepo2 = join(tmpdir(), "supervised-" + id());
+    const supervisedLead = fixture({
+      workspaceId: "ws-primary",
+      group: { repoKey: primaryRepo2, primaryWorkspaceId: "ws-primary" },
+    });
+    const lease = claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: id(),
+        paneId: "pane",
+        tabId: "tab",
+        workspaceId: "ws-primary",
+        repoKey: primaryRepo2,
+        canonicalRepoKey: primaryRepo2,
+      },
+      supervisionRuntime(supervisedLead.socket),
+    );
+    try {
+      assert.deepEqual(resolveLeadIndependence(supervisedLead, empty), {
+        kind: "supervised",
+        sessionId: supervisedLead.piSessionId,
+        reason: "manager_descriptor",
+      });
+    } finally {
+      lease.release();
+    }
+    assert.equal(resolveLeadIndependence(supervisedLead, empty).kind, "independent");
+    // A descriptor whose canonical key differs from the Herdr repoKey still
+    // supervises the Lead: absence is proven by scan, not by derived path.
+    const aliasRepo = join(tmpdir(), "alias-" + id());
+    const aliasLead = fixture({
+      workspaceId: "ws-primary",
+      group: { repoKey: primaryRepo2, primaryWorkspaceId: "ws-primary" },
+    });
+    const aliasLease = claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: id(),
+        paneId: "pane",
+        tabId: "tab",
+        workspaceId: "ws-primary",
+        repoKey: primaryRepo2,
+        canonicalRepoKey: aliasRepo,
+      },
+      supervisionRuntime(aliasLead.socket),
+    );
+    try {
+      assert.deepEqual(resolveLeadIndependence(aliasLead, empty), {
+        kind: "supervised",
+        sessionId: aliasLead.piSessionId,
+        reason: "manager_descriptor",
+      });
+    } finally {
+      aliasLease.release();
+    }
+    const primaryRepo3 = join(tmpdir(), "pending-" + id());
+    const pendingLead = fixture({
+      workspaceId: "ws-primary",
+      group: { repoKey: primaryRepo3, primaryWorkspaceId: "ws-primary" },
+    });
+    const startup = claimManagerStartupLock(primaryRepo3);
+    try {
+      const pending = resolveLeadIndependence(pendingLead, empty);
+      assert.equal(pending.kind, "unknown");
+      if (pending.kind === "unknown") assert.equal(pending.reason, "manager_startup_pending");
+    } finally {
+      startup.release();
+    }
+    const primaryRepo4 = join(tmpdir(), "unsettled-" + id());
+    const unsettledLead = fixture({
+      workspaceId: "ws-primary",
+      group: { repoKey: primaryRepo4, primaryWorkspaceId: "ws-primary" },
+    });
+    const unsettledPath = managerDescriptorPath(primaryRepo4, true) + ".unsettled";
+    writeFileSync(unsettledPath, "{}\n");
+    try {
+      const unsettled = resolveLeadIndependence(unsettledLead, empty);
+      assert.equal(unsettled.kind, "unknown");
+      if (unsettled.kind === "unknown") assert.equal(unsettled.reason, "manager_launch_unsettled");
+    } finally {
+      rmSync(unsettledPath, { force: true });
+    }
+  } finally {
+    for (const release of releases) release();
+  }
+});
+
+test("owner Manager presence is active only for the exact primary generation", () => {
+  const releases: Array<() => void> = [];
+  const fixture = (extra: Partial<CoordinatorPresence> = {}, writeState = true) => {
+    const created = peerRecord(peerRuntime(socket()), undefined, { role: "manager", ...extra });
+    releases.push(created.release);
+    if (writeState)
+      writeLeadCoordinationState(supervisionRuntime(created.record.socket), {
+        version: 1,
+        build: BUILD,
+        role: created.record.role ?? "lead",
+        piSessionId: created.record.piSessionId,
+        instanceId: created.record.instanceId,
+        updatedAt: 1,
+      });
+    return created.record;
+  };
+  const repo = join(tmpdir(), "manager-presence-" + id());
+  const group = { repoKey: repo, primaryWorkspaceId: "ws-primary" };
+  try {
+    const active = fixture({ workspaceId: "ws-primary", group });
+    // Presence alone never proves Manager authority: without the bound live
+    // descriptor the exact generation is unknown, not active.
+    assert.equal(resolveActiveManagerPresence(active).kind, "unknown");
+    const lease = claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: active.piSessionId,
+        paneId: active.paneId,
+        tabId: active.tabId,
+        workspaceId: active.workspaceId,
+        repoKey: repo,
+        canonicalRepoKey: repo,
+      },
+      supervisionRuntime(active.socket),
+    );
+    const result = resolveActiveManagerPresence(active);
+    assert.equal(result.kind, "active");
+    if (result.kind === "active") assert.equal(result.descriptor.leaseId, lease.descriptor.leaseId);
+    // A live descriptor for a different session does not bind this presence.
+    const unbound = fixture({ workspaceId: "ws-primary", group });
+    assert.equal(resolveActiveManagerPresence(unbound).kind, "unknown");
+    lease.release();
+    assert.equal(resolveActiveManagerPresence(active).kind, "unknown");
+    assert.equal(managerPeerContextFromPresence(result)?.activeManager, true);
+    assert.equal(
+      canMessagePeer(
+        {
+          role: "lead",
+          socket: "/a",
+          group: null,
+          managed: false,
+          independentLead: true,
+          sessionId: "l",
+          instanceId: "li",
+          workspaceScope: scopedPeerWorkspace("local:/a", "ws"),
+        },
+        managerPeerContextFromPresence(result)!,
+      ),
+      true,
+    );
+    const linked = fixture({ workspaceId: "ws-linked", group });
+    assert.equal(resolveActiveManagerPresence(linked).kind, "ineligible");
+    const nonGit = fixture({ group: null });
+    assert.equal(resolveActiveManagerPresence(nonGit).kind, "unknown");
+    const leadRecord = fixture({ role: "lead", workspaceId: "ws-primary", group });
+    assert.equal(resolveActiveManagerPresence(leadRecord).kind, "ineligible");
+    const stale = fixture({ workspaceId: "ws-primary", group }, false);
+    assert.equal(resolveActiveManagerPresence(stale).kind, "unknown");
+  } finally {
+    for (const release of releases) release();
+  }
+});
+
 const state = (
   piSessionId: string,
   extra: Partial<LeadCoordinationState> = {},
@@ -642,29 +912,31 @@ const state = (
   updatedAt: 1,
   ...extra,
 });
-const message = (extra: Partial<ChiefMessageRecord> = {}): ChiefMessageRecord => ({
-  version: 2,
-  build: BUILD,
-  id: id(),
-  leaseId: id(),
-  kind: "lead_message",
-  fromSessionId: "lead",
-  toSessionId: "chief",
-  leadSessionId: "lead",
-  text: "hello",
-  ...(extra.kind === "peer_message"
-    ? {
-        peerSource: {
-          role: "lead",
+const message = (extra: Partial<ChiefMessageRecord> = {}): ChiefMessageRecord => {
+  const peerSource =
+    extra.kind === "peer_message"
+      ? (extra.peerSource ?? {
+          role: "lead" as const,
           socket: "/sock",
           group: { repoKey: "repo", primaryWorkspaceId: "workspace" },
           managed: false,
-        },
-      }
-    : {}),
-  createdAt: 1,
-  ...extra,
-});
+        })
+      : undefined;
+  return {
+    version: 2,
+    build: BUILD,
+    id: id(),
+    leaseId: id(),
+    kind: "lead_message",
+    fromSessionId: "lead",
+    toSessionId: "chief",
+    leadSessionId: "lead",
+    text: "hello",
+    ...(peerSource ? { peerSource, recipientRole: peerSource.role } : {}),
+    createdAt: 1,
+    ...extra,
+  } as ChiefMessageRecord;
+};
 
 function assertPosixMode(path: string, expected: number): void {
   const actual = statSync(path).mode & 0o777;
@@ -1260,6 +1532,52 @@ test("message peer records use strict validation and the shared UTF-8 bound", ()
   assert.deepEqual(readCoordinationMessage(overPath), over);
 });
 
+test("peer recipient role binds durably with legacy same-role normalization and preserved digest", () => {
+  const runtime = supervisionRuntime(socket());
+  const base = message({
+    kind: "peer_message",
+    fromSessionId: "lead-a",
+    toSessionId: "lead-b",
+    leadSessionId: "lead-a",
+  });
+  const legacy = { ...base } as Record<string, unknown>;
+  delete legacy.recipientRole;
+  const legacyRecord = legacy as unknown as ChiefMessageRecord;
+  const path = writeCoordinationMessage(legacyRecord, runtime);
+  const read = readCoordinationMessage(path);
+  assert.equal(read.recipientRole, "lead");
+  assert.equal(peerMessageOriginRole(read), "lead");
+  assert.equal(peerMessageRecipientRole(read), "lead");
+  assert.equal(peerMessageRecipientRole(legacyRecord), "lead");
+  // Rewriting the legacy-shaped record deduplicates against the normalized durable record.
+  assert.equal(writeCoordinationMessage({ ...legacyRecord }, runtime), path);
+  // Digest/receipt semantics for legacy and explicit same-role records are unchanged.
+  assert.equal(coordinationMessageDigest(read), coordinationMessageDigest(legacyRecord));
+  writePeerDeliveryReceipt(runtime, legacyRecord);
+  assert.equal(
+    hasPeerDeliveryReceipt(runtime, read.toSessionId, read.id, coordinationMessageDigest(read)),
+    true,
+  );
+  const mixed = { ...read, id: id(), recipientRole: "manager" as const };
+  assert.notEqual(coordinationMessageDigest(mixed), coordinationMessageDigest(read));
+  assert.equal(peerMessageRecipientRole(mixed), "manager");
+  assert.equal(normalizePeerMessageRecord(mixed).recipientRole, "manager");
+  const mixedPath = writeCoordinationMessage(mixed, runtime);
+  assert.equal(readCoordinationMessage(mixedPath).recipientRole, "manager");
+  // Removal accepts the pre-normalization expected record.
+  removeChiefMessage(runtime, read.toSessionId, read.id, legacyRecord);
+  assert.deepEqual(listCoordinationMessagePaths(runtime, "lead-b"), [mixedPath]);
+  for (const bad of [
+    { ...base, id: id(), recipientRole: "chief" },
+    { ...message({}), id: id(), recipientRole: "lead" },
+    { ...base, id: id(), peerSource: undefined },
+  ]) {
+    assert.throws(
+      () => writeCoordinationMessage(bad as never, runtime),
+      /Invalid Chief message record/,
+    );
+  }
+});
 test("generic coordination transport orders and renders message peers", async () => {
   const runtime = supervisionRuntime(socket());
   const older = message({
@@ -6569,5 +6887,157 @@ test("native Pi tree, fork and clone keep identity exact-session-bound", () => {
     assert.equal(result.status, 0, result.stderr || result.stdout);
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("shared sync endpoint resolver and delivery decision cover live, offline, and bound cases", () => {
+  const releases: Array<() => void> = [];
+  const fixture = (extra: Partial<CoordinatorPresence> = {}) => {
+    const created = peerRecord(peerRuntime(socket()), undefined, { ...extra });
+    releases.push(created.release);
+    writeLeadCoordinationState(supervisionRuntime(created.record.socket), {
+      version: 1,
+      build: BUILD,
+      role: created.record.role ?? "lead",
+      piSessionId: created.record.piSessionId,
+      instanceId: created.record.instanceId,
+      updatedAt: 1,
+    });
+    return created.record;
+  };
+  const empty = new Map<string, GlobalProjectAssignment[]>();
+  const managerRepo = join(tmpdir(), "sync-decision-" + id());
+  try {
+    const lead = fixture({ role: "lead", group: null, workspaceId: "lead-ws" });
+    const manager = fixture({
+      role: "manager",
+      workspaceId: "manager-ws",
+      group: { repoKey: managerRepo, primaryWorkspaceId: "manager-ws" },
+    });
+    // Presence-only Manager endpoint never resolves.
+    assert.equal(peerEndpointContextSync(manager, empty), undefined);
+    const lease = claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: manager.piSessionId,
+        paneId: manager.paneId,
+        tabId: manager.tabId,
+        workspaceId: manager.workspaceId,
+        repoKey: managerRepo,
+        canonicalRepoKey: managerRepo,
+      },
+      supervisionRuntime(manager.socket),
+    );
+    try {
+      assert.equal(peerEndpointContextSync(lead, empty)?.role, "lead");
+      const managerContext = peerEndpointContextSync(manager, empty, {
+        managerLeaseDescriptor: lease.descriptor,
+      });
+      assert.equal(managerContext?.role, "manager");
+      const record = {
+        version: 2 as const,
+        build: BUILD,
+        id: id(),
+        leaseId: lead.claim.id,
+        kind: "peer_message" as const,
+        fromSessionId: lead.piSessionId,
+        toSessionId: manager.piSessionId,
+        leadSessionId: lead.piSessionId,
+        peerSource: { role: "lead" as const, remoteOrdinary: true as const },
+        recipientRole: "manager" as const,
+        text: "sync decision",
+        createdAt: 1,
+      };
+      // Both endpoints live: eligible only with the binding present is not
+      // required to be consulted when both resolve (distinct scopes pass).
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          sender: lead,
+          assignments: empty,
+          correspondenceBound: true,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        true,
+      );
+      // Offline remote-ordinary sender: binding decides.
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          assignments: empty,
+          correspondenceBound: true,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        true,
+      );
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          assignments: empty,
+          correspondenceBound: false,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        false,
+      );
+      // Wrong self-lease descriptor fails the present Manager endpoint.
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          sender: lead,
+          assignments: empty,
+          correspondenceBound: true,
+          managerLeaseDescriptor: { ...lease.descriptor, leaseId: id() },
+        }),
+        false,
+      );
+      // Offline local Lead sender: retained source plus assignment snapshot.
+      const localRecord = {
+        ...record,
+        peerSource: {
+          role: "lead" as const,
+          socket: lead.socket,
+          group: null,
+          managed: false,
+        },
+      };
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record: localRecord,
+          recipient: manager,
+          assignments: empty,
+          correspondenceBound: false,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        true,
+      );
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record: localRecord,
+          recipient: manager,
+          assignments: new Map([[lead.piSessionId, [{} as GlobalProjectAssignment]]]),
+          correspondenceBound: false,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        false,
+      );
+      // Same-role deliveries pass here; structural checks remain callers'.
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record: { ...record, recipientRole: "lead" as const, toSessionId: lead.piSessionId },
+          recipient: lead,
+          assignments: empty,
+          correspondenceBound: false,
+        }),
+        true,
+      );
+    } finally {
+      lease.release();
+    }
+  } finally {
+    for (const release of releases) release();
   }
 });

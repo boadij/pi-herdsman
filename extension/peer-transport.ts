@@ -45,8 +45,14 @@ export type RemotePeerSnapshot = Readonly<{
     repo?: string;
     branch?: string;
     workspaceLabel?: string;
+    workspaceId?: string;
+    paneId?: string;
+    tabId?: string;
     sessionKind?: "ordinary" | "managed";
     build?: unknown;
+    /** Owner-verified mixed-role eligibility flags reported by the endpoint probe. */
+    independentLead?: boolean;
+    activeManager?: boolean;
   }>;
   ordinaryLeadsComplete?: boolean;
 }>;
@@ -60,6 +66,8 @@ export function peerRecoveryRequest(
     previousOriginGeneration: string;
     recipientSession: string;
     recipientGeneration: string;
+    originRole?: "manager" | "lead";
+    recipientRole?: "manager" | "lead";
   }>,
   expectedDataRoot: string,
 ): string {
@@ -119,24 +127,63 @@ export function resolveRemotePeerOutboundRetry(
     return { kind: "pending" };
   if (status.status === "accepted") return { kind: "accepted" };
   if (status.status !== "absent") return { kind: "pending" };
-  let correspondenceRole: "manager" | "lead";
+  let originRole: "manager" | "lead";
+  let recipientRole: "manager" | "lead";
   try {
     const parsed: unknown = JSON.parse(outbound.envelope);
     if (!parsed || typeof parsed !== "object") return { kind: "pending" };
-    const correspondence = (parsed as { correspondence?: { role?: unknown } }).correspondence;
-    const source = (
+    const correspondence = (
       parsed as {
-        record?: { peerSource?: { role?: unknown; remoteOrdinary?: unknown } };
+        correspondence?: { role?: unknown; originRole?: unknown; recipientRole?: unknown };
       }
-    ).record?.peerSource;
-    correspondenceRole =
-      correspondence?.role === undefined ? "manager" : (correspondence.role as "manager" | "lead");
+    ).correspondence;
+    const record = (
+      parsed as {
+        record?: {
+          peerSource?: { role?: unknown; remoteOrdinary?: unknown };
+          recipientRole?: unknown;
+        };
+      }
+    ).record;
+    const source = record?.peerSource;
+    const validRole = (value: unknown): value is "manager" | "lead" =>
+      value === "manager" || value === "lead";
+    // Legacy correspondences carry one same-role value (default Manager);
+    // new bindings carry originRole and recipientRole separately.
     if (
-      (correspondenceRole !== "manager" && correspondenceRole !== "lead") ||
-      (correspondenceRole === "manager" && source?.role !== "manager") ||
-      (correspondenceRole === "lead" &&
-        (source?.role !== "lead" || source.remoteOrdinary !== true)) ||
-      (correspondenceRole === "lead" && snapshot.ordinaryLeadsComplete !== true)
+      (correspondence?.role !== undefined && !validRole(correspondence.role)) ||
+      (correspondence?.originRole !== undefined && !validRole(correspondence.originRole)) ||
+      (correspondence?.recipientRole !== undefined && !validRole(correspondence.recipientRole)) ||
+      (correspondence?.originRole === undefined) !==
+        (correspondence?.recipientRole === undefined) ||
+      (record?.recipientRole !== undefined && !validRole(record.recipientRole)) ||
+      !validRole(source?.role)
+    )
+      return { kind: "pending" };
+    if (correspondence?.originRole !== undefined && correspondence?.recipientRole !== undefined) {
+      originRole = correspondence.originRole as "manager" | "lead";
+      recipientRole = correspondence.recipientRole as "manager" | "lead";
+      if (
+        correspondence.role !== undefined &&
+        (correspondence.role !== originRole || correspondence.role !== recipientRole)
+      )
+        return { kind: "pending" };
+    } else {
+      originRole = (correspondence?.role as "manager" | "lead" | undefined) ?? "manager";
+      recipientRole = originRole;
+    }
+    // The durable record binding must agree with the correspondence binding:
+    // origin is the peerSource role and the expected recipient defaults to
+    // the source role only for legacy same-role records.
+    const messageRecipientRole = validRole(record?.recipientRole)
+      ? record.recipientRole
+      : source.role;
+    if (source.role !== originRole || messageRecipientRole !== recipientRole)
+      return { kind: "pending" };
+    if (
+      (originRole === "manager" && source.role !== "manager") ||
+      (originRole === "lead" && source.remoteOrdinary !== true) ||
+      (recipientRole === "lead" && snapshot.ordinaryLeadsComplete !== true)
     )
       return { kind: "pending" };
   } catch {
@@ -144,15 +191,22 @@ export function resolveRemotePeerOutboundRetry(
   }
   const recipient = snapshot.peers.find(
     (peer) =>
-      peer.role === correspondenceRole &&
+      peer.role === recipientRole &&
       peer.piSessionId === outbound.recipientSession &&
-      (correspondenceRole !== "lead" || peer.sessionKind === "ordinary"),
+      (recipientRole !== "lead" || peer.sessionKind === "ordinary"),
   );
   if (!recipient) return { kind: "pending" };
+  if (originRole !== recipientRole) {
+    if (recipientRole === "lead" && recipient.independentLead !== true) return { kind: "pending" };
+    if (recipientRole === "manager" && recipient.activeManager !== true) return { kind: "pending" };
+  }
   const envelope = JSON.parse(outbound.envelope) as {
     record?: { id?: unknown; fromSessionId?: unknown; toSessionId?: unknown };
     recipientClaimId?: unknown;
     correspondence?: {
+      role?: unknown;
+      originRole?: unknown;
+      recipientRole?: unknown;
       originSession?: unknown;
       recipientSession?: unknown;
       recipientGeneration?: unknown;
@@ -532,7 +586,16 @@ export async function probePeerEndpoint(
         typeof peer.claim.id !== "string" ||
         peer.claim.id.length === 0 ||
         (peer.role !== "manager" && peer.role !== "lead") ||
-        (peer.role === "lead" && peer.sessionKind !== "ordinary" && peer.sessionKind !== "managed"),
+        (peer.role === "lead" &&
+          peer.sessionKind !== "ordinary" &&
+          peer.sessionKind !== "managed") ||
+        (peer.workspaceId !== undefined &&
+          (typeof peer.workspaceId !== "string" || peer.workspaceId.length === 0)) ||
+        (peer.paneId !== undefined &&
+          (typeof peer.paneId !== "string" || peer.paneId.length === 0)) ||
+        (peer.tabId !== undefined && (typeof peer.tabId !== "string" || peer.tabId.length === 0)) ||
+        (peer.independentLead !== undefined && typeof peer.independentLead !== "boolean") ||
+        (peer.activeManager !== undefined && typeof peer.activeManager !== "boolean"),
     ) ||
     (snapshot.ordinaryLeadsComplete !== undefined &&
       typeof snapshot.ordinaryLeadsComplete !== "boolean")

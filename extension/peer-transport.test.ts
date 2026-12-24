@@ -332,6 +332,167 @@ test("ordinary Lead retry requires complete snapshot and exact ordinary Lead rol
   );
 });
 
+test("mixed-role retries bind origin and recipient roles separately", () => {
+  const outboundFor = (
+    recordExtra: Record<string, unknown>,
+    correspondenceExtra: Record<string, unknown>,
+    origin: string,
+    recipient: string,
+    recipientGeneration: string,
+  ) => {
+    const messageId = randomUUID();
+    const record = { id: messageId, fromSessionId: origin, toSessionId: recipient, ...recordExtra };
+    const correspondence = {
+      originSession: origin,
+      recipientSession: recipient,
+      recipientGeneration,
+      ...correspondenceExtra,
+    };
+    return {
+      id: messageId,
+      machine: { id: "m", label: "m", target: "m", reachable: true },
+      dataRoot: "/test/root",
+      session: origin,
+      claimId: randomUUID(),
+      recipientSession: recipient,
+      digest: transportPayloadDigest({ record, attachments: [] }),
+      envelope: JSON.stringify({
+        record,
+        recipientClaimId: recipientGeneration,
+        attachments: [],
+        correspondence,
+      }),
+    };
+  };
+  const absentFor = (o: { id: string; dataRoot: string; digest: string }) => ({
+    dataRoot: o.dataRoot,
+    id: o.id,
+    digest: o.digest,
+    status: "absent",
+  });
+  // Manager origin -> ordinary Lead recipient requires a complete ordinary-Lead snapshot.
+  const managerOrigin = randomUUID();
+  const leadRecipient = randomUUID();
+  const leadGeneration = randomUUID();
+  const managerToLead = outboundFor(
+    { peerSource: { role: "manager" }, recipientRole: "lead" },
+    { originRole: "manager", recipientRole: "lead" },
+    managerOrigin,
+    leadRecipient,
+    leadGeneration,
+  );
+  const leadPeer = {
+    role: "lead",
+    sessionKind: "ordinary" as const,
+    piSessionId: leadRecipient,
+    claim: { id: leadGeneration },
+    independentLead: true,
+  };
+  assert.deepEqual(
+    resolveRemotePeerOutboundRetry(managerToLead as never, absentFor(managerToLead), {
+      dataRoot: "/test/root",
+      peers: [leadPeer],
+    }),
+    { kind: "pending" },
+  );
+  const leadRetry = resolveRemotePeerOutboundRetry(
+    managerToLead as never,
+    absentFor(managerToLead),
+    { dataRoot: "/test/root", ordinaryLeadsComplete: true, peers: [leadPeer] },
+  );
+  assert.equal(leadRetry.kind, "retry");
+  assert.deepEqual(
+    resolveRemotePeerOutboundRetry(managerToLead as never, absentFor(managerToLead), {
+      dataRoot: "/test/root",
+      ordinaryLeadsComplete: true,
+      peers: [{ ...leadPeer, independentLead: undefined }],
+    }),
+    { kind: "pending" },
+  );
+  if (leadRetry.kind === "retry") {
+    const updated = JSON.parse(leadRetry.envelope);
+    assert.equal(updated.correspondence.originRole, "manager");
+    assert.equal(updated.correspondence.recipientRole, "lead");
+    assert.equal(updated.record.recipientRole, "lead");
+  }
+  // Same session with the wrong recipient role never retries.
+  assert.deepEqual(
+    resolveRemotePeerOutboundRetry(managerToLead as never, absentFor(managerToLead), {
+      dataRoot: "/test/root",
+      ordinaryLeadsComplete: true,
+      peers: [{ ...leadPeer, role: "manager" }],
+    }),
+    { kind: "pending" },
+  );
+  // Lead origin (remote ordinary) -> Manager recipient needs no Lead snapshot.
+  const leadOrigin = randomUUID();
+  const managerRecipient = randomUUID();
+  const managerGeneration = randomUUID();
+  const leadToManager = outboundFor(
+    { peerSource: { role: "lead", remoteOrdinary: true }, recipientRole: "manager" },
+    { originRole: "lead", recipientRole: "manager" },
+    leadOrigin,
+    managerRecipient,
+    managerGeneration,
+  );
+  const managerPeer = {
+    role: "manager",
+    piSessionId: managerRecipient,
+    claim: { id: managerGeneration },
+    activeManager: true,
+  };
+  assert.equal(
+    resolveRemotePeerOutboundRetry(leadToManager as never, absentFor(leadToManager), {
+      dataRoot: "/test/root",
+      peers: [managerPeer],
+    }).kind,
+    "retry",
+  );
+  assert.deepEqual(
+    resolveRemotePeerOutboundRetry(leadToManager as never, absentFor(leadToManager), {
+      dataRoot: "/test/root",
+      peers: [{ ...managerPeer, activeManager: undefined }],
+    }),
+    { kind: "pending" },
+  );
+  assert.deepEqual(
+    resolveRemotePeerOutboundRetry(leadToManager as never, absentFor(leadToManager), {
+      dataRoot: "/test/root",
+      peers: [{ ...managerPeer, role: "lead", sessionKind: "ordinary" }],
+    }),
+    { kind: "pending" },
+  );
+  // Record/correspondence binding disagreement, partial bindings, and a
+  // conflicting legacy role all stay pending even for the exact recipient.
+  for (const [recordExtra, correspondenceExtra] of [
+    [
+      { peerSource: { role: "manager" }, recipientRole: "lead" },
+      { originRole: "manager", recipientRole: "manager" },
+    ],
+    [{ peerSource: { role: "manager" } }, { originRole: "manager", recipientRole: "lead" }],
+    [{ peerSource: { role: "manager" }, recipientRole: "lead" }, { originRole: "manager" }],
+    [
+      { peerSource: { role: "manager" }, recipientRole: "lead" },
+      { originRole: "manager", recipientRole: "lead", role: "manager" },
+    ],
+  ] as const) {
+    const outbound = outboundFor(
+      recordExtra as Record<string, unknown>,
+      correspondenceExtra as Record<string, unknown>,
+      managerOrigin,
+      leadRecipient,
+      leadGeneration,
+    );
+    assert.deepEqual(
+      resolveRemotePeerOutboundRetry(outbound as never, absentFor(outbound), {
+        dataRoot: "/test/root",
+        ordinaryLeadsComplete: true,
+        peers: [leadPeer],
+      }),
+      { kind: "pending" },
+    );
+  }
+});
 test("remote transport reads live policy and distinguishes bridge denial from SSH errors", async (t) => {
   if (process.platform === "win32") return t.skip("uses a POSIX fake ssh executable");
   const directory = mkdtempSync(join(tmpdir(), "herdsman-peer-policy-"));

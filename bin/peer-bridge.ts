@@ -31,6 +31,9 @@ import {
   hasPeerDeliveryReceipt,
   readCoordinationMessage,
   writeCoordinationMessage,
+  peerMessageRecipientRole,
+  resolveActiveManagerPresence,
+  resolveLeadIndependence,
 } from "../extension/supervision.ts";
 import {
   persistPeerAttachment,
@@ -50,6 +53,8 @@ import {
   readPeerCorrespondence,
   updatePeerOriginGeneration,
   updatePeerRecipientGeneration,
+  assertPeerCorrespondenceRoles,
+  effectivePeerCorrespondenceRoles,
   type PeerCorrespondence,
 } from "../extension/peer-correspondence.ts";
 import { readPeerPolicy } from "../extension/config.ts";
@@ -133,14 +138,22 @@ const syncDirectory = (directory: string): void => {
     closeSync(fd);
   }
 };
+const correspondenceRolesOf = (c?: PeerCorrespondence) =>
+  c ? effectivePeerCorrespondenceRoles(c) : undefined;
+const sameCorrespondenceRoles = (
+  a: ReturnType<typeof correspondenceRolesOf>,
+  b: ReturnType<typeof correspondenceRolesOf>,
+) => !!a && !!b && a.originRole === b.originRole && a.recipientRole === b.recipientRole;
 const livePresences = () =>
   uniqueCoordinatorPlacements(listPeerLeadRecords(runtime)).filter(hasCurrentCoordinatorPresence);
 if (action === "probe") {
   const peers = livePresences();
   let ordinaryLeadsComplete = true;
   let eligibleLeads: typeof peers = [];
+  let assignmentSnapshot: ReturnType<typeof globalProjectAssignmentSnapshot> | undefined;
   try {
     const assignments = globalProjectAssignmentSnapshot();
+    assignmentSnapshot = assignments;
     eligibleLeads = peers.filter((peer) => isRemoteOrdinaryLead(peer, assignments));
   } catch {
     ordinaryLeadsComplete = false;
@@ -149,37 +162,29 @@ if (action === "probe") {
   console.log(
     JSON.stringify({
       dataRoot: herdsmanDataRoot(),
-      peers: [...peers.filter((peer) => peer.role === "manager"), ...eligibleLeads].map(
-        ({
-          role,
-          sessionKind,
-          piSessionId,
-          claim,
-          build,
-          paneId,
-          tabId,
-          workspaceId,
-          name,
-          cwd,
-          repo,
-          branch,
-          workspaceLabel,
-        }) => ({
-          role,
-          sessionKind,
-          piSessionId,
-          claim: { id: claim.id },
-          build,
-          paneId,
-          tabId,
-          workspaceId,
-          name,
-          cwd,
-          repo,
-          branch,
-          workspaceLabel,
-        }),
-      ),
+      peers: [...peers.filter((peer) => peer.role === "manager"), ...eligibleLeads].map((peer) => ({
+        role: peer.role,
+        sessionKind: peer.sessionKind,
+        piSessionId: peer.piSessionId,
+        claim: { id: peer.claim.id },
+        build: peer.build,
+        paneId: peer.paneId,
+        tabId: peer.tabId,
+        workspaceId: peer.workspaceId,
+        name: peer.name,
+        cwd: peer.cwd,
+        repo: peer.repo,
+        branch: peer.branch,
+        workspaceLabel: peer.workspaceLabel,
+        ...(peer.role === "lead" &&
+        assignmentSnapshot &&
+        resolveLeadIndependence(peer, assignmentSnapshot).kind === "independent"
+          ? { independentLead: true }
+          : {}),
+        ...(peer.role === "manager" && resolveActiveManagerPresence(peer).kind === "active"
+          ? { activeManager: true }
+          : {}),
+      })),
       ordinaryLeadsComplete,
     }),
   );
@@ -213,6 +218,8 @@ if (action === "probe") {
     recipientSession?: string;
     recipientGeneration?: string;
     previousOriginGeneration?: string;
+    originRole?: unknown;
+    recipientRole?: unknown;
     newRecipientGeneration?: string;
     replyId?: string;
     digest?: string;
@@ -295,23 +302,38 @@ if (action === "probe") {
       assignments?: Map<string, import("../extension/supervision.ts").GlobalProjectAssignment[]>,
     ) => {
       const correspondence = readPeerCorrespondence(id);
-      const correspondenceRole = correspondence?.role ?? "manager";
+      const correspondenceRoles = correspondenceRolesOf(correspondence);
+      let requestRolesMatch = true;
+      if (correspondence) {
+        try {
+          assertPeerCorrespondenceRoles(correspondence, envelope);
+        } catch {
+          requestRolesMatch = false;
+        }
+      }
       const live = livePresences().find(
         (peer) =>
           peer.piSessionId === recipientSession && peer.claim.id === liveRecipientGeneration,
       );
+      const mixedRecipient =
+        !!correspondenceRoles &&
+        correspondenceRoles.originRole !== correspondenceRoles.recipientRole;
       const recipientIsLive =
         !!live &&
-        (correspondenceRole === "manager"
-          ? live.role === "manager"
-          : correspondenceRole === "lead" &&
+        (correspondenceRoles?.recipientRole === "manager"
+          ? live.role === "manager" &&
+            (!mixedRecipient || resolveActiveManagerPresence(live).kind === "active")
+          : correspondenceRoles?.recipientRole === "lead" &&
             !!assignments &&
-            isRemoteOrdinaryLead(live, assignments));
+            (mixedRecipient
+              ? resolveLeadIndependence(live, assignments).kind === "independent"
+              : isRemoteOrdinaryLead(live, assignments)));
       if (
         !recipientIsLive ||
         (action !== "poll" && !compatible(live!)) ||
         !correspondence ||
-        correspondenceRole !== (correspondence?.role ?? "manager") ||
+        !correspondenceRoles ||
+        !requestRolesMatch ||
         correspondence.originSession !== originSession ||
         correspondence.recipientSession !== recipientSession ||
         correspondence.capability !== capability
@@ -401,8 +423,9 @@ if (action === "probe") {
     // Keep the live Lead check and every synchronous correspondence mutation/read
     // under the assignment authority lock; otherwise eligibility can be revoked
     // after the check but before an ACK discards the durable reply.
-    const role = readPeerCorrespondence(id)?.role ?? "manager";
-    if (role === "lead") {
+    const stored = readPeerCorrespondence(id);
+    const recipientRole = correspondenceRolesOf(stored)?.recipientRole ?? "manager";
+    if (recipientRole === "lead") {
       withProjectAssignmentAuthority((assignments) => runCorrespondenceOperation(assignments));
     } else {
       runCorrespondenceOperation();
@@ -420,15 +443,23 @@ if (action === "probe") {
     typeof record.toSessionId !== "string"
   )
     throw new Error("invalid peer transfer");
-  const correspondenceRole = envelope.correspondence?.role ?? "manager";
+  const correspondenceRoles = correspondenceRolesOf(envelope.correspondence);
+  const messageRecipientRole = peerMessageRecipientRole({
+    kind: record.kind,
+    peerSource: record.peerSource,
+    recipientRole: record.recipientRole,
+  });
   const remoteOrdinarySource =
     record.peerSource.role === "lead" &&
     record.peerSource.remoteOrdinary === true &&
     Object.keys(record.peerSource).length === 2;
   if (
-    (correspondenceRole !== "manager" && correspondenceRole !== "lead") ||
-    (correspondenceRole === "manager" && record.peerSource.role !== "manager") ||
-    (correspondenceRole === "lead" && !remoteOrdinarySource)
+    !correspondenceRoles ||
+    !messageRecipientRole ||
+    record.peerSource.role !== correspondenceRoles.originRole ||
+    messageRecipientRole !== correspondenceRoles.recipientRole ||
+    (correspondenceRoles.originRole === "manager" && record.peerSource.role !== "manager") ||
+    (correspondenceRoles.originRole === "lead" && !remoteOrdinarySource)
   )
     throw new Error("peer source role does not match correspondence role");
   if (!Array.isArray(envelope.attachments) || envelope.attachments.length > 32)
@@ -479,7 +510,10 @@ if (action === "probe") {
       prior.transfer.record?.id !== record.id ||
       prior.transfer.record?.fromSessionId !== record.fromSessionId ||
       prior.transfer.record?.toSessionId !== record.toSessionId ||
-      (prior.transfer.correspondence?.role ?? "manager") !== correspondenceRole ||
+      !sameCorrespondenceRoles(
+        correspondenceRolesOf(prior.transfer.correspondence),
+        correspondenceRoles,
+      ) ||
       peerPayloadDigest({
         record: prior.transfer.record,
         attachments: prior.transfer.attachments ?? [],
@@ -495,12 +529,17 @@ if (action === "probe") {
       (peer) =>
         peer.piSessionId === record.toSessionId && peer.claim.id === envelope.recipientClaimId,
     );
+    const mixedRecipient = correspondenceRoles.originRole !== correspondenceRoles.recipientRole;
     const authorized =
       liveRecipient &&
-      (correspondenceRole === "manager"
-        ? liveRecipient.role === "manager"
+      (correspondenceRoles.recipientRole === "manager"
+        ? mixedRecipient
+          ? resolveActiveManagerPresence(liveRecipient).kind === "active"
+          : liveRecipient.role === "manager"
         : withProjectAssignmentAuthority((assignments) =>
-            isRemoteOrdinaryLead(liveRecipient, assignments),
+            mixedRecipient
+              ? resolveLeadIndependence(liveRecipient, assignments).kind === "independent"
+              : isRemoteOrdinaryLead(liveRecipient, assignments),
           ));
     if (!authorized || !compatible(liveRecipient))
       throw new Error("exact correspondence recipient is not live or authorized");
@@ -557,7 +596,10 @@ if (action === "probe") {
           prior.transfer.record?.id !== record.id ||
           prior.transfer.record?.fromSessionId !== record.fromSessionId ||
           prior.transfer.record?.toSessionId !== record.toSessionId ||
-          (prior.transfer.correspondence?.role ?? "manager") !== correspondenceRole ||
+          !sameCorrespondenceRoles(
+            correspondenceRolesOf(prior.transfer.correspondence),
+            correspondenceRoles,
+          ) ||
           peerPayloadDigest({
             record: prior.transfer.record,
             attachments: prior.transfer.attachments ?? [],
@@ -623,6 +665,7 @@ if (action === "probe") {
     }
     const acceptedRecord = {
       ...record,
+      recipientRole: messageRecipientRole,
       ...(receivedRefs.length
         ? {
             text: `${receivedText}\n\nForwardable received files:\n${receivedRefs.join("\n")}`,
@@ -652,7 +695,7 @@ if (action === "probe") {
       const liveRecipient = livePresences().find((peer) => peer.piSessionId === record.toSessionId);
       if (!liveRecipient || !compatible(liveRecipient))
         throw new Error(
-          correspondenceRole === "manager"
+          correspondenceRoles.recipientRole === "manager"
             ? "exact destination Manager is not live"
             : "exact correspondence recipient is not live",
         );
@@ -662,6 +705,8 @@ if (action === "probe") {
           recipientClaimId: liveRecipient.claim.id,
           correspondence: {
             ...envelope.correspondence,
+            originRole: correspondenceRoles.originRole,
+            recipientRole: correspondenceRoles.recipientRole,
             recipientGeneration: liveRecipient.claim.id,
           },
         };
@@ -719,21 +764,26 @@ if (action === "probe") {
       );
       if (!current || current.role !== "manager" || !compatible(current))
         throw new Error("exact correspondence recipient is not live or authorized");
+      if (
+        correspondenceRoles.originRole !== correspondenceRoles.recipientRole &&
+        resolveActiveManagerPresence(current).kind !== "active"
+      )
+        throw new Error("exact correspondence recipient is not live or authorized");
       return publishIfUncommitted();
     };
     const canFinalize =
-      correspondenceRole === "lead"
+      correspondenceRoles.recipientRole === "lead"
         ? withProjectAssignmentAuthority((assignments) => {
             const current = livePresences().find(
               (peer) =>
                 peer.piSessionId === record.toSessionId &&
                 peer.claim.id === envelope.recipientClaimId,
             );
-            if (
-              !current ||
-              !isRemoteOrdinaryLead(current, assignments) ||
-              (!published && !compatible(current))
-            )
+            const eligible =
+              correspondenceRoles.originRole !== correspondenceRoles.recipientRole
+                ? !!current && resolveLeadIndependence(current, assignments).kind === "independent"
+                : !!current && isRemoteOrdinaryLead(current, assignments);
+            if (!current || !eligible || (!published && !compatible(current)))
               throw new Error("exact correspondence recipient is not live or authorized");
             return publishIfUncommitted();
           })
