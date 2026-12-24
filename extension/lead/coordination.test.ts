@@ -1,11 +1,36 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { rmSync } from "node:fs";
 import { test } from "node:test";
 import { updateConfig } from "../config.ts";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { fakeContext, HERDSMAN_BUILD, testTmpRoot } from "../support.ts";
-import { supervisionRuntime, writeProjectMessage } from "../supervision.ts";
+import {
+  chiefMessageBytes,
+  claimManagerLease,
+  hasCurrentCoordinatorPresence,
+  peerLeadLockPath,
+  peerRuntime,
+  readLeadCoordinationState,
+  readPeerLeadRecord,
+  removeProjectAssignment,
+  sameManagerDescriptor,
+  samePeerLeadGeneration,
+  samePeerLeadRecord,
+  supervisionRuntime,
+  writeLeadCoordinationState,
+  writePeerLeadRecord,
+  writeProjectAssignment,
+  writeProjectMessage,
+  type CoordinatorPresence,
+} from "../supervision.ts";
+import { acquireProcessLock } from "../lock.ts";
+import { OperationError } from "../errors.ts";
+import { requireCompatibleBuild, sameRuntimeBuild } from "../compatibility.ts";
+import { samePeerLeadAuthority } from "../supervision.ts";
+import { readPeerCorrespondence, storePeerCorrespondence } from "../peer-correspondence.ts";
+import { rememberCoordinatorTarget } from "../coordinator-target.ts";
 import { createLeadCoordinationRuntime } from "./coordination.ts";
 
 test("scoped peer presence follows the live master setting", async (t) => {
@@ -479,4 +504,642 @@ test("supervisor message authority and transitions", async (t) => {
       }
     });
   }
+});
+
+function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boolean }) {
+  const root = join(testTmpRoot, `mixed-${randomUUID()}`);
+  const sharedSocket = join(root, "herdr.sock");
+  const managerSocket = options?.crossSocket ? join(root, "manager.sock") : sharedSocket;
+  const leadSocket = options?.crossSocket ? join(root, "lead.sock") : sharedSocket;
+  const socket = managerSocket;
+  const useSocket = (side: "manager" | "lead") => {
+    process.env.HERDR_SOCKET_PATH = side === "manager" ? managerSocket : leadSocket;
+  };
+  const previous = {
+    data: process.env.PI_CODING_AGENT_DIR,
+    socket: process.env.HERDR_SOCKET_PATH,
+  };
+  process.env.PI_CODING_AGENT_DIR = root;
+  process.env.HERDR_SOCKET_PATH = socket;
+  updateConfig("peerCommunicationEnabled", true);
+  updateConfig("peerFederationEnabled", false);
+  const managerRepo = join(root, "manager-repo");
+  const leadRepo = join(root, "lead-repo");
+  const managerId = randomUUID();
+  const leadId = randomUUID();
+  const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
+  const addPresence = (
+    sessionId: string,
+    role: "lead" | "manager",
+    workspaceId: string,
+    group: CoordinatorPresence["group"],
+    paneId: string,
+    socketPath: string,
+  ) => {
+    const claim = acquireProcessLock(peerLeadLockPath(peerRuntime(), sessionId), {
+      name: "mixed peer fixture",
+    });
+    claims.push(claim);
+    const record: CoordinatorPresence = {
+      version: 2,
+      build: HERDSMAN_BUILD,
+      role,
+      instanceId: randomUUID(),
+      sessionKind: "ordinary",
+      piSessionId: sessionId,
+      paneId,
+      tabId: `tab-${sessionId.slice(0, 8)}`,
+      workspaceId,
+      socket: socketPath,
+      group,
+      claim: claim.claim,
+      updatedAt: Date.now(),
+      name: `${role} peer`,
+      cwd: "/tmp",
+      workspaceLabel: workspaceId,
+    };
+    writeLeadCoordinationState(supervisionRuntime(socketPath), {
+      version: 1,
+      build: HERDSMAN_BUILD,
+      role,
+      piSessionId: sessionId,
+      instanceId: record.instanceId,
+      updatedAt: 1,
+    });
+    writePeerLeadRecord(peerRuntime(), record);
+    return record;
+  };
+  const managerPresence = addPresence(
+    managerId,
+    "manager",
+    "manager-ws",
+    { repoKey: managerRepo, primaryWorkspaceId: "manager-ws" },
+    "manager-pane",
+    managerSocket,
+  );
+  const leadPresence = addPresence(
+    leadId,
+    "lead",
+    "lead-ws",
+    options?.primaryLead ? { repoKey: leadRepo, primaryWorkspaceId: "lead-ws" } : null,
+    "lead-pane",
+    leadSocket,
+  );
+  const managerLease = claimManagerLease(
+    {
+      build: HERDSMAN_BUILD,
+      piSessionId: managerId,
+      paneId: "manager-pane",
+      tabId: managerPresence.tabId,
+      workspaceId: "manager-ws",
+      repoKey: managerRepo,
+      canonicalRepoKey: managerRepo,
+    },
+    supervisionRuntime(managerSocket),
+  );
+  const presences = [managerPresence, leadPresence];
+  const written: any[] = [];
+  const makeRuntime = (selfRole: "lead" | "manager") => {
+    const selfId = selfRole === "manager" ? managerId : leadId;
+    const entries: any[] = [
+      {
+        type: "custom",
+        id: randomUUID(),
+        parentId: null,
+        timestamp: 1,
+        customType: "pi-herdsman-session-kind",
+        data: { version: 1, sessionId: selfId, kind: "ordinary" },
+      },
+    ];
+    const pi: any = {
+      getSessionName: () => undefined,
+      appendEntry: (customType: string, data: unknown) =>
+        entries.push({ type: "custom", customType, data }),
+      exec: async () => ({ code: 1, stdout: "", stderr: "not a repo", killed: false }),
+      sendMessage: () => {},
+    };
+    const ctx: any = fakeContext(entries);
+    ctx.sessionManager.getSessionId = () => selfId;
+    ctx.cwd = "/tmp";
+    const leadRuntime: any = {
+      chiefMode: "inactive",
+      roleSuspended: false,
+      controllerRole: selfRole,
+      leadContext: ctx,
+      ...(selfRole === "manager" ? { managerLease: { descriptor: managerLease.descriptor } } : {}),
+    };
+    const host: any = {
+      pi,
+      leadRuntime,
+      processRole: "lead",
+      controllerScope: { kind: "root" },
+      activeRole: () => selfRole,
+      HERDSMAN_BUILD,
+      leadInstanceId: () => "33333333-3333-4333-8333-333333333333",
+      supervisionRuntime: () =>
+        supervisionRuntime(selfRole === "manager" ? managerSocket : leadSocket),
+      peerRuntime: () => peerRuntime(),
+      readPeerLeadRecord: (runtime: unknown, id: string) => readPeerLeadRecord(runtime as any, id),
+      listPeerLeadRecords: () =>
+        presences.filter((presence) => {
+          try {
+            return !!readPeerLeadRecord(peerRuntime(), presence.piSessionId);
+          } catch {
+            return false;
+          }
+        }),
+      hasCurrentCoordinatorPresence,
+      samePeerLeadGeneration,
+      samePeerLeadRecord,
+      samePeerLeadAuthority,
+      writePeerLeadRecord: (runtime: unknown, record: any) =>
+        writePeerLeadRecord(runtime as any, record),
+      readLeadCoordinationState: (runtime: unknown, id: string) =>
+        readLeadCoordinationState(runtime as any, id),
+      writeLeadCoordinationState: (runtime: unknown, state: any) =>
+        writeLeadCoordinationState(runtime as any, state),
+      acquireProcessLock,
+      peerLeadLockPath,
+      workspacePresentationProvenance: async () => new Map(),
+      basename,
+      invalidateLeadCoordinationState: () => {},
+      removePeerLeadRecord: () => {},
+      runHerdr: async () => ({
+        agents: presences.map((presence) => ({
+          agent_session: {
+            source: "herdr:pi",
+            agent: "pi",
+            kind: "id",
+            value: presence.piSessionId,
+          },
+          pane_id: presence.paneId,
+          tab_id: presence.tabId,
+          workspace_id: presence.workspaceId,
+        })),
+      }),
+      currentManager: async () => (selfRole === "manager" ? managerLease.descriptor : undefined),
+      currentWorktreeScope: async () =>
+        selfRole === "manager"
+          ? {
+              repoKey: managerRepo,
+              repoName: "manager",
+              primaryWorkspaceId: "manager-ws",
+              workspaceIds: ["manager-ws"],
+            }
+          : options?.primaryLead
+            ? {
+                repoKey: leadRepo,
+                repoName: "lead",
+                primaryWorkspaceId: "lead-ws",
+                workspaceIds: ["lead-ws"],
+              }
+            : null,
+      worktreeGroupScope: async (_pi: unknown, _ctx: unknown, workspaceId: string) => {
+        // Simulate each socket's own Herdr topology: a workspace id that
+        // belongs to the other socket resolves to that socket's unrelated
+        // same-id workspace (here: non-Git), never to the owner's topology.
+        const actingSocket = process.env.HERDR_SOCKET_PATH;
+        const notGitHere = () =>
+          new OperationError({
+            category: "invalid_request",
+            message: "workspace is not a git worktree",
+            operation: "worktreeList",
+            rollbackOccurred: false,
+            retryAttempted: false,
+            details: { herdrCode: "not_git_worktree" },
+          });
+        if (workspaceId === "manager-ws" && actingSocket !== managerSocket) throw notGitHere();
+        if (workspaceId === "lead-ws" && actingSocket !== leadSocket) throw notGitHere();
+        if (workspaceId === "manager-ws")
+          return {
+            repoKey: managerRepo,
+            repoName: "manager",
+            primaryWorkspaceId: "manager-ws",
+            workspaceIds: ["manager-ws"],
+          };
+        if (workspaceId === "lead-ws") {
+          if (options?.primaryLead)
+            return {
+              repoKey: leadRepo,
+              repoName: "lead",
+              primaryWorkspaceId: "lead-ws",
+              workspaceIds: ["lead-ws"],
+            };
+          throw new OperationError({
+            category: "invalid_request",
+            message: "workspace is not a git worktree",
+            operation: "worktreeList",
+            rollbackOccurred: false,
+            retryAttempted: false,
+            details: { herdrCode: "not_git_worktree" },
+          });
+        }
+        throw new Error("unknown workspace");
+      },
+      appendDurableError: () => {},
+      writeCoordinationMessage: (record: any) => {
+        written.push(record);
+        return record.id;
+      },
+      writeChiefMessage: () => {},
+      removeChiefMessage: () => {},
+      quarantineChiefMessage: () => {},
+      messageLimits: async () => ({ inline: { bytes: 100000 }, mailbox: { bytes: 1000000 } }),
+      chiefMessageBytes,
+      resolveMessageFiles: () => [],
+      requireCompatibleBuild,
+      sameRuntimeBuild,
+      sameManagerDescriptor,
+      importResultBindings: () => {},
+    };
+    const proxied = new Proxy(host, {
+      get(target, key: string) {
+        return key in target ? (target as any)[key] : () => undefined;
+      },
+    });
+    return { runtime: createLeadCoordinationRuntime(proxied as any), ctx, pi, entries, selfId };
+  };
+  const managerSide = makeRuntime("manager");
+  const leadSide = makeRuntime("lead");
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      managerLease.release();
+    } catch {}
+    for (const claim of claims) {
+      try {
+        claim.release();
+      } catch {}
+    }
+    updateConfig("peerCommunicationEnabled", undefined);
+    updateConfig("peerFederationEnabled", undefined);
+    if (previous.data === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous.data;
+    if (previous.socket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previous.socket;
+    rmSync(root, { recursive: true, force: true });
+  };
+  return {
+    root,
+    socket,
+    managerSocket,
+    leadSocket,
+    useSocket,
+    managerId,
+    leadId,
+    managerRepo,
+    leadRepo,
+    managerPresence,
+    leadPresence,
+    claims,
+    managerSide,
+    leadSide,
+    written,
+    close,
+  };
+}
+
+const listMixedPeers = async (side: ReturnType<typeof mixedPeerFixture>["managerSide"]) => {
+  const result: any = await side.runtime.peerMessage(
+    "list",
+    { action: "list" },
+    undefined,
+    undefined,
+    side.ctx,
+  );
+  assert.equal(result.details.peers.length, 1);
+  return result.details.peers[0];
+};
+
+test("mixed local discovery and queueing works in both directions", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  const listedLead = await listMixedPeers(fixture.managerSide);
+  assert.match(listedLead.target, /^lead:/u);
+  await fixture.managerSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listedLead.target, message: "manager to lead" },
+    undefined,
+    undefined,
+    fixture.managerSide.ctx,
+  );
+  assert.equal(fixture.written.length, 1);
+  assert.equal(fixture.written[0].fromSessionId, fixture.managerId);
+  assert.equal(fixture.written[0].toSessionId, fixture.leadId);
+  assert.equal(fixture.written[0].recipientRole, "lead");
+  assert.deepEqual(fixture.written[0].peerSource, { role: "manager" });
+
+  const listedManager = await listMixedPeers(fixture.leadSide);
+  assert.match(listedManager.target, /^manager:/u);
+  await fixture.leadSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listedManager.target, message: "lead to manager" },
+    undefined,
+    undefined,
+    fixture.leadSide.ctx,
+  );
+  assert.equal(fixture.written.length, 2);
+  assert.equal(fixture.written[1].fromSessionId, fixture.leadId);
+  assert.equal(fixture.written[1].toSessionId, fixture.managerId);
+  assert.equal(fixture.written[1].recipientRole, "manager");
+  assert.deepEqual(fixture.written[1].peerSource, {
+    role: "lead",
+    socket: fixture.socket,
+    group: null,
+    managed: false,
+  });
+});
+
+test("mixed queueing is revoked when the Lead is assigned after listing", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  const listed = await listMixedPeers(fixture.managerSide);
+  const runtime = supervisionRuntime(fixture.socket);
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: fixture.leadId,
+    repoKey: fixture.leadRepo,
+    branch: "feature",
+    text: "assigned work",
+  });
+  try {
+    await assert.rejects(
+      fixture.managerSide.runtime.peerMessage(
+        "send",
+        { action: "message", target: listed.target, message: "revoked" },
+        undefined,
+        undefined,
+        fixture.managerSide.ctx,
+      ),
+      /list_peers/u,
+    );
+    assert.deepEqual(fixture.written, []);
+  } finally {
+    removeProjectAssignment(runtime, fixture.leadRepo, "feature");
+  }
+});
+
+test("mixed delivery rechecks live, offline-retained, and revoked facts", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  const listedLead = await listMixedPeers(fixture.managerSide);
+  await fixture.managerSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listedLead.target, message: "manager to lead" },
+    undefined,
+    undefined,
+    fixture.managerSide.ctx,
+  );
+  const managerToLead = fixture.written[0];
+  assert.equal(
+    await fixture.leadSide.runtime.authorizePeerRecord(managerToLead, fixture.leadSide.ctx),
+    true,
+  );
+  const runtime = supervisionRuntime(fixture.socket);
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: fixture.leadId,
+    repoKey: fixture.leadRepo,
+    branch: "feature",
+    text: "assigned work",
+  });
+  try {
+    // Revoked recipient eligibility is a definitive current fact.
+    assert.equal(
+      await fixture.leadSide.runtime.authorizePeerRecord(managerToLead, fixture.leadSide.ctx),
+      false,
+    );
+  } finally {
+    removeProjectAssignment(runtime, fixture.leadRepo, "feature");
+  }
+  // Accepted sender offline: delivery matches the retained authorized source
+  // plus current recipient facts instead of requiring the sender to be live.
+  fixture.claims[0]!.release();
+  assert.equal(
+    await fixture.leadSide.runtime.authorizePeerRecord(managerToLead, fixture.leadSide.ctx),
+    true,
+  );
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: fixture.leadId,
+    repoKey: fixture.leadRepo,
+    branch: "feature",
+    text: "assigned work",
+  });
+  try {
+    assert.equal(
+      await fixture.leadSide.runtime.authorizePeerRecord(managerToLead, fixture.leadSide.ctx),
+      false,
+    );
+  } finally {
+    removeProjectAssignment(runtime, fixture.leadRepo, "feature");
+  }
+});
+
+test("mixed lead-to-manager delivery rejects a sender assigned after queueing", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  const listedManager = await listMixedPeers(fixture.leadSide);
+  await fixture.leadSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listedManager.target, message: "lead to manager" },
+    undefined,
+    undefined,
+    fixture.leadSide.ctx,
+  );
+  const record = fixture.written[0];
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+    true,
+  );
+  const runtime = supervisionRuntime(fixture.socket);
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: fixture.leadId,
+    repoKey: fixture.leadRepo,
+    branch: "feature",
+    text: "assigned work",
+  });
+  try {
+    assert.equal(
+      await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+      false,
+    );
+  } finally {
+    removeProjectAssignment(runtime, fixture.leadRepo, "feature");
+  }
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+    true,
+  );
+  fixture.claims[1]!.release();
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+    true,
+  );
+});
+
+test("mixed one-way reply queues only against the exact correspondence", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  updateConfig("peerFederationEnabled", true);
+  const correspondenceId = randomUUID();
+  storePeerCorrespondence({
+    id: correspondenceId,
+    capability: "a".repeat(64),
+    originRole: "manager",
+    recipientRole: "lead",
+    originSession: fixture.managerId,
+    originGeneration: fixture.managerPresence.claim.id,
+    recipientSession: fixture.leadId,
+    recipientGeneration: fixture.leadPresence.claim.id,
+    acceptanceId: randomUUID(),
+    originDisplay: { name: "Manager peer", workspaceLabel: "manager-ws" },
+    replies: [],
+  } as any);
+  const target = rememberCoordinatorTarget(
+    fixture.leadSide.pi,
+    fixture.leadSide.ctx,
+    "manager",
+    fixture.managerId,
+  );
+  assert.match(target, /^manager:/u);
+  const result: any = await fixture.leadSide.runtime.peerMessage(
+    "send",
+    { action: "message", target, message: "reply from lead" },
+    undefined,
+    undefined,
+    fixture.leadSide.ctx,
+  );
+  assert.equal(result.details.queued, true);
+  assert.deepEqual(fixture.written, []);
+  assert.equal(readPeerCorrespondence(correspondenceId)?.replies[0]?.text, "reply from lead");
+  const runtime = supervisionRuntime(fixture.socket);
+  writeProjectAssignment(runtime, {
+    version: 2,
+    id: fixture.leadId,
+    repoKey: fixture.leadRepo,
+    branch: "feature",
+    text: "assigned work",
+  });
+  try {
+    await assert.rejects(
+      fixture.leadSide.runtime.peerMessage(
+        "send",
+        { action: "message", target, message: "revoked reply" },
+        undefined,
+        undefined,
+        fixture.leadSide.ctx,
+      ),
+      /Peer is unavailable or outside the permitted project scope/u,
+    );
+    assert.equal(readPeerCorrespondence(correspondenceId)?.replies.length, 1);
+  } finally {
+    removeProjectAssignment(runtime, fixture.leadRepo, "feature");
+  }
+});
+
+test("mixed cross-socket discovery, queueing and delivery work in both directions", async (t) => {
+  const fixture = mixedPeerFixture({ crossSocket: true, primaryLead: true });
+  t.after(fixture.close);
+  // Manager (socket A) discovers and queues to the primary-checkout Lead
+  // (socket B), whose eligibility is proven by provenance plus the absence
+  // scan in the Lead socket's own runtime.
+  fixture.useSocket("manager");
+  const listedLead = await listMixedPeers(fixture.managerSide);
+  assert.match(listedLead.target, /^lead:/u);
+  await fixture.managerSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listedLead.target, message: "cross-socket manager to lead" },
+    undefined,
+    undefined,
+    fixture.managerSide.ctx,
+  );
+  assert.equal(fixture.written.length, 1);
+  assert.equal(fixture.written[0].fromSessionId, fixture.managerId);
+  assert.equal(fixture.written[0].toSessionId, fixture.leadId);
+  assert.equal(fixture.written[0].recipientRole, "lead");
+  assert.deepEqual(fixture.written[0].peerSource, { role: "manager" });
+  fixture.useSocket("lead");
+  assert.equal(
+    await fixture.leadSide.runtime.authorizePeerRecord(fixture.written[0], fixture.leadSide.ctx),
+    true,
+  );
+  // Lead (socket B) discovers and queues to the Manager (socket A), whose
+  // active authority is bound in the Manager socket's runtime.
+  const listedManager = await listMixedPeers(fixture.leadSide);
+  assert.match(listedManager.target, /^manager:/u);
+  await fixture.leadSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listedManager.target, message: "cross-socket lead to manager" },
+    undefined,
+    undefined,
+    fixture.leadSide.ctx,
+  );
+  assert.equal(fixture.written.length, 2);
+  assert.equal(fixture.written[1].fromSessionId, fixture.leadId);
+  assert.equal(fixture.written[1].toSessionId, fixture.managerId);
+  assert.equal(fixture.written[1].recipientRole, "manager");
+  assert.deepEqual(fixture.written[1].peerSource, {
+    role: "lead",
+    socket: fixture.leadSocket,
+    group: { repoKey: fixture.leadRepo, primaryWorkspaceId: "lead-ws" },
+    managed: false,
+  });
+  fixture.useSocket("manager");
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(
+      fixture.written[1],
+      fixture.managerSide.ctx,
+    ),
+    true,
+  );
+});
+
+test("cross-socket mixed eligibility follows the Lead socket owner", async (t) => {
+  const fixture = mixedPeerFixture({ crossSocket: true, primaryLead: true });
+  t.after(fixture.close);
+  fixture.useSocket("manager");
+  assert.equal((await listMixedPeers(fixture.managerSide)).target.startsWith("lead:"), true);
+  // A Manager descriptor for the Lead's repository issued in the Lead
+  // socket's runtime supervises the Lead; neither side may discover the
+  // mixed pair while it is live.
+  const supervisingLease = claimManagerLease(
+    {
+      build: HERDSMAN_BUILD,
+      piSessionId: randomUUID(),
+      paneId: "supervising-pane",
+      tabId: "supervising-tab",
+      workspaceId: "lead-ws",
+      repoKey: fixture.leadRepo,
+      canonicalRepoKey: fixture.leadRepo,
+    },
+    supervisionRuntime(fixture.leadSocket),
+  );
+  try {
+    fixture.useSocket("manager");
+    const managerList: any = await fixture.managerSide.runtime.peerMessage(
+      "list",
+      { action: "list" },
+      undefined,
+      undefined,
+      fixture.managerSide.ctx,
+    );
+    assert.deepEqual(managerList.details.peers, []);
+    fixture.useSocket("lead");
+    const leadList: any = await fixture.leadSide.runtime.peerMessage(
+      "list",
+      { action: "list" },
+      undefined,
+      undefined,
+      fixture.leadSide.ctx,
+    );
+    assert.deepEqual(leadList.details.peers, []);
+  } finally {
+    supervisingLease.release();
+  }
+  fixture.useSocket("manager");
+  assert.equal((await listMixedPeers(fixture.managerSide)).target.startsWith("lead:"), true);
 });

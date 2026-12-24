@@ -252,6 +252,8 @@ export type ChiefMessageRecord = {
   text: string;
   resultBindings?: ResultBinding[];
   peerSource?: PeerSource;
+  /** Expected recipient role for peer_message; absent legacy records imply the source role. */
+  recipientRole?: PeerRole;
   senderEnvironment?: SenderEnvironment;
   createdAt: number;
 };
@@ -327,19 +329,104 @@ type LocalPeerSource =
   | { role: "manager" }
   | { role: "lead"; socket: string; group: PeerGroup | null; managed: boolean };
 export type PeerSource = LocalPeerSource | { role: "lead"; remoteOrdinary: true };
-export type PeerContext = LocalPeerSource;
+
+/**
+ * Decision-time peer context. Same-role rules read only the persisted
+ * LocalPeerSource shape. Mixed-role eligibility adds owner-verified evidence
+ * fields (independentLead / activeManager / sessionId / instanceId /
+ * workspaceScope) that the resolvers in this module produce; they are never
+ * persisted in peerSource, whose validMessage shapes stay unchanged. Callers
+ * that queue a durable record must strip these fields back to LocalPeerSource.
+ */
+export type PeerContext =
+  | {
+      role: "manager";
+      activeManager?: boolean;
+      sessionId?: string;
+      instanceId?: string;
+      workspaceScope?: string;
+    }
+  | {
+      role: "lead";
+      socket: string;
+      group: PeerGroup | null;
+      managed: boolean;
+      independentLead?: boolean;
+      sessionId?: string;
+      instanceId?: string;
+      workspaceScope?: string;
+    };
+
+/** Opaque scoped workspace identity for distinct-workspace peer checks. */
+export function scopedPeerWorkspace(scope: string, workspaceId: string): string {
+  return scope + "\0" + workspaceId;
+}
+
+/** Origin role bound by peerSource on a durable peer message, when structurally present. */
+export function peerMessageOriginRole(
+  record: Pick<ChiefMessageRecord, "kind" | "peerSource">,
+): PeerRole | undefined {
+  if (record.kind !== "peer_message") return undefined;
+  const role = record.peerSource?.role;
+  return role === "lead" || role === "manager" ? role : undefined;
+}
+
+/**
+ * Expected recipient role bound on a durable peer message. Legacy peer
+ * records without recipientRole were same-role only, so their expected
+ * recipient role equals the source role. Invalid shapes are rejected by
+ * validMessage; this helper only resolves the effective value.
+ */
+export function peerMessageRecipientRole(
+  record: Pick<ChiefMessageRecord, "kind" | "peerSource" | "recipientRole">,
+): PeerRole | undefined {
+  if (record.kind !== "peer_message") return undefined;
+  if (record.recipientRole === "lead" || record.recipientRole === "manager")
+    return record.recipientRole;
+  if (record.recipientRole !== undefined) return undefined;
+  return peerMessageOriginRole(record);
+}
+
+/** Fill the legacy-implied recipient role on a peer message copy; other kinds pass through. */
+export function normalizePeerMessageRecord(record: ChiefMessageRecord): ChiefMessageRecord {
+  if (record.kind !== "peer_message") return record;
+  const recipientRole = peerMessageRecipientRole(record);
+  if (!recipientRole) throw new Error("Invalid Chief message record");
+  return recipientRole === record.recipientRole ? record : { ...record, recipientRole };
+}
 
 export function canMessagePeer(a: PeerContext, b: PeerContext): boolean {
-  if (a.role !== b.role) return false;
-  if (a.role === "manager") return true;
-  if (b.role !== "lead") return false;
-  if (!a.managed && !b.managed) return true;
+  if (a.role === b.role) {
+    if (a.role === "manager") return true;
+    if (b.role !== "lead") return false;
+    if (!a.managed && !b.managed) return true;
+    return (
+      !!a.group &&
+      !!b.group &&
+      a.socket === b.socket &&
+      a.group.repoKey === b.group.repoKey &&
+      a.group.primaryWorkspaceId === b.group.primaryWorkspaceId
+    );
+  }
+  // Mixed roles are symmetric and evidence-gated: a verified independent
+  // Lead plus a verified active Manager in distinct scoped workspaces.
+  // Plain contexts without owner-verified evidence never qualify. The flags
+  // are minted only by the generation-bound resolvers below (locally) or by
+  // the endpoint probe claim-bound generation (federated, enforced again by
+  // transport retry and bridge accept), so this decision needs no instanceId.
+  const lead = a.role === "lead" ? a : b;
+  const manager = a.role === "manager" ? a : b;
+  if (lead.role !== "lead" || manager.role !== "manager") return false;
   return (
-    !!a.group &&
-    !!b.group &&
-    a.socket === b.socket &&
-    a.group.repoKey === b.group.repoKey &&
-    a.group.primaryWorkspaceId === b.group.primaryWorkspaceId
+    lead.independentLead === true &&
+    !lead.managed &&
+    manager.activeManager === true &&
+    !!lead.sessionId &&
+    !!manager.sessionId &&
+    lead.sessionId !== manager.sessionId &&
+    !!lead.workspaceScope &&
+    !!manager.workspaceScope &&
+    lead.workspaceScope !== manager.workspaceScope
   );
 }
 
@@ -452,6 +539,7 @@ function validMessage(value: unknown): value is ChiefMessageRecord {
     "resultBindings",
     "build",
     "peerSource",
+    "recipientRole",
     "senderEnvironment",
     "bodyRef",
   ];
@@ -495,7 +583,12 @@ function validMessage(value: unknown): value is ChiefMessageRecord {
   }
   return (
     record.version === 2 &&
-    (peerMessage ? !!validPeerSource : record.peerSource === undefined) &&
+    (peerMessage
+      ? !!validPeerSource &&
+        (record.recipientRole === undefined ||
+          record.recipientRole === "lead" ||
+          record.recipientRole === "manager")
+      : record.peerSource === undefined && record.recipientRole === undefined) &&
     (record.senderEnvironment === undefined || validSenderEnvironment(record.senderEnvironment)) &&
     (record.build === undefined || isRuntimeBuild(record.build)) &&
     typeof record.id === "string" &&
@@ -596,6 +689,13 @@ export function coordinationMessageDigest(record: ChiefMessageRecord): string {
     text: record.text,
     resultBindings: record.resultBindings,
     peerSource: record.peerSource,
+    // Legacy/same-role records keep their pre-recipientRole digest exactly;
+    // a distinct expected recipient role is bound into the digest.
+    ...(record.kind === "peer_message" &&
+    record.recipientRole &&
+    record.recipientRole !== record.peerSource?.role
+      ? { recipientRole: record.recipientRole }
+      : {}),
     ...(record.senderEnvironment ? { senderEnvironment: record.senderEnvironment } : {}),
     createdAt: record.createdAt,
   };
@@ -962,6 +1062,9 @@ function writeChiefMessageUnlocked(
   runtime: SupervisionRuntime,
   clearQuarantine: boolean,
 ): string {
+  // Durable peer records always carry the expected recipient role; legacy
+  // same-role writers that omit it normalize to their source role here.
+  record = normalizePeerMessageRecord(record);
   const directory = inboxFor(runtime, record.toSessionId);
   mkdirSync(runtime.root, { recursive: true, mode: 0o700 });
   chmodSync(runtime.root, 0o700);
@@ -1083,9 +1186,9 @@ export function readChiefMessage(path: string): ChiefMessageRecord {
     const logical = { ...parsed, ...body } as ChiefMessageRecord;
     delete (logical as any).bodyRef;
     if (!validMessage(logical)) throw new Error("Invalid Chief message body");
-    return logical;
+    return normalizePeerMessageRecord(logical);
   }
-  return parsed as ChiefMessageRecord;
+  return normalizePeerMessageRecord(parsed as ChiefMessageRecord);
 }
 
 function allChiefMessagePaths(runtime: SupervisionRuntime, toSessionId: string): string[] {
@@ -1154,7 +1257,7 @@ function removeChiefMessageUnlocked(
     try {
       const stored = readStoredChiefMessage(path);
       if ((expected as StoredChiefMessage).bodyRef) return isDeepStrictEqual(stored, expected);
-      return isDeepStrictEqual(readChiefMessage(path), expected);
+      return isDeepStrictEqual(readChiefMessage(path), normalizePeerMessageRecord(expected));
     } catch {
       return false;
     }
@@ -3562,6 +3665,364 @@ export function listManagerDescriptors(
   });
 }
 
+/** Current topology evidence from the owner endpoint (same socket), when available. */
+export type LeadTopologyEvidence =
+  | Readonly<{ kind: "non_git" }>
+  | Readonly<{ kind: "git"; repoKey: string; primaryWorkspaceId: string }>;
+
+export type LeadIndependence = Readonly<
+  | {
+      kind: "independent";
+      topology: "non_git" | "primary";
+      sessionId: string;
+      instanceId: string;
+      socket: string;
+      workspaceId: string;
+      group: PeerGroup | null;
+      workspaceScope: string;
+    }
+  | { kind: "supervised"; sessionId: string; reason: "assigned" | "manager_descriptor" }
+  | { kind: "ineligible"; sessionId: string; reason: "not_lead" | "managed" | "linked_worktree" }
+  | { kind: "unknown"; sessionId: string; reason: string }
+>;
+
+type ManagerAbsence =
+  | { kind: "absent" }
+  | { kind: "supervised" }
+  | { kind: "unknown"; reason: string };
+
+/**
+ * Every authority record that could govern the Herdr repoKey, by either key
+ * form. The Herdr repoKey and a descriptor's canonical repo key are usually
+ * the same directory, but a descriptor may record a distinct canonical form;
+ * absence must therefore be proven against descriptors found by scan, not
+ * only against the path derived from the repoKey. Any unreadable record
+ * throws and the caller fails closed.
+ */
+function managerDescriptorCandidates(repoKey: string): ManagerDescriptor[] {
+  const directory = managerAuthorityDirectory();
+  return managerDescriptorEntries(directory)
+    .map((entry) => readAccountManagerDescriptor(directory, entry))
+    .filter((candidate) => candidate.repoKey === repoKey || candidate.canonicalRepoKey === repoKey);
+}
+
+function applicableManagerAbsence(repoKey: string, runtime: SupervisionRuntime): ManagerAbsence {
+  let pending = false;
+  try {
+    const canonicals = new Set<string>();
+    if (validCanonicalRepoKey(repoKey)) canonicals.add(repoKey);
+    for (const candidate of managerDescriptorCandidates(repoKey))
+      canonicals.add(candidate.canonicalRepoKey);
+    for (const canonicalRepoKey of canonicals) {
+      const path = managerDescriptorPath(canonicalRepoKey);
+      if (lstatSync(path + ".unsettled", { throwIfNoEntry: false }))
+        return { kind: "unknown", reason: "manager_launch_unsettled" };
+      if (readManagerLockStatus(path + ".startup.lock")?.live)
+        return { kind: "unknown", reason: "manager_startup_pending" };
+      pending = false;
+      const status = readManagerDescriptorStatus(runtime, canonicalRepoKey, () => {
+        pending = true;
+      });
+      if (pending) return { kind: "unknown", reason: "manager_publication_pending" };
+      if (status?.live) return { kind: "supervised" };
+    }
+    return { kind: "absent" };
+  } catch {
+    return {
+      kind: "unknown",
+      reason: pending ? "manager_publication_pending" : "manager_descriptor_unverifiable",
+    };
+  }
+}
+
+type BoundManagerDescriptor =
+  | { kind: "bound"; descriptor: ManagerDescriptor }
+  | { kind: "unknown"; reason: string };
+
+/**
+ * The one live Manager descriptor bound to this exact presence generation:
+ * same session, same repository (either key form), same Herdr placement (or
+ * Core session file), same runtime profile/socket enforced by the strict
+ * status read, and compatible build evidence. Presence alone never proves
+ * Manager authority; every bridge, probe, and local caller reaches the same
+ * owner check through resolveActiveManagerPresence.
+ */
+function boundLiveManagerDescriptor(
+  presence: CoordinatorPresence,
+  group: PeerGroup,
+  runtime: SupervisionRuntime,
+): BoundManagerDescriptor {
+  let pending = false;
+  try {
+    const bound: ManagerDescriptor[] = [];
+    for (const candidate of managerDescriptorCandidates(group.repoKey)) {
+      if (candidate.piSessionId !== presence.piSessionId) continue;
+      const path = managerDescriptorPath(candidate.canonicalRepoKey);
+      if (lstatSync(path + ".unsettled", { throwIfNoEntry: false }))
+        return { kind: "unknown", reason: "manager_launch_unsettled" };
+      if (readManagerLockStatus(path + ".startup.lock")?.live)
+        return { kind: "unknown", reason: "manager_startup_pending" };
+      pending = false;
+      const status = readManagerDescriptorStatus(runtime, candidate.canonicalRepoKey, () => {
+        pending = true;
+      });
+      if (pending) return { kind: "unknown", reason: "manager_publication_pending" };
+      if (!status?.live) continue;
+      const descriptor = status.descriptor;
+      if ("nativeIdentity" in descriptor) {
+        if (
+          descriptor.piSessionFile !== undefined &&
+          presence.expectedSessionPath !== undefined &&
+          descriptor.piSessionFile !== presence.expectedSessionPath
+        )
+          continue;
+      } else if (
+        descriptor.paneId !== presence.paneId ||
+        descriptor.tabId !== presence.tabId ||
+        descriptor.workspaceId !== presence.workspaceId
+      )
+        continue;
+      if (
+        descriptor.build &&
+        presence.build &&
+        !sameRuntimeBuildEvidence(descriptor.build, presence.build)
+      )
+        continue;
+      bound.push(descriptor);
+    }
+    if (bound.length === 1) return { kind: "bound", descriptor: bound[0]! };
+    return {
+      kind: "unknown",
+      reason:
+        bound.length > 1 ? "manager_descriptor_ambiguous" : "manager_descriptor_absent_or_unbound",
+    };
+  } catch {
+    return {
+      kind: "unknown",
+      reason: pending ? "manager_publication_pending" : "manager_descriptor_unverifiable",
+    };
+  }
+}
+
+function topologyConflict(presence: CoordinatorPresence, topology: LeadTopologyEvidence): boolean {
+  const group = presence.group;
+  if (group === undefined) return false;
+  if (topology.kind === "non_git") return group !== null;
+  if (group === null) return true;
+  return (
+    group.repoKey !== topology.repoKey || group.primaryWorkspaceId !== topology.primaryWorkspaceId
+  );
+}
+
+/**
+ * Owner-side independence facts for one exact Lead generation. Callers supply
+ * the strict global assignment snapshot for the Lead endpoint; this resolver
+ * never reads a caller Manager lease and performs no network I/O, so it is
+ * safe inside the project assignment authority lock. Topology comes from
+ * caller-supplied current evidence when present, otherwise from the
+ * generation-bound presence group: an object means a Git worktree group
+ * (primary only when workspaceId equals primaryWorkspaceId), null means the
+ * published enrichment explicitly observed not_git_worktree, and absent
+ * means enrichment failed and independence cannot be established. For Git Leads,
+ * absence of an applicable Manager is proven only by a strict descriptor
+ * read in the Lead runtime with no pending publication, startup lock, or
+ * unsettled launch; every other outcome withholds independence.
+ */
+export function resolveLeadIndependence(
+  presence: CoordinatorPresence,
+  assignments: Map<string, GlobalProjectAssignment[]>,
+  options?: { topology?: LeadTopologyEvidence; runtime?: SupervisionRuntime },
+): LeadIndependence {
+  const sessionId = presence.piSessionId;
+  if (presence.role !== "lead") return { kind: "ineligible", sessionId, reason: "not_lead" };
+  if (presence.sessionKind !== "ordinary")
+    return { kind: "ineligible", sessionId, reason: "managed" };
+  if ((assignments.get(sessionId)?.length ?? 0) > 0)
+    return { kind: "supervised", sessionId, reason: "assigned" };
+  let current = false;
+  try {
+    current = hasCurrentCoordinatorPresence(presence);
+  } catch {
+    current = false;
+  }
+  if (!current) return { kind: "unknown", sessionId, reason: "stale_generation_or_state" };
+  if (options?.topology && topologyConflict(presence, options.topology))
+    return { kind: "unknown", sessionId, reason: "topology_conflict" };
+  let topology: "non_git" | "primary";
+  let group: PeerGroup | null;
+  if (options?.topology) {
+    if (options.topology.kind === "non_git") {
+      topology = "non_git";
+      group = null;
+    } else {
+      if (
+        !validNativeIdentity(options.topology.repoKey) ||
+        !validNativeIdentity(options.topology.primaryWorkspaceId)
+      )
+        return { kind: "unknown", sessionId, reason: "topology_unproven" };
+      group = {
+        repoKey: options.topology.repoKey,
+        primaryWorkspaceId: options.topology.primaryWorkspaceId,
+      };
+      if (presence.workspaceId !== group.primaryWorkspaceId)
+        return { kind: "ineligible", sessionId, reason: "linked_worktree" };
+      topology = "primary";
+    }
+  } else if (presence.group === undefined) {
+    return { kind: "unknown", sessionId, reason: "topology_unproven" };
+  } else if (presence.group === null) {
+    topology = "non_git";
+    group = null;
+  } else {
+    group = presence.group;
+    if (presence.workspaceId !== group.primaryWorkspaceId)
+      return { kind: "ineligible", sessionId, reason: "linked_worktree" };
+    topology = "primary";
+  }
+  if (topology === "primary") {
+    const canonicalRepoKey = group?.repoKey;
+    if (!canonicalRepoKey || !validCanonicalRepoKey(canonicalRepoKey))
+      return { kind: "unknown", sessionId, reason: "repository_unproven" };
+    let runtime = options?.runtime;
+    if (!runtime) {
+      try {
+        runtime = supervisionRuntime(presence.socket);
+      } catch {
+        return { kind: "unknown", sessionId, reason: "runtime_unproven" };
+      }
+    }
+    const absence = applicableManagerAbsence(canonicalRepoKey, runtime);
+    if (absence.kind === "supervised")
+      return { kind: "supervised", sessionId, reason: "manager_descriptor" };
+    if (absence.kind === "unknown") return { kind: "unknown", sessionId, reason: absence.reason };
+  }
+  return {
+    kind: "independent",
+    topology,
+    sessionId,
+    instanceId: presence.instanceId,
+    socket: presence.socket,
+    workspaceId: presence.workspaceId,
+    group,
+    workspaceScope: scopedPeerWorkspace("local:" + presence.socket, presence.workspaceId),
+  };
+}
+
+export type ActiveManagerPresence = Readonly<
+  | {
+      kind: "active";
+      sessionId: string;
+      instanceId: string;
+      socket: string;
+      workspaceId: string;
+      repoKey: string;
+      workspaceScope: string;
+      descriptor: ManagerDescriptor;
+    }
+  | { kind: "ineligible"; sessionId: string; reason: "not_manager" | "managed" | "linked_worktree" }
+  | { kind: "unknown"; sessionId: string; reason: string }
+>;
+
+/**
+ * Owner facts for one exact Manager generation: live generation-bound
+ * presence and coordination state at the primary Git workspace, plus the
+ * strict live Manager descriptor bound to that exact session, repository,
+ * placement and runtime. This is the single active-Manager authority check
+ * for local callers, the peer bridge accept/finalize paths, and the probe;
+ * presence without a bound descriptor is unknown, never active. Local
+ * callers that are the Manager itself may additionally compare the returned
+ * descriptor with their held lease.
+ */
+export function resolveActiveManagerPresence(
+  presence: CoordinatorPresence,
+  options?: {
+    topology?: Extract<LeadTopologyEvidence, { kind: "git" }>;
+    runtime?: SupervisionRuntime;
+  },
+): ActiveManagerPresence {
+  const sessionId = presence.piSessionId;
+  if (presence.role !== "manager") return { kind: "ineligible", sessionId, reason: "not_manager" };
+  if (presence.sessionKind !== "ordinary")
+    return { kind: "ineligible", sessionId, reason: "managed" };
+  let current = false;
+  try {
+    current = hasCurrentCoordinatorPresence(presence);
+  } catch {
+    current = false;
+  }
+  if (!current) return { kind: "unknown", sessionId, reason: "stale_generation_or_state" };
+  if (options?.topology && topologyConflict(presence, options.topology))
+    return { kind: "unknown", sessionId, reason: "topology_conflict" };
+  let group: PeerGroup | null;
+  if (options?.topology) {
+    if (
+      !validNativeIdentity(options.topology.repoKey) ||
+      !validNativeIdentity(options.topology.primaryWorkspaceId)
+    )
+      return { kind: "unknown", sessionId, reason: "topology_unproven" };
+    group = {
+      repoKey: options.topology.repoKey,
+      primaryWorkspaceId: options.topology.primaryWorkspaceId,
+    };
+  } else if (presence.group === undefined || presence.group === null) {
+    return { kind: "unknown", sessionId, reason: "topology_unproven" };
+  } else {
+    group = presence.group;
+  }
+  if (presence.workspaceId !== group.primaryWorkspaceId)
+    return { kind: "ineligible", sessionId, reason: "linked_worktree" };
+  if (!validCanonicalRepoKey(group.repoKey))
+    return { kind: "unknown", sessionId, reason: "repository_unproven" };
+  let runtime = options?.runtime;
+  if (!runtime) {
+    try {
+      runtime = supervisionRuntime(presence.socket);
+    } catch {
+      return { kind: "unknown", sessionId, reason: "runtime_unproven" };
+    }
+  }
+  const bound = boundLiveManagerDescriptor(presence, group, runtime);
+  if (bound.kind !== "bound") return { kind: "unknown", sessionId, reason: bound.reason };
+  return {
+    kind: "active",
+    sessionId,
+    instanceId: presence.instanceId,
+    socket: presence.socket,
+    workspaceId: presence.workspaceId,
+    repoKey: group.repoKey,
+    workspaceScope: scopedPeerWorkspace("local:" + presence.socket, presence.workspaceId),
+    descriptor: bound.descriptor,
+  };
+}
+
+export function leadPeerContextFromIndependence(
+  independence: LeadIndependence,
+): Extract<PeerContext, { role: "lead" }> | undefined {
+  if (independence.kind !== "independent") return undefined;
+  return {
+    role: "lead",
+    socket: independence.socket,
+    group: independence.group,
+    managed: false,
+    independentLead: true,
+    sessionId: independence.sessionId,
+    instanceId: independence.instanceId,
+    workspaceScope: independence.workspaceScope,
+  };
+}
+
+export function managerPeerContextFromPresence(
+  evidence: ActiveManagerPresence,
+): Extract<PeerContext, { role: "manager" }> | undefined {
+  if (evidence.kind !== "active") return undefined;
+  return {
+    role: "manager",
+    activeManager: true,
+    sessionId: evidence.sessionId,
+    instanceId: evidence.instanceId,
+    workspaceScope: evidence.workspaceScope,
+  };
+}
 export function claimManagerLease(
   identity: ManagerIdentity,
   runtime = supervisionRuntime(),

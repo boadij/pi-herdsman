@@ -58,6 +58,8 @@ import type {
   SupervisedLead,
   SupervisedManager,
   GlobalProjectAssignment,
+  LeadIndependence,
+  ActiveManagerPresence,
 } from "./supervision.ts";
 import {
   listPendingRetirements,
@@ -78,6 +80,12 @@ import {
   coordinatorPlacementKey,
   uniqueCoordinatorPlacements,
   samePeerLeadAuthority,
+  peerMessageOriginRole,
+  peerMessageRecipientRole,
+  resolveLeadIndependence,
+  resolveActiveManagerPresence,
+  leadPeerContextFromIndependence,
+  managerPeerContextFromPresence,
   canMessagePeer,
   isRemoteOrdinaryLead,
   coordinationMessageDelivered,
@@ -99,6 +107,10 @@ import {
   ManagerLeasePublicationError,
 } from "./supervision.ts";
 
+import {
+  effectivePeerCorrespondenceRoles,
+  listPeerCorrespondences,
+} from "./peer-correspondence.ts";
 import {
   COORDINATOR_LAUNCH_FLAG,
   CoordinatorStartupError,
@@ -3709,7 +3721,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
                 statusWorktreeScopeRequest.workspaceId !== workspaceId
               )
                 return;
-              statusWorktreeScope = { sessionId, workspaceId, scope };
+              statusWorktreeScope = { sessionId, workspaceId, scope: scope ?? undefined };
               statusWorktreeScopeRequest = undefined;
               statusRuntime.requestRefresh();
             },
@@ -4376,9 +4388,10 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (matches.length || identity?.kind === "managed") {
       let scope: Pick<WorktreeGroupScope, "repoKey"> | undefined;
       try {
-        scope = ordinaryTerminal?.assignedLead
-          ? await assignedCheckoutScope(ctx)
-          : await roleTransitions.currentWorktreeScope(ctx);
+        scope =
+          (ordinaryTerminal?.assignedLead
+            ? await assignedCheckoutScope(ctx)
+            : await roleTransitions.currentWorktreeScope(ctx)) ?? undefined;
         if (cancelled()) return;
       } catch (error) {
         if (cancelled()) return;
@@ -9969,10 +9982,10 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         },
         senderTarget: (record: ChiefMessageRecord) => {
           if (record.kind === "peer_message") {
-            const role = record.peerSource?.role;
-            if ((role !== "lead" && role !== "manager") || role !== activeRole())
+            const originRole = peerMessageOriginRole(record);
+            if (!originRole || peerMessageRecipientRole(record) !== activeRole())
               throw new Error("Peer sender role is unavailable for delivery");
-            return rememberCoordinatorTarget(pi, ctx, role, record.fromSessionId);
+            return rememberCoordinatorTarget(pi, ctx, originRole, record.fromSessionId);
           }
           if (record.kind === "manager_message" && activeRole() === "chief")
             return rememberCoordinatorTarget(pi, ctx, "manager", record.fromSessionId);
@@ -10152,7 +10165,20 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                   assignmentSnapshot,
                   localSource?.role === "lead" && (localSource.managed || recipientManaged),
                 );
-                if (
+                const originRole = peerMessageOriginRole(record);
+                const expectedRecipientRole = peerMessageRecipientRole(record);
+                const mixedPeer =
+                  !!originRole && !!expectedRecipientRole && originRole !== expectedRecipientRole;
+                if (!originRole || !expectedRecipientRole || expectedRecipientRole !== activeRole())
+                  throw new Error("Peer eligibility changed before delivery");
+                if (mixedPeer) {
+                  // The coordinator authorization re-resolves both endpoints'
+                  // applicable facts (enriched sender when live, retained
+                  // authorized source when the accepted sender is offline,
+                  // and current recipient eligibility) before delivery.
+                  if (!recipientContext || !(await authorizePeerRecord(record, ctx)))
+                    throw new Error("Peer eligibility changed before delivery");
+                } else if (
                   !recipientContext ||
                   (remoteOrdinarySource
                     ? recipientContext.role !== "lead" ||
@@ -10176,14 +10202,96 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                     content: payload.content + describePeerResultConflicts(peerBindings.conflicts),
                   };
                 let submitted: void | Promise<void> = undefined;
+                // Synchronous submit-time re-resolution under the assignment
+                // authority lock: recipient eligibility is proven again from
+                // the re-read presence and fresh snapshot, never from the
+                // pre-lock enriched flag alone. A live sender must still
+                // match the retained generation and resolve independently /
+                // actively; an offline accepted sender falls back to the
+                // retained authorized source plus assignment snapshot.
+                const mixedSubmitCurrent = (
+                  current: CoordinatorPresence,
+                  snapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
+                ): boolean => {
+                  if (!snapshot || !recipientContext) return false;
+                  const recipientResolved =
+                    recipientContext.role === "lead"
+                      ? resolveLeadIndependence(current, snapshot)
+                      : resolveActiveManagerPresence(current);
+                  const recipientFresh =
+                    recipientContext.role === "lead"
+                      ? leadPeerContextFromIndependence(recipientResolved as LeadIndependence)
+                      : managerPeerContextFromPresence(recipientResolved as ActiveManagerPresence);
+                  if (!recipientFresh) return false;
+                  if (remoteOrdinarySource) {
+                    if (originRole !== "lead" || recipientContext.role !== "manager") return false;
+                    return listPeerCorrespondences().some((item) => {
+                      const roles = effectivePeerCorrespondenceRoles(item);
+                      return (
+                        !!roles &&
+                        roles.originRole === "lead" &&
+                        roles.recipientRole === "manager" &&
+                        !item.finalized &&
+                        item.originSession === record.fromSessionId &&
+                        item.recipientSession === record.toSessionId
+                      );
+                    });
+                  }
+                  let senderCurrent: CoordinatorPresence | undefined;
+                  try {
+                    senderCurrent = readPeerLeadRecord(peerRuntime(), record.fromSessionId);
+                  } catch {
+                    senderCurrent = undefined;
+                  }
+                  if (senderCurrent) {
+                    if (
+                      (senderCurrent.role ?? "lead") !== originRole ||
+                      senderCurrent.claim.id !== record.leaseId
+                    )
+                      return false;
+                    const senderResolved =
+                      originRole === "lead"
+                        ? resolveLeadIndependence(senderCurrent, snapshot)
+                        : resolveActiveManagerPresence(senderCurrent);
+                    const senderFresh =
+                      originRole === "lead"
+                        ? leadPeerContextFromIndependence(senderResolved as LeadIndependence)
+                        : managerPeerContextFromPresence(senderResolved as ActiveManagerPresence);
+                    return !!senderFresh && canMessagePeer(senderFresh, recipientFresh);
+                  }
+                  if (originRole === "lead") {
+                    if (
+                      !localSource ||
+                      localSource.role !== "lead" ||
+                      "remoteOrdinary" in localSource ||
+                      localSource.managed ||
+                      (snapshot.get(record.fromSessionId)?.length ?? 0) > 0 ||
+                      (localSource.socket === current.socket &&
+                        !!localSource.group &&
+                        localSource.group.primaryWorkspaceId === current.workspaceId)
+                    )
+                      return false;
+                  }
+                  return true;
+                };
                 const submit = (
                   snapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
                 ) => {
                   const current = readPeerLeadRecord(peerRuntime(), recipient.piSessionId);
                   const matches = snapshot?.get(recipient.piSessionId) ?? [];
                   const assignment = matches[0];
-                  const contextCurrent =
-                    recipientContext.role === "manager"
+                  const contextCurrent = mixedPeer
+                    ? !!snapshot &&
+                      matches.length <= 1 &&
+                      (recipientContext.role === "manager"
+                        ? matches.length === 0
+                        : !!matches.length === recipientContext.managed &&
+                          (!assignment ||
+                            (!!recipientContext.group &&
+                              assignment.assignment.repoKey === recipientContext.group.repoKey &&
+                              assignment.socketHash ===
+                                createHash("sha256").update(recipient.socket).digest("hex"))))
+                    : recipientContext.role === "manager"
                       ? !snapshot
                       : !!snapshot &&
                         matches.length <= 1 &&
@@ -10199,11 +10307,13 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                     current.group?.repoKey !== recipient.group?.repoKey ||
                     current.group?.primaryWorkspaceId !== recipient.group?.primaryWorkspaceId ||
                     !contextCurrent ||
-                    (remoteOrdinarySource
-                      ? recipientContext.role !== "lead" ||
-                        !snapshot ||
-                        !isRemoteOrdinaryLead(current, snapshot)
-                      : !localSource || !canMessagePeer(localSource, recipientContext))
+                    (mixedPeer
+                      ? !mixedSubmitCurrent(current, snapshot)
+                      : remoteOrdinarySource
+                        ? recipientContext.role !== "lead" ||
+                          !snapshot ||
+                          !isRemoteOrdinaryLead(current, snapshot)
+                        : !localSource || !canMessagePeer(localSource, recipientContext))
                   )
                     throw new Error("Peer eligibility changed before delivery");
                   if (!readPeerPolicy().local)
@@ -10895,14 +11005,23 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       if (projectWorkLocks.get(key) === current) projectWorkLocks.delete(key);
     }
   };
-  const currentWorktreeScope = async (ctx: ExtensionContext) => {
+  /**
+   * Current worktree scope for this workspace, with the absence cases kept
+   * distinct: a scope object for a Git worktree, null only for an explicit
+   * not_git_worktree observation, and undefined when the workspace or scope
+   * evidence is missing. Presence publication reserves group:null for the
+   * explicit non-Git case; every other caller treats null like undefined.
+   */
+  const currentWorktreeScope = async (
+    ctx: ExtensionContext,
+  ): Promise<WorktreeGroupScope | null | undefined> => {
     const workspaceId = host.workspaceId();
     if (!workspaceId) return undefined;
     try {
       return await host.worktreeGroupScope(ctx, workspaceId, ctx.signal);
     } catch (error) {
       if (error instanceof OperationError && error.detail.details?.herdrCode === "not_git_worktree")
-        return undefined;
+        return null;
       throw error;
     }
   };
@@ -11099,7 +11218,9 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         ? ownStatus.descriptor
         : undefined
       : managerForScope(
-          scope === null || scope === undefined ? await currentWorktreeScope(ctx) : scope,
+          scope === null || scope === undefined
+            ? ((await currentWorktreeScope(ctx)) ?? undefined)
+            : scope,
         );
     if (!descriptor) return undefined;
     verifyManagerCoordinationAuthority(
@@ -11548,7 +11669,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   ): Promise<void> => {
     let scope: WorktreeGroupScope | undefined;
     try {
-      scope = await currentWorktreeScope(ctx);
+      scope = (await currentWorktreeScope(ctx)) ?? undefined;
     } catch (error) {
       if (
         error instanceof OperationError &&

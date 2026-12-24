@@ -4073,6 +4073,8 @@ test("root Lead explicitly enters Manager; a competing root session stays Lead",
     const leadPeer = {
       version: 2 as const,
       role: "lead" as const,
+      // Linked-worktree Leads are ineligible mixed peers even for Managers.
+      group: { repoKey: "peer-test-repo", primaryWorkspaceId: "primary-ws" },
       instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
       piSessionId: leadPeerSession,

@@ -3496,7 +3496,6 @@ function expandedResultLines(
   details: Record<string, unknown>,
   args: Record<string, unknown>,
   theme: any,
-  activeRole?: string,
 ): string[] {
   const display =
     value(details.display_name) ||
@@ -3647,12 +3646,10 @@ function expandedResultLines(
           : []),
       );
       const replyOnly = Array.isArray(details.reply_only) ? details.reply_only : [];
-      const role = self || activeRole;
-      const roleLabel = role === "lead" ? "Leads" : role === "manager" ? "Managers" : "peers";
       if (replyOnly.length)
         lines.push(
           "",
-          `reply-only ${roleLabel} ${replyOnly.length}`,
+          `reply-only peers ${replyOnly.length}`,
           "  Existing return correspondences.",
           "  Replies can be queued; current availability unverified.",
           "",
@@ -3802,7 +3799,7 @@ export function renderCoordinationResult(
     (details.checkout_state !== undefined || details.checkout_removed !== undefined)
   )
     return new WidthSafeText(
-      expandedResultLines(tool, action, details, args, theme, context?.activeRole).join("\n"),
+      expandedResultLines(tool, action, details, args, theme).join("\n"),
       0,
       0,
     );
@@ -3828,8 +3825,7 @@ export function renderCoordinationResult(
           "error",
           "✗",
           raw.length > 4000 ? `${raw.slice(0, 3999)}…` : raw || "Operation failed",
-        ) +
-          `\n${expandedResultLines(tool, action, details, args, theme, context?.activeRole).slice(1).join("\n")}`,
+        ) + `\n${expandedResultLines(tool, action, details, args, theme).slice(1).join("\n")}`,
         0,
         0,
       );
@@ -3883,7 +3879,7 @@ export function renderCoordinationResult(
   }
   if (expanded)
     return new WidthSafeText(
-      expandedResultLines(tool, action, details, args, theme, context?.activeRole).join("\n"),
+      expandedResultLines(tool, action, details, args, theme).join("\n"),
       0,
       0,
     );

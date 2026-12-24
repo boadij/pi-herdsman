@@ -1246,6 +1246,44 @@ export function decide(model, context) {
       )
     )
       return fauxAssistantMessage("PEER_E2E_A_LEAD_REPLY_RECEIVED");
+    const mixedLeadRequest = [...messages]
+      .reverse()
+      .find(
+        (message) =>
+          (message.role === "user" || message.type === "custom_message") &&
+          text(message).includes("PEER_E2E_MIXED_LEAD_REQUEST"),
+      );
+    if (mixedLeadRequest) {
+      const origin = text(mixedLeadRequest).match(
+        /Peer message from (lead:[0-9a-hjkmnp-tv-z]{10}):/u,
+      )?.[1];
+      if (!origin) throw new Error("Mixed Lead request omitted its origin target");
+      const turn = currentTurn(messages);
+      let replyCall;
+      for (const message of turn) {
+        if (message.role !== "assistant") continue;
+        replyCall ??= message.content?.find(
+          (part) =>
+            part.type === "toolCall" &&
+            part.name === "message_peer" &&
+            part.arguments?.message === "PEER_E2E_MIXED_LEAD_REPLY",
+        );
+      }
+      if (!replyCall)
+        return call("message_peer", {
+          target: origin,
+          message: "PEER_E2E_MIXED_LEAD_REPLY",
+        });
+      const replyResult = messages.find(
+        (message) =>
+          message.role === "toolResult" &&
+          message.toolName === "message_peer" &&
+          message.toolCallId === replyCall.id,
+      );
+      if (!replyResult) return waitForResult("Waiting for the mixed Lead reply queue.");
+      if (replyResult.isError) throw new Error("Mixed Lead reply failed");
+      return fauxAssistantMessage("PEER_E2E_A_MIXED_REPLIED");
+    }
     if (
       messages.some(
         (message) =>
@@ -1372,6 +1410,76 @@ export function decide(model, context) {
     throw new Error("Unexpected federated-peer A transcript");
   }
   if (model === "federated-peer-b") {
+    if (
+      !prompt.includes("PEER_E2E_B_MIXED") &&
+      messages.some(
+        (message) =>
+          (message.role === "user" || message.type === "custom_message") &&
+          text(message).includes("PEER_E2E_MIXED_LEAD_REPLY"),
+      )
+    )
+      return fauxAssistantMessage("PEER_E2E_B_MIXED_REPLY_RECEIVED");
+    if (prompt.includes("PEER_E2E_B_MIXED_REVOKE_SEND")) {
+      const expectedTarget = prompt.match(
+        /\bexpectedTarget=((?:lead|manager):[0-9a-hjkmnp-tv-z]{10})\b/u,
+      )?.[1];
+      if (!expectedTarget) throw new Error("mixed revoke send omitted its expected target");
+      const turn = currentTurn(messages);
+      const listed = correlatedCall(turn, "list_peers");
+      if (!listed) return call("list_peers", {});
+      const peers = JSON.parse(text(listed.result));
+      if (!peers.peers?.some((candidate) => candidate.target === expectedTarget))
+        throw new Error("mixed revoke list omitted the expected Manager");
+      const gate = correlatedCall(turn, "bash");
+      if (!gate)
+        return call("bash", {
+          command:
+            'gate="$PI_CODING_AGENT_DIR/pi-herdsman/runtime/peer-mixed-revoke"; mkdir -p "$gate" && touch "$gate/ready" && while [ ! -f "$gate/release" ]; do sleep 0.1; done',
+          timeout: 180,
+        });
+      let sendCall;
+      for (const message of turn) {
+        if (message.role !== "assistant") continue;
+        sendCall ??= message.content?.find(
+          (part) =>
+            part.type === "toolCall" &&
+            part.name === "message_peer" &&
+            part.arguments?.message === "PEER_E2E_MIXED_REVOKE_REQUEST",
+        );
+      }
+      if (!sendCall)
+        return call("message_peer", {
+          target: expectedTarget,
+          message: "PEER_E2E_MIXED_REVOKE_REQUEST",
+        });
+      const sendResult = messages.find(
+        (message) =>
+          message.role === "toolResult" &&
+          message.toolName === "message_peer" &&
+          message.toolCallId === sendCall.id,
+      );
+      if (!sendResult) return waitForResult("Waiting for the revoked mixed send outcome.");
+      if (!sendResult.isError) throw new Error("mixed revoke send unexpectedly succeeded");
+      return fauxAssistantMessage("PEER_E2E_B_MIXED_REVOKE_REJECTED");
+    }
+    if (prompt.includes("PEER_E2E_B_MIXED_SEND")) {
+      const expectedTarget = prompt.match(
+        /\bexpectedTarget=((?:lead|manager):[0-9a-hjkmnp-tv-z]{10})\b/u,
+      )?.[1];
+      if (!expectedTarget) throw new Error("mixed Lead send omitted its expected target");
+      const turn = currentTurn(messages);
+      const listed = correlatedCall(turn, "list_peers");
+      if (!listed) return call("list_peers", {});
+      const peers = JSON.parse(text(listed.result));
+      const peer = peers.peers?.find((candidate) => candidate.target === expectedTarget);
+      if (!peer) throw new Error("mixed Lead send found no remote Manager");
+      if (!correlatedCall(turn, "message_peer"))
+        return call("message_peer", {
+          target: peer.target,
+          message: "PEER_E2E_MIXED_LEAD_REQUEST",
+        });
+      return fauxAssistantMessage("PEER_E2E_B_MIXED_SENT");
+    }
     const inboundMessage = messages.find(
       (message) =>
         (message.role === "user" || message.type === "custom_message") &&

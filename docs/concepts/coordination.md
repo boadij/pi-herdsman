@@ -140,12 +140,12 @@ of physical absence. See [Assignment retirement](../reference/staff.md#assignmen
 
 ## Direct edges only
 
-| Direction | Interface                                                    | Boundary                                                                            |
-| --------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| Down      | Staff tools                                                  | Supervisor to verified direct report; project actions require assignment authority. |
-| Up        | `message_manager`, `message_chief`                           | Coordinator to verified direct supervisor.                                          |
-| Sideways  | `message_peer`                                               | Eligible Lead peers or Manager peers.                                               |
-| Ownership | Agent controls, `notify_owner`, `await_owner`, `reply_agent` | Owner and directly owned Agent.                                                     |
+| Direction | Interface                                                    | Boundary                                                                             |
+| --------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Down      | Staff tools                                                  | Supervisor to verified direct report; project actions require assignment authority.  |
+| Up        | `message_manager`, `message_chief`                           | Coordinator to verified direct supervisor.                                           |
+| Sideways  | `message_peer`                                               | Eligible Lead and Manager peers, including a verified independent Lead–Manager pair. |
+| Ownership | Agent controls, `notify_owner`, `await_owner`, `reply_agent` | Owner and directly owned Agent.                                                      |
 
 Messages do not grant access or implicitly forward questions through the
 hierarchy. A question or shared file does not suspend unrelated work. Assigned
@@ -154,8 +154,13 @@ Leads report settled work without closing the project assignment.
 Peer eligibility is separate from supervision. Ordinary Leads can peer
 globally; if either Lead is assigned, both need verified current eligibility
 in the same worktree group and socket. A Managed Lead without a verified
-assignment is not an ordinary peer. Manager peers are global. See
-[Peer communication](../reference/peer.md) for federation and exact scope.
+assignment is not an ordinary peer. Manager peers are global. An ordinary,
+unassigned Lead verified as independent — in a standalone non-Git workspace
+or primary checkout without project Manager supervision, excluding linked
+worktrees — can also peer reciprocally with an unrelated active Manager in
+a different workspace, locally or across saved machines; Chief supervision
+alone does not disqualify the Lead, and a peer message grants no authority.
+See [Peer communication](../reference/peer.md) for federation and exact scope.
 
 Local message Git metadata is historical observation, not evidence of
 authorization or a description of unstaged work. Independent deliveries may

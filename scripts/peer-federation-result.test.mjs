@@ -688,3 +688,183 @@ test("list_peers accepts the exact public peer target in its correlated result",
     /exact list_peers result omitted/u,
   );
 });
+
+test("federated Manager A replies to an independent Lead-origin mixed request", () => {
+  const inbound = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "Peer message from lead:abcdefghjk: PEER_E2E_MIXED_LEAD_REQUEST",
+      },
+    ],
+  };
+  const initial = decide("federated-peer-a", { messages: [inbound] });
+  const replyCall = initial.content?.find((part) => part.type === "toolCall");
+  assert.equal(replyCall?.name, "message_peer");
+  assert.deepEqual(replyCall?.arguments, {
+    target: "lead:abcdefghjk",
+    message: "PEER_E2E_MIXED_LEAD_REPLY",
+  });
+  const completed = decide("federated-peer-a", {
+    messages: [
+      inbound,
+      { role: "assistant", content: [replyCall] },
+      {
+        role: "toolResult",
+        toolName: "message_peer",
+        toolCallId: replyCall.id,
+        content: "queued",
+        isError: false,
+      },
+    ],
+  });
+  assert.ok(
+    completed.content?.some(
+      (part) => part.type === "text" && part.text?.includes("PEER_E2E_A_MIXED_REPLIED"),
+    ),
+  );
+});
+
+test("federated ordinary Lead B initiates to a Manager and completes on its reply", () => {
+  const prompt = {
+    role: "user",
+    content: "PEER_E2E_B_MIXED_SEND expectedTarget=manager:abcdefghjk",
+  };
+  const listed = decide("federated-peer-b", { messages: [prompt] });
+  const listCall = listed.content?.find((part) => part.type === "toolCall");
+  assert.equal(listCall?.name, "list_peers");
+  const withList = [
+    prompt,
+    { role: "assistant", content: [listCall] },
+    {
+      role: "toolResult",
+      toolName: "list_peers",
+      toolCallId: listCall.id,
+      content: JSON.stringify({
+        peers: [{ machine: "peer-a", target: "manager:abcdefghjk" }],
+      }),
+      isError: false,
+    },
+  ];
+  const sending = decide("federated-peer-b", { messages: withList });
+  const sendCall = sending.content?.find((part) => part.type === "toolCall");
+  assert.equal(sendCall?.name, "message_peer");
+  assert.deepEqual(sendCall?.arguments, {
+    target: "manager:abcdefghjk",
+    message: "PEER_E2E_MIXED_LEAD_REQUEST",
+  });
+  const sent = decide("federated-peer-b", {
+    messages: [
+      ...withList,
+      { role: "assistant", content: [sendCall] },
+      {
+        role: "toolResult",
+        toolName: "message_peer",
+        toolCallId: sendCall.id,
+        content: "queued",
+        isError: false,
+      },
+    ],
+  });
+  assert.ok(
+    sent.content?.some(
+      (part) => part.type === "text" && part.text?.includes("PEER_E2E_B_MIXED_SENT"),
+    ),
+  );
+  const replied = decide("federated-peer-b", {
+    messages: [
+      ...withList,
+      { role: "assistant", content: [sendCall] },
+      {
+        role: "toolResult",
+        toolName: "message_peer",
+        toolCallId: sendCall.id,
+        content: "queued",
+        isError: false,
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Peer message from manager:abcdefghjk: PEER_E2E_MIXED_LEAD_REPLY",
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(
+    replied.content?.some(
+      (part) => part.type === "text" && part.text?.includes("PEER_E2E_B_MIXED_REPLY_RECEIVED"),
+    ),
+  );
+});
+
+test("federated Lead B gates after listing on revocation and requires the send to fail", () => {
+  const prompt = {
+    role: "user",
+    content: "PEER_E2E_B_MIXED_REVOKE_SEND expectedTarget=manager:abcdefghjk",
+  };
+  const listed = decide("federated-peer-b", { messages: [prompt] });
+  const listCall = listed.content?.find((part) => part.type === "toolCall");
+  assert.equal(listCall?.name, "list_peers");
+  const withList = [
+    prompt,
+    { role: "assistant", content: [listCall] },
+    {
+      role: "toolResult",
+      toolName: "list_peers",
+      toolCallId: listCall.id,
+      content: JSON.stringify({
+        peers: [{ machine: "peer-a", target: "manager:abcdefghjk" }],
+      }),
+      isError: false,
+    },
+  ];
+  const gating = decide("federated-peer-b", { messages: withList });
+  const gateCall = gating.content?.find((part) => part.type === "toolCall");
+  assert.equal(gateCall?.name, "bash");
+  assert.match(gateCall.arguments.command, /peer-mixed-revoke/u);
+  assert.match(gateCall.arguments.command, /ready/u);
+  assert.match(gateCall.arguments.command, /release/u);
+  const withGate = [
+    ...withList,
+    { role: "assistant", content: [gateCall] },
+    {
+      role: "toolResult",
+      toolName: "bash",
+      toolCallId: gateCall.id,
+      content: "released",
+      isError: false,
+    },
+  ];
+  const sending = decide("federated-peer-b", { messages: withGate });
+  const sendCall = sending.content?.find((part) => part.type === "toolCall");
+  assert.equal(sendCall?.name, "message_peer");
+  assert.deepEqual(sendCall?.arguments, {
+    target: "manager:abcdefghjk",
+    message: "PEER_E2E_MIXED_REVOKE_REQUEST",
+  });
+  const withSend = (isError, content) => [
+    ...withGate,
+    { role: "assistant", content: [sendCall] },
+    {
+      role: "toolResult",
+      toolName: "message_peer",
+      toolCallId: sendCall.id,
+      content,
+      isError,
+    },
+  ];
+  const rejected = decide("federated-peer-b", { messages: withSend(true, "federation disabled") });
+  assert.ok(
+    rejected.content?.some(
+      (part) => part.type === "text" && part.text?.includes("PEER_E2E_B_MIXED_REVOKE_REJECTED"),
+    ),
+  );
+  assert.throws(
+    () => decide("federated-peer-b", { messages: withSend(false, "queued") }),
+    /unexpectedly succeeded/u,
+  );
+});

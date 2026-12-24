@@ -173,7 +173,7 @@ const self = "11111111-1111-4111-8111-111111111111";
 const assignment = {
   version: 2 as const,
   id: self,
-  repoKey: "route-test-repo",
+  repoKey: join(tmpdir(), "route-test-repo"),
   branch: "assigned-work",
   text: "assigned work",
 };
@@ -262,7 +262,7 @@ function fixture(
   const sender = {
     version: 2 as const,
     build: support.HERDSMAN_BUILD,
-    instanceId: claim.id,
+    instanceId: "22222222-2222-4222-8222-222222222222",
     sessionKind: "ordinary" as "ordinary" | "managed",
     role,
     name: "Local Research Manager",
@@ -313,6 +313,7 @@ function fixture(
     },
     hasCurrentCoordinatorPresence: () => true,
     samePeerLeadGeneration: supervision.samePeerLeadGeneration,
+    sameManagerDescriptor: supervision.sameManagerDescriptor,
     currentManager: async () => manager,
     workspaceId: () => "route-test-workspace",
     currentWorktreeScope: async () => ({
@@ -351,6 +352,7 @@ function fixture(
     runtime,
     sender,
     leadRuntime,
+    manager,
     async close() {
       delete process.env.PI_CODING_AGENT_DIR;
       rmSync(root, { recursive: true, force: true });
@@ -1854,4 +1856,155 @@ test("fresh send-time probe rejects incompatible or missing build metadata", asy
     probeImpl = async () => snapshot([{ ...remote("peer"), build }]);
     await assert.rejects(send(f.runtime, f.context, "peer"), /incompatible|build/i);
   }
+});
+
+const writeSelfCoordinationState = (f: ReturnType<typeof fixture>, role: "lead" | "manager") => {
+  supervision.writeLeadCoordinationState(supervision.supervisionRuntime(f.sender.socket), {
+    version: 1,
+    build: support.HERDSMAN_BUILD,
+    role,
+    piSessionId: self,
+    instanceId: f.sender.instanceId,
+    updatedAt: 1,
+  });
+};
+
+const activateSelfManager = (f: ReturnType<typeof fixture>) => {
+  writeSelfCoordinationState(f, "manager");
+  const lease = supervision.claimManagerLease(
+    {
+      build: support.HERDSMAN_BUILD,
+      piSessionId: self,
+      paneId: f.sender.paneId,
+      tabId: f.sender.tabId,
+      workspaceId: f.sender.workspaceId,
+      repoKey: assignment.repoKey,
+      canonicalRepoKey: assignment.repoKey,
+    },
+    supervision.supervisionRuntime(f.sender.socket),
+  );
+  Object.assign(f.manager, lease.descriptor);
+  return lease;
+};
+
+test("mixed federated discovery and send from Manager to verified independent Lead", async (t) => {
+  const f = fixture("manager");
+  t.after(f.close);
+  const lease = activateSelfManager(f);
+  t.after(() => {
+    try {
+      lease.release();
+    } catch {}
+  });
+  machines.push(machine("one"));
+  const snap = {
+    ...snapshot([
+      {
+        role: "lead",
+        piSessionId: "remote-lead",
+        claim: { id: "remote-lead-generation" },
+        build: support.HERDSMAN_BUILD,
+        sessionKind: "ordinary" as const,
+        workspaceId: "remote-ws",
+        independentLead: true,
+      },
+    ]),
+    ordinaryLeadsComplete: true,
+  };
+  nextSnapshots = [snap, snap];
+  const listed = await list(f.runtime, f.context);
+  assert.equal(listed.details.peers.length, 1);
+  assert.match(listed.details.peers[0]!.target, /^lead:/u);
+  const result: any = await f.runtime.peerMessage(
+    "send",
+    { action: "message", target: listed.details.peers[0]!.target, message: "hello lead" },
+    undefined,
+    undefined,
+    f.context,
+  );
+  assert.equal(result.details.accepted, true);
+  const envelope = JSON.parse(acceptedEnvelopes[0]!);
+  assert.equal(envelope.record.peerSource.role, "manager");
+  assert.equal(envelope.record.recipientRole, "lead");
+  assert.equal(envelope.correspondence.originRole, "manager");
+  assert.equal(envelope.correspondence.recipientRole, "lead");
+});
+
+test("mixed federated discovery and send from independent Lead to active Manager", async (t) => {
+  const f = fixture("lead");
+  t.after(f.close);
+  writeSelfCoordinationState(f, "lead");
+  machines.push(machine("one"));
+  const snap = snapshot([
+    {
+      role: "manager",
+      piSessionId: "remote-manager",
+      claim: { id: "remote-manager-generation" },
+      build: support.HERDSMAN_BUILD,
+      workspaceId: "remote-ws",
+      activeManager: true,
+    },
+  ]);
+  nextSnapshots = [snap, snap];
+  const listed = await list(f.runtime, f.context);
+  assert.equal(listed.details.peers.length, 1);
+  assert.match(listed.details.peers[0]!.target, /^manager:/u);
+  const result: any = await f.runtime.peerMessage(
+    "send",
+    { action: "message", target: listed.details.peers[0]!.target, message: "hello manager" },
+    undefined,
+    undefined,
+    f.context,
+  );
+  assert.equal(result.details.accepted, true);
+  const envelope = JSON.parse(acceptedEnvelopes[0]!);
+  assert.deepEqual(envelope.record.peerSource, { role: "lead", remoteOrdinary: true });
+  assert.equal(envelope.record.recipientRole, "manager");
+  assert.equal(envelope.correspondence.originRole, "lead");
+  assert.equal(envelope.correspondence.recipientRole, "manager");
+});
+
+test("mixed federated peers without verified endpoint flags are not discovered", async (t) => {
+  const f = fixture("manager");
+  t.after(f.close);
+  const lease = activateSelfManager(f);
+  t.after(() => {
+    try {
+      lease.release();
+    } catch {}
+  });
+  machines.push(machine("one"));
+  nextSnapshots = [
+    {
+      ...snapshot([
+        {
+          role: "lead",
+          piSessionId: "remote-lead",
+          claim: { id: "remote-lead-generation" },
+          build: support.HERDSMAN_BUILD,
+          sessionKind: "ordinary" as const,
+          workspaceId: "remote-ws",
+        },
+      ]),
+      ordinaryLeadsComplete: true,
+    },
+  ];
+  assert.deepEqual((await list(f.runtime, f.context)).details.peers, []);
+
+  const f2 = fixture("lead");
+  t.after(f2.close);
+  writeSelfCoordinationState(f2, "lead");
+  machines.push(machine("one"));
+  nextSnapshots = [
+    snapshot([
+      {
+        role: "manager",
+        piSessionId: "remote-manager",
+        claim: { id: "remote-manager-generation" },
+        build: support.HERDSMAN_BUILD,
+        workspaceId: "remote-ws",
+      },
+    ]),
+  ];
+  assert.deepEqual((await list(f2.runtime, f2.context)).details.peers, []);
 });
