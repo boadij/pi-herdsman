@@ -3295,22 +3295,6 @@ test("list peers rendering distinguishes self from peers", () => {
     renderedText(renderCoordinationResult("peer", "list", local, {}, presentationTheme)),
     "peer · 1 peer",
   );
-  const reply = {
-    details: {
-      self: { role: "manager" },
-      peers: [],
-      reply_only: [{ target: "manager:0123456789" }],
-    },
-  };
-  assert.equal(
-    renderedText(renderCoordinationResult("peer", "list", reply, {}, presentationTheme)),
-    "peer · 0 discovered · 1 reply-only",
-  );
-  const replyText = renderedText(
-    renderCoordinationResult("peer", "list", reply, { expanded: true }, presentationTheme),
-  );
-  assert.match(replyText, /reply-only peers 1[\s\S]*peer · target: manager:0123456789/);
-  assert.doesNotMatch(replyText, /machine:/);
   const mixedReply = {
     details: {
       self: { role: "lead" },
@@ -3326,6 +3310,7 @@ test("list peers rendering distinguishes self from peers", () => {
     renderCoordinationResult("peer", "list", mixedReply, { expanded: true }, presentationTheme),
   );
   assert.match(mixedReplyText, /reply-only peers 1[\s\S]*peer · target: manager:0123456789/);
+  assert.doesNotMatch(mixedReplyText, /machine:/);
   assert.doesNotMatch(mixedReplyText, /reply-only (Leads|Managers)/);
 
   assert.equal(

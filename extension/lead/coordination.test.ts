@@ -9,6 +9,7 @@ import { fakeContext, HERDSMAN_BUILD, testTmpRoot } from "../support.ts";
 import {
   chiefMessageBytes,
   claimManagerLease,
+  claimManagerStartupLock,
   hasCurrentCoordinatorPresence,
   peerLeadLockPath,
   peerRuntime,
@@ -599,6 +600,7 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
   );
   const presences = [managerPresence, leadPresence];
   const written: any[] = [];
+  let topologyFailure = false;
   const makeRuntime = (selfRole: "lead" | "manager") => {
     const selfId = selfRole === "manager" ? managerId : leadId;
     const entries: any[] = [
@@ -678,8 +680,9 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
         })),
       }),
       currentManager: async () => (selfRole === "manager" ? managerLease.descriptor : undefined),
-      currentWorktreeScope: async () =>
-        selfRole === "manager"
+      currentWorktreeScope: async () => {
+        if (topologyFailure) throw new Error("herdr topology unavailable");
+        return selfRole === "manager"
           ? {
               repoKey: managerRepo,
               repoName: "manager",
@@ -693,11 +696,13 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
                 primaryWorkspaceId: "lead-ws",
                 workspaceIds: ["lead-ws"],
               }
-            : null,
+            : null;
+      },
       worktreeGroupScope: async (_pi: unknown, _ctx: unknown, workspaceId: string) => {
         // Simulate each socket's own Herdr topology: a workspace id that
         // belongs to the other socket resolves to that socket's unrelated
         // same-id workspace (here: non-Git), never to the owner's topology.
+        if (topologyFailure) throw new Error("herdr topology unavailable");
         const actingSocket = process.env.HERDR_SOCKET_PATH;
         const notGitHere = () =>
           new OperationError({
@@ -797,6 +802,9 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
     managerSide,
     leadSide,
     written,
+    setTopologyFailure: (value: boolean) => {
+      topologyFailure = value;
+    },
     close,
   };
 }
@@ -1142,4 +1150,144 @@ test("cross-socket mixed eligibility follows the Lead socket owner", async (t) =
   }
   fixture.useSocket("manager");
   assert.equal((await listMixedPeers(fixture.managerSide)).target.startsWith("lead:"), true);
+});
+
+test("pulled one-way reply authorizes against the manager-origin correspondence", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  // Manager originated the exchange; the Lead's reply is pulled back by the
+  // Manager. The correspondence remains Manager-origin -> Lead-recipient,
+  // so delivery must bind the reversed (reply) direction, not drop it.
+  storePeerCorrespondence({
+    id: randomUUID(),
+    capability: "b".repeat(64),
+    originRole: "manager",
+    recipientRole: "lead",
+    originSession: fixture.managerId,
+    originGeneration: fixture.managerPresence.claim.id,
+    recipientSession: fixture.leadId,
+    recipientGeneration: fixture.leadPresence.claim.id,
+    acceptanceId: randomUUID(),
+    replies: [],
+  } as any);
+  const pulledReply = {
+    version: 2 as const,
+    build: HERDSMAN_BUILD,
+    id: randomUUID(),
+    leaseId: fixture.leadPresence.claim.id,
+    kind: "peer_message" as const,
+    fromSessionId: fixture.leadId,
+    toSessionId: fixture.managerId,
+    leadSessionId: fixture.leadId,
+    peerSource: { role: "lead" as const, remoteOrdinary: true as const },
+    recipientRole: "manager" as const,
+    text: "pulled lead reply",
+    createdAt: Date.now(),
+  };
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(
+      pulledReply as any,
+      fixture.managerSide.ctx,
+    ),
+    true,
+  );
+  // The incoming-request direction (Lead originated) still binds directly.
+  storePeerCorrespondence({
+    id: randomUUID(),
+    capability: "c".repeat(64),
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: fixture.leadId,
+    originGeneration: fixture.leadPresence.claim.id,
+    recipientSession: fixture.managerId,
+    recipientGeneration: fixture.managerPresence.claim.id,
+    acceptanceId: randomUUID(),
+    replies: [],
+  } as any);
+  const incomingRequest = {
+    ...pulledReply,
+    id: randomUUID(),
+    text: "incoming lead request",
+  };
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(
+      incomingRequest as any,
+      fixture.managerSide.ctx,
+    ),
+    true,
+  );
+});
+
+test("failed same-socket topology lookup defers mixed delivery and withholds discovery", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  const listed = await listMixedPeers(fixture.managerSide);
+  await fixture.managerSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listed.target, message: "before outage" },
+    undefined,
+    undefined,
+    fixture.managerSide.ctx,
+  );
+  const record = fixture.written[0];
+  assert.equal(
+    await fixture.leadSide.runtime.authorizePeerRecord(record, fixture.leadSide.ctx),
+    true,
+  );
+  fixture.setTopologyFailure(true);
+  try {
+    // Live same-socket evidence is unavailable: defer (throw), never
+    // authorize from stale published provenance and never reject as
+    // definitively ineligible (which would quarantine the inbox item).
+    await assert.rejects(
+      fixture.leadSide.runtime.authorizePeerRecord(record, fixture.leadSide.ctx),
+      /temporarily unavailable/i,
+    );
+    const withheld: any = await fixture.managerSide.runtime.peerMessage(
+      "list",
+      { action: "list" },
+      undefined,
+      undefined,
+      fixture.managerSide.ctx,
+    );
+    assert.deepEqual(withheld.details.peers, []);
+  } finally {
+    fixture.setTopologyFailure(false);
+  }
+  // Recovery: the pending item authorizes again once lookup succeeds.
+  assert.equal(
+    await fixture.leadSide.runtime.authorizePeerRecord(record, fixture.leadSide.ctx),
+    true,
+  );
+});
+
+test("pending Manager publication defers mixed delivery instead of rejecting it", async (t) => {
+  const fixture = mixedPeerFixture();
+  t.after(fixture.close);
+  const listed = await listMixedPeers(fixture.leadSide);
+  await fixture.leadSide.runtime.peerMessage(
+    "send",
+    { action: "message", target: listed.target, message: "lead to manager" },
+    undefined,
+    undefined,
+    fixture.leadSide.ctx,
+  );
+  const record = fixture.written[0];
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+    true,
+  );
+  const startup = claimManagerStartupLock(fixture.managerRepo);
+  try {
+    await assert.rejects(
+      fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+      /temporarily unavailable/i,
+    );
+  } finally {
+    startup.release();
+  }
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(record, fixture.managerSide.ctx),
+    true,
+  );
 });

@@ -122,9 +122,7 @@ Run the focused phases with
 `PEER_SMOKE_PHASE=lead-core node scripts/peer-federation-smoke.mjs`, and
 `PEER_SMOKE_PHASE=mixed-core node scripts/peer-federation-smoke.mjs`.
 The mixed phase requires Docker and the repository's Node, Pi, and Herdr
-runtime baselines (see Runtime preflight below); run it only on the
-integrated diff whose Lead and Manager wiring is complete, since a mixed
-failure before that wiring settles is not a same-role regression.
+runtime baselines (see Runtime preflight below).
 The comprehensive Manager recovery scenario remains the default and is
 manually runnable with
 `node scripts/peer-federation-smoke.mjs`. Run comprehensive ordinary-Lead

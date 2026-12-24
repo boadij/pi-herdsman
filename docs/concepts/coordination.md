@@ -155,11 +155,9 @@ Peer eligibility is separate from supervision. Ordinary Leads can peer
 globally; if either Lead is assigned, both need verified current eligibility
 in the same worktree group and socket. A Managed Lead without a verified
 assignment is not an ordinary peer. Manager peers are global. An ordinary,
-unassigned Lead verified as independent — in a standalone non-Git workspace
-or primary checkout without project Manager supervision, excluding linked
-worktrees — can also peer reciprocally with an unrelated active Manager in
-a different workspace, locally or across saved machines; Chief supervision
-alone does not disqualify the Lead, and a peer message grants no authority.
+unassigned Lead verified as independent can also peer reciprocally with an
+unrelated active Manager in a different workspace, locally or across saved
+machines.
 See [Peer communication](../reference/peer.md) for federation and exact scope.
 
 Local message Git metadata is historical observation, not evidence of

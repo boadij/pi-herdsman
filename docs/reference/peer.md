@@ -14,7 +14,7 @@ or ownership relationship. A peer message grants no authority.
 | Managed or assigned Leads                               | Local Lead-to-Lead communication within the same verified Herdr worktree group and socket, with current exact assignment evidence                                                                                                                                                                                                                                                                                             |
 | Managers                                                | Local Manager-to-Manager communication across projects                                                                                                                                                                                                                                                                                                                                                                        |
 | Ordinary independent Leads and unrelated Managers       | Reciprocal Lead-to-Manager and Manager-to-Lead communication, locally including across Herdr sockets and, with federation enabled, across saved Herdr machines. The Lead must be ordinary and unassigned in a verified standalone non-Git workspace or primary checkout without project Manager supervision; the Manager must be active in a different workspace. Chief supervision of the Lead alone does not disqualify it. |
-| Ordinary Leads and Managers across saved Herdr machines | Eligible same-role communication, and the independent Lead–Manager pair above, with federation enabled and eligibility verified by the remote endpoint. Only verified ordinary, unassigned Leads qualify for Lead federation.                                                                                                                                                                                                 |
+| Ordinary Leads and Managers across saved Herdr machines | Eligible same-role communication, and the independent Lead–Manager pair above, with federation enabled and eligibility verified by the remote endpoint.                                                                                                                                                                                                                                                                       |
 | Managed Agents and Chief                                | No peer communication                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 If either Lead is assigned, both must meet the shared group and socket
@@ -193,13 +193,12 @@ verified by that machine. An ordinary Lead similarly discovers only remote
 Leads verified as ordinary and unassigned by the remote machine's
 authoritative assignment scan, and may discover a remote active Manager only
 as the counterpart to its own verified independence. Managed or assigned
-Leads are not remote federation targets, and a remote Lead in a linked
-worktree or under project Manager supervision is not a mixed-role federation
-target. Those entries use the same stable target format and
-include a `machine` display label. If remote Lead eligibility cannot be
-verified, that machine does not contribute Lead results; an incomplete scan
-does not mean that no eligible Leads exist. Labels are not authority. Remote
-transport requires an independently working noninteractive OpenSSH target with
+Leads are not remote federation targets. Those entries use the same stable
+target format and include a `machine` display label. If remote Lead
+eligibility cannot be verified, that machine does not contribute Lead
+results; an incomplete scan does not mean that no eligible Leads exist.
+Labels are not authority. Remote transport requires an independently working
+noninteractive OpenSSH target with
 normal strict host-key verification. `ssh://` targets and SSH-config aliases
 are supported; Herdr-only temporary authentication is not. For authorized
 onboarding or reciprocal SSH setup, see the bundled

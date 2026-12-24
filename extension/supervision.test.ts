@@ -88,6 +88,8 @@ const {
   isRemoteOrdinaryLead,
   resolveLeadIndependence,
   resolveActiveManagerPresence,
+  peerEndpointContextSync,
+  peerDeliveryEligibleSync,
   leadPeerContextFromIndependence,
   managerPeerContextFromPresence,
   scopedPeerWorkspace,
@@ -6885,5 +6887,157 @@ test("native Pi tree, fork and clone keep identity exact-session-bound", () => {
     assert.equal(result.status, 0, result.stderr || result.stdout);
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("shared sync endpoint resolver and delivery decision cover live, offline, and bound cases", () => {
+  const releases: Array<() => void> = [];
+  const fixture = (extra: Partial<CoordinatorPresence> = {}) => {
+    const created = peerRecord(peerRuntime(socket()), undefined, { ...extra });
+    releases.push(created.release);
+    writeLeadCoordinationState(supervisionRuntime(created.record.socket), {
+      version: 1,
+      build: BUILD,
+      role: created.record.role ?? "lead",
+      piSessionId: created.record.piSessionId,
+      instanceId: created.record.instanceId,
+      updatedAt: 1,
+    });
+    return created.record;
+  };
+  const empty = new Map<string, GlobalProjectAssignment[]>();
+  const managerRepo = join(tmpdir(), "sync-decision-" + id());
+  try {
+    const lead = fixture({ role: "lead", group: null, workspaceId: "lead-ws" });
+    const manager = fixture({
+      role: "manager",
+      workspaceId: "manager-ws",
+      group: { repoKey: managerRepo, primaryWorkspaceId: "manager-ws" },
+    });
+    // Presence-only Manager endpoint never resolves.
+    assert.equal(peerEndpointContextSync(manager, empty), undefined);
+    const lease = claimManagerLease(
+      {
+        build: BUILD,
+        piSessionId: manager.piSessionId,
+        paneId: manager.paneId,
+        tabId: manager.tabId,
+        workspaceId: manager.workspaceId,
+        repoKey: managerRepo,
+        canonicalRepoKey: managerRepo,
+      },
+      supervisionRuntime(manager.socket),
+    );
+    try {
+      assert.equal(peerEndpointContextSync(lead, empty)?.role, "lead");
+      const managerContext = peerEndpointContextSync(manager, empty, {
+        managerLeaseDescriptor: lease.descriptor,
+      });
+      assert.equal(managerContext?.role, "manager");
+      const record = {
+        version: 2 as const,
+        build: BUILD,
+        id: id(),
+        leaseId: lead.claim.id,
+        kind: "peer_message" as const,
+        fromSessionId: lead.piSessionId,
+        toSessionId: manager.piSessionId,
+        leadSessionId: lead.piSessionId,
+        peerSource: { role: "lead" as const, remoteOrdinary: true as const },
+        recipientRole: "manager" as const,
+        text: "sync decision",
+        createdAt: 1,
+      };
+      // Both endpoints live: eligible only with the binding present is not
+      // required to be consulted when both resolve (distinct scopes pass).
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          sender: lead,
+          assignments: empty,
+          correspondenceBound: true,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        true,
+      );
+      // Offline remote-ordinary sender: binding decides.
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          assignments: empty,
+          correspondenceBound: true,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        true,
+      );
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          assignments: empty,
+          correspondenceBound: false,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        false,
+      );
+      // Wrong self-lease descriptor fails the present Manager endpoint.
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record,
+          recipient: manager,
+          sender: lead,
+          assignments: empty,
+          correspondenceBound: true,
+          managerLeaseDescriptor: { ...lease.descriptor, leaseId: id() },
+        }),
+        false,
+      );
+      // Offline local Lead sender: retained source plus assignment snapshot.
+      const localRecord = {
+        ...record,
+        peerSource: {
+          role: "lead" as const,
+          socket: lead.socket,
+          group: null,
+          managed: false,
+        },
+      };
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record: localRecord,
+          recipient: manager,
+          assignments: empty,
+          correspondenceBound: false,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        true,
+      );
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record: localRecord,
+          recipient: manager,
+          assignments: new Map([[lead.piSessionId, [{} as GlobalProjectAssignment]]]),
+          correspondenceBound: false,
+          managerLeaseDescriptor: lease.descriptor,
+        }),
+        false,
+      );
+      // Same-role deliveries pass here; structural checks remain callers'.
+      assert.equal(
+        peerDeliveryEligibleSync({
+          record: { ...record, recipientRole: "lead" as const, toSessionId: lead.piSessionId },
+          recipient: lead,
+          assignments: empty,
+          correspondenceBound: false,
+        }),
+        true,
+      );
+    } finally {
+      lease.release();
+    }
+  } finally {
+    for (const release of releases) release();
   }
 });

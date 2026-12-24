@@ -22,6 +22,7 @@ import {
   verifyPeerCorrespondence,
   assertPeerCorrespondenceRoles,
   effectivePeerCorrespondenceRoles,
+  peerCorrespondenceBindsDelivery,
   normalizePeerCorrespondence,
   readPeerCorrespondence,
 } from "./peer-correspondence.ts";
@@ -893,4 +894,73 @@ test("peer worker reports cancellation and spawn errors only after close", async
     runPeerWorker("silent", "process.exitCode = 1"),
     /silent worker exit 1: unclassified/,
   );
+});
+
+test("delivery binding matches incoming requests and pulled replies in the correct directions only", () => {
+  const correspondence = (extra: object = {}) =>
+    ({
+      id: randomUUID(),
+      capability: "e".repeat(64),
+      originRole: "manager",
+      recipientRole: "lead",
+      originSession: "manager-session",
+      originGeneration: "manager-generation",
+      recipientSession: "lead-session",
+      recipientGeneration: "lead-generation",
+      acceptanceId: randomUUID(),
+      replies: [],
+      ...extra,
+    }) as never;
+  const request = {
+    fromSessionId: "manager-session",
+    toSessionId: "lead-session",
+    originRole: "manager" as const,
+    recipientRole: "lead" as const,
+  };
+  const pulledReply = {
+    fromSessionId: "lead-session",
+    toSessionId: "manager-session",
+    originRole: "lead" as const,
+    recipientRole: "manager" as const,
+  };
+  const bound = correspondence();
+  // Incoming request and pulled one-way reply over the same correspondence.
+  assert.equal(peerCorrespondenceBindsDelivery(bound, request), true);
+  assert.equal(peerCorrespondenceBindsDelivery(bound, pulledReply), true);
+  // Reversed roles under the same endpoints bind neither direction.
+  assert.equal(
+    peerCorrespondenceBindsDelivery(bound, {
+      ...request,
+      originRole: "lead",
+      recipientRole: "manager",
+    }),
+    false,
+  );
+  assert.equal(
+    peerCorrespondenceBindsDelivery(bound, {
+      ...pulledReply,
+      originRole: "manager",
+      recipientRole: "lead",
+    }),
+    false,
+  );
+  // Unrelated sessions never bind, and finalized correspondences bind nothing.
+  assert.equal(
+    peerCorrespondenceBindsDelivery(bound, { ...request, fromSessionId: "other-session" }),
+    false,
+  );
+  assert.equal(
+    peerCorrespondenceBindsDelivery(correspondence({ finalized: true }), pulledReply),
+    false,
+  );
+  // The opposite initiation direction binds its own request/reply pair.
+  const leadOrigin = correspondence({
+    originRole: "lead",
+    recipientRole: "manager",
+    originSession: "lead-session",
+    recipientSession: "manager-session",
+  });
+  assert.equal(peerCorrespondenceBindsDelivery(leadOrigin, pulledReply), true);
+  // The same wire shape is that correspondence's pulled reply direction.
+  assert.equal(peerCorrespondenceBindsDelivery(leadOrigin, request), true);
 });

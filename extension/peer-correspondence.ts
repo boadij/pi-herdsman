@@ -175,6 +175,38 @@ export function assertPeerCorrespondenceRoles(
   return roles;
 }
 
+/**
+ * The one correspondence binding check shared by every delivery stage. A
+ * non-finalized correspondence binds a delivery in exactly two directions:
+ * the incoming request (origin -> recipient, roles as bound) and the pulled
+ * one-way reply travelling back (recipient -> origin, endpoint roles
+ * reversed). Sessions and both roles must match exactly; a correspondence
+ * for the opposite initiation direction never binds the other direction's
+ * record under the same roles.
+ */
+export function peerCorrespondenceBindsDelivery(
+  c: PeerCorrespondence,
+  delivery: Readonly<{
+    fromSessionId: string;
+    toSessionId: string;
+    originRole: PeerRole;
+    recipientRole: PeerRole;
+  }>,
+): boolean {
+  const roles = effectivePeerCorrespondenceRoles(c);
+  if (!roles || c.finalized) return false;
+  return (
+    (c.originSession === delivery.fromSessionId &&
+      c.recipientSession === delivery.toSessionId &&
+      roles.originRole === delivery.originRole &&
+      roles.recipientRole === delivery.recipientRole) ||
+    (c.recipientSession === delivery.fromSessionId &&
+      c.originSession === delivery.toSessionId &&
+      roles.recipientRole === delivery.originRole &&
+      roles.originRole === delivery.recipientRole)
+  );
+}
+
 function valid(value: unknown): value is PeerCorrespondence {
   if (!value || typeof value !== "object") return false;
   const c = value as PeerCorrespondence;

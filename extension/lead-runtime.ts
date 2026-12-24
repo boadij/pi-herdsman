@@ -58,8 +58,6 @@ import type {
   SupervisedLead,
   SupervisedManager,
   GlobalProjectAssignment,
-  LeadIndependence,
-  ActiveManagerPresence,
 } from "./supervision.ts";
 import {
   listPendingRetirements,
@@ -82,10 +80,7 @@ import {
   samePeerLeadAuthority,
   peerMessageOriginRole,
   peerMessageRecipientRole,
-  resolveLeadIndependence,
-  resolveActiveManagerPresence,
-  leadPeerContextFromIndependence,
-  managerPeerContextFromPresence,
+  peerDeliveryEligibleSync,
   canMessagePeer,
   isRemoteOrdinaryLead,
   coordinationMessageDelivered,
@@ -107,10 +102,7 @@ import {
   ManagerLeasePublicationError,
 } from "./supervision.ts";
 
-import {
-  effectivePeerCorrespondenceRoles,
-  listPeerCorrespondences,
-} from "./peer-correspondence.ts";
+import { peerCorrespondenceBindsDelivery, listPeerCorrespondences } from "./peer-correspondence.ts";
 import {
   COORDINATOR_LAUNCH_FLAG,
   CoordinatorStartupError,
@@ -700,6 +692,7 @@ type LeadInboxHost = LeadInboxBaseHost & {
     ctx: ExtensionContext,
     assignmentSnapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
     requireFreshGroup?: boolean,
+    counterpartRole?: import("./supervision.ts").PeerRole,
   ): Promise<import("./supervision.ts").PeerContext | undefined>;
   assertCurrentLeadCoordination(ctx: ExtensionContext): void;
   currentChiefAuthority: LeadRoleTransitionRuntime["currentChiefAuthority"];
@@ -3378,7 +3371,15 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       ctx: ExtensionContext,
       assignmentSnapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
       requireFreshGroup = false,
-    ) => coordinationRuntime.peerContext(record, ctx, assignmentSnapshot, requireFreshGroup),
+      counterpartRole?: import("./supervision.ts").PeerRole,
+    ) =>
+      coordinationRuntime.peerContext(
+        record,
+        ctx,
+        assignmentSnapshot,
+        requireFreshGroup,
+        counterpartRole,
+      ),
     resolvePeerResultBindings: (ctx: ExtensionContext, bindings: readonly ResultBinding[]) =>
       coordinationRuntime.resolvePeerResultBindings(ctx, bindings),
     describePeerResultConflicts: (conflicts: readonly ResultBinding[]) =>
@@ -10159,14 +10160,15 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                   source.role === "lead" ? globalProjectAssignmentSnapshot() : undefined;
                 const recipientManaged =
                   (assignmentSnapshot?.get(recipient.piSessionId)?.length ?? 0) > 0;
+                const originRole = peerMessageOriginRole(record);
+                const expectedRecipientRole = peerMessageRecipientRole(record);
                 const recipientContext = await peerContext(
                   recipient,
                   ctx,
                   assignmentSnapshot,
                   localSource?.role === "lead" && (localSource.managed || recipientManaged),
+                  originRole,
                 );
-                const originRole = peerMessageOriginRole(record);
-                const expectedRecipientRole = peerMessageRecipientRole(record);
                 const mixedPeer =
                   !!originRole && !!expectedRecipientRole && originRole !== expectedRecipientRole;
                 if (!originRole || !expectedRecipientRole || expectedRecipientRole !== activeRole())
@@ -10213,66 +10215,48 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                   current: CoordinatorPresence,
                   snapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,
                 ): boolean => {
-                  if (!snapshot || !recipientContext) return false;
-                  const recipientResolved =
-                    recipientContext.role === "lead"
-                      ? resolveLeadIndependence(current, snapshot)
-                      : resolveActiveManagerPresence(current);
-                  const recipientFresh =
-                    recipientContext.role === "lead"
-                      ? leadPeerContextFromIndependence(recipientResolved as LeadIndependence)
-                      : managerPeerContextFromPresence(recipientResolved as ActiveManagerPresence);
-                  if (!recipientFresh) return false;
-                  if (remoteOrdinarySource) {
-                    if (originRole !== "lead" || recipientContext.role !== "manager") return false;
-                    return listPeerCorrespondences().some((item) => {
-                      const roles = effectivePeerCorrespondenceRoles(item);
-                      return (
-                        !!roles &&
-                        roles.originRole === "lead" &&
-                        roles.recipientRole === "manager" &&
-                        !item.finalized &&
-                        item.originSession === record.fromSessionId &&
-                        item.recipientSession === record.toSessionId
-                      );
-                    });
-                  }
+                  if (!snapshot || !recipientContext || !originRole || !expectedRecipientRole)
+                    return false;
                   let senderCurrent: CoordinatorPresence | undefined;
                   try {
                     senderCurrent = readPeerLeadRecord(peerRuntime(), record.fromSessionId);
                   } catch {
                     senderCurrent = undefined;
                   }
-                  if (senderCurrent) {
-                    if (
-                      (senderCurrent.role ?? "lead") !== originRole ||
-                      senderCurrent.claim.id !== record.leaseId
-                    )
-                      return false;
-                    const senderResolved =
-                      originRole === "lead"
-                        ? resolveLeadIndependence(senderCurrent, snapshot)
-                        : resolveActiveManagerPresence(senderCurrent);
-                    const senderFresh =
-                      originRole === "lead"
-                        ? leadPeerContextFromIndependence(senderResolved as LeadIndependence)
-                        : managerPeerContextFromPresence(senderResolved as ActiveManagerPresence);
-                    return !!senderFresh && canMessagePeer(senderFresh, recipientFresh);
-                  }
-                  if (originRole === "lead") {
-                    if (
-                      !localSource ||
-                      localSource.role !== "lead" ||
-                      "remoteOrdinary" in localSource ||
-                      localSource.managed ||
-                      (snapshot.get(record.fromSessionId)?.length ?? 0) > 0 ||
-                      (localSource.socket === current.socket &&
-                        !!localSource.group &&
-                        localSource.group.primaryWorkspaceId === current.workspaceId)
-                    )
-                      return false;
-                  }
-                  return true;
+                  if (
+                    !remoteOrdinarySource &&
+                    senderCurrent &&
+                    ((senderCurrent.role ?? "lead") !== originRole ||
+                      senderCurrent.claim.id !== record.leaseId)
+                  )
+                    return false;
+                  // The shared synchronous delivery decision: same binding
+                  // check as authorization (incoming request and pulled
+                  // one-way reply), endpoint eligibility re-resolved from
+                  // the re-read presences and fresh snapshot. Generation
+                  // authority for the recipient is checked by the caller
+                  // alongside this; topologies resolve from generation-bound
+                  // provenance whose equality the caller asserts.
+                  return peerDeliveryEligibleSync({
+                    record,
+                    recipient: current,
+                    sender: remoteOrdinarySource ? undefined : senderCurrent,
+                    assignments: snapshot,
+                    correspondenceBound: remoteOrdinarySource
+                      ? listPeerCorrespondences().some((item) =>
+                          peerCorrespondenceBindsDelivery(item, {
+                            fromSessionId: record.fromSessionId,
+                            toSessionId: record.toSessionId,
+                            originRole,
+                            recipientRole: expectedRecipientRole,
+                          }),
+                        )
+                      : false,
+                    managerLeaseDescriptor:
+                      recipientContext.role === "manager"
+                        ? leadRuntime.managerLease?.descriptor
+                        : undefined,
+                  });
                 };
                 const submit = (
                   snapshot?: Map<string, import("./supervision.ts").GlobalProjectAssignment[]>,

@@ -64,6 +64,45 @@ const withRealAccountHome = <T>(operation: () => T): T => {
     os.userInfo = mocked;
   }
 };
+
+/**
+ * Isolated agent dir and bridge subprocess environment shared by the
+ * mixed-role scenarios below. cleanup restores the ambient environment
+ * and removes the directory; each test releases its own claims and
+ * authority fixtures before calling it.
+ */
+const peerBridgeFixture = (prefix: string, { ssh = false }: { ssh?: boolean } = {}) => {
+  const previous = [
+    ["PI_CODING_AGENT_DIR", process.env.PI_CODING_AGENT_DIR],
+    ["HERDR_SOCKET_PATH", process.env.HERDR_SOCKET_PATH],
+    ["SSH_CONNECTION", process.env.SSH_CONNECTION],
+  ] as const;
+  const agentDir = mkdtempSync(join(tmpdir(), prefix));
+  const socket = join(agentDir, "herdr.sock");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.HERDR_SOCKET_PATH = socket;
+  if (ssh) process.env.SSH_CONNECTION = "test-ssh-connection";
+  const runBridge = (action: string, payload?: unknown) =>
+    spawnSync(process.execPath, ["--experimental-strip-types", "bin/peer-bridge.ts", action], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: agentDir,
+        HERDR_SOCKET_PATH: socket,
+        ...(ssh ? { SSH_CONNECTION: "test-ssh-connection" } : {}),
+      },
+      input: payload === undefined ? undefined : JSON.stringify(payload),
+      encoding: "utf8",
+    });
+  const cleanup = () => {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+  };
+  return { agentDir, socket, runBridge, cleanup };
+};
 const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
   writeLeadCoordinationState(supervisionRuntime(presence.socket), {
     version: 1,
@@ -1044,14 +1083,9 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
 });
 
 test("bridge binds mixed roles on accept and rejects wrong-role recovery for the same sessions", () => {
-  const previousData = process.env.PI_CODING_AGENT_DIR;
-  const previousSocket = process.env.HERDR_SOCKET_PATH;
-  const previousConnection = process.env.SSH_CONNECTION;
-  const agentDir = mkdtempSync(join(tmpdir(), "peer-bridge-mixed-roles-"));
-  const socket = join(agentDir, "herdr.sock");
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.HERDR_SOCKET_PATH = socket;
-  process.env.SSH_CONNECTION = "test-ssh-connection";
+  const { agentDir, socket, runBridge, cleanup } = peerBridgeFixture("peer-bridge-mixed-roles-", {
+    ssh: true,
+  });
   const managerId = id();
   const leadId = id();
   const managerOrigin = id();
@@ -1065,18 +1099,6 @@ test("bridge binds mixed roles on accept and rejects wrong-role recovery for the
   const leadClaim = acquireProcessLock(peerLeadLockPath(peerRuntime(), leadId), {
     name: "mixed test Lead",
   });
-  const runBridge = (action: string, payload: unknown) =>
-    spawnSync(process.execPath, ["--experimental-strip-types", "bin/peer-bridge.ts", action], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        PI_CODING_AGENT_DIR: agentDir,
-        HERDR_SOCKET_PATH: socket,
-        SSH_CONNECTION: "test-ssh-connection",
-      },
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-    });
   try {
     updateConfig("peerFederationEnabled", true);
     const runtime = peerRuntime();
@@ -1254,37 +1276,14 @@ test("bridge binds mixed roles on accept and rejects wrong-role recovery for the
     managerClaimRelease?.();
     managerClaim.release();
     leadClaim.release();
-    if (previousData === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousData;
-    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
-    else process.env.HERDR_SOCKET_PATH = previousSocket;
-    if (previousConnection === undefined) delete process.env.SSH_CONNECTION;
-    else process.env.SSH_CONNECTION = previousConnection;
-    rmSync(agentDir, { recursive: true, force: true });
+    cleanup();
   }
 });
 test("bridge withholds mixed accept without owner-verified recipient eligibility", () => {
-  const previousData = process.env.PI_CODING_AGENT_DIR;
-  const previousSocket = process.env.HERDR_SOCKET_PATH;
-  const previousConnection = process.env.SSH_CONNECTION;
-  const agentDir = mkdtempSync(join(tmpdir(), "peer-bridge-eligibility-"));
-  const socket = join(agentDir, "herdr.sock");
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.HERDR_SOCKET_PATH = socket;
-  process.env.SSH_CONNECTION = "test-ssh-connection";
+  const { agentDir, socket, runBridge, cleanup } = peerBridgeFixture("peer-bridge-eligibility-", {
+    ssh: true,
+  });
   const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
-  const runBridge = (action: string, payload: unknown) =>
-    spawnSync(process.execPath, ["--experimental-strip-types", "bin/peer-bridge.ts", action], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        PI_CODING_AGENT_DIR: agentDir,
-        HERDR_SOCKET_PATH: socket,
-        SSH_CONNECTION: "test-ssh-connection",
-      },
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-    });
   try {
     updateConfig("peerFederationEnabled", true);
     const runtime = peerRuntime();
@@ -1410,23 +1409,14 @@ test("bridge withholds mixed accept without owner-verified recipient eligibility
     assert.equal(sameRoleRun.status, 0, sameRoleRun.stderr);
   } finally {
     for (const claim of claims) claim.release();
-    if (previousData === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousData;
-    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
-    else process.env.HERDR_SOCKET_PATH = previousSocket;
-    if (previousConnection === undefined) delete process.env.SSH_CONNECTION;
-    else process.env.SSH_CONNECTION = previousConnection;
-    rmSync(agentDir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("probe reports only owner-verified mixed eligibility flags", () => {
-  const previousData = process.env.PI_CODING_AGENT_DIR;
-  const previousSocket = process.env.HERDR_SOCKET_PATH;
-  const agentDir = mkdtempSync(join(tmpdir(), "peer-bridge-probe-eligibility-"));
-  const socket = join(agentDir, "herdr.sock");
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.HERDR_SOCKET_PATH = socket;
+  const { agentDir, socket, runBridge, cleanup } = peerBridgeFixture(
+    "peer-bridge-probe-eligibility-",
+  );
   let managerAuthorityRelease: (() => void) | undefined;
   const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
   try {
@@ -1507,15 +1497,7 @@ test("probe reports only owner-verified mixed eligibility flags", () => {
       ),
     );
     managerAuthorityRelease = () => withRealAccountHome(() => boundManagerAuthority.release());
-    const probe = spawnSync(
-      process.execPath,
-      ["--experimental-strip-types", "bin/peer-bridge.ts", "probe"],
-      {
-        cwd: process.cwd(),
-        env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, HERDR_SOCKET_PATH: socket },
-        encoding: "utf8",
-      },
-    );
+    const probe = runBridge("probe");
     assert.equal(probe.status, 0, probe.stderr);
     const result = JSON.parse(probe.stdout);
     assert.equal(result.ordinaryLeadsComplete, true);
@@ -1563,11 +1545,7 @@ test("probe reports only owner-verified mixed eligibility flags", () => {
   } finally {
     managerAuthorityRelease?.();
     for (const claim of claims) claim.release();
-    if (previousData === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousData;
-    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
-    else process.env.HERDR_SOCKET_PATH = previousSocket;
-    rmSync(agentDir, { recursive: true, force: true });
+    cleanup();
   }
 });
 

@@ -4023,6 +4023,110 @@ export function managerPeerContextFromPresence(
     workspaceScope: evidence.workspaceScope,
   };
 }
+
+/**
+ * Synchronous mixed-role eligibility for one exact endpoint generation:
+ * the owner resolvers above, mapped to an evidence-bearing context.
+ * Returns undefined for every non-independent/non-active outcome
+ * (definitive ineligibility and uncertainty alike — callers that must
+ * distinguish deferral from rejection consult the detailed async context
+ * or the resolver kinds themselves). When managerLeaseDescriptor is
+ * supplied (the endpoint is the caller's own Manager session), the bound
+ * descriptor must be that exact lease. A non-Git topology for a Manager
+ * endpoint is a conflict, never provenance.
+ */
+export function peerEndpointContextSync(
+  presence: CoordinatorPresence,
+  assignments: Map<string, GlobalProjectAssignment[]>,
+  options?: {
+    topology?: LeadTopologyEvidence;
+    managerLeaseDescriptor?: ManagerDescriptor;
+  },
+): PeerContext | undefined {
+  if ((presence.role ?? "lead") === "lead") {
+    return leadPeerContextFromIndependence(
+      resolveLeadIndependence(presence, assignments, { topology: options?.topology }),
+    );
+  }
+  if (options?.topology?.kind === "non_git") return undefined;
+  const resolved = resolveActiveManagerPresence(presence, {
+    topology: options?.topology?.kind === "git" ? options.topology : undefined,
+  });
+  if (resolved.kind !== "active") return undefined;
+  if (
+    options?.managerLeaseDescriptor &&
+    !sameManagerDescriptor(options.managerLeaseDescriptor, resolved.descriptor)
+  )
+    return undefined;
+  return managerPeerContextFromPresence(resolved);
+}
+
+/**
+ * The one synchronous mixed-delivery eligibility decision, shared by the
+ * async authorization layer and every locked commit/submission recheck.
+ * Callers retain their adjacent structural checks (generation authority,
+ * assignment-shape consistency, recipient presence equality, uncertainty
+ * deferral from the detailed async context); this decides only endpoint
+ * eligibility, distinct scoped workspaces, correspondence binding for
+ * remote-ordinary senders, and retained-source consistency for offline
+ * senders. Same-role deliveries always pass here. correspondenceBound
+ * is the caller's peerCorrespondenceBindsDelivery result.
+ */
+export function peerDeliveryEligibleSync(input: {
+  record: Pick<
+    ChiefMessageRecord,
+    "kind" | "fromSessionId" | "toSessionId" | "peerSource" | "recipientRole"
+  >;
+  recipient: CoordinatorPresence;
+  sender?: CoordinatorPresence;
+  assignments: Map<string, GlobalProjectAssignment[]>;
+  correspondenceBound: boolean;
+  topologies?: {
+    lead?: LeadTopologyEvidence;
+    managerGit?: Extract<LeadTopologyEvidence, { kind: "git" }>;
+  };
+  managerLeaseDescriptor?: ManagerDescriptor;
+}): boolean {
+  const originRole = peerMessageOriginRole(input.record);
+  const recipientRole = peerMessageRecipientRole(input.record);
+  if (!originRole || !recipientRole) return false;
+  if ((input.recipient.role ?? "lead") !== recipientRole) return false;
+  if (originRole === recipientRole) return true;
+  const leadPresence = originRole === "lead" ? input.sender : input.recipient;
+  const managerPresence = originRole === "manager" ? input.sender : input.recipient;
+  const leadContext = leadPresence
+    ? peerEndpointContextSync(leadPresence, input.assignments, {
+        topology: input.topologies?.lead,
+      })
+    : undefined;
+  const managerContext = managerPresence
+    ? peerEndpointContextSync(managerPresence, input.assignments, {
+        topology: input.topologies?.managerGit,
+        managerLeaseDescriptor: input.managerLeaseDescriptor,
+      })
+    : undefined;
+  if (leadPresence && managerPresence)
+    return !!leadContext && !!managerContext && canMessagePeer(leadContext, managerContext);
+  // One endpoint is offline/absent: the present endpoint must re-verify
+  // now, and the retained authorized source must still be consistent.
+  if (originRole === "lead") {
+    if (!managerContext) return false;
+    const source = input.record.peerSource;
+    if (!source || source.role !== "lead") return false;
+    if ("remoteOrdinary" in source) return input.correspondenceBound;
+    if (source.managed) return false;
+    if ((input.assignments.get(input.record.fromSessionId)?.length ?? 0) > 0) return false;
+    if (
+      source.socket === input.recipient.socket &&
+      source.group &&
+      source.group.primaryWorkspaceId === input.recipient.workspaceId
+    )
+      return false;
+    return true;
+  }
+  if (!leadContext) return false;
+  return input.record.peerSource?.role === "manager";
+}
 export function claimManagerLease(
   identity: ManagerIdentity,
   runtime = supervisionRuntime(),

@@ -522,7 +522,6 @@ jobs:
           - phase: Mixed Manager and Ordinary Lead
             smoke_phase: mixed-core
             diagnostics: "1"
-            summary: "1"
     steps:
       - uses: actions/checkout@v7
         with:

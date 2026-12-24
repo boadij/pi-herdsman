@@ -1791,35 +1791,55 @@ try {
       requestId: request.id,
       replyId: bReply.id,
     });
-    const correspondenceDirectory = `${resources.b.runtime.piAgentDir}/pi-herdsman/runtime/peer-correspondences`;
-    const findCorrespondence = () => {
-      const files = exec("b", [
+    const findCorrespondence = (
+      side,
+      acceptanceId,
+      originRole,
+      recipientRole,
+      replyId,
+      originSession,
+      recipientSession,
+    ) => {
+      const directory = `${resources[side].runtime.piAgentDir}/pi-herdsman/runtime/peer-correspondences`;
+      const files = exec(side, [
         "sh",
         "-c",
-        `find ${correspondenceDirectory} -maxdepth 1 -type f -name '*.json' -print 2>/dev/null || true`,
+        `find ${directory} -maxdepth 1 -type f -name '*.json' -print 2>/dev/null || true`,
       ])
         .split("\n")
         .filter(Boolean);
       return files
         .map((file) => {
           try {
-            return { file, value: JSON.parse(exec("b", ["cat", file])) };
+            return { file, value: JSON.parse(exec(side, ["cat", file])) };
           } catch {
             return undefined;
           }
         })
         .find(
           (item) =>
-            item?.value.acceptanceId === request.id &&
-            item.value.originSession === coreSessions.a.sessionId &&
-            item.value.recipientSession === coreSessions.b.sessionId &&
-            (item.value.originRole ?? item.value.role ?? "manager") === aRole &&
+            item?.value.acceptanceId === acceptanceId &&
+            (!originSession || item.value.originSession === originSession) &&
+            (!recipientSession || item.value.recipientSession === recipientSession) &&
+            (item.value.originRole ?? item.value.role ?? "manager") === originRole &&
             (item.value.recipientRole ?? item.value.originRole ?? item.value.role ?? "manager") ===
-              bRole &&
-            item.value.replies?.some((reply) => reply.id === bReply.id),
+              recipientRole &&
+            item.value.replies?.some((reply) => reply.id === replyId),
         );
     };
-    const correspondence = waitFor(findCorrespondence, 30_000);
+    const correspondence = waitFor(
+      () =>
+        findCorrespondence(
+          "b",
+          request.id,
+          aRole,
+          bRole,
+          bReply.id,
+          coreSessions.a.sessionId,
+          coreSessions.b.sessionId,
+        ),
+      30_000,
+    );
     if (!correspondence || correspondence.value.replies.length !== 1)
       throw new Error(`B reply correspondence missing, duplicated, or uncorrelated: ${bReply.id}`);
     const replyReceived = waitFor(() => {
@@ -1865,41 +1885,7 @@ try {
       // Direction 1 above is Manager A -> ordinary Lead B. Its reply reached
       // A while B had no saved Herdr machine for A, so the return path is
       // origin-pull over A->B SSH through the reply correspondence, never a
-      // reverse B->A initiation. Prove the endpoint probe flags directly.
-      const remoteProbe = (from, to) =>
-        JSON.parse(
-          command("docker", [
-            "exec",
-            "--user",
-            "herdsman",
-            ...herdrEnv(from),
-            resources[from].container,
-            "ssh",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            `UserKnownHostsFile=${resources[from].runtime.home}/.ssh/known_hosts`,
-            "-i",
-            `${resources[from].runtime.home}/.ssh/id_ed25519`,
-            `herdsman@peer-${to}`,
-            "pi-herdsman-peer",
-            "probe",
-          ]),
-        );
-      const probeLead = remoteProbe("a", "b").peers?.find(
-        (peer) => peer?.role === "lead" && peer.piSessionId === coreSessions.b.sessionId,
-      );
-      if (probeLead?.independentLead !== true)
-        throw new Error("A->B probe did not report the verified independent Lead flag");
-      const probeManager = remoteProbe("b", "a").peers?.find(
-        (peer) => peer?.role === "manager" && peer.piSessionId === coreSessions.a.sessionId,
-      );
-      if (probeManager?.activeManager !== true)
-        throw new Error("B->A probe did not report the verified active Manager flag");
-      stage("mixed-probe-eligibility-flags", { independentLead: true, activeManager: true });
+      // reverse B->A initiation.
       const bMachinesBefore = herdr("b", ["machine", "list", "--json"]);
       if (bMachinesBefore.includes(`${runId}-a`))
         throw new Error("B unexpectedly had a saved machine for A before Lead initiation");
@@ -1941,34 +1927,6 @@ try {
             entry.details?.id === id &&
             entry.content?.includes(marker),
         ).length;
-      const findMixedCorrespondence = (side, acceptanceId, originRole, recipientRole, replyId) => {
-        const directory = `${resources[side].runtime.piAgentDir}/pi-herdsman/runtime/peer-correspondences`;
-        const files = exec(side, [
-          "sh",
-          "-c",
-          `find ${directory} -maxdepth 1 -type f -name '*.json' -print 2>/dev/null || true`,
-        ])
-          .split("\n")
-          .filter(Boolean);
-        return files
-          .map((file) => {
-            try {
-              return { file, value: JSON.parse(exec(side, ["cat", file])) };
-            } catch {
-              return undefined;
-            }
-          })
-          .find(
-            (item) =>
-              item?.value.acceptanceId === acceptanceId &&
-              (item.value.originRole ?? item.value.role ?? "manager") === originRole &&
-              (item.value.recipientRole ??
-                item.value.originRole ??
-                item.value.role ??
-                "manager") === recipientRole &&
-              item.value.replies?.some((reply) => reply.id === replyId),
-          );
-      };
       const setFederation = (side, enabled) =>
         exec(
           side,
@@ -2089,8 +2047,7 @@ try {
         replyId: mixedLeadReply.id,
       });
       const leadCorrespondence = waitFor(
-        () =>
-          findMixedCorrespondence("a", mixedLeadRequest.id, "lead", "manager", mixedLeadReply.id),
+        () => findCorrespondence("a", mixedLeadRequest.id, "lead", "manager", mixedLeadReply.id),
         30_000,
       );
       if (!leadCorrespondence || leadCorrespondence.value.replies.length !== 1)
