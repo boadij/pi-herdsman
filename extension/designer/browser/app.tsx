@@ -2,127 +2,51 @@ import { render } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import "./app.css";
 
-type Fields = Record<string, unknown>;
-type Source = { scope: string; path: string; audience?: string };
-type Layer = Source & {
-  supplied: Fields;
-  before?: Fields;
-  after: Fields;
-  skipped?: Record<string, string>;
-  body: string;
-  bodyAction: string;
-};
-type Inspection = {
-  definition: { category: string; name: string; frontmatter: Fields; body: string };
-  layers: Layer[];
-  bodyFragments: (Source & { body: string })[];
-};
-type Inventory = { definitions: Inspection[]; shared: Source[] };
+import { useEditor, type Open, type Draft } from "./editor.tsx";
+import {
+  applicable,
+  audiences,
+  groups,
+  title,
+  outcome,
+  result,
+  value,
+  declaration,
+  sourceName,
+  Trace,
+  type Inspection,
+  type Layer,
+  type Inventory,
+  type Options,
+  type Selection,
+  type Request,
+  type Shared,
+  type Source,
+} from "./matrix.tsx";
 
-const audiences = ["all", "agents", "coordinators", "leads", "managers"];
-const groups = {
-  Settings: ["name", "description", "enabled", "model", "thinking"],
-  Tools: ["tools", "excludeTools", "noTools", "noBuiltinTools"],
-  Extensions: ["extensions", "noExtensions"],
-  Skills: ["skills", "inheritSkills", "noSkills"],
-  Delegation: ["agents"],
-  Instructions: ["body", "bodyMode", "systemPromptMode"],
-  Context: ["inheritProjectContext", "inheritGlobalContext", "inheritAncestorContext"],
-  Permissions: ["permission"],
-};
-
-function title(key: string) {
-  return key === "body"
-    ? "Instructions"
-    : key.charAt(0).toUpperCase() + key.slice(1).replace(/[A-Z]/g, " $&").toLowerCase();
-}
-
-function value(x: unknown): string {
-  if (x === undefined) return "Not set";
-  if (x === "") return "Empty";
-  return typeof x === "string" ? x : JSON.stringify(x);
-}
-
-function result({ definition }: Inspection, field: string) {
-  return value(field === "body" ? definition.body : definition.frontmatter[field]);
-}
-
-function declaration(layer: Layer, field: string) {
-  if (field === "body") return title(layer.bodyAction);
-  if (!Object.hasOwn(layer.supplied, field)) return "—";
-  const supplied = layer.supplied[field];
-  const text = Array.isArray(supplied) && !supplied.length ? "Clear []" : value(supplied);
-  return layer.skipped?.[field] ? "Skipped · " + text : text;
-}
-
-function sourceName(source: Source) {
-  return title(source.scope) + " · " + title(source.audience ?? "named");
-}
-
-function Trace({ item, field }: { item: Inspection; field: string }) {
-  return (
-    <>
-      {field !== "bodyMode" && (
-        <>
-          <p>Effective</p>
-          <pre>{result(item, field)}</pre>
-        </>
-      )}
-      {item.layers.map((layer) => (
-        <section key={layer.path}>
-          <strong>{sourceName(layer)}</strong>
-          <code>{layer.path}</code>
-          <p>
-            {field === "body" ? "Action" : "Declared"} · {declaration(layer, field)}
-          </p>
-          {layer.skipped?.[field] && <p>Skipped: {layer.skipped[field]}</p>}
-          {field === "body" ? (
-            <pre>{layer.body}</pre>
-          ) : (
-            field !== "bodyMode" && (
-              <>
-                <pre>Before · {value(layer.before?.[field])}</pre>
-                <pre>After · {value(layer.after[field])}</pre>
-              </>
-            )
-          )}
-        </section>
-      ))}
-      {field === "body" && (
-        <section>
-          <strong>Surviving fragments in order</strong>
-          {item.bodyFragments.map((fragment) => (
-            <code key={fragment.path}>{fragment.path}</code>
-          ))}
-        </section>
-      )}
-    </>
-  );
-}
-
+type Target = { selection: Selection; present: boolean; path?: string };
 type Column = { layer: Layer; recipients: Inspection[] };
 
-function audienceColumns(definitions: Inspection[], audience: string) {
-  const columns = new Map<string, Column>();
-  for (const item of definitions) {
-    for (const layer of item.layers) {
-      if (layer.audience !== audience) continue;
-      const column = columns.get(layer.path) ?? { layer, recipients: [] };
-      column.recipients.push(item);
-      columns.set(layer.path, column);
-    }
-  }
-  const scopes = ["bundled", "global", "project", "private"];
-  return [...columns.values()].sort(
-    (a, b) => scopes.indexOf(a.layer.scope) - scopes.indexOf(b.layer.scope),
-  );
+function matches(a: Source, b: Source) {
+  return a.scope === b.scope && a.path === b.path;
+}
+function id(entry: Inspection | string) {
+  return typeof entry === "string"
+    ? entry
+    : entry.definition.category + ":" + entry.definition.name;
 }
 
 function Matrix({
   columns,
   item,
   choose,
+  targets,
+  openEditor,
+  view,
 }: {
+  targets: Target[];
+  view: string;
+  openEditor: Open;
   columns: Column[];
   item?: Inspection;
   choose: (item: Inspection) => void;
@@ -131,13 +55,54 @@ function Matrix({
   const [closed, collapse] = useState<string[]>([]);
   const [field, show] = useState<string>();
   const dialog = useRef<HTMLDialogElement>(null);
+  const missing = targets.filter((t) => !t.present);
+  const add = (scope?: string) => {
+    const choices = missing
+      .filter((t) => !scope || t.selection.scope === scope)
+      .map((t) => t.selection);
+    if (choices.length)
+      return (
+        <button
+          class="add"
+          aria-label={scope ? "Add " + scope + " layer" : "Add layer"}
+          onClick={() => openEditor({ choices })}
+        >
+          {scope ? "+" : "+ Add layer"}
+        </button>
+      );
+  };
+  function edit(key: string, layer?: Layer) {
+    const choices = targets
+      .filter((t) => {
+        if (layer && t.path !== layer.path) return false;
+        const x = t.selection;
+        return (
+          !key ||
+          ("audience" in x
+            ? applicable(
+                key,
+                x.audience === "all" || x.audience === "agents" ? undefined : "coordinator",
+              )
+            : applicable(key, x.category, x.name))
+        );
+      })
+      .map((t) => t.selection);
+    if (choices.length && key !== "name") openEditor({ choices, field: key });
+    else show(key);
+  }
   const filter = query.trim().toLowerCase();
   const sections = Object.entries(groups)
     .map(([name, keys]) => ({
       name,
       keys: keys.filter((key) => {
         if (
-          key !== "body" &&
+          ((key === "name" && !item) ||
+            !applicable(
+              key,
+              item?.definition.category ??
+                (view === "all" || view === "agents" ? undefined : "coordinator"),
+              item?.definition.name,
+            )) &&
           !columns.some(({ layer }) => Object.hasOwn(layer.supplied, key)) &&
           !(item && Object.hasOwn(item.definition.frontmatter, key))
         )
@@ -169,19 +134,28 @@ function Matrix({
   useLayoutEffect(() => {
     if (field !== undefined) dialog.current?.showModal();
   }, [field]);
-  if (!columns.length) return <p>No matching shared sources in named traces.</p>;
+  if (!columns.length)
+    return (
+      <>
+        <p>No matching shared sources in named traces.</p>
+        {add()}
+      </>
+    );
   return (
     <>
-      <input
-        type="search"
-        aria-label="Filter settings"
-        placeholder="Find setting or value…"
-        value={query}
-        onInput={(e) => {
-          search(e.currentTarget.value);
-          collapse([]);
-        }}
-      />
+      <div class="actions">
+        <input
+          type="search"
+          aria-label="Filter settings"
+          placeholder="Find setting or value…"
+          value={query}
+          onInput={(e) => {
+            search(e.currentTarget.value);
+            collapse([]);
+          }}
+        />
+        {add()}
+      </div>
       {!sections.length ? (
         <p>No matching settings.</p>
       ) : (
@@ -192,7 +166,7 @@ function Matrix({
                 <th rowSpan={2}>Setting</th>
                 {bands.map((band) => (
                   <th scope="colgroup" colSpan={band.span}>
-                    {title(band.scope)}
+                    {title(band.scope)} {add(band.scope)}
                   </th>
                 ))}
                 <th rowSpan={2}>{item ? "Effective" : "In traces"}</th>
@@ -200,7 +174,7 @@ function Matrix({
               <tr>
                 {columns.map(({ layer }) => (
                   <th scope="col" key={layer.path}>
-                    <button title={layer.path} onClick={() => show("")}>
+                    <button title={layer.path} onClick={() => edit("", layer)}>
                       {layer.audience ? title(layer.audience) : item?.definition.name}
                       <small>{layer.path.split(/[\\/]/).at(-1)}</small>
                     </button>
@@ -228,10 +202,21 @@ function Matrix({
                   {open &&
                     keys.map((key) => (
                       <tr key={key}>
-                        <th scope="row">{title(key)}</th>
+                        <th scope="row">
+                          <button onClick={() => edit(key)}>{title(key)}</button>
+                        </th>
                         {columns.map(({ layer }) => (
                           <td key={layer.path}>
-                            <button onClick={() => show(key)}>
+                            <button
+                              aria-label={
+                                title(key) +
+                                " · " +
+                                sourceName(layer) +
+                                " · " +
+                                declaration(layer, key)
+                              }
+                              onClick={() => edit(key, layer)}
+                            >
                               {item
                                 ? declaration(layer, key)
                                 : key === "body"
@@ -243,7 +228,16 @@ function Matrix({
                           </td>
                         ))}
                         <td>
-                          <button onClick={() => show(key)}>
+                          <button
+                            aria-label={
+                              title(key) +
+                              (item
+                                ? " · Effective · " +
+                                  (key === "bodyMode" ? "Actions" : result(item, key))
+                                : " · Recipients")
+                            }
+                            onClick={() => show(key)}
+                          >
                             {item
                               ? key === "bodyMode"
                                 ? "Actions"
@@ -283,7 +277,8 @@ function Matrix({
                 <code>{layer.path}</code>
                 {recipients.map((recipient) => {
                   const { category, name } = recipient.definition;
-                  const source = recipient.layers.find((entry) => entry.path === layer.path);
+                  const source = recipient.layers.find((entry) => matches(entry, layer));
+                  const note = outcome(recipient, layer.path, field);
                   return (
                     <details key={category + ":" + name}>
                       <summary>
@@ -292,6 +287,7 @@ function Matrix({
                           <>
                             {" "}
                             · {declaration(source, field)}
+                            {note && " · " + note}
                             {field !== "bodyMode" && " → " + result(recipient, field)}
                           </>
                         )}
@@ -310,22 +306,124 @@ function Matrix({
   );
 }
 
-function Designer({ definitions, shared }: Inventory) {
-  const [selected, select] = useState<Inspection | string>(definitions[0] ?? "all");
+type Data = { inventory?: Inventory; shared: Shared[] };
+
+async function read(request: Request): Promise<Data> {
+  try {
+    const inventory = await request<Inventory>({ type: "inventory" });
+    return { inventory, shared: inventory.shared };
+  } catch {
+    return { shared: await request<Shared[]>({ type: "shared" }) };
+  }
+}
+
+function Designer({
+  request,
+  options,
+  initial,
+  draft,
+}: {
+  request: Request;
+  options: Options;
+  initial: Data;
+  draft: Draft | null;
+}) {
+  const [{ inventory, shared }, update] = useState(initial);
+  const [message, notify] = useState("");
+  const [selection, select] = useState("");
   const [theme, appearance] = useState("system");
-  const item = typeof selected === "string" ? undefined : selected;
-  const columns =
-    typeof selected === "string"
-      ? audienceColumns(definitions, selected)
-      : selected.layers.map((layer) => ({ layer, recipients: [] }));
+  const saved = inventory?.definitions ?? [];
+  const { open, panel, preview } = useEditor(
+    request,
+    options,
+    saved,
+    draft,
+    async (notice, target) => {
+      if (target)
+        select("audience" in target ? target.audience : target.category + ":" + target.name);
+      notify(notice);
+      try {
+        update(await read(request));
+      } catch {
+        update({ shared: [] });
+        notify(notice + " · Refresh failed. Reopen Designer.");
+      }
+    },
+  );
+  const projected = new Map(saved.map((item) => [id(item), item]));
+  if (preview?.canSave) {
+    const after = new Set(preview.after.map(id));
+    for (const item of preview.before) if (!after.has(id(item))) projected.delete(id(item));
+    for (const item of preview.after) projected.set(id(item), item);
+  }
+  const definitions = [...projected.values()];
   const entries = [
-    ...audiences.filter((audience) => shared.some((source) => source.audience === audience)),
+    ...audiences.filter((a) => inventory?.audiences.some((x) => x.audience === a)),
     ...definitions,
   ];
+  const selected =
+    entries.find((x) => id(x) === selection) ?? definitions[0] ?? entries[0] ?? "all";
+  const item = typeof selected === "string" ? undefined : selected;
+  const view =
+    item?.definition.category === "chief"
+      ? "coordinators"
+      : item
+        ? item.definition.category + "s"
+        : String(selected);
+  const audience = inventory?.audiences.find((x) => x.audience === view);
+  const recipients = definitions.filter(({ definition: d }) =>
+    audience?.recipients.some((r) => r.category === d.category && r.name === d.name),
+  );
+  const sources = audience?.sources ?? [];
+  const columns: Column[] = item
+    ? item.layers.map((layer) => ({ layer, recipients: [] }))
+    : sources.flatMap((source) => {
+        const matching = recipients.filter((x) => x.layers.some((l) => matches(l, source)));
+        const layer = matching[0]?.layers.find((l) => matches(l, source));
+        return layer ? [{ layer, recipients: matching }] : [];
+      });
+  function writable(source: Shared) {
+    return (
+      source.present !== null &&
+      !source.readOnly &&
+      options.scopes.some((x) => x.scope === source.scope && x.audiences.includes(source.audience))
+    );
+  }
+  const trail =
+    inventory?.audiences.filter((a) =>
+      item
+        ? a.recipients.some(
+            (x) => x.category === item.definition.category && x.name === item.definition.name,
+          )
+        : a.audience === view || sources.some((s) => s.audience === a.audience),
+    ) ?? [];
+  const targets: Target[] = [];
+  if (item) {
+    const { category, name } = item.definition;
+    for (const { scope, categories } of options.scopes) {
+      if (!categories.includes(category)) continue;
+      const layer = item.layers.find((x) => !x.audience && x.scope === scope);
+      targets.push({ selection: { scope, category, name }, present: !!layer, path: layer?.path });
+    }
+  }
+  for (const source of sources) {
+    if (!writable(source) || (item?.definition.category === "chief" && source.scope !== "global"))
+      continue;
+    const { audience, scope, path, present } = source;
+    targets.push({
+      selection: { scope, audience },
+      path,
+      present: !!present || columns.some((c) => matches(c.layer, source)),
+    });
+  }
   const branches = ["shared", "agent", "lead", "manager", "chief"].map((category) => ({
     category,
     options: entries.filter((entry) =>
-      typeof entry === "string" ? category === "shared" : entry.definition.category === category,
+      typeof entry === "string"
+        ? category === "shared"
+          ? entry === "all" || entry === "coordinators"
+          : entry === category + "s"
+        : entry.definition.category === category,
     ),
   }));
   function label(entry: Inspection | string) {
@@ -355,7 +453,7 @@ function Designer({ definitions, shared }: Inventory) {
             <section>
               <strong>{title(category)}</strong>
               {options.map((entry) => (
-                <button aria-current={entry === selected} onClick={() => select(entry)}>
+                <button aria-current={entry === selected} onClick={() => select(id(entry))}>
                   {label(entry)}
                 </button>
               ))}
@@ -363,27 +461,87 @@ function Designer({ definitions, shared }: Inventory) {
           ))}
         </nav>
         <main>
-          <select
-            aria-label="Definition"
-            value={String(entries.indexOf(selected))}
-            onChange={(e) => select(entries[Number(e.currentTarget.value)])}
-          >
-            {branches.map(({ category, options }) => (
-              <optgroup label={title(category)}>
-                {options.map((entry) => (
-                  <option value={entries.indexOf(entry)}>{label(entry)}</option>
+          {message && <p role="status">{message}</p>}
+          {options.scopes.length > 0 && (
+            <button class="new" onClick={() => open({})}>
+              + New or repair
+            </button>
+          )}
+          {options.scopes.length === 0 && <small>Read only</small>}
+          {!inventory && (
+            <p role="alert">
+              Cannot read the full inventory. Open an authorized source by name or audience for
+              repair.
+            </p>
+          )}
+          {entries.length > 0 && (
+            <>
+              <select
+                aria-label="Definition"
+                value={String(entries.indexOf(selected))}
+                onChange={(e) => select(id(entries[Number(e.currentTarget.value)]))}
+              >
+                {branches.map(({ category, options }) => (
+                  <optgroup label={title(category)}>
+                    {options.map((entry) => (
+                      <option value={entries.indexOf(entry)}>{label(entry)}</option>
+                    ))}
+                  </optgroup>
                 ))}
-              </optgroup>
-            ))}
-          </select>
-          <h1>{label(selected)}</h1>
-          <p>
-            {item
-              ? title(item.definition.category) +
-                " · Effective configuration, not session capabilities."
-              : "Shared declarations · Inspect each recipient’s actual trace."}
-          </p>
-          <Matrix key={entries.indexOf(selected)} columns={columns} item={item} choose={select} />
+              </select>
+              <h1>{label(selected)}</h1>
+              <div class="trail">
+                {trail.map((x) => (
+                  <button aria-current={selected === x.audience} onClick={() => select(x.audience)}>
+                    {label(x.audience)}
+                  </button>
+                ))}
+              </div>
+              <p>
+                {item
+                  ? title(item.definition.category) +
+                    " · Effective configuration, not session capabilities."
+                  : "Shared declarations · Inspect each recipient’s actual trace."}
+              </p>
+              {preview?.canSave && <small>Showing the unsaved preview</small>}
+              <Matrix
+                key={id(selected)}
+                columns={columns}
+                item={item}
+                choose={(x) => select(id(x))}
+                targets={targets}
+                openEditor={open}
+                view={view}
+              />
+            </>
+          )}
+          {(!inventory
+            ? shared
+            : !item
+              ? sources.filter(
+                  (s) => s.present !== false && !columns.some((c) => matches(c.layer, s)),
+                )
+              : []
+          ).map((source) => (
+            <section>
+              <strong>
+                {sourceName(source)} ·{" "}
+                {source.present === null ? "Unavailable" : source.present ? "Present" : "Absent"}
+              </strong>
+              <code>{source.path}</code>
+              <p>{source.diagnostic ?? source.readOnly}</p>
+              {writable(source) && (
+                <button
+                  onClick={() =>
+                    open({ choices: [{ audience: source.audience, scope: source.scope }] })
+                  }
+                >
+                  Open shared source
+                </button>
+              )}
+            </section>
+          ))}
+          {panel}
         </main>
       </div>
     </div>
@@ -394,17 +552,26 @@ async function start(root: HTMLElement) {
   const token = location.hash.slice(1);
   history.replaceState(null, "", location.pathname);
   if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new Error("Missing launch credential");
-  const response = await fetch("/api", {
-    method: "POST",
-    redirect: "error",
-    cache: "no-store",
-    credentials: "omit",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-    body: JSON.stringify({ type: "inventory" }),
-  });
-  if (!response.ok) throw new Error("Inventory unavailable");
-  const inventory: Inventory = await response.json();
-  render(<Designer definitions={inventory.definitions} shared={inventory.shared} />, root);
+  const request: Request = async (operation) => {
+    const response = await fetch("/api", {
+      method: "POST",
+      redirect: "error",
+      cache: "no-store",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify(operation),
+    });
+    if (!response.ok) throw new Error("Request failed. Reopen Designer with a fresh link.");
+    const result = await response.json();
+    if (result?.error) throw new Error(result.error);
+    return result;
+  };
+  const [initial, options, draft] = await Promise.all([
+    read(request),
+    request<Options>({ type: "options" }),
+    request<Draft | null>({ type: "draft" }),
+  ]);
+  render(<Designer request={request} options={options} draft={draft} initial={initial} />, root);
 }
 
 const root = document.getElementById("app")!;

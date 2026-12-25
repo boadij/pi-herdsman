@@ -19,7 +19,7 @@ session with UI.
 | [`/herdsman-version`](#herdsman-version)                                | Inspect loaded build                   |
 | [`/herdsman-stats`](#herdsman-stats)                                    | Inspect token usage and cost           |
 | [`/herdsman-definitions`](#herdsman-definitions)                        | Inspect and edit definitions           |
-| [`/herdsman-designer`](#herdsman-designer)                              | Inspect definitions in a browser       |
+| [`/herdsman-designer`](#herdsman-designer)                              | Inspect and edit in a browser          |
 | [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]`    | Choose Agent layout                    |
 | [`/herdsman-stop`](#herdsman-stop)                                      | Emergency hierarchy stop               |
 | [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Switch or refresh Lead profile         |
@@ -343,13 +343,31 @@ shows the resulting configuration, not the capabilities of a running session.
   stored trust decision, so trust granted only for a session does not carry
   over. Press Ctrl+C to stop the CLI.
 
-Each launch covers one directory. Without confirmed trust, Designer reads only
-bundled and global sources, not project or repository-private sources.
+Open the temporary loopback link in a browser on the same machine. Remote
+access is not supported. Keep the link private: it grants access to definitions,
+including any permitted edits.
 
-Copy the temporary loopback link into a browser on the same machine. Keep the
-link private: it grants access to the definitions. Designer is read-only and
-does not support remote access. To edit definitions in Pi, use
-[`/herdsman-definitions`](#herdsman-definitions).
+Each launch covers one directory. Without confirmed project trust, only bundled
+and global sources are available. Bundled files are read-only. In Core, Leads
+can edit only named Agents and `agents/_shared.md`; other Core sessions cannot
+edit definitions.
+
+Choose a named definition or shared audience, then a scope. Where permitted,
+you can create Agents and custom Lead or Manager profiles, override a named
+definition, or add, change or remove shared defaults. Chief accepts only a
+global override. To disable a bundled Agent, set `enabled: false` in an override.
+
+- Draft one Markdown file at a time. If invalid definitions prevent the full
+  inventory from loading, you can still repair an identifiable, authorized
+  source as raw Markdown. Discarding a draft leaves the file untouched.
+- Preview resolves the draft without writing it. Check the target file, affected
+  definitions and any later overrides. Removing an override exposes the remaining
+  layers; deleting the last named source removes the definition. Designer blocks
+  deletions that would break known references. Global changes may affect other projects,
+  and repository-private changes apply across linked worktrees.
+- Save rechecks access, trust, the original file and the previewed impact.
+  If the target or impact has changed, review the current sources and preview
+  again. Each save changes only one file.
 
 ## `/herdsman-placement`
 

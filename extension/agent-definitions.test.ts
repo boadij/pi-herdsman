@@ -55,10 +55,16 @@ import {
   definitionEditTargets,
   readDefinitionEditSnapshot,
   sharedEditTargets,
+  sharedEditLineage,
   readSharedEditSnapshot,
   patchSharedSetting,
   prepareSharedEdit,
   commitSharedEdit,
+  sourceEditOptions,
+  sourceEditTemplate,
+  readSourceEditSnapshot,
+  prepareSourceEdit,
+  commitSourceEdit,
   NEW_SHARED_CONTENT,
   FLEXIBLE_LEAD_DEFINITION_NAME,
   ORCHESTRATOR_LEAD_DEFINITION_NAME,
@@ -3412,6 +3418,236 @@ test("merges effective frontmatter and preserves narrow override mutations", () 
   );
   assert.equal(enabledReset.changed, true);
   assert.doesNotMatch(readFileSync(disabled.path, "utf8"), /^enabled:/m);
+});
+
+test("shared lineage and direct repair do not require a valid inventory", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-lineage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(join(root, "global"), () => {
+    const context = { editing: "tui", projectRoot: root } as const;
+    const shared = { core: false, projectRoot: root };
+    const leads = sharedEditLineage(shared, "leads");
+    assert.deepEqual(
+      leads.map(({ scope, audience }) => scope + ":" + audience),
+      [
+        "global:all",
+        "global:coordinators",
+        "global:leads",
+        "project:all",
+        "project:coordinators",
+        "project:leads",
+      ],
+    );
+    const agents = sharedEditLineage(shared, "agents");
+    assert.deepEqual(
+      agents.map(({ audience }) => audience),
+      ["all", "agents", "all", "agents"],
+    );
+    mkdirSync(dirname(agents[1].path), { recursive: true });
+    writeFileSync(agents[0].path, "---\nthinking: [\n---");
+    writeFileSync(
+      join(dirname(agents[1].path), "broken.md"),
+      "---\nname: broken\nagents: [missing]\n---",
+    );
+    assert.throws(() => inspectDefinitionInventory(root), /_shared.md/u);
+    const snapshot = readSourceEditSnapshot(context, { scope: "global", audience: "all" });
+    assert.match(snapshot.diagnostic!, /_shared.md/u);
+    const proposal = prepareSourceEdit(snapshot, "---\nthinking: high\n---", context);
+    assert.match(proposal.diagnostic!, /missing agent definition missing/u);
+    const invalid = "---\nsystemPromptMode: replace\n---";
+    const failure = /systemPromptMode.*append/u;
+    assert.throws(() => prepareSourceEdit(snapshot, invalid, context), failure);
+    assert.throws(() => commitSourceEdit(context, { ...proposal, content: invalid }), failure);
+    assert.equal(readFileSync(snapshot.target.path, "utf8"), snapshot.content);
+    commitSourceEdit(context, proposal);
+    assert.equal(readFileSync(agents[0].path, "utf8"), proposal.content);
+    assert.throws(() => inspectDefinitionInventory(root), /missing agent definition missing/u);
+  });
+});
+
+test("repair reveals only pre-existing missing references of uncomposable recipients", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-shared-repair-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(root, () => {
+    const context = { editing: "tui" } as const;
+    const selection = { scope: "global", audience: "coordinators" } as const;
+    const lead = join(root, "coordinators", "leads", "custom.md");
+    mkdirSync(dirname(lead), { recursive: true });
+    const shared = join(root, "coordinators", "_shared.md");
+    writeFileSync(shared, "---\nsystemPromptMode: replace\n---");
+    writeFileSync(lead, "---\nname: custom\nagents: [missing]\n---");
+    assert.throws(() => inspectDefinitionInventory(), /systemPromptMode/u);
+    const snapshot = readSourceEditSnapshot(context, selection);
+    const repair = prepareSourceEdit(snapshot, NEW_SHARED_CONTENT, context);
+    assert.match(repair.diagnostic!, /custom references missing agent definition missing/u);
+    assert.throws(
+      () => prepareSourceEdit(snapshot, "---\nagents: [introduced]\n---", context),
+      /missing agent definition introduced/u,
+    );
+    const tui = { core: false };
+    const original = readSharedEditSnapshot(tui, { ...selection, path: shared });
+    assert.match(
+      prepareSharedEdit(original, null, tui).diagnostic!,
+      /missing agent definition missing/u,
+    );
+    writeFileSync(lead, "---\nname: custom\nagents: [other]\n---");
+    assert.throws(() => commitSourceEdit(context, repair), /changed/u);
+    commitSourceEdit(context, prepareSourceEdit(snapshot, null, context));
+    assert.throws(() => inspectDefinitionInventory(), /missing agent definition other/u);
+
+    // Removing a valid shared allowlist must not expose a broken fallback.
+    writeFileSync(shared, "---\nagents: [scout]\n---");
+    writeFileSync(lead, "---\nname: custom\n---");
+    writeFileSync(join(root, "_shared.md"), "---\nagents: [other]\n---");
+    const healthy = readSourceEditSnapshot(context, selection);
+    assert.throws(
+      () => prepareSourceEdit(healthy, null, context),
+      /missing agent definition other/u,
+    );
+  });
+});
+
+test("source edits preview creation, masking, fallback and impact through the resolver", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-source-edit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(join(root, "global"), () => {
+    const context = { editing: "tui", projectRoot: root } as const;
+    const selection = { category: "agent", name: "test: custom", scope: "project" } as const;
+    const snapshot = readSourceEditSnapshot(context, selection);
+    const content =
+      sourceEditTemplate(snapshot).replace("\n---\n", "\nthinking: high\n---\n") + "@./prompt.md";
+    const create = prepareSourceEdit(snapshot, content, context);
+    assert.deepEqual(create.before, []);
+    assert.equal(statSync(dirname(snapshot.target.path), { throwIfNoEntry: false }), undefined);
+    assert.throws(() => commitSourceEdit({ editing: "tui" }, create), /changed/u);
+    commitSourceEdit(context, create);
+    const inspect = () => inspectDefinition("agent", selection.name, context);
+    assert.deepEqual(create.after, [inspect()]);
+    assert.equal(readFileSync(snapshot.target.path, "utf8"), content);
+    const shared = readSourceEditSnapshot(context, { scope: "global", audience: "agents" });
+    const defaults = prepareSourceEdit(shared, "---\nthinking: low\n---\n", context);
+    assert.match(defaults.content!, /bodyMode: append/u);
+    const masked = defaults.after.find(({ definition }) => definition.name === selection.name)!;
+    assert.equal(masked.definition.frontmatter.thinking, "high");
+    assert.equal(masked.layers[0].supplied.thinking, "low");
+    writeFileSync(snapshot.target.path, content + "\nChanged");
+    assert.throws(() => commitSourceEdit(context, defaults), /changed/u);
+    const update = prepareSourceEdit(shared, defaults.content, context);
+    commitSourceEdit(context, update);
+    assert.equal(readFileSync(shared.target.path, "utf8"), update.content);
+    assert.deepEqual(
+      update.after.find(({ definition }) => definition.name === selection.name),
+      inspect(),
+    );
+    const overlay = readSourceEditSnapshot(context, { ...selection, scope: "global" });
+    commitSourceEdit(context, prepareSourceEdit(overlay, sourceEditTemplate(overlay), context));
+    const remove = prepareSourceEdit(readSourceEditSnapshot(context, selection), null, context);
+    assert.equal(remove.after[0].definition.frontmatter.thinking, "low");
+    commitSourceEdit(context, remove);
+    assert.deepEqual(remove.after, [inspect()]);
+  });
+});
+
+test("source edits repair by frontmatter identity and protect reverse delegation references", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-source-repair-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(root, () => {
+    const context = { editing: "tui" } as const;
+    const selection = { scope: "global", category: "agent", name: "worker" } as const;
+    const read = () => readSourceEditSnapshot(context, selection);
+    const path = join(root, "agents", "nested", "alias.md");
+    mkdirSync(dirname(path), { recursive: true });
+    const broken = join(root, "agents", "broken.md");
+    writeFileSync(broken, "---\nname: [bad\n---");
+    writeFileSync(path, "---\nname: worker\nthinking: invalid\n---");
+    const snapshot = read();
+    assert.equal(snapshot.target.path, path);
+    assert.match(snapshot.diagnostic!, /thinking/u);
+    assert.throws(() => prepareSourceEdit(snapshot, "---\nname: other\n---", context), /name/u);
+    assert.throws(
+      () => prepareSourceEdit(snapshot, "---\nname: worker\nbodyMode: append\n---", context),
+      /bodyMode/u,
+    );
+    const repair = prepareSourceEdit(snapshot, "---\nname: worker\n---\n", context);
+    assert.match(repair.diagnostic!, /broken.md/u);
+    commitSourceEdit(context, repair);
+    const remove = prepareSourceEdit(read(), null, context);
+    const manager = readSourceEditSnapshot(context, {
+      scope: "global",
+      category: "manager",
+      name: "custom",
+    });
+    commitSourceEdit(
+      context,
+      prepareSourceEdit(manager, "---\nname: custom\nagents: [worker]\n---", context),
+    );
+    assert.throws(
+      () => commitSourceEdit(context, remove),
+      /custom references missing agent definition worker/u,
+    );
+    const revise = prepareSourceEdit(read(), repair.content + "Rules", context);
+    assert.deepEqual(revise.references, ["manager:custom"]);
+    const disable = "---\nname: worker\nenabled: false\n---";
+    assert.equal(prepareSourceEdit(read(), disable, context).changed, true);
+    writeFileSync(join(root, "agents", "parent.md"), "---\nname: parent\nagents: [worker]\n---");
+    assert.throws(
+      () => prepareSourceEdit(read(), disable, context),
+      /parent references disabled agent definition worker/u,
+    );
+    writeFileSync(path, repair.content + "Other");
+    assert.throws(() => commitSourceEdit(context, revise), /changed/u);
+    writeFileSync(join(root, "agents", "worker.md"), repair.content!);
+    assert.throws(read, /Multiple definitions/u);
+    unlinkSync(path);
+    symlinkSync(broken, path);
+    assert.throws(read, /symlink/u);
+  });
+});
+
+test("source selections enforce session, scope, reservation and filename boundaries", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-source-policy-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  withPiAgentDir(root, () => {
+    const context = { editing: "tui", projectRoot: root } as const;
+    const core = { editing: "core-lead" } as const;
+    assert.deepEqual(sourceEditOptions(core), [
+      { scope: "global", categories: ["agent"], audiences: ["agents"] },
+    ]);
+    assert.deepEqual(sourceEditOptions({ editing: "restricted" }), []);
+    assert.throws(
+      () => readSourceEditSnapshot(core, { scope: "global", audience: "all" }),
+      /read-only/u,
+    );
+    assert.throws(
+      () => readSourceEditSnapshot(core, { scope: "global", category: "manager", name: "custom" }),
+      /read-only/u,
+    );
+    assert.throws(
+      () => readSourceEditSnapshot(context, { scope: "project", category: "chief", name: "chief" }),
+      /read-only/u,
+    );
+    const agent = (name: string) =>
+      readSourceEditSnapshot(context, { scope: "global", category: "agent", name });
+    for (const name of ["../other", "chief", "_shared", "x.example"])
+      assert.throws(() => agent(name), /reserved/iu);
+    mkdirSync(join(root, "agents"));
+    writeFileSync(join(root, "agents", "taken.md"), "---\nname: other\n---");
+    assert.throws(() => agent("taken"), /collision/u);
+    const chief = readSourceEditSnapshot(context, {
+      scope: "global",
+      category: "chief",
+      name: "chief",
+    });
+    const proposal = prepareSourceEdit(chief, sourceEditTemplate(chief), context);
+    assert.throws(
+      () => commitSourceEdit({ ...context, editing: "restricted" }, proposal),
+      /changed/u,
+    );
+    assert.throws(
+      () => prepareSourceEdit(chief, "---\nname: chief\nmodel: invalid\n---", context),
+      /model/u,
+    );
+  });
 });
 
 test("shared quick edits preserve local Markdown and modes, and confirm replacement separately", (t) => {

@@ -1,7 +1,8 @@
 import { realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readDesignerInventory, type DesignerContext } from "./inventory.ts";
+import { createEditSession } from "./edit-session.ts";
+import type { DesignerContext } from "./inventory.ts";
 import { startDesignerServer } from "./server.ts";
 
 type Access = {
@@ -16,6 +17,7 @@ export function createDesignerRuntime(
   let current:
     | {
         authorized: (incoming?: Access) => boolean;
+        edits: ReturnType<typeof createEditSession>;
         server: ReturnType<typeof startDesignerServer>;
       }
     | undefined;
@@ -23,6 +25,7 @@ export function createDesignerRuntime(
   async function close() {
     const previous = current;
     current = undefined;
+    previous?.edits.reset();
     if (previous) await (await previous.server).close();
   }
 
@@ -57,23 +60,16 @@ export function createDesignerRuntime(
       void close().catch(() => {});
       return false;
     }
+    const edits = createEditSession({ editing, ...(trusted && { projectRoot: cwd }) });
     const server = startDesignerServer({
       assetDirectory,
       isAuthorized: authorized,
       operation(input) {
         if (!authorized()) throw new Error("Designer access revoked");
-        if (
-          !input ||
-          typeof input !== "object" ||
-          !("type" in input) ||
-          input.type !== "inventory" ||
-          Object.keys(input).length !== 1
-        )
-          throw new Error("Invalid Designer operation");
-        return readDesignerInventory({ editing, ...(trusted && { projectRoot: cwd }) });
+        return edits.operation(input);
       },
     });
-    current = { authorized, server };
+    current = { authorized, edits, server };
     try {
       return (await server).launchUrl();
     } catch (error) {

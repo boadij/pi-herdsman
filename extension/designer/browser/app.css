@@ -39,6 +39,7 @@ header {
 }
 button,
 select,
+textarea,
 input {
   font: inherit;
   background: var(--surface);
@@ -217,7 +218,116 @@ pre {
   padding: 0.75rem;
   border-radius: 0.5rem;
 }
+
+.actions,
+.trail {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.6rem 0;
+}
+.actions input {
+  min-width: 0;
+  flex: 1;
+}
+.actions button {
+  flex-shrink: 0;
+}
+.actions select {
+  max-width: 42%;
+}
+button.add,
+button.new,
+.trail button {
+  color: var(--accent);
+  background: var(--selected);
+}
+button.new {
+  float: right;
+}
+thead button.add {
+  display: inline;
+  width: auto;
+  min-height: 0;
+  padding: 0.25rem 0.55rem;
+}
+th[scope="row"] button {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+.trail {
+  clear: both;
+  overflow: auto;
+}
+.trail button {
+  white-space: nowrap;
+  padding: 0.35rem 0.55rem;
+}
+.draft {
+  position: sticky;
+  bottom: 0.5rem;
+  z-index: 4;
+  padding: 0.8rem;
+  margin-top: 0.5rem;
+  background: var(--selected);
+  border: 1px solid var(--accent);
+  border-radius: 0.8rem;
+  max-height: 35dvh;
+  overflow: auto;
+}
+label {
+  display: block;
+  margin: 0.8rem 0;
+  color: var(--muted);
+}
+label input,
+label select,
+textarea,
+.pick {
+  display: block;
+  width: 100%;
+  margin-top: 0.3rem;
+}
+textarea {
+  resize: vertical;
+}
+fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+button.primary {
+  background: var(--accent);
+  color: var(--page);
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+[role="alert"] {
+  color: light-dark(#99251b, #ffa899);
+}
 @media (max-width: 52rem) {
+  button.new {
+    font-size: 0.875rem;
+  }
+  main > select[aria-label="Definition"] {
+    width: 53%;
+  }
+  .actions {
+    flex-wrap: wrap;
+  }
+  .actions input {
+    min-width: 4rem;
+  }
+  .matrix th[scope="row"] button {
+    min-height: 2.5rem;
+  }
+
   nav,
   h1 {
     display: none;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { inspectDefinition } from "../agent-definitions.ts";
-import { readDesignerInventory } from "./inventory.ts";
+import { readDesignerInventory, readDesignerSharedSources } from "./inventory.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "herdsman-inventory-"));
@@ -31,6 +31,15 @@ test("Designer projects real traces without expanding prompts and respects editi
     tui.shared.filter(({ present }) => present).map(({ audience }) => audience),
     ["all"],
   );
+  const agents = tui.audiences.find(({ audience }) => audience === "agents")!;
+  assert.deepEqual(
+    agents.sources.map(({ audience, present }) => [audience, present]),
+    [
+      ["all", true],
+      ["agents", false],
+    ],
+  );
+  assert.ok(agents.recipients.some(({ name }) => name === "reviewer"));
   for (const entry of tui.definitions) {
     const { category, name } = entry.definition;
     assert.deepEqual(entry, inspectDefinition(category, name));
@@ -46,17 +55,57 @@ test("Designer projects real traces without expanding prompts and respects editi
     tui.definitions.filter(({ definition }) => definition.category !== "agent"),
   );
   assert.equal(restricted.shared.length, 4);
+  assert.ok(restricted.audiences.every(({ audience }) => audience !== "agents"));
   assert.ok(restricted.shared.every(({ audience, readOnly }) => audience !== "agents" && readOnly));
 });
 
-test("inventory rejects broken Coordinator references", (t) => {
-  const leads = join(fixture(t), "coordinators", "leads");
+test("Leads inherit ordered shared sources while keeping named overrides in real traces", (t) => {
+  const root = fixture(t);
+  const coordinators = join(root, "coordinators");
+  const leads = join(coordinators, "leads");
+  mkdirSync(leads, { recursive: true });
+  writeFileSync(join(root, "_shared.md"), "---\nthinking: low\n---\n");
+  writeFileSync(join(coordinators, "_shared.md"), "---\nthinking: medium\n---\n");
+  writeFileSync(join(leads, "_shared.md"), "---\nthinking: high\n---\n");
+  writeFileSync(join(leads, "custom.md"), "---\nname: custom\nthinking: off\n---\n");
+  const { definitions, audiences } = readDesignerInventory({ editing: "tui" });
+  const view = audiences.find(({ audience }) => audience === "leads")!;
+  assert.deepEqual(
+    view.sources.map(({ audience }) => audience),
+    ["all", "coordinators", "leads"],
+  );
+  assert.ok(view.recipients.every(({ category }) => category === "lead"));
+  assert.ok(view.recipients.some(({ name }) => name === "custom"));
+  const custom = definitions.find(({ definition }) => definition.name === "custom")!;
+  assert.deepEqual(
+    custom.layers.map(({ supplied }) => supplied.thinking),
+    ["low", "medium", "high", "off"],
+  );
+  assert.equal(custom.definition.frontmatter.thinking, "off");
+});
+
+test("shared recovery survives malformed settings and unrelated strict discovery errors", (t) => {
+  const root = fixture(t);
+  const path = join(root, "_shared.md");
+  writeFileSync(path, "---\nmodel: [secret\n---\n");
+  assert.throws(() => readDesignerInventory({ editing: "tui" }));
+  const invalid = readDesignerSharedSources({ editing: "tui" }).find((s) => s.path === path)!;
+  assert.equal(invalid.present, true);
+  assert.ok(invalid.diagnostic && invalid.diagnostic.length <= 512);
+  assert.equal(invalid.readOnly, undefined);
+  assert.doesNotMatch(JSON.stringify(invalid), /secret/u);
+  writeFileSync(path, "---\nmodel: secret\n---\n");
+  const leads = join(root, "coordinators", "leads");
   mkdirSync(leads, { recursive: true });
   writeFileSync(join(leads, "custom.md"), "---\nname: custom\nagents: [missing-agent]\n---\n");
   assert.throws(
     () => readDesignerInventory({ editing: "tui" }),
     /references missing agent definition missing-agent/u,
   );
+  const valid = readDesignerSharedSources({ editing: "tui" }).find((s) => s.path === path)!;
+  assert.equal(valid.present, true);
+  assert.equal(valid.diagnostic, undefined);
+  assert.doesNotMatch(JSON.stringify(valid), /secret/u);
 });
 
 test(
@@ -66,6 +115,13 @@ test(
     const root = fixture(t);
     mkdirSync(join(root, "agents"));
     symlinkSync(join(root, "missing"), join(root, "agents", "redirect.md"));
+    assert.throws(() => readDesignerInventory({ editing: "tui" }), /symlinked definition/u);
+    symlinkSync(join(root, "missing"), join(root, "_shared.md"));
+    const sources = readDesignerSharedSources({ editing: "tui" });
+    const guarded = sources.find(({ audience }) => audience === "all")!;
+    assert.equal(guarded.present, null);
+    assert.ok(guarded.readOnly && guarded.diagnostic);
+    assert.ok(sources.some(({ present }) => present === false));
     assert.throws(() => readDesignerInventory({ editing: "tui" }), /symlinked definition/u);
   },
 );

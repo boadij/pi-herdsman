@@ -72,10 +72,22 @@ test("Designer links belong to one live Pi session, directory, trust decision an
   editing = "core-lead";
   await revoked(project);
   const lead = await open();
+  const begin = await inventory(lead, {
+    type: "begin",
+    selection: { scope: "project", audience: "agents" },
+  });
+  const { draftId } = (await begin.json()) as { draftId: string };
+  assert.ok(draftId);
+  const reopened = await open();
+  assert.equal(
+    ((await (await inventory(reopened, { type: "draft" })).json()) as { draftId: string }).draftId,
+    draftId,
+  );
   ctx.cwd = tmpdir();
-  await revoked(lead);
+  await revoked(reopened);
   ctx.cwd = cwd;
   const beforeSwitch = await open();
+  assert.equal(await (await inventory(beforeSwitch, { type: "draft" })).json(), null);
   id = "second";
   await revoked(beforeSwitch);
   await assert.rejects(open(), /active Pi session/);
