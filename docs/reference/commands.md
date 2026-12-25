@@ -380,6 +380,15 @@ Designer rechecks interface identity and certificate validity on requests
 and every five seconds; loss closes the listener. It does not configure
 firewalls, install trust or fall back to plaintext LAN.
 
+To intentionally rotate an invalid, expired or IP-mismatched identity,
+stop **every Designer instance** using the shared user-level
+`pi-herdsman/designer/` directory, including both Pi and CLI instances.
+Stopping just one may leave another using the same identity.
+Verify the host, address and storage path out of band. Remove
+only that host’s `key.pem` and `cert.pem` from the directory above, then
+remove the empty `designer/` directory. Relaunch and verify the new fingerprint.
+Designer never deletes or rotates an existing identity automatically.
+
 Each launch covers one directory. Without confirmed project trust, only bundled
 and global sources are available. Bundled files are read-only. In Core, Leads
 can edit only named Agents and `agents/_shared.md`; other Core sessions cannot

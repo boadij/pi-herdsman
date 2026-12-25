@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import {
   chmodSync,
   linkSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -71,6 +73,54 @@ function temporary(t: TestContext) {
 }
 
 test(
+  "LAN provisioning retries after generator failure without publishing a partial identity",
+  { skip },
+  (t) => {
+    const root = join(temporary(t), "data");
+    const load = () => lanCertificate(address, root);
+    t.mock.method(childProcess, "spawnSync", () => ({ status: null }), { times: 1 });
+    assert.throws(load, /Cannot verify Designer HTTPS identity/);
+    assert.deepEqual(readdirSync(root), []);
+    const identity = load();
+    assert.ok(identity.valid());
+    assert.equal(load().fingerprint, identity.fingerprint);
+  },
+);
+
+test(
+  "LAN provisioning rejects invalid generator output and preserves a concurrent identity",
+  { skip },
+  (t) => {
+    const agent = temporary(t);
+    const root = join(agent, "data");
+    const other = lanCertificate(address, join(agent, "other"));
+    t.mock.method(
+      childProcess,
+      "spawnSync",
+      () => ({ status: 0, stdout: Buffer.from(other.cert) }),
+      { times: 1 },
+    );
+    assert.throws(() => lanCertificate(address, root));
+    assert.deepEqual(readdirSync(root), []);
+
+    let winner: string | undefined;
+    t.mock.method(
+      childProcess,
+      "spawnSync",
+      (file: string, args: string[], options: object) => {
+        winner = lanCertificate(address, root).fingerprint;
+        return spawnSync(file, args, options);
+      },
+      { times: 1 },
+    );
+    assert.throws(() => lanCertificate(address, root));
+    assert.ok(winner);
+    assert.deepEqual(readdirSync(root), ["designer"]);
+    assert.equal(lanCertificate(address, root).fingerprint, winner);
+  },
+);
+
+test(
   "Designer persists one private identity and rejects redirection, unsafe modes, wrong keys, changed or additional SANs and expiry",
   { skip },
   (t) => {
@@ -85,6 +135,7 @@ test(
     assert.equal(statSync(directory).mode & 0o777, 0o700);
     assert.equal(statSync(key).mode & 0o777, 0o600);
     assert.throws(() => lanCertificate("192.168.10.3", root));
+    assert.ok(original.valid());
     chmodSync(key, 0o644);
     assert.equal(original.valid(), false);
     assert.throws(load);
@@ -122,13 +173,18 @@ test(
     writeFileSync(cert, extra.stdout);
     assert.throws(load);
     writeFileSync(cert, original.cert);
-    writeFileSync(key, lanCertificate(address, join(agent, "other")).key);
+    const wrongKey = lanCertificate(address, join(agent, "other")).key;
+    writeFileSync(key, wrongKey);
     assert.throws(load);
+    assert.ok(readFileSync(key).equals(wrongKey));
+    assert.equal(readFileSync(cert, "utf8"), original.cert);
     writeFileSync(key, original.key);
     assert.equal(load().fingerprint, original.fingerprint);
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     t.mock.timers.tick(91 * 86400000);
     assert.throws(load);
+    assert.ok(readFileSync(key).equals(original.key));
+    assert.equal(readFileSync(cert, "utf8"), original.cert);
   },
 );
 

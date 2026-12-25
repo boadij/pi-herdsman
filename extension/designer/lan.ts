@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
+import childProcess from "node:child_process";
 import { createPrivateKey, generateKeyPairSync, X509Certificate } from "node:crypto";
-import {
+import fs, {
   closeSync,
   constants,
   fstatSync,
@@ -9,6 +9,9 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { isIPv4 } from "node:net";
@@ -56,7 +59,8 @@ export function lanCertificate(address: string, root = herdsmanDataRoot()) {
   try {
     check(isIPv4(address) && isAbsolute(root) && process.getuid);
     const uid = process.getuid();
-    const directory = join(root, "designer");
+    const destination = join(root, "designer");
+    let directory = destination;
     const directoryId = (path: string) => {
       const stat = lstatSync(path, { bigint: true });
       check(stat.isDirectory() && stat.uid === BigInt(uid) && realpathSync.native(path) === path);
@@ -67,7 +71,8 @@ export function lanCertificate(address: string, root = herdsmanDataRoot()) {
     const parent = directoryId(agent);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const data = directoryId(root);
-    const fresh = mkdirSync(directory, { recursive: true, mode: 0o700 }) !== undefined;
+    const fresh = !lstatSync(destination, { throwIfNoEntry: false });
+    if (fresh) directory = fs.mkdtempSync(join(root, ".designer-"));
     const id = directoryId(directory);
     function stable() {
       check(
@@ -77,10 +82,25 @@ export function lanCertificate(address: string, root = herdsmanDataRoot()) {
       );
     }
     const files: (() => boolean)[] = [];
+    const cleanup: (() => void)[] = [];
     function material(name: string, create: () => Buffer | string) {
       stable();
       const path = join(directory, name);
-      if (fresh) writeFileSync(path, create(), { flag: "wx", mode: 0o600 });
+      if (fresh) {
+        const bytes = create();
+        stable();
+        const output = openSync(path, "wx", 0o600);
+        try {
+          const created = fstatSync(output, { bigint: true });
+          cleanup.push(() => {
+            const live = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+            if (live?.dev === created.dev && live.ino === created.ino) unlinkSync(path);
+          });
+          writeFileSync(output, bytes);
+        } finally {
+          closeSync(output);
+        }
+      }
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = fstatSync(fd, { bigint: true });
@@ -93,7 +113,7 @@ export function lanCertificate(address: string, root = herdsmanDataRoot()) {
         );
         const bytes = readFileSync(fd);
         files.push(() => {
-          const live = lstatSync(path, { bigint: true });
+          const live = lstatSync(join(directory, name), { bigint: true });
           return live.dev === stat.dev && live.ino === stat.ino && live.ctimeNs === stat.ctimeNs;
         });
         stable();
@@ -102,56 +122,71 @@ export function lanCertificate(address: string, root = herdsmanDataRoot()) {
         closeSync(fd);
       }
     }
-    const key = material("key.pem", () =>
-      generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
-        type: "pkcs8",
-        format: "pem",
-      }),
-    );
-    const cert = material("cert.pem", () => {
-      const result = spawnSync(
-        "openssl",
-        [
-          "req",
-          "-x509",
-          "-key",
-          join(directory, "key.pem"),
-          "-config",
-          "/dev/null",
-          "-subj",
-          "/CN=Herdsman Designer",
-          "-days",
-          "90",
-          "-addext",
-          "basicConstraints=critical,CA:FALSE",
-          "-addext",
-          "subjectAltName=IP:" + address,
-        ],
-        { cwd: "/", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16384 },
+    try {
+      const key = material("key.pem", () =>
+        generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
+          type: "pkcs8",
+          format: "pem",
+        }),
       );
-      check(result.status === 0);
-      stable();
-      return result.stdout;
-    });
-    const leaf = new X509Certificate(cert);
-    const valid = () => {
-      stable();
-      return (
-        files.every((current) => current()) &&
-        leaf.validFromDate.getTime() <= Date.now() &&
-        Date.now() < leaf.validToDate.getTime()
+      const cert = material("cert.pem", () => {
+        const result = childProcess.spawnSync(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-key",
+            join(directory, "key.pem"),
+            "-config",
+            "/dev/null",
+            "-subj",
+            "/CN=Herdsman Designer",
+            "-days",
+            "90",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-addext",
+            "subjectAltName=IP:" + address,
+          ],
+          { cwd: "/", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16384 },
+        );
+        check(result.status === 0);
+        stable();
+        return result.stdout;
+      });
+      const leaf = new X509Certificate(cert);
+      const valid = () => {
+        stable();
+        return (
+          files.every((current) => current()) &&
+          leaf.validFromDate.getTime() <= Date.now() &&
+          Date.now() < leaf.validToDate.getTime()
+        );
+      };
+      check(
+        valid() &&
+          !leaf.ca &&
+          leaf.subjectAltName === "IP Address:" + address &&
+          leaf.checkIP(address) === address &&
+          leaf.checkPrivateKey(createPrivateKey(key)) &&
+          leaf.verify(leaf.publicKey) &&
+          leaf.checkIssued(leaf),
       );
-    };
-    check(
-      valid() &&
-        !leaf.ca &&
-        leaf.subjectAltName === "IP Address:" + address &&
-        leaf.checkIP(address) === address &&
-        leaf.checkPrivateKey(createPrivateKey(key)) &&
-        leaf.verify(leaf.publicKey) &&
-        leaf.checkIssued(leaf),
-    );
-    return { key, cert: leaf.toString(), fingerprint: leaf.fingerprint256, valid };
+      if (fresh) {
+        // Publish both files together. POSIX rename cannot replace a nonempty identity.
+        check(!lstatSync(destination, { throwIfNoEntry: false }));
+        renameSync(directory, destination);
+        directory = destination;
+        check(valid());
+      }
+      return { key, cert: leaf.toString(), fingerprint: leaf.fingerprint256, valid };
+    } finally {
+      if (directory !== destination) {
+        stable();
+        for (const remove of cleanup) remove();
+        rmdirSync(directory);
+      }
+    }
   } catch {
     throw new Error(
       "Cannot verify Designer HTTPS identity. Check private agent storage, certificate IP and validity, matching key and OpenSSL support. Existing files are not replaced.",
