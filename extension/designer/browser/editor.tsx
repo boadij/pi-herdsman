@@ -200,6 +200,12 @@ function validate(change: Change): Change {
         value.some((x) => !x.trim() || /^[+-]$/.test(x.trim()))
       )
         throw new Error("Complete the " + title(field) + " entry.");
+      if (
+        field === "tools" &&
+        Array.isArray(value) &&
+        value.some((x) => x.includes(",") || x.trim() !== x)
+      )
+        throw new Error("Complete each tool name and leave the entry to preview.");
       return { field, value };
     }),
   };

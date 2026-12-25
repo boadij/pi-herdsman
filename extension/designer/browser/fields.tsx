@@ -14,13 +14,14 @@ function Collection({ field, local, update }: Control) {
   const relative = entries.every((entry) => /^[+-]/.test(entry));
   const policy =
     local == null ? "Inherit" : !entries.length ? "Clear" : relative ? "Modify" : "Replace";
-  function change(index: number, entry: string) {
-    const tokens = field === "tools" ? normalizedToolNames([entry]) : [entry];
-    update([
-      ...entries.slice(0, index),
-      ...(tokens.length ? tokens : [""]),
-      ...entries.slice(index + 1),
-    ]);
+  function change(index: number, ...next: string[]) {
+    update([...entries.slice(0, index), ...next, ...entries.slice(index + 1)]);
+  }
+  function finishTool(index: number, entry: string) {
+    // Don't let normalization silently discard an unfinished name.
+    if (/(?:^|,)\s*(?:,|$)/.test(entry)) return;
+    const tokens = normalizedToolNames([entry]);
+    if (tokens.length !== 1 || tokens[0] !== entry) change(index, ...tokens);
   }
   return (
     <>
@@ -47,7 +48,7 @@ function Collection({ field, local, update }: Control) {
       {field === "tools" && (
         <p>
           Without an earlier allowlist, modifiers apply to Pi’s tool selection. Exclusions apply
-          afterwards.
+          afterwards. Tab out of a comma-separated entry to split it into tools.
         </p>
       )}
       {entries.map((entry, i) => {
@@ -69,6 +70,7 @@ function Collection({ field, local, update }: Control) {
               autoCapitalize="off"
               spellcheck={false}
               onInput={(e) => change(i, sign + e.currentTarget.value)}
+              onBlur={field === "tools" ? () => finishTool(i, entry) : undefined}
             />
             <button
               aria-label={"Drop entry " + (i + 1)}
