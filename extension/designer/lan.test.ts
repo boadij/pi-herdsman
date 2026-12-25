@@ -83,7 +83,7 @@ test(
     assert.deepEqual(readdirSync(root), []);
     const identity = load();
     assert.ok(identity.valid());
-    assert.equal(load().fingerprint, identity.fingerprint);
+    assert.equal(load().cert, identity.cert);
   },
 );
 
@@ -108,7 +108,7 @@ test(
       childProcess,
       "spawnSync",
       (file: string, args: string[], options: object) => {
-        winner = lanCertificate(address, root).fingerprint;
+        winner = lanCertificate(address, root).cert;
         return spawnSync(file, args, options);
       },
       { times: 1 },
@@ -116,7 +116,7 @@ test(
     assert.throws(() => lanCertificate(address, root));
     assert.ok(winner);
     assert.deepEqual(readdirSync(root), ["designer"]);
-    assert.equal(lanCertificate(address, root).fingerprint, winner);
+    assert.equal(lanCertificate(address, root).cert, winner);
   },
 );
 
@@ -131,7 +131,7 @@ test(
     const cert = join(directory, "cert.pem");
     const load = () => lanCertificate(address, root);
     const original = load();
-    assert.equal(load().fingerprint, original.fingerprint);
+    assert.equal(load().cert, original.cert);
     assert.equal(statSync(directory).mode & 0o777, 0o700);
     assert.equal(statSync(key).mode & 0o777, 0o600);
     assert.throws(() => lanCertificate("192.168.10.3", root));
@@ -179,7 +179,7 @@ test(
     assert.ok(readFileSync(key).equals(wrongKey));
     assert.equal(readFileSync(cert, "utf8"), original.cert);
     writeFileSync(key, original.key);
-    assert.equal(load().fingerprint, original.fingerprint);
+    assert.equal(load().cert, original.cert);
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     t.mock.timers.tick(91 * 86400000);
     assert.throws(load);
@@ -189,7 +189,7 @@ test(
 );
 
 test(
-  "LAN verifies a browser-observed IP and fingerprint locally before issuing access, then revokes on route or identity change",
+  "LAN issues a private link directly after interface selection, then revokes on route or identity change",
   { skip },
   async (t) => {
     const cwd = temporary(t);
@@ -209,8 +209,6 @@ test(
     );
     t.after(() => designer.reset());
     const notifications: string[] = [];
-    let verify = "";
-    let observed = "";
     function visit(url: URL, headers: Record<string, string> = {}) {
       return new Promise<{ status?: number; text: string }>((resolve, reject) => {
         const api = url.pathname === "/api";
@@ -249,35 +247,21 @@ test(
       ui: {
         select: async (_: string, choices: string[]) => choices[0],
         notify: (message: string) => notifications.push(message),
-        input: async (message: string) => {
-          verify = message.match(/https:\/\/[^ ]+/)![0];
-          assert.equal(new URL(verify).hash, "");
-          assert.ok(message.includes("Expected IP SAN: 127.0.0.1"));
-          assert.ok(message.includes("Expected SHA-256: " + tls.fingerprint));
-          assert.match((await visit(new URL(verify))).text, /locked/);
-          for (const path of ["/", "/api", "/app.js"])
-            assert.equal((await visit(new URL(path, verify))).status, 401);
-          return observed;
-        },
+        input: async () => assert.fail("LAN launch must not prompt for certificate entry"),
       },
       sessionManager: { getSessionId: () => "first" },
       isProjectTrusted: () => true,
     } as unknown as ExtensionContext;
     await designer.reset(ctx);
     await assert.rejects(designer.show({ ...ctx, mode: "rpc" }, "lan"), /local Pi TUI/);
-    for (const answer of ["", "127.0.0.1 wrong", "127.0.0.2 " + tls.fingerprint]) {
-      observed = answer;
-      await assert.rejects(designer.show(ctx, "lan"), /not confirmed/);
-      await assert.rejects(visit(new URL(verify)));
-      assert.equal(notifications.length, 0);
-    }
-    observed = "127.0.0.1 " + tls.fingerprint;
     const launch = async () => {
       await designer.show(ctx, "lan");
       const notice = notifications.pop()!;
-      assert.ok(notice.includes(tls.fingerprint));
-      const api = new URL(notice.split("\n").at(-1)!);
-      assert.equal(api.origin, new URL(verify).origin);
+      assert.ok(notice.includes("not automatically trusted"));
+      assert.ok(notice.includes("never bypass"));
+      const link = new URL(notice.split("\n").at(-1)!);
+      assert.equal((await visit(new URL("/verify", link))).status, 404);
+      const api = new URL(link);
       api.pathname = "/api";
       return api;
     };

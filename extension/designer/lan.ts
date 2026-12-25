@@ -41,7 +41,6 @@ export function lanInterfaces(interfaces = networkInterfaces()) {
 }
 
 export type LanInterface = ReturnType<typeof lanInterfaces>[number];
-export type LanPrompt = (message: string, signal: AbortSignal) => Promise<string | undefined>;
 
 export function assigned(selected: LanInterface, interfaces = networkInterfaces()) {
   return lanInterfaces(interfaces).some(
@@ -179,7 +178,7 @@ export function lanCertificate(address: string, root = herdsmanDataRoot()) {
         directory = destination;
         check(valid());
       }
-      return { key, cert: leaf.toString(), fingerprint: leaf.fingerprint256, valid };
+      return { key, cert: leaf.toString(), valid };
     } finally {
       if (directory !== destination) {
         stable();

@@ -393,19 +393,15 @@ For **private LAN HTTPS**, use a trusted network and client:
    (10/8, 172.16/12 or 192.168/16) with a usable interface name and MAC are
    offered. USB Ethernet can qualify. This checks local assignment, not who
    can reach that address. Do not forward or proxy the port.
-2. On the intended browser inspect the credential-free verification URL.
-   **Do not bypass a certificate warning.** Use the browser’s certificate
-   viewer, never page text. Compare its values with the expected IP SAN and
-   SHA-256 shown locally. Enter the observed IP subject alternative name,
-   a space and the complete SHA-256 certificate fingerprint in Pi or the
-   terminal within five minutes. Cancel if either is unavailable. Reaching
-   the verification page alone proves nothing about server identity.
-3. Only a match releases the private link.
-   Use it only in that verified client. Stop if a warning appears, the
-   identity changes, or the browser cannot verify it. Each reopening needs
-   a new comparison; this is an operator check, not browser or peer attestation.
-   Safari testing established reachability only, not pre-warning fingerprint
-   and IP inspection. Other client and platform combinations remain unverified.
+2. Designer then shows one private HTTPS link directly. The self-signed
+   certificate is **not automatically trusted** by browsers. **Stop on any
+   certificate warning and never bypass it.** Designer cannot detect browser
+   trust or prevent a bypass. If the browser warns, stop and use loopback
+   or Tailscale Serve instead of LAN.
+3. Use the link only in the intended client on that trusted network. Each
+   launch issues a new expiring credential, so reopening needs a new link.
+   Browser certificate-warning behavior and other client and platform
+   combinations remain unverified.
 
 LAN requires POSIX ownership and permissions, an existing local Pi agent
 directory and a trusted OpenSSL with `req -addext` support for first use.
@@ -423,7 +419,7 @@ stop **every Designer instance** using the shared user-level
 Stopping just one may leave another using the same identity.
 Verify the host, address and storage path out of band. Remove
 only that host’s `key.pem` and `cert.pem` from the directory above, then
-remove the empty `designer/` directory. Relaunch and verify the new fingerprint.
+remove the empty `designer/` directory. Relaunch and inspect the new certificate before use.
 Designer never deletes or rotates an existing identity automatically.
 
 Each launch covers one directory. Without confirmed project trust, only bundled

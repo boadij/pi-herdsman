@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { realpathSync, statSync } from "node:fs";
-import { createInterface } from "node:readline/promises";
 import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { lanInterfaces, privateIPv4 } from "../extension/designer/lan.ts";
 import { createDesignerRuntime, designerLink } from "../extension/designer/runtime.ts";
@@ -13,7 +12,7 @@ async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") {
     process.stdout.write(
       usage +
-        "\nShow a temporary private link (loopback by default; --lan requires private IPv4 and browser certificate verification for HTTPS editing). Stop with Ctrl+C.\n--tailscale: " +
+        "\nShow a temporary private link (loopback by default; --lan requires private IPv4; the self-signed certificate is not automatically trusted, so stop on any certificate warning and never bypass it). Stop with Ctrl+C.\n--tailscale: " +
         serveNotice +
         "\n",
     );
@@ -51,18 +50,7 @@ async function main(args: string[]) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    async function prompt(message: string, signal: AbortSignal) {
-      const input = createInterface({ input: process.stdin, output: terminal });
-      input.once("SIGINT", stop);
-      input.once("close", stop);
-      try {
-        return await input.question(message + "\n> ", { signal });
-      } finally {
-        input.off("close", stop);
-        input.close();
-      }
-    }
-    const { url, fingerprint } = await runtime.open(
+    const { url } = await runtime.open(
       () => {
         let trusted = false;
         try {
@@ -84,10 +72,14 @@ async function main(args: string[]) {
             },
           }
         : selected
-          ? { kind: "lan", selected, prompt }
+          ? { kind: "lan", selected }
           : undefined,
     );
-    if (!stopped) terminal.write(designerLink(url, fingerprint) + "\nStop with Ctrl+C.\n");
+    if (!stopped)
+      terminal.write(
+        designerLink(url, tailscale ? "tailscale" : selected ? "lan" : "loopback") +
+          "\nStop with Ctrl+C.\n",
+      );
   } catch (error) {
     await runtime.close();
     if (!stopped) throw error;

@@ -4,14 +4,11 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createEditSession } from "./edit-session.ts";
 import type { DesignerContext } from "./inventory.ts";
 import { startDesignerServer } from "./server.ts";
-import { lanInterfaces, lanTransport, type LanInterface, type LanPrompt } from "./lan.ts";
+import { lanInterfaces, lanTransport, type LanInterface } from "./lan.ts";
 
 import { serveNotice, type ServeRequest, type ServeRunner } from "./serve.ts";
 
-type Route =
-  | { kind: "loopback" }
-  | { kind: "lan"; selected: LanInterface; prompt: LanPrompt }
-  | ServeRequest;
+type Route = { kind: "loopback" } | { kind: "lan"; selected: LanInterface } | ServeRequest;
 
 type Access = {
   cwd: string;
@@ -81,9 +78,9 @@ export function createDesignerRuntime(
         if (current?.server !== server || !matches(access()))
           throw new Error("Designer access changed");
         current.listener = listener;
-        const url = await listener.launchUrl(lan?.prompt);
+        const url = await listener.launchUrl();
         if (current?.server !== server) throw new Error("Designer access revoked");
-        return { url, fingerprint: listener.fingerprint };
+        return { url };
       } catch (error) {
         if (current?.server === server) await close().catch(() => {});
         throw error;
@@ -166,13 +163,9 @@ export function createSessionDesigner(
       if (!choice) return;
       const selected = interfaces[labels.indexOf(choice)];
       if (!selected) throw new Error("Unknown Designer interface");
-      route = {
-        kind,
-        selected,
-        prompt: (message, signal) => ctx.ui.input(message, undefined, { signal }),
-      };
+      route = { kind, selected };
     }
-    const { url, fingerprint } = await runtime.open(() => {
+    const { url } = await runtime.open(() => {
       if (
         !owner ||
         owner !== session ||
@@ -185,17 +178,18 @@ export function createSessionDesigner(
         throw new Error("Designer requires the active Pi session");
       return { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() === true, editing: editing(ctx) };
     }, route);
-    ctx.ui.notify(designerLink(url, fingerprint), "info");
+    ctx.ui.notify(designerLink(url, kind), "info");
   }
 
   return { reset, show };
 }
 
-export function designerLink(url: string, fingerprint?: string) {
-  const route = fingerprint
-    ? `LAN HTTPS · verified SHA-256 ${fingerprint}`
-    : url.startsWith("https:")
-      ? "Tailscale HTTPS"
-      : "loopback";
+export function designerLink(url: string, kind: Route["kind"] = "loopback") {
+  const route =
+    kind === "lan"
+      ? "LAN HTTPS. The self-signed certificate is not automatically trusted: stop on any certificate warning and never bypass it"
+      : kind === "tailscale"
+        ? "Tailscale HTTPS"
+        : "loopback";
   return `Herdsman Designer · temporary ${route} link (keep private):\n${url}`;
 }

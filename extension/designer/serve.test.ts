@@ -516,14 +516,9 @@ test(
     });
     const { route, runner } = fake();
     const address = "127.0.0.1";
-    let fingerprint = "";
     const runtime = createDesignerRuntime(
       cwd,
-      () => {
-        const tls = lanCertificate(address);
-        fingerprint = tls.fingerprint;
-        return { ...tls, address };
-      },
+      () => ({ ...lanCertificate(address), address }),
       runner,
     );
     t.after(() => runtime.close());
@@ -535,10 +530,8 @@ test(
     const lan = await runtime.open(access, {
       kind: "lan",
       selected: { address, internal: true, name: "fixture", mac: "02:00:00:00:00:01" },
-      prompt: async () => address + " " + fingerprint,
     });
     assert.equal(new URL(lan.url).hostname, address);
-    assert.equal(lan.fingerprint, fingerprint);
     assert.ok(existsSync(join(storage, "designer")));
   },
 );
@@ -578,8 +571,10 @@ test("CLI discloses certificate transparency and rejects mixed, duplicate and no
       env: { ...process.env, PATH: cwd },
       timeout: 5000,
     });
-    if (args[0] === "--help") assert.ok(result.stdout.includes(serveNotice));
-    else assert.match(result.stderr, args.length > 1 ? /Usage:/ : /terminal/);
+    if (args[0] === "--help") {
+      assert.ok(result.stdout.includes(serveNotice));
+      assert.ok(result.stdout.includes("never bypass"));
+    } else assert.match(result.stderr, args.length > 1 ? /Usage:/ : /terminal/);
   }
 });
 

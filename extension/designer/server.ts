@@ -7,7 +7,7 @@ import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 
-import type { LanPrompt, lanTransport } from "./lan.ts";
+import type { lanTransport } from "./lan.ts";
 import { createServe, type ServeRequest, type ServeRunner } from "./serve.ts";
 
 const shell = `<!doctype html>
@@ -36,7 +36,6 @@ export async function startDesignerServer(options: {
   const lan = options.lan?.();
   const ip = lan ? lan.address : "127.0.0.1";
   let monitor: NodeJS.Timeout | undefined;
-  let verifying: AbortController | undefined;
   const connections = new Set<Socket>();
   let credential: { bearer: Buffer; expires: number } | undefined;
   let closing: Promise<void> | undefined;
@@ -82,15 +81,7 @@ export async function startDesignerServer(options: {
       return reject(403);
     if (lan) {
       if (!active()) return;
-      if (!credential || Date.now() >= credential.expires) {
-        if (req.method === "GET" && req.url === "/verify")
-          return send(
-            200,
-            "Designer is locked. Inspect the certificate in your browser, not this page.",
-            "text/plain",
-          );
-        return reject(401);
-      }
+      if (!credential || Date.now() >= credential.expires) return reject(401);
     }
     if (req.method === "GET") {
       if (req.url === "/") return send(200, shell, "text/html");
@@ -182,7 +173,6 @@ export async function startDesignerServer(options: {
     revoked = true;
     credential = undefined;
     clearInterval(monitor);
-    verifying?.abort();
     server.closeAllConnections();
     for (const socket of connections) socket.destroy();
   }
@@ -204,8 +194,7 @@ export async function startDesignerServer(options: {
   return {
     revoke,
     close,
-    fingerprint: lan?.fingerprint,
-    async launchUrl(prompt?: LanPrompt) {
+    async launchUrl() {
       let expires: number | undefined;
       if (serve) {
         if (revoked || !options.isAuthorized()) throw new Error("Designer access revoked");
@@ -214,36 +203,7 @@ export async function startDesignerServer(options: {
         origin = "https://" + host;
         expires = issued.deadline;
       }
-      if (!active() || verifying) throw new Error("Designer access unavailable");
-      if (lan) {
-        credential = undefined;
-        const controller = new AbortController();
-        verifying = controller;
-        const timeout = setTimeout(() => controller.abort(), 5 * 60_000);
-        try {
-          const answer = await prompt?.(
-            `Inspect ${origin}/verify on the intended client. Do not bypass warnings.\n` +
-              `Expected IP SAN: ${ip}\nExpected SHA-256: ${lan.fingerprint}\n` +
-              "Enter the IP SAN and full SHA-256 separated by a space from the browser certificate viewer, not this prompt. Cancel if unavailable. A match enables all permitted edits.",
-            controller.signal,
-          );
-          const [san, fingerprint, extra] = answer?.trim().split(/\s+/) ?? [];
-          if (
-            controller.signal.aborted ||
-            san !== ip ||
-            extra !== undefined ||
-            !fingerprint ||
-            ![lan.fingerprint, lan.fingerprint.replaceAll(":", "")].includes(
-              fingerprint.toUpperCase(),
-            ) ||
-            !active()
-          )
-            throw new Error("Designer LAN certificate not confirmed; access withheld");
-        } finally {
-          clearTimeout(timeout);
-          verifying = undefined;
-        }
-      }
+      if (!active()) throw new Error("Designer access unavailable");
       const token = randomBytes(32).toString("base64url");
       credential = {
         bearer: Buffer.from("Bearer " + token),
