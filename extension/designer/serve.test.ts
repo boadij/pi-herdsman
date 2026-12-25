@@ -36,6 +36,12 @@ const web = (Proxy: string) => ({ [key]: { Handlers: { "/": { Proxy } } } });
 const mount = (proxy: string) => ({ TCP: { "443": { HTTPS: true } }, Web: web(proxy) });
 const live = (proxy: string) => ({ Foreground: { owned: mount(proxy) } });
 
+const alternate = (Proxy: string) => ({
+  TCP: { "8443": { HTTPS: true } },
+  Web: { [dns + ":8443"]: { Handlers: { "/": { Proxy } } } },
+  AllowFunnel: { [dns + ":8443"]: true },
+});
+
 function fake() {
   const events: string[] = [];
   const reports: string[] = [];
@@ -157,6 +163,28 @@ test("Serve requires exactly one new session with an exact backend and no public
   assert.deepEqual(reports, []);
 });
 
+test("Serve requires its backend to have a single Web proxy at issuance and renewal", async () => {
+  for (const config of [
+    { ...live(target), ...alternate(target) },
+    { Foreground: { owned: mount(target), other: alternate(target) } },
+  ]) {
+    const { state, serve } = fake();
+    state.onStart = () => config;
+    await assert.rejects(serve.issue(), /lost verification/);
+    await serve.stop();
+  }
+
+  const { state, serve, events } = fake();
+  state.onStart = (url) => ({ ...live(url), ...alternate("http://127.0.0.1:23456") });
+  await serve.issue();
+  await serve.issue();
+  state.config = { ...live(target), ...alternate(target) };
+  await assert.rejects(serve.issue(), /lost verification/);
+  assert.equal(serve.valid(), false);
+  assert.equal(events.filter((event) => event === "renew").length, 1);
+  await serve.stop();
+});
+
 test("monitor revokes on mount loss, replacement, competing handlers or Funnel; renewal cannot restore access", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   for (const config of [
@@ -166,6 +194,7 @@ test("monitor revokes on mount loss, replacement, competing handlers or Funnel; 
     { ...live(target), ...funnel },
     { Foreground: { owned: { ...mount(target), ...funnel } } },
     { ...live(target), AllowFunnel: null },
+    { Foreground: { owned: mount(target), other: alternate(target) } },
   ]) {
     const { serve, state, events } = fake();
     await serve.issue();

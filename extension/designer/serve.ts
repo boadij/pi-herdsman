@@ -55,7 +55,7 @@ function nodeName(value: unknown) {
 function snapshot(value: unknown, dns: string) {
   const root = record(value);
   const foreground = record(root.Foreground === undefined ? {} : root.Foreground);
-  const proxies = new Set<string>();
+  const proxies = new Map<string, number>();
   const routes: { session?: string; target?: string }[] = [];
   const endpoint = dns + ":443";
   function port(value: string) {
@@ -86,7 +86,7 @@ function snapshot(value: unknown, dns: string) {
       for (const [path, handler] of Object.entries(handlers)) {
         const { Proxy } = record(handler);
         check(path.startsWith("/") && (Proxy === undefined || typeof Proxy === "string"));
-        if (typeof Proxy === "string") proxies.add(Proxy);
+        if (typeof Proxy === "string") proxies.set(Proxy, (proxies.get(Proxy) ?? 0) + 1);
       }
     }
     if (!Object.hasOwn(tcp, "443") && !Object.hasOwn(web, endpoint)) return;
@@ -244,13 +244,14 @@ export function createServe(
     return bounded(runner.status(serve, signal), 5000, signal);
   };
   async function verify() {
-    const { routes } = snapshot(await read(true), dns);
+    const { routes, proxies } = snapshot(await read(true), dns);
     if (!routes.length && !session) return false;
     const match = routes[0];
     check(
       routes.length === 1 &&
         match.session &&
         match.target === target &&
+        proxies.get(target) === 1 &&
         !Object.hasOwn(before.foreground, match.session) &&
         (!session || match.session === session),
     );
