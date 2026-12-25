@@ -3971,6 +3971,7 @@ for (const scenario of [
   "delivered",
   "missing",
   "wrong run",
+  "conflicting reviewer status",
   "unread notification",
   "partial deep cleanup",
   "partial invalid status",
@@ -3999,7 +4000,9 @@ for (const scenario of [
         status: "failed",
       },
     });
-    const entries: unknown[] = [receipt(reviewer)];
+    const reviewerReceipt = receipt(reviewer);
+    if (scenario === "conflicting reviewer status") reviewerReceipt.details.status = "completed";
+    const entries: unknown[] = [reviewerReceipt];
     seedLeadRole(fakeContext(entries));
     const mailboxes = chain.map((state) => agentMailboxPath(WORKSPACE, state.agentLabel));
     for (const [index, state] of chain.entries()) {

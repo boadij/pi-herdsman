@@ -6224,7 +6224,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     context: ExtensionContext,
     state: ManagedAgentState,
     requestId: string,
-    parent?: ManagedAgentState,
+    receiptOwner?: ManagedAgentState | "current",
   ) => {
     const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
     const current = readAgentState(mailbox);
@@ -6253,10 +6253,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       (!sameAgentLaunch(result, current) || result.rootSessionId !== current.rootSessionId)
     )
       throw new Error("Durable result identity changed before cleanup");
+    const parent = receiptOwner === "current" ? undefined : receiptOwner;
     const entries = parent ? persistedOwnerEntries(parent) : context.sessionManager.getEntries();
     if ((parent?.piSessionId ?? context.sessionManager.getSessionId()) !== current.ownerSessionId)
       throw new Error("Direct owner changed before result cleanup");
-    if (parent) {
+    if (receiptOwner) {
       const expected = resultIdentity({ ...current, label: current.agentLabel }, requestId);
       const receipts = entries.filter(
         (entry) => agentResultDetails(entry)?.requestId === requestId,
@@ -6280,7 +6281,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     requestId: string,
     signal?: AbortSignal,
     assignmentLockHeld = false,
-    parent?: ManagedAgentState,
+    receiptOwner?: ManagedAgentState | "current",
   ): Promise<void> => {
     if (isFreshTerminalScope(state.workspaceId))
       fail("target_ambiguous", "Herdr TUI cannot settle this execution", "cleanup");
@@ -6292,7 +6293,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           paneId: state.paneId,
         });
     try {
-      const current = verifyCompletion(context, state, requestId, parent);
+      const current = verifyCompletion(context, state, requestId, receiptOwner);
       const presence = managedAgentPresence(
         current,
         await herdrSessionSnapshot(pi, context, signal),
@@ -6300,7 +6301,11 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (presence.kind === "unknown")
         throw new Error("Managed agent presence is unresolved during result cleanup");
       if (presence.kind === "live") {
-        if (parent && (!current.build || !sameRuntimeBuild(current.build, options.build)))
+        if (
+          receiptOwner &&
+          receiptOwner !== "current" &&
+          (!current.build || !sameRuntimeBuild(current.build, options.build))
+        )
           throw new Error("Nested live agent build changed before cleanup");
         const expected = {
           id: current.piSessionId,
@@ -6322,9 +6327,9 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           signal,
         );
       }
-      verifyCompletion(context, state, requestId, parent);
+      verifyCompletion(context, state, requestId, receiptOwner);
       removeResult(mailbox, requestId);
-      verifyCompletion(context, state, requestId, parent);
+      verifyCompletion(context, state, requestId, receiptOwner);
       removeAgentMailbox(mailbox);
       const runtime = runtimes.get(state.agentLabel);
       if (runtime && sameIdentity(recordDependencies.runtimeIdentityState(runtime), state))
@@ -6564,11 +6569,15 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       const plan = managedAgentCascadePlanFromSnapshot(snapshot, current, sameIdentity);
       const tree = [plan.parent, ...plan.descendants];
       const parents = new Map(tree.map(({ state }) => [state.piSessionId, state]));
+      const nestedResults = plan.descendants.some(({ state }) => state.completedRequestId);
+      const receiptOwner = (item: ManagedAgentSnapshot): ManagedAgentState | "current" => {
+        if (item === plan.parent) return "current";
+        const parent = parents.get(item.state.ownerSessionId);
+        if (!parent) throw new Error("Managed agent direct owner is unresolved");
+        return parent;
+      };
       const preflight = (remaining: readonly ManagedAgentSnapshot[]) => {
-        if (
-          !deliveredRootResultId ||
-          !plan.descendants.some(({ state }) => state.completedRequestId)
-        ) {
+        if (!deliveredRootResultId || !nestedResults) {
           assertManagedAgentCascadeSafe(remaining, sameIdentity, deliveredRootResultId);
           return;
         }
@@ -6576,14 +6585,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           options.scope?.kind === "managed-agent"
             ? options.managedAgentRootSessionId?.(context)
             : context.sessionManager.getSessionId();
-        if (
-          resultWork(
-            context.sessionManager.getEntries(),
-            { ...current, label: current.agentLabel },
-            deliveredRootResultId,
-          ) === "deliver"
-        )
-          throw new Error("Delivered root has no matching direct-owner receipt");
+
         for (const item of remaining) {
           const { state } = item;
           if (!root || state.rootSessionId !== root || !heldLocks?.has(durableIdentityKey(state)))
@@ -6596,10 +6598,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               (!state.build || !sameRuntimeBuild(state.build, options.build))
             )
               throw new Error("Nested live agent build changed before cleanup");
-            const parent = item === plan.parent ? undefined : parents.get(state.ownerSessionId);
-            if (item !== plan.parent && !parent)
-              throw new Error("Managed agent direct owner is unresolved");
-            verifyCompletion(context, state, requestId, parent);
+            verifyCompletion(context, state, requestId, receiptOwner(item));
           } else if (
             state.resultError ||
             readOwnerMessages(agentMailboxPath(state.workspaceId, state.agentLabel)).length
@@ -6619,7 +6618,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
               child.state.completedRequestId,
               signal,
               false,
-              parents.get(child.state.ownerSessionId),
+              receiptOwner(child),
             );
           else
             await closeSnapshot(
@@ -6646,7 +6645,14 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         }
       }
       if (deliveredRootResultId) {
-        await finalizeDeliveredRoot(context, current, deliveredRootResultId, signal, true);
+        await finalizeDeliveredRoot(
+          context,
+          current,
+          deliveredRootResultId,
+          signal,
+          true,
+          nestedResults ? receiptOwner(plan.parent) : undefined,
+        );
         return;
       }
       const parentSnapshot = (await snapshots(context, signal, true)).agents.find(({ state }) =>
