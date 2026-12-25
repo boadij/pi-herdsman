@@ -57,6 +57,8 @@ import support, {
   resultEntryDetails,
   leadExec,
   runScopedHerdrAlias,
+  seedLeadRole,
+  writePromptDefinition,
   setLeadEnvironment,
   setAgentEnvironment,
   startupExecutor,
@@ -3964,6 +3966,206 @@ test("live and lost result cleanup keeps a later request owned by the mailbox", 
     }
   }
 });
+
+for (const scenario of [
+  "delivered",
+  "missing",
+  "wrong run",
+  "conflicting reviewer status",
+  "unread notification",
+  "partial deep cleanup",
+  "partial invalid status",
+  "partial conflicting statuses",
+]) {
+  test(`restart with nested failed results: ${scenario}`, async (t) => {
+    setLeadEnvironment();
+    const completed = (agentLabel: string, ownerSessionId: string) => ({
+      ...managedState(agentLabel, undefined, recoveryIdentity(agentLabel)),
+      runId: randomUUID(),
+      ownerSessionId,
+      piSessionId: randomUUID(),
+      piSessionFile: join(realFs.realpathSync(testTmpRoot), `${agentLabel}.jsonl`),
+      completedRequestId: randomUUID(),
+    });
+    const reviewer = completed("nested-reviewer", LEAD_SESSION_ID);
+    const scout = completed("nested-scout", reviewer.piSessionId);
+    const chain = [reviewer, scout];
+    if (scenario.startsWith("partial ")) chain.push(completed("nested-leaf", scout.piSessionId));
+    const receipt = (state: typeof reviewer) => ({
+      type: "custom_message",
+      customType: "pi-herdsman-agent-result",
+      details: {
+        ...resultEntryDetails(state, state.completedRequestId),
+        agentDefinition: state.agentLabel,
+        status: "failed",
+      },
+    });
+    const reviewerReceipt = receipt(reviewer);
+    if (scenario === "conflicting reviewer status") reviewerReceipt.details.status = "completed";
+    const entries: unknown[] = [reviewerReceipt];
+    seedLeadRole(fakeContext(entries));
+    const mailboxes = chain.map((state) => agentMailboxPath(WORKSPACE, state.agentLabel));
+    for (const [index, state] of chain.entries()) {
+      const {
+        agentLabel,
+        piSessionId: id,
+        piSessionFile: path,
+        completedRequestId: requestId,
+      } = state;
+      const mailbox = mailboxes[index];
+      resetAgentMailbox(mailbox);
+      t.after(() => {
+        resetAgentMailbox(mailbox);
+        nativeSessions.delete(id);
+        realFs.rmSync(path, { force: true });
+      });
+      const assignment = {
+        requestId,
+        runId: state.runId,
+        ownerSessionId: state.ownerSessionId,
+        workspaceId: state.workspaceId,
+        agentLabel,
+        paneId: state.paneId,
+      };
+      writeAgentState(mailbox, state);
+      writeResult(mailbox, {
+        version: 5,
+        ...assignment,
+        status: "failed",
+        error: { code: "aborted", message: "Cancelled" },
+        completedAt: Date.now(),
+      });
+      if (state === scout && scenario === "unread notification")
+        writeOwnerMessage(mailbox, {
+          version: 5,
+          ...assignment,
+          messageId: randomUUID(),
+          piSessionId: id,
+          text: "Pending notification",
+          createdAt: Date.now(),
+        });
+      // The deepest generation lost its result just before mailbox removal.
+      if (index === 2) removeResult(mailbox, requestId);
+
+      const history: unknown[] = [
+        {
+          type: "custom",
+          customType: "pi-herdsman-agent-definition",
+          data: { sessionId: id, definition: agentLabel, label: agentLabel },
+        },
+        {
+          type: "custom",
+          customType: "pi-herdsman-agent-required-evidence",
+          data: {
+            version: 1,
+            sessionId: id,
+            ...assignment,
+            inheritedEvidence: [],
+            localEvidence: [],
+          },
+        },
+      ];
+      const child = chain[index + 1];
+      if (child && scenario !== "missing") {
+        const result = receipt(child);
+        if (scenario === "wrong run") result.details.runId = randomUUID();
+        if (index === 1 && scenario === "partial invalid status") result.details.status = "working";
+        if (index === 1 && scenario === "partial conflicting statuses")
+          history.push({ ...result, details: { ...result.details, status: "completed" } });
+        history.push(result);
+      }
+      const header = { type: "session", version: 3, id, cwd: state.cwd };
+      writeFileSync(
+        path,
+        [header, ...history].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+      );
+      nativeSessions.set(id, { id, path, cwd: state.cwd, entries: history });
+    }
+
+    const blocked = scenario !== "delivered" && scenario !== "partial deep cleanup";
+    const lifecycle = cascadeExecutor([]);
+    const launches: string[][] = [];
+    for (let attempt = 0; attempt < (blocked ? 1 : 2); attempt++) {
+      const pi = fakePi({
+        entries,
+        exec: (command, args) => {
+          if (
+            command === "herdr" &&
+            ["tab create", "pane split"].includes(args.slice(0, 2).join(" "))
+          )
+            launches.push(args);
+          return lifecycle.exec(command, args);
+        },
+      });
+      registerExtension!(pi.pi as never);
+      try {
+        await pi.events.get("session_start")![0](undefined, fakeContext(entries));
+        const error = () =>
+          entries.find((entry: any) => entry.customType === "pi_herdsman_cleanup_error");
+        await t.waitFor(() => assert.ok(error() || !readAgentState(mailboxes[0])));
+        assert.equal(pi.sent.length, 0);
+        assert.deepEqual(launches, []);
+        assert.equal(!!error(), blocked, JSON.stringify(error()) ?? scenario);
+        for (const [index, mailbox] of mailboxes.entries()) {
+          assert.equal(!!readAgentState(mailbox), blocked);
+          assert.equal(
+            !!readResult(mailbox, chain[index].completedRequestId),
+            blocked && index !== 2,
+          );
+        }
+        if (scenario === "unread notification")
+          assert.equal(readOwnerMessages(mailboxes[1]).length, 1);
+      } finally {
+        pi.events.get("session_shutdown")?.[0]();
+      }
+    }
+
+    if (scenario !== "delivered") return;
+    const definition = join(PI_AGENTS_DIR, `${reviewer.agentLabel}.md`);
+    const prompt = join(testTmpRoot, "nested-reviewer-prompt.md");
+    const startup = startupExecutor(
+      reviewer.agentLabel,
+      () => reviewer.piSessionId,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      "/tmp",
+      AGENT_ID,
+      false,
+      false,
+      false,
+      undefined,
+      reviewer.piSessionFile,
+      reviewer.piSessionId,
+    );
+    t.after(() => {
+      realFs.rmSync(definition, { force: true });
+      realFs.rmSync(prompt, { force: true });
+    });
+    writeFileSync(prompt, "Review changes");
+    writePromptDefinition(definition, reviewer.agentLabel, prompt);
+    const pi = fakePi({ entries, exec: startup.exec });
+    registerExtension!(pi.pi as never);
+    try {
+      const context = fakeContext(entries);
+      await pi.events.get("session_start")![0](undefined, context);
+      const resumed = await agentTool(pi, "continue").execute(
+        "resume-reviewer",
+        { session: reviewer.piSessionFile, task: "Review the revision" },
+        undefined,
+        undefined,
+        context,
+      );
+      assert.equal(resumed.details.ok, true, JSON.stringify(resumed.details));
+      assert.equal(resumed.details.session_id, reviewer.piSessionId);
+      assert.notEqual(resumed.details.run_id, reviewer.runId);
+    } finally {
+      pi.events.get("session_shutdown")?.[0]();
+      await startup.stopMailboxConsumer();
+    }
+  });
+}
 
 test("completed lost parent cleanup resolves descendants before its mailbox", async (t) => {
   for (const childLive of [true, false]) {

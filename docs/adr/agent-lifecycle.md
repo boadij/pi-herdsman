@@ -29,6 +29,11 @@ The mailbox version governs durable settlement and receipts across builds
 supporting the same record semantics. Live execution and control require
 matching builds. Preserve unsupported records and report diagnostics.
 
+Only the direct owner receives a terminal result. If cleanup is interrupted,
+a verified owning ancestor can finish it deepest-first after proving each
+retained completion and notification against its direct owner's session.
+A receipt proves delivery, not terminal identity or control authority.
+
 **Why:** A session, process and assignment have different lifetimes. Durable
 ownership supports recovery without guessing from current placement. Retirement
 preserves the working context for a reliable handoff.
