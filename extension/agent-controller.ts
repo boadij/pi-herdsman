@@ -1827,6 +1827,35 @@ export function allDirectChildrenAskBlocked(parent: ManagedAgentState): boolean 
   });
 }
 
+const resultIdentity = (
+  runtime: Pick<
+    Runtime,
+    | "runId"
+    | "ownerSessionId"
+    | "workspaceId"
+    | "label"
+    | "paneId"
+    | "cwd"
+    | "piSessionId"
+    | "piSessionFile"
+  >,
+  requestId: string,
+) => ({
+  runId: runtime.runId,
+  requestId,
+  ownerSessionId: runtime.ownerSessionId,
+  workspaceId: runtime.workspaceId,
+  agentLabel: runtime.label,
+  paneId: runtime.paneId,
+  cwd: runtime.cwd,
+  piSessionId: runtime.piSessionId,
+  piSessionFile: runtime.piSessionFile,
+});
+const matchesResult = (entry: unknown, expected: Record<string, unknown>) => {
+  const details = agentResultDetails(entry);
+  return !!details && Object.entries(expected).every(([key, value]) => details[key] === value);
+};
+
 export function hasUndeliveredDirectChildWork(
   parent: ManagedAgentState,
   entries: readonly unknown[],
@@ -1836,17 +1865,8 @@ export function hasUndeliveredDirectChildWork(
     Object.entries(expected).every(([key, value]) => details[key] === value);
   return directChildStates(parent).some(({ state }) => {
     if (state.resultError) return true;
-    const identity = (requestId: string) => ({
-      runId: state.runId,
-      requestId,
-      ownerSessionId: state.ownerSessionId,
-      workspaceId: state.workspaceId,
-      agentLabel: state.agentLabel,
-      paneId: state.paneId,
-      cwd: state.cwd,
-      piSessionId: state.piSessionId,
-      piSessionFile: state.piSessionFile,
-    });
+    const identity = (requestId: string) =>
+      resultIdentity({ ...state, label: state.agentLabel }, requestId);
     if (
       excludedResult &&
       [state.activeRequestId, state.completedRequestId].some(
@@ -1857,10 +1877,7 @@ export function hasUndeliveredDirectChildWork(
     if (state.activeRequestId) return true;
     if (!state.completedRequestId) return false;
     const expected = identity(state.completedRequestId);
-    return !entries.some((entry) => {
-      const details = agentResultDetails(entry);
-      return !!details && matches(details, expected);
-    });
+    return !entries.some((entry) => matchesResult(entry, expected));
   });
 }
 
@@ -6171,12 +6188,99 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           details,
         });
 
+  const persistedOwnerEntries = (parent: ManagedAgentState) => {
+    const entries = readPersistedSessionEntries(
+      parent,
+      (file) => readFileSync(file, "utf8"),
+      (file) => canonicalSessionPath(file) === file && statSync(file).isFile(),
+    );
+    const identity = sessionAgentIdentity(entries, parent.piSessionId);
+    const latest = entries
+      .filter(
+        (entry) =>
+          entry.type === "custom" && entry.customType === "pi-herdsman-agent-required-evidence",
+      )
+      .at(-1);
+    const assignment =
+      latest?.type === "custom" ? (latest.data as Record<string, unknown>) : undefined;
+    if (
+      !identity ||
+      identity.label !== parent.agentLabel ||
+      (parent.agentDefinition && identity.definition !== parent.agentDefinition) ||
+      !assignment ||
+      assignment.sessionId !== parent.piSessionId ||
+      assignment.requestId !== (parent.activeRequestId ?? parent.completedRequestId) ||
+      assignment.runId !== parent.runId ||
+      assignment.ownerSessionId !== parent.ownerSessionId ||
+      assignment.workspaceId !== parent.workspaceId ||
+      assignment.agentLabel !== parent.agentLabel ||
+      assignment.paneId !== parent.paneId
+    )
+      throw new Error("Saved direct owner identity changed before result cleanup");
+    return entries;
+  };
+
+  const verifyCompletion = (
+    context: ExtensionContext,
+    state: ManagedAgentState,
+    requestId: string,
+    parent?: ManagedAgentState,
+  ) => {
+    const mailbox = agentMailboxPath(state.workspaceId, state.agentLabel);
+    const current = readAgentState(mailbox);
+    if (
+      !current ||
+      !sameIdentity(current, state) ||
+      current.activeRequestId ||
+      current.completedRequestId !== requestId ||
+      current.resultError ||
+      current.pendingInterrupt ||
+      current.pendingAskId
+    )
+      throw new Error("Managed agent changed before result cleanup");
+    const handoff = readUnacknowledgedRequest(mailbox, current);
+    if (handoff && handoff.requestId !== requestId)
+      throw new Error("Managed agent has newer mailbox work");
+    if (
+      readdirSync(mailbox).some(
+        (name) => /^result-.*\.json$/.test(name) && name !== `result-${requestId}.json`,
+      )
+    )
+      throw new Error("Managed agent has a conflicting durable result");
+    const result = readResult(mailbox, requestId);
+    if (
+      result &&
+      (!sameAgentLaunch(result, current) || result.rootSessionId !== current.rootSessionId)
+    )
+      throw new Error("Durable result identity changed before cleanup");
+    const entries = parent ? persistedOwnerEntries(parent) : context.sessionManager.getEntries();
+    if ((parent?.piSessionId ?? context.sessionManager.getSessionId()) !== current.ownerSessionId)
+      throw new Error("Direct owner changed before result cleanup");
+    if (parent) {
+      const expected = resultIdentity({ ...current, label: current.agentLabel }, requestId);
+      const receipts = entries.filter(
+        (entry) => agentResultDetails(entry)?.requestId === requestId,
+      );
+      const status = result?.status ?? agentResultDetails(receipts[0])?.status;
+      if (
+        !receipts.length ||
+        (status !== "completed" && status !== "failed") ||
+        receipts.some((entry) => !matchesResult(entry, { ...expected, status }))
+      )
+        throw new Error("Nested result has no matching direct-owner receipt");
+    }
+    if (!confirmedOwnerMessages(mailbox, current, entries))
+      throw new Error("Owner notification receipt is still unconfirmed");
+    return current;
+  };
+
   const finalizeDeliveredRoot = async (
     context: ExtensionContext,
     state: ManagedAgentState,
     requestId: string,
     signal?: AbortSignal,
     assignmentLockHeld = false,
+    parent?: ManagedAgentState,
   ): Promise<void> => {
     if (isFreshTerminalScope(state.workspaceId))
       fail("target_ambiguous", "Herdr TUI cannot settle this execution", "cleanup");
@@ -6188,34 +6292,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           paneId: state.paneId,
         });
     try {
-      let current = readAgentState(mailbox);
-      const sameIdentity = (
-        candidate: ManagedAgentState | undefined,
-      ): candidate is ManagedAgentState =>
-        !!candidate &&
-        candidate.runId === state.runId &&
-        candidate.ownerSessionId === state.ownerSessionId &&
-        candidate.workspaceId === state.workspaceId &&
-        candidate.agentLabel === state.agentLabel &&
-        candidate.paneId === state.paneId &&
-        candidate.piSessionId === state.piSessionId &&
-        sameSessionPath(candidate.piSessionFile, state.piSessionFile) &&
-        sameCwd(candidate.cwd, state.cwd);
-      const hasNewerWork = (candidate: ManagedAgentState) =>
-        [
-          candidate.activeRequestId,
-          candidate.completedRequestId,
-          readUnacknowledgedRequest(mailbox, candidate)?.requestId,
-        ].some((id) => !!id && id !== requestId);
-      if (
-        !sameIdentity(current) ||
-        current.activeRequestId ||
-        current.completedRequestId !== requestId ||
-        hasNewerWork(current)
-      )
-        throw new Error("Managed agent changed before result cleanup");
-      if (!clearConfirmedOwnerMessages(mailbox, current, context))
-        throw new Error("Owner notification receipt is still unconfirmed");
+      const current = verifyCompletion(context, state, requestId, parent);
       const presence = managedAgentPresence(
         current,
         await herdrSessionSnapshot(pi, context, signal),
@@ -6223,6 +6300,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (presence.kind === "unknown")
         throw new Error("Managed agent presence is unresolved during result cleanup");
       if (presence.kind === "live") {
+        if (parent && (!current.build || !sameRuntimeBuild(current.build, options.build)))
+          throw new Error("Nested live agent build changed before cleanup");
         const expected = {
           id: current.piSessionId,
           path: current.piSessionFile,
@@ -6243,29 +6322,13 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           signal,
         );
       }
-      current = readAgentState(mailbox);
-      if (
-        !sameIdentity(current) ||
-        current.activeRequestId ||
-        current.completedRequestId !== requestId ||
-        hasNewerWork(current)
-      )
-        throw new Error("Managed agent changed during result cleanup");
-      if (!clearConfirmedOwnerMessages(mailbox, current, context))
-        throw new Error("Owner notification receipt is still unconfirmed");
+      verifyCompletion(context, state, requestId, parent);
       removeResult(mailbox, requestId);
-      const after = readAgentState(mailbox);
-      if (
-        sameIdentity(after) &&
-        !after.activeRequestId &&
-        after.completedRequestId === requestId &&
-        !hasNewerWork(after)
-      ) {
-        if (!clearConfirmedOwnerMessages(mailbox, after, context))
-          throw new Error("Owner notification receipt is still unconfirmed");
-        removeAgentMailbox(mailbox);
-      }
-      invalidateRuntime(state.agentLabel);
+      verifyCompletion(context, state, requestId, parent);
+      removeAgentMailbox(mailbox);
+      const runtime = runtimes.get(state.agentLabel);
+      if (runtime && sameIdentity(recordDependencies.runtimeIdentityState(runtime), state))
+        invalidateRuntime(state.agentLabel);
     } finally {
       release?.();
     }
@@ -6300,8 +6363,20 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       let current = readAgentState(mailbox);
       if (!current || !sameIdentity(current, state))
         fail("target_ambiguous", "Managed agent changed before close", "close");
-      if (preserveOwnerMessages && !clearConfirmedOwnerMessages(mailbox, current, context))
-        throw new Error("Owner notification receipt is still unconfirmed");
+      const assertUnfinished = () => {
+        if (!preserveOwnerMessages) return;
+        const latest = readAgentState(mailbox);
+        if (
+          !latest ||
+          !sameIdentity(latest, state) ||
+          latest.completedRequestId ||
+          latest.activeRequestId !== state.activeRequestId ||
+          latest.resultError ||
+          readOwnerMessages(mailbox).length
+        )
+          throw new Error("Descendant mailbox has unresolved work");
+      };
+      assertUnfinished();
       if (hasDurableResult(mailbox, current))
         fail(
           "target_ambiguous",
@@ -6417,8 +6492,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         }
       }
       try {
-        if (preserveOwnerMessages && !clearConfirmedOwnerMessages(mailbox, current, context))
-          throw new Error("Owner notification receipt is still unconfirmed");
+        assertUnfinished();
         removeAgentMailbox(mailbox);
       } catch (error) {
         const message = `Agent pane closed but mailbox cleanup failed: ${String(error)}`;
@@ -6439,7 +6513,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           (current.lastAck?.accepted && current.lastAck.requestId === pending.requestId))
       )
         pendingStarts.delete(state.agentLabel);
-      invalidateRuntime(state.agentLabel, state.workspaceId, true);
+      if (runtime && sameIdentity(recordDependencies.runtimeIdentityState(runtime), current))
+        invalidateRuntime(state.agentLabel, state.workspaceId, true);
       report?.onClosed?.({
         state: current,
         definition: snapshot.agentDefinition,
@@ -6487,26 +6562,74 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (!snapshot.agents.some(({ state }) => sameIdentity(state, current)))
         fail("target_ambiguous", "Managed agent changed before close", "close");
       const plan = managedAgentCascadePlanFromSnapshot(snapshot, current, sameIdentity);
-      assertManagedAgentCascadeSafe(
-        [plan.parent, ...plan.descendants],
-        sameIdentity,
-        deliveredRootResultId,
-      );
+      const tree = [plan.parent, ...plan.descendants];
+      const parents = new Map(tree.map(({ state }) => [state.piSessionId, state]));
+      const preflight = (remaining: readonly ManagedAgentSnapshot[]) => {
+        if (
+          !deliveredRootResultId ||
+          !plan.descendants.some(({ state }) => state.completedRequestId)
+        ) {
+          assertManagedAgentCascadeSafe(remaining, sameIdentity, deliveredRootResultId);
+          return;
+        }
+        const root =
+          options.scope?.kind === "managed-agent"
+            ? options.managedAgentRootSessionId?.(context)
+            : context.sessionManager.getSessionId();
+        if (
+          resultWork(
+            context.sessionManager.getEntries(),
+            { ...current, label: current.agentLabel },
+            deliveredRootResultId,
+          ) === "deliver"
+        )
+          throw new Error("Delivered root has no matching direct-owner receipt");
+        for (const item of remaining) {
+          const { state } = item;
+          if (!root || state.rootSessionId !== root || !heldLocks?.has(durableIdentityKey(state)))
+            throw new Error("Delivered result subtree ownership is unresolved");
+          const requestId = item === plan.parent ? deliveredRootResultId : state.completedRequestId;
+          if (requestId) {
+            if (
+              item !== plan.parent &&
+              item.presence.kind === "live" &&
+              (!state.build || !sameRuntimeBuild(state.build, options.build))
+            )
+              throw new Error("Nested live agent build changed before cleanup");
+            const parent = item === plan.parent ? undefined : parents.get(state.ownerSessionId);
+            if (item !== plan.parent && !parent)
+              throw new Error("Managed agent direct owner is unresolved");
+            verifyCompletion(context, state, requestId, parent);
+          } else if (
+            state.resultError ||
+            readOwnerMessages(agentMailboxPath(state.workspaceId, state.agentLabel)).length
+          )
+            throw new Error("Descendant mailbox has unresolved work");
+          assertManagedAgentCascadeSafe([item], sameIdentity, requestId);
+        }
+      };
+      preflight(tree);
       for (const [index, child] of plan.descendants.entries()) {
-        assertManagedAgentCascadeSafe(
-          [plan.parent, ...plan.descendants.slice(index)],
-          sameIdentity,
-          deliveredRootResultId,
-        );
+        if (index) preflight([plan.parent, ...plan.descendants.slice(index)]);
         try {
-          await closeSnapshot(
-            context,
-            child,
-            signal,
-            report,
-            false,
-            deliveredRootResultId !== undefined,
-          );
+          if (deliveredRootResultId && child.state.completedRequestId)
+            await finalizeDeliveredRoot(
+              context,
+              child.state,
+              child.state.completedRequestId,
+              signal,
+              false,
+              parents.get(child.state.ownerSessionId),
+            );
+          else
+            await closeSnapshot(
+              context,
+              child,
+              signal,
+              report,
+              false,
+              deliveredRootResultId !== undefined,
+            );
           if (readAgentState(agentMailboxPath(child.state.workspaceId, child.state.agentLabel)))
             fail("internal_failure", "Descendant mailbox cleanup is unresolved", "close", {
               ids: {
@@ -6822,36 +6945,8 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     ownerMessageWatchers.set(runtime.mailboxPath, stop);
     check();
   };
-  const resultIdentity = (
-    runtime: Pick<
-      Runtime,
-      | "runId"
-      | "ownerSessionId"
-      | "workspaceId"
-      | "label"
-      | "paneId"
-      | "cwd"
-      | "piSessionId"
-      | "piSessionFile"
-    >,
-    requestId: string,
-  ) => ({
-    runId: runtime.runId,
-    requestId,
-    ownerSessionId: runtime.ownerSessionId,
-    workspaceId: runtime.workspaceId,
-    agentLabel: runtime.label,
-    paneId: runtime.paneId,
-    cwd: runtime.cwd,
-    piSessionId: runtime.piSessionId,
-    piSessionFile: runtime.piSessionFile,
-  });
   const resultKey = (runtime: Runtime, requestId: string) =>
     JSON.stringify(Object.values(resultIdentity(runtime, requestId)));
-  const matchesResult = (entry: unknown, expected: Record<string, unknown>) => {
-    const details = agentResultDetails(entry);
-    return !!details && Object.entries(expected).every(([key, value]) => details[key] === value);
-  };
   // Session history determines remaining work, not authority to act on a terminal.
   const resultWork = (
     entries: readonly unknown[],
@@ -7130,17 +7225,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         const sameResult = [state.activeRequestId, state.completedRequestId]
           .filter((id): id is string => !!id)
           .some((id) => {
-            const candidate = {
-              runId: state.runId,
-              requestId: id,
-              ownerSessionId: state.ownerSessionId,
-              workspaceId: state.workspaceId,
-              agentLabel: state.agentLabel,
-              paneId: state.paneId,
-              cwd: state.cwd,
-              piSessionId: state.piSessionId,
-              piSessionFile: state.piSessionFile,
-            };
+            const candidate = resultIdentity({ ...state, label: state.agentLabel }, id);
             return Object.entries(excluded).every(
               ([key, value]) => candidate[key as keyof typeof candidate] === value,
             );
@@ -7429,16 +7514,12 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     }
     return submitted;
   };
-  const clearConfirmedOwnerMessages = (
+  const confirmedOwnerMessages = (
     mailbox: string,
     state: ManagedAgentState,
-    context: ExtensionContext,
+    entries: readonly unknown[],
   ): boolean => {
     const ownerMessages = readOwnerMessages(mailbox);
-    if (!ownerMessages.length) return true;
-    if (context.sessionManager.getSessionId() !== state.ownerSessionId)
-      throw new Error("Owner session changed before notification cleanup");
-    const entries = context.sessionManager.getEntries();
     for (const ownerMessage of ownerMessages) {
       if (
         ownerMessage.runId !== state.runId ||
@@ -7451,8 +7532,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       )
         throw new Error("Owner notification identity changed before cleanup");
       if (!hasDeliveredOwnerMessage(entries, ownerMessage)) return false;
-      removeOwnerMessage(mailbox, ownerMessage.messageId);
-      submittedOwnerMessages.delete(`${mailbox}:${ownerMessage.messageId}`);
     }
     return true;
   };
@@ -7625,6 +7704,14 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       if (readOwnerMessages(runtime.mailboxPath).length) return false;
       if (managedAgent && !ownsDescendants && listAgentStateIssues().length === 0)
         await finalizeDeliveredRoot(context, state, result.requestId, signal);
+      else if (ownsDescendants)
+        await withQuiescedTree(
+          context,
+          state.piSessionId,
+          state.workspaceId,
+          (held) => closeCascade(context, state, signal, result.requestId, undefined, held),
+          signal,
+        );
       else await closeCascade(context, state, signal, result.requestId);
       return true;
     } catch (error) {

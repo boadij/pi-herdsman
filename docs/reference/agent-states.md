@@ -32,6 +32,12 @@ An owner reply resolves the existing question and resumes the assignment,
 not a new task. Nonblocking owner notifications do not resolve the assignment;
 cleanup waits for confirmed receipt of accepted notifications.
 
+After restart, an owning ancestor can finish cleanup of nested results
+already delivered to their direct owners. It checks the saved owner sessions
+without relaunching Agents or replaying results. Missing or conflicting
+receipts, newer work or uncertain terminal identity block cleanup. The
+affected labels remain occupied until cleanup succeeds.
+
 A delegating Agent cannot publish a final result while ordinary direct-Agent
 work or undelivered child results remain. Stopping cascades through verified
 owned descendants first; unresolved identity prevents destructive guessing.
