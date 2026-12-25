@@ -8,6 +8,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 
 import type { LanPrompt, lanTransport } from "./lan.ts";
+import { createServe, type ServeRequest, type ServeRunner } from "./serve.ts";
 
 const shell = `<!doctype html>
 <html lang="en"><meta charset="utf-8">
@@ -20,6 +21,8 @@ const maxBytes = 1024 * 1024;
 export async function startDesignerServer(options: {
   assetDirectory: string;
   lan?: () => ReturnType<typeof lanTransport>;
+  serve?: ServeRequest;
+  runner?: ServeRunner;
   onRevoked?: () => void;
   isAuthorized: () => boolean;
   operation: (operation: unknown) => unknown | Promise<unknown>;
@@ -29,6 +32,7 @@ export async function startDesignerServer(options: {
       flag: constants.O_RDONLY | constants.O_NOFOLLOW,
     });
   const [script, style] = await Promise.all([asset("app.js"), asset("app.css")]);
+  if (options.serve && options.lan) throw new Error("Choose one Designer route");
   const lan = options.lan?.();
   const ip = lan ? lan.address : "127.0.0.1";
   let monitor: NodeJS.Timeout | undefined;
@@ -36,18 +40,17 @@ export async function startDesignerServer(options: {
   const connections = new Set<Socket>();
   let credential: { bearer: Buffer; expires: number } | undefined;
   let closing: Promise<void> | undefined;
+  let revoked = false;
 
   function active() {
     try {
-      if (!closing && (!lan || lan.valid()) && options.isAuthorized()) return true;
+      if (!revoked && (!lan || lan.valid()) && (!serve || serve.valid()) && options.isAuthorized())
+        return true;
     } catch {
       // An unavailable session cannot establish continued authority.
     }
     credential = undefined;
-    if (lan && !closing) {
-      void close().catch(() => {});
-      options.onRevoked?.();
-    }
+    if ((lan || serve) && !revoked) lost();
     return false;
   }
 
@@ -69,6 +72,7 @@ export async function startDesignerServer(options: {
       send(status, '{"error":"Request rejected"}');
     }
 
+    if (revoked || (serve && (!credential || !serve.valid()))) return reject(401);
     const headers = req.headersDistinct;
     if (
       headers.host?.length !== 1 ||
@@ -151,24 +155,65 @@ export async function startDesignerServer(options: {
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing Designer address");
-  const host = `${ip}:${address.port}`;
-  const origin = `${lan ? "https" : "http"}://${host}`;
-  function close() {
+  let host = `${ip}:${address.port}`;
+  let origin = `${lan ? "https" : "http"}://${host}`;
+  const serve =
+    options.serve &&
+    createServe(
+      options.assetDirectory,
+      address.port,
+      {
+        ...options.serve,
+        beforeStart() {
+          if (revoked || !options.isAuthorized()) throw new Error("Designer access revoked");
+          options.serve?.beforeStart?.();
+        },
+      },
+      lost,
+      options.runner,
+    );
+  function lost() {
+    revoke();
+    options.onRevoked?.();
+    void close().catch(() => {});
+  }
+  function revoke() {
+    if (revoked) return;
+    revoked = true;
     credential = undefined;
     clearInterval(monitor);
     verifying?.abort();
-    closing ??= new Promise<void>((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-      server.closeAllConnections();
-      for (const socket of connections) socket.destroy();
-    });
+    server.closeAllConnections();
+    for (const socket of connections) socket.destroy();
+  }
+  function close() {
+    revoke();
+    closing ??= (async () => {
+      try {
+        await serve?.stop();
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+          server.closeAllConnections();
+        });
+      }
+    })();
     return closing;
   }
   if (lan) monitor = setInterval(active, 5000);
   return {
+    revoke,
     close,
     fingerprint: lan?.fingerprint,
     async launchUrl(prompt?: LanPrompt) {
+      let expires: number | undefined;
+      if (serve) {
+        if (revoked || !options.isAuthorized()) throw new Error("Designer access revoked");
+        const issued = await serve.issue();
+        host = issued.dns;
+        origin = "https://" + host;
+        expires = issued.deadline;
+      }
       if (!active() || verifying) throw new Error("Designer access unavailable");
       if (lan) {
         credential = undefined;
@@ -200,7 +245,10 @@ export async function startDesignerServer(options: {
         }
       }
       const token = randomBytes(32).toString("base64url");
-      credential = { bearer: Buffer.from("Bearer " + token), expires: Date.now() + 30 * 60_000 };
+      credential = {
+        bearer: Buffer.from("Bearer " + token),
+        expires: expires ?? Date.now() + 30 * 60_000,
+      };
       return origin + "/#" + token;
     },
   };

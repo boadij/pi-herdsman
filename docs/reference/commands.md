@@ -348,6 +348,36 @@ it grants access to definitions and all permitted edits for 30 minutes. Reopenin
 Designer in Pi replaces the previous credential. Switching routes closes the
 old listener and discards its draft before trying the new route.
 
+For **Tailscale HTTPS**, run `/herdsman-designer --tailscale` and confirm in
+the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
+an interactive terminal. **Serve requests a public certificate for the
+host’s DNS name. That name can appear in public certificate-transparency
+logs.** The private link still grants all permitted edits.
+
+- Host: use a trusted Tailscale CLI on PATH with its daemon running, an online
+  node, HTTPS already enabled by the tailnet admin, operator permission and
+  port 443 free in Serve. Windows is unsupported. Containers need the same
+  prerequisites; Designer does not detect container setups or change settings.
+- Client: use a browser on an authorized tailnet device with MagicDNS resolution.
+  Stop on any certificate warning. Live Serve behavior and client compatibility
+  have not been verified.
+- Designer starts a temporary foreground Serve proxy to a loopback-only backend.
+  It checks the private mount before issuing or renewing access, then polls
+  every five seconds after each check. Conflicts, Funnel or mount loss revoke
+  access when detected, not necessarily immediately. A dispatched save may
+  finish after revocation. Reopen explicitly in Pi to renew before expiry.
+- The owner bounds normal expiry and parent-death cleanup while the owner
+  itself survives: its deadline or parent-pipe EOF triggers teardown of its
+  own child. If the owner itself is forcibly killed, **forwarding lifetime
+  is not proven bounded**. The CLI child may survive until daemon purge or
+  restart. There is no cross-launch cleanup guarantee.
+- Only detection, revocation and the cleanup attempt are bounded while the
+  parent remains available. Designer revokes data access first, checks for
+  disappearance and reports uncertain cleanup for manual recovery. Inspect
+  `tailscale serve status` and stop the stale foreground process. The inert
+  backend port is released after bounded checks and another process may reuse
+  it while still forwarded. Designer never resets other Serve settings.
+
 For **private LAN HTTPS**, use a trusted network and client:
 
 1. Run `/herdsman-designer --lan` in the local Pi TUI and choose the exact

@@ -2489,15 +2489,19 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         true,
       );
       pi.registerCommand("herdsman-designer", {
-        description: "Show a private Designer link on loopback or private LAN HTTPS",
-        getArgumentCompletions: (prefix) => completeValues(["--lan"], prefix),
+        description:
+          "Show a private Designer link on loopback, private LAN HTTPS or Tailscale Serve",
+        getArgumentCompletions: (prefix) => completeValues(["--lan", "--tailscale"], prefix),
         handler: async (rawArgs, ctx) => {
           const args = rawArgs.trim();
-          if (args && args !== "--lan") {
-            ctx.ui.notify("Usage: /herdsman-designer [--lan]", "error");
+          if (args && args !== "--lan" && args !== "--tailscale") {
+            ctx.ui.notify("Usage: /herdsman-designer [--lan | --tailscale]", "error");
             return;
           }
-          await leadRuntimes.showDesigner(ctx, args === "--lan");
+          await leadRuntimes.showDesigner(
+            ctx,
+            args === "--lan" ? "lan" : args === "--tailscale" ? "tailscale" : "loopback",
+          );
         },
       });
       if (!coreLead) {

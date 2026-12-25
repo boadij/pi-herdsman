@@ -92,6 +92,7 @@ test(
       "designer.js.map",
       "designer/app.js",
       "designer/app.css",
+      "designer/serve-owner.mjs",
       "peer-bridge.js",
       "peer-bridge.js.map",
     ])

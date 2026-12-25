@@ -126,6 +126,7 @@ const expectedDist = new Set([
   "dist/designer.js.map",
   "dist/designer/app.js",
   "dist/designer/app.css",
+  "dist/designer/serve-owner.mjs",
   "dist/peer-bridge.js",
   "dist/peer-bridge.js.map",
   ...expectedDefinitions,

@@ -54,6 +54,10 @@ export async function buildDistribution(root, dist) {
     jsxImportSource: "preact",
     banner: { js: `/*! Preact\n${license}*/` },
   });
+  cpSync(
+    resolve(root, "extension/designer/serve-owner.mjs"),
+    resolve(dist, "designer/serve-owner.mjs"),
+  );
   for (const directory of ["agents", "coordinators"])
     cpSync(resolve(root, "extension", directory), resolve(dist, directory), {
       recursive: true,

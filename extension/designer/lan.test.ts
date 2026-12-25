@@ -264,16 +264,16 @@ test(
       isProjectTrusted: () => true,
     } as unknown as ExtensionContext;
     await designer.reset(ctx);
-    await assert.rejects(designer.show({ ...ctx, mode: "rpc" }, true), /local Pi TUI/);
+    await assert.rejects(designer.show({ ...ctx, mode: "rpc" }, "lan"), /local Pi TUI/);
     for (const answer of ["", "127.0.0.1 wrong", "127.0.0.2 " + tls.fingerprint]) {
       observed = answer;
-      await assert.rejects(designer.show(ctx, true), /not confirmed/);
+      await assert.rejects(designer.show(ctx, "lan"), /not confirmed/);
       await assert.rejects(visit(new URL(verify)));
       assert.equal(notifications.length, 0);
     }
     observed = "127.0.0.1 " + tls.fingerprint;
     const launch = async () => {
-      await designer.show(ctx, true);
+      await designer.show(ctx, "lan");
       const notice = notifications.pop()!;
       assert.ok(notice.includes(tls.fingerprint));
       const api = new URL(notice.split("\n").at(-1)!);

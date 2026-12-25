@@ -75,7 +75,13 @@ test(
       assert.notEqual(normal, portableEntry);
       const normalDirectory = dirname(normal);
       assert.equal(dirname(normalDirectory), join(realpathSync(root), ".core-build"));
-      for (const path of ["designer.js", "designer.js.map", "designer/app.js", "designer/app.css"])
+      for (const path of [
+        "designer.js",
+        "designer.js.map",
+        "designer/app.js",
+        "designer/app.css",
+        "designer/serve-owner.mjs",
+      ])
         assert.equal(realpathSync(join(root, "dist", path)), join(normalDirectory, path));
       const observer = join(normalDirectory, helper);
       assert.equal(statSync(observer).mode & 0o777, 0o755);

@@ -1,0 +1,530 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { lanCertificate } from "./lan.ts";
+import { createDesignerRuntime, createSessionDesigner } from "./runtime.ts";
+import {
+  createServe,
+  serveNotice,
+  startOwner,
+  type ServeRequest,
+  type ServeRunner,
+} from "./serve.ts";
+
+const dns = "node.example";
+const key = dns + ":443";
+const self = { Online: true, DNSName: "Node.Example.", CapMap: { https: null } };
+const proof = { BackendState: "Running", Self: self, CertDomains: [dns] };
+const target = "http://127.0.0.1:12345";
+const funnel = { AllowFunnel: { [key]: true } };
+const web = (Proxy: string) => ({ [key]: { Handlers: { "/": { Proxy } } } });
+const mount = (proxy: string) => ({ TCP: { "443": { HTTPS: true } }, Web: web(proxy) });
+const live = (proxy: string) => ({ Foreground: { owned: mount(proxy) } });
+
+function fake() {
+  const events: string[] = [];
+  const reports: string[] = [];
+  const route: ServeRequest = {
+    kind: "tailscale",
+    beforeStart: () => events.push("notice"),
+    report: (message) => reports.push(message),
+  };
+  const state = {
+    config: {} as unknown,
+    node: proof as unknown,
+    backend: "",
+    lose: () => {},
+    onStart: live as (url: string) => unknown,
+    onStop: async (): Promise<unknown> => ({}),
+  };
+  const runner: ServeRunner = {
+    platform: "linux",
+    async status(serve) {
+      events.push(serve ? "config" : "node");
+      return serve ? state.config : state.node;
+    },
+    start(path, url, _deadline, lost) {
+      assert.ok(path.endsWith("serve-owner.mjs"));
+      events.push("start");
+      state.backend = url;
+      state.lose = lost;
+      state.config = state.onStart(url);
+      return {
+        async renew() {
+          events.push("renew");
+        },
+        async stop() {
+          events.push("stop");
+          state.config = await state.onStop();
+          return true;
+        },
+      };
+    },
+  };
+  const serve = createServe(".", 12345, route, () => events.push("revoke"), runner);
+  return { serve, runner, state, events, route, reports };
+}
+
+test("Serve preflight rejects unsupported hosts, missing HTTPS proof and competing or malformed config before activation", async () => {
+  const win = fake();
+  win.runner.platform = "win32";
+  await assert.rejects(win.serve.issue(), /Windows/);
+  assert.deepEqual(win.events, ["revoke"]);
+  for (const node of [
+    null,
+    { ...proof, BackendState: "Stopped" },
+    { ...proof, CertDomains: ["other.example"] },
+    ...[{ Online: false }, { DNSName: "https://private/" }, { CapMap: { other: true } }].map(
+      (change) => ({ ...proof, Self: { ...self, ...change } }),
+    ),
+  ]) {
+    const { state, serve, events } = fake();
+    state.node = node;
+    await assert.rejects(serve.issue(), /already enabled/);
+    assert.deepEqual(events, ["node", "revoke"]);
+  }
+  for (const config of [
+    null,
+    [],
+    { TCP: [] },
+    { Web: { [dns]: {} } },
+    { Foreground: null },
+    { TCP: { "443": {} } },
+    { Web: web("https://private/") },
+    live("https://private/"),
+    funnel,
+    { Foreground: { other: funnel } },
+    { AllowFunnel: true },
+    { AllowFunnel: { [dns]: false } },
+    { AllowFunnel: { [key]: "true" } },
+  ]) {
+    const { state, serve, events } = fake();
+    state.config = config;
+    await assert.rejects(serve.issue(), /unused Tailscale/);
+    assert.deepEqual(events, ["node", "config", "revoke"]);
+  }
+  const denied = fake();
+  denied.state.onStart = () => {
+    throw new Error("https://private/");
+  };
+  await assert.rejects(
+    denied.serve.issue(),
+    (error) => /operator permission/.test(String(error)) && !String(error).includes("private/"),
+  );
+  assert.deepEqual(denied.events, ["node", "config", "notice", "start", "revoke"]);
+});
+
+test("Serve requires exactly one new session with an exact backend and no public or competing route", async () => {
+  const existing = { Foreground: { previous: { TCP: { "8443": { HTTPS: true } } } } };
+  for (const config of [
+    live(target + "/"),
+    live(target.replace("127.0.0.1", "localhost")),
+    live(target.toUpperCase()),
+    mount(target),
+    { Foreground: { previous: mount(target) } },
+    { Foreground: { a: mount(target), b: mount(target) } },
+    { ...live(target), ...funnel },
+    { Foreground: { a: { ...mount(target), ...funnel } } },
+  ]) {
+    const { state, serve } = fake();
+    state.config = existing;
+    state.onStart = () => config;
+    await assert.rejects(serve.issue(), /lost verification/);
+    assert.equal(serve.valid(), false);
+    await serve.stop();
+  }
+  const { state, serve, reports } = fake();
+  state.config = existing;
+  state.onStart = (url) => ({ Foreground: { ...existing.Foreground, owned: mount(url) } });
+  state.onStop = async () => ({ ...existing, AllowFunnel: { "other.example:8443": true } });
+  assert.equal((await serve.issue()).dns, dns);
+  await serve.stop();
+  assert.deepEqual(reports, []);
+});
+
+test("monitor revokes on mount loss, replacement, competing handlers or Funnel; renewal cannot restore access", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  for (const config of [
+    {},
+    { Foreground: { replaced: mount(target) } },
+    { ...live(target), Web: web(target) },
+    { ...live(target), ...funnel },
+    { Foreground: { owned: { ...mount(target), ...funnel } } },
+    { ...live(target), AllowFunnel: null },
+  ]) {
+    const { serve, state, events } = fake();
+    await serve.issue();
+    state.config = config;
+    t.mock.timers.tick(5000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(serve.valid(), false);
+    await assert.rejects(serve.issue());
+    await serve.stop();
+    assert.deepEqual(events.slice(-3), ["revoke", "stop", "config"]);
+    assert.ok(!events.includes("renew"));
+  }
+  const { serve, events } = fake();
+  const first = await serve.issue();
+  t.mock.timers.tick(1000);
+  assert.equal((await serve.issue()).deadline, first.deadline + 1000);
+  assert.ok(events.includes("renew"));
+  t.mock.timers.tick(30 * 60_000 - 500);
+  assert.ok(serve.valid());
+  t.mock.timers.tick(500);
+  assert.equal(serve.valid(), false);
+  await serve.stop();
+});
+
+function assets(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "designer-serve-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "app.js"), "script");
+  writeFileSync(join(root, "app.css"), "style");
+  return root;
+}
+
+function api(backend: string, url?: URL, headers = {}, path = "/api") {
+  return new Promise<number | undefined>((resolve, reject) => {
+    const req = request(
+      backend + path,
+      {
+        method: path === "/api" ? "POST" : "GET",
+        headers: {
+          host: dns,
+          origin: "https://" + dns,
+          authorization: "Bearer " + url?.hash.slice(1),
+          "content-type": "application/json",
+          ...headers,
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      },
+    );
+    req.on("error", reject);
+    req.end(path === "/api" ? '{"type":"draft"}' : undefined);
+  });
+}
+
+function deferred() {
+  let resolve!: (value: unknown) => void;
+  const promise = new Promise<unknown>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function runtimeFixture(t: TestContext) {
+  const cwd = assets(t);
+  const f = fake();
+  const runtime = createDesignerRuntime(cwd, undefined, f.runner);
+  const access = () => ({ cwd, trusted: false, editing: "tui" as const });
+  const open = async () => new URL((await runtime.open(access, f.route)).url);
+  t.after(() => runtime.close());
+  return { ...f, cwd, runtime, open, access };
+}
+
+test("pending Serve stays locked; only verified HTTPS Host, Origin and bearer grant access; teardown revokes before release", async (t) => {
+  const { state, open, runtime, cwd } = runtimeFixture(t);
+  const pending = deferred();
+  state.onStart = () => pending.promise;
+  const launch = open();
+  await waitFor(() => !!state.backend);
+  assert.equal(await api(state.backend), 401);
+  pending.resolve(live(state.backend));
+  const url = await launch;
+  assert.equal(url.origin, "https://" + dns);
+  assert.equal(await api(state.backend, url), 200);
+  assert.equal(await api(state.backend, url, { host: key }), 403);
+  assert.equal(await api(state.backend, url, { origin: "http://" + dns }), 403);
+  assert.equal(await api(state.backend, url, {}, "/serve-owner.mjs"), 404);
+  const next = await open();
+  assert.equal(await api(state.backend, url), 401);
+  const stopping = deferred();
+  state.onStop = () => stopping.promise;
+  state.lose();
+  assert.equal(await api(state.backend, next), 401);
+  stopping.resolve({});
+  await runtime.close();
+  await assert.rejects(api(state.backend, next));
+  assert.equal(existsSync(join(cwd, "designer")), false);
+});
+
+test("cancel during never-ready startup and inconclusive cleanup do not prevent loopback", async (t) => {
+  const { state, runtime, open, access, reports, events } = runtimeFixture(t);
+  state.onStart = () => new Promise(() => {});
+  const rejected = assert.rejects(open());
+  await waitFor(() => !!state.backend);
+  await runtime.close();
+  await rejected;
+  assert.ok(events.includes("stop"));
+  state.onStart = live;
+  await open();
+  state.onStop = async () => {
+    throw new Error("private diagnostic");
+  };
+  state.config = null;
+  await runtime.close();
+  assert.match(reports[0], /inspect tailscale serve status/);
+  assert.ok(!reports[0].includes("diagnostic"));
+  const local = await runtime.open(access);
+  assert.equal(new URL(local.url).hostname, "127.0.0.1");
+});
+
+test("Serve refuses a stale destination even on another port, but not unrelated changes", async () => {
+  const f = fake();
+  await f.serve.issue();
+  const moved = { Web: { "other.example:8443": { Handlers: { "/": { Proxy: target } } } } };
+  f.state.onStop = async () => moved;
+  await f.serve.stop();
+  assert.match(f.reports[0], /cleanup unconfirmed/);
+  const retry = fake();
+  retry.state.config = moved;
+  await assert.rejects(
+    createServe(".", 23456, retry.route, () => {}, retry.runner).issue(),
+    /unused/,
+  );
+  assert.ok(!retry.events.includes("start"));
+  retry.state.config = { TCP: { "8443": { HTTPS: true } } };
+  await retry.serve.issue();
+  await retry.serve.stop();
+  assert.match(retry.reports[0], /configuration changed/);
+});
+
+test(
+  "Serve leaves LAN identity storage untouched until a same-runtime LAN launch",
+  {
+    skip:
+      !process.getuid ||
+      !spawnSync("openssl", ["req", "-help"], { encoding: "utf8", timeout: 3000 }).stderr?.includes(
+        "-addext",
+      ),
+  },
+  async (t) => {
+    const cwd = realpathSync.native(assets(t));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = cwd;
+    t.after(() => {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    });
+    const { route, runner } = fake();
+    const address = "127.0.0.1";
+    let fingerprint = "";
+    const runtime = createDesignerRuntime(
+      cwd,
+      () => {
+        const tls = lanCertificate(address);
+        fingerprint = tls.fingerprint;
+        return { ...tls, address };
+      },
+      runner,
+    );
+    t.after(() => runtime.close());
+    const access = () => ({ cwd, trusted: false, editing: "tui" as const });
+    const storage = join(cwd, "pi-herdsman");
+    assert.equal(new URL((await runtime.open(access, route)).url).hostname, dns);
+    await runtime.close();
+    assert.equal(existsSync(storage), false);
+    const lan = await runtime.open(access, {
+      kind: "lan",
+      selected: { address, internal: true, name: "fixture", mac: "02:00:00:00:00:01" },
+      prompt: async () => address + " " + fingerprint,
+    });
+    assert.equal(new URL(lan.url).hostname, address);
+    assert.equal(lan.fingerprint, fingerprint);
+    assert.ok(existsSync(join(storage, "designer")));
+  },
+);
+
+test("Pi refuses RPC and requires just-in-time certificate transparency confirmation", async (t) => {
+  const { runtime, events, cwd } = runtimeFixture(t);
+  const session = createSessionDesigner(() => "tui", runtime);
+  const ctx = {
+    cwd,
+    mode: "tui",
+    hasUI: true,
+    sessionManager: { getSessionId: () => "s" },
+    ui: {
+      confirm: async (_: string, notice: string) => {
+        assert.equal(notice, serveNotice);
+        return false;
+      },
+    },
+  } as unknown as ExtensionContext;
+  await session.reset(ctx);
+  await assert.rejects(session.show({ ...ctx, mode: "rpc" }, "tailscale"), /local Pi TUI/);
+  await session.show(ctx, "tailscale");
+  assert.deepEqual(events, []);
+});
+
+test("CLI discloses certificate transparency and rejects mixed, duplicate and non-terminal options", (t) => {
+  const cwd = assets(t);
+  for (const args of [
+    ["--help"],
+    ["--lan", "10.0.0.1", "--tailscale"],
+    ["--tailscale", "--lan", "10.0.0.1"],
+    ["--tailscale", "--tailscale"],
+    ["--tailscale"],
+  ]) {
+    const result = spawnSync(process.execPath, ["bin/designer.ts", ...args], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: cwd },
+      timeout: 5000,
+    });
+    if (args[0] === "--help") assert.ok(result.stdout.includes(serveNotice));
+    else assert.match(result.stderr, args.length > 1 ? /Usage:/ : /terminal/);
+  }
+});
+
+// The owner inherits only a disposable PATH. The fake exits even if the test is interrupted.
+const ownerPath = fileURLToPath(new URL("./serve-owner.mjs", import.meta.url));
+const posix = { skip: process.platform === "win32" };
+async function waitFor(predicate: () => boolean) {
+  for (let i = 0; i < 250; i++) {
+    if (predicate()) return;
+    await delay(15);
+  }
+  assert.fail("Timed out waiting for the isolated helper fixture");
+}
+function executable(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "designer-owner-"));
+  const started = join(root, "started");
+  const done = join(root, "done");
+  const finish = join(root, "finish");
+  writeFileSync(
+    join(root, "tailscale"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const file = name => path.join(__dirname, name);
+if (process.argv.length !== 4 || process.argv[2] !== "serve" ||
+    process.argv[3] !== "${target}") process.exit(1);
+process.on("SIGINT", () => process.exit(0));
+process.on("exit", () => fs.writeFileSync(file("done"), "exited"));
+setInterval(() => { if (fs.existsSync(file("finish"))) process.exit(0); }, 20);
+setTimeout(() => process.exit(1), 8000);
+fs.writeFileSync(file("started"), String(process.pid));
+`,
+    { mode: 0o700 },
+  );
+  const gone = () => {
+    if (!existsSync(done)) return false;
+    try {
+      process.kill(Number(readFileSync(started, "utf8")), 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  t.after(async () => {
+    writeFileSync(finish, "");
+    if (existsSync(started)) await waitFor(gone);
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { env: { PATH: root }, root, started, gone, finish };
+}
+
+for (const mode of ["EOF", "deadline", "holder death", "renew"]) {
+  test("Serve owner manages its own harmless child: " + mode, posix, async (t) => {
+    const { env, started, gone } = executable(t);
+    const args = [
+      ownerPath,
+      target,
+      String(Date.now() + (mode === "deadline" || mode === "renew" ? 1200 : 15000)),
+    ];
+    const holder = mode === "holder death";
+    const proc = spawn(
+      process.execPath,
+      holder
+        ? [
+            "-e",
+            'require("node:child_process").spawn(process.execPath, process.argv.slice(1), {stdio:["pipe","ignore","ignore"]})',
+            ...args,
+          ]
+        : args,
+      { env },
+    );
+    const exit = once(proc, "exit");
+    t.after(() => {
+      proc.stdin.destroy();
+      if (holder && proc.exitCode === null && !proc.signalCode) proc.kill();
+    });
+    await waitFor(() => existsSync(started));
+    if (holder) proc.kill("SIGKILL");
+    else if (mode === "EOF") proc.stdin.end();
+    else if (mode === "renew") {
+      const until = Date.now() + 5000;
+      const ack = once(proc.stdout, "data");
+      proc.stdin.write(JSON.stringify({ op: "renew", until }) + "\n");
+      assert.equal(String((await ack)[0]), until + "\n");
+      await delay(1250);
+      assert.equal(proc.exitCode, null);
+      proc.stdin.end('{"op":"stop"}\n');
+    }
+    await waitFor(gone);
+    const [code, signal] = await exit;
+    if (holder) assert.equal(signal, "SIGKILL");
+    else assert.equal(code, 0);
+  });
+}
+
+test(
+  "forced owner loss immediately revokes, reports a remaining mount and leaves manual cleanup to the fixture",
+  posix,
+  async (t) => {
+    const { env, root, started, gone, finish } = executable(t);
+    let owner: ReturnType<typeof spawn> | undefined;
+    const isolated = ((file: string, args: string[], options: object) => {
+      owner = spawn(file, args, { ...options, env });
+      return owner;
+    }) as typeof spawn;
+    const f = fake();
+    const revoked = deferred();
+    f.runner.start = (_, url, until, lost) => startOwner(ownerPath, url, until, lost, isolated);
+    f.runner.status = async (serve) => (serve ? (existsSync(started) ? live(target) : {}) : proof);
+    const serve = createServe(root, 12345, f.route, () => revoked.resolve(true), f.runner);
+    t.after(() => {
+      owner?.stdin?.destroy();
+    });
+    await serve.issue();
+    assert.ok(owner);
+    owner.kill("SIGKILL");
+    await revoked.promise;
+    assert.equal(serve.valid(), false);
+    await assert.rejects(serve.issue());
+    await serve.stop();
+    assert.match(f.reports[0], /inspect tailscale serve status/);
+    writeFileSync(finish, "");
+    await waitFor(gone);
+  },
+);
+
+test("an unresponsive owner cannot trap cleanup", async (t) => {
+  const f = fake();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.state.onStop = () => new Promise(() => {});
+  await f.serve.issue();
+  const stopped = f.serve.stop();
+  assert.equal(f.serve.valid(), false);
+  f.state.config = {};
+  t.mock.timers.tick(6200);
+  await stopped;
+  assert.match(f.reports[0], /did not respond.*absent/);
+});

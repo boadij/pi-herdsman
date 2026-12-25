@@ -1,0 +1,368 @@
+import childProcess from "node:child_process";
+import { once } from "node:events";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual, promisify } from "node:util";
+
+export const serveNotice =
+  "Requires an online Tailscale node, running CLI and daemon, pre-enabled HTTPS and operator permission. Serve requests a public certificate for this machine’s DNS name. That name can appear in public certificate-transparency logs.";
+const prerequisite =
+  "Designer requires an online Tailscale node with HTTPS already enabled by the tailnet admin.";
+const conflict =
+  "Designer needs private, unused Tailscale Serve HTTPS port 443 and verifiable Serve status.";
+const failed =
+  "Tailscale Serve did not start or lost verification. Check daemon readiness and operator permission.";
+const recovery =
+  "Designer access revoked. Serve cleanup unconfirmed: inspect tailscale serve status and stop the stale foreground process before reusing its backend port.";
+const lifetime = 30 * 60_000;
+const stale = new Set<string>();
+
+function check(value: unknown): asserts value {
+  if (!value) throw new Error(failed);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  check(value && typeof value === "object" && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+
+function dnsName(value: unknown) {
+  check(typeof value === "string");
+  const name = value.toLowerCase().replace(/\.$/, "");
+  check(
+    name.length <= 253 &&
+      name.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)),
+  );
+  return name;
+}
+
+function nodeName(value: unknown) {
+  const status = record(value);
+  const self = record(status.Self);
+  const dns = dnsName(self.DNSName);
+  check(
+    status.BackendState === "Running" &&
+      self.Online === true &&
+      Object.hasOwn(record(self.CapMap), "https") &&
+      Array.isArray(status.CertDomains) &&
+      status.CertDomains.map(dnsName).includes(dns),
+  );
+  return dns;
+}
+
+// ServeConfig uses explicit ports, including HTTPS 443. Only Foreground identifies a session.
+function snapshot(value: unknown, dns: string) {
+  const root = record(value);
+  const foreground = record(root.Foreground === undefined ? {} : root.Foreground);
+  const proxies = new Set<string>();
+  const routes: { session?: string; target?: string }[] = [];
+  const endpoint = dns + ":443";
+  function port(value: string) {
+    check(/^[1-9]\d{0,4}$/.test(value) && Number(value) <= 65535);
+  }
+  function hostPort(key: string) {
+    const [host, number, extra] = key.split(":");
+    check(extra === undefined && dnsName(host) === host);
+    port(number);
+  }
+  function inspect(config: Record<string, unknown>, session?: string) {
+    const { TCP = {}, Web = {}, AllowFunnel = {} } = config;
+    const tcp = record(TCP);
+    const web = record(Web);
+    for (const [key, handler] of Object.entries(tcp)) {
+      port(key);
+      const { HTTPS } = record(handler);
+      check(HTTPS === undefined || typeof HTTPS === "boolean");
+    }
+    for (const [key, enabled] of Object.entries(record(AllowFunnel))) {
+      hostPort(key);
+      check(typeof enabled === "boolean");
+      if (key === endpoint && enabled) routes.push({});
+    }
+    for (const [key, entry] of Object.entries(web)) {
+      hostPort(key);
+      const handlers = record(record(entry).Handlers);
+      for (const [path, handler] of Object.entries(handlers)) {
+        const { Proxy } = record(handler);
+        check(path.startsWith("/") && (Proxy === undefined || typeof Proxy === "string"));
+        if (typeof Proxy === "string") proxies.add(Proxy);
+      }
+    }
+    if (!Object.hasOwn(tcp, "443") && !Object.hasOwn(web, endpoint)) return;
+    const handlers = web[endpoint] ? record(record(web[endpoint]).Handlers) : undefined;
+    const https = tcp["443"] ? record(tcp["443"]) : undefined;
+    if (
+      session &&
+      https &&
+      https.HTTPS === true &&
+      Object.keys(https).length === 1 &&
+      handlers &&
+      Object.keys(handlers).length === 1 &&
+      Object.hasOwn(handlers, "/")
+    ) {
+      const handler = record(handlers["/"]);
+      if (typeof handler.Proxy === "string" && Object.keys(handler).length === 1) {
+        routes.push({ session, target: handler.Proxy });
+        return;
+      }
+    }
+    routes.push({});
+  }
+  inspect(root);
+  for (const [id, config] of Object.entries(foreground)) {
+    check(id.trim() && record(config).Foreground === undefined);
+    inspect(record(config), id);
+  }
+  return { root, foreground, proxies, routes };
+}
+
+// Allow unrelated additions without inferring that a changed entry still forwards here.
+function preserved(before: Record<string, unknown>, after: Record<string, unknown>) {
+  return Object.entries(before).every(([key, value]) => {
+    if (!["TCP", "Web", "AllowFunnel", "Foreground"].includes(key))
+      return isDeepStrictEqual(after[key], value);
+    const current = record(after[key] ?? {});
+    return Object.entries(record(value)).every(([name, entry]) =>
+      isDeepStrictEqual(current[name], entry),
+    );
+  });
+}
+
+async function bounded<T>(task: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  let abort: () => void = () => {};
+  try {
+    return await Promise.race([
+      task,
+      new Promise<never>((_, reject) => {
+        abort = () => reject(new Error(failed));
+        timer = setTimeout(abort, ms);
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+async function status(serve: boolean, signal?: AbortSignal): Promise<unknown> {
+  const { stdout } = await promisify(childProcess.execFile)(
+    "tailscale",
+    serve ? ["serve", "status", "--json"] : ["status", "--json", "--peers=false"],
+    { cwd: "/", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, signal },
+  );
+  return JSON.parse(stdout);
+}
+
+export function startOwner(
+  path: string,
+  target: string,
+  until: number,
+  lost: () => void,
+  spawn = childProcess.spawn,
+) {
+  check(lstatSync(path).isFile());
+  const owner = spawn(process.execPath, [path, target, String(until)], {
+    cwd: "/",
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const exited = new Promise<boolean>((resolve) => {
+    owner.once("exit", (code) => {
+      resolve(code === 0);
+      lost();
+    });
+    owner.once("error", () => {
+      resolve(false);
+      lost();
+    });
+  });
+  owner.stdin.on("error", lost);
+  owner.stdout.on("error", lost);
+  return {
+    async renew(deadline: number) {
+      const ack = once(owner.stdout, "data");
+      owner.stdin.write(JSON.stringify({ op: "renew", until: deadline }) + "\n");
+      const [data] = await ack;
+      check(String(data) === deadline + "\n");
+    },
+    async stop() {
+      owner.stdin.end('{"op":"stop"}\n');
+      try {
+        return await bounded(exited, 6000);
+      } finally {
+        // Never force-kill the owner: it may still be responsible for a foreground child.
+        owner.stdin.destroy();
+        owner.stdout.destroy();
+        owner.unref();
+      }
+    },
+  };
+}
+
+export type ServeRequest = {
+  kind: "tailscale";
+  beforeStart?: () => void;
+  report: (message: string) => void;
+};
+export type ServeRunner = {
+  platform: NodeJS.Platform;
+  status: typeof status;
+  start: typeof startOwner;
+};
+
+export function createServe(
+  assets: string,
+  port: number,
+  request: ServeRequest,
+  revoke: () => void,
+  runner: ServeRunner = { platform: process.platform, status, start: startOwner },
+) {
+  const target = "http://127.0.0.1:" + port;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let owner: ReturnType<typeof startOwner> | undefined;
+  let dns = "";
+  let session: string | undefined;
+  let before: ReturnType<typeof snapshot>;
+  let deadline = 0;
+  let monitor: NodeJS.Timeout | undefined;
+  let expiry: NodeJS.Timeout | undefined;
+  let issuing = false;
+  function valid() {
+    return !!session && !signal.aborted && Date.now() < deadline;
+  }
+  function lose() {
+    if (signal.aborted) return;
+    controller.abort();
+    revoke();
+  }
+  const read = async (serve: boolean) => {
+    signal.throwIfAborted();
+    return bounded(runner.status(serve, signal), 5000, signal);
+  };
+  async function verify() {
+    const { routes } = snapshot(await read(true), dns);
+    if (!routes.length && !session) return false;
+    const match = routes[0];
+    check(
+      routes.length === 1 &&
+        match.session &&
+        match.target === target &&
+        !Object.hasOwn(before.foreground, match.session) &&
+        (!session || match.session === session),
+    );
+    session = match.session;
+    return true;
+  }
+  async function poll() {
+    try {
+      check(valid() && nodeName(await read(false)) === dns && (await verify()));
+      if (valid()) monitor = setTimeout(poll, 5000);
+      else lose();
+    } catch {
+      lose();
+    }
+  }
+  async function issue() {
+    check(!issuing && !signal.aborted);
+    issuing = true;
+    let message = failed;
+    try {
+      if (!owner) {
+        message = prerequisite;
+        if (runner.platform === "win32") {
+          message = "Designer Tailscale Serve is unavailable on Windows.";
+          throw new Error(message);
+        }
+        dns = nodeName(await read(false));
+        message = conflict;
+        before = snapshot(await read(true), dns);
+        check(!before.routes.length && !before.proxies.has(target));
+        for (const old of stale) {
+          check(!before.proxies.has(old));
+          stale.delete(old);
+        }
+        message = failed;
+        signal.throwIfAborted();
+        request.beforeStart?.();
+        signal.throwIfAborted();
+        deadline = Date.now() + lifetime;
+        owner = runner.start(join(assets, "serve-owner.mjs"), target, deadline, lose);
+        await bounded(
+          (async () => {
+            while (!(await verify())) await delay(100, undefined, { signal });
+          })(),
+          10000,
+          signal,
+        );
+        monitor = setTimeout(poll, 5000);
+      } else {
+        check(valid() && nodeName(await read(false)) === dns && (await verify()) && valid());
+        const until = Date.now() + lifetime;
+        await bounded(owner.renew(until), 1000, signal);
+        check(valid());
+        deadline = until;
+      }
+      check(valid());
+      clearTimeout(expiry);
+      expiry = setTimeout(lose, deadline - Date.now());
+      return { dns, deadline };
+    } catch {
+      lose();
+      throw new Error(message);
+    } finally {
+      issuing = false;
+    }
+  }
+  async function stop() {
+    controller.abort();
+    clearTimeout(expiry);
+    clearTimeout(monitor);
+    if (!owner) return;
+    let stopped = false;
+    let unchanged = false;
+    try {
+      stopped = await bounded(owner.stop(), 6200);
+    } catch {
+      /* Still verify disappearance independently. */
+    }
+    const cleanup = new AbortController();
+    try {
+      await bounded(
+        (async () => {
+          for (let i = 0; i < 6; i++) {
+            const live = snapshot(await runner.status(true, cleanup.signal), dns);
+            if (
+              (!session || !Object.hasOwn(live.foreground, session)) &&
+              !live.proxies.has(target)
+            ) {
+              unchanged = preserved(before.root, live.root);
+              return;
+            }
+            await delay(100, undefined, { signal: cleanup.signal });
+          }
+          throw new Error(failed);
+        })(),
+        5000,
+      );
+    } catch {
+      stale.add(target);
+      request.report(recovery);
+      return;
+    } finally {
+      cleanup.abort();
+    }
+    if (!unchanged)
+      request.report(
+        "Designer access revoked. Serve configuration changed; inspect tailscale serve status.",
+      );
+    else if (!stopped)
+      request.report(
+        "Designer access revoked. Serve owner stopped unexpectedly or did not respond; forwarding was absent at the last check.",
+      );
+  }
+  return { issue, valid, stop };
+}
