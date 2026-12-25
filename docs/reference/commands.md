@@ -19,6 +19,7 @@ session with UI.
 | [`/herdsman-version`](#herdsman-version)                                | Inspect loaded build                   |
 | [`/herdsman-stats`](#herdsman-stats)                                    | Inspect token usage and cost           |
 | [`/herdsman-definitions`](#herdsman-definitions)                        | Inspect and edit definitions           |
+| [`/herdsman-designer`](#herdsman-designer)                              | Inspect definitions in a browser       |
 | [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]`    | Choose Agent layout                    |
 | [`/herdsman-stop`](#herdsman-stop)                                      | Emergency hierarchy stop               |
 | [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Switch or refresh Lead profile         |
@@ -329,6 +330,26 @@ definition.
 `Remove local override` removes only that source's field, allowing the next
 lower-precedence value to become effective. It does not necessarily inherit
 the active session's setting.
+
+## `/herdsman-designer`
+
+Use Herdsman Designer to trace a setting across definition sources. **Effective**
+shows the resulting configuration, not the capabilities of a running session.
+
+- In Pi, run `/herdsman-designer`. Designer uses the session’s working directory,
+  project trust and definition access restrictions.
+- In an interactive terminal, run `pi-herdsman-designer [--cwd DIR]`. The CLI
+  uses the current directory unless you specify another one. It checks Pi’s
+  stored trust decision, so trust granted only for a session does not carry
+  over. Press Ctrl+C to stop the CLI.
+
+Each launch covers one directory. Without confirmed trust, Designer reads only
+bundled and global sources, not project or repository-private sources.
+
+Copy the temporary loopback link into a browser on the same machine. Keep the
+link private: it grants access to the definitions. Designer is read-only and
+does not support remote access. To edit definitions in Pi, use
+[`/herdsman-definitions`](#herdsman-definitions).
 
 ## `/herdsman-placement`
 

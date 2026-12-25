@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { createSessionDesigner } from "./designer/runtime.ts";
 import { projectChiefSystemPrompt } from "./chief-prompt.ts";
 import { readGitWorktreeInventory } from "./git-worktree.ts";
 import type { ShutdownIssue } from "./lead/shutdown.ts";
@@ -4241,13 +4242,19 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     if (!role) throw new Error("This menu requires a verified ordinary Lead or active Core role");
     return role;
   };
+  const definitionEditing = (ctx: ExtensionContext) => {
+    if (!ordinaryTerminal) return "tui";
+    return coreMenuRole(ctx) === "lead" ? "core-lead" : "restricted";
+  };
+  const designer = createSessionDesigner((ctx) => {
+    if (!controller.sessionActive() || controller.sessionSignal()?.aborted)
+      throw new Error("Designer requires an active session");
+    return definitionEditing(ctx);
+  });
   const commandRuntime = createLeadCommandRuntime({
     ...options.commandHost,
     supportsDelegationCwd: options.controllerServices.supportsDelegationCwd,
-    definitionEditing(ctx) {
-      if (!ordinaryTerminal) return "tui";
-      return coreMenuRole(ctx) === "lead" ? "core-lead" : "restricted";
-    },
+    definitionEditing,
     ...(ordinaryTerminal && { nativeLayout: assertOrdinaryTerminal, coreMenuRole }),
     coreManager: !!ordinaryTerminal?.managerScope,
     coreChief: !!ordinaryTerminal && !ordinaryTerminal.coordinatorRole,
@@ -5644,6 +5651,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     inheritedProjection = undefined;
     pendingCoordinatorStartup = undefined;
     const generation = ++startupGeneration;
+    void designer.reset(ctx).catch(() => ctx.ui.notify("Could not close Designer", "error"));
     const sessionId = ctx.sessionManager.getSessionId();
     const isCurrent = () =>
       generation === startupGeneration &&
@@ -5895,12 +5903,14 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     abortedRoleChangeRun = false;
     chiefPrompt = undefined;
     startupGeneration++;
+    const closingDesigner = designer.reset();
     pendingCoordinatorStartup = undefined;
     inheritedProjection = undefined;
     try {
       return await shutdown.shutdown(ctx);
     } finally {
       revokeTerminalAdmission();
+      await closingDesigner;
     }
   });
   getLocalActivity = observeLocalHeaderActivity(pi, () => {
@@ -5916,6 +5926,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     enterSuspended,
     controller,
     commandRuntime,
+    showDesigner: designer.show,
     statusRuntime,
     supervisionUiRuntime,
     coordinationRuntime,

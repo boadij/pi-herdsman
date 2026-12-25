@@ -23,6 +23,7 @@ export async function buildDistribution(root, dist) {
     absWorkingDir: root,
     entryPoints: {
       index: "extension/index.ts",
+      designer: "bin/designer.ts",
       "peer-bridge": "bin/peer-bridge.ts",
     },
     outdir: dist,
@@ -39,6 +40,19 @@ export async function buildDistribution(root, dist) {
       "proper-lockfile",
       "typebox",
     ],
+  });
+  const license = readFileSync(resolve(root, "node_modules/preact/LICENSE"), "utf8");
+  await build({
+    absWorkingDir: root,
+    entryPoints: ["extension/designer/browser/app.tsx"],
+    outdir: resolve(dist, "designer"),
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    jsx: "automatic",
+    jsxImportSource: "preact",
+    banner: { js: `/*! Preact\n${license}*/` },
   });
   for (const directory of ["agents", "coordinators"])
     cpSync(resolve(root, "extension", directory), resolve(dist, directory), {
@@ -82,6 +96,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       for (const entry of [
         "index.js",
         "index.js.map",
+        "designer.js",
+        "designer.js.map",
+        "designer",
         "peer-bridge.js",
         "peer-bridge.js.map",
         "agents",

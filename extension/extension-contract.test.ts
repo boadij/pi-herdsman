@@ -1200,6 +1200,7 @@ test("registered lead and unmanaged roles expose the correct surface", async () 
     "chief-refresh",
     "herdsman",
     "herdsman-definitions",
+    "herdsman-designer",
     "herdsman-placement",
     "herdsman-stats",
     "herdsman-stop",
@@ -1447,6 +1448,7 @@ test("flat command handlers reject obsolete syntax and preserve argument complet
     "herdsman-version",
     "herdsman-stats",
     "herdsman-definitions",
+    "herdsman-designer",
     "herdsman-stop",
   ])
     assert.equal(pi.commandOptions.get(name)?.getArgumentCompletions, undefined, name);

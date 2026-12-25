@@ -44,6 +44,7 @@ import {
   discoverAgent,
   discoverAgentDefinitions,
   inspectAgentDefinition,
+  inspectDefinitionInventory,
   expandDefinitionBodyFragments,
   expandDefinitionBodyFragmentsWithSources,
   selectedAgentContextFiles,
@@ -1909,6 +1910,13 @@ test("private repository definitions overlay trusted linked worktrees without cr
       assert.equal(
         inspection.bodyFragments.map(({ body }) => body).join("\n\n"),
         inspection.definition.body,
+      );
+      const inventory = withPiAgentDir(global, () => inspectDefinitionInventory(worktree));
+      assert.deepEqual(
+        inventory.find(
+          ({ definition }) => definition.category === "agent" && definition.name === "reviewer",
+        ),
+        inspection,
       );
       assert.ok(discoverAgent("private-only", { projectRoot: worktree }));
       assert.equal(

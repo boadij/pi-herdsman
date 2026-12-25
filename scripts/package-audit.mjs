@@ -122,6 +122,10 @@ const expectedDefinitions = definitionDirectories.flatMap(([directory, required]
 const expectedDist = new Set([
   "dist/index.js",
   "dist/index.js.map",
+  "dist/designer.js",
+  "dist/designer.js.map",
+  "dist/designer/app.js",
+  "dist/designer/app.css",
   "dist/peer-bridge.js",
   "dist/peer-bridge.js.map",
   ...expectedDefinitions,

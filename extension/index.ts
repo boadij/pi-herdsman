@@ -2488,6 +2488,11 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
         true,
       );
+      registerNoArgs(
+        "herdsman-designer",
+        "Show a temporary loopback link to Herdsman Designer",
+        (ctx) => leadRuntimes.showDesigner(ctx),
+      );
       if (!coreLead) {
         registerNoArgs(
           "herdsman-stop",

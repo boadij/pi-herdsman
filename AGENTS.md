@@ -62,6 +62,7 @@ Paths are relative to `extension/` unless stated otherwise.
 | Project discovery and work       | `project-discovery.ts`, `workspace-lifecycle.ts`, `lead/project.ts`, `lead/shutdown.ts`                                                 |
 | Authority and assignment state   | `supervision.ts`, `lock.ts`                                                                                                             |
 | Definitions and config           | `agent-definitions.ts`, `definition-identity.ts`, `config.ts`, `agents/`, `coordinators/`                                               |
+| Herdsman Designer                | `designer/runtime.ts`, `designer/server.ts`, `designer/inventory.ts`, `designer/browser/`, `../bin/designer.ts`                         |
 | Herdr and Git                    | `herdr.ts`, `directory-identity.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts`               |
 | Durable handoff and evidence     | `mailbox.ts`, `storage.ts`, `core.ts`                                                                                                   |
 | Communication                    | `lead/coordination.ts`, `peer-transport.ts`, `peer-correspondence.ts`, `../bin/peer-bridge.ts`                                          |

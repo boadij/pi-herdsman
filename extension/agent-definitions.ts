@@ -265,11 +265,12 @@ function previewResults<T>(preview: EditPreview | undefined, read: () => T[]): T
 function readDefinitionLayer(
   scopeRoot: string,
   category: DefinitionCategory,
-  onWarning?: (message: string) => void,
+  options: DiscoveryOptions,
   targetName?: string,
   preview?: EditPreview,
 ): AgentDefinition[] {
   const root = definitionDirectory(scopeRoot, category);
+  if (options.guarded) checkSourceDirectory(root, scopeRoot);
   const stats = statSync(root, { throwIfNoEntry: false });
   if (!stats) return [];
   if (!stats.isDirectory()) throw new Error(`definition directory is not a directory: ${root}`);
@@ -293,7 +294,11 @@ function readDefinitionLayer(
             );
           return [];
         }
-        const parsed = parseDefinitionFile(path, readFileSync(path, "utf8"));
+        const content = options.guarded
+          ? readSource(path, scopeRoot).content
+          : readFileSync(path, "utf8");
+        if (content === null) throw new Error("Missing definition: " + path);
+        const parsed = parseDefinitionFile(path, content);
         const frontmatter = parsed.frontmatter as Frontmatter;
         const name = typeof frontmatter.name === "string" ? frontmatter.name : "";
         if (category !== "agent" && !isDefinitionName(name))
@@ -304,7 +309,7 @@ function readDefinitionLayer(
           const message = `${path}: definition belongs in ${destination}`;
           if (category !== "agent" || scopeRoot === BUNDLED_DEFINITION_ROOT)
             throw new Error(message);
-          onWarning?.(`${message}; file excluded from discovery`);
+          options.onWarning?.(`${message}; file excluded from discovery`);
           return [];
         }
         if (category === "chief" && name !== CHIEF_DEFINITION_NAME)
@@ -663,7 +668,6 @@ export type DefinitionInspection = {
 };
 
 type DefinitionTraceCapture = {
-  name: string;
   layers: DefinitionLayerTrace[];
   bodyFragments: DefinitionBodyFragment[];
 };
@@ -772,8 +776,13 @@ function missingReference(
   return undefined;
 }
 
-function validateEffectiveAgentReferences(definitions: readonly AgentDefinition[]): void {
-  const names = new Set(definitions.map((definition) => definition.name));
+function validateEffectiveAgentReferences(
+  definitions: readonly AgentDefinition[],
+  agents = definitions,
+): void {
+  const names = new Set(
+    agents.filter(({ category }) => category === "agent").map(({ name }) => name),
+  );
   for (const definition of definitions)
     for (const reference of definition.frontmatter.agents ?? []) {
       const message = missingReference(definition, reference, names);
@@ -785,13 +794,7 @@ export function validateRoleAgentDefinitionReferences(
   definition: AgentDefinition,
   definitions: readonly AgentDefinition[],
 ): void {
-  const names = new Set(
-    definitions.filter(({ category }) => category === "agent").map(({ name }) => name),
-  );
-  for (const reference of definition.frontmatter.agents ?? []) {
-    const message = missingReference(definition, reference, names);
-    if (message) throw new Error(message);
-  }
+  validateEffectiveAgentReferences([definition], definitions);
 }
 
 function definitionRoots(projectRoot?: string) {
@@ -803,11 +806,14 @@ function definitionRoots(projectRoot?: string) {
   ] as const;
 }
 
+type DiscoveryOptions = DiscoverAgentDefinitionsOptions & { guarded?: boolean };
+type CaptureTrace = (name: string) => DefinitionTraceCapture | undefined;
+
 function discoverEffectiveDefinitions(
-  options: DiscoverAgentDefinitionsOptions,
+  options: DiscoveryOptions,
   category: DefinitionCategory,
   validateReferences = true,
-  trace?: DefinitionTraceCapture,
+  trace?: CaptureTrace,
   targetName?: string,
   preview?: EditPreview,
 ): AgentDefinition[] {
@@ -820,7 +826,7 @@ function discoverEffectiveDefinitions(
   for (const [scope, root] of definitionRoots(options.projectRoot)) {
     if (!root) continue;
     const named = previewResults(preview, () =>
-      readDefinitionLayer(root, category, options.onWarning, targetName, preview),
+      readDefinitionLayer(root, category, options, targetName, preview),
     );
     if (category === "chief" && (scope === "project" || scope === "private")) {
       if (named.length)
@@ -834,9 +840,11 @@ function discoverEffectiveDefinitions(
         const content =
           preview?.path === path
             ? preview.content
-            : lstatSync(path, { throwIfNoEntry: false })
-              ? readFileSync(path, "utf8")
-              : null;
+            : options.guarded
+              ? readSource(path, root).content
+              : lstatSync(path, { throwIfNoEntry: false })
+                ? readFileSync(path, "utf8")
+                : null;
         return content === null
           ? []
           : [{ ...parseSharedDefinition(path, content), scope, audience }];
@@ -855,9 +863,7 @@ function discoverEffectiveDefinitions(
           const source = layer.named.get(name);
           if (source) sources.push({ ...source, scope: layer.scope });
         }
-        return [
-          composeDefinition(category, name, sources, trace?.name === name ? trace : undefined),
-        ];
+        return [composeDefinition(category, name, sources, trace?.(name))];
       }),
     );
   if (category === "agent") {
@@ -891,7 +897,7 @@ function findDefinition(
     options,
     category,
     true,
-    trace,
+    trace && ((candidate) => (candidate === name ? trace : undefined)),
     category === "agent" ? undefined : name,
   ).find((candidate) => candidate.name === name);
   if (!definition)
@@ -918,8 +924,15 @@ export function inspectDefinition(
   name: string,
   options: DiscoverAgentDefinitionsOptions = {},
 ): DefinitionInspection {
-  const trace: DefinitionTraceCapture = { name, layers: [], bodyFragments: [] };
-  const definition = findDefinition(category, name, options, trace);
+  const trace: DefinitionTraceCapture = { layers: [], bodyFragments: [] };
+  return inspection(findDefinition(category, name, options, trace), trace);
+}
+
+function inspection(
+  definition: AgentDefinition,
+  trace: DefinitionTraceCapture,
+): DefinitionInspection {
+  const { name } = definition;
   if (trace.bodyFragments.map((fragment) => fragment.body).join("\n\n") !== definition.body)
     throw new Error(`Definition body trace did not reproduce effective body for ${name}`);
   return {
@@ -927,6 +940,26 @@ export function inspectDefinition(
     layers: trace.layers,
     bodyFragments: trace.bodyFragments,
   };
+}
+
+// Unlike local Pi discovery, browser inventory must not follow redirected sources.
+export function inspectDefinitionInventory(projectRoot?: string): DefinitionInspection[] {
+  const inspections = categories.flatMap((category) => {
+    const traces = new Map<string, DefinitionTraceCapture>();
+    const definitions = discoverEffectiveDefinitions(
+      { projectRoot, guarded: true },
+      category,
+      false,
+      (name) => {
+        const trace = { layers: [], bodyFragments: [] };
+        traces.set(name, trace);
+        return trace;
+      },
+    );
+    return definitions.map((definition) => inspection(definition, traces.get(definition.name)!));
+  });
+  validateEffectiveAgentReferences(inspections.map(({ definition }) => definition));
+  return inspections;
 }
 
 export function inspectAgentDefinition(
@@ -1141,6 +1174,14 @@ function staleSource(path: string): never {
   throw new Error(`Definition changed while editing: ${path}. Reopen the setting.`);
 }
 
+function checkSourceDirectory(directory: string, root: string) {
+  for (let dir = directory; ; dir = dirname(dir)) {
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (info && !info.isDirectory()) throw new Error("Unsafe definition parent: " + dir);
+    if (dir === root || dirname(dir) === dir) break;
+  }
+}
+
 function readSource(path: string, root = dirname(path)) {
   // Pin the nearest existing parent even for a not-yet-created source. Reject
   // redirects from the configured definition root down, not OS aliases above it.
@@ -1149,11 +1190,7 @@ function readSource(path: string, root = dirname(path)) {
     if (dirname(parent) === parent) staleSource(path);
     parent = dirname(parent);
   }
-  for (let dir = dirname(path); ; dir = dirname(dir)) {
-    const info = lstatSync(dir, { throwIfNoEntry: false });
-    if (info && !info.isDirectory()) throw new Error("Unsafe definition parent: " + dir);
-    if (dir === root || dirname(dir) === dir) break;
-  }
+  checkSourceDirectory(dirname(path), root);
   const directory = statSync(parent);
   const parentId = [realpathSync(parent), directory.dev, directory.ino];
   if (reservedSharedPath(path) && parent === dirname(path)) {
