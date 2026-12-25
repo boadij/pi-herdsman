@@ -10,12 +10,14 @@ export const serveNotice =
 const prerequisite =
   "Designer requires an online Tailscale node with HTTPS already enabled by the tailnet admin.";
 const conflict =
-  "Designer needs private, unused Tailscale Serve HTTPS port 443 and verifiable Serve status.";
+  "Designer needs a private, unused Tailscale Serve HTTPS port and verifiable Serve status.";
 const failed =
   "Tailscale Serve did not start or lost verification. Check daemon readiness and operator permission.";
 const recovery =
   "Designer access revoked. Serve cleanup unconfirmed: inspect tailscale serve status and stop the stale foreground process before reusing its backend port.";
 const lifetime = 30 * 60_000;
+// Automatic HTTPS selection: prefer 443, then a small bounded private set.
+const candidatePorts = [443, 8443, 10000, 9443, 10443];
 const stale = new Set<string>();
 
 function check(value: unknown): asserts value {
@@ -56,8 +58,7 @@ function snapshot(value: unknown, dns: string) {
   const root = record(value);
   const foreground = record(root.Foreground === undefined ? {} : root.Foreground);
   const proxies = new Map<string, number>();
-  const routes: { session?: string; target?: string }[] = [];
-  const endpoint = dns + ":443";
+  const routes: { port?: number; session?: string; target?: string }[] = [];
   function port(value: string) {
     check(/^[1-9]\d{0,4}$/.test(value) && Number(value) <= 65535);
   }
@@ -78,7 +79,7 @@ function snapshot(value: unknown, dns: string) {
     for (const [key, enabled] of Object.entries(record(AllowFunnel))) {
       hostPort(key);
       check(typeof enabled === "boolean");
-      if (key === endpoint && enabled) routes.push({});
+      if (enabled) routes.push({ port: Number(key.split(":")[1]) });
     }
     for (const [key, entry] of Object.entries(web)) {
       hostPort(key);
@@ -89,32 +90,44 @@ function snapshot(value: unknown, dns: string) {
         if (typeof Proxy === "string") proxies.set(Proxy, (proxies.get(Proxy) ?? 0) + 1);
       }
     }
-    if (!Object.hasOwn(tcp, "443") && !Object.hasOwn(web, endpoint)) return;
-    const handlers = web[endpoint] ? record(record(web[endpoint]).Handlers) : undefined;
-    const https = tcp["443"] ? record(tcp["443"]) : undefined;
-    if (
-      session &&
-      https &&
-      https.HTTPS === true &&
-      Object.keys(https).length === 1 &&
-      handlers &&
-      Object.keys(handlers).length === 1 &&
-      Object.hasOwn(handlers, "/")
-    ) {
-      const handler = record(handlers["/"]);
-      if (typeof handler.Proxy === "string" && Object.keys(handler).length === 1) {
-        routes.push({ session, target: handler.Proxy });
-        return;
-      }
+    for (const selected of candidatePorts) {
+      const endpoint = dns + ":" + selected;
+      const hasTcp = Object.hasOwn(tcp, String(selected));
+      const hasWeb = Object.hasOwn(web, endpoint);
+      if (!hasTcp && !hasWeb) continue;
+      const handlers = hasWeb ? record(record(web[endpoint]).Handlers) : undefined;
+      const https = hasTcp ? record(tcp[String(selected)]) : undefined;
+      const handler = handlers && Object.hasOwn(handlers, "/") ? record(handlers["/"]) : undefined;
+      if (
+        session &&
+        https &&
+        https.HTTPS === true &&
+        Object.keys(https).length === 1 &&
+        handlers &&
+        Object.keys(handlers).length === 1 &&
+        handler &&
+        typeof handler.Proxy === "string" &&
+        Object.keys(handler).length === 1
+      )
+        routes.push({ port: selected, session, target: handler.Proxy });
+      else routes.push({ port: selected });
     }
-    routes.push({});
   }
   inspect(root);
   for (const [id, config] of Object.entries(foreground)) {
     check(id.trim() && record(config).Foreground === undefined);
     inspect(record(config), id);
   }
-  return { root, foreground, proxies, routes };
+  const configuredPorts = new Set<number>();
+  for (const config of [root, ...Object.values(foreground).map((value) => record(value))]) {
+    const tcp = record(config.TCP ?? {});
+    const web = record(config.Web ?? {});
+    const funnel = record(config.AllowFunnel ?? {});
+    for (const key of Object.keys(tcp)) configuredPorts.add(Number(key));
+    for (const key of Object.keys(web)) configuredPorts.add(Number(key.split(":")[1]));
+    for (const key of Object.keys(funnel)) configuredPorts.add(Number(key.split(":")[1]));
+  }
+  return { root, foreground, proxies, routes, configured: configuredPorts };
 }
 
 // Allow unrelated additions without inferring that a changed entry still forwards here.
@@ -162,10 +175,11 @@ export function startOwner(
   target: string,
   until: number,
   lost: () => void,
+  httpsPort = 443,
   spawn = childProcess.spawn,
 ) {
   check(lstatSync(path).isFile());
-  const owner = spawn(process.execPath, [path, target, String(until)], {
+  const owner = spawn(process.execPath, [path, target, String(until), String(httpsPort)], {
     cwd: "/",
     stdio: ["pipe", "pipe", "ignore"],
   });
@@ -225,6 +239,7 @@ export function createServe(
   const { signal } = controller;
   let owner: ReturnType<typeof startOwner> | undefined;
   let dns = "";
+  let selected = 0;
   let session: string | undefined;
   let before: ReturnType<typeof snapshot>;
   let deadline = 0;
@@ -244,12 +259,26 @@ export function createServe(
     return bounded(runner.status(serve, signal), 5000, signal);
   };
   async function verify() {
-    const { routes, proxies } = snapshot(await read(true), dns);
-    if (!routes.length && !session) return false;
-    const match = routes[0];
+    const current = snapshot(await read(true), dns);
+    const { proxies } = current;
+    const selectedRoutes = current.routes.filter((route) => route.port === selected);
+    const newSession =
+      !session &&
+      Object.keys(current.foreground).some((id) => !Object.hasOwn(before.foreground, id));
+    // Pending only while the snapshot still matches preflight and our mount
+    // has not appeared anywhere; any new route/session fails closed below.
+    if (
+      !session &&
+      !selectedRoutes.length &&
+      !newSession &&
+      !proxies.has(target) &&
+      isDeepStrictEqual(current.routes, before.routes)
+    )
+      return false;
+    const match = selectedRoutes[0];
     check(
-      routes.length === 1 &&
-        match.session &&
+      selectedRoutes.length === 1 &&
+        match?.session &&
         match.target === target &&
         proxies.get(target) === 1 &&
         !Object.hasOwn(before.foreground, match.session) &&
@@ -281,7 +310,9 @@ export function createServe(
         dns = nodeName(await read(false));
         message = conflict;
         before = snapshot(await read(true), dns);
-        check(!before.routes.length && !before.proxies.has(target));
+        check(!before.proxies.has(target));
+        selected = candidatePorts.find((candidate) => !before.configured.has(candidate)) ?? 0;
+        check(selected > 0);
         for (const old of stale) {
           check(!before.proxies.has(old));
           stale.delete(old);
@@ -291,7 +322,7 @@ export function createServe(
         request.beforeStart?.();
         signal.throwIfAborted();
         deadline = Date.now() + lifetime;
-        owner = runner.start(join(assets, "serve-owner.mjs"), target, deadline, lose);
+        owner = runner.start(join(assets, "serve-owner.mjs"), target, deadline, lose, selected);
         await bounded(
           (async () => {
             while (!(await verify())) await delay(100, undefined, { signal });
@@ -310,7 +341,7 @@ export function createServe(
       check(valid());
       clearTimeout(expiry);
       expiry = setTimeout(lose, deadline - Date.now());
-      return { dns, deadline };
+      return { dns, host: selected === 443 ? dns : dns + ":" + selected, deadline };
     } catch {
       lose();
       throw new Error(message);

@@ -34,6 +34,10 @@ const target = "http://127.0.0.1:12345";
 const funnel = { AllowFunnel: { [key]: true } };
 const web = (Proxy: string) => ({ [key]: { Handlers: { "/": { Proxy } } } });
 const mount = (proxy: string) => ({ TCP: { "443": { HTTPS: true } }, Web: web(proxy) });
+const mountAt = (port: number, proxy: string) => ({
+  TCP: { [String(port)]: { HTTPS: true } },
+  Web: { [dns + ":" + port]: { Handlers: { "/": { Proxy: proxy } } } },
+});
 const live = (proxy: string) => ({ Foreground: { owned: mount(proxy) } });
 
 const alternate = (Proxy: string) => ({
@@ -54,6 +58,7 @@ function fake() {
     config: {} as unknown,
     node: proof as unknown,
     backend: "",
+    httpsPort: 0,
     lose: () => {},
     onStart: live as (url: string) => unknown,
     onStop: async (): Promise<unknown> => ({}),
@@ -64,10 +69,11 @@ function fake() {
       events.push(serve ? "config" : "node");
       return serve ? state.config : state.node;
     },
-    start(path, url, _deadline, lost) {
+    start(path, url, _deadline, lost, httpsPort) {
       assert.ok(path.endsWith("serve-owner.mjs"));
       events.push("start");
       state.backend = url;
+      state.httpsPort = httpsPort ?? 443;
       state.lose = lost;
       state.config = state.onStart(url);
       return {
@@ -110,11 +116,16 @@ test("Serve preflight rejects unsupported hosts, missing HTTPS proof and competi
     { TCP: [] },
     { Web: { [dns]: {} } },
     { Foreground: null },
-    { TCP: { "443": {} } },
-    { Web: web("https://private/") },
-    live("https://private/"),
-    funnel,
-    { Foreground: { other: funnel } },
+    {
+      TCP: { "443": {} },
+      Web: web("https://private/"),
+      Foreground: {
+        other: {
+          TCP: { "8443": { HTTPS: true } },
+          Web: { [dns + ":8443"]: { Handlers: { "/": { Proxy: target } } } },
+        },
+      },
+    },
     { AllowFunnel: true },
     { AllowFunnel: { [dns]: false } },
     { AllowFunnel: { [key]: "true" } },
@@ -124,6 +135,11 @@ test("Serve preflight rejects unsupported hosts, missing HTTPS proof and competi
     await assert.rejects(serve.issue(), /unused Tailscale/);
     assert.deepEqual(events, ["node", "config", "revoke"]);
   }
+  const occupied = fake();
+  occupied.state.config = { TCP: { "443": {}, "8443": {}, "10000": {}, "9443": {}, "10443": {} } };
+  await assert.rejects(occupied.serve.issue(), /unused/);
+  assert.ok(!occupied.events.includes("start"));
+
   const denied = fake();
   denied.state.onStart = () => {
     throw new Error("https://private/");
@@ -163,6 +179,133 @@ test("Serve requires exactly one new session with an exact backend and no public
   assert.deepEqual(reports, []);
 });
 
+test("Serve skips occupied or Funnel ports and pins the first free candidate", async () => {
+  const f = fake();
+  const existing = {
+    TCP: { "443": { HTTPS: true } },
+    Web: { [dns + ":443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9999" } } } },
+    Foreground: {
+      previous: {
+        TCP: { "8443": { HTTPS: true } },
+        Web: { [dns + ":8443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9998" } } } },
+      },
+    },
+  };
+  f.state.config = existing;
+  f.state.onStop = async () => existing;
+  f.state.onStart = (url) => ({
+    ...existing,
+    Foreground: { ...existing.Foreground, owned: mountAt(10000, url) },
+  });
+  assert.equal((await f.serve.issue()).host, dns + ":10000");
+  assert.equal(f.state.httpsPort, 10000);
+  await f.serve.issue();
+  assert.ok(f.events.includes("renew"));
+  await f.serve.stop();
+  assert.deepEqual(f.reports, []);
+
+  const g = fake();
+  g.state.config = { AllowFunnel: { [key]: true } };
+  g.state.onStop = async () => ({ AllowFunnel: { [key]: true } });
+  g.state.onStart = (url) => ({
+    AllowFunnel: { [key]: true },
+    Foreground: { owned: mountAt(8443, url) },
+  });
+  assert.equal((await g.serve.issue()).host, dns + ":8443");
+  assert.equal(g.state.httpsPort, 8443);
+  await g.serve.stop();
+  assert.deepEqual(g.reports, []);
+
+  const h = fake();
+  h.state.config = {
+    TCP: { "443": { HTTPS: true } },
+    Web: { [dns + ":443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9999" } } } },
+  };
+  h.state.onStart = (url) => ({ Foreground: { owned: mount(url) } });
+  await assert.rejects(h.serve.issue(), /lost verification/);
+  assert.equal(h.serve.valid(), false);
+  await h.serve.stop();
+});
+
+test("fallback startup waits through an unchanged preflight snapshot until the selected mount appears", async () => {
+  const existing = {
+    TCP: { "443": { HTTPS: true } },
+    Web: { [dns + ":443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9999" } } } },
+  };
+  const f = fake();
+  f.state.config = existing;
+  let live = true;
+  f.state.onStop = async () => {
+    live = false;
+    return existing;
+  };
+  f.state.onStart = (url) => {
+    const mounted = { ...existing, Foreground: { owned: mountAt(8443, url) } };
+    let reads = 0;
+    const original = f.runner.status;
+    f.runner.status = async (serve, signal) => {
+      if (live && serve && ++reads > 2) return mounted;
+      return original(serve, signal);
+    };
+    return existing;
+  };
+  assert.equal((await f.serve.issue()).host, dns + ":8443");
+  assert.equal(f.state.httpsPort, 8443);
+  await f.serve.stop();
+  assert.deepEqual(f.reports, []);
+
+  const wrong = fake();
+  wrong.state.config = existing;
+  wrong.state.onStart = () => ({ ...existing, ...alternate("http://127.0.0.1:9999") });
+  await assert.rejects(wrong.serve.issue(), /lost verification/);
+  assert.equal(wrong.serve.valid(), false);
+  await wrong.serve.stop();
+});
+
+test("unrelated private 443 changes do not revoke a valid fallback session; duplicate backend and selected-port Funnel still refuse", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const previous = { Foreground: { previous: mountAt(443, "http://127.0.0.1:9999") } };
+  const f = fake();
+  f.state.config = previous;
+  f.state.onStart = (url) => ({
+    ...previous,
+    Foreground: { ...previous.Foreground, owned: mountAt(8443, url) },
+  });
+  assert.equal((await f.serve.issue()).host, dns + ":8443");
+
+  // The earlier foreground 443 stops and an unrelated private background 443 starts.
+  f.state.config = {
+    ...mountAt(443, "http://127.0.0.1:9998"),
+    Foreground: { owned: mountAt(8443, target) },
+  };
+  t.mock.timers.tick(5000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(f.serve.valid());
+  await f.serve.issue();
+  assert.ok(f.events.includes("renew"));
+
+  // A second route to the same backend on 443 still refuses renewal.
+  f.state.config = { ...mountAt(443, target), Foreground: { owned: mountAt(8443, target) } };
+  await assert.rejects(f.serve.issue(), /lost verification/);
+  assert.equal(f.serve.valid(), false);
+  await f.serve.stop();
+
+  const g = fake();
+  g.state.config = previous;
+  g.state.onStart = (url) => ({
+    ...previous,
+    Foreground: { ...previous.Foreground, owned: mountAt(8443, url) },
+  });
+  await g.serve.issue();
+  g.state.config = {
+    Foreground: { owned: { ...mountAt(8443, target), AllowFunnel: { [dns + ":8443"]: true } } },
+  };
+  await assert.rejects(g.serve.issue(), /lost verification/);
+  assert.equal(g.serve.valid(), false);
+  assert.ok(!g.events.includes("renew"));
+  await g.serve.stop();
+});
+
 test("Serve requires its backend to have a single Web proxy at issuance and renewal", async () => {
   for (const config of [
     { ...live(target), ...alternate(target) },
@@ -195,6 +338,7 @@ test("monitor revokes on mount loss, replacement, competing handlers or Funnel; 
     { Foreground: { owned: { ...mount(target), ...funnel } } },
     { ...live(target), AllowFunnel: null },
     { Foreground: { owned: mount(target), other: alternate(target) } },
+    { Foreground: { owned: mountAt(8443, target) } },
   ]) {
     const { serve, state, events } = fake();
     await serve.issue();
@@ -293,6 +437,23 @@ test("pending Serve stays locked; only verified HTTPS Host, Origin and bearer gr
   await runtime.close();
   await assert.rejects(api(state.backend, next));
   assert.equal(existsSync(join(cwd, "designer")), false);
+});
+
+test("nondefault Serve port uses an origin with the port for Host and Origin", async (t) => {
+  const { state, open } = runtimeFixture(t);
+  const existing = {
+    TCP: { "443": { HTTPS: true } },
+    Web: { [dns + ":443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9999" } } } },
+  };
+  state.config = existing;
+  state.onStart = (url) => ({ ...existing, Foreground: { owned: mountAt(8443, url) } });
+  const url = await open();
+  assert.equal(url.origin, "https://" + dns + ":8443");
+  assert.equal(
+    await api(state.backend, url, { host: dns + ":8443", origin: "https://" + dns + ":8443" }),
+    200,
+  );
+  assert.equal(await api(state.backend, url), 403);
 });
 
 test("cancel during never-ready startup and inconclusive cleanup do not prevent loopback", async (t) => {
@@ -443,8 +604,11 @@ function executable(t: TestContext) {
 const fs = require("node:fs");
 const path = require("node:path");
 const file = name => path.join(__dirname, name);
-if (process.argv.length !== 4 || process.argv[2] !== "serve" ||
-    process.argv[3] !== "${target}") process.exit(1);
+const argv = process.argv.slice(2);
+fs.writeFileSync(file("argv"), JSON.stringify(argv));
+const ok = (argv.length === 2 && argv[0] === "serve" && argv[1] === "${target}") ||
+  (argv.length === 3 && argv[0] === "serve" && argv[1].startsWith("--https=") && argv[2] === "${target}");
+if (!ok) process.exit(1);
 process.on("SIGINT", () => process.exit(0));
 process.on("exit", () => fs.writeFileSync(file("done"), "exited"));
 setInterval(() => { if (fs.existsSync(file("finish"))) process.exit(0); }, 20);
@@ -515,6 +679,29 @@ for (const mode of ["EOF", "deadline", "holder death", "renew"]) {
 }
 
 test(
+  "Serve owner passes exact foreground argv for default and nondefault HTTPS",
+  posix,
+  async (t) => {
+    for (const [https, expected] of [
+      ["443", ["serve", target]],
+      ["10000", ["serve", "--https=10000", target]],
+    ] as const) {
+      const { env, started, gone, root } = executable(t);
+      const proc = spawn(process.execPath, [ownerPath, target, String(Date.now() + 15000), https], {
+        env,
+      });
+      const exit = once(proc, "exit");
+      t.after(() => proc.stdin.destroy());
+      await waitFor(() => existsSync(started));
+      assert.deepEqual(JSON.parse(readFileSync(join(root, "argv"), "utf8")), expected);
+      proc.stdin.end("{\u0022op\u0022:\u0022stop\u0022}\n");
+      await waitFor(gone);
+      assert.equal((await exit)[0], 0);
+    }
+  },
+);
+
+test(
   "forced owner loss immediately revokes, reports a remaining mount and leaves manual cleanup to the fixture",
   posix,
   async (t) => {
@@ -526,7 +713,8 @@ test(
     }) as typeof spawn;
     const f = fake();
     const revoked = deferred();
-    f.runner.start = (_, url, until, lost) => startOwner(ownerPath, url, until, lost, isolated);
+    f.runner.start = (_, url, until, lost) =>
+      startOwner(ownerPath, url, until, lost, 443, isolated);
     f.runner.status = async (serve) => (serve ? (existsSync(started) ? live(target) : {}) : proof);
     const serve = createServe(root, 12345, f.route, () => revoked.resolve(true), f.runner);
     t.after(() => {

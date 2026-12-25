@@ -210,7 +210,7 @@ export async function startDesignerServer(options: {
       if (serve) {
         if (revoked || !options.isAuthorized()) throw new Error("Designer access revoked");
         const issued = await serve.issue();
-        host = issued.dns;
+        host = issued.host;
         origin = "https://" + host;
         expires = issued.deadline;
       }

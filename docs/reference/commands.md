@@ -356,13 +356,20 @@ logs.** The private link still grants all permitted edits.
 
 - Host: use a trusted Tailscale CLI on PATH with its daemon running, an online
   node, HTTPS already enabled by the tailnet admin, operator permission and
-  port 443 free in Serve. Windows is unsupported. Containers need the same
+  a free Serve HTTPS port. Designer prefers port 443, then automatically
+  uses 8443, 10000, 9443 or 10443 when earlier ports are already configured;
+  existing services on other ports are preserved, and Designer never resets
+  them. If every candidate port is occupied, Serve is withheld. Windows is
+  unsupported. Containers need the same
   prerequisites; Designer does not detect container setups or change settings.
 - Client: use a browser on an authorized tailnet device with MagicDNS resolution.
   Stop on any certificate warning. Live Serve behavior and client compatibility
   have not been verified.
-- Designer starts a temporary foreground Serve proxy to a loopback-only backend.
-  It checks the private mount before issuing or renewing access, then polls
+- Tailnet policy may permit only tcp:443 to this node. In that case another
+  device may be unable to reach Designer on a nondefault port even though
+  Serve is running on the host; prefer 443 where policy allows it.
+- Designer starts a temporary foreground Serve proxy to a loopback-only backend
+  on the selected port. It checks the private mount before issuing or renewing access, then polls
   every five seconds after each check. Conflicts, Funnel or mount loss revoke
   access when detected, not necessarily immediately. A dispatched save may
   finish after revocation. Reopen explicitly in Pi to renew before expiry.

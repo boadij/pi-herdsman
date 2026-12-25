@@ -1,17 +1,27 @@
 // Only this process signals the foreground child. No persistent marker or PID recovery.
 import { spawn } from "node:child_process";
 
-const [, , target, initial] = process.argv;
+const [, , target, initial, https = "443"] = process.argv;
+const servePort = Number(https);
 const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(target)?.[1];
 function allowed(until) {
   const remaining = until - Date.now();
   return Number.isSafeInteger(until) && remaining > 0 && remaining <= 30 * 60_000;
 }
 let deadline = Number(initial);
-if (process.platform === "win32" || !port || Number(port) > 65535 || !allowed(deadline))
+if (
+  process.platform === "win32" ||
+  !port ||
+  Number(port) > 65535 ||
+  !Number.isInteger(servePort) ||
+  servePort < 1 ||
+  servePort > 65535 ||
+  !allowed(deadline)
+)
   process.exit(1);
 
-const child = spawn("tailscale", ["serve", target], { cwd: "/", stdio: "ignore" });
+const args = servePort === 443 ? ["serve", target] : ["serve", "--https=" + servePort, target];
+const child = spawn("tailscale", args, { cwd: "/", stdio: "ignore" });
 let timer = setTimeout(stop, deadline - Date.now());
 let stopping = false;
 function stop() {
