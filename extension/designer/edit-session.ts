@@ -15,6 +15,7 @@ import {
   readDesignerSharedSources,
   type DesignerContext,
 } from "./inventory.ts";
+import { normalizedToolNames } from "../tool-names.ts";
 import { patchSource } from "./source-patch.ts";
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -73,8 +74,8 @@ function applyChange(snapshot: Snapshot, change: unknown) {
 
 // Preparation throws for blocking errors; surviving diagnostics concern existing issues.
 function view(proposal: Proposal) {
-  const { content, diagnostic, changed, before, after, references } = proposal;
-  return { content, diagnostic, changed, before, after, references, canSave: changed };
+  const { content, diagnostic, changed, replacement, before, after, references } = proposal;
+  return { content, diagnostic, changed, replacement, before, after, references, canSave: changed };
 }
 
 type Draft = {
@@ -86,7 +87,9 @@ type Draft = {
 };
 
 function describe({ draftId, revision, snapshot, preview }: Draft) {
-  const { target, content, frontmatter, diagnostic } = snapshot;
+  const { target, content, diagnostic } = snapshot;
+  const frontmatter = { ...snapshot.frontmatter };
+  if (!diagnostic && frontmatter.tools) frontmatter.tools = normalizedToolNames(frontmatter.tools);
   let body = "";
   if (content) {
     try {
@@ -150,6 +153,7 @@ export function createEditSession(context: DesignerContext) {
           change: input.change,
           content: draft.snapshot.content,
           changed: false,
+          replacement: false,
           canSave: false,
           before: [],
           after: [],
@@ -159,9 +163,15 @@ export function createEditSession(context: DesignerContext) {
       }
       return draft.preview;
     }
-    if (type === "save" && keys(input, "type", "draftId", "revision")) {
+    if (
+      type === "save" &&
+      (keys(input, "type", "draftId", "revision") ||
+        keys(input, "type", "draftId", "revision", "confirmReplacement"))
+    ) {
       if (revision !== draft.revision || !draft.proposal)
         return { error: "Preview the current change before saving" };
+      if (draft.proposal.replacement && input.confirmReplacement !== revision)
+        return { error: "Confirm replacement of earlier instructions for this preview" };
       try {
         commitSourceEdit(context, draft.proposal);
       } catch {

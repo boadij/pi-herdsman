@@ -23,6 +23,7 @@ type Preview = {
   change: Change;
   content: string | null;
   changed: boolean;
+  replacement: boolean;
   diagnostic?: string;
   before: Inspection[];
   after: Inspection[];
@@ -215,6 +216,7 @@ export function useEditor(
   const [picker, show] = useState<Picker | undefined>(initial ? {} : undefined);
   const [change, setChange] = useState(initial?.preview?.change);
   const [preview, setPreview] = useState(initial?.preview);
+  const [confirmed, setConfirmed] = useState<number>();
   const [error, report] = useState("");
   const [busy, lock] = useState(false);
   const revision = useRef(initial?.revision ?? 0);
@@ -250,12 +252,15 @@ export function useEditor(
     void run(async () => {
       const { draftId, target } = draft;
       const response = await request<{ ok: boolean }>(
-        type === "save" ? { type, draftId, revision: preview?.revision } : { type, draftId },
+        type === "save"
+          ? { type, draftId, revision: preview?.revision, confirmReplacement: confirmed }
+          : { type, draftId },
       );
       if (!response.ok) throw new Error("Operation not confirmed. Reopen Designer to check.");
       dialog.current?.close();
       show(undefined);
       setDraft(null);
+      setConfirmed(undefined);
       setChange(undefined);
       setPreview(undefined);
       await refresh(
@@ -266,6 +271,7 @@ export function useEditor(
   }
   function edit(next: Change) {
     revision.current++;
+    setConfirmed(undefined);
     report("");
     setPreview(undefined);
     setChange(next);
@@ -341,6 +347,7 @@ export function useEditor(
           field={key}
           local={local}
           agent={agent}
+          newShared={!named && content === null}
           update={(value) =>
             edit({ patches: [...patches.filter((p) => p.field !== key), { field: key, value }] })
           }
@@ -427,12 +434,27 @@ export function useEditor(
               : "Private changes may affect linked worktrees."}
           </p>
         )}
+        {preview?.replacement && preview.canSave && (
+          <label>
+            <input
+              type="checkbox"
+              checked={confirmed === preview.revision}
+              onChange={(e) => setConfirmed(e.currentTarget.checked ? preview.revision : undefined)}
+            />
+            I confirm this layer replaces earlier instructions for {recipient(target)}.
+          </label>
+        )}
         {error && change && <button onClick={() => edit({ ...change })}>Preview again</button>}
         <div class="actions">
           <button onClick={() => finish("discard")}>Discard</button>
           <button
             class="primary"
-            disabled={!preview?.canSave || preview.revision !== revision.current || !!error}
+            disabled={
+              !preview?.canSave ||
+              preview.revision !== revision.current ||
+              (preview.replacement && confirmed !== preview.revision) ||
+              !!error
+            }
             onClick={() => finish("save")}
           >
             {remove ? "Confirm · " + removal : "Save source"}

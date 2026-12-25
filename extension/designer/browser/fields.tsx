@@ -1,3 +1,4 @@
+import { normalizedToolNames } from "../../tool-names.ts";
 import { title, value } from "./matrix.tsx";
 
 export const collections = ["tools", "excludeTools", "skills", "extensions", "agents"];
@@ -14,7 +15,12 @@ function Collection({ field, local, update }: Control) {
   const policy =
     local == null ? "Inherit" : !entries.length ? "Clear" : relative ? "Modify" : "Replace";
   function change(index: number, entry: string) {
-    update(entries.map((x, i) => (index === i ? entry : x)));
+    const tokens = field === "tools" ? normalizedToolNames([entry]) : [entry];
+    update([
+      ...entries.slice(0, index),
+      ...(tokens.length ? tokens : [""]),
+      ...entries.slice(index + 1),
+    ]);
   }
   return (
     <>
@@ -95,7 +101,13 @@ function Collection({ field, local, update }: Control) {
   );
 }
 
-export function Field({ field, local, update, agent }: Control & { agent: boolean }) {
+export function Field({
+  field,
+  local,
+  update,
+  agent,
+  newShared,
+}: Control & { agent: boolean; newShared: boolean }) {
   if (collections.includes(field))
     return <Collection field={field} local={local} update={update} />;
   if (["description", "model", "body", "permission"].includes(field)) {
@@ -113,8 +125,8 @@ export function Field({ field, local, update, agent }: Control & { agent: boolea
         </label>
         {field === "body" && (
           <p>
-            Empty instructions inherit. A base body follows earlier shared text; overlays replace
-            unless set to append.
+            Empty instructions inherit. Append keeps earlier instructions; replace discards them. A
+            base body follows earlier shared text.
           </p>
         )}
         <button onClick={() => update(null)}>Inherit</button>
@@ -136,7 +148,9 @@ export function Field({ field, local, update, agent }: Control & { agent: boolea
         value={local == null ? "" : String(local)}
         onChange={(e) => update(choices.find((x) => String(x) === e.currentTarget.value) ?? null)}
       >
-        <option value="">{field === "bodyMode" ? "Default (replace overlay)" : "Inherit"}</option>
+        {!(newShared && field === "bodyMode") && (
+          <option value="">{field === "bodyMode" ? "Default (replace overlay)" : "Inherit"}</option>
+        )}
         {choices.map((x) => (
           <option value={String(x)}>
             {field === "enabled" ? (x ? "Enable Agent" : "Disable Agent") : String(x)}

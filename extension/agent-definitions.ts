@@ -28,6 +28,7 @@ import {
   parseFrontmatter as parsePiFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { normalizedToolNames } from "./tool-names.ts";
 import { snapshotTextFiles } from "./core.ts";
 import { gitDiscoveryTimeoutMs, privateRepositoryRoot } from "./git.ts";
 import { herdsmanTempRoot } from "./storage.ts";
@@ -564,13 +565,6 @@ function validateDefinitionFields(source: string, frontmatter: Frontmatter, name
     (typeof frontmatter.bodyMode !== "string" || !BODY_MODES.has(frontmatter.bodyMode))
   )
     invalid("bodyMode", "must be append or replace");
-}
-
-function normalizedToolNames(tools: readonly string[] | undefined): string[] {
-  return (tools ?? [])
-    .flatMap((tool) => tool.split(","))
-    .map((tool) => tool.trim())
-    .filter(Boolean);
 }
 
 export function matchesToolPattern(pattern: string, name: string): boolean {
@@ -1850,8 +1844,11 @@ export function prepareSourceEdit(
   if (!isDeepStrictEqual(snapshot.source, current.source)) staleSource(target.path);
   if (content !== null && Buffer.from(content).toString() !== content)
     throw new Error("Invalid UTF-8 definition");
+  let sharedReplacement: boolean | undefined;
   if ("audience" in target) {
-    content = sharedContent(snapshot, content).content;
+    const prepared = sharedContent(snapshot, content);
+    content = prepared.content;
+    sharedReplacement = prepared.replacement;
   } else if (content !== null) {
     const { frontmatter } = parseDefinitionFile(target.path, content);
     if (frontmatter.name !== target.name)
@@ -1879,9 +1876,11 @@ export function prepareSourceEdit(
     snapshot,
     content,
     changed: content !== snapshot.content,
-    replacement: next.recipients.some(({ layers }) =>
-      layers.some((layer) => layer.path === target.path && layer.bodyAction === "replace"),
-    ),
+    replacement:
+      sharedReplacement ??
+      next.recipients.some(({ layers }) =>
+        layers.some((layer) => layer.path === target.path && layer.bodyAction === "replace"),
+      ),
     before: previous.recipients,
     after: next.recipients,
     references: [...new Set([...previous.references, ...next.references])],

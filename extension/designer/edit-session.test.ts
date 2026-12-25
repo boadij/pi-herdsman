@@ -64,6 +64,78 @@ test("Designer saves only the current changed preview and never returns host gua
   rejected(save(5));
 });
 
+test("Shared replacement confirmation follows the prepared preview, including raw Markdown", (t) => {
+  const { operation, path } = fixture(t);
+  const open = () => {
+    const draft = operation(begin);
+    assert.ok(draft && "draftId" in draft);
+    return draft.draftId;
+  };
+  let draftId = open();
+  function preview(revision: number, change: unknown, action: string) {
+    const result = operation({ type: "preview", draftId, revision, change });
+    assert.ok(result && "canSave" in result && result.canSave, JSON.stringify(result));
+    assert.equal(result.replacement, action === "replace");
+    const reviewer = result.after.find((x) => x.definition.name === "reviewer");
+    assert.equal(reviewer?.layers.find((x) => x.path === path)?.bodyAction, action);
+    assert.equal(
+      reviewer?.bodyFragments.some((x) => x.scope === "bundled"),
+      action !== "replace",
+    );
+    return result.content;
+  }
+  const save = (revision: number, confirmReplacement?: number) =>
+    operation({
+      type: "save",
+      draftId,
+      revision,
+      ...(confirmReplacement === undefined ? {} : { confirmReplacement }),
+    });
+  const body = { field: "body", value: "New instructions" };
+  const mode = { field: "bodyMode", value: "replace" };
+  preview(1, { patches: [body, mode] }, "replace");
+  rejected(save(1));
+  assert.equal(existsSync(path), false);
+  preview(2, { patches: [mode] }, "inherit");
+  const appended = preview(3, { patches: [body] }, "append");
+  assert.deepEqual(save(3), { ok: true });
+  assert.equal(readFileSync(path, "utf8"), appended);
+  draftId = open();
+  preview(1, { raw: "---\nbodyMode: replace\n---\nFirst" }, "replace");
+  const raw = "---\nbodyMode: replace\n---\nSecond";
+  preview(2, { raw }, "replace");
+  rejected(save(2));
+  rejected(save(2, 1));
+  assert.equal(readFileSync(path, "utf8"), appended);
+  assert.deepEqual(save(2, 2), { ok: true });
+  assert.equal(readFileSync(path, "utf8"), raw);
+});
+
+test("Editor projects only tools as resolver tokens without rewriting untouched declarations", (t) => {
+  const { operation, path } = fixture(t);
+  for (const [source, tokens] of [
+    ["+find,read", ["+find", "read"]],
+    ["  +find ", ["+find"]],
+  ] as const) {
+    const declarations = 'tools: ["' + source + '"] # keep\nextensions: ["./a,b.ts"]';
+    writeFileSync(path, "---\n" + declarations + "\n---\n");
+    const draft = operation(begin);
+    assert.ok(draft && "frontmatter" in draft);
+    assert.deepEqual(draft.frontmatter.tools, tokens);
+    assert.deepEqual(draft.frontmatter.extensions, ["./a,b.ts"]);
+    const { draftId } = draft;
+    const result = operation({
+      type: "preview",
+      draftId,
+      revision: 1,
+      change: { patches: [{ field: "thinking", value: "high" }] },
+    });
+    assert.ok(result && "canSave" in result && result.canSave, JSON.stringify(result));
+    assert.ok(result.content?.includes(declarations));
+    operation({ type: "discard", draftId });
+  }
+});
+
 test("Designer supports repair without inventory, retains rejected saves and guards removal", (t) => {
   const { operation, path } = fixture(t);
   writeFileSync(path, "---\nbodyMode: invalid\n---\n");

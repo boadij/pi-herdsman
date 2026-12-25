@@ -283,7 +283,7 @@ label {
   margin: 0.8rem 0;
   color: var(--muted);
 }
-label input,
+label input:not([type="checkbox"]),
 label select,
 textarea,
 .pick {
