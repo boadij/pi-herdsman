@@ -3,15 +3,17 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -20,6 +22,7 @@ import { lanCertificate } from "./lan.ts";
 import { createDesignerRuntime, createSessionDesigner } from "./runtime.ts";
 import {
   createServe,
+  resolveNodeRuntime,
   serveNotice,
   startOwner,
   type ServeRequest,
@@ -601,6 +604,7 @@ const path = require("node:path");
 const file = name => path.join(__dirname, name);
 const argv = process.argv.slice(2);
 fs.writeFileSync(file("argv"), JSON.stringify(argv));
+fs.writeFileSync(file("env"), String(process.env.DESIGNER_OWNER_SENTINEL));
 const ok = (argv.length === 2 && argv[0] === "serve" && argv[1] === "${target}") ||
   (argv.length === 3 && argv[0] === "serve" && argv[1].startsWith("--https=") && argv[2] === "${target}");
 if (!ok) process.exit(1);
@@ -693,6 +697,193 @@ test(
       await waitFor(gone);
       assert.equal((await exit)[0], 0);
     }
+  },
+);
+
+test(
+  "node runtime resolution keeps a Node execPath and discovers a verified Node on PATH after a standalone Pi binary",
+  posix,
+  (t) => {
+    const root = mkdtempSync(join(tmpdir(), "designer-node-runtime-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const nodePath = join(root, "node");
+    const piPath = join(root, "pi");
+    assert.equal(resolveNodeRuntime(nodePath, { PATH: "" }), nodePath);
+    assert.equal(resolveNodeRuntime(join(root, "node.exe"), { PATH: "" }), join(root, "node.exe"));
+    writeFileSync(piPath, "#!" + process.execPath + "\n", { mode: 0o700 });
+    assert.throws(
+      () => resolveNodeRuntime(piPath, { PATH: root }),
+      /did not start or lost verification/,
+    );
+    const fixtureBin = () => {
+      const dir = mkdtempSync(join(root, "bin-"));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      return dir;
+    };
+    const scriptedNode = (dir: string, output: string, mode = 0o700) => {
+      writeFileSync(
+        join(dir, "node"),
+        "#!" + process.execPath + '\nconsole.log("' + output + '");\n',
+        { mode },
+      );
+    };
+    const impostor = fixtureBin();
+    scriptedNode(impostor, "1.11.0");
+    const outdated = fixtureBin();
+    scriptedNode(outdated, "node v20.5.0");
+    const versionOnly = fixtureBin();
+    writeFileSync(
+      join(versionOnly, "node"),
+      "#!" +
+        process.execPath +
+        "\nconsole.log(process.argv.includes('-p') ? 'deno v99.0.0' : 'v99.0.0');\n",
+      { mode: 0o700 },
+    );
+    const hanging = fixtureBin();
+    writeFileSync(
+      join(hanging, "node"),
+      "#!" + process.execPath + "\nsetTimeout(() => {}, 10000);\n",
+      { mode: 0o700 },
+    );
+    const real = fixtureBin();
+    symlinkSync(process.execPath, join(real, "node"));
+    const pathEnv = [impostor, outdated, versionOnly, hanging, real].join(delimiter);
+    assert.equal(resolveNodeRuntime(piPath, { PATH: pathEnv }), join(real, "node"));
+    const recordingNode = (file: string, marker: string) => {
+      writeFileSync(
+        file,
+        "#!" +
+          process.execPath +
+          "\nrequire('node:fs').writeFileSync(" +
+          JSON.stringify(marker) +
+          ",'called');console.log('node v26.0.0');\n",
+        { mode: 0o700 },
+      );
+    };
+    const siblingNodeMarker = join(root, "sibling-called");
+    recordingNode(nodePath, siblingNodeMarker);
+    assert.equal(resolveNodeRuntime(piPath, { PATH: pathEnv }), join(real, "node"));
+    assert.equal(existsSync(siblingNodeMarker), false);
+    assert.throws(
+      () => resolveNodeRuntime(piPath, { PATH: impostor }),
+      /did not start or lost verification/,
+    );
+    assert.equal(existsSync(siblingNodeMarker), false);
+    rmSync(nodePath);
+    const tools = fixtureBin();
+    const toolsBin = join(tools, "bin");
+    const nestedBin = join(toolsBin, "bin");
+    mkdirSync(nestedBin, { recursive: true });
+    const nestedMarker = join(tools, "nested-called");
+    recordingNode(join(nestedBin, "node"), nestedMarker);
+    mkdirSync(join(root, "bin"), { recursive: true });
+    const siblingMarker = join(root, "sibling-bin-called");
+    recordingNode(join(root, "bin", "node"), siblingMarker);
+    assert.equal(
+      resolveNodeRuntime(piPath, { PATH: [toolsBin, real].join(delimiter) }),
+      join(real, "node"),
+    );
+    assert.equal(existsSync(nestedMarker), false);
+    assert.equal(existsSync(siblingMarker), false);
+    const passive = fixtureBin();
+    scriptedNode(passive, "node v26.0.0", 0o600);
+    assert.throws(
+      () => resolveNodeRuntime(piPath, { PATH: passive }),
+      /did not start or lost verification/,
+    );
+    const probeEnvBin = fixtureBin();
+    const probeEnvMarker = join(root, "probe-env");
+    writeFileSync(
+      join(probeEnvBin, "node"),
+      "#!" +
+        process.execPath +
+        "\nrequire('node:fs').writeFileSync(" +
+        JSON.stringify(probeEnvMarker) +
+        ", String(process.env.DESIGNER_PROBE_SENTINEL));console.log('deno v26.0.0');\n",
+      { mode: 0o700 },
+    );
+    const previousProbeSentinel = process.env.DESIGNER_PROBE_SENTINEL;
+    process.env.DESIGNER_PROBE_SENTINEL = "secret-value";
+    t.after(() => {
+      if (previousProbeSentinel === undefined) delete process.env.DESIGNER_PROBE_SENTINEL;
+      else process.env.DESIGNER_PROBE_SENTINEL = previousProbeSentinel;
+    });
+    assert.throws(
+      () => resolveNodeRuntime(piPath, { PATH: probeEnvBin }),
+      /did not start or lost verification/,
+    );
+    assert.equal(readFileSync(probeEnvMarker, "utf8"), "undefined");
+    const cappedPath = [...Array.from({ length: 40 }, () => fixtureBin()), real].join(delimiter);
+    assert.throws(
+      () => resolveNodeRuntime(piPath, { PATH: cappedPath }),
+      /did not start or lost verification/,
+    );
+  },
+);
+
+test(
+  "standalone Pi execPath launches the owner under the discovered Node against fake Tailscale only",
+  posix,
+  async (t) => {
+    const { env, root, started, gone } = executable(t);
+    symlinkSync(process.execPath, join(root, "node"));
+    const piRoot = mkdtempSync(join(tmpdir(), "designer-pi-binary-"));
+    t.after(() => rmSync(piRoot, { recursive: true, force: true }));
+    const piPath = join(piRoot, "pi");
+    writeFileSync(piPath, "#!" + process.execPath + "\n", { mode: 0o700 });
+    const previousSentinel = process.env.DESIGNER_OWNER_SENTINEL;
+    process.env.DESIGNER_OWNER_SENTINEL = "owner-secret";
+    t.after(() => {
+      if (previousSentinel === undefined) delete process.env.DESIGNER_OWNER_SENTINEL;
+      else process.env.DESIGNER_OWNER_SENTINEL = previousSentinel;
+    });
+    const calls: { file: string; args: string[]; options: object }[] = [];
+    const isolated = ((file: string, args: string[], options: object) => {
+      calls.push({ file, args, options });
+      return spawn(file, args, { ...options, env: { ...process.env, PATH: root } });
+    }) as typeof spawn;
+    const until = Date.now() + 15000;
+    const owner = startOwner(ownerPath, target, until, () => {}, 443, isolated, {
+      execPath: piPath,
+      env,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, join(root, "node"));
+    assert.deepEqual(calls[0].args, [ownerPath, target, String(until), "443"]);
+    assert.deepEqual(calls[0].options, { cwd: "/", stdio: ["pipe", "pipe", "ignore"] });
+    await waitFor(() => existsSync(started));
+    assert.equal(readFileSync(join(root, "env"), "utf8"), "owner-secret");
+    await owner.renew(Date.now() + 60000);
+    assert.equal(await owner.stop(), true);
+    await waitFor(gone);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "argv"), "utf8")), ["serve", target]);
+  },
+);
+
+test(
+  "standalone Pi without a discoverable Node fails closed and never spawns the Pi binary or a fallback",
+  posix,
+  (t) => {
+    const root = mkdtempSync(join(tmpdir(), "designer-pi-unavailable-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const piPath = join(root, "pi");
+    writeFileSync(piPath, "#!" + process.execPath + "\n", { mode: 0o700 });
+    const empty = mkdtempSync(join(tmpdir(), "designer-node-empty-"));
+    t.after(() => rmSync(empty, { recursive: true, force: true }));
+    let spawned = false;
+    const isolated = ((_file: string, _args: string[], _options: object) => {
+      spawned = true;
+      throw new Error("spawn must not happen");
+    }) as unknown as typeof spawn;
+    assert.throws(
+      () =>
+        startOwner(ownerPath, target, Date.now() + 15000, () => {}, 443, isolated, {
+          execPath: piPath,
+          env: { PATH: empty },
+        }),
+      /did not start or lost verification/,
+    );
+    assert.equal(spawned, false);
   },
 );
 

@@ -1,7 +1,7 @@
 import childProcess from "node:child_process";
 import { once } from "node:events";
-import { lstatSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { basename, delimiter, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 
@@ -170,6 +170,83 @@ async function status(serve: boolean, signal?: AbortSignal): Promise<unknown> {
   return JSON.parse(stdout);
 }
 
+// Standalone Pi is a compiled binary, not Node: spawning it with the owner
+// script passes the script as a message and never runs the owner. Keep a
+// Node execPath unchanged; otherwise consider only direct `node` entries
+// on PATH — never beside the executable or under <dir>/bin. One bounded
+// -p probe must report release name "node" and version >=22.19.0 within
+// capped candidate, per-probe, and total-time bounds; otherwise fail
+// closed. The time bound is checked before each probe; a candidate's
+// filesystem checks happen before its probe and are not themselves timed.
+const maxNodeCandidates = 32;
+const nodeProbeTimeoutMs = 2000;
+const nodeSearchBudgetMs = 5000;
+const nodeProbe = "process.release.name + ' ' + process.version";
+
+export function resolveNodeRuntime(
+  execPath: string = process.execPath,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (/^(?:node|nodejs)(?:\.exe)?$/i.test(basename(execPath))) return execPath;
+  const name = process.platform === "win32" ? "node.exe" : "node";
+  let running: string | undefined;
+  try {
+    running = realpathSync(execPath);
+  } catch {
+    running = undefined;
+  }
+  const directories: string[] = [];
+  for (const directory of (env.PATH ?? "").split(delimiter)) {
+    if (isAbsolute(directory) && !directories.includes(directory)) directories.push(directory);
+  }
+  const candidates = [...new Set(directories.map((directory) => join(directory, name)))].slice(
+    0,
+    maxNodeCandidates,
+  );
+  // Unverified candidates must not read the launcher's environment, which
+  // can hold secrets: probe with an empty environment (sufficient for Node
+  // startup on POSIX), keeping only SystemRoot on win32, whose loader may
+  // require it. The verified owner's spawn keeps the inherited env.
+  const probeEnv: NodeJS.ProcessEnv = {};
+  if (process.platform === "win32" && env.SystemRoot) probeEnv.SystemRoot = env.SystemRoot;
+  const deadline = Date.now() + nodeSearchBudgetMs;
+  for (const candidate of candidates) {
+    let executable: boolean;
+    try {
+      const stat = statSync(candidate);
+      executable = stat.isFile() && (process.platform === "win32" || (stat.mode & 0o111) !== 0);
+      if (executable && running) executable = realpathSync(candidate) !== running;
+    } catch {
+      continue;
+    }
+    if (!executable) continue;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    let verified = false;
+    try {
+      const result = childProcess.spawnSync(candidate, ["-p", nodeProbe], {
+        cwd: "/",
+        env: probeEnv,
+        encoding: "utf8",
+        timeout: Math.min(nodeProbeTimeoutMs, remaining),
+        killSignal: "SIGKILL",
+        maxBuffer: 4096,
+      });
+      const version =
+        result.error || result.signal || result.status !== 0
+          ? null
+          : /^node v(\d+)\.(\d+)\.(\d+)$/.exec(String(result.stdout).trim());
+      verified =
+        !!version &&
+        (Number(version[1]) > 22 || (Number(version[1]) === 22 && Number(version[2]) >= 19));
+    } catch {
+      verified = false;
+    }
+    if (verified) return candidate;
+  }
+  throw new Error(failed);
+}
+
 export function startOwner(
   path: string,
   target: string,
@@ -177,9 +254,14 @@ export function startOwner(
   lost: () => void,
   httpsPort = 443,
   spawn = childProcess.spawn,
+  runtime: { execPath?: string; env?: NodeJS.ProcessEnv } = {},
 ) {
   check(lstatSync(path).isFile());
-  const owner = spawn(process.execPath, [path, target, String(until), String(httpsPort)], {
+  const interpreter = resolveNodeRuntime(
+    runtime.execPath ?? process.execPath,
+    runtime.env ?? process.env,
+  );
+  const owner = spawn(interpreter, [path, target, String(until), String(httpsPort)], {
     cwd: "/",
     stdio: ["pipe", "pipe", "ignore"],
   });
