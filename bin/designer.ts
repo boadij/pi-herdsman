@@ -1,24 +1,36 @@
 #!/usr/bin/env node
 import { realpathSync, statSync } from "node:fs";
+import { createInterface } from "node:readline/promises";
 import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
-import { createDesignerRuntime } from "../extension/designer/runtime.ts";
+import { lanInterfaces, privateIPv4 } from "../extension/designer/lan.ts";
+import { createDesignerRuntime, designerLink } from "../extension/designer/runtime.ts";
 
-const usage = "Usage: pi-herdsman-designer [--cwd DIR]";
+const usage = "Usage: pi-herdsman-designer [--cwd DIR] [--lan IPv4]";
 
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") {
-    process.stdout.write(usage + "\nShow a temporary private loopback link. Stop with Ctrl+C.\n");
+    process.stdout.write(
+      usage +
+        "\nShow a temporary private link (loopback by default; --lan requires private IPv4 and browser certificate verification for HTTPS editing). Stop with Ctrl+C.\n",
+    );
     return;
   }
-  if (
-    args.length &&
-    (args.length !== 2 || args[0] !== "--cwd" || !args[1] || args[1].startsWith("--"))
-  )
-    throw new Error(usage);
+  let address: string | undefined;
+  let directory: string | undefined;
+  while (args.length) {
+    const flag = args.shift();
+    if (flag === "--lan" && !address && args[0] && privateIPv4(args[0])) address = args.shift();
+    else if (flag === "--cwd" && !directory && args[0] && !args[0].startsWith("--"))
+      directory = args.shift();
+    else throw new Error(usage);
+  }
   const terminal = process.stdout.isTTY ? process.stdout : process.stderr;
-  if (!terminal.isTTY)
+  if (!terminal.isTTY || (address && !process.stdin.isTTY))
     throw new Error("Designer needs a terminal to show the private launch link.");
-  const cwd = realpathSync(args[1] ?? process.cwd());
+  const selected = address && lanInterfaces().find((entry) => entry.address === address);
+  if (address && !selected)
+    throw new Error("Designer needs a unique assigned private LAN IPv4 address");
+  const cwd = realpathSync(directory ?? process.cwd());
   if (!statSync(cwd).isDirectory()) throw new Error(usage);
   const store = new ProjectTrustStore(getAgentDir());
   const runtime = createDesignerRuntime();
@@ -32,22 +44,32 @@ async function main(args: string[]) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    const url = await runtime.open(() => {
-      let trusted = false;
+    async function prompt(message: string, signal: AbortSignal) {
+      const input = createInterface({ input: process.stdin, output: terminal });
+      input.once("SIGINT", stop);
+      input.once("close", stop);
       try {
-        trusted = store.get(cwd) === true;
-      } catch {
-        // Unavailable Pi trust evidence cannot authorize project sources.
+        return await input.question(message + "\n> ", { signal });
+      } finally {
+        input.off("close", stop);
+        input.close();
       }
-      return { cwd, trusted, editing: "tui" };
-    });
-    if (!stopped)
-      terminal.write(
-        "Herdsman Designer · temporary loopback link (keep private). Stop with Ctrl+C.\n" +
-          url +
-          "\n",
-      );
+    }
+    const { url, fingerprint } = await runtime.open(
+      () => {
+        let trusted = false;
+        try {
+          trusted = store.get(cwd) === true;
+        } catch {
+          // Unavailable Pi trust evidence cannot authorize project sources.
+        }
+        return { cwd, trusted, editing: "tui" };
+      },
+      selected ? { selected, prompt } : undefined,
+    );
+    if (!stopped) terminal.write(designerLink(url, fingerprint) + "\nStop with Ctrl+C.\n");
   } catch (error) {
+    await runtime.close();
     if (!stopped) throw error;
   }
 }

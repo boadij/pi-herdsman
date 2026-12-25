@@ -343,9 +343,42 @@ shows the resulting configuration, not the capabilities of a running session.
   stored trust decision, so trust granted only for a session does not carry
   over. Press Ctrl+C to stop the CLI.
 
-Open the temporary loopback link in a browser on the same machine. Remote
-access is not supported. Keep the link private: it grants access to definitions,
-including any permitted edits.
+By default, open the loopback link on the same machine. **Keep the link private:**
+it grants access to definitions and all permitted edits for 30 minutes. Reopening
+Designer in Pi replaces the previous credential. Switching routes closes the
+old listener and discards its draft before trying the new route.
+
+For **private LAN HTTPS**, use a trusted network and client:
+
+1. Run `/herdsman-designer --lan` in the local Pi TUI and choose the exact
+   address and interface, or run `pi-herdsman-designer [--cwd DIR] --lan IPv4`
+   in an interactive terminal. Only uniquely assigned private IPv4 addresses
+   (10/8, 172.16/12 or 192.168/16) with a usable interface name and MAC are
+   offered. USB Ethernet can qualify. This checks local assignment, not who
+   can reach that address. Do not forward or proxy the port.
+2. On the intended browser inspect the credential-free verification URL.
+   **Do not bypass a certificate warning.** Use the browser’s certificate
+   viewer, never page text. Compare its values with the expected IP SAN and
+   SHA-256 shown locally. Enter the observed IP subject alternative name,
+   a space and the complete SHA-256 certificate fingerprint in Pi or the
+   terminal within five minutes. Cancel if either is unavailable. Reaching
+   the verification page alone proves nothing about server identity.
+3. Only a match releases the private link.
+   Use it only in that verified client. Stop if a warning appears, the
+   identity changes, or the browser cannot verify it. Each reopening needs
+   a new comparison; this is an operator check, not browser or peer attestation.
+   Safari testing established reachability only, not pre-warning fingerprint
+   and IP inspection. Other client and platform combinations remain unverified.
+
+LAN requires POSIX ownership and permissions, an existing local Pi agent
+directory and a trusted OpenSSL with `req -addext` support for first use.
+Designer keeps a 90-day self-signed certificate for one IP and its private
+key in `pi-herdsman/designer/` under that directory (0700; files 0600).
+Never share or sync this directory. Redirected or unsafe storage, expired
+or mismatched material and changed IPs are refused, not silently replaced.
+Designer rechecks interface identity and certificate validity on requests
+and every five seconds; loss closes the listener. It does not configure
+firewalls, install trust or fall back to plaintext LAN.
 
 Each launch covers one directory. Without confirmed project trust, only bundled
 and global sources are available. Bundled files are read-only. In Core, Leads

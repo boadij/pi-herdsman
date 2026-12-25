@@ -18,7 +18,7 @@ async function fixture(t: TestContext, operation: (input: unknown) => unknown) {
     isAuthorized: () => authorized,
   });
   t.after(server.close);
-  const url = new URL(server.launchUrl());
+  const url = new URL(await server.launchUrl());
   return {
     server,
     url,
@@ -117,18 +117,18 @@ test("Designer expires and replaces links, sanitizes errors and revokes live acc
     revoke();
     return "private result";
   });
-  const replacement = new URL(server.launchUrl());
+  const replacement = new URL(await server.launchUrl());
   assert.equal((await post(url)).status, 401);
   t.mock.timers.tick(30 * 60_000);
   assert.equal((await post(replacement)).status, 401);
-  const fresh = new URL(server.launchUrl());
+  const fresh = new URL(await server.launchUrl());
   const error = await post(fresh, {}, "false");
   assert.equal(error.status, 500);
   assert.doesNotMatch(error.text, /sensitive/);
   const denied = await post(fresh);
   assert.equal(denied.status, 401);
   assert.doesNotMatch(denied.text, /private/);
-  assert.throws(server.launchUrl, /revoked/);
+  await assert.rejects(server.launchUrl(), /unavailable/);
   await server.close();
   await assert.rejects(post(fresh));
 });

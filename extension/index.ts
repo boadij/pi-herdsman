@@ -2488,11 +2488,18 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
         (ctx) => runHerdsmanAction(ctx, () => leadCommandRuntime.openDefinitionsMenu(ctx)),
         true,
       );
-      registerNoArgs(
-        "herdsman-designer",
-        "Show a temporary loopback link to Herdsman Designer",
-        (ctx) => leadRuntimes.showDesigner(ctx),
-      );
+      pi.registerCommand("herdsman-designer", {
+        description: "Show a private Designer link on loopback or private LAN HTTPS",
+        getArgumentCompletions: (prefix) => completeValues(["--lan"], prefix),
+        handler: async (rawArgs, ctx) => {
+          const args = rawArgs.trim();
+          if (args && args !== "--lan") {
+            ctx.ui.notify("Usage: /herdsman-designer [--lan]", "error");
+            return;
+          }
+          await leadRuntimes.showDesigner(ctx, args === "--lan");
+        },
+      });
       if (!coreLead) {
         registerNoArgs(
           "herdsman-stop",

@@ -1418,6 +1418,8 @@ test("flat command handlers reject obsolete syntax and preserve argument complet
     ["manager-removal-confirmation", "required skip"],
     ["herdsman-placement", "invalid"],
     ["herdsman-placement", "tab split"],
+    ["herdsman-designer", "--lan extra"],
+    ["herdsman-designer", "--unknown"],
     ["herdsman-stop", "extra"],
     ["herdsman", "stats"],
   ];
@@ -1448,10 +1450,12 @@ test("flat command handlers reject obsolete syntax and preserve argument complet
     "herdsman-version",
     "herdsman-stats",
     "herdsman-definitions",
-    "herdsman-designer",
     "herdsman-stop",
   ])
     assert.equal(pi.commandOptions.get(name)?.getArgumentCompletions, undefined, name);
+  assert.deepEqual(pi.commandOptions.get("herdsman-designer")!.getArgumentCompletions!(""), [
+    { value: "--lan", label: "--lan" },
+  ]);
   assert.deepEqual(pi.commandOptions.get("herdsman-placement")!.getArgumentCompletions!(""), [
     { value: "tab", label: "tab" },
     { value: "subtree", label: "subtree" },

@@ -4,6 +4,9 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createEditSession } from "./edit-session.ts";
 import type { DesignerContext } from "./inventory.ts";
 import { startDesignerServer } from "./server.ts";
+import { lanInterfaces, lanTransport, type LanInterface, type LanPrompt } from "./lan.ts";
+
+type LanRequest = { selected: LanInterface; prompt: LanPrompt };
 
 type Access = {
   cwd: string;
@@ -13,24 +16,40 @@ type Access = {
 
 export function createDesignerRuntime(
   assetDirectory = fileURLToPath(new URL("./designer/", import.meta.url)),
+  transport = lanTransport,
 ) {
   let current:
     | {
+        selected?: LanInterface;
         authorized: (incoming?: Access) => boolean;
         edits: ReturnType<typeof createEditSession>;
         server: ReturnType<typeof startDesignerServer>;
       }
     | undefined;
 
-  async function close() {
+  let closing = Promise.resolve();
+  function close() {
     const previous = current;
     current = undefined;
     previous?.edits.reset();
-    if (previous) await (await previous.server).close();
+    if (previous)
+      closing = previous.server.then(
+        (server) => server.close(),
+        () => {},
+      );
+    return closing;
   }
 
-  async function open(access: () => Access) {
+  async function open(access: () => Access, lan?: LanRequest) {
     const initial = access();
+    const selected = lan?.selected;
+    if (
+      current &&
+      (current.selected?.address !== selected?.address ||
+        current.selected?.name !== selected?.name ||
+        current.selected?.mac !== selected?.mac)
+    )
+      void close();
     const { cwd, trusted, editing } = initial;
     const directory = realpathSync(cwd);
     const original = statSync(directory, { bigint: true });
@@ -45,11 +64,19 @@ export function createDesignerRuntime(
       const live = statSync(directory, { bigint: true });
       return live.isDirectory() && live.dev === original.dev && live.ino === original.ino;
     }
-    if (current?.authorized(initial)) {
-      const server = await current.server;
-      if (!matches(access())) throw new Error("Designer access changed");
-      return server.launchUrl();
+    async function launch(server: ReturnType<typeof startDesignerServer>) {
+      try {
+        const listener = await server;
+        if (!matches(access())) throw new Error("Designer access changed");
+        const url = await listener.launchUrl(lan?.prompt);
+        if (current?.server !== server) throw new Error("Designer access revoked");
+        return { url, fingerprint: listener.fingerprint };
+      } catch (error) {
+        if (current?.server === server) await close().catch(() => {});
+        throw error;
+      }
     }
+    if (current?.authorized(initial)) return launch(current.server);
     function authorized(incoming?: Access): boolean {
       if (current?.authorized !== authorized) return false;
       try {
@@ -61,21 +88,24 @@ export function createDesignerRuntime(
       return false;
     }
     const edits = createEditSession({ editing, ...(trusted && { projectRoot: cwd }) });
-    const server = startDesignerServer({
-      assetDirectory,
-      isAuthorized: authorized,
-      operation(input) {
-        if (!authorized()) throw new Error("Designer access revoked");
-        return edits.operation(input);
-      },
-    });
-    current = { authorized, edits, server };
-    try {
-      return (await server).launchUrl();
-    } catch (error) {
-      if (current?.server === server) await close().catch(() => {});
-      throw error;
-    }
+    const server = closing.then(() =>
+      startDesignerServer({
+        ...(selected && {
+          lan: () => transport(selected),
+          onRevoked() {
+            if (current?.authorized === authorized) void close().catch(() => {});
+          },
+        }),
+        assetDirectory,
+        isAuthorized: authorized,
+        operation(input) {
+          if (!authorized()) throw new Error("Designer access revoked");
+          return edits.operation(input);
+        },
+      }),
+    );
+    current = { selected, authorized, edits, server };
+    return launch(server);
   }
 
   return { open, close };
@@ -84,6 +114,7 @@ export function createDesignerRuntime(
 export function createSessionDesigner(
   editing: (ctx: ExtensionContext) => DesignerContext["editing"],
   runtime = createDesignerRuntime(),
+  list = lanInterfaces,
 ) {
   let session: { manager: ExtensionContext["sessionManager"]; id: string; cwd: string } | undefined;
 
@@ -96,14 +127,27 @@ export function createSessionDesigner(
     return runtime.close();
   }
 
-  async function show(ctx: ExtensionContext) {
+  async function show(ctx: ExtensionContext, remote = false) {
     if (!ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc"))
       throw new Error(
         "Designer needs Pi TUI or RPC notifications. Run pi-herdsman-designer in a terminal instead.",
       );
     const owner = session;
     const mode = ctx.mode;
-    const url = await runtime.open(() => {
+    let lan: LanRequest | undefined;
+    if (remote) {
+      if (mode !== "tui")
+        throw new Error("Select LAN access in the local Pi TUI or use the terminal CLI.");
+      const interfaces = list();
+      if (!interfaces.length) throw new Error("Designer needs a unique private LAN IPv4 address");
+      const labels = interfaces.map(({ address, name }) => `${address} (${name})`);
+      const choice = await ctx.ui.select("Offer Designer over HTTPS on this private LAN?", labels);
+      if (!choice) return;
+      const selected = interfaces[labels.indexOf(choice)];
+      if (!selected) throw new Error("Unknown Designer interface");
+      lan = { selected, prompt: (message, signal) => ctx.ui.input(message, undefined, { signal }) };
+    }
+    const { url, fingerprint } = await runtime.open(() => {
       if (
         !owner ||
         owner !== session ||
@@ -115,9 +159,14 @@ export function createSessionDesigner(
       )
         throw new Error("Designer requires the active Pi session");
       return { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() === true, editing: editing(ctx) };
-    });
-    ctx.ui.notify("Herdsman Designer · temporary loopback link (keep private):\n" + url, "info");
+    }, lan);
+    ctx.ui.notify(designerLink(url, fingerprint), "info");
   }
 
   return { reset, show };
+}
+
+export function designerLink(url: string, fingerprint?: string) {
+  const route = fingerprint ? `LAN HTTPS · verified SHA-256 ${fingerprint}` : "loopback";
+  return `Herdsman Designer · temporary ${route} link (keep private):\n${url}`;
 }

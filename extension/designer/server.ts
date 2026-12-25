@@ -3,7 +3,11 @@ import { once } from "node:events";
 import { constants } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import type { Socket } from "node:net";
 import { join } from "node:path";
+
+import type { LanPrompt, lanTransport } from "./lan.ts";
 
 const shell = `<!doctype html>
 <html lang="en"><meta charset="utf-8">
@@ -15,6 +19,8 @@ const maxBytes = 1024 * 1024;
 
 export async function startDesignerServer(options: {
   assetDirectory: string;
+  lan?: () => ReturnType<typeof lanTransport>;
+  onRevoked?: () => void;
   isAuthorized: () => boolean;
   operation: (operation: unknown) => unknown | Promise<unknown>;
 }) {
@@ -23,16 +29,25 @@ export async function startDesignerServer(options: {
       flag: constants.O_RDONLY | constants.O_NOFOLLOW,
     });
   const [script, style] = await Promise.all([asset("app.js"), asset("app.css")]);
+  const lan = options.lan?.();
+  const ip = lan ? lan.address : "127.0.0.1";
+  let monitor: NodeJS.Timeout | undefined;
+  let verifying: AbortController | undefined;
+  const connections = new Set<Socket>();
   let credential: { bearer: Buffer; expires: number } | undefined;
   let closing: Promise<void> | undefined;
 
   function active() {
     try {
-      if (!closing && options.isAuthorized()) return true;
+      if (!closing && (!lan || lan.valid()) && options.isAuthorized()) return true;
     } catch {
       // An unavailable session cannot establish continued authority.
     }
     credential = undefined;
+    if (lan && !closing) {
+      void close().catch(() => {});
+      options.onRevoked?.();
+    }
     return false;
   }
 
@@ -58,9 +73,21 @@ export async function startDesignerServer(options: {
     if (
       headers.host?.length !== 1 ||
       req.headers.host !== host ||
-      (headers.origin && req.headers.origin !== origin)
+      (headers.origin && (headers.origin.length !== 1 || req.headers.origin !== origin))
     )
       return reject(403);
+    if (lan) {
+      if (!active()) return;
+      if (!credential || Date.now() >= credential.expires) {
+        if (req.method === "GET" && req.url === "/verify")
+          return send(
+            200,
+            "Designer is locked. Inspect the certificate in your browser, not this page.",
+            "text/plain",
+          );
+        return reject(401);
+      }
+    }
     if (req.method === "GET") {
       if (req.url === "/") return send(200, shell, "text/html");
       if (req.url === "/app.js") return send(200, script, "text/javascript");
@@ -98,33 +125,83 @@ export async function startDesignerServer(options: {
     send(200, JSON.stringify(output ?? null));
   }
 
-  const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
+  function respond(req: IncomingMessage, res: ServerResponse) {
     handle(req, res).catch(() => {
       if (res.headersSent) return res.destroy();
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end('{"error":"Designer operation failed"}');
     });
-  });
-  server.listen(0, "127.0.0.1");
+  }
+  const limits = { requestTimeout: 15000, headersTimeout: 10000 };
+  const server = lan
+    ? createHttpsServer(
+        { ...limits, key: lan.key, cert: lan.cert, handshakeTimeout: 10000 },
+        respond,
+      )
+    : createServer(limits, respond);
+  if (lan) {
+    if (!lan.valid() || !options.isAuthorized()) throw new Error("Designer LAN access changed");
+    // Include sockets still negotiating TLS when revoking the route.
+    server.on("connection", (socket: Socket) => {
+      connections.add(socket);
+      socket.once("close", () => connections.delete(socket));
+    });
+  }
+  server.listen(0, ip);
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing Designer address");
-  const host = `127.0.0.1:${address.port}`;
-  const origin = `http://${host}`;
+  const host = `${ip}:${address.port}`;
+  const origin = `${lan ? "https" : "http"}://${host}`;
+  function close() {
+    credential = undefined;
+    clearInterval(monitor);
+    verifying?.abort();
+    closing ??= new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+      server.closeAllConnections();
+      for (const socket of connections) socket.destroy();
+    });
+    return closing;
+  }
+  if (lan) monitor = setInterval(active, 5000);
   return {
-    launchUrl() {
-      if (!active()) throw new Error("Designer access revoked");
+    close,
+    fingerprint: lan?.fingerprint,
+    async launchUrl(prompt?: LanPrompt) {
+      if (!active() || verifying) throw new Error("Designer access unavailable");
+      if (lan) {
+        credential = undefined;
+        const controller = new AbortController();
+        verifying = controller;
+        const timeout = setTimeout(() => controller.abort(), 5 * 60_000);
+        try {
+          const answer = await prompt?.(
+            `Inspect ${origin}/verify on the intended client. Do not bypass warnings.\n` +
+              `Expected IP SAN: ${ip}\nExpected SHA-256: ${lan.fingerprint}\n` +
+              "Enter the IP SAN and full SHA-256 separated by a space from the browser certificate viewer, not this prompt. Cancel if unavailable. A match enables all permitted edits.",
+            controller.signal,
+          );
+          const [san, fingerprint, extra] = answer?.trim().split(/\s+/) ?? [];
+          if (
+            controller.signal.aborted ||
+            san !== ip ||
+            extra !== undefined ||
+            !fingerprint ||
+            ![lan.fingerprint, lan.fingerprint.replaceAll(":", "")].includes(
+              fingerprint.toUpperCase(),
+            ) ||
+            !active()
+          )
+            throw new Error("Designer LAN certificate not confirmed; access withheld");
+        } finally {
+          clearTimeout(timeout);
+          verifying = undefined;
+        }
+      }
       const token = randomBytes(32).toString("base64url");
       credential = { bearer: Buffer.from("Bearer " + token), expires: Date.now() + 30 * 60_000 };
       return origin + "/#" + token;
-    },
-    close() {
-      credential = undefined;
-      closing ??= new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      });
-      return closing;
     },
   };
 }
