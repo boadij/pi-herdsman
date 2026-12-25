@@ -311,9 +311,12 @@ type Data = { inventory?: Inventory; shared: Shared[] };
 async function read(request: Request): Promise<Data> {
   try {
     const inventory = await request<Inventory>({ type: "inventory" });
+    if (!validInventory(inventory)) throw new StartupError("response");
     return { inventory, shared: inventory.shared };
   } catch {
-    return { shared: await request<Shared[]>({ type: "shared" }) };
+    const shared = await request<Shared[]>({ type: "shared" });
+    if (!Array.isArray(shared)) throw new StartupError("response");
+    return { shared };
   }
 }
 
@@ -548,35 +551,145 @@ function Designer({
   );
 }
 
+type StartupStage =
+  | "setup"
+  | "network"
+  | "unauthorized"
+  | "forbidden"
+  | "http"
+  | "rejected"
+  | "response"
+  | "render";
+const startupMessages: Record<StartupStage, string> = {
+  setup: "Designer could not start: open it with a fresh Designer link.",
+  network:
+    "Designer could not reach the server. Check the connection, then reopen Designer with a fresh link.",
+  unauthorized: "Designer rejected the access credential.",
+  forbidden: "Designer rejected this request as forbidden.",
+  http: "Designer rejected the request.",
+  rejected: "Designer rejected the request. Reopen Designer with a fresh link.",
+  response: "Designer received an unreadable response. Reopen Designer with a fresh link.",
+  render: "Designer could not display the definitions. Reopen Designer with a fresh link.",
+};
+class StartupError extends Error {
+  stage: StartupStage;
+  status?: number;
+  constructor(stage: StartupStage, status?: number) {
+    super(
+      stage === "unauthorized" || stage === "forbidden" || stage === "http"
+        ? startupMessages[stage].replace(/\.$/, "") +
+            (status === undefined ? "" : " (" + status + ")") +
+            ". Reopen Designer with a fresh link."
+        : startupMessages[stage],
+    );
+    this.stage = stage;
+    this.status = status;
+  }
+}
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function validInventory(value: unknown): value is Inventory {
+  return (
+    record(value) &&
+    Array.isArray(value.definitions) &&
+    Array.isArray(value.shared) &&
+    Array.isArray(value.audiences)
+  );
+}
+function validOptions(value: unknown): value is Options {
+  return (
+    record(value) &&
+    typeof value.editing === "string" &&
+    Array.isArray(value.scopes) &&
+    value.scopes.every(
+      (x) =>
+        record(x) &&
+        typeof x.scope === "string" &&
+        Array.isArray(x.categories) &&
+        Array.isArray(x.audiences),
+    )
+  );
+}
+function validDraft(value: unknown): value is Draft {
+  return (
+    value === null ||
+    (record(value) &&
+      typeof value.draftId === "string" &&
+      Number.isSafeInteger(value.revision) &&
+      record(value.target) &&
+      typeof value.target.path === "string")
+  );
+}
+
 async function start(root: HTMLElement) {
-  const token = location.hash.slice(1);
-  history.replaceState(null, "", location.pathname);
-  if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new Error("Missing launch credential");
+  let token: string;
+  try {
+    token = location.hash.slice(1);
+    history.replaceState(null, "", location.pathname);
+  } catch {
+    throw new StartupError("setup");
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new StartupError("setup");
+  let starting = true;
   const request: Request = async (operation) => {
-    const response = await fetch("/api", {
-      method: "POST",
-      redirect: "error",
-      cache: "no-store",
-      credentials: "omit",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-      body: JSON.stringify(operation),
-    });
-    if (!response.ok) throw new Error("Request failed. Reopen Designer with a fresh link.");
-    const result = await response.json();
-    if (result?.error) throw new Error(result.error);
-    return result;
+    let response: Response;
+    try {
+      response = await fetch("/api", {
+        method: "POST",
+        redirect: "error",
+        cache: "no-store",
+        credentials: "omit",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify(operation),
+      });
+    } catch {
+      throw new StartupError("network");
+    }
+    if (!response.ok) {
+      const status = Number.isSafeInteger(response.status) ? response.status : undefined;
+      throw new StartupError(
+        status === 401 ? "unauthorized" : status === 403 ? "forbidden" : "http",
+        status,
+      );
+    }
+    let result: unknown;
+    try {
+      result = await response.json();
+    } catch {
+      throw new StartupError("response");
+    }
+    if (record(result) && typeof result.error === "string") {
+      if (starting) throw new StartupError("rejected");
+      throw new Error(result.error);
+    }
+    return result as never;
   };
   const [initial, options, draft] = await Promise.all([
     read(request),
-    request<Options>({ type: "options" }),
-    request<Draft | null>({ type: "draft" }),
+    request<Options>({ type: "options" }).then((v) => {
+      if (!validOptions(v)) throw new StartupError("response");
+      return v;
+    }),
+    request<Draft | null>({ type: "draft" }).then((v) => {
+      if (!validDraft(v)) throw new StartupError("response");
+      return v;
+    }),
   ]);
-  render(<Designer request={request} options={options} draft={draft} initial={initial} />, root);
+  starting = false;
+  try {
+    render(<Designer request={request} options={options} draft={draft} initial={initial} />, root);
+  } catch {
+    throw new StartupError("render");
+  }
 }
 
 const root = document.getElementById("app")!;
-render(<p>Reading definitions…</p>, root);
-void start(root).catch(() => {
-  root.textContent =
-    "Could not read definitions. Check the configuration and reopen Designer with a fresh link.";
+try {
+  render(<p>Reading definitions…</p>, root);
+} catch {
+  root.textContent = startupMessages.setup;
+}
+void start(root).catch((error: unknown) => {
+  root.textContent = error instanceof StartupError ? error.message : startupMessages.response;
 });
