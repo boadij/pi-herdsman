@@ -171,7 +171,7 @@ async function observeCoordinatorAgent(
     )
       return undefined;
     if (registration && unboundPi(alias)) return registrationPending;
-    return !unbound &&
+    const exactAlias =
       options.isPiAgent(alias) &&
       matchesCoordinatorObservation(
         {
@@ -181,9 +181,10 @@ async function observeCoordinatorAgent(
           agent_session: alias.agent_session,
         },
         descriptor,
-      )
-      ? agent
-      : undefined;
+      );
+    if (!exactAlias) return undefined;
+    // Binding may complete between reads. Recheck uniqueness in a fresh list.
+    return unbound ? registrationPending : agent;
   } catch (error) {
     if (registration) throw error;
     return undefined;

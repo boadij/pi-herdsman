@@ -85,7 +85,7 @@ nodeTest("Coordinator registration only retries positive incomplete evidence", a
     stdout: JSON.stringify({ id: 1, result }),
     stderr: "",
   });
-  for (const [scenario, inventory, lookup, outcome, calls] of [
+  for (const [scenario, inventory, lookup, outcome, calls, freshInventory] of [
     [
       "healthy with optional alias placement",
       [agent],
@@ -97,6 +97,29 @@ nodeTest("Coordinator registration only retries positive incomplete evidence", a
     ["session elsewhere and unbound here", [elsewhere, unbound], { agent }, "conflict", ["list"]],
     ["competing pane occupant", [agent, competing], { agent }, "conflict", ["list"]],
     ["wrong alias", [agent], { agent: competing }, "conflict", ["list", "get"]],
+    [
+      "binds between list and lookup",
+      [unbound],
+      { agent },
+      "verified",
+      ["list", "get", "list", "get"],
+      [agent],
+    ],
+    [
+      "binding still requires a unique fresh inventory",
+      [unbound],
+      { agent },
+      "conflict",
+      ["list", "get", "list"],
+      [agent, elsewhere],
+    ],
+    [
+      "wrong bound alias after unbound list",
+      [unbound],
+      { agent: competing },
+      "conflict",
+      ["list", "get"],
+    ],
     [
       "unbound alias in conflicting tab",
       [agent],
@@ -127,7 +150,7 @@ nodeTest("Coordinator registration only retries positive incomplete evidence", a
           if (args[1] === "list")
             return inventory === undefined
               ? { code: 0, stdout: "{", stderr: "" }
-              : response({ agents: inventory });
+              : response({ agents: observed.length > 1 ? freshInventory : inventory });
           return lookup === null
             ? { code: 1, stdout: "", stderr: "unavailable" }
             : response(lookup);
@@ -140,7 +163,7 @@ nodeTest("Coordinator registration only retries positive incomplete evidence", a
         new AbortController().signal,
         () => true,
       );
-      if (outcome === "verified") {
+      if (outcome === "verified" && !freshInventory) {
         // The healthy mock has no I/O delay; admission must not add a timer.
         const first = await Promise.race([
           registration,
