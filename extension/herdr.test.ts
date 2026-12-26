@@ -24,6 +24,7 @@ import {
   herdrAgentAlias,
   listHerdrAgents,
   listAllHerdrAgents,
+  awaitCoordinatorRegistration,
   herdrSessionSnapshot,
   coordinatorLaunchPaneAbsent,
   worktreeGroupScope,
@@ -66,6 +67,151 @@ import { claimProcessLock } from "./lock.ts";
 import { runtimeBuild } from "./compatibility.ts";
 import { OperationError } from "./errors.ts";
 import { herdsmanTempRoot } from "./storage.ts";
+
+nodeTest("Coordinator registration only retries positive incomplete evidence", async (t) => {
+  const target = { paneId: "pane", tabId: "tab", workspaceId: "workspace", piSessionId: "session" };
+  const agent = {
+    pane_id: target.paneId,
+    tab_id: target.tabId,
+    workspace_id: target.workspaceId,
+    agent: "pi",
+    agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: target.piSessionId },
+  };
+  const elsewhere = { ...agent, pane_id: "other-pane" };
+  const unbound = { ...agent, agent_session: null };
+  const competing = { ...agent, agent_session: { ...agent.agent_session, value: "different" } };
+  const response = (result: unknown) => ({
+    code: 0,
+    stdout: JSON.stringify({ id: 1, result }),
+    stderr: "",
+  });
+  for (const [scenario, inventory, lookup, outcome, calls, freshInventory] of [
+    [
+      "healthy with optional alias placement",
+      [agent],
+      { agent: { agent_session: agent.agent_session } },
+      "verified",
+      ["list", "get"],
+    ],
+    ["duplicate expected session", [agent, elsewhere], { agent }, "conflict", ["list"]],
+    ["session elsewhere and unbound here", [elsewhere, unbound], { agent }, "conflict", ["list"]],
+    ["competing pane occupant", [agent, competing], { agent }, "conflict", ["list"]],
+    ["wrong alias", [agent], { agent: competing }, "conflict", ["list", "get"]],
+    [
+      "binds between list and lookup",
+      [unbound],
+      { agent },
+      "verified",
+      ["list", "get", "list", "get"],
+      [agent],
+    ],
+    [
+      "binding still requires a unique fresh inventory",
+      [unbound],
+      { agent },
+      "conflict",
+      ["list", "get", "list"],
+      [agent, elsewhere],
+    ],
+    [
+      "wrong bound alias after unbound list",
+      [unbound],
+      { agent: competing },
+      "conflict",
+      ["list", "get"],
+    ],
+    [
+      "unbound alias in conflicting tab",
+      [agent],
+      { agent: { ...unbound, tab_id: "other-tab" } },
+      "conflict",
+      ["list", "get"],
+    ],
+    [
+      "non-null malformed binding",
+      [{ ...agent, agent_session: {} }],
+      { agent },
+      "conflict",
+      ["list"],
+    ],
+    ["malformed inventory row", [{}], { agent }, "unavailable", ["list"]],
+    ["malformed inventory envelope", null, { agent }, "unavailable", ["list"]],
+    ["malformed JSON", undefined, { agent }, "unavailable", ["list"]],
+    ["failed alias lookup", [unbound], null, "unavailable", ["list", "get"]],
+    ["malformed alias lookup", [unbound], {}, "unavailable", ["list", "get"]],
+  ] as const) {
+    await t.test(scenario, async () => {
+      const observed: string[] = [];
+      const pi = {
+        async exec(_command: string, args: string[]) {
+          observed.push(args[1]);
+          if (observed.length > calls.length)
+            return response(args[1] === "list" ? { agents: [agent] } : { agent });
+          if (args[1] === "list")
+            return inventory === undefined
+              ? { code: 0, stdout: "{", stderr: "" }
+              : response({ agents: observed.length > 1 ? freshInventory : inventory });
+          return lookup === null
+            ? { code: 1, stdout: "", stderr: "unavailable" }
+            : response(lookup);
+        },
+      };
+      const registration = awaitCoordinatorRegistration(
+        pi as any,
+        { cwd: "/tmp" } as any,
+        target,
+        new AbortController().signal,
+        () => true,
+      );
+      if (outcome === "verified" && !freshInventory) {
+        // The healthy mock has no I/O delay; admission must not add a timer.
+        const first = await Promise.race([
+          registration,
+          new Promise((resolve) => setImmediate(() => resolve("next turn"))),
+        ]);
+        assert.equal(first, "verified");
+      }
+      assert.equal(await registration, outcome);
+      assert.deepEqual(observed, calls);
+    });
+  }
+
+  for (const scenario of ["late lookup", "abort during lookup"] as const) {
+    await t.test(scenario, async (t) => {
+      let now = 0;
+      t.mock.method(performance, "now", () => now);
+      const abort = new AbortController();
+      const budgets: number[] = [];
+      const pi = {
+        async exec(
+          _command: string,
+          args: string[],
+          opts: { timeout: number; signal: AbortSignal },
+        ) {
+          assert.equal(opts.signal, abort.signal);
+          budgets.push(opts.timeout);
+          if (args[1] === "list") {
+            now += 1_250;
+            return response({ agents: [agent] });
+          }
+          if (scenario === "late lookup") now += 750;
+          else abort.abort();
+          return response({ agent });
+        },
+      };
+      const registration = awaitCoordinatorRegistration(
+        pi as any,
+        { cwd: "/tmp" } as any,
+        target,
+        abort.signal,
+        () => true,
+      );
+      if (scenario === "late lookup") assert.equal(await registration, "timeout");
+      else await assert.rejects(registration, { name: "AbortError" });
+      assert.deepEqual(budgets, [2_000, 750]);
+    });
+  }
+});
 
 const TEST_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-herdsman profile-"));
 const TEST_INTEGRATION_PATH = join(TEST_AGENT_DIR, "extensions", "herdr-agent-state.ts");
