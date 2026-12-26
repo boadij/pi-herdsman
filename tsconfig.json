@@ -1,4 +1,5 @@
 {
+  "exclude": ["extension/designer/browser"],
   "compilerOptions": {
     "target": "ES2022",
     "module": "ESNext",

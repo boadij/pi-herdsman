@@ -5323,6 +5323,7 @@ test("a stray agent variable does not suppress the active Lead tool surface", as
     "herdsman-version",
     "herdsman-stats",
     "herdsman-definitions",
+    "herdsman-designer",
     "herdsman-stop",
     "herdsman-placement",
   ]);

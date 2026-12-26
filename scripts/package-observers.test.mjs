@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -84,7 +84,18 @@ test(
       for (const directory of ["extension", "dist"])
         cpSync(join("extension", name), join(root, directory, name), { recursive: true });
     }
-    for (const name of ["index.js", "index.js.map", "peer-bridge.js", "peer-bridge.js.map"])
+    mkdirSync(join(root, "dist", "designer"));
+    for (const name of [
+      "index.js",
+      "index.js.map",
+      "designer.js",
+      "designer.js.map",
+      "designer/app.js",
+      "designer/app.css",
+      "designer/serve-owner.mjs",
+      "peer-bridge.js",
+      "peer-bridge.js.map",
+    ])
       writeFileSync(join(root, "dist", name), "");
     const target = "linux-arm64";
     const helper = join(root, "dist", imageObserver(target));

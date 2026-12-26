@@ -28,6 +28,7 @@ import {
   parseFrontmatter as parsePiFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { normalizedToolNames } from "./tool-names.ts";
 import { snapshotTextFiles } from "./core.ts";
 import { gitDiscoveryTimeoutMs, privateRepositoryRoot } from "./git.ts";
 import { herdsmanTempRoot } from "./storage.ts";
@@ -233,6 +234,13 @@ function sharedDefinitionPaths(root: string, category: DefinitionCategory) {
   return paths;
 }
 
+export function sharedAudienceApplies(
+  audience: SharedAudience,
+  category: DefinitionCategory,
+): boolean {
+  return sharedDefinitionPaths("", category).some((entry) => entry.audience === audience);
+}
+
 function reservedSharedPath(path: string): boolean {
   return basename(path).toLowerCase() === SHARED_FILENAME;
 }
@@ -262,24 +270,37 @@ function previewResults<T>(preview: EditPreview | undefined, read: () => T[]): T
   }
 }
 
-function readDefinitionLayer(
-  scopeRoot: string,
-  category: DefinitionCategory,
-  onWarning?: (message: string) => void,
-  targetName?: string,
-  preview?: EditPreview,
-): AgentDefinition[] {
-  const root = definitionDirectory(scopeRoot, category);
+function namedPaths(root: string, category: DefinitionCategory): string[] {
   const stats = statSync(root, { throwIfNoEntry: false });
   if (!stats) return [];
   if (!stats.isDirectory()) throw new Error(`definition directory is not a directory: ${root}`);
   const chiefPath = join(root, "chief.md");
-  const paths =
-    category === "chief"
-      ? lstatSync(chiefPath, { throwIfNoEntry: false })
-        ? [chiefPath]
-        : []
-      : markdownFiles(root);
+  return category === "chief"
+    ? lstatSync(chiefPath, { throwIfNoEntry: false })
+      ? [chiefPath]
+      : []
+    : markdownFiles(root);
+}
+
+function readDefinitionLayer(
+  scopeRoot: string,
+  category: DefinitionCategory,
+  options: DiscoveryOptions,
+  targetName?: string,
+  preview?: EditPreview,
+): AgentDefinition[] {
+  const root = definitionDirectory(scopeRoot, category);
+  if (options.guarded) checkSourceDirectory(root, scopeRoot);
+  const paths = namedPaths(root, category);
+  if (
+    preview &&
+    preview.content !== null &&
+    dirname(preview.path) === root &&
+    !reservedSharedPath(preview.path) &&
+    !paths.includes(preview.path) &&
+    (category !== "chief" || basename(preview.path) === "chief.md")
+  )
+    paths.push(preview.path);
   const definitions = paths
     .filter((path) => !path.endsWith(".example.md"))
     .sort()
@@ -293,7 +314,15 @@ function readDefinitionLayer(
             );
           return [];
         }
-        const parsed = parseDefinitionFile(path, readFileSync(path, "utf8"));
+        if (preview?.path === path && preview.content === null) return [];
+        const content =
+          preview?.path === path
+            ? preview.content
+            : options.guarded
+              ? readSource(path, scopeRoot).content
+              : readFileSync(path, "utf8");
+        if (content === null) throw new Error("Missing definition: " + path);
+        const parsed = parseDefinitionFile(path, content);
         const frontmatter = parsed.frontmatter as Frontmatter;
         const name = typeof frontmatter.name === "string" ? frontmatter.name : "";
         if (category !== "agent" && !isDefinitionName(name))
@@ -304,7 +333,7 @@ function readDefinitionLayer(
           const message = `${path}: definition belongs in ${destination}`;
           if (category !== "agent" || scopeRoot === BUNDLED_DEFINITION_ROOT)
             throw new Error(message);
-          onWarning?.(`${message}; file excluded from discovery`);
+          options.onWarning?.(`${message}; file excluded from discovery`);
           return [];
         }
         if (category === "chief" && name !== CHIEF_DEFINITION_NAME)
@@ -538,13 +567,6 @@ function validateDefinitionFields(source: string, frontmatter: Frontmatter, name
     invalid("bodyMode", "must be append or replace");
 }
 
-function normalizedToolNames(tools: readonly string[] | undefined): string[] {
-  return (tools ?? [])
-    .flatMap((tool) => tool.split(","))
-    .map((tool) => tool.trim())
-    .filter(Boolean);
-}
-
 export function matchesToolPattern(pattern: string, name: string): boolean {
   if (!pattern.includes("*")) return pattern === name;
   const source = pattern
@@ -663,7 +685,6 @@ export type DefinitionInspection = {
 };
 
 type DefinitionTraceCapture = {
-  name: string;
   layers: DefinitionLayerTrace[];
   bodyFragments: DefinitionBodyFragment[];
 };
@@ -772,8 +793,13 @@ function missingReference(
   return undefined;
 }
 
-function validateEffectiveAgentReferences(definitions: readonly AgentDefinition[]): void {
-  const names = new Set(definitions.map((definition) => definition.name));
+function validateEffectiveAgentReferences(
+  definitions: readonly AgentDefinition[],
+  agents = definitions,
+): void {
+  const names = new Set(
+    agents.filter(({ category }) => category === "agent").map(({ name }) => name),
+  );
   for (const definition of definitions)
     for (const reference of definition.frontmatter.agents ?? []) {
       const message = missingReference(definition, reference, names);
@@ -785,13 +811,7 @@ export function validateRoleAgentDefinitionReferences(
   definition: AgentDefinition,
   definitions: readonly AgentDefinition[],
 ): void {
-  const names = new Set(
-    definitions.filter(({ category }) => category === "agent").map(({ name }) => name),
-  );
-  for (const reference of definition.frontmatter.agents ?? []) {
-    const message = missingReference(definition, reference, names);
-    if (message) throw new Error(message);
-  }
+  validateEffectiveAgentReferences([definition], definitions);
 }
 
 function definitionRoots(projectRoot?: string) {
@@ -803,11 +823,14 @@ function definitionRoots(projectRoot?: string) {
   ] as const;
 }
 
+type DiscoveryOptions = DiscoverAgentDefinitionsOptions & { guarded?: boolean };
+type CaptureTrace = (name: string) => DefinitionTraceCapture | undefined;
+
 function discoverEffectiveDefinitions(
-  options: DiscoverAgentDefinitionsOptions,
+  options: DiscoveryOptions,
   category: DefinitionCategory,
   validateReferences = true,
-  trace?: DefinitionTraceCapture,
+  trace?: CaptureTrace,
   targetName?: string,
   preview?: EditPreview,
 ): AgentDefinition[] {
@@ -820,7 +843,7 @@ function discoverEffectiveDefinitions(
   for (const [scope, root] of definitionRoots(options.projectRoot)) {
     if (!root) continue;
     const named = previewResults(preview, () =>
-      readDefinitionLayer(root, category, options.onWarning, targetName, preview),
+      readDefinitionLayer(root, category, options, targetName, preview),
     );
     if (category === "chief" && (scope === "project" || scope === "private")) {
       if (named.length)
@@ -834,9 +857,11 @@ function discoverEffectiveDefinitions(
         const content =
           preview?.path === path
             ? preview.content
-            : lstatSync(path, { throwIfNoEntry: false })
-              ? readFileSync(path, "utf8")
-              : null;
+            : options.guarded
+              ? readSource(path, root).content
+              : lstatSync(path, { throwIfNoEntry: false })
+                ? readFileSync(path, "utf8")
+                : null;
         return content === null
           ? []
           : [{ ...parseSharedDefinition(path, content), scope, audience }];
@@ -855,9 +880,7 @@ function discoverEffectiveDefinitions(
           const source = layer.named.get(name);
           if (source) sources.push({ ...source, scope: layer.scope });
         }
-        return [
-          composeDefinition(category, name, sources, trace?.name === name ? trace : undefined),
-        ];
+        return [composeDefinition(category, name, sources, trace?.(name))];
       }),
     );
   if (category === "agent") {
@@ -891,7 +914,7 @@ function findDefinition(
     options,
     category,
     true,
-    trace,
+    trace && ((candidate) => (candidate === name ? trace : undefined)),
     category === "agent" ? undefined : name,
   ).find((candidate) => candidate.name === name);
   if (!definition)
@@ -918,8 +941,15 @@ export function inspectDefinition(
   name: string,
   options: DiscoverAgentDefinitionsOptions = {},
 ): DefinitionInspection {
-  const trace: DefinitionTraceCapture = { name, layers: [], bodyFragments: [] };
-  const definition = findDefinition(category, name, options, trace);
+  const trace: DefinitionTraceCapture = { layers: [], bodyFragments: [] };
+  return inspection(findDefinition(category, name, options, trace), trace);
+}
+
+function inspection(
+  definition: AgentDefinition,
+  trace: DefinitionTraceCapture,
+): DefinitionInspection {
+  const { name } = definition;
   if (trace.bodyFragments.map((fragment) => fragment.body).join("\n\n") !== definition.body)
     throw new Error(`Definition body trace did not reproduce effective body for ${name}`);
   return {
@@ -927,6 +957,34 @@ export function inspectDefinition(
     layers: trace.layers,
     bodyFragments: trace.bodyFragments,
   };
+}
+
+// Unlike local Pi discovery, browser inventory must not follow redirected sources.
+export function inspectDefinitionInventory(projectRoot?: string): DefinitionInspection[] {
+  return inspectInventory(projectRoot);
+}
+
+function inspectInventory(projectRoot?: string, preview?: EditPreview) {
+  const inspections = categories.flatMap((category) => {
+    const traces = new Map<string, DefinitionTraceCapture>();
+    const definitions = previewResults(preview, () =>
+      discoverEffectiveDefinitions(
+        { projectRoot, guarded: true },
+        category,
+        false,
+        (name) => {
+          const trace = { layers: [], bodyFragments: [] };
+          traces.set(name, trace);
+          return trace;
+        },
+        undefined,
+        preview,
+      ),
+    );
+    return definitions.map((definition) => inspection(definition, traces.get(definition.name)!));
+  });
+  if (!preview) validateEffectiveAgentReferences(inspections.map(({ definition }) => definition));
+  return inspections;
 }
 
 export function inspectAgentDefinition(
@@ -1017,6 +1075,10 @@ export function agentDefinitionEnabled(definition: AgentDefinition): boolean {
   return definition.frontmatter.enabled !== false;
 }
 
+function disabledReference(definition: AgentDefinition, reference: string) {
+  return `agent ${definition.name} references disabled agent definition ${reference}; enable ${reference} before assigning ${definition.name}`;
+}
+
 export function validateAgentDefinitionReferences(
   definition: AgentDefinition,
   definitions: readonly AgentDefinition[],
@@ -1027,9 +1089,7 @@ export function validateAgentDefinitionReferences(
     if (!referencedDefinition)
       throw new Error(`agent ${definition.name} references missing agent definition ${reference}`);
     if (!agentDefinitionEnabled(referencedDefinition))
-      throw new Error(
-        `agent ${definition.name} references disabled agent definition ${reference}; enable ${reference} before assigning ${definition.name}`,
-      );
+      throw new Error(disabledReference(definition, reference));
   }
 }
 
@@ -1141,6 +1201,14 @@ function staleSource(path: string): never {
   throw new Error(`Definition changed while editing: ${path}. Reopen the setting.`);
 }
 
+function checkSourceDirectory(directory: string, root: string) {
+  for (let dir = directory; ; dir = dirname(dir)) {
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (info && !info.isDirectory()) throw new Error("Unsafe definition parent: " + dir);
+    if (dir === root || dirname(dir) === dir) break;
+  }
+}
+
 function readSource(path: string, root = dirname(path)) {
   // Pin the nearest existing parent even for a not-yet-created source. Reject
   // redirects from the configured definition root down, not OS aliases above it.
@@ -1149,11 +1217,7 @@ function readSource(path: string, root = dirname(path)) {
     if (dirname(parent) === parent) staleSource(path);
     parent = dirname(parent);
   }
-  for (let dir = dirname(path); ; dir = dirname(dir)) {
-    const info = lstatSync(dir, { throwIfNoEntry: false });
-    if (info && !info.isDirectory()) throw new Error("Unsafe definition parent: " + dir);
-    if (dir === root || dirname(dir) === dir) break;
-  }
+  checkSourceDirectory(dirname(path), root);
   const directory = statSync(parent);
   const parentId = [realpathSync(parent), directory.dev, directory.ino];
   if (reservedSharedPath(path) && parent === dirname(path)) {
@@ -1383,6 +1447,22 @@ export function sharedEditTargets(context: SharedEditContext): SharedEditTarget[
   return [...sharedSources(context).values()].map(({ target }) => target);
 }
 
+// Each audience is a prefix of at least one real recipient's shared chain.
+// Keep scope order and read-only flags from the same targets used for editing.
+export function sharedEditLineage(
+  context: SharedEditContext,
+  audience: SharedAudience,
+): SharedEditTarget[] {
+  for (const category of categories) {
+    const chain = sharedDefinitionPaths("", category).map((entry) => entry.audience);
+    const end = chain.indexOf(audience);
+    if (end < 0) continue;
+    const applicable = chain.slice(0, end + 1);
+    return sharedEditTargets(context).filter((target) => applicable.includes(target.audience));
+  }
+  throw new Error("Invalid shared audience");
+}
+
 export function readSharedEditSnapshot(
   context: SharedEditContext,
   selected: SharedEditTarget,
@@ -1438,16 +1518,32 @@ function requiredPreviewTools(definition: AgentDefinition): readonly string[] {
   }
 }
 
+function previewChecks() {
+  const diagnostics = new Set<string>();
+  const resolved = new Set<string>();
+  const missing = new Map<string, string>();
+  function checkReferences(definition: AgentDefinition, names: ReadonlySet<string>) {
+    const id = definition.category + ":" + definition.name;
+    resolved.add(id);
+    for (const reference of definition.frontmatter.agents ?? []) {
+      const problem = missingReference(definition, reference, names);
+      if (!problem) continue;
+      const message = definition.category + ": " + problem;
+      diagnostics.add(message);
+      if (!reservedDefinitionCategory(reference)) missing.set(message, id);
+    }
+  }
+  return { diagnostics, resolved, missing, checkReferences };
+}
+
 function previewSharedEdit(snapshot: SharedEditSnapshot, content: string | null) {
   const { target, context } = snapshot;
-  const diagnostics = new Set<string>();
-  const preview = { path: target.path, content, diagnostics };
+  const checks = previewChecks();
+  const preview = { path: target.path, content, diagnostics: checks.diagnostics };
   const affected = categories.filter(
     (category) =>
       !(category === "chief" && target.scope !== "global") &&
-      sharedDefinitionPaths(snapshot.source.root, category).some(
-        ({ audience }) => audience === target.audience,
-      ),
+      sharedAudienceApplies(target.audience, category),
   );
   const inventory = (category: DefinitionCategory) =>
     previewResults(preview, () =>
@@ -1461,13 +1557,50 @@ function previewSharedEdit(snapshot: SharedEditSnapshot, content: string | null)
       previewResults(preview, () => [
         configuredToolPolicy(definition, requiredPreviewTools(definition)),
       ]);
-      for (const reference of definition.frontmatter.agents ?? []) {
-        const message = missingReference(definition, reference, names);
-        if (message) diagnostics.add(message);
-      }
+      checks.checkReferences(definition, names);
     }
   }
-  return diagnostics;
+  return checks;
+}
+
+// Existing failures elsewhere are reported, not used to lock out raw repair.
+// Compare without the selected source too: an unchanged error can still be its fault.
+function checkPreviewDiagnostics(
+  snapshot: DefinitionEditSnapshot,
+  content: string | null,
+  next: ReturnType<typeof previewChecks>,
+  inspect: (value: string | null) => ReturnType<typeof previewChecks>,
+  previous = inspect(snapshot.content),
+) {
+  const { diagnostics } = next;
+  const without = snapshot.content === null ? previous : content === null ? next : inspect(null);
+  for (const message of diagnostics) {
+    // When a shared layer prevented composition, only the target-free
+    // baseline could have exposed this recipient's missing reference.
+    // Never excuse a broken fallback for a previously resolved recipient
+    // or a named-source deletion.
+    const recipient = next.missing.get(message);
+    const revealed =
+      "audience" in snapshot.target &&
+      recipient !== undefined &&
+      !previous.resolved.has(recipient) &&
+      without.missing.get(message) === recipient;
+    if (!without.diagnostics.has(message) || (!previous.diagnostics.has(message) && !revealed))
+      throw new Error(snapshot.target.path + ": " + message);
+  }
+  return [...diagnostics].join("\n");
+}
+
+function sharedContent(snapshot: DefinitionEditSnapshot, content: string | null) {
+  const { target } = snapshot;
+  let replacement = false;
+  if (content !== null) {
+    const { frontmatter, body } = parseSharedDefinition(target.path, content);
+    if (snapshot.content === null && !frontmatter.bodyMode) {
+      content = patchScalar(target.path, content, "bodyMode", "append");
+    } else replacement = Boolean(body) && frontmatter.bodyMode !== "append";
+  }
+  return { content, replacement };
 }
 
 export function prepareSharedEdit(
@@ -1484,27 +1617,18 @@ export function prepareSharedEdit(
   const current = readSharedEditSnapshot(context, target);
   if (!isDeepStrictEqual(snapshot.source, current.source)) staleSource(target.path);
   if (current.target.readOnly) throw new Error(current.target.readOnly);
-  let replacement = false;
-  if (content !== null) {
-    const { frontmatter, body } = parseSharedDefinition(target.path, content);
-    if (snapshot.content === null && !frontmatter.bodyMode) {
-      content = patchScalar(target.path, content, "bodyMode", "append");
-    } else replacement = Boolean(body) && frontmatter.bodyMode !== "append";
-  }
+  const prepared = sharedContent(snapshot, content);
+  content = prepared.content;
+  const { replacement } = prepared;
   const changed = content !== snapshot.content;
   const proposal = { snapshot, content, replacement, changed };
   if (!changed) return proposal;
-  const diagnostics = previewSharedEdit(snapshot, content);
-  if (!diagnostics.size) return proposal;
-  // Existing failures elsewhere are reported, not used to lock out raw repair.
-  const previous = previewSharedEdit(snapshot, snapshot.content);
-  // An existing failure caused by the selected source is not an unrelated one.
-  const withoutSource =
-    content !== null && snapshot.content !== null ? previewSharedEdit(snapshot, null) : previous;
-  for (const message of diagnostics)
-    if (!previous.has(message) || !withoutSource.has(message))
-      throw new Error(target.path + ": " + message);
-  return { ...proposal, diagnostic: [...diagnostics].join("\n") };
+  const next = previewSharedEdit(snapshot, content);
+  if (!next.diagnostics.size) return proposal;
+  const diagnostic = checkPreviewDiagnostics(snapshot, content, next, (value) =>
+    previewSharedEdit(snapshot, value),
+  );
+  return { ...proposal, diagnostic };
 }
 
 export function commitSharedEdit(
@@ -1517,6 +1641,258 @@ export function commitSharedEdit(
     staleSource(snapshot.target.path);
   commitSource(snapshot.source, content);
   return { content, diagnostic: checked.diagnostic };
+}
+
+export function sourceEditOptions(context: SourceEditContext) {
+  if (context.editing !== "tui" && context.editing !== "core-lead") return [];
+  const targets = sharedEditTargets({
+    projectRoot: context.projectRoot,
+    core: context.editing !== "tui",
+  });
+  return [...new Set(targets.map(({ scope }) => scope))].map((scope) => ({
+    scope,
+    categories: categories.filter((category) =>
+      context.editing === "tui" ? category !== "chief" || scope === "global" : category === "agent",
+    ),
+    audiences: targets
+      .filter((target) => target.scope === scope && !target.readOnly)
+      .map((target) => target.audience),
+  }));
+}
+
+export function sourceEditTemplate({ content, target }: SourceEditSnapshot): string {
+  return (
+    content ??
+    ("audience" in target
+      ? NEW_SHARED_CONTENT
+      : "---\nname: " + JSON.stringify(target.name) + "\n---\n")
+  );
+}
+
+export type SourceEditContext = {
+  projectRoot?: string;
+  editing: "tui" | "core-lead" | "restricted";
+};
+export type SourceSelection = { scope: DefinitionEditScope } & (
+  | { category: DefinitionCategory; name: string }
+  | { audience: SharedAudience }
+);
+export type SourceEditSnapshot = DefinitionEditSnapshot & {
+  target: SourceSelection & { path: string };
+  context: SourceEditContext;
+  source: SourceSnapshot;
+  diagnostic?: string;
+};
+export type SourceEditProposal = {
+  snapshot: SourceEditSnapshot;
+  content: string | null;
+  changed: boolean;
+  replacement: boolean;
+  diagnostic?: string;
+  before: DefinitionInspection[];
+  after: DefinitionInspection[];
+  references: string[];
+};
+
+// A filename is a creation default, not an identity. Look through invalid
+// settings too, so repairing them does not create a second named source.
+function namedSnapshot(
+  context: SourceEditContext,
+  selection: Extract<SourceSelection, { name: string }>,
+): SourceEditSnapshot {
+  const { scope, category, name } = selection;
+  const root = definitionRoots(context.projectRoot).find(
+    ([key]) => key !== "bundled" && key === scope,
+  )?.[1];
+  const reserved = reservedDefinitionCategory(name);
+  if (
+    !root ||
+    !categories.includes(category) ||
+    !isDefinitionName(name) ||
+    (reserved && reserved !== category) ||
+    (category === "chief" && (scope !== "global" || name !== CHIEF_DEFINITION_NAME))
+  )
+    throw new Error("Invalid or reserved definition target");
+  const directory = definitionDirectory(root, category);
+  checkSourceDirectory(directory, root);
+  let match: string | undefined;
+  for (const path of namedPaths(directory, category)) {
+    if (reservedSharedPath(path) || path.endsWith(".example.md")) continue;
+    const { content } = readSource(path, root);
+    if (content === null) staleSource(path);
+    let identity: unknown;
+    try {
+      identity = parseDefinitionFile(path, content).frontmatter.name;
+    } catch {
+      continue;
+    }
+    if (identity !== name) continue;
+    if (match) throw new Error("Multiple definitions found for " + name);
+    match = path;
+  }
+  const path = match ?? join(directory, encodeURIComponent(name) + ".md");
+  if (reservedSharedPath(path) || path.endsWith(".example.md"))
+    throw new Error("Reserved definition filename: " + path);
+  const source = readSource(path, root);
+  const { content } = source;
+  const snapshot: SourceEditSnapshot = {
+    context: { ...context },
+    target: { scope, category, name, path },
+    source,
+    content,
+    frontmatter: {},
+  };
+  if (content !== null) {
+    try {
+      snapshot.frontmatter = parseDefinitionFile(path, content).frontmatter as Frontmatter;
+      validateDefinitionFields(path, snapshot.frontmatter, name);
+    } catch (error) {
+      snapshot.diagnostic = error instanceof Error ? error.message : String(error);
+    }
+    if (snapshot.frontmatter.name !== name) {
+      if (match || isDefinitionName(snapshot.frontmatter.name))
+        throw new Error("Definition filename collision: " + path);
+      snapshot.diagnostic ??= "Invalid definition name: " + path;
+    }
+  }
+  return snapshot;
+}
+
+export function readSourceEditSnapshot(
+  context: SourceEditContext,
+  selection: SourceSelection,
+): SourceEditSnapshot {
+  const options = sourceEditOptions(context).find(({ scope }) => scope === selection.scope);
+  if (
+    !options ||
+    !("audience" in selection
+      ? options.audiences.includes(selection.audience)
+      : options.categories.includes(selection.category))
+  )
+    throw new Error("Definition is read-only in this session");
+  let snapshot: SourceEditSnapshot;
+  if ("audience" in selection) {
+    const shared = { projectRoot: context.projectRoot, core: context.editing !== "tui" };
+    const target = sharedEditTargets(shared).find(
+      ({ scope, audience }) => scope === selection.scope && audience === selection.audience,
+    );
+    if (!target) throw new Error("Invalid shared definition target");
+    const current = readSharedEditSnapshot(shared, target);
+    if (current.target.readOnly) throw new Error(current.target.readOnly);
+    snapshot = { ...current, context: { ...context } };
+  } else snapshot = namedSnapshot(context, selection);
+  const parent = String(snapshot.source.parentId[0]);
+  const bundled = realpathSync(BUNDLED_DEFINITION_ROOT);
+  if (parent === bundled || parent.startsWith(bundled + sep))
+    throw new Error("Bundled definitions are read-only");
+  return snapshot;
+}
+
+function sourceImpact(snapshot: SourceEditSnapshot, content: string | null) {
+  const { target, context } = snapshot;
+  const checks = previewChecks();
+  const preview = { path: target.path, content, diagnostics: checks.diagnostics };
+  const inventory = inspectInventory(context.projectRoot, preview);
+  const names = new Set(
+    inventory
+      .filter(({ definition }) => definition.category === "agent")
+      .map(({ definition }) => definition.name),
+  );
+  const disabled = new Set(
+    inventory
+      .filter(
+        ({ definition }) => definition.category === "agent" && !agentDefinitionEnabled(definition),
+      )
+      .map(({ definition }) => definition.name),
+  );
+  const references: string[] = [];
+  const recipients = inventory.filter(({ definition }) => {
+    const { category, name, frontmatter } = definition;
+    const affected =
+      "category" in target
+        ? category === target.category && name === target.name
+        : !(category === "chief" && target.scope !== "global") &&
+          sharedAudienceApplies(target.audience, category);
+    if (affected)
+      previewResults(preview, () => [
+        configuredToolPolicy(definition, requiredPreviewTools(definition)),
+      ]);
+    checks.checkReferences(definition, names);
+    for (const reference of frontmatter.agents ?? []) {
+      if ("category" in target && target.category === "agent" && target.name === reference)
+        references.push(category + ":" + name);
+      if (category === "agent" && disabled.has(reference))
+        checks.diagnostics.add(disabledReference(definition, reference));
+    }
+    return affected;
+  });
+  return { recipients, references, ...checks };
+}
+
+export function prepareSourceEdit(
+  snapshot: SourceEditSnapshot,
+  content: string | null,
+  context: SourceEditContext,
+): SourceEditProposal {
+  const { target } = snapshot;
+  if (
+    snapshot.context.editing !== context.editing ||
+    snapshot.context.projectRoot !== context.projectRoot
+  )
+    staleSource(target.path);
+  const current = readSourceEditSnapshot(context, target);
+  if (!isDeepStrictEqual(snapshot.source, current.source)) staleSource(target.path);
+  if (content !== null && Buffer.from(content).toString() !== content)
+    throw new Error("Invalid UTF-8 definition");
+  let sharedReplacement: boolean | undefined;
+  if ("audience" in target) {
+    const prepared = sharedContent(snapshot, content);
+    content = prepared.content;
+    sharedReplacement = prepared.replacement;
+  } else if (content !== null) {
+    const { frontmatter } = parseDefinitionFile(target.path, content);
+    if (frontmatter.name !== target.name)
+      throw new Error("Definition name must match " + target.name);
+    validateDefinitionFields(target.path, frontmatter as Frontmatter, target.name);
+  }
+  const previous = sourceImpact(snapshot, snapshot.content);
+  const next = sourceImpact(snapshot, content);
+  const diagnostic = next.diagnostics.size
+    ? checkPreviewDiagnostics(
+        snapshot,
+        content,
+        next,
+        (value) => sourceImpact(snapshot, value),
+        previous,
+      )
+    : undefined;
+  if (
+    "category" in target &&
+    content !== null &&
+    !next.recipients.some(({ layers }) => layers.some((layer) => layer.path === target.path))
+  )
+    throw new Error("Cannot verify proposed definition: " + target.path);
+  return {
+    snapshot,
+    content,
+    changed: content !== snapshot.content,
+    replacement:
+      sharedReplacement ??
+      next.recipients.some(({ layers }) =>
+        layers.some((layer) => layer.path === target.path && layer.bodyAction === "replace"),
+      ),
+    before: previous.recipients,
+    after: next.recipients,
+    references: [...new Set([...previous.references, ...next.references])],
+    diagnostic,
+  };
+}
+
+export function commitSourceEdit(context: SourceEditContext, proposal: SourceEditProposal): void {
+  const { snapshot, content } = proposal;
+  const checked = prepareSourceEdit(snapshot, content, context);
+  if (!isDeepStrictEqual(checked, proposal)) staleSource(snapshot.target.path);
+  commitSource(snapshot.source, content);
 }
 
 export function configuredModel(frontmatter: Frontmatter): string | undefined {
