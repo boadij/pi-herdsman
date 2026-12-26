@@ -360,8 +360,12 @@ logs.** The private link still grants all permitted edits.
   uses 8443, 10000, 9443 or 10443 when earlier ports are already configured;
   existing services on other ports are preserved, and Designer never resets
   them. If every candidate port is occupied, Serve is withheld. Windows is
-  unsupported. Containers need the same
-  prerequisites; Designer does not detect container setups or change settings.
+  unsupported. Containers need the same prerequisites; Designer does not
+  detect container setups or change settings. If you run standalone Pi, put
+  a trusted Node.js 22.19 or newer on the Pi process’s own PATH. Installing
+  Node elsewhere is not enough. If Designer cannot verify a suitable runtime
+  there, it reports that Tailscale Serve did not start or lost verification
+  and withholds the Serve link.
 - Client: use a browser on an authorized tailnet device with MagicDNS resolution.
   Stop on any certificate warning. Live Serve behavior and client compatibility
   have not been verified.
@@ -432,6 +436,8 @@ you can create Agents and custom Lead or Manager profiles, override a named
 definition, or add, change or remove shared defaults. Chief accepts only a
 global override. To disable a bundled Agent, set `enabled: false` in an override.
 
+- Opening or inspecting a source does not create unsaved work. Designer asks
+  whether to save, discard, or stay only when you switch sources with unsaved edits.
 - Draft one Markdown file at a time. If invalid definitions prevent the full
   inventory from loading, you can still repair an identifiable, authorized
   source as raw Markdown. Discarding a draft leaves the file untouched.
@@ -443,6 +449,12 @@ global override. To disable a bundled Agent, set `enabled: false` in an override
 - Save rechecks access, trust, the original file and the previewed impact.
   If the target or impact has changed, review the current sources and preview
   again. Each save changes only one file.
+- Suggestions include skills from the active Pi profile, home `.agents`,
+  and the trusted project. Extension suggestions do not load or run extensions.
+  Model suggestions list configured values first; the Pi catalog does not
+  imply account access. Thinking-level support is shown as unknown when the
+  effective model cannot be identified in the catalog or differs across
+  recipients. Manual entry remains available.
 
 ## `/herdsman-placement`
 

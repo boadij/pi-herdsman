@@ -1,5 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { Field, collections } from "./fields.tsx";
+import { Field } from "./fields.tsx";
+import { Icon } from "./navigation.tsx";
+import { collections, type CollectionField } from "../suggestions.ts";
+import { collectionSuggestions, modelSuggestions, thinkingSupport } from "./suggestions.ts";
 import {
   applicable,
   effective,
@@ -11,6 +14,7 @@ import {
   Trace,
   type Fields,
   type Inspection,
+  type Inventory,
   type Options,
   type Request,
   type Selection,
@@ -29,6 +33,7 @@ type Preview = {
   after: Inspection[];
   references: string[];
   canSave: boolean;
+  unchanged: boolean;
 };
 export type Draft = {
   draftId: string;
@@ -115,7 +120,7 @@ function Impact({ preview, field, path }: { preview: Preview; field: string; pat
   );
 }
 
-type Picker = { choices?: Selection[]; field?: string; create?: boolean };
+type Picker = { choices?: Selection[]; field?: string; part?: string };
 export type Open = (picker: Picker) => void;
 
 function NewSource({
@@ -181,60 +186,72 @@ function NewSource({
   );
 }
 
-function validate(change: Change): Change {
-  if (!("patches" in change)) return change;
-  return {
-    patches: change.patches.map(({ field, value }) => {
-      if (field === "permission" && typeof value === "string") {
-        try {
-          value = JSON.parse(value);
-        } catch {
-          throw new Error("Enter a JSON mapping.");
-        }
-        if (!value || typeof value !== "object" || Array.isArray(value))
-          throw new Error("Enter a JSON mapping.");
-      }
-      if (
-        collections.includes(field) &&
-        Array.isArray(value) &&
-        value.some((x) => !x.trim() || /^[+-]$/.test(x.trim()))
-      )
-        throw new Error("Complete the " + title(field) + " entry.");
-      if (
-        field === "tools" &&
-        Array.isArray(value) &&
-        value.some((x) => x.includes(",") || x.trim() !== x)
-      )
-        throw new Error("Complete each tool name and leave the entry to preview.");
-      return { field, value };
-    }),
-  };
+type Destination = { selection: Selection; field?: string; part?: string };
+
+function sameSource(a: Selection, b: Selection) {
+  return (
+    a.scope === b.scope &&
+    ("audience" in a
+      ? "audience" in b && a.audience === b.audience
+      : "category" in b && a.category === b.category && a.name === b.name)
+  );
 }
 
 export function useEditor(
   request: Request,
   options: Options,
   definitions: Inspection[],
+  audiences: Inventory["audiences"] | undefined,
   initial: Draft | null,
   refresh: (message: string, target?: Selection) => Promise<void>,
 ) {
   const [draft, setDraft] = useState(initial);
-  const [picker, show] = useState<Picker | undefined>(initial ? {} : undefined);
-  const [change, setChange] = useState(initial?.preview?.change);
+  const [picker, show] = useState<Picker | "edit" | "switch">();
+  const [destination, continueTo] = useState<Destination>();
+  const [field, focusField] = useState<string>();
+  const [part, focusPart] = useState<string>();
+  const [rawMode, showRaw] = useState(false);
+  const [change, setChange] = useState(
+    initial?.preview?.unchanged ? undefined : initial?.preview?.change,
+  );
   const [preview, setPreview] = useState(initial?.preview);
   const [confirmed, setConfirmed] = useState<number>();
   const [error, report] = useState("");
   const [busy, lock] = useState(false);
+  const locked = useRef(false);
   const revision = useRef(initial?.revision ?? 0);
+  const accepted = useRef(revision.current);
+  const inFlight = useRef<Promise<void> | undefined>(undefined);
   const dialog = useRef<HTMLDialogElement>(null);
-  const open: Open = (next) => {
-    if (!draft) report("");
-    show({ ...next, create: !next.choices });
-  };
+  const fieldsRegion = useRef<HTMLDivElement>(null);
+  const focusedControl = useRef<number | undefined>(undefined);
+  const controlSelector = "input, textarea, select, button";
+  const visible = picker !== undefined;
+  const dirty = !!change && !preview?.unchanged;
+
   useLayoutEffect(() => {
-    if (picker) dialog.current?.showModal();
+    if (visible) dialog.current?.showModal();
+  }, [visible]);
+
+  useLayoutEffect(() => {
+    if (picker === "edit" && focusedControl.current !== undefined)
+      fieldsRegion.current
+        ?.querySelectorAll<HTMLElement>(controlSelector)
+        [focusedControl.current]?.focus();
   }, [picker]);
+
+  useLayoutEffect(() => {
+    if (picker === "edit" && part !== undefined)
+      Array.from(
+        fieldsRegion.current?.querySelectorAll<HTMLInputElement>("input[data-member]") ?? [],
+      )
+        .find((input) => input.dataset.member === part)
+        ?.focus();
+  }, [picker, field, part]);
+
   async function run(action: () => Promise<void>) {
+    if (locked.current) return;
+    locked.current = true;
     lock(true);
     report("");
     try {
@@ -242,69 +259,164 @@ export function useEditor(
     } catch (e) {
       report(String(e));
     } finally {
+      locked.current = false;
       lock(false);
     }
   }
-  function begin(selection: Selection) {
-    void run(async () => {
-      const next = await request<Draft>({ type: "begin", selection });
-      revision.current = next.revision;
-      show({ field: picker?.field });
-      setDraft(next);
-    });
+
+  function loadDraft(next: Draft | null) {
+    revision.current = accepted.current = next?.revision ?? 0;
+    setDraft(next);
+    setPreview(next?.preview);
+    setChange(next?.preview?.unchanged ? undefined : next?.preview?.change);
+    setConfirmed(undefined);
+    showRaw(false);
+    focusedControl.current = undefined;
+    focusField(undefined);
+    focusPart(undefined);
   }
-  function finish(type: "discard" | "save") {
+
+  async function begin({ selection, field, part }: Destination) {
+    const next = await request<Draft>({ type: "begin", selection });
+    loadDraft(next);
+    focusField(field);
+    focusPart(part);
+    show("edit");
+  }
+
+  function select(selection: Selection, field?: string, part?: string) {
+    if (locked.current) return;
+    const next = { selection, field, part };
+    continueTo(undefined);
+    if (!draft) {
+      show("switch");
+      void run(() => begin(next));
+    } else if (sameSource(selection, draft.target)) {
+      if (field) {
+        focusedControl.current = undefined;
+        focusField(field);
+        focusPart(part);
+      }
+      show("edit");
+    } else {
+      continueTo(next);
+      show("switch");
+    }
+  }
+
+  const open: Open = (next) => {
+    if (locked.current) return;
+    if (next.choices?.length === 1) select(next.choices[0], next.field, next.part);
+    else {
+      continueTo(undefined);
+      show(next);
+    }
+  };
+
+  function close() {
+    if (locked.current) return;
+    dialog.current?.close();
+    continueTo(undefined);
+    show(undefined);
+  }
+
+  async function finish(type: "release" | "discard" | "save") {
     if (!draft) return;
-    void run(async () => {
-      const { draftId, target } = draft;
-      const response = await request<{ ok: boolean }>(
-        type === "save"
-          ? { type, draftId, revision: preview?.revision, confirmReplacement: confirmed }
-          : { type, draftId },
-      );
-      if (!response.ok) throw new Error("Operation not confirmed. Reopen Designer to check.");
-      dialog.current?.close();
-      show(undefined);
-      setDraft(null);
-      setConfirmed(undefined);
-      setChange(undefined);
-      setPreview(undefined);
-      await refresh(
-        (type === "save" ? "Saved · " : "Discarded · ") + target.path,
-        type === "save" ? target : undefined,
-      );
+    const { draftId, target } = draft;
+    const next = destination;
+    await run(async () => {
+      // A sent preview may still advance the revision. Never discard an
+      // unobserved revision or race a locally in-flight request.
+      await inFlight.current;
+      const response = await request<{ ok: boolean }>({
+        type,
+        draftId,
+        revision: type === "discard" ? accepted.current : revision.current,
+        ...(type === "save" && confirmed !== undefined ? { confirmReplacement: confirmed } : {}),
+      });
+      if (!response.ok) throw new Error("Operation not confirmed. Check active source.");
+      loadDraft(null);
+      continueTo(undefined);
+      if (type !== "release")
+        await refresh(
+          (type === "save" ? "Saved · " : "Discarded · ") + target.path,
+          type === "save" && !next ? target : undefined,
+        );
+      if (next) {
+        show("switch");
+        await begin(next);
+      } else show(undefined);
     });
   }
+
+  useEffect(() => {
+    if (draft && !dirty && !busy && !error && (!visible || destination)) void finish("release");
+  }, [draft, dirty, busy, error, visible, destination]);
+
+  function checkActiveSource() {
+    // Recovery is explicit. Never swap out locally unsaved work on a failed request.
+    if (dirty) return;
+    void run(async () => {
+      const current = await request<Draft | null>({ type: "draft" });
+      loadDraft(current);
+      continueTo(undefined);
+      show(current ? "edit" : undefined);
+      if (!current) await refresh("No active source");
+    });
+  }
+
   function edit(next: Change) {
+    if (locked.current) return;
     revision.current++;
     setConfirmed(undefined);
     report("");
     setPreview(undefined);
     setChange(next);
   }
+
   useEffect(() => {
     if (!draft || !change || preview) return;
     const { draftId } = draft;
     const current = revision.current;
     let active = true;
-    const timer = setTimeout(async () => {
-      try {
-        const reply = await request<Preview>({
-          type: "preview",
-          draftId,
-          revision: current,
-          change: validate(change),
-        });
-        if (
-          active &&
-          current === revision.current &&
-          reply.draftId === draftId &&
-          reply.revision === current
-        )
-          setPreview(reply);
-      } catch (e) {
-        if (active && current === revision.current) report(String(e));
-      }
+    const timer = setTimeout(() => {
+      const previous = inFlight.current;
+      inFlight.current = (async () => {
+        await previous;
+        if (!active || locked.current || current !== revision.current) return;
+        try {
+          let reply: Preview;
+          try {
+            reply = await request<Preview>({
+              type: "preview",
+              draftId,
+              revision: current,
+              baseRevision: accepted.current,
+              change,
+            });
+          } catch (error) {
+            // Recover a lost reply only from the same accepted edit.
+            const recovered = await request<Draft | null>({ type: "draft" }).catch(() => null);
+            if (
+              recovered?.draftId !== draftId ||
+              recovered.revision !== current ||
+              recovered.preview?.revision !== current ||
+              JSON.stringify(recovered.preview.change) !== JSON.stringify(change)
+            )
+              throw error;
+            reply = recovered.preview;
+          }
+          if (reply.draftId !== draftId || reply.revision !== current)
+            throw new Error("Preview not confirmed. Check active source.");
+          accepted.current = current;
+          if (active && current === revision.current) {
+            setPreview(reply);
+            if (reply.unchanged) setChange(undefined);
+          }
+        } catch (e) {
+          if (active && current === revision.current) report(String(e));
+        }
+      })();
     }, 250);
     return () => {
       active = false;
@@ -336,8 +448,15 @@ export function useEditor(
         applicable(x, category, named ? target.name : undefined) && (x !== "bodyMode" || overlay),
     );
     const patches = change && "patches" in change ? change.patches : [];
-    const selected = picker?.field || patches.at(-1)?.field;
-    const field = selected && fields.includes(selected) ? selected : fields[0];
+    const selected = field || patches.at(-1)?.field;
+    const activeField = selected && fields.includes(selected) ? selected : fields[0];
+    const affected = named
+      ? [target]
+      : (audiences?.find(({ audience }) => audience === target.audience)?.recipients ?? []);
+    const applies = (item: Inspection) =>
+      affected.some(({ category, name }) => identity(item) === category + ":" + name);
+    const recipients = (preview?.canSave ? preview.after : definitions).filter(applies);
+
     function control(key: string) {
       const patch = patches.find((p) => p.field === key);
       const local = patch
@@ -351,6 +470,28 @@ export function useEditor(
         <Field
           key={key}
           field={key}
+          suggestions={
+            collections.includes(key)
+              ? collectionSuggestions(
+                  key as CollectionField,
+                  definitions,
+                  recipients,
+                  target.path,
+                  options.catalog,
+                )
+              : undefined
+          }
+          models={key === "model" ? modelSuggestions(definitions, options.catalog) : undefined}
+          levelInfo={
+            key === "thinking"
+              ? thinkingSupport(
+                  recipients,
+                  options.catalog,
+                  patches.some(({ field }) => field === "model") && !preview?.canSave,
+                )
+              : undefined
+          }
+          thinkingLevels={options.thinkingLevels}
           local={local}
           agent={agent}
           newShared={!named && content === null}
@@ -361,7 +502,8 @@ export function useEditor(
       );
     }
     const remove = change && "remove" in change;
-    const raw = change && "raw" in change ? change.raw : diagnostic ? (content ?? "") : undefined;
+    const raw =
+      change && "raw" in change ? change.raw : diagnostic || rawMode ? (content ?? "") : undefined;
     const removal = !named
       ? "Remove shared layer"
       : preview?.canSave && remove
@@ -381,38 +523,57 @@ export function useEditor(
         </strong>
         <code>{target.path}</code>
         {diagnostic && <p>Original source · {diagnostic}</p>}
-        {remove ? (
-          <h3>{removal}?</h3>
-        ) : raw !== undefined ? (
-          <label>
-            Source Markdown
-            <textarea
-              rows={12}
-              value={raw}
-              spellcheck={false}
-              onInput={(e) => edit({ raw: e.currentTarget.value })}
-            />
-          </label>
-        ) : (
-          <>
+        <div
+          ref={fieldsRegion}
+          onFocusIn={(e) => {
+            const index = Array.from(e.currentTarget.querySelectorAll(controlSelector)).indexOf(
+              e.target as Element,
+            );
+            focusedControl.current = index < 0 ? undefined : index;
+          }}
+        >
+          {remove ? (
+            <h3>{removal}?</h3>
+          ) : raw !== undefined ? (
             <label>
-              Setting
-              <select value={field} onChange={(e) => show({ field: e.currentTarget.value })}>
-                {fields.map((key) => (
-                  <option value={key}>
-                    {title(key)}
-                    {patches.some((p) => p.field === key) ? " · edited" : ""}
-                  </option>
-                ))}
-              </select>
+              Source Markdown
+              <textarea
+                rows={12}
+                value={raw}
+                spellcheck={false}
+                onInput={(e) => edit({ raw: e.currentTarget.value })}
+              />
             </label>
-            {control(field)}
-            {field === "body" && overlay && control("bodyMode")}
-          </>
-        )}
+          ) : (
+            <>
+              <label>
+                Setting
+                <select
+                  value={activeField}
+                  onChange={(e) => {
+                    focusPart(undefined);
+                    focusField(e.currentTarget.value);
+                  }}
+                >
+                  {fields.map((key) => (
+                    <option value={key}>
+                      {title(key)}
+                      {patches.some((p) => p.field === key) ? " · edited" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {part !== undefined && <small>Selected member · {part}</small>}
+              {control(activeField)}
+              {activeField === "body" && overlay && control("bodyMode")}
+            </>
+          )}
+        </div>
         {!change && content !== null && (
           <div class="actions">
-            {!diagnostic && <button onClick={() => edit({ raw: content })}>Edit Markdown</button>}
+            {!diagnostic && !rawMode && (
+              <button onClick={() => showRaw(true)}>Edit Markdown</button>
+            )}
             <button onClick={() => edit({ remove: true })}>{removal}</button>
           </div>
         )}
@@ -423,14 +584,15 @@ export function useEditor(
         <section>
           <strong role="status">
             {preview
-              ? (preview.diagnostic ??
-                (preview.changed ? "Preview · source changed" : "No source change"))
+              ? preview.unchanged
+                ? "No source change"
+                : (preview.diagnostic ?? "Preview · source changed")
               : change && !error
                 ? "Previewing…"
                 : "No current preview"}
           </strong>
           {preview && (preview.changed || preview.before.length > 0) && (
-            <Impact preview={preview} field={field} path={target.path} />
+            <Impact preview={preview} field={activeField} path={target.path} />
           )}
         </section>
         {target.scope !== "project" && (
@@ -452,7 +614,12 @@ export function useEditor(
         )}
         {error && change && <button onClick={() => edit({ ...change })}>Preview again</button>}
         <div class="actions">
-          <button onClick={() => finish("discard")}>Discard</button>
+          {dirty && (
+            <button onClick={() => finish("discard")}>
+              Discard{destination ? " & continue" : ""}
+            </button>
+          )}
+          {destination && <button onClick={() => continueTo(undefined)}>Stay</button>}
           <button
             class="primary"
             disabled={
@@ -464,77 +631,112 @@ export function useEditor(
             onClick={() => finish("save")}
           >
             {remove ? "Confirm · " + removal : "Save source"}
+            {destination ? " & continue" : ""}
           </button>
         </div>
       </>
     );
   }
-  const choices = picker?.choices;
-  const matching =
-    !draft ||
-    choices?.some(
-      (x) => x.scope === draft.target.scope && recipient(x) === recipient(draft.target),
-    ) ||
-    (!choices && !picker?.create);
+  const choosing = typeof picker === "object" ? picker : undefined;
+  const choices = choosing?.choices;
   const panel = (
     <>
-      {draft && (
+      {draft && dirty && (
         <div class="draft">
-          <strong>Draft · {recipient(draft.target)}</strong>
+          <strong>
+            Unsaved · {recipient(draft.target)} / {title(draft.target.scope)}
+          </strong>
           <code>{draft.target.path}</code>
-          <small>
-            {preview?.diagnostic ?? (preview?.canSave ? "Preview ready" : error || "Not saved")}
-          </small>
-          <button onClick={() => show({})}>Review draft</button>
+          <button disabled={busy} onClick={() => show("edit")}>
+            Review
+          </button>
         </div>
       )}
-      {picker && (
+      {!visible && error && (
+        <p role="alert">
+          {error}{" "}
+          {!dirty && (
+            <button disabled={busy} onClick={checkActiveSource}>
+              Check active source
+            </button>
+          )}
+        </p>
+      )}
+      {visible && (
         <dialog
           ref={dialog}
-          onClose={() => show(undefined)}
           onCancel={(e) => {
-            if (busy) e.preventDefault();
+            e.preventDefault();
+            close();
           }}
           aria-labelledby="editor"
         >
           <header>
             <h2 id="editor">
-              {draft ? "Edit source" : choices ? "Choose a layer" : "New or repair"}
+              {picker === "edit"
+                ? "Edit source"
+                : choices
+                  ? "Choose a layer"
+                  : picker === "switch"
+                    ? "Open source"
+                    : "New or repair"}
             </h2>
-            <button disabled={busy} onClick={() => dialog.current?.close()}>
-              Close
+            <button class="icon" aria-label="Close" disabled={busy} onClick={close}>
+              <Icon kind="close" />
             </button>
           </header>
           <fieldset disabled={busy}>
-            {draft ? (
-              <>
-                {matching ? (
-                  controls(draft)
-                ) : (
-                  <>
-                    <p>
-                      One source at a time. Save or discard this draft before editing another
-                      source.
-                    </p>
-                    <code>{draft.target.path}</code>
-                    <button onClick={() => show({})}>Review existing draft</button>
-                  </>
-                )}
-              </>
+            {picker === "edit" && draft ? (
+              controls(draft)
+            ) : picker === "switch" ? (
+              draft && dirty && destination ? (
+                <>
+                  <p>
+                    Unsaved work in {recipient(draft.target)} · {title(draft.target.scope)}
+                  </p>
+                  <code>{draft.target.path}</code>
+                  <div class="actions">
+                    <button onClick={() => show("edit")}>Review &amp; save</button>
+                    <button onClick={() => finish("discard")}>Discard &amp; continue</button>
+                    <button
+                      onClick={() => {
+                        continueTo(undefined);
+                        show("edit");
+                      }}
+                    >
+                      Stay
+                    </button>
+                  </div>
+                </>
+              ) : busy || !error ? (
+                <p role="status">Opening source…</p>
+              ) : null
             ) : choices ? (
               choices.map((choice) => (
-                <button class="pick" onClick={() => begin(choice)}>
+                <button
+                  class="pick"
+                  onClick={() => select(choice, choosing?.field, choosing?.part)}
+                >
                   {recipient(choice)} · {title(choice.scope)}
                 </button>
               ))
             ) : (
-              <NewSource options={options} begin={begin} />
+              <NewSource options={options} begin={select} />
             )}
           </fieldset>
-          {error && <p role="alert">{error}</p>}
+          {error && (
+            <p role="alert">
+              {error}{" "}
+              {!dirty && (
+                <button disabled={busy} onClick={checkActiveSource}>
+                  Check active source
+                </button>
+              )}
+            </p>
+          )}
         </dialog>
       )}
     </>
   );
-  return { panel, open, preview };
+  return { panel, open, preview, unsavedPath: dirty ? draft?.target.path : undefined };
 }

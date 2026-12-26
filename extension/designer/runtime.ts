@@ -97,7 +97,8 @@ export function createDesignerRuntime(
       void close().catch(() => {});
       return false;
     }
-    const edits = createEditSession({ editing, ...(trusted && { projectRoot: cwd }) });
+    const context: DesignerContext = { editing, ...(trusted && { projectRoot: cwd }) };
+    const edits = createEditSession(context);
     const server = closing.then(() =>
       startDesignerServer({
         ...(selected && { lan: () => transport(selected) }),
@@ -107,9 +108,22 @@ export function createDesignerRuntime(
         },
         assetDirectory,
         isAuthorized: authorized,
-        operation(input) {
+        async operation(input) {
           if (!authorized()) throw new Error("Designer access revoked");
-          return edits.operation(input);
+          const result = edits.operation(input);
+          if (!result || !("thinkingLevels" in result) || !result.scopes?.length) return result;
+          // Optional discovery must not affect Pi startup or manual editing.
+          try {
+            const { readSuggestionCatalog } = await import("./catalog.ts");
+            if (authorized())
+              return {
+                ...result,
+                catalog: await readSuggestionCatalog(context.projectRoot, authorized),
+              };
+          } catch {
+            // An unavailable discovery module leaves the base options intact.
+          }
+          return result;
         },
       }),
     );

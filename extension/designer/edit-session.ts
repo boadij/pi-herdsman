@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import {
   commitSourceEdit,
+  VALID_THINKING_LEVELS,
   prepareSourceEdit,
   readSourceEditSnapshot,
   sourceEditOptions,
@@ -17,6 +18,7 @@ import {
 } from "./inventory.ts";
 import { normalizedToolNames } from "../tool-names.ts";
 import { patchSource } from "./source-patch.ts";
+import { collections } from "./suggestions.ts";
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -54,11 +56,21 @@ function applyChange(snapshot: Snapshot, change: unknown) {
     change.patches.length > 32
   )
     throw new Error("Invalid patches");
-  let markdown = sourceEditTemplate(snapshot);
+  const template = sourceEditTemplate(snapshot);
+  let markdown = template;
   for (const patch of change.patches) {
     if (!record(patch) || !keys(patch, "field", "value") || typeof patch.field !== "string")
       throw new Error("Invalid field patch");
-    const { field, value } = patch;
+    const { field } = patch;
+    let { value } = patch;
+    if (field === "permission" && typeof value === "string") {
+      try {
+        value = JSON.parse(value);
+      } catch {
+        throw new Error("Enter a JSON mapping.");
+      }
+      if (!record(value)) throw new Error("Enter a JSON mapping.");
+    }
     if (
       value !== null &&
       typeof value !== "string" &&
@@ -67,15 +79,40 @@ function applyChange(snapshot: Snapshot, change: unknown) {
       !(Array.isArray(value) && value.every((item) => typeof item === "string"))
     )
       throw new Error("Invalid patch value");
+    if (
+      collections.includes(field) &&
+      Array.isArray(value) &&
+      value.some((x) => !x.trim() || /^[+-]$/.test(x.trim()))
+    )
+      throw new Error("Complete the " + field + " entry.");
+    if (field === "tools" && Array.isArray(value)) {
+      if (value.some((x) => x.includes(",") || x.trim() !== x))
+        throw new Error("Complete each tool name and leave the entry to preview.");
+      if (
+        snapshot.frontmatter.tools &&
+        JSON.stringify(value) === JSON.stringify(normalizedToolNames(snapshot.frontmatter.tools))
+      )
+        continue;
+    }
     markdown = patchSource(markdown, { field, value });
   }
-  return markdown;
+  return markdown === template ? snapshot.content : markdown;
 }
 
 // Preparation throws for blocking errors; surviving diagnostics concern existing issues.
 function view(proposal: Proposal) {
   const { content, diagnostic, changed, replacement, before, after, references } = proposal;
-  return { content, diagnostic, changed, replacement, before, after, references, canSave: changed };
+  return {
+    content,
+    diagnostic,
+    changed,
+    replacement,
+    before,
+    after,
+    references,
+    canSave: changed,
+    unchanged: !changed,
+  };
 }
 
 type Draft = {
@@ -113,8 +150,14 @@ export function createEditSession(context: DesignerContext) {
     const { type, draftId, revision } = input;
     if (type === "inventory" && keys(input, "type")) return readDesignerInventory(context);
     if (type === "shared" && keys(input, "type")) return readDesignerSharedSources(context);
-    if (type === "options" && keys(input, "type"))
-      return { editing: context.editing, scopes: sourceEditOptions(context) };
+    if (type === "options" && keys(input, "type")) {
+      const scopes = sourceEditOptions(context);
+      return {
+        editing: context.editing,
+        scopes,
+        thinkingLevels: VALID_THINKING_LEVELS,
+      };
+    }
     if (type === "draft" && keys(input, "type")) return draft ? describe(draft) : null;
     if (type === "begin" && keys(input, "type", "selection")) {
       if (draft) return { error: "Save or discard the current draft first" };
@@ -127,17 +170,24 @@ export function createEditSession(context: DesignerContext) {
         return { error: "Cannot open this source. Check identity, scope and editing permissions." };
       }
     }
-    if (type !== "save" && type !== "discard" && type !== "preview")
+    if (type !== "save" && type !== "discard" && type !== "release" && type !== "preview")
       throw new Error("Invalid Designer operation");
     if (!draft || draftId !== draft.draftId) return { error: "Draft is no longer active" };
-    if (type === "discard" && keys(input, "type", "draftId")) {
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision))
+      throw new Error("Invalid preview revision");
+    if ((type === "discard" || type === "release") && keys(input, "type", "draftId", "revision")) {
+      if (revision !== draft.revision) return { error: "Draft revision changed" };
+      if (type === "release" && revision !== 0 && !draft.preview?.unchanged)
+        return { error: "Source has unsaved work" };
       reset();
       return { ok: true };
     }
-    if (typeof revision !== "number" || !Number.isSafeInteger(revision))
-      throw new Error("Invalid preview revision");
-    if (type === "preview" && keys(input, "type", "draftId", "revision", "change")) {
-      if (revision <= draft.revision) return { error: "Preview superseded" };
+    if (
+      type === "preview" &&
+      keys(input, "type", "draftId", "revision", "baseRevision", "change")
+    ) {
+      if (input.baseRevision !== draft.revision || revision <= draft.revision)
+        return { error: "Preview superseded" };
       // Even a failed newer preview must invalidate the previous save capability.
       draft.revision = revision;
       draft.proposal = undefined;
@@ -155,6 +205,7 @@ export function createEditSession(context: DesignerContext) {
           changed: false,
           replacement: false,
           canSave: false,
+          unchanged: false,
           before: [],
           after: [],
           references: [],

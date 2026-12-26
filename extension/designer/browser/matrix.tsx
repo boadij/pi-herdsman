@@ -1,3 +1,5 @@
+import type { SuggestionCatalog } from "../suggestions.ts";
+
 export type Fields = Record<string, unknown>;
 export type Source = { scope: string; path: string; audience?: string };
 export type Layer = Source & {
@@ -139,6 +141,8 @@ export function Trace({ item, field }: { item: Inspection; field: string }) {
 
 export type Options = {
   editing: string;
+  thinkingLevels: string[];
+  catalog?: SuggestionCatalog;
   scopes: { scope: string; categories: string[]; audiences: string[] }[];
 };
 export type Selection = { scope: string } & (

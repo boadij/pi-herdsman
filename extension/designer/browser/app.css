@@ -1,65 +1,69 @@
 * {
   box-sizing: border-box;
 }
+
 body {
   margin: 0;
   font:
     15px/1.45 system-ui,
     sans-serif;
 }
-#app {
+
+.workspace {
   color-scheme: light dark;
-}
-.light {
-  color-scheme: light;
-}
-.dark {
-  color-scheme: dark;
-}
-#app > div {
   --page: light-dark(#f8fafb, #10171c);
-  --surface: light-dark(white, #182229);
+  --surface: light-dark(#fff, #182229);
   --band: light-dark(#edf2f5, #202f38);
   --line: light-dark(#d5dfe5, #34454e);
   --accent: light-dark(#00604b, #93e8c9);
   --selected: light-dark(#def4eb, #193932);
   --muted: light-dark(#526573, #b1c2cd);
-  color: light-dark(#152531, #e8f0f3);
+  --rail: light-dark(#8daaa9, #668c90);
+  --changed: light-dark(#955d09, #f1c67c);
+  --gutter: clamp(0.65rem, 1.8vw, 1.75rem);
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
   background: var(--page);
-  min-height: 100dvh;
+  color: light-dark(#152531, #e8f0f3);
   overflow-wrap: anywhere;
 }
-header {
-  background: var(--surface);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0.6rem 1rem;
-  border-bottom: 1px solid var(--line);
+.workspace.light {
+  color-scheme: light;
 }
+.workspace.dark {
+  color-scheme: dark;
+}
+
 button,
+input,
 select,
-textarea,
-input {
-  font: inherit;
-  background: var(--surface);
-  color: inherit;
-  padding: 0.6rem;
-  border-radius: 0.6rem;
-  border: 1px solid var(--line);
+textarea {
   max-width: 100%;
+  min-width: 0;
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.5rem 0.65rem;
 }
 button,
-select,
-summary {
+summary,
+select {
   cursor: pointer;
 }
 button {
+  min-height: 44px;
   overflow-wrap: anywhere;
 }
-button:hover,
+button:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+button:not(:disabled):hover,
 button[aria-current="true"],
-summary:hover {
+button[aria-pressed="true"] {
   color: var(--accent);
   background: var(--selected);
 }
@@ -67,132 +71,480 @@ summary:hover {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-.layout {
-  display: grid;
-  grid-template-columns: 14rem minmax(0, 1fr);
-  max-width: 100rem;
-  margin: auto;
-}
-nav {
-  padding: 1rem;
-  border-right: 1px solid var(--line);
-}
-nav section {
-  margin-bottom: 1rem;
-}
-nav strong,
 small {
   display: block;
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: 0.79rem;
 }
-nav button,
-.group button {
-  width: 100%;
-  border: none;
-  text-align: left;
-  background: transparent;
-}
-main {
-  padding: 1.5rem;
-}
-main > select {
-  display: none;
+p {
+  color: var(--muted);
+  margin: 0.4rem 0 0.75rem;
 }
 h1,
 h2 {
   margin: 0;
-  font-size: 1.5rem;
+  font-size: 1.35rem;
+  line-height: 1.2;
 }
-p {
-  color: var(--muted);
-  margin: 0.5rem 0 1rem;
-}
-.matrix {
-  --pin: 9rem;
-  overflow: auto;
-  container-type: inline-size;
-  max-height: max(16rem, 100dvh - 16rem);
-  margin-top: 1rem;
+
+.mast,
+dialog header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 0.8rem;
-  scroll-padding: 7rem var(--pin) 0;
-}
-table {
-  border-spacing: 0;
-  width: 100%;
-  font-size: 0.875rem;
-}
-th,
-td {
-  text-align: center;
-  padding: 0.45rem;
-  border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
 }
-thead {
+.mast {
+  padding: 0.3rem var(--gutter);
+}
+.mast strong {
+  margin-right: auto;
+  min-width: 0;
+}
+.mast strong span {
+  color: var(--muted);
+}
+.appearance,
+.scroll-buttons {
+  display: flex;
+  gap: 0.15rem;
+}
+.icon {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  width: 44px;
+  flex: none;
+}
+.icon svg {
+  pointer-events: none;
+}
+
+.layout {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(14rem, 21vw, 20rem) minmax(0, 1fr);
+}
+.layout.without-tree,
+.wide .layout,
+.focused .layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+.sidebar {
+  overflow: auto;
+  border-right: 1px solid var(--line);
+  padding: 0.9rem 0.5rem;
+}
+.wide .sidebar,
+.focused .sidebar,
+.focused .mast {
+  display: none;
+}
+main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.8rem var(--gutter) max(0.65rem, env(safe-area-inset-bottom));
+}
+main > * {
+  flex: none;
+}
+.identity,
+.trail,
+.matrix-toolbar,
+.matrix-tools,
+.legend,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.identity {
+  margin-bottom: 0.35rem;
+}
+.source-actions,
+.exit-focus {
+  margin-left: auto;
+}
+.tree-switch {
+  display: none;
+}
+.wide .tree-switch,
+.focused .tree-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: min(65%, 24rem);
+}
+.tree-switch span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tree-switch svg {
+  flex: none;
+}
+.wide .identity h1,
+.focused .identity h1,
+.focused .source-actions,
+.focused .trail,
+.focused .note,
+.focused .matrix-toolbar,
+.focused .legend {
+  display: none;
+}
+.focused .matrix-tools {
+  justify-content: flex-end;
+}
+.trail {
+  overflow: auto;
+}
+.trail button {
+  flex: none;
+  padding-inline: 0.5rem;
+}
+.note {
+  font-size: 0.82rem;
+}
+
+.tree ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.tree li > ul {
+  margin-left: 0.65rem;
+  padding-left: 0.25rem;
+  border-left: 1px solid var(--line);
+}
+.tree li.ancestor > ul {
+  border-color: var(--accent);
+}
+.tree button {
+  border-color: transparent;
+  background: transparent;
+  text-align: left;
+}
+.tree .leaf,
+.tree .group-name {
+  width: 100%;
+}
+.tree .branch {
+  display: flex;
+  align-items: center;
+}
+.tree .group-name {
+  padding-left: 0.15rem;
+  font-weight: 650;
+}
+.tree .group-name small {
+  display: inline;
+  font-weight: 400;
+}
+.tree .ancestor > .branch .group-name,
+.tree button[aria-current="true"] {
+  color: var(--accent);
+}
+.tree button[aria-current="true"] {
+  font-weight: 700;
+  background: var(--selected);
+}
+.twist[aria-expanded="true"] svg,
+.group button[aria-expanded="true"] svg,
+.tree-switch svg:last-child {
+  transform: rotate(90deg);
+}
+
+.matrix-toolbar {
+  flex-wrap: wrap;
+}
+.matrix-toolbar input {
+  flex: 1 1 12rem;
+  min-height: 44px;
+}
+.visibility,
+.fold-controls {
+  display: flex;
+  gap: 0.2rem;
+}
+.visibility button {
+  min-width: 44px;
+}
+.matrix-tools {
+  justify-content: space-between;
+  margin-block: 0.2rem;
+}
+.legend {
+  flex-wrap: wrap;
+  gap: 0.25rem 0.65rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.previous svg {
+  transform: rotate(180deg);
+}
+
+.matrix {
+  --pin: clamp(6.75rem, 12vw, 10rem);
+  --answer: clamp(8rem, 16vw, 15rem);
+  --layer: 11rem;
+  --insert: 44px;
+  --view-width: 100cqw;
+  --header-height: 3.5rem;
+  container-type: inline-size;
+  flex: 1 1 0;
+  min-height: min(16rem, 54dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: calc(var(--header-height) + 44px) var(--answer) 0 var(--pin);
+  scrollbar-width: thin;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  background: var(--surface);
+  isolation: isolate;
+}
+.matrix table {
+  table-layout: fixed;
+  width: max-content;
+  min-width: 100%;
+  border-spacing: 0;
+  font-size: 0.85rem;
+}
+.setting-width {
+  width: var(--pin);
+}
+.effective-width {
+  width: var(--answer);
+}
+.source-width {
+  width: var(--layer);
+}
+.insert-width {
+  width: var(--insert);
+}
+.matrix th,
+.matrix td {
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+  text-align: center;
+}
+.matrix thead {
   position: sticky;
   top: 0;
-  z-index: 3;
+  z-index: 6;
   background: var(--band);
 }
-thead tr:first-child th:first-child,
-tbody th[scope="row"] {
+.matrix .setting,
+.matrix .effective {
   position: sticky;
+  z-index: 2;
+  background: var(--band);
+}
+.matrix .setting {
   left: 0;
-  background: var(--band);
-  text-align: left;
-  width: var(--pin);
-  min-width: var(--pin);
 }
-thead tr:first-child th:last-child,
-td:last-child {
-  position: sticky;
+.matrix .effective {
   right: 0;
   background: var(--selected);
-  color: var(--accent);
-  width: var(--pin);
-  min-width: var(--pin);
 }
-td,
-th[scope="col"] {
-  padding: 0;
-  max-width: 0;
+.matrix thead .setting,
+.matrix thead .effective {
+  z-index: 3;
 }
-td:not(:last-child),
-th[scope="col"] {
-  min-width: 9rem;
-}
-td button,
-thead button {
-  width: 100%;
-  min-height: 2.8rem;
-  background: transparent;
-  border: none;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.group {
-  padding: 0;
+.matrix .group {
+  position: sticky;
+  top: var(--header-height);
+  z-index: 4;
   background: var(--band);
 }
 .group button {
   position: sticky;
   left: 0;
-  width: 100cqw;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  width: var(--view-width);
+  max-width: none;
+  background: var(--band);
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+}
+.matrix :is(.source, .setting, .station, .effective) button {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0.25rem 0.33rem;
+}
+.matrix :is(.source, .setting, .station, .effective) button:hover {
+  background: var(--band);
+}
+.matrix .source button {
+  min-height: 55px;
+  font-weight: 650;
+}
+.matrix .source small {
+  font-size: 0.71rem;
+}
+.matrix .insert {
+  width: 44px;
+  min-height: 44px;
+  border-radius: 50%;
+  color: var(--accent);
+  background: var(--selected);
+}
+.matrix .insertion {
+  width: var(--insert);
+}
+.matrix .member button {
+  font: inherit;
+}
+.station button {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+.station button::before,
+.station button::after,
+.wire-gap::before {
+  position: absolute;
+  top: 50%;
+  z-index: 0;
+  border-top: 1px solid var(--rail);
+  pointer-events: none;
+}
+.incoming button::before {
+  content: "";
+  left: 0;
+  width: 51%;
+}
+.outgoing button::after {
+  content: "";
+  right: 0;
+  width: 51%;
+}
+.wire-gap {
+  position: relative;
+}
+.wire-gap::before {
+  content: "";
+  inset-inline: 0;
+}
+.chip {
+  z-index: 1;
+  max-width: 100%;
+  padding: 0.22rem 0.35rem;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-radius: 0.4rem;
+}
+.source-name,
+.chip > span,
+.answer-text,
+.member-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.source-name,
+.chip > span,
+.answer-text {
+  -webkit-line-clamp: 2;
+}
+.answer-text {
+  max-block-size: 2lh;
+  white-space: pre-wrap;
+}
+.member-text {
+  max-block-size: 3lh;
+}
+.prose .answer-text {
+  text-align: left;
+}
+/* Extend the single button's hit area and ring without affecting row sizing. */
+:is(.setting, .effective) > button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+:is(.setting, .effective) > button:focus-visible {
+  outline: none;
+}
+:is(.setting, .effective) > button:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.changed-badge {
+  color: var(--changed);
+  font-size: 0.8em;
+  font-weight: 700;
+  margin-inline-end: 0.3em;
+}
+.gain {
   color: var(--accent);
 }
+.cut {
+  color: light-dark(#a73428, #ffac95);
+}
+.swap {
+  color: var(--changed);
+}
+.same,
+.absent {
+  color: var(--muted);
+}
+.drafting,
+.delta {
+  box-shadow: inset 0 -3px var(--changed);
+}
+
+.matrix[data-behind] thead .setting,
+tr[data-behind] > .setting {
+  box-shadow: 7px 0 8px -7px #0009;
+}
+.matrix[data-ahead] thead .effective,
+tr[data-ahead] > .effective {
+  box-shadow: -7px 0 8px -7px #0009;
+}
+.matrix[data-behind] thead .setting::after,
+tr[data-behind] > .setting::after,
+.matrix[data-ahead] thead .effective::before,
+tr[data-ahead] > .effective::before {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--accent);
+  font-size: 1rem;
+  pointer-events: none;
+}
+.matrix[data-behind] thead .setting::after,
+tr[data-behind] > .setting::after {
+  content: "‹";
+  right: 1px;
+}
+.matrix[data-ahead] thead .effective::before,
+tr[data-ahead] > .effective::before {
+  content: "›";
+  left: 1px;
+}
+
 dialog {
-  color: inherit;
-  background: var(--surface);
   width: min(94vw, 40rem);
   max-height: 88dvh;
-  border: 1px solid var(--line);
-  border-radius: 1rem;
   padding: 0 1rem 1rem;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  overscroll-behavior: contain;
 }
 dialog::backdrop {
   background: #051218aa;
@@ -200,87 +552,40 @@ dialog::backdrop {
 dialog header {
   position: sticky;
   top: 0;
-  padding-inline: 0;
+  z-index: 3;
+  justify-content: space-between;
+  padding-block: 0.35rem;
 }
 dialog section,
 summary {
-  padding-block: 0.75rem;
+  padding-block: 0.65rem;
   border-top: 1px solid var(--line);
+}
+.tree-drawer {
+  margin: 0;
+  width: min(22rem, 94vw);
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0 0.85rem 0.85rem 0;
+}
+.tree-drawer .tree button {
+  scroll-margin-block: 4rem;
 }
 code,
 pre {
   display: block;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-size: 0.85rem;
 }
 pre {
   background: var(--band);
-  padding: 0.75rem;
-  border-radius: 0.5rem;
-}
-
-.actions,
-.trail {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin: 0.6rem 0;
-}
-.actions input {
-  min-width: 0;
-  flex: 1;
-}
-.actions button {
-  flex-shrink: 0;
-}
-.actions select {
-  max-width: 42%;
-}
-button.add,
-button.new,
-.trail button {
-  color: var(--accent);
-  background: var(--selected);
-}
-button.new {
-  float: right;
-}
-thead button.add {
-  display: inline;
-  width: auto;
-  min-height: 0;
-  padding: 0.25rem 0.55rem;
-}
-th[scope="row"] button {
-  width: 100%;
-  text-align: left;
-  background: none;
-  border: 0;
-  padding: 0;
-}
-.trail {
-  clear: both;
-  overflow: auto;
-}
-.trail button {
-  white-space: nowrap;
-  padding: 0.35rem 0.55rem;
-}
-.draft {
-  position: sticky;
-  bottom: 0.5rem;
-  z-index: 4;
-  padding: 0.8rem;
-  margin-top: 0.5rem;
-  background: var(--selected);
-  border: 1px solid var(--accent);
-  border-radius: 0.8rem;
-  max-height: 35dvh;
-  overflow: auto;
+  padding: 0.65rem;
+  border-radius: 0.45rem;
 }
 label {
   display: block;
-  margin: 0.8rem 0;
+  margin: 0.75rem 0;
   color: var(--muted);
 }
 label input:not([type="checkbox"]),
@@ -300,63 +605,84 @@ fieldset {
   padding: 0;
   min-width: 0;
 }
+.actions {
+  flex-wrap: wrap;
+  margin-block: 0.5rem;
+}
+.actions input {
+  flex: 1 1 7rem;
+}
+.actions select {
+  max-width: 44%;
+}
 button.primary {
   background: var(--accent);
   color: var(--page);
 }
-button:disabled {
-  opacity: 0.55;
-  cursor: default;
+button[aria-label^="Drop entry"] {
+  min-width: 44px;
 }
 [role="alert"] {
   color: light-dark(#99251b, #ffa899);
 }
-@media (max-width: 52rem) {
-  button.new {
-    font-size: 0.875rem;
-  }
-  main > select[aria-label="Definition"] {
-    width: 53%;
-  }
-  .actions {
-    flex-wrap: wrap;
-  }
-  .actions input {
-    min-width: 4rem;
-  }
-  .matrix th[scope="row"] button {
-    min-height: 2.5rem;
-  }
+.draft {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.1rem 0.5rem;
+  margin-top: 0.35rem;
+  padding: 0.35rem 0.65rem;
+  background: var(--selected);
+  border: 1px solid var(--accent);
+  border-radius: 0.55rem;
+}
+.draft button {
+  grid-area: 1 / 2 / 3 / 3;
+}
 
-  nav,
-  h1 {
+@media (max-width: 52rem) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sidebar,
+  .sidebar-switch,
+  .identity h1 {
     display: none;
   }
-  .layout,
-  main > select {
+  .without-tree .identity h1 {
     display: block;
   }
-  main {
-    padding: 0.75rem;
-  }
-  main > select,
-  input {
-    width: 100%;
-    font-size: 1rem;
+  .tree-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    max-width: 63%;
   }
   .matrix {
-    --pin: min(26vw, 7rem);
-    max-height: 65dvh;
+    --pin: clamp(3.75rem, 20vw, 5.3rem);
+    --answer: var(--pin);
   }
-  table {
+  .matrix table {
+    --layer: clamp(6.5rem, calc(100cqw - var(--pin) - var(--answer) - var(--insert)), 11rem);
+    font-size: 0.76rem;
+  }
+  .source-actions button,
+  .matrix-toolbar button,
+  .trail button {
     font-size: 0.8rem;
   }
-  td:not(:last-child),
-  th[scope="col"] {
-    min-width: 7rem;
+  .matrix-toolbar input {
+    flex-basis: 9rem;
   }
-  td button,
-  thead button {
-    padding: 0.5rem 0.3rem;
+  .matrix-tools .legend {
+    font-size: 0.7rem;
+  }
+  .mast strong {
+    font-size: 0.87rem;
+  }
+  input,
+  select,
+  textarea {
+    font-size: 16px;
   }
 }

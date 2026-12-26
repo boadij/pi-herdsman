@@ -34,8 +34,8 @@ test("Designer saves only the current changed preview and never returns host gua
   assert.equal(opened.target.path, path);
   const { draftId } = opened;
   rejected(operation(begin));
-  const preview = (revision: number, change: unknown) =>
-    operation({ type: "preview", draftId, revision, change });
+  const preview = (revision: number, change: unknown, baseRevision = revision - 1) =>
+    operation({ type: "preview", draftId, revision, baseRevision, change });
   const save = (revision: number) => operation({ type: "save", draftId, revision });
   const change = {
     patches: [
@@ -43,7 +43,7 @@ test("Designer saves only the current changed preview and never returns host gua
       { field: "bodyMode", value: "append" },
     ],
   };
-  const proposal = preview(2, change);
+  const proposal = preview(2, change, 0);
   assert.ok(proposal && "canSave" in proposal && proposal.canSave, JSON.stringify(proposal));
   const resumed = operation({ type: "draft" });
   assert.ok(resumed && "preview" in resumed);
@@ -73,7 +73,13 @@ test("Shared replacement confirmation follows the prepared preview, including ra
   };
   let draftId = open();
   function preview(revision: number, change: unknown, action: string) {
-    const result = operation({ type: "preview", draftId, revision, change });
+    const result = operation({
+      type: "preview",
+      draftId,
+      revision,
+      baseRevision: revision - 1,
+      change,
+    });
     assert.ok(result && "canSave" in result && result.canSave, JSON.stringify(result));
     assert.equal(result.replacement, action === "replace");
     const reviewer = result.after.find((x) => x.definition.name === "reviewer");
@@ -128,11 +134,12 @@ test("Editor projects only tools as resolver tokens without rewriting untouched 
       type: "preview",
       draftId,
       revision: 1,
+      baseRevision: 0,
       change: { patches: [{ field: "thinking", value: "high" }] },
     });
     assert.ok(result && "canSave" in result && result.canSave, JSON.stringify(result));
     assert.ok(result.content?.includes(declarations));
-    operation({ type: "discard", draftId });
+    operation({ type: "discard", draftId, revision: 1 });
   }
 });
 
@@ -154,7 +161,7 @@ test("Designer supports repair without inventory, retains rejected saves and gua
   assert.ok(repair && "draftId" in repair && repair.diagnostic);
   const request = { draftId: repair.draftId, revision: 1 };
   const raw = "---\nbodyMode: append\n---\nRepaired";
-  operation({ type: "preview", ...request, change: { raw } });
+  operation({ type: "preview", ...request, baseRevision: 0, change: { raw } });
   assert.deepEqual(operation({ type: "save", ...request }), { ok: true });
   assert.equal(readFileSync(path, "utf8"), raw);
   assert.throws(() => operation({ type: "inventory" }), /missing-agent/u);
@@ -162,14 +169,88 @@ test("Designer supports repair without inventory, retains rejected saves and gua
     const next = operation(begin);
     assert.ok(next && "draftId" in next);
     const draftId = next.draftId;
-    operation({ type: "preview", draftId, revision: 1, change: { remove: true } });
+    operation({ type: "preview", draftId, revision: 1, baseRevision: 0, change: { remove: true } });
     return { type: "save", draftId, revision: 1 };
   };
   const stale = remove();
   writeFileSync(path, raw + " externally");
   rejected(operation(stale));
   assert.equal(readFileSync(path, "utf8"), raw + " externally");
-  assert.deepEqual(operation({ type: "discard", draftId: stale.draftId }), { ok: true });
+  assert.deepEqual(operation({ ...stale, type: "discard" }), { ok: true });
   assert.deepEqual(operation(remove()), { ok: true });
   assert.equal(existsSync(path), false);
+});
+
+test("Release and discard preserve newer revisions and only release successfully unchanged work", (t) => {
+  const { operation, path } = fixture(t);
+  const original = '---\ntools: ["+find,read"] # keep\n---\nOriginal';
+  writeFileSync(path, original);
+  const next = { type: "begin", selection: { scope: "global", category: "agent", name: "test" } };
+  const open = (input: unknown = begin) => {
+    const draft = operation(input);
+    assert.ok(draft && "target" in draft);
+    return draft;
+  };
+  const first = open();
+  const release = (revision: number, draftId = first.draftId) =>
+    operation({ type: "release", draftId, revision });
+  assert.deepEqual(release(0), { ok: true });
+  const { draftId } = open();
+  const preview = (revision: number, change: unknown, baseRevision = revision - 1) =>
+    operation({ type: "preview", draftId, revision, baseRevision, change });
+  rejected(release(0));
+  const pending = { patches: [{ field: "tools", value: ["+find", "read,"] }] };
+  const invalid = preview(1, pending);
+  assert.ok(invalid && "unchanged" in invalid && !invalid.changed && !invalid.unchanged);
+  rejected(release(1, draftId));
+  rejected(operation({ type: "discard", draftId, revision: 0 }));
+  rejected(preview(5, { raw: original }, 0));
+  const changed = preview(2, {
+    patches: [
+      { field: "tools", value: ["+find", "read"] },
+      { field: "body", value: "Edited" },
+    ],
+  });
+  assert.ok(changed && "canSave" in changed && changed.canSave);
+  rejected(release(2, draftId));
+  rejected(operation(next));
+  const reverted = preview(3, {
+    patches: [
+      { field: "tools", value: ["+find", "read"] },
+      { field: "body", value: "Original" },
+    ],
+  });
+  assert.ok(reverted && "unchanged" in reverted && reverted.unchanged);
+  rejected(release(2, draftId));
+  assert.deepEqual(release(3, draftId), { ok: true });
+  assert.equal(open(next).content, null);
+  assert.equal(readFileSync(path, "utf8"), original);
+});
+
+test("Opening a repair or new source is quiet; invalid raw repair is not unchanged", (t) => {
+  const { operation, path } = fixture(t);
+  const getDraft = () => {
+    const draft = operation(begin);
+    assert.ok(draft && "target" in draft);
+    return draft;
+  };
+  const fresh = getDraft();
+  const preview = (draftId: string, change: unknown) =>
+    operation({ type: "preview", revision: 1, baseRevision: 0, draftId, change });
+  const release = (draftId: string, revision: number) =>
+    operation({ type: "release", draftId, revision });
+  const empty = preview(fresh.draftId, { patches: [{ field: "body", value: "" }] });
+  assert.ok(empty && "unchanged" in empty && empty.unchanged);
+  assert.deepEqual(release(fresh.draftId, 1), { ok: true });
+  assert.equal(existsSync(path), false);
+  const raw = "---\nbodyMode: invalid\n---\n";
+  writeFileSync(path, raw);
+  const inspection = getDraft();
+  assert.ok(inspection.diagnostic);
+  assert.deepEqual(release(inspection.draftId, 0), { ok: true });
+  const repair = getDraft();
+  const invalid = preview(repair.draftId, { raw });
+  assert.ok(invalid && "unchanged" in invalid && !invalid.unchanged);
+  rejected(release(repair.draftId, 1));
+  assert.equal(readFileSync(path, "utf8"), raw);
 });
