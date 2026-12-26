@@ -20,21 +20,21 @@ url_api = "https://api.github.com/repos/sharkdp/fd/releases/assets/719976301"
 provenance = "github-attestations"
 
 [[tools.fzf]]
-version = "0.76.0"
+version = "0.77.0"
 backend = "aqua:junegunn/fzf"
-specifiers = ["0.76.0"]
+specifiers = ["0.77.0"]
 
 [tools.fzf."platforms.linux-arm64"]
-checksum = "sha256:1c392676742a34bbadbfd8d8b5223836016a6da9afdc35e6785e32d57d5e85b4"
+checksum = "sha256:9411e9793b2f01e355b01ff20e9ebf31eed485b8ff85c9fd9ce0e8ef22f52c3e"
 checksum_source = "mise-versions"
-url = "https://github.com/junegunn/fzf/releases/download/v0.76.0/fzf-0.76.0-linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/junegunn/fzf/releases/assets/879720977"
+url = "https://github.com/junegunn/fzf/releases/download/v0.77.0/fzf-0.77.0-linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/junegunn/fzf/releases/assets/947283182"
 
 [tools.fzf."platforms.linux-x64"]
-checksum = "sha256:7eb7b8db41cd3d996979cc816e79221613aa841ab895943b4156fca44177d4a5"
+checksum = "sha256:20d43040c0e5f188a0c7b24590dd77b7a8ad511dadd37407312ecbdeb7a28831"
 checksum_source = "mise-versions"
-url = "https://github.com/junegunn/fzf/releases/download/v0.76.0/fzf-0.76.0-linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/junegunn/fzf/releases/assets/879721166"
+url = "https://github.com/junegunn/fzf/releases/download/v0.77.0/fzf-0.77.0-linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/junegunn/fzf/releases/assets/947283448"
 
 [[tools.git-lfs]]
 version = "3.8.1"
