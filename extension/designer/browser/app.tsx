@@ -4,7 +4,7 @@ import "./app.css";
 
 import { useEditor, type Draft } from "./editor.tsx";
 import { Matrix, matches, type Column, type Target } from "./precedence.tsx";
-import { id, label, useNavigation } from "./navigation.tsx";
+import { applyPageTheme, id, label, useNavigation } from "./navigation.tsx";
 import {
   audiences,
   title,
@@ -101,14 +101,6 @@ function Designer({
       options.scopes.some((x) => x.scope === source.scope && x.audiences.includes(source.audience))
     );
   }
-  const trail =
-    inventory?.audiences.filter((a) =>
-      item
-        ? a.recipients.some(
-            (x) => x.category === item.definition.category && x.name === item.definition.name,
-          )
-        : a.audience === view || sources.some((s) => s.audience === a.audience),
-    ) ?? [];
   const targets: Target[] = [];
   if (item) {
     const { category, name } = item.definition;
@@ -140,10 +132,13 @@ function Designer({
           <div class="identity">
             {!!entries.length && navigation.selector}
             <h1>{entries.length ? label(selected) : "Sources"}</h1>
+            {navigation.breadcrumbs}
             {navigation.exit}
             <div class="source-actions">
               {options.scopes.length > 0 ? (
-                <button onClick={() => open({})}>+ New or repair</button>
+                <button class="repair" onClick={() => open({})}>
+                  + New or repair
+                </button>
               ) : (
                 <small>Read only</small>
               )}
@@ -157,17 +152,6 @@ function Designer({
           )}
           {!!entries.length && (
             <>
-              <div class="trail" aria-label="Shared defaults">
-                {trail.map(({ audience }) => (
-                  <button
-                    key={audience}
-                    aria-current={selected === audience}
-                    onClick={() => select(audience)}
-                  >
-                    {label(audience)}
-                  </button>
-                ))}
-              </div>
               <p class="note">
                 {item
                   ? title(item.definition.category) +
@@ -363,6 +347,7 @@ async function start(root: HTMLElement) {
 
 const root = document.getElementById("app")!;
 try {
+  applyPageTheme("system");
   render(<p>Reading definitions…</p>, root);
 } catch {
   root.textContent = startupMessages.setup;

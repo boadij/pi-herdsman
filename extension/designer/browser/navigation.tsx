@@ -18,7 +18,19 @@ export function label(entry: Entry) {
 export function Icon({
   kind,
 }: {
-  kind: "panel" | "focus" | "exit" | "close" | "arrow" | "add" | "system" | "light" | "dark";
+  kind:
+    | "panel"
+    | "focus"
+    | "exit"
+    | "close"
+    | "arrow"
+    | "add"
+    | "system"
+    | "light"
+    | "dark"
+    | "expand"
+    | "collapse"
+    | "sliders";
 }) {
   return (
     <svg
@@ -36,6 +48,15 @@ export function Icon({
         <>
           <rect x="3" y="4" width="18" height="16" rx="2" />
           <path d="M10 4v16" />
+        </>
+      ) : kind === "sliders" ? (
+        <>
+          <path d="M3 6h18M3 12h18M3 18h18" />
+          <g fill="var(--surface)">
+            <circle cx="8" cy="6" r="2" />
+            <circle cx="16" cy="12" r="2" />
+            <circle cx="10" cy="18" r="2" />
+          </g>
         </>
       ) : kind === "system" ? (
         <>
@@ -56,6 +77,8 @@ export function Icon({
               close: "M6 6l12 12M6 18 18 6",
               arrow: "M9 6l6 6-6 6",
               add: "M12 5v14M5 12h14",
+              expand: "m8 8 4-4 4 4m-8 8 4 4 4-4",
+              collapse: "m8 5 4 4 4-4m-8 14 4-4 4 4",
               dark: "M20.6 14A9 9 0 0 1 10 3.4 9 9 0 1 0 20.6 14Z",
             }[kind]
           }
@@ -68,10 +91,31 @@ export function Icon({
 const themes = ["system", "light", "dark"] as const;
 type Theme = (typeof themes)[number];
 
+const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+
+function updateThemeColor() {
+  let meta = document.head.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (!meta) {
+    meta = document.createElement("meta");
+    meta.name = "theme-color";
+    document.head.append(meta);
+  }
+  meta.content = getComputedStyle(document.documentElement).backgroundColor;
+}
+
+export function applyPageTheme(theme: Theme) {
+  document.documentElement.dataset.theme = theme;
+  systemTheme.removeEventListener("change", updateThemeColor);
+  if (theme === "system") systemTheme.addEventListener("change", updateThemeColor);
+  updateThemeColor();
+}
+
 export function useNavigation(entries: Entry[], selected: Entry, select: (key: string) => void) {
   const [sidebar, setSidebar] = useState(true);
   const [focused, setFocused] = useState(false);
   const [theme, setTheme] = useState<Theme>("system");
+  const nextTheme = themes[(themes.indexOf(theme) + 1) % themes.length];
+  useLayoutEffect(() => applyPageTheme(theme), [theme]);
   const [folded, fold] = useState<string[]>([]);
   const drawer = useRef<HTMLDialogElement>(null);
   const focusButton = useRef<HTMLButtonElement>(null);
@@ -203,7 +247,8 @@ export function useNavigation(entries: Entry[], selected: Entry, select: (key: s
           </button>
         )}
         <strong>
-          Herdsman <span>/</span> Designer
+          <Icon kind="sliders" />
+          <span>Herdsman /</span> Designer
         </strong>
         {!!entries.length && (
           <button
@@ -214,25 +259,50 @@ export function useNavigation(entries: Entry[], selected: Entry, select: (key: s
             onClick={() => changeFocus(true)}
           >
             <Icon kind="focus" />
+            <span>Focus</span>
           </button>
         )}
-        <div class="appearance" role="group" aria-label="Appearance">
+        <div class="desktop-theme visibility" role="group" aria-label="Appearance">
           {themes.map((mode) => (
             <button
-              class="icon"
               key={mode}
-              aria-pressed={mode === theme}
+              class="icon"
               aria-label={title(mode)}
               title={title(mode)}
+              aria-pressed={mode === theme}
               onClick={() => setTheme(mode)}
             >
               <Icon kind={mode} />
             </button>
           ))}
         </div>
+        <button
+          class="mobile-theme icon"
+          aria-label={`Appearance: ${title(theme)}. Switch to ${title(nextTheme)}`}
+          title={`Appearance: ${title(theme)}`}
+          onClick={() => setTheme(nextTheme)}
+        >
+          <Icon kind={theme} />
+        </button>
       </header>
     ),
-    sidebar: entries.length ? <aside class="sidebar">{tree()}</aside> : undefined,
+    sidebar: entries.length ? (
+      <aside class="sidebar">
+        <div class="tree-title">Definitions</div>
+        {tree()}
+      </aside>
+    ) : undefined,
+    breadcrumbs: ancestors.some((entry) => entries.includes(entry)) ? (
+      <nav class="breadcrumbs" aria-label="Shared defaults">
+        {ancestors
+          .filter((entry) => entries.includes(entry))
+          .map((entry) => (
+            <button key={entry} onClick={() => navigate(entry)}>
+              <span>{label(entry)}</span>
+            </button>
+          ))}
+      </nav>
+    ) : undefined,
     selector: (
       <button
         class="tree-switch"

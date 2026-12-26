@@ -9,30 +9,35 @@ body {
     sans-serif;
 }
 
-.workspace {
+html {
   color-scheme: light dark;
   --page: light-dark(#f8fafb, #10171c);
+  background: var(--page);
+  color: light-dark(#152531, #e8f0f3);
+}
+html[data-theme="light"] {
+  color-scheme: light;
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+.workspace {
   --surface: light-dark(#fff, #182229);
-  --band: light-dark(#edf2f5, #202f38);
-  --line: light-dark(#d5dfe5, #34454e);
-  --accent: light-dark(#00604b, #93e8c9);
-  --selected: light-dark(#def4eb, #193932);
+  --band: light-dark(#eef3f6, #202e38);
+  --line: light-dark(#dce4e8, #30414b);
+  --accent: light-dark(#00604c, #91e3c9);
+  --selected: light-dark(#e1f4ee, #193731);
   --muted: light-dark(#526573, #b1c2cd);
-  --rail: light-dark(#8daaa9, #668c90);
+  --rail: light-dark(#94b6b5, #587e82);
   --changed: light-dark(#955d09, #f1c67c);
-  --gutter: clamp(0.65rem, 1.8vw, 1.75rem);
+  --bound: 124rem;
+  --gutter: clamp(1rem, 1.8vw, 2rem);
   height: 100dvh;
   display: flex;
   flex-direction: column;
   background: var(--page);
-  color: light-dark(#152531, #e8f0f3);
   overflow-wrap: anywhere;
-}
-.workspace.light {
-  color-scheme: light;
-}
-.workspace.dark {
-  color-scheme: dark;
 }
 
 button,
@@ -96,19 +101,46 @@ dialog header {
   border-bottom: 1px solid var(--line);
 }
 .mast {
-  padding: 0.3rem var(--gutter);
+  padding: 0.52rem max(var(--gutter), calc((100vw - var(--bound)) / 2 + var(--gutter)));
 }
 .mast strong {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  letter-spacing: -0.02em;
+  font-size: 1.04rem;
   margin-right: auto;
   min-width: 0;
 }
-.mast strong span {
+.mast strong svg {
+  flex: none;
+  color: var(--accent);
+}
+.mast .focus-switch {
+  width: auto;
+  display: inline-flex;
+  gap: 0.35rem;
+  padding-inline: 0.65rem;
+}
+.mast .mobile-theme {
+  display: none;
+}
+.mast .desktop-theme {
+  gap: 2px;
+  padding: 3px;
+  background: var(--page);
+  border-radius: 0.78rem;
+}
+.mast .desktop-theme button {
   color: var(--muted);
 }
-.appearance,
-.scroll-buttons {
-  display: flex;
-  gap: 0.15rem;
+.mast .desktop-theme button:is(:hover, [aria-pressed="true"]) {
+  color: var(--accent);
+  box-shadow: none;
+}
+.mast strong span {
+  color: var(--muted);
+  font-weight: 500;
 }
 .icon {
   display: inline-grid;
@@ -122,20 +154,36 @@ dialog header {
 }
 
 .layout {
+  max-width: var(--bound);
+  width: 100%;
+  margin: auto;
   flex: 1 1 0;
   min-height: 0;
   display: grid;
-  grid-template-columns: clamp(14rem, 21vw, 20rem) minmax(0, 1fr);
+  grid-template-columns: clamp(17rem, 21vw, 20rem) minmax(0, 1fr);
 }
 .layout.without-tree,
 .wide .layout,
 .focused .layout {
   grid-template-columns: minmax(0, 1fr);
 }
+.focused .layout {
+  max-width: none;
+}
 .sidebar {
   overflow: auto;
   border-right: 1px solid var(--line);
-  padding: 0.9rem 0.5rem;
+  padding: 1.35rem 0.7rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.tree-title {
+  margin: 0 0.7rem 0.75rem;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  font-size: 0.7rem;
+  font-weight: 650;
+  color: var(--muted);
 }
 .wide .sidebar,
 .focused .sidebar,
@@ -148,15 +196,13 @@ main {
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 0.8rem var(--gutter) max(0.65rem, env(safe-area-inset-bottom));
+  padding: 1.15rem var(--gutter) max(0.95rem, env(safe-area-inset-bottom));
 }
 main > * {
   flex: none;
 }
 .identity,
-.trail,
 .matrix-toolbar,
-.matrix-tools,
 .legend,
 .actions {
   display: flex;
@@ -164,7 +210,35 @@ main > * {
   gap: 0.35rem;
 }
 .identity {
-  margin-bottom: 0.35rem;
+  gap: 0.55rem;
+}
+.identity h1 {
+  font-size: clamp(1.38rem, 1.8vw, 1.85rem);
+  letter-spacing: -0.04em;
+}
+.breadcrumbs {
+  display: flex;
+  gap: 0.25rem;
+  min-width: 0;
+  overflow: auto;
+}
+.breadcrumbs button {
+  flex: none;
+  min-width: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.breadcrumbs button span {
+  display: inline-block;
+  padding: 0.12rem 0.45rem;
+  font-size: 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: var(--surface);
+}
+.breadcrumbs button:hover span {
+  background: var(--selected);
 }
 .source-actions,
 .exit-focus {
@@ -181,7 +255,11 @@ main > * {
   min-width: 0;
   max-width: min(65%, 24rem);
 }
+.focused .identity {
+  margin-bottom: 0.5rem;
+}
 .tree-switch span {
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -192,24 +270,15 @@ main > * {
 .wide .identity h1,
 .focused .identity h1,
 .focused .source-actions,
-.focused .trail,
+.focused .breadcrumbs,
 .focused .note,
 .focused .matrix-toolbar,
 .focused .legend {
   display: none;
 }
-.focused .matrix-tools {
-  justify-content: flex-end;
-}
-.trail {
-  overflow: auto;
-}
-.trail button {
-  flex: none;
-  padding-inline: 0.5rem;
-}
 .note {
-  font-size: 0.82rem;
+  font-size: 0.815rem;
+  margin: 0.25rem 0 0.85rem;
 }
 
 .tree ul {
@@ -218,15 +287,18 @@ main > * {
   padding: 0;
 }
 .tree li > ul {
-  margin-left: 0.65rem;
-  padding-left: 0.25rem;
+  margin: 2px 0 6px 1rem;
+  padding-left: 0.38rem;
   border-left: 1px solid var(--line);
 }
 .tree li.ancestor > ul {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .tree button {
-  border-color: transparent;
+  padding: 0.42rem 0.55rem;
+  font-size: 0.86rem;
+  border: 0;
+  border-radius: 9px;
   background: transparent;
   text-align: left;
 }
@@ -238,20 +310,48 @@ main > * {
   display: flex;
   align-items: center;
 }
+.tree .twist {
+  padding: 0;
+  color: var(--muted);
+}
+.tree .twist svg {
+  width: 15px;
+  height: 15px;
+}
 .tree .group-name {
-  padding-left: 0.15rem;
-  font-weight: 650;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+  padding-left: 0.1rem;
+  font-weight: 630;
 }
 .tree .group-name small {
-  display: inline;
-  font-weight: 400;
+  flex: none;
+  font-size: 0.64rem;
+  font-weight: 500;
+  letter-spacing: 0.025em;
+}
+.tree .leaf {
+  position: relative;
+  padding-left: 0.95rem;
+  font-weight: 450;
+}
+.tree .leaf[aria-current="true"]::before {
+  content: "";
+  position: absolute;
+  inset-block: 30%;
+  left: 0.42rem;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
 }
 .tree .ancestor > .branch .group-name,
 .tree button[aria-current="true"] {
   color: var(--accent);
 }
 .tree button[aria-current="true"] {
-  font-weight: 700;
+  font-weight: 650;
   background: var(--selected);
 }
 .twist[aria-expanded="true"] svg,
@@ -262,36 +362,66 @@ main > * {
 
 .matrix-toolbar {
   flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.matrix-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex: 1 1 20rem;
+  max-width: 45rem;
+  min-width: 0;
 }
 .matrix-toolbar input {
-  flex: 1 1 12rem;
+  flex: 1;
   min-height: 44px;
+  font-size: 0.875rem;
 }
+.matrix-options,
 .visibility,
 .fold-controls {
   display: flex;
   gap: 0.2rem;
 }
+.visibility {
+  gap: 0;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  background: var(--band);
+}
 .visibility button {
   min-width: 44px;
+  padding: 0.35rem 0.82rem;
+  border: 0;
+  background: transparent;
 }
-.matrix-tools {
-  justify-content: space-between;
-  margin-block: 0.2rem;
+.visibility button[aria-pressed="true"] {
+  font-weight: 650;
+  background: var(--selected);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.fold-controls .icon {
+  width: auto;
+  padding-inline: 0.65rem;
+}
+.fold-controls .icon svg {
+  display: none;
+}
+.matrix-options {
+  flex-wrap: wrap;
+  column-gap: clamp(0.65rem, 2vw, 2rem);
 }
 .legend {
+  margin: 0.65rem 0 0.6rem;
   flex-wrap: wrap;
-  gap: 0.25rem 0.65rem;
+  gap: 0.25rem 1.3rem;
   font-size: 0.76rem;
   color: var(--muted);
 }
-.previous svg {
-  transform: rotate(180deg);
-}
 
 .matrix {
-  --pin: clamp(6.75rem, 12vw, 10rem);
-  --answer: clamp(8rem, 16vw, 15rem);
+  --pin: clamp(8rem, 10vw, 11rem);
+  --answer: clamp(10rem, 15vw, 19rem);
   --layer: 11rem;
   --insert: 44px;
   --view-width: 100cqw;
@@ -304,7 +434,7 @@ main > * {
   scroll-padding: calc(var(--header-height) + 44px) var(--answer) 0 var(--pin);
   scrollbar-width: thin;
   border: 1px solid var(--line);
-  border-radius: 0.7rem;
+  border-radius: 0.85rem;
   background: var(--surface);
   isolation: isolate;
 }
@@ -374,6 +504,11 @@ main > * {
   border: 0;
   border-radius: 0;
   text-align: left;
+  color: var(--accent);
+  font-size: 0.84rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  padding-inline-start: 0.9rem;
 }
 .matrix :is(.source, .setting, .station, .effective) button {
   width: 100%;
@@ -386,17 +521,27 @@ main > * {
   background: var(--band);
 }
 .matrix .source button {
-  min-height: 55px;
-  font-weight: 650;
+  min-height: 3.7rem;
+  font-weight: 600;
 }
 .matrix .source small {
-  font-size: 0.71rem;
+  font-size: 0.72rem;
+  font-weight: 460;
 }
 .matrix .insert {
   width: 44px;
   min-height: 44px;
-  border-radius: 50%;
+  border: 0;
   color: var(--accent);
+  background: transparent;
+}
+.matrix .insert svg {
+  box-sizing: content-box;
+  width: 16px;
+  height: 16px;
+  padding: 3px;
+  border: 1px solid var(--rail);
+  border-radius: 50%;
   background: var(--selected);
 }
 .matrix .insertion {
@@ -439,10 +584,10 @@ main > * {
 .chip {
   z-index: 1;
   max-width: 100%;
-  padding: 0.22rem 0.35rem;
-  background: var(--surface);
+  padding: 0.28rem 0.43rem;
+  background: color-mix(in srgb, currentColor 9%, var(--surface));
   border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
-  border-radius: 0.4rem;
+  border-radius: 0.5rem;
 }
 .source-name,
 .chip > span,
@@ -459,7 +604,15 @@ main > * {
 .answer-text {
   -webkit-line-clamp: 2;
 }
+.chip,
 .answer-text {
+  font:
+    550 0.77rem/1.35 ui-monospace,
+    Menlo,
+    monospace;
+}
+.answer-text {
+  color: var(--accent);
   max-block-size: 2lh;
   white-space: pre-wrap;
 }
@@ -467,6 +620,7 @@ main > * {
   max-block-size: 3lh;
 }
 .prose .answer-text {
+  font-family: inherit;
   text-align: left;
 }
 /* In WebKit, inline buttons can size to the unclipped excerpt. */
@@ -486,11 +640,89 @@ main > * {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
+.matrix .unfold {
+  display: none;
+}
+button.add-layer,
+button.repair {
+  font-size: 0.84rem;
+  font-weight: 580;
+  padding: 0.45rem 0.8rem;
+  white-space: nowrap;
+  color: var(--accent);
+}
+button.add-layer {
+  border-color: transparent;
+  background: var(--selected);
+}
+.matrix thead .effective {
+  color: var(--accent);
+}
+.matrix tbody .setting > button {
+  font-size: 0.82rem;
+  font-weight: 560;
+}
+@media (width > 52rem) {
+  .matrix table {
+    width: max(
+      100%,
+      calc(
+        var(--pin) + var(--answer) + var(--insertion-count) * var(--insert) + var(--source-count) *
+          7rem
+      )
+    );
+  }
+  /* Fixed table layout divides the remaining width among the auto tracks. */
+  .source-width {
+    width: auto;
+  }
+  .matrix-options {
+    margin-left: auto;
+  }
+  .matrix-options button {
+    font-size: 0.82rem;
+  }
+  .fold-controls .icon {
+    min-width: 44px;
+    color: var(--accent);
+    border-color: transparent;
+    background: transparent;
+  }
+  .fold-controls .icon:disabled {
+    color: var(--muted);
+  }
+  .prose :is(.answer-text, .chip) {
+    font: 450 0.875rem/1.4 system-ui;
+  }
+  .prose .answer-text {
+    color: light-dark(#14463b, #d3eae4);
+  }
+  .matrix .prose .effective > :is(.answer, .unfold) {
+    padding-inline: 0.8rem;
+  }
+  .matrix .effective[data-overflow] > :is(.answer, .unfold) {
+    position: relative;
+  }
+  .matrix .effective[data-overflow] > .unfold {
+    display: block;
+    color: var(--accent);
+    font-size: 0.76rem;
+    font-weight: 600;
+    text-align: left;
+  }
+  .matrix .effective.expanded .answer-text {
+    display: block;
+    max-block-size: none;
+  }
+}
 .changed-badge {
   color: var(--changed);
   font-size: 0.8em;
   font-weight: 700;
   margin-inline-end: 0.3em;
+}
+.initial {
+  color: light-dark(#305987, #aacdf1);
 }
 .gain {
   color: var(--accent);
@@ -572,7 +804,13 @@ summary {
   max-height: none;
   border-radius: 0 0.85rem 0.85rem 0;
 }
+@media (width > 52rem) and (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .sidebar .tree button {
+    min-height: 37px;
+  }
+}
 .tree-drawer .tree button {
+  font-size: 0.93rem;
   scroll-margin-block: 4rem;
 }
 code,
@@ -644,7 +882,44 @@ button[aria-label^="Drop entry"] {
   grid-area: 1 / 2 / 3 / 3;
 }
 
+@media (width <= 73rem) {
+  .matrix-actions {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .matrix-options {
+    flex-basis: 100%;
+    justify-content: space-between;
+  }
+}
 @media (max-width: 52rem) {
+  .workspace {
+    --gutter: 0.8rem;
+  }
+  .mast {
+    padding-block: 0.34rem;
+  }
+  main {
+    padding-block: 0.72rem max(0.6rem, env(safe-area-inset-bottom));
+  }
+  .mast .desktop-theme,
+  .mast .focus-switch span,
+  .breadcrumbs,
+  .fold-controls .icon span {
+    display: none;
+  }
+  .mast .mobile-theme,
+  .mast .focus-switch {
+    display: inline-grid;
+  }
+  .fold-controls .icon svg {
+    display: block;
+  }
+  .mast .focus-switch,
+  .fold-controls .icon {
+    width: 44px;
+    padding: 0;
+  }
   .layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -659,34 +934,142 @@ button[aria-label^="Drop entry"] {
   .tree-switch {
     display: inline-flex;
     align-items: center;
-    gap: 0.35rem;
-    max-width: 63%;
+    gap: 0.45rem;
+    flex: 1;
+    padding: 0.42rem 0.62rem;
+  }
+  .focused .tree-switch {
+    max-width: none;
+  }
+  .tree-switch svg {
+    color: var(--muted);
+  }
+  .tree-switch svg:last-child {
+    width: 15px;
+    margin-left: auto;
   }
   .matrix {
-    --pin: clamp(3.75rem, 20vw, 5.3rem);
+    --pin: min(22vw, 5.25rem);
     --answer: var(--pin);
+  }
+  .identity {
+    gap: 0.38rem 0.55rem;
+  }
+  .note {
+    font-size: 0.73rem;
+    margin: 0.3rem 0 0.58rem;
   }
   .matrix table {
     --layer: clamp(6.5rem, calc(100cqw - var(--pin) - var(--answer) - var(--insert)), 11rem);
+    width: calc(
+      var(--pin) + var(--answer) + var(--insertion-count) * var(--insert) + var(--source-count) *
+        var(--layer)
+    );
     font-size: 0.76rem;
   }
-  .source-actions button,
-  .matrix-toolbar button,
-  .trail button {
-    font-size: 0.8rem;
+  .matrix thead :is(.setting, .effective) {
+    padding-inline: 0.28rem;
   }
-  .matrix-toolbar input {
-    flex-basis: 9rem;
+  .matrix .source button {
+    min-height: 3.35rem;
+    padding: 0.55rem 0.28rem;
   }
-  .matrix-tools .legend {
+  .matrix .source small {
+    font-size: 0.64rem;
+  }
+  .matrix .group button {
+    font-size: 0.78rem;
+    padding-inline-start: 0.65rem;
+  }
+  .chip,
+  .answer-text {
     font-size: 0.7rem;
   }
+  .prose .answer-text {
+    font: 450 0.75rem/1.4 system-ui;
+    text-align: center;
+  }
+  .matrix tbody .setting > button {
+    color: var(--muted);
+    font-size: 0.75rem;
+    padding: 0.5rem 0.28rem;
+    overflow-wrap: normal;
+    hyphens: none;
+  }
+  .matrix .member-text {
+    overflow-wrap: normal;
+    text-overflow: ellipsis;
+  }
+  :is(button.add-layer, button.repair) {
+    font-size: 0.78rem;
+    padding: 0.45rem 0.58rem;
+  }
+  .matrix-options {
+    flex: 1 0 100%;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .matrix-options .visibility {
+    position: relative;
+    isolation: isolate;
+    padding: 0 3px;
+    border: 0;
+    background: none;
+  }
+  /* Paint the compact track and pill inside full-height, disjoint hit boxes. */
+  .matrix-options .visibility::before,
+  .matrix-options .visibility button::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 2px 0;
+    border: 1px solid var(--line);
+    border-radius: 0.7rem;
+    background: var(--band);
+    pointer-events: none;
+  }
+  .matrix-options .visibility button {
+    position: relative;
+    isolation: isolate;
+    font-size: 0.76rem;
+    padding: 0.25rem 0.45rem;
+    background: transparent;
+    box-shadow: none;
+  }
+  .matrix-options .visibility button::before {
+    content: none;
+    inset: 5px 0;
+    border-color: var(--accent);
+    border-radius: 0.55rem;
+    background: var(--selected);
+  }
+  .matrix-options .visibility button:is([aria-pressed="true"], :hover)::before {
+    content: "";
+  }
+  .fold-controls .icon {
+    color: var(--muted);
+    border-color: transparent;
+    background: transparent;
+  }
+  .legend {
+    margin: 0.42rem 0 0.55rem;
+    justify-content: space-between;
+    gap: 0.2rem 0.45rem;
+    font-size: 0.69rem;
+  }
   .mast strong {
-    font-size: 0.87rem;
+    gap: 0.38rem;
+    font-size: 0.94rem;
   }
   input,
   select,
   textarea {
     font-size: 16px;
+  }
+}
+@media (width <= 365px) {
+  .matrix tbody .setting > button {
+    font-size: 0.68rem;
+    padding-inline: 0.1rem;
   }
 }

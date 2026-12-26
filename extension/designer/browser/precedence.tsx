@@ -214,6 +214,16 @@ export function Matrix({
   const [normalClosed, foldNormal] = useState<string[]>([]);
   const [searchClosed, foldSearch] = useState<string[]>([]);
   const [inspection, inspect] = useState<Row>();
+  const [expanded, expand] = useState<string[]>([]);
+
+  useLayoutEffect(() => {
+    const mobile = matchMedia("(max-width: 52rem)");
+    function reset() {
+      if (mobile.matches) expand([]);
+    }
+    mobile.addEventListener("change", reset);
+    return () => mobile.removeEventListener("change", reset);
+  }, []);
   const matrix = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const needle = query.trim().toLowerCase();
@@ -323,6 +333,15 @@ export function Matrix({
       if (!box || !table || !left) return;
       box.style.setProperty("--view-width", box.clientWidth + "px");
       box.style.setProperty("--header-height", left.getBoundingClientRect().height + "px");
+      if (!matchMedia("(max-width: 52rem)").matches) {
+        for (const excerpt of table.querySelectorAll<HTMLElement>(".prose .answer-text")) {
+          const cell = excerpt.closest("td");
+          cell?.toggleAttribute(
+            "data-overflow",
+            cell.classList.contains("expanded") || excerpt.scrollHeight > excerpt.clientHeight + 1,
+          );
+        }
+      }
       edges();
     }
     const observer = new ResizeObserver(measure);
@@ -336,74 +355,67 @@ export function Matrix({
     };
   });
 
-  function scroll(direction: number) {
-    const box = matrix.current;
-    const left = box?.querySelector("thead .setting")?.getBoundingClientRect();
-    const right = box?.querySelector("thead .effective")?.getBoundingClientRect();
-    if (left && right)
-      box?.scrollBy({ left: direction * Math.max(44, right.left - left.right - 44) });
-  }
-
   return (
     <>
       <div class="matrix-toolbar">
-        <input
-          type="search"
-          aria-label="Filter settings"
-          placeholder="Find setting or value…"
-          value={query}
-          onInput={(e) => {
-            search(e.currentTarget.value);
-            foldSearch([]);
-          }}
-        />
-        {missing.length > 0 && (
-          <button onClick={() => openEditor({ choices: missing })}>+ Add layer</button>
-        )}
-        <div class="visibility" role="group" aria-label="Settings shown">
-          <button aria-pressed={!all} onClick={() => showAll(false)}>
-            Configured
-          </button>
-          <button aria-pressed={all} onClick={() => showAll(true)}>
-            All
-          </button>
+        <div class="matrix-actions">
+          <input
+            type="search"
+            aria-label="Filter settings"
+            placeholder="Find setting or value…"
+            value={query}
+            onInput={(e) => {
+              search(e.currentTarget.value);
+              foldSearch([]);
+            }}
+          />
+          {missing.length > 0 && (
+            <button class="add-layer" onClick={() => openEditor({ choices: missing })}>
+              + Add layer
+            </button>
+          )}
         </div>
-        <div class="fold-controls">
-          <button
-            disabled={!sections.some(({ name }) => closed.includes(name))}
-            onClick={() => fold([])}
-          >
-            Expand all
-          </button>
-          <button
-            disabled={!sections.some(({ name }) => !closed.includes(name))}
-            onClick={() => fold(Object.keys(groups))}
-          >
-            Collapse all
-          </button>
+        <div class="matrix-options">
+          <div class="visibility" role="group" aria-label="Settings shown">
+            <button aria-pressed={!all} onClick={() => showAll(false)}>
+              Configured
+            </button>
+            <button aria-pressed={all} onClick={() => showAll(true)}>
+              All
+            </button>
+          </div>
+          <div class="fold-controls">
+            <button
+              class="icon"
+              aria-label="Expand all"
+              title="Expand all"
+              disabled={!sections.some(({ name }) => closed.includes(name))}
+              onClick={() => fold([])}
+            >
+              <Icon kind="expand" />
+              <span>Expand all</span>
+            </button>
+            <button
+              class="icon"
+              aria-label="Collapse all"
+              title="Collapse all"
+              disabled={!sections.some(({ name }) => !closed.includes(name))}
+              onClick={() => fold(Object.keys(groups))}
+            >
+              <Icon kind="collapse" />
+              <span>Collapse all</span>
+            </button>
+          </div>
         </div>
       </div>
       {columns.length > 0 && (
-        <div class="matrix-tools">
-          <div class="legend">
-            <span class="gain">+ Add</span>
-            <span class="cut">− Remove</span>
-            <span class="swap">↻ Override</span>
-            <span>= Repeat</span>
-            <span>─ Inherit</span>
-          </div>
-          <div class="scroll-buttons">
-            <button
-              class="icon previous"
-              aria-label="Scroll to earlier layers"
-              onClick={() => scroll(-1)}
-            >
-              <Icon kind="arrow" />
-            </button>
-            <button class="icon" aria-label="Scroll to later layers" onClick={() => scroll(1)}>
-              <Icon kind="arrow" />
-            </button>
-          </div>
+        <div class="legend">
+          <span class="initial">Base</span>
+          <span class="gain">+ Add</span>
+          <span class="cut">− Remove</span>
+          <span class="swap">↻ Override</span>
+          <span>= Repeat</span>
+          <span>─ Inherit</span>
         </div>
       )}
       {!columns.length ? (
@@ -412,7 +424,12 @@ export function Matrix({
         <p>No matching settings.{!all && " Try All to include unset settings."}</p>
       ) : (
         <div class="matrix" ref={matrix} tabIndex={0} role="region" aria-label="Definition layers">
-          <table>
+          <table
+            style={{
+              "--source-count": columns.length,
+              "--insertion-count": stations.length - columns.length,
+            }}
+          >
             <colgroup>
               <col class="setting-width" />
               {stations.map((slot) =>
@@ -502,6 +519,8 @@ export function Matrix({
                       const { field, member } = row;
                       const key = JSON.stringify([field, member]);
                       const rowName = member ?? title(field);
+                      const expandable = !!item && (field === "body" || field === "description");
+                      const isExpanded = expandable && expanded.includes(field);
                       const count = new Set(
                         columns.flatMap(({ layer, recipients }) =>
                           hasDeclaration(layer, row) ? recipients.map(id) : [],
@@ -550,7 +569,9 @@ export function Matrix({
                                   key={"gap-" + index}
                                   aria-hidden="true"
                                   class={
-                                    cells[index - 1]?.outgoing && cells[index + 1]?.incoming
+                                    cells[index - 1]?.outgoing &&
+                                    (cells[index + 1]?.incoming ||
+                                      ("choices" in slot && index === stations.length - 1))
                                       ? "wire-gap"
                                       : undefined
                                   }
@@ -587,7 +608,13 @@ export function Matrix({
                               </td>
                             );
                           })}
-                          <td class={"effective" + (changed ? " delta" : "")}>
+                          <td
+                            class={
+                              "effective" +
+                              (changed ? " delta" : "") +
+                              (isExpanded ? " expanded" : "")
+                            }
+                          >
                             <button
                               class="answer"
                               aria-label={
@@ -600,6 +627,22 @@ export function Matrix({
                                 {text}
                               </span>
                             </button>
+                            {expandable && (
+                              <button
+                                class="unfold"
+                                aria-expanded={isExpanded}
+                                aria-label={`${isExpanded ? "Collapse" : "Expand"} ${rowName} inline`}
+                                onClick={() =>
+                                  expand(
+                                    isExpanded
+                                      ? expanded.filter((entry) => entry !== field)
+                                      : [...expanded, field],
+                                  )
+                                }
+                              >
+                                {isExpanded ? "Less ↑" : "More ↓"}
+                              </button>
+                            )}
                           </td>
                         </tr>
                       );
