@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.62.0](https://github.com/boadij/pi-herdsman/compare/v0.61.0...v0.62.0) (2026-12-26)
+
+
+### Features
+
+* **peer:** connect independent Leads and Managers ([#1433](https://github.com/boadij/pi-herdsman/issues/1433)) ([@boadij](https://github.com/boadij)) ([0637b61](https://github.com/boadij/pi-herdsman/commit/0637b618f318b2a8c2d30d4ce81d706befb309bc))
+
+
+### Fixes
+
+* **recovery:** finalize delivered nested Agent results after restart ([#1439](https://github.com/boadij/pi-herdsman/issues/1439)) ([@boadij](https://github.com/boadij)) ([4a970e4](https://github.com/boadij/pi-herdsman/commit/4a970e4ad846531be396f22e4a92c8091fde4a49))
+* **runtime:** await Herdr registration during Coordinator admission ([#1443](https://github.com/boadij/pi-herdsman/issues/1443)) ([@boadij](https://github.com/boadij)) ([994dc2c](https://github.com/boadij/pi-herdsman/commit/994dc2c8320ed98b7591a8952af994fa885f73a1))
+* **smoke:** preserve bounded failure diagnostics ([#1423](https://github.com/boadij/pi-herdsman/issues/1423)) ([@boadij](https://github.com/boadij)) ([dd4433a](https://github.com/boadij/pi-herdsman/commit/dd4433a9ac5a7431e6c155f45fe2aae6e296acfe))
+
+
+### Refactoring
+
+* **runtime:** consolidate result delivery and recovery decisions ([#1424](https://github.com/boadij/pi-herdsman/issues/1424)) ([@boadij](https://github.com/boadij)) ([b88369d](https://github.com/boadij/pi-herdsman/commit/b88369d66ce1a807278dce6f0a4de1610b7a049c))
+* **runtime:** isolate directory and Git repository identity ([#1419](https://github.com/boadij/pi-herdsman/issues/1419)) ([@boadij](https://github.com/boadij)) ([ebdc80d](https://github.com/boadij/pi-herdsman/commit/ebdc80df137bf211655d927db2935eb7703fa493)), refs [#1295](https://github.com/boadij/pi-herdsman/issues/1295)
+* **runtime:** isolate Pi session identity parsing ([#1417](https://github.com/boadij/pi-herdsman/issues/1417)) ([@boadij](https://github.com/boadij)) ([5ef5d5a](https://github.com/boadij/pi-herdsman/commit/5ef5d5a1c45469247851df0ab1a3a05a55a29056))
+* **runtime:** select one admitted execution path for Agent launch ([#1421](https://github.com/boadij/pi-herdsman/issues/1421)) ([@boadij](https://github.com/boadij)) ([ea37128](https://github.com/boadij/pi-herdsman/commit/ea37128ce885c58f9a85faa002526480d6164bcb))
+* **runtime:** separate definition editing and delegation cwd from layout ([#1420](https://github.com/boadij/pi-herdsman/issues/1420)) ([@boadij](https://github.com/boadij)) ([948e181](https://github.com/boadij/pi-herdsman/commit/948e181ecc63559cf2bb05f825dd4bfc6581b27b)), refs [#1295](https://github.com/boadij/pi-herdsman/issues/1295)
+
+
+### Other Changes
+
+* **deps:** bump hono from 4.13.16 to 4.13.28 ([#1431](https://github.com/boadij/pi-herdsman/issues/1431)) ([@dependabot](https://github.com/dependabot)[bot]) ([3d66a47](https://github.com/boadij/pi-herdsman/commit/3d66a47c814593539d26bb751dbedb1120f3b19b))
+* **deps:** track Pi archive tags for Renovate updates ([#1427](https://github.com/boadij/pi-herdsman/issues/1427)) ([@boadij](https://github.com/boadij)) ([cf55347](https://github.com/boadij/pi-herdsman/commit/cf553472aa2c0b1328532503cf8148aaa4c6491e))
+* **deps:** update dependency fzf to v0.77.0 ([#1444](https://github.com/boadij/pi-herdsman/issues/1444)) ([@renovate](https://github.com/renovate)[bot]) ([7882d45](https://github.com/boadij/pi-herdsman/commit/7882d45ad86264df34127dd2859029a708de5915))
+* **deps:** update dependency pi-bots to v0.17.0 ([#1435](https://github.com/boadij/pi-herdsman/issues/1435)) ([@renovate](https://github.com/renovate)[bot]) ([3188eec](https://github.com/boadij/pi-herdsman/commit/3188eec67b894b578440c0db680c212609ec1bbc))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.15 ([#1425](https://github.com/boadij/pi-herdsman/issues/1425)) ([@renovate](https://github.com/renovate)[bot]) ([2104c52](https://github.com/boadij/pi-herdsman/commit/2104c529835cff7131c3d309648a936de70163e3))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.16 ([#1432](https://github.com/boadij/pi-herdsman/issues/1432)) ([@renovate](https://github.com/renovate)[bot]) ([338f2f1](https://github.com/boadij/pi-herdsman/commit/338f2f172aa28bdb29aa332a04994b724670c7a4))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.19 ([#1437](https://github.com/boadij/pi-herdsman/issues/1437)) ([@renovate](https://github.com/renovate)[bot]) ([b860d29](https://github.com/boadij/pi-herdsman/commit/b860d296a29f82a2c1567854f25e1264e0ee3194))
+* **deps:** update npm non-major updates ([#1422](https://github.com/boadij/pi-herdsman/issues/1422)) ([@renovate](https://github.com/renovate)[bot]) ([f55362e](https://github.com/boadij/pi-herdsman/commit/f55362ea5fa1439cc2a9f6b514a1563f30dcb400))
+* **deps:** update pi runtime and sdk to v1.11.0 ([#1426](https://github.com/boadij/pi-herdsman/issues/1426)) ([@renovate](https://github.com/renovate)[bot]) ([9f924f6](https://github.com/boadij/pi-herdsman/commit/9f924f6bb995e4fcfcaf2155bc57c37978d75875))
+
 ## [0.61.0](https://github.com/boadij/pi-herdsman/compare/v0.60.2...v0.61.0) (2026-12-21)
 
 
