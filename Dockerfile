@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG NODE_IMAGE=node:26.15.1-trixie-slim
-ARG MISE_VERSION=2026.12.16
+ARG MISE_VERSION=2026.12.19
 
 # Project only the independent build inputs; package.json remains authoritative.
 FROM ${NODE_IMAGE} AS metadata
