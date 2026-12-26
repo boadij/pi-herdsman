@@ -64,6 +64,8 @@ import {
   writePeerLeadRecord as writePresence,
   writeProjectAssignment,
   claimCoordinatorStartAttempt,
+  settleCoordinatorStartupRecord,
+  type CoordinatorStartAttempt,
   readCoordinatorStartAttempt,
   writeCoordinatorStartAttempt,
 } from "./supervision.ts";
@@ -7020,6 +7022,10 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "launch configuration mismatch",
     "unexpected execution failure",
     "ready",
+    "delayed registration",
+    "registration timeout",
+    "cancelled during registration",
+    "authorization replaced during registration",
     "native same-pane ambiguity",
     "native absent launch",
     "native absent launch with competing observation",
@@ -7027,7 +7033,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
     "native absent launch with relative session observation",
     "native absent launch without foreground ownership",
   ]) {
-    await t.test(scenario, async () => {
+    await t.test(scenario, async (t) => {
       setLeadEnvironment();
       const paneId = "coordinator-pane";
       const tabId = "coordinator-tab";
@@ -7042,6 +7048,14 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
       const absent = scenario.startsWith("native absent launch");
       const restoredFromAbsence = scenario === "native absent launch";
       let snapshotCount = 0;
+      let registrationReads = 0;
+      let registrationClock = 0;
+      const delayed = scenario === "delayed registration";
+      const timeout = scenario === "registration timeout";
+      const cancelledDuringRegistration = scenario === "cancelled during registration";
+      const replace = scenario === "authorization replaced during registration";
+      const ready = scenario === "ready" || delayed;
+      let replacement: Extract<CoordinatorStartAttempt, { phase: "pending" }> | undefined;
       const ambiguous = scenario === "native same-pane ambiguity";
       const livePending = scenario.startsWith("no flag with");
       const conflictingTerminal = scenario === "no flag with conflicting terminal";
@@ -7112,6 +7126,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
                   : { configuration }),
             });
       const agent = {
+        agent: "pi",
         name: "pi",
         pane_id: paneId,
         tab_id: tabId,
@@ -7205,7 +7220,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
             };
           }
           if (
-            scenario === "ready" &&
+            ready &&
             !admissionReleased &&
             command === "herdr" &&
             args[0] === "pane" &&
@@ -7223,13 +7238,38 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           }
           if (buildMismatch && command === "herdr" && args[0] === "pane" && args[1] === "get")
             assert.equal(readCoordinatorStartAttempt(runtime, sessionId)?.phase, "pending");
+          if (command === "herdr" && isAgentList(args)) {
+            registrationReads++;
+            if (timeout && registrationReads === 1)
+              setImmediate(() => {
+                registrationClock += 2_000;
+                t.mock.timers.tick(2_000);
+              });
+            if (cancelledDuringRegistration && registrationReads === 1)
+              setImmediate(() => abort.abort());
+            if (replace && registrationReads === 2) {
+              const previous = readCoordinatorStartAttempt(runtime, sessionId);
+              assert.ok(previous?.phase === "pending");
+              assert.equal(settleCoordinatorStartupRecord(runtime, previous), true);
+              replacement = { ...previous, launchId: randomUUID() };
+              writeCoordinatorStartAttempt(runtime, replacement);
+            }
+          }
+          const unbound = { ...agent, agent_session: null };
           const result =
             command !== "herdr"
               ? undefined
               : isAgentList(args)
-                ? { agents: [agent] }
+                ? {
+                    agents:
+                      timeout ||
+                      ((delayed || replace || cancelledDuringRegistration) &&
+                        registrationReads === 1)
+                        ? []
+                        : [delayed && registrationReads === 2 ? unbound : agent],
+                  }
                 : args[0] === "agent" && args[1] === "get"
-                  ? { agent }
+                  ? { agent: delayed && registrationReads === 2 ? unbound : agent }
                   : args[0] === "pane" && args[1] === "get"
                     ? {
                         pane: {
@@ -7297,7 +7337,15 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           admission.release();
           admissionReleased = true;
         }
-        await pi.events.get("resources_discover")![0]({}, context);
+        if (timeout) {
+          t.mock.method(performance, "now", () => registrationClock);
+          t.mock.timers.enable({ apis: ["setTimeout"] });
+        }
+        try {
+          await pi.events.get("resources_discover")![0]({}, context);
+        } finally {
+          if (timeout) t.mock.restoreAll();
+        }
         const attempt = readCoordinatorStartAttempt(runtime, sessionId);
         const invalidConfiguration =
           scenario === "missing launch configuration" || scenario === "wrong launch role";
@@ -7316,7 +7364,7 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           attempt?.phase,
           failureReason
             ? "failed"
-            : scenario === "ready" || ambiguous
+            : ready || ambiguous
               ? "claimed"
               : restoredFromAbsence
                 ? undefined
@@ -7334,9 +7382,9 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           );
           assert.equal(attempt.failure.message, failureReason);
         }
-        assert.equal(realFs.existsSync(inboxPath), scenario !== "ready" && !restoredFromAbsence);
+        assert.equal(realFs.existsSync(inboxPath), !ready && !restoredFromAbsence);
         const state = readLeadCoordinationState(runtime, sessionId);
-        if (scenario === "ready") {
+        if (ready) {
           assert.equal(admissionReleased, true);
           assert.equal(state?.startupAttestation?.launchId, launchId);
           assert.equal(state?.startupAttestation?.generation, state?.instanceId);
@@ -7380,10 +7428,21 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
           assert.deepEqual(await pi.events.get("input")![0]({}, context), { action: "handled" });
         } else {
           assert.equal(state, undefined);
-          if (!failureReason) assert.deepEqual(attempt, retained);
+          if (replace) assert.ok(replacement);
+          if (!failureReason) assert.deepEqual(attempt, replacement ?? retained);
         }
         const errors = notifications.filter(({ level }) => level === "error");
-        if (scenario === "ready" || restoredFromAbsence || scenario === "cancelled") {
+        if (timeout) {
+          assert.equal(registrationReads, 1);
+          assert.match(errors[0]?.message ?? "", /registration before the startup deadline/);
+        }
+        if (cancelledDuringRegistration) assert.equal(registrationReads, 1);
+        if (
+          ready ||
+          restoredFromAbsence ||
+          scenario === "cancelled" ||
+          cancelledDuringRegistration
+        ) {
           assert.deepEqual(errors, []);
         } else {
           assert.equal(errors.length, 1);

@@ -103,25 +103,49 @@ export function uniqueCoordinatorObservation(
   }
 }
 
-export async function verifiedHerdrAgent(
+type CoordinatorAgentReaders = {
+  listAgents(): Promise<HerdrRecord[]>;
+  getAgent(paneId: string): Promise<HerdrRecord | undefined>;
+  expectedSession(id: string, path?: string): unknown;
+  isPiAgent(agent: HerdrRecord | undefined): boolean;
+  matchesExpectedSession(session: unknown, expected: unknown): boolean;
+};
+
+const registrationPending = Symbol("registration pending");
+
+async function observeCoordinatorAgent(
   descriptor: CoordinatorObservation,
-  options: {
-    listAgents(): Promise<HerdrRecord[]>;
-    getAgent(paneId: string): Promise<HerdrRecord | undefined>;
-    expectedSession(id: string, path?: string): unknown;
-    isPiAgent(agent: HerdrRecord | undefined): boolean;
-    matchesExpectedSession(session: unknown, expected: unknown): boolean;
-  },
-): Promise<HerdrRecord | undefined> {
+  options: CoordinatorAgentReaders,
+  registration = false,
+): Promise<HerdrRecord | typeof registrationPending | undefined> {
   const inventory = await options.listAgents();
+  if (
+    registration &&
+    inventory.some((agent) =>
+      [agent?.pane_id, agent?.tab_id, agent?.workspace_id].some(
+        (id) => typeof id !== "string" || !id,
+      ),
+    )
+  )
+    error("agent list", "agent list placement proof is unavailable");
+
   const expected = options.expectedSession(descriptor.piSessionId, descriptor.piSessionFile);
   const matches = inventory.filter(
     (agent) =>
       options.isPiAgent(agent) && options.matchesExpectedSession(agent.agent_session, expected),
   );
-  const agent = matches[0];
+  const occupants = registration
+    ? inventory.filter((agent) => agent.pane_id === descriptor.paneId)
+    : [];
+  if (registration && matches.length === 0 && occupants.length === 0) return registrationPending;
+  if (registration && (occupants.length !== 1 || matches.length > 1)) return undefined;
+
+  const agent = matches[0] ?? occupants[0];
+  const unboundPi = (record: HerdrRecord | undefined) =>
+    record?.agent === "pi" && record.agent_session == null;
+  const unbound = registration && matches.length === 0 && unboundPi(agent);
   if (
-    matches.length !== 1 ||
+    (!unbound && matches.length !== 1) ||
     !agent ||
     typeof agent.pane_id !== "string" ||
     typeof agent.tab_id !== "string" ||
@@ -129,28 +153,110 @@ export async function verifiedHerdrAgent(
     agent.pane_id !== descriptor.paneId ||
     agent.tab_id !== descriptor.tabId ||
     agent.workspace_id !== descriptor.workspaceId ||
-    !matchesCoordinatorObservation(agent, descriptor)
+    (registration && agent.agent != null && agent.agent !== "pi") ||
+    (!unbound && !matchesCoordinatorObservation(agent, descriptor))
   )
     return undefined;
   try {
     const alias = await options.getAgent(descriptor.paneId);
-    return options.isPiAgent(alias) &&
-      (!alias?.pane_id || alias.pane_id === descriptor.paneId) &&
-      (!alias?.tab_id || alias.tab_id === descriptor.tabId) &&
-      (!alias?.workspace_id || alias.workspace_id === descriptor.workspaceId) &&
+    if (!alias) return undefined;
+    const aliasMatches = (field: string, value: string | undefined) =>
+      (registration ? alias[field] == null || alias[field] === "" : !alias[field]) ||
+      alias[field] === value;
+    if (
+      !aliasMatches("pane_id", descriptor.paneId) ||
+      !aliasMatches("tab_id", descriptor.tabId) ||
+      !aliasMatches("workspace_id", descriptor.workspaceId) ||
+      (registration && alias.agent != null && alias.agent !== "pi")
+    )
+      return undefined;
+    if (registration && unboundPi(alias)) return registrationPending;
+    const exactAlias =
+      options.isPiAgent(alias) &&
       matchesCoordinatorObservation(
         {
           pane_id: descriptor.paneId,
           tab_id: descriptor.tabId,
           workspace_id: descriptor.workspaceId,
-          agent_session: alias?.agent_session,
+          agent_session: alias.agent_session,
         },
         descriptor,
-      )
-      ? agent
-      : undefined;
-  } catch {
+      );
+    if (!exactAlias) return undefined;
+    // Binding may complete between reads. Recheck uniqueness in a fresh list.
+    return unbound ? registrationPending : agent;
+  } catch (error) {
+    if (registration) throw error;
     return undefined;
+  }
+}
+
+export async function verifiedHerdrAgent(
+  descriptor: CoordinatorObservation,
+  options: CoordinatorAgentReaders,
+): Promise<HerdrRecord | undefined> {
+  const result = await observeCoordinatorAgent(descriptor, options);
+  return result === registrationPending ? undefined : result;
+}
+
+/** Only explicit TUI Coordinator admission can wait for incomplete registration. */
+export async function awaitCoordinatorRegistration(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  descriptor: CoordinatorObservation,
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+): Promise<"verified" | "conflict" | "unavailable" | "timeout"> {
+  const deadline = performance.now() + 2_000;
+  const expired = Symbol("registration deadline");
+  const remaining = () => {
+    signal.throwIfAborted();
+    if (!isCurrent()) throw new Error("Coordinator startup was superseded");
+    const time = Math.floor(deadline - performance.now());
+    if (time <= 0) throw expired;
+    return Math.min(time, HERDR_CALL_TIMEOUT);
+  };
+  const observe = async <T>(read: (timeout: number) => Promise<T>): Promise<T> => {
+    const timeout = remaining();
+    try {
+      return await read(timeout);
+    } finally {
+      remaining();
+    }
+  };
+
+  try {
+    for (;;) {
+      const result = await observeCoordinatorAgent(
+        descriptor,
+        {
+          listAgents: () =>
+            observe(async (timeout) => (await listAllHerdrAgents(pi, ctx, signal, timeout)).agents),
+          getAgent: (paneId) =>
+            observe(async (timeout) => {
+              const { agent } = settingRecord(
+                await runHerdr(pi, ctx, ["agent", "get", paneId], { signal, timeout }),
+              );
+              const record = settingRecord(agent);
+              if (record.agent == null && record.agent_session == null)
+                error("agent get", "agent lookup proof is unavailable");
+              return record;
+            }),
+          expectedSession: (id, path) => ({ id, path }),
+          isPiAgent: (agent) => sessionIdentity(agent?.agent_session) !== undefined,
+          matchesExpectedSession: (session, expected) =>
+            matchesExpectedSession(session, expected as ExpectedSession),
+        },
+        true,
+      );
+      remaining();
+      if (result !== registrationPending) return result ? "verified" : "conflict";
+      await sleep(Math.min(POLL_INTERVAL, remaining()), undefined, { signal });
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!isCurrent()) throw error;
+    return error === expired ? "timeout" : "unavailable";
   }
 }
 export type HerdrContext = {
@@ -941,8 +1047,9 @@ export async function listAllHerdrAgents(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   signal?: AbortSignal,
+  timeout?: number,
 ): Promise<{ agents: any[] }> {
-  const result = await runHerdr(pi, ctx, ["agent", "list"], { signal });
+  const result = await runHerdr(pi, ctx, ["agent", "list"], { signal, timeout });
   if (!Array.isArray(result?.agents))
     error("agent list", "agent list ownership proof is unavailable");
   return { agents: result.agents };

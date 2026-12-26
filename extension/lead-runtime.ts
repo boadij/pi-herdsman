@@ -129,6 +129,7 @@ import {
   readAssignmentSessionCheckout,
   resolveAssignmentCheckout,
   verifiedHerdrAgent,
+  awaitCoordinatorRegistration,
   matchesCoordinatorObservation,
   matchesExpectedSession,
   worktreeGroupScopeFromTopology,
@@ -1280,7 +1281,7 @@ type ClaimedCoordinatorStartup = Extract<CoordinatorStartAttempt, { phase: "clai
 type ExplicitCoordinatorStartup = {
   localBuild: RuntimeBuild;
   isCurrent(): boolean;
-  verify(): Promise<{
+  verify(signal: AbortSignal): Promise<{
     attempt: PendingCoordinatorStartup;
     envelope: ReturnType<typeof decodeCoordinatorLaunchEnvelope>;
   }>;
@@ -1419,7 +1420,7 @@ export function createLeadSessionStartRuntime(host: {
       if ((explicit || nativeReady) && lifecycleError) throw lifecycleError;
       if (lifecycleError) host.appendRoleError(ctx, lifecycleError);
       if (explicit) {
-        const { attempt, envelope } = await explicit.verify();
+        const { attempt, envelope } = await explicit.verify(sessionSignal);
         if (sessionSignal.aborted || !explicit.isCurrent()) return;
         explicit.attempt = attempt;
         explicit.launch = validateCoordinatorLaunch(envelope, attempt.role);
@@ -5482,6 +5483,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const verifyCoordinatorPlacement = async (
     ctx: ExtensionContext,
     attempt: CoordinatorStartAttempt,
+    startup?: { isCurrent(): boolean; signal: AbortSignal },
   ): Promise<import("./herdr-core.ts").CoreSessionProof | void> => {
     if (attempt.core) {
       if (
@@ -5494,35 +5496,68 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     }
     if (ordinaryTerminal?.coordinatorRole || ordinaryTerminal?.assignedLead)
       throw new Error("Core Coordinator cannot claim Herdr TUI placement");
-    const file = ctx.sessionManager.getSessionFile();
-    const header = file ? readPiSessionHeaderIdentity(file) : undefined;
-    if (
-      !process.env.HERDR_SOCKET_PATH ||
-      !file ||
-      !isAbsolute(file) ||
-      header?.id !== attempt.sessionId ||
-      !header.cwd ||
-      !sameDirectory(header.cwd, attempt.checkoutPath) ||
-      !sameObservedSessionPath(file, attempt.sessionFile) ||
-      ctx.sessionManager.getSessionId() !== attempt.sessionId ||
-      !sameDirectory(ctx.cwd, attempt.checkoutPath) ||
-      roleHost.paneId() !== attempt.paneId ||
-      roleHost.identity.tabId !== attempt.tabId ||
-      roleHost.workspaceId() !== attempt.workspaceId ||
-      !(await remoteChiefAgent(ctx, {
-        piSessionId: attempt.sessionId,
-        piSessionFile: attempt.sessionFile,
-        paneId: attempt.paneId,
-        tabId: attempt.tabId,
-        workspaceId: attempt.workspaceId,
-      }))
-    )
+    const socket = process.env.HERDR_SOCKET_PATH;
+    const requireLocalProof = () => {
+      const file = ctx.sessionManager.getSessionFile();
+      const header = file ? readPiSessionHeaderIdentity(file) : undefined;
+      if (
+        !socket ||
+        process.env.HERDR_SOCKET_PATH !== socket ||
+        !file ||
+        !isAbsolute(file) ||
+        header?.id !== attempt.sessionId ||
+        !header.cwd ||
+        !sameDirectory(header.cwd, attempt.checkoutPath) ||
+        !sameObservedSessionPath(file, attempt.sessionFile) ||
+        ctx.sessionManager.getSessionId() !== attempt.sessionId ||
+        !sameDirectory(ctx.cwd, attempt.checkoutPath) ||
+        roleHost.paneId() !== attempt.paneId ||
+        roleHost.identity.tabId !== attempt.tabId ||
+        roleHost.workspaceId() !== attempt.workspaceId
+      )
+        throw new Error(
+          "Coordinator launch does not match the exact Pi session and Herdr placement",
+        );
+    };
+    requireLocalProof();
+    const descriptor = {
+      piSessionId: attempt.sessionId,
+      piSessionFile: attempt.sessionFile,
+      paneId: attempt.paneId,
+      tabId: attempt.tabId,
+      workspaceId: attempt.workspaceId,
+    };
+    if (startup) {
+      const result = await awaitCoordinatorRegistration(
+        pi,
+        ctx,
+        descriptor,
+        startup.signal,
+        startup.isCurrent,
+      );
+      if (result !== "verified")
+        throw new CoordinatorStartupError(
+          result === "timeout"
+            ? "Herdr did not confirm this Pi session’s registration before the startup deadline. No Coordinator role was activated."
+            : result === "conflict"
+              ? "Herdr reported conflicting Coordinator placement. No Coordinator role was activated."
+              : "Herdr registration proof is unavailable. No Coordinator role was activated.",
+        );
+      startup.signal.throwIfAborted();
+      if (!startup.isCurrent()) throw new Error("Coordinator startup was superseded");
+      requireLocalProof();
+    } else if (!(await remoteChiefAgent(ctx, descriptor))) {
       throw new Error("Coordinator launch does not match the exact Pi session and Herdr placement");
+    }
     const pane = (
       await roleHost.runHerdr(pi, ctx, ["pane", "get", attempt.paneId], {
-        signal: ctx.signal,
+        signal: startup?.signal ?? ctx.signal,
       })
     )?.pane;
+    if (startup) {
+      startup.signal.throwIfAborted();
+      if (!startup.isCurrent()) throw new Error("Coordinator startup was superseded");
+    }
     if (
       pane?.pane_id !== attempt.paneId ||
       pane.workspace_id !== attempt.workspaceId ||
@@ -5702,14 +5737,23 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
           localBuild: roleHost.build,
           isCurrent,
           stage: "identity",
-          verify: async () => {
+          verify: async (signal) => {
             const envelope = decodeCoordinatorLaunchEnvelope(rawLaunch);
             const attempt = readCoordinatorStartAttempt(roleHost.supervisionRuntime(), sessionId);
             if (attempt?.phase !== "pending" || attempt.launchId !== envelope.launchId)
               throw new CoordinatorStartupError(
                 "Coordinator startup authorization does not match this launch",
               );
-            nativeExecution = await verifyCoordinatorPlacement(ctx, attempt);
+            nativeExecution = await verifyCoordinatorPlacement(
+              ctx,
+              attempt,
+              attempt.core
+                ? undefined
+                : {
+                    isCurrent,
+                    signal: ctx.signal ? AbortSignal.any([signal, ctx.signal]) : signal,
+                  },
+            );
             return { attempt, envelope };
           },
           claim: (attempt) =>
