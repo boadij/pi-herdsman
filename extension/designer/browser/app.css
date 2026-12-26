@@ -469,6 +469,10 @@ main > * {
 .prose .answer-text {
   text-align: left;
 }
+/* In WebKit, inline buttons can size to the unclipped excerpt. */
+:is(.setting, .effective) > button {
+  display: block;
+}
 /* Extend the single button's hit area and ring without affecting row sizing. */
 :is(.setting, .effective) > button::after {
   content: "";
