@@ -227,7 +227,9 @@ export function useEditor(
   const focusedControl = useRef<number | undefined>(undefined);
   const controlSelector = "input, textarea, select, button";
   const visible = picker !== undefined;
-  const dirty = !!change && !preview?.unchanged;
+  // The input buffer can differ from the snapshot without changing prepared Markdown.
+  const unchanged = preview?.unchanged && preview.revision === revision.current;
+  const dirty = !!change && !unchanged;
 
   useLayoutEffect(() => {
     if (visible) dialog.current?.showModal();
@@ -409,10 +411,7 @@ export function useEditor(
           if (reply.draftId !== draftId || reply.revision !== current)
             throw new Error("Preview not confirmed. Check active source.");
           accepted.current = current;
-          if (active && current === revision.current) {
-            setPreview(reply);
-            if (reply.unchanged) setChange(undefined);
-          }
+          if (active && current === revision.current) setPreview(reply);
         } catch (e) {
           if (active && current === revision.current) report(String(e));
         }
@@ -558,7 +557,7 @@ export function useEditor(
                   {fields.map((key) => (
                     <option value={key}>
                       {title(key)}
-                      {patches.some((p) => p.field === key) ? " · edited" : ""}
+                      {dirty && patches.some((p) => p.field === key) ? " · edited" : ""}
                     </option>
                   ))}
                 </select>
@@ -569,10 +568,17 @@ export function useEditor(
             </>
           )}
         </div>
-        {!change && content !== null && (
+        {!dirty && content !== null && (
           <div class="actions">
             {!diagnostic && !rawMode && (
-              <button onClick={() => showRaw(true)}>Edit Markdown</button>
+              <button
+                onClick={() => {
+                  setChange(undefined);
+                  showRaw(true);
+                }}
+              >
+                Edit Markdown
+              </button>
             )}
             <button onClick={() => edit({ remove: true })}>{removal}</button>
           </div>
