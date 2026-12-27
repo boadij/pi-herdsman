@@ -304,7 +304,8 @@ test("Manager departure invalidates an inbox drain paused in final authorization
 
 test("active Manager boundary drains deliver an ordinary message from a different-build Chief exactly once", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "lead-inbox-chief-message-"));
-  const storage = supervisionRuntime(join(directory, "sock"));
+  const socket = join(directory, "sock");
+  const storage = supervisionRuntime(socket);
   const peerStorage = supervisionRuntime(join(directory, "peer.sock"));
   const entries: SessionEntry[] = [];
   const ctx = fakeContext(entries);
@@ -369,12 +370,16 @@ test("active Manager boundary drains deliver an ordinary message from a differen
     drainProjectMessages: async () => 0,
     importResultBindings: () => {},
   } as any);
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
   t.after(() => {
     runtime.beginShutdown();
     runtime.shutdown();
+    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocket;
     chief.release();
     rmSync(directory, { recursive: true, force: true });
   });
+  process.env.HERDR_SOCKET_PATH = socket;
   runtime.beginSession();
   runtime.start(ctx);
   await flush();
