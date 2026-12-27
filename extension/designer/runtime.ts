@@ -46,18 +46,25 @@ export function createDesignerRuntime(
     return closing;
   }
 
-  async function open(access: () => Access, route: Route = { kind: "loopback" }) {
-    const initial = access();
-    const lan = route.kind === "lan" ? route : undefined;
-    const selected = lan?.selected;
-    if (
+  function changesRoute(route: Route) {
+    const selected = route.kind === "lan" ? route.selected : undefined;
+    return (
       current &&
       (current.kind !== route.kind ||
         current.selected?.address !== selected?.address ||
         current.selected?.name !== selected?.name ||
         current.selected?.mac !== selected?.mac)
-    )
-      void close();
+    );
+  }
+
+  function draftAtRisk(route: Route) {
+    return changesRoute(route) ? current?.edits.activeDraftVersion() : undefined;
+  }
+
+  async function open(access: () => Access, route: Route = { kind: "loopback" }) {
+    const initial = access();
+    const selected = route.kind === "lan" ? route.selected : undefined;
+    if (changesRoute(route)) void close();
     const { cwd, trusted, editing } = initial;
     const directory = realpathSync(cwd);
     const original = statSync(directory, { bigint: true });
@@ -131,8 +138,10 @@ export function createDesignerRuntime(
     return launch(server);
   }
 
-  return { open, close };
+  return { open, close, draftAtRisk };
 }
+
+const routeChoices = ["This computer", "Local network (LAN)", "Tailscale"];
 
 export function createSessionDesigner(
   editing: (ctx: ExtensionContext) => DesignerContext["editing"],
@@ -150,16 +159,43 @@ export function createSessionDesigner(
     return runtime.close();
   }
 
-  async function show(ctx: ExtensionContext, kind: Route["kind"] = "loopback") {
+  async function show(ctx: ExtensionContext, requested?: Route["kind"]) {
     if (!ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc"))
       throw new Error(
         "Designer needs Pi TUI or RPC notifications. Run pi-herdsman-designer in a terminal instead.",
       );
     const owner = session;
     const mode = ctx.mode;
-    let route: Route = { kind: "loopback" };
-    if (kind !== "loopback" && mode !== "tui")
+    if (requested && requested !== "loopback" && mode !== "tui")
       throw new Error("Select remote access in the local Pi TUI or use the terminal CLI.");
+    function assertSession() {
+      if (
+        !owner ||
+        owner !== session ||
+        !ctx.hasUI ||
+        ctx.mode !== mode ||
+        owner.manager !== ctx.sessionManager ||
+        owner.id !== ctx.sessionManager.getSessionId() ||
+        owner.cwd !== ctx.cwd
+      )
+        throw new Error("Designer requires the active Pi session");
+    }
+    assertSession();
+
+    let kind = requested ?? "loopback";
+    if (requested === undefined && mode === "tui") {
+      const choice = await ctx.ui.select("How would you like to access Designer?", [
+        ...routeChoices,
+      ]);
+      if (choice === undefined) return;
+      if (choice === routeChoices[0]) kind = "loopback";
+      else if (choice === routeChoices[1]) kind = "lan";
+      else if (choice === routeChoices[2]) kind = "tailscale";
+      else throw new Error("Unknown Designer access route");
+      assertSession();
+    }
+
+    let route: Route = { kind: "loopback" };
     if (kind === "tailscale") {
       if (
         (await ctx.ui.confirm(
@@ -179,17 +215,22 @@ export function createSessionDesigner(
       if (!selected) throw new Error("Unknown Designer interface");
       route = { kind, selected };
     }
-    const { url } = await runtime.open(() => {
+    assertSession();
+    const draft = runtime.draftAtRisk(route);
+    if (draft) {
       if (
-        !owner ||
-        owner !== session ||
-        !ctx.hasUI ||
-        ctx.mode !== mode ||
-        owner.manager !== ctx.sessionManager ||
-        owner.id !== ctx.sessionManager.getSessionId() ||
-        owner.cwd !== ctx.cwd
+        (await ctx.ui.confirm(
+          "Switch Designer access and discard the active draft?",
+          "Changing access closes the old link and discards unsaved work. Cancel to save or discard it in the browser first.",
+        )) !== true
       )
-        throw new Error("Designer requires the active Pi session");
+        return;
+      const latest = runtime.draftAtRisk(route);
+      if (latest && (latest.draftId !== draft.draftId || latest.revision !== draft.revision))
+        throw new Error("The active Designer draft changed; try again.");
+    }
+    const { url } = await runtime.open(() => {
+      assertSession();
       return { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() === true, editing: editing(ctx) };
     }, route);
     ctx.ui.notify(designerLink(url, kind), "info");

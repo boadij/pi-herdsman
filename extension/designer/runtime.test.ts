@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DesignerContext, DesignerInventory } from "./inventory.ts";
 import { createDesignerRuntime, createSessionDesigner } from "./runtime.ts";
+import { serveNotice } from "./serve.ts";
 
 function inventory(url: URL, extra = {}) {
   return fetch(url.origin + "/api", {
@@ -18,6 +19,178 @@ function inventory(url: URL, extra = {}) {
     body: JSON.stringify({ type: "inventory", ...extra }),
   });
 }
+
+test("Pi TUI offers the ordered routes and only opens after the selected route prompts succeed", async () => {
+  const lan = {
+    address: "192.168.1.2",
+    name: "fixture",
+    internal: false,
+    mac: "02:00:00:00:00:01",
+  };
+  const prompts: string[][] = [];
+  const opened: string[] = [];
+  let lists = 0;
+  let notices = 0;
+  let choices: (string | undefined)[] = [];
+  let allowServe = false;
+  const designer = createSessionDesigner(
+    () => "tui",
+    {
+      open: async (_access, route) => {
+        opened.push(route?.kind === "lan" ? route.selected.address : route!.kind);
+        return { url: "http://127.0.0.1:1234" };
+      },
+      close: async () => {},
+      draftAtRisk: () => undefined,
+    },
+    () => {
+      lists++;
+      return [lan];
+    },
+  );
+  const ctx = {
+    hasUI: true,
+    mode: "tui",
+    cwd: tmpdir(),
+    sessionManager: { getSessionId: () => "test" },
+    ui: {
+      select: async (_: string, options: string[]) => {
+        prompts.push(options);
+        return choices.shift();
+      },
+      confirm: async (_: string, notice: string) => {
+        prompts.push([notice]);
+        return allowServe;
+      },
+      notify: () => notices++,
+    },
+  } as unknown as ExtensionContext;
+  await designer.reset(ctx);
+  const routes = ["This computer", "Local network (LAN)", "Tailscale"];
+  const interfaces = ["192.168.1.2 (fixture)"];
+  await designer.show(ctx);
+  choices = [""];
+  await assert.rejects(designer.show(ctx), /Unknown Designer access route/);
+  assert.deepEqual(prompts.splice(0), [routes, routes]);
+  assert.equal(lists, 0);
+  assert.equal(notices, 0);
+  assert.deepEqual(opened, []);
+
+  choices = ["Local network (LAN)"];
+  await designer.show(ctx);
+  await designer.show(ctx, "lan");
+  choices = ["Tailscale"];
+  await designer.show(ctx);
+  await designer.show(ctx, "tailscale");
+  assert.deepEqual(prompts.splice(0), [
+    routes,
+    interfaces,
+    interfaces,
+    routes,
+    [serveNotice],
+    [serveNotice],
+  ]);
+  assert.equal(notices, 0);
+  assert.deepEqual(opened, []);
+
+  choices = ["This computer", "Local network (LAN)", interfaces[0], "Tailscale"];
+  allowServe = true;
+  await designer.show(ctx);
+  await designer.show(ctx);
+  await designer.show(ctx);
+  assert.deepEqual(prompts, [routes, routes, interfaces, routes, [serveNotice]]);
+  assert.deepEqual(opened, ["loopback", lan.address, "tailscale"]);
+  assert.equal(notices, 3);
+});
+
+test("cancelled or stale route changes preserve the browser link and active draft", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "designer-route-draft-"));
+  writeFileSync(join(cwd, "app.js"), "");
+  writeFileSync(join(cwd, "app.css"), "");
+  let starts = 0;
+  const runtime = createDesignerRuntime(cwd, () => {
+    starts++;
+    throw new Error("Synthetic transport failure");
+  });
+  const designer = createSessionDesigner(
+    () => "tui",
+    runtime,
+    () => [{ address: "192.168.1.2", name: "fixture", internal: false, mac: "02:00:00:00:00:01" }],
+  );
+  t.after(async () => {
+    await designer.reset();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  let url: URL;
+  let choice: string | undefined = "This computer";
+  let allowDiscard = false;
+  let duringConfirmation: (() => Promise<void>) | undefined;
+  let discardPrompts = 0;
+  const ctx = {
+    hasUI: true,
+    mode: "tui",
+    cwd,
+    sessionManager: { getSessionId: () => "test" },
+    isProjectTrusted: () => true,
+    ui: {
+      select: async () => choice,
+      confirm: async (title: string, notice: string) => {
+        assert.match(title, /discard the active draft/);
+        assert.match(notice, /discards unsaved work/);
+        discardPrompts++;
+        await duringConfirmation?.();
+        return allowDiscard;
+      },
+      notify: (message: string) => {
+        url = new URL(message.split("\n").at(-1)!);
+      },
+    },
+  } as unknown as ExtensionContext;
+  await designer.reset(ctx);
+  await designer.show(ctx);
+  const { draftId } = await (
+    await inventory(url!, { type: "begin", selection: { scope: "project", audience: "agents" } })
+  ).json();
+  assert.ok(draftId);
+
+  choice = undefined;
+  await designer.show(ctx);
+  choice = "192.168.1.2 (fixture)";
+  await designer.show(ctx, "lan");
+  assert.equal(discardPrompts, 1);
+  assert.equal(starts, 0);
+  assert.equal((await (await inventory(url!, { type: "draft" })).json()).draftId, draftId);
+
+  allowDiscard = true;
+  duringConfirmation = async () => {
+    const response = await inventory(url!, {
+      type: "preview",
+      draftId,
+      baseRevision: 0,
+      revision: 1,
+      change: {},
+    });
+    assert.equal(response.status, 200);
+    const preview = await response.json();
+    assert.equal(preview.revision, 1);
+    assert.equal(preview.canSave, false);
+  };
+  await assert.rejects(designer.show(ctx, "lan"), /active Designer draft changed/);
+  assert.equal(discardPrompts, 2);
+  assert.equal(starts, 0);
+  const retained = await (await inventory(url!, { type: "draft" })).json();
+  assert.equal(retained.draftId, draftId);
+  assert.equal(retained.revision, 1);
+
+  duringConfirmation = undefined;
+  await assert.rejects(designer.show(ctx, "lan"), /Synthetic transport failure/);
+  assert.equal(discardPrompts, 3);
+  assert.equal(starts, 1);
+  await assert.rejects(inventory(url!, { type: "draft" }));
+  choice = "This computer";
+  await designer.show(ctx);
+  assert.equal(await (await inventory(url!, { type: "draft" })).json(), null);
+});
 
 test("Designer links belong to one live Pi session, directory, trust decision and editing authority", async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "designer-session-"));

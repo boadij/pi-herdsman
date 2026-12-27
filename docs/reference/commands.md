@@ -337,20 +337,25 @@ the active session's setting.
 Use Herdsman Designer to trace a setting across definition sources. **Effective**
 shows the resulting configuration, not the capabilities of a running session.
 
-- In Pi, run `/herdsman-designer`. Designer uses the session’s working directory,
-  project trust and definition access restrictions.
+- In the Pi TUI, run `/herdsman-designer` and choose **This computer** (first),
+  **Local network (LAN)** or **Tailscale**. The `--lan` and `--tailscale` shortcuts
+  skip this menu, not the route-specific prompts. Pi RPC supports only the
+  no-flag loopback link through notifications. Designer uses the session’s
+  working directory, project trust and definition access restrictions.
 - In an interactive terminal, run `pi-herdsman-designer [--cwd DIR]`. The CLI
   uses the current directory unless you specify another one. It checks Pi’s
   stored trust decision, so trust granted only for a session does not carry
   over. Press Ctrl+C to stop the CLI.
 
-By default, open the loopback link on the same machine. **Keep the link private:**
-it grants access to definitions and all permitted edits for 30 minutes. Reopening
-Designer in Pi replaces the previous credential. Switching routes closes the
-old listener and discards its draft before trying the new route.
+Choose **This computer** to open a loopback link on the same machine.
+**Keep the link private:** it grants access to definitions and all permitted edits
+for 30 minutes. Reopening Designer in Pi replaces the previous credential.
+Switching routes asks before discarding an active draft. Cancel to save or discard
+it in the browser first. If you proceed, Designer closes the old listener before
+trying the new route; drafts do not carry over.
 
-For **Tailscale HTTPS**, run `/herdsman-designer --tailscale` and confirm in
-the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
+For **Tailscale HTTPS**, select **Tailscale** or run `/herdsman-designer --tailscale`
+and confirm in the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
 an interactive terminal. **Serve requests a public certificate for the
 host’s DNS name. That name can appear in public certificate-transparency
 logs.** The private link still grants all permitted edits.
@@ -361,8 +366,10 @@ logs.** The private link still grants all permitted edits.
   uses 8443, 10000, 9443 or 10443 when earlier ports are already configured;
   existing services on other ports are preserved, and Designer never resets
   them. If every candidate port is occupied, Serve is withheld. Windows is
-  unsupported. Containers need the same prerequisites; Designer does not
-  detect container setups or change settings. If you run standalone Pi, put
+  unsupported. The [Tailscale container overlay](../guides/container-deployment.md#designer-browser-access)
+  does not provide the Designer Tailscale route; loopback and LAN behavior is
+  unchanged. Designer does not detect container setups or change settings.
+  If you run standalone Pi, put
   a trusted Node.js 22.19 or newer on the Pi process’s own PATH. Installing
   Node elsewhere is not enough. If Designer cannot verify a suitable runtime
   there, it reports that Tailscale Serve did not start or lost verification
@@ -392,7 +399,7 @@ logs.** The private link still grants all permitted edits.
 
 For **private LAN HTTPS**, use a trusted network and client:
 
-1. Run `/herdsman-designer --lan` in the local Pi TUI and choose the exact
+1. Select **Local network (LAN)** or run `/herdsman-designer --lan` in the local Pi TUI and choose the exact
    address and interface, or run `pi-herdsman-designer [--cwd DIR] --lan IPv4`
    in an interactive terminal. Only uniquely assigned private IPv4 addresses
    (10/8, 172.16/12 or 192.168/16) with a usable interface name and MAC are

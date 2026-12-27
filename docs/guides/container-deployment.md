@@ -221,6 +221,19 @@ herdr machine add ssh://herdsman@pi-herdsman --label my-herd
 
 Tailscale provides networking only. SSH remains normal OpenSSH.
 
+### Designer browser access
+
+The container overlay does not provide Designer’s Tailscale route. The pinned
+Tailscale v1.106.6 LocalAPI grants operator write access by peer UID, with no
+Serve-only capability. Granting it to Designer would give arbitrary commands
+running as the same `herdsman` UID full node-operator authority. Mounting the
+socket read-only would not restrict API calls.
+
+Existing loopback and LAN behavior is unchanged. Designer does not detect
+container setups or change Tailscale settings. See the
+[Designer command reference](../reference/commands.md#herdsman-designer) for
+Serve prerequisites and cleanup limits on supported hosts.
+
 ## Use a host bind mount
 
 The default Docker-managed volume needs no manual permission setup. Configure
