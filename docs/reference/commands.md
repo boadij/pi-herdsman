@@ -19,6 +19,7 @@ session with UI.
 | [`/herdsman-version`](#herdsman-version)                                | Inspect loaded build                   |
 | [`/herdsman-stats`](#herdsman-stats)                                    | Inspect token usage and cost           |
 | [`/herdsman-definitions`](#herdsman-definitions)                        | Inspect and edit definitions           |
+| [`/herdsman-designer`](#herdsman-designer)                              | Inspect and edit in a browser          |
 | [`/herdsman-placement`](#herdsman-placement) `[tab\|subtree\|split]`    | Choose Agent layout                    |
 | [`/herdsman-stop`](#herdsman-stop)                                      | Emergency hierarchy stop               |
 | [`/lead`, `/lead-flexible`, `/lead-orchestrate`](#lead-mode)            | Switch or refresh Lead profile         |
@@ -329,6 +330,131 @@ definition.
 `Remove local override` removes only that source's field, allowing the next
 lower-precedence value to become effective. It does not necessarily inherit
 the active session's setting.
+
+## `/herdsman-designer`
+
+Use Herdsman Designer to trace a setting across definition sources. **Effective**
+shows the resulting configuration, not the capabilities of a running session.
+
+- In Pi, run `/herdsman-designer`. Designer uses the session’s working directory,
+  project trust and definition access restrictions.
+- In an interactive terminal, run `pi-herdsman-designer [--cwd DIR]`. The CLI
+  uses the current directory unless you specify another one. It checks Pi’s
+  stored trust decision, so trust granted only for a session does not carry
+  over. Press Ctrl+C to stop the CLI.
+
+By default, open the loopback link on the same machine. **Keep the link private:**
+it grants access to definitions and all permitted edits for 30 minutes. Reopening
+Designer in Pi replaces the previous credential. Switching routes closes the
+old listener and discards its draft before trying the new route.
+
+For **Tailscale HTTPS**, run `/herdsman-designer --tailscale` and confirm in
+the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
+an interactive terminal. **Serve requests a public certificate for the
+host’s DNS name. That name can appear in public certificate-transparency
+logs.** The private link still grants all permitted edits.
+
+- Host: use a trusted Tailscale CLI on PATH with its daemon running, an online
+  node, HTTPS already enabled by the tailnet admin, operator permission and
+  a free Serve HTTPS port. Designer prefers port 443, then automatically
+  uses 8443, 10000, 9443 or 10443 when earlier ports are already configured;
+  existing services on other ports are preserved, and Designer never resets
+  them. If every candidate port is occupied, Serve is withheld. Windows is
+  unsupported. Containers need the same prerequisites; Designer does not
+  detect container setups or change settings. If you run standalone Pi, put
+  a trusted Node.js 22.19 or newer on the Pi process’s own PATH. Installing
+  Node elsewhere is not enough. If Designer cannot verify a suitable runtime
+  there, it reports that Tailscale Serve did not start or lost verification
+  and withholds the Serve link.
+- Client: use a browser on an authorized tailnet device with MagicDNS resolution.
+  Stop on any certificate warning. Live Serve behavior and client compatibility
+  have not been verified.
+- Tailnet policy may permit only tcp:443 to this node. In that case another
+  device may be unable to reach Designer on a nondefault port even though
+  Serve is running on the host; prefer 443 where policy allows it.
+- Designer starts a temporary foreground Serve proxy to a loopback-only backend
+  on the selected port. It checks the private mount before issuing or renewing access, then polls
+  every five seconds after each check. Conflicts, Funnel or mount loss revoke
+  access when detected, not necessarily immediately. A dispatched save may
+  finish after revocation. Reopen explicitly in Pi to renew before expiry.
+- The owner bounds normal expiry and parent-death cleanup while the owner
+  itself survives: its deadline or parent-pipe EOF triggers teardown of its
+  own child. If the owner itself is forcibly killed, **forwarding lifetime
+  is not proven bounded**. The CLI child may survive until daemon purge or
+  restart. There is no cross-launch cleanup guarantee.
+- Only detection, revocation and the cleanup attempt are bounded while the
+  parent remains available. Designer revokes data access first, checks for
+  disappearance and reports uncertain cleanup for manual recovery. Inspect
+  `tailscale serve status` and stop the stale foreground process. The inert
+  backend port is released after bounded checks and another process may reuse
+  it while still forwarded. Designer never resets other Serve settings.
+
+For **private LAN HTTPS**, use a trusted network and client:
+
+1. Run `/herdsman-designer --lan` in the local Pi TUI and choose the exact
+   address and interface, or run `pi-herdsman-designer [--cwd DIR] --lan IPv4`
+   in an interactive terminal. Only uniquely assigned private IPv4 addresses
+   (10/8, 172.16/12 or 192.168/16) with a usable interface name and MAC are
+   offered. USB Ethernet can qualify. This checks local assignment, not who
+   can reach that address. Do not forward or proxy the port.
+2. Designer then shows one private HTTPS link directly. The self-signed
+   certificate is **not automatically trusted** by browsers. **Stop on any
+   certificate warning and never bypass it.** Designer cannot detect browser
+   trust or prevent a bypass. If the browser warns, stop and use loopback
+   or Tailscale Serve instead of LAN.
+3. Use the link only in the intended client on that trusted network. Each
+   launch issues a new expiring credential, so reopening needs a new link.
+   Browser certificate-warning behavior and other client and platform
+   combinations remain unverified.
+
+LAN requires POSIX ownership and permissions, an existing local Pi agent
+directory and a trusted OpenSSL with `req -addext` support for first use.
+Designer keeps a 90-day self-signed certificate for one IP and its private
+key in `pi-herdsman/designer/` under that directory (0700; files 0600).
+Never share or sync this directory. Redirected or unsafe storage, expired
+or mismatched material and changed IPs are refused, not silently replaced.
+Designer rechecks interface identity and certificate validity on requests
+and every five seconds; loss closes the listener. It does not configure
+firewalls, install trust or fall back to plaintext LAN.
+
+To intentionally rotate an invalid, expired or IP-mismatched identity,
+stop **every Designer instance** using the shared user-level
+`pi-herdsman/designer/` directory, including both Pi and CLI instances.
+Stopping just one may leave another using the same identity.
+Verify the host, address and storage path out of band. Remove
+only that host’s `key.pem` and `cert.pem` from the directory above, then
+remove the empty `designer/` directory. Relaunch and inspect the new certificate before use.
+Designer never deletes or rotates an existing identity automatically.
+
+Each launch covers one directory. Without confirmed project trust, only bundled
+and global sources are available. Bundled files are read-only. In Core, Leads
+can edit only named Agents and `agents/_shared.md`; other Core sessions cannot
+edit definitions.
+
+Choose a named definition or shared audience, then a scope. Where permitted,
+you can create Agents and custom Lead or Manager profiles, override a named
+definition, or add, change or remove shared defaults. Chief accepts only a
+global override. To disable a bundled Agent, set `enabled: false` in an override.
+
+- Opening or inspecting a source does not create unsaved work. Designer asks
+  whether to save, discard, or stay only when you switch sources with unsaved edits.
+- Draft one Markdown file at a time. If invalid definitions prevent the full
+  inventory from loading, you can still repair an identifiable, authorized
+  source as raw Markdown. Discarding a draft leaves the file untouched.
+- Preview resolves the draft without writing it. Check the target file, affected
+  definitions and any later overrides. Removing an override exposes the remaining
+  layers; deleting the last named source removes the definition. Designer blocks
+  deletions that would break known references. Global changes may affect other projects,
+  and repository-private changes apply across linked worktrees.
+- Save rechecks access, trust, the original file and the previewed impact.
+  If the target or impact has changed, review the current sources and preview
+  again. Each save changes only one file.
+- Suggestions include skills from the active Pi profile, home `.agents`,
+  and the trusted project. Extension suggestions do not load or run extensions.
+  Model suggestions list configured values first; the Pi catalog does not
+  imply account access. Thinking-level support is shown as unknown when the
+  effective model cannot be identified in the catalog or differs across
+  recipients. Manual entry remains available.
 
 ## `/herdsman-placement`
 
