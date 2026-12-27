@@ -1048,6 +1048,20 @@ try {
     save();
     return diagnostics;
   };
+  // Keep the loaded Pi artifacts immutable. The installed bridge entry
+  // resolves to an independent generation with its own companion index.
+  const deliveryDist = (side) => `${fixturePath(side)}/.pi/agent/npm/node_modules/pi-herdsman/dist`;
+  const installDeliveryBridge = (generation) => {
+    const dist = deliveryDist("b");
+    exec("b", [
+      "sh",
+      "-ec",
+      `mkdir "$1/$2"; cp "$1/index.js" "$1/$2/index.js"; printf '\n// smoke bridge %s\n' "$2" >> "$1/$2/index.js"; cp "$1/bridge-fixture-original.js" "$1/$2/peer-bridge.js"; printf 'import "./%s/peer-bridge.js";\n' "$2" > "$1/peer-bridge.next"; mv "$1/peer-bridge.next" "$1/peer-bridge.js"`,
+      "delivery-bridge",
+      dist,
+      generation,
+    ]);
+  };
   for (const side of ["a", "b"]) {
     const container = resources[side].container;
     const base = fixturePath(side);
@@ -1063,7 +1077,7 @@ try {
         "#!/bin/sh",
         'case "$*" in',
         `  *'pi-herdsman-peer accept'*) umask 077; cat > ${base}/last-accept.json; test -f ${base}/first-accept.json || cp ${base}/last-accept.json ${base}/first-accept.json; node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.record?.id ?? r.id ?? "")' ${base}/last-accept.json >> ${base}/accept-attempts; test ! -f ${base}/block-accept || exit 255; if test -f ${base}/drop-accept-ack; then rm ${base}/drop-accept-ack; /usr/bin/ssh "$@" < ${base}/last-accept.json >/dev/null 2> ${base}/last-accept.stderr; exit $?; fi; exec /usr/bin/ssh "$@" < ${base}/last-accept.json 2> ${base}/last-accept.stderr ;;`,
-        `  *'pi-herdsman-peer status'*) umask 077; cat > ${base}/last-status-request.json; /usr/bin/ssh "$@" < ${base}/last-status-request.json > ${base}/last-status-response.json 2> ${base}/last-status.stderr; rc=$?; if test -s ${base}/last-status-request.json; then node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.id)' ${base}/last-status-request.json >> ${base}/status-attempts; fi; if test -s ${base}/last-status-response.json; then node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(JSON.stringify({id:r.id,status:r.status}))' ${base}/last-status-response.json >> ${base}/status-responses; fi; cat ${base}/last-status-response.json; exit $rc ;;`,
+        `  *'pi-herdsman-peer status'*) test ! -f ${base}/block-status || { cat > /dev/null; exit 255; }; umask 077; cat > ${base}/last-status-request.json; /usr/bin/ssh "$@" < ${base}/last-status-request.json > ${base}/last-status-response.json 2> ${base}/last-status.stderr; rc=$?; if test -s ${base}/last-status-request.json; then node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.id)' ${base}/last-status-request.json >> ${base}/status-attempts; fi; if test -s ${base}/last-status-response.json; then node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(JSON.stringify({id:r.id,status:r.status}))' ${base}/last-status-response.json >> ${base}/status-responses; fi; cat ${base}/last-status-response.json; exit $rc ;;`,
         `  *'pi-herdsman-peer recover-recipient'*) umask 077; cat > ${base}/last-recipient-recovery.json; exec /usr/bin/ssh "$@" < ${base}/last-recipient-recovery.json ;;`,
         `  *'pi-herdsman-peer poll'*) test ! -f ${base}/block-poll || { cat > /dev/null; exit 255; }; exec /usr/bin/ssh "$@" ;;`,
         '  *) exec /usr/bin/ssh "$@" ;;',
@@ -1089,6 +1103,21 @@ try {
       ],
       ["--user", "herdsman", ...herdrEnv(side)],
     );
+    if (phase === "delivery") {
+      const dist = deliveryDist(side);
+      exec(side, [
+        "sh",
+        "-ec",
+        `printf '\n// smoke loaded coordinator %s\n' "$2" >> "$1/index.js"`,
+        "delivery-coordinator",
+        dist,
+        side,
+      ]);
+      if (side === "b") {
+        exec("b", ["cp", `${dist}/peer-bridge.js`, `${dist}/bridge-fixture-original.js`]);
+        installDeliveryBridge("bridge-first");
+      }
+    }
     exec(
       side,
       ["herdr", "integration", "install", "pi"],
@@ -2602,6 +2631,37 @@ try {
   };
 
   if (process.env.PEER_SMOKE_PHASE === "delivery") {
+    const deliveryProbe = (side) =>
+      JSON.parse(
+        exec(side, ["pi-herdsman-peer", "probe"], ["--user", "herdsman", ...herdrEnv(side)]),
+      );
+    const aProbe = deliveryProbe("a");
+    const bProbe = deliveryProbe("b");
+    const sender = aProbe.peers.find(
+      (peer) => peer.piSessionId === resources.b.remoteProbe.ordinaryLeadSession,
+    );
+    const recipient = bProbe.peers.find(
+      (peer) => peer.piSessionId === resources.a.remoteProbe.ordinaryLeadSession,
+    );
+    const fingerprints = [sender?.build?.sha256, bProbe.build?.sha256, recipient?.build?.sha256];
+    if (
+      [
+        sender?.messagingProtocol,
+        aProbe.messagingProtocol,
+        bProbe.messagingProtocol,
+        recipient?.messagingProtocol,
+      ].some((protocol) => protocol !== 1) ||
+      fingerprints.some((sha) => !/^[0-9a-f]{64}$/u.test(sha ?? "")) ||
+      new Set(fingerprints).size !== 3
+    )
+      throw new Error(
+        "Delivery requires three distinct build fingerprints on messaging protocol v1",
+      );
+    stage("distinct-messaging-builds", {
+      sender: sender.build,
+      bridge: bProbe.build,
+      recipient: recipient.build,
+    });
     const leadResult = sourceResult("a");
     resources.evidence.leadResultRef = leadResult.semanticRef;
     resources.evidence.leadResultSha256 = leadResult.artifactSha256;
@@ -2659,7 +2719,11 @@ try {
     ]);
     // Drop the first SSH acceptance response after B durably accepts it. A's
     // retry must resolve the same transfer without duplicate delivery.
-    exec("a", ["touch", `${resources.a.runtime.home}/drop-accept-ack`]);
+    exec("a", [
+      "touch",
+      `${resources.a.runtime.home}/drop-accept-ack`,
+      `${fixturePath("a")}/block-status`,
+    ]);
     herdr("a", [
       "pane",
       "send-text",
@@ -2689,6 +2753,26 @@ try {
       `printf '%s' ${acceptance.id} > ${fixturePath("a")}/tracked-outbound-id`,
     ]);
     stage("peer-message-queued", { id: acceptance.id });
+    installDeliveryBridge("bridge-replacement");
+    const replacement = deliveryProbe("b");
+    const replacementRecipient = replacement.peers.find(
+      (peer) => peer.piSessionId === recipient.piSessionId,
+    );
+    if (
+      replacement.messagingProtocol !== 1 ||
+      !replacement.build ||
+      fingerprints.includes(replacement.build.sha256) ||
+      replacementRecipient?.build?.sha256 !== recipient.build.sha256 ||
+      replacementRecipient?.claim?.id !== recipient.claim.id
+    )
+      throw new Error(
+        "Bridge replacement changed recipient authority or did not select a new generation",
+      );
+    stage("delivery-bridge-replaced", {
+      bridge: replacement.build,
+      recipient: recipient.piSessionId,
+    });
+    exec("a", ["rm", `${fixturePath("a")}/block-status`]);
     stage("lead-outbound-retry-released", { id: acceptance.id });
     let inbox = "";
     for (let attempt = 0; attempt < 80; attempt++) {

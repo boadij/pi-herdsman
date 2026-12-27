@@ -1,3 +1,4 @@
+import { requireCompatibleBuild } from "../compatibility.ts";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -960,6 +961,9 @@ test("staff handoff revalidates authority before committing evidence and reports
     activeRole: () => "manager",
     currentManager: async () => manager,
     managerLease: () => lease,
+    HERDSMAN_BUILD,
+    requireCompatibleBuild,
+    readLeadCoordinationState: () => ({ build: HERDSMAN_BUILD }),
     sameManagerDescriptor,
     supervisionRuntime,
     onProjectAssignmentAuthorityWaitOccupied: () => t.mock.timers.tick(2_000),

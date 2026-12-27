@@ -106,7 +106,12 @@ import {
 } from "../storage.ts";
 import { acceptedCloseProof, STOP_CLOSURE_ENTRY } from "../agent-controller.ts";
 import type { ExpectedSession, HerdrRecord } from "../herdr.ts";
-import { requireCurrentLaunchArtifact, type RuntimeBuild } from "../compatibility.ts";
+import {
+  MESSAGING_PROTOCOL,
+  requireMessagingProtocol,
+  requireCurrentLaunchArtifact,
+  type RuntimeBuild,
+} from "../compatibility.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "../coordinator-target.ts";
 import {
   agentLaunchArgs,
@@ -3533,6 +3538,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     ): ChiefMessageRecord => ({
       version: 2,
       build: HERDSMAN_BUILD,
+      messagingProtocol: MESSAGING_PROTOCOL,
+      exactBuildRequired: true,
       id: resumeMessageId!,
       leaseId: manager.leaseId,
       kind: "manager_message",
@@ -3619,6 +3626,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             writeChiefMessage({
               version: 2,
               build: HERDSMAN_BUILD,
+              messagingProtocol: MESSAGING_PROTOCOL,
+              exactBuildRequired: true,
               id,
               leaseId: manager.leaseId,
               kind: "project_assignment",
@@ -4346,6 +4355,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
             {
               version: 2,
               build: HERDSMAN_BUILD,
+              messagingProtocol: MESSAGING_PROTOCOL,
+              exactBuildRequired: true,
               id: assignment.id,
               leaseId: manager.leaseId,
               kind: "project_assignment",
@@ -5520,6 +5531,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       if (activeRole() !== "manager") throw new Error("Only Managers can control project work");
       if (!params.branch?.trim()) throw new Error("Provide the exact assigned branch");
       const selected = await resolveActiveAssignedBranch(params.branch);
+      requireCompatibleBuild(
+        HERDSMAN_BUILD,
+        readLeadCoordinationState(supervisionRuntime(), selected.assignment.id)?.build,
+        "stop_lead",
+        params.branch,
+      );
       const current = (
         await directReports(ctx, undefined, undefined, undefined, {
           exactSession: selected.assignment.id,
@@ -5675,6 +5692,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                         : [],
                   }
                 : {}),
+              ...(report.differentBuild ? { different_build: report.differentBuild } : {}),
+              ...(report.messagingIssue ? { messaging: report.messagingIssue } : {}),
               available_tools: report.availableActions.map(staffToolName),
             };
           }),
@@ -5802,6 +5821,13 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       candidate.role === expected.role &&
       (candidate.role !== "lead" ||
         (expected.role === "lead" && candidate.relationship === expected.relationship));
+    if (params.action === "message" && lead.messagingIssue)
+      requireMessagingProtocol(
+        HERDSMAN_BUILD,
+        readLeadCoordinationState(supervisionRuntime(), reportSession(lead)) ?? {},
+        "message_staff",
+        params.branch ?? lead.displayName,
+      );
     if (params.action !== "transcript" && !lead.availableActions.includes(params.action))
       throw new Error(`Lead does not currently allow ${params.action}`);
     if (params.action === "inspect") {
@@ -5951,6 +5977,17 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       (lead.relationship === "assigned") !== !!initialAssignment
     )
       throw new Error("Lead assignment changed before the message was queued");
+    let exactBuildRequired = params.retain === true;
+    const verifyStrictMessagingBuild = () => {
+      if (exactBuildRequired)
+        requireCompatibleBuild(
+          HERDSMAN_BUILD,
+          readLeadCoordinationState(supervisionRuntime(), reportSession(lead))?.build,
+          "message_staff",
+          lead.displayName,
+        );
+    };
+    verifyStrictMessagingBuild();
     let evidenceRetained = false;
     let handoff: Awaited<ReturnType<typeof prepareStaffHandoffEvidence>>;
     try {
@@ -5965,7 +6002,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         () => {
           evidenceRetained = true;
         },
+        verifyStrictMessagingBuild,
       );
+      exactBuildRequired ||= !!handoff.evidenceScope;
+      verifyStrictMessagingBuild();
     } catch (error) {
       if (evidenceRetained)
         throw new Error(
@@ -5985,6 +6025,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         (candidate, resultBindings) => ({
           version: 2,
           build: HERDSMAN_BUILD,
+          messagingProtocol: MESSAGING_PROTOCOL,
+          ...(exactBuildRequired ? { exactBuildRequired: true } : {}),
           id: recordId,
           leaseId: finalChief.leaseId,
           kind: activeRole() === "chief" ? "chief_message" : "manager_message",
@@ -6026,15 +6068,24 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       )
         throw new Error("Lead assignment changed before the message was queued");
       const targetState = readLeadCoordinationState(supervisionRuntime(), reportSession(writeLead));
-      requireCompatibleBuild(
+      if (exactBuildRequired)
+        requireCompatibleBuild(
+          HERDSMAN_BUILD,
+          targetState?.build,
+          "message_staff",
+          lead.displayName,
+        );
+      requireMessagingProtocol(
         HERDSMAN_BUILD,
-        targetState?.build,
+        targetState ?? {},
         "message_staff",
         `${targetState?.role ?? "Lead"} ${params.target ?? selectedAssignment?.branch ?? "target"}`,
       );
       const record: ChiefMessageRecord = {
         version: 2,
         build: HERDSMAN_BUILD,
+        messagingProtocol: MESSAGING_PROTOCOL,
+        ...(exactBuildRequired ? { exactBuildRequired: true } : {}),
         id: recordId,
         leaseId: finalChief.leaseId,
         kind: activeRole() === "chief" ? "chief_message" : "manager_message",
@@ -6052,6 +6103,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         await handoff.evidenceScope.revalidate(() =>
           withProjectAssignmentAuthority(() => {
             handoff.evidenceScope!.verify();
+            verifyStrictMessagingBuild();
             writeChiefMessage(record, runtime);
           }),
         );

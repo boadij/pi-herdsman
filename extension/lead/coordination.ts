@@ -74,7 +74,14 @@ import {
   type HerdrRecord,
   type HerdrSessionSnapshot,
 } from "../herdr.ts";
-import { formatRuntimeBuild, isRuntimeBuild, type RuntimeBuild } from "../compatibility.ts";
+import {
+  isMessagingProtocol,
+  isRuntimeBuild,
+  MESSAGING_PROTOCOL,
+  messagingProtocolIssue,
+  requireMessagingProtocol,
+  type RuntimeBuild,
+} from "../compatibility.ts";
 import type { PeerCorrespondence } from "../peer-correspondence.ts";
 import { rememberCoordinatorTarget, resolveCoordinatorTarget } from "../coordinator-target.ts";
 
@@ -93,6 +100,7 @@ import {
   probePeerEndpoint,
   removeRemotePeerOutbound,
   retargetRemotePeerOutbound,
+  remotePeerMessagingIssue,
   resolveRemotePeerOutboundRetry,
   tryClaimRemotePeerOutbound,
   runPeerEndpoint,
@@ -435,6 +443,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       writeLeadCoordinationState(supervisionRuntime(), {
         version: 1,
         build: HERDSMAN_BUILD,
+        messagingProtocol: MESSAGING_PROTOCOL,
         role: activeRole() === "manager" ? "manager" : "lead",
         instanceId: host.leadInstanceId(),
         piSessionId: leadRuntime.leadContext?.sessionManager.getSessionId() ?? "",
@@ -539,6 +548,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       const record: CoordinatorPresence = {
         version: 2,
         build: HERDSMAN_BUILD,
+        messagingProtocol: MESSAGING_PROTOCOL,
         role: activeRole() === "manager" ? "manager" : "lead",
         sessionKind: kind,
         piSessionId: sessionId,
@@ -711,7 +721,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       }
     }
     try {
-      const supervisor = await currentSupervisor(ctx);
+      const supervisor = await currentSupervisor(ctx, "message");
       if (!supervisor)
         return {
           content:
@@ -1019,8 +1029,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     if (
       leadRuntime.chiefMode !== "inactive" ||
       record.kind !== "peer_message" ||
-      !record.build ||
-      !sameRuntimeBuild(record.build, HERDSMAN_BUILD) ||
+      messagingProtocolIssue(HERDSMAN_BUILD, record) ||
+      (record.exactBuildRequired &&
+        (!record.build || !sameRuntimeBuild(HERDSMAN_BUILD, record.build))) ||
       record.toSessionId !== ctx.sessionManager.getSessionId() ||
       record.fromSessionId === record.toSessionId ||
       record.leadSessionId !== record.fromSessionId
@@ -1037,7 +1048,14 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     if (!originRole || !recipientRole || recipientRole !== activeRole()) return false;
     const target = await livePeerLead(ctx, record.toSessionId);
     if (!target) throw new Error("Peer presence is temporarily unavailable");
-    if ((target.role ?? "lead") !== recipientRole || target.piSessionId !== record.toSessionId)
+    if (
+      messagingProtocolIssue(HERDSMAN_BUILD, target) ||
+      (record.build &&
+        !sameRuntimeBuild(HERDSMAN_BUILD, record.build) &&
+        target.messagingProtocol !== MESSAGING_PROTOCOL) ||
+      (target.role ?? "lead") !== recipientRole ||
+      target.piSessionId !== record.toSessionId
+    )
       return false;
     const source = record.peerSource;
     if (source?.role === "lead" && "remoteOrdinary" in source) {
@@ -1073,6 +1091,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           peerCorrespondenceBindsDelivery(item, {
             fromSessionId: record.fromSessionId,
             toSessionId: record.toSessionId,
+            messagingProtocol: record.messagingProtocol,
             originRole,
             recipientRole,
           }),
@@ -1128,7 +1147,11 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     if (senderPresence) {
       if (
         (senderPresence.role ?? "lead") !== originRole ||
-        senderPresence.claim.id !== record.leaseId
+        senderPresence.claim.id !== record.leaseId ||
+        !senderPresence.build ||
+        !record.build ||
+        !sameRuntimeBuild(senderPresence.build, record.build) ||
+        messagingProtocolIssue(HERDSMAN_BUILD, senderPresence)
       )
         return false;
       try {
@@ -1243,12 +1266,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       "peer_message",
       `local peer presence ${sender.piSessionId}`,
     );
-    requireCompatibleBuild(
-      HERDSMAN_BUILD,
-      target.build,
-      "peer_message",
-      `peer ${target.piSessionId}`,
-    );
+    if (verifyEvidence)
+      requireCompatibleBuild(HERDSMAN_BUILD, target.build, "peer_message", target.piSessionId);
+    requireMessagingProtocol(HERDSMAN_BUILD, target, "peer_message", `peer ${target.piSessionId}`);
     const senderEnvironment =
       capturedEnvironment === undefined
         ? await captureSenderEnvironment(host.pi, ctx)
@@ -1256,6 +1276,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const record: ChiefMessageRecord = {
       version: 2,
       build: HERDSMAN_BUILD,
+      messagingProtocol: MESSAGING_PROTOCOL,
+      ...(verifyEvidence ? { exactBuildRequired: true } : {}),
       id: recordId,
       leaseId: sender.claim.id,
       kind: "peer_message",
@@ -1399,8 +1421,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     };
     assertCurrentLeadCoordination(ctx);
     await assertManagerLease();
-    const chief = await currentSupervisor(ctx);
+    const chief = await currentSupervisor(ctx, verifyEvidence ? "strict" : "message");
     if (!chief) throw new Error("No active supervisor is available");
+    requireMessagingProtocol(HERDSMAN_BUILD, chief, kind, "supervisor");
     if (
       expectedSupervisor &&
       (chief.piSessionId !== expectedSupervisor.piSessionId ||
@@ -1416,6 +1439,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     const record: ChiefMessageRecord = {
       version: 2,
       build: HERDSMAN_BUILD,
+      messagingProtocol: MESSAGING_PROTOCOL,
+      ...(verifyEvidence ? { exactBuildRequired: true } : {}),
       id: recordId ?? randomUUID(),
       leaseId: kind === "manager_message" ? managerLeaseId! : chief.leaseId,
       kind,
@@ -1429,7 +1454,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
     };
     // Revalidate the descriptor and its live pane immediately before the
     // filesystem write. The earlier check only discovered a target.
-    const freshChief = await currentSupervisor(ctx);
+    const freshChief = await currentSupervisor(ctx, verifyEvidence ? "strict" : "message");
     assertCurrentLeadCoordination(ctx);
     await assertManagerLease();
     if (
@@ -1441,6 +1466,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       record.toSessionId !== freshChief.piSessionId
     )
       throw new Error("Supervisor target changed before the message was queued");
+    requireMessagingProtocol(HERDSMAN_BUILD, freshChief, kind, "supervisor");
+    if (verifyEvidence)
+      requireCompatibleBuild(HERDSMAN_BUILD, freshChief.build, kind, "supervisor");
     const runtime = runtimeOverride ?? supervisionRuntime();
     if (verifyEvidence)
       withProjectAssignmentAuthority(() => {
@@ -1518,12 +1546,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       | "herdr_not_reachable"
       | "probe_failed"
       | "federation_disabled"
-      | "build_mismatch"
-      | "build_unverified"
+      | "messaging_protocol_unsupported"
+      | "messaging_protocol_unverified"
       | "eligibility_unverified";
     peer?: string;
-    local_build?: string;
-    remote_build?: string;
   };
   const maxRemoteDiagnostics = 20;
   const remotePeerRoutes = new Map<
@@ -1532,7 +1558,6 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       machine: SavedPeerMachine;
       dataRoot: string;
       claimId: string;
-      build?: unknown;
       role: "manager" | "lead";
     }
   >();
@@ -1547,6 +1572,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       !!roles &&
       roles.recipientRole === (recipient.role ?? "lead") &&
       !correspondence.finalized &&
+      (correspondence.messagingProtocol === undefined ||
+        correspondence.messagingProtocol === MESSAGING_PROTOCOL) &&
       correspondence.recipientSession === recipient.piSessionId &&
       correspondence.recipientGeneration === recipient.claim.id
     );
@@ -1661,7 +1688,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           // currentSupervisor() resolves ordinary Leads against the verified
           // local repository scope, not potentially stale inherited workspace
           // topology. Derive both role and recipient from that same authority.
-          supervisor = await currentSupervisor(ctx);
+          supervisor = await currentSupervisor(ctx, "message");
         } catch (error) {
           throw boundaryError(error);
         }
@@ -1707,7 +1734,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           details: { id: published.id, branch: assignment.branch },
         };
       }
-      const chief = await currentSupervisor(ctx);
+      const chief = await currentSupervisor(ctx, "message");
       if (!chief) throw structuredError("target_not_found", "No active supervisor is available");
       if (
         expectedSupervisor &&
@@ -1744,6 +1771,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         (candidate, resultBindings) => ({
           version: 2,
           build: HERDSMAN_BUILD,
+          messagingProtocol: MESSAGING_PROTOCOL,
+          ...(evidenceScope ? { exactBuildRequired: true } : {}),
           id: recordId,
           leaseId: kind === "manager_message" ? expectedManagerLeaseId! : chief.leaseId,
           kind,
@@ -1895,6 +1924,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       return (
         !!roles &&
         !item.finalized &&
+        (item.messagingProtocol === undefined || item.messagingProtocol === MESSAGING_PROTOCOL) &&
         ((roles.originRole === role && item.originSession === self) ||
           (roles.recipientRole === role && item.recipientSession === self))
       );
@@ -2054,6 +2084,23 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             ? (retryParsed as { correspondence?: unknown }).correspondence
             : undefined;
         if (!retryCorrespondence || typeof retryCorrespondence !== "object") continue;
+        const retryRecord = (retryParsed as { record?: ChiefMessageRecord }).record;
+        const retryRecipients = snapshot.peers.filter(
+          (peer) => peer.piSessionId === outbound.recipientSession,
+        );
+        if (
+          !retryRecord ||
+          !isRuntimeBuild(retryRecord.build) ||
+          retryRecipients.length !== 1 ||
+          (retryCorrespondence as PeerCorrespondence).messagingProtocol !==
+            retryRecord.messagingProtocol ||
+          remotePeerMessagingIssue(retryRecord.build, snapshot, retryRecipients[0]!) ||
+          ((retryRecord.exactBuildRequired || retryRecord.messagingProtocol === undefined) &&
+            (!isRuntimeBuild(retryRecipients[0]!.build) ||
+              !sameRuntimeBuild(retryRecord.build, retryRecipients[0]!.build as RuntimeBuild))) ||
+          messagingProtocolIssue(HERDSMAN_BUILD, retryRecord)
+        )
+          continue;
         const envelopeRoles = effectivePeerCorrespondenceRoles(
           retryCorrespondence as PeerCorrespondence,
         );
@@ -2095,7 +2142,17 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
               ? peer.independentLead === true
               : peer.activeManager === true)),
       );
-      if (!remote) continue;
+      if (
+        !remote ||
+        !isRuntimeBuild(remote.build) ||
+        remotePeerMessagingIssue(HERDSMAN_BUILD, snapshot, remote)
+      )
+        continue;
+      if (
+        candidate.messagingProtocol === undefined &&
+        (!isRuntimeBuild(remote.build) || !sameRuntimeBuild(HERDSMAN_BUILD, remote.build))
+      )
+        continue;
       const correspondence = (() => {
         try {
           return readPeerCorrespondence(candidate.id);
@@ -2111,6 +2168,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           correspondenceRoles.originRole !== candidateRoles.originRole ||
           correspondenceRoles.recipientRole !== candidateRoles.recipientRole ||
           correspondence.finalized ||
+          correspondence.messagingProtocol !== candidate.messagingProtocol ||
           correspondence.capability !== candidate.capability ||
           correspondence.acceptanceId !== candidate.acceptanceId ||
           correspondence.originSession !== candidate.originSession ||
@@ -2235,6 +2293,9 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 !reply.resultBindings.every(isResultBinding))) ||
             peerPayloadDigest({
               text: reply.text,
+              ...(correspondence.messagingProtocol !== undefined
+                ? { messagingProtocol: correspondence.messagingProtocol }
+                : {}),
               ...(reply.attachments?.length ? { attachments: reply.attachments } : {}),
               ...(Array.isArray(reply.resultBindings)
                 ? { resultBindings: reply.resultBindings }
@@ -2287,7 +2348,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           if (!(await originCommitAllowed(correspondenceRoles))) break;
           const record: ChiefMessageRecord = {
             version: 2,
-            build: HERDSMAN_BUILD,
+            build: remote.build,
+            ...(correspondence.messagingProtocol !== undefined
+              ? { messagingProtocol: correspondence.messagingProtocol }
+              : {}),
             id: reply.id,
             leaseId: correspondence.recipientGeneration,
             kind: "peer_message",
@@ -2449,8 +2513,27 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       workspace_label: string;
       machine?: SavedPeerMachine;
     }[] = [];
+    const remoteDiagnostics: RemoteDiagnostic[] = [];
+    let remoteDiagnosticsOmitted = 0;
+    const addRemoteDiagnostic = (diagnostic: RemoteDiagnostic) => {
+      if (remoteDiagnostics.length < maxRemoteDiagnostics) remoteDiagnostics.push(diagnostic);
+      else remoteDiagnosticsOmitted++;
+    };
+    const diagnosticLabel = (value: unknown, fallback: string): string => {
+      const text =
+        typeof value === "string"
+          ? value
+              .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
+              .replace(/\s+/gu, " ")
+              .trim()
+          : "";
+      if (!text) return fallback;
+      const characters = Array.from(text);
+      return characters.length > 80 ? `${characters.slice(0, 79).join("")}…` : text;
+    };
     const inventory = await peerObservationInventory(ctx);
-    for (const record of uniqueCoordinatorPlacements(listPeerLeadRecords(peerRuntime()))) {
+    const localPeerCandidates = uniqueCoordinatorPlacements(listPeerLeadRecords(peerRuntime()));
+    for (const record of localPeerCandidates) {
       const recordRole = record.role ?? "lead";
       if (
         (recordRole !== "lead" && recordRole !== "manager") ||
@@ -2473,6 +2556,11 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         role === "lead" || role === "manager" ? role : undefined,
       ).catch(() => undefined);
       if (!context || !currentOwnContext || !canMessagePeer(currentOwnContext, context)) continue;
+      const issue = messagingProtocolIssue(HERDSMAN_BUILD, record);
+      if (issue) {
+        addRemoteDiagnostic({ reason: issue, peer: diagnosticLabel(record.name, "Local peer") });
+        continue;
+      }
       peers.push({
         session: record.piSessionId,
         role: recordRole,
@@ -2483,27 +2571,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         workspace_label: record.workspaceLabel ?? "",
       });
     }
-    const remoteDiagnostics: RemoteDiagnostic[] = [];
-    let remoteDiagnosticsOmitted = 0;
-    const addRemoteDiagnostic = (diagnostic: RemoteDiagnostic) => {
-      if (remoteDiagnostics.length < maxRemoteDiagnostics) remoteDiagnostics.push(diagnostic);
-      else remoteDiagnosticsOmitted++;
-    };
-    const diagnosticLabel = (value: unknown, fallback: string): string => {
-      const text =
-        typeof value === "string"
-          ? value
-              .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
-              .replace(/\s+/gu, " ")
-              .trim()
-          : "";
-      if (!text) return fallback;
-      const characters = Array.from(text);
-      return characters.length > 80 ? `${characters.slice(0, 79).join("")}…` : text;
-    };
-    const diagnosticBuild = (build: RuntimeBuild): string =>
-      diagnosticLabel(formatRuntimeBuild(build), "unknown");
-    const localPeerSessions = new Set(peers.map((peer) => peer.session));
+    const localPeerSessions = new Set(localPeerCandidates.map((peer) => peer.piSessionId));
     const discoveredRemotePeerRoutes = new Map(remotePeerRoutes);
     const previousAmbiguousSessions = new Set(ambiguousRemoteSessions);
     const discoveredAmbiguousSessions = new Set<string>();
@@ -2560,6 +2628,17 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             });
           },
           observed(machine, snapshot) {
+            if (snapshot.messagingProtocol !== MESSAGING_PROTOCOL) {
+              for (const [session, route] of discoveredRemotePeerRoutes)
+                if (route.machine.id === machine.id) discoveredRemotePeerRoutes.delete(session);
+              addRemoteDiagnostic({
+                machine: diagnosticLabel(machine.label, "machine"),
+                reason: isMessagingProtocol(snapshot.messagingProtocol)
+                  ? "messaging_protocol_unsupported"
+                  : "messaging_protocol_unverified",
+              });
+              return;
+            }
             const ordinaryLeadScanIncomplete = snapshot.ordinaryLeadsComplete !== true;
             if (ordinaryLeadScanIncomplete) {
               machineDiscoveryIncomplete = true;
@@ -2625,21 +2704,12 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 remote.name,
                 remoteRole === "lead" ? "Lead peer" : "Manager peer",
               );
-              if (!isRuntimeBuild(remote.build)) {
+              const issue = remotePeerMessagingIssue(HERDSMAN_BUILD, snapshot, remote);
+              if (issue) {
                 addRemoteDiagnostic({
                   machine: diagnosticLabel(machine.label, "machine"),
-                  reason: "build_unverified",
+                  reason: issue,
                   peer: peerHint,
-                });
-                continue;
-              }
-              if (!sameRuntimeBuild(HERDSMAN_BUILD, remote.build)) {
-                addRemoteDiagnostic({
-                  machine: diagnosticLabel(machine.label, "machine"),
-                  reason: "build_mismatch",
-                  peer: peerHint,
-                  local_build: diagnosticBuild(HERDSMAN_BUILD),
-                  remote_build: diagnosticBuild(remote.build),
                 });
                 continue;
               }
@@ -2653,7 +2723,6 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
                 machine,
                 dataRoot: snapshot.dataRoot,
                 claimId: remote.claim.id,
-                build: remote.build,
                 role: remoteRole,
               });
               peers.push({
@@ -2939,6 +3008,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       (candidate, resultBindings) => ({
         version: 2,
         build: HERDSMAN_BUILD,
+        messagingProtocol: MESSAGING_PROTOCOL,
+        ...(evidenceScope ? { exactBuildRequired: true } : {}),
         id: recordId,
         leaseId: sender.claim.id,
         kind: "peer_message",
@@ -2958,6 +3029,10 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
       }),
     );
     if (returnCorrespondences.length === 1) {
+      if (evidenceScope)
+        throw new Error(
+          "Assignment-scoped evidence requires a verified same-build target; a reply-only route cannot verify it.",
+        );
       const correspondence = returnCorrespondences[0]!;
       const replyId = randomUUID();
       const replyAttachments = prepared.attachments.map((attachment) => {
@@ -2988,6 +3063,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           const roles = effectivePeerCorrespondenceRoles(item);
           return (
             item.id === correspondence.id &&
+            item.messagingProtocol === correspondence.messagingProtocol &&
             !item.finalized &&
             !!roles &&
             !!replyRoles &&
@@ -3030,16 +3106,8 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
           ...(prepared.resultBindings.length ? { resultBindings: prepared.resultBindings } : {}),
         });
       };
-      const enqueue = () => {
-        if (activeRole() === "lead" || evidenceScope)
-          withProjectAssignmentAuthority((assignments) => {
-            evidenceScope?.verify();
-            enqueueReply(assignments);
-          });
-        else enqueueReply();
-      };
-      if (evidenceScope) await evidenceScope.revalidate(enqueue);
-      else enqueue();
+      if (activeRole() === "lead") withProjectAssignmentAuthority(enqueueReply);
+      else enqueueReply();
       const originRole = replyRoles?.originRole ?? resolvedTarget.role;
       return {
         content: [
@@ -3061,7 +3129,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
         },
       );
       assertRemoteSubmission();
-      const currentTarget = current.peers.find(
+      const currentTargets = current.peers.filter(
         (peer) =>
           peer.role === remoteRoute.role &&
           peer.piSessionId === recipientSession &&
@@ -3073,19 +3141,27 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
               ? peer.independentLead === true
               : peer.activeManager === true)),
       );
+      const currentTarget =
+        currentTargets.length === 1 &&
+        current.peers.filter((peer) => peer.piSessionId === recipientSession).length === 1
+          ? currentTargets[0]
+          : undefined;
       if (!currentTarget || current.dataRoot !== remoteRoute.dataRoot)
         throw new Error("Remote Manager changed; run `list_peers` again.");
-      if (!isRuntimeBuild(currentTarget.build))
-        throw new Error("Remote peer build is unavailable or invalid.");
-      requireCompatibleBuild(
-        HERDSMAN_BUILD,
-        currentTarget.build,
-        "peer_message",
-        `remote ${remoteRoute.role} ${params.target}`,
-      );
+      if (remotePeerMessagingIssue(HERDSMAN_BUILD, current, currentTarget))
+        throw new Error("Remote bridge or peer messaging protocol is unsupported or unverified.");
+      if (evidenceScope)
+        requireCompatibleBuild(
+          HERDSMAN_BUILD,
+          isRuntimeBuild(currentTarget.build) ? currentTarget.build : undefined,
+          "peer_message",
+          params.target,
+        );
       const record: ChiefMessageRecord = {
         version: 2,
         build: HERDSMAN_BUILD,
+        messagingProtocol: MESSAGING_PROTOCOL,
+        ...(evidenceScope ? { exactBuildRequired: true } : {}),
         id: recordId,
         leaseId: sender.claim.id,
         kind: "peer_message",
@@ -3161,6 +3237,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             const roles = effectivePeerCorrespondenceRoles(item);
             return (
               !item.finalized &&
+              item.messagingProtocol === MESSAGING_PROTOCOL &&
               !!roles &&
               roles.originRole === (sender.role ?? "lead") &&
               roles.recipientRole === remoteRoute.role &&
@@ -3169,6 +3246,7 @@ export function createLeadCoordinationRuntime(host: LeadCoordinationHost) {
             );
           }) ??
           preparePeerCorrespondence({
+            messagingProtocol: MESSAGING_PROTOCOL,
             originRole: sender.role ?? "lead",
             recipientRole: remoteRoute.role,
             originSession: sender.piSessionId,

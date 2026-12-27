@@ -45,7 +45,14 @@ import {
 } from "./storage.ts";
 import { readAssignmentSessionCheckout } from "./herdr.ts";
 import { readPiSessionHeaderId } from "./pi-session-identity.ts";
-import { isRuntimeBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
+import {
+  MESSAGING_PROTOCOL,
+  isMessagingProtocol,
+  isRuntimeBuild,
+  messagingProtocolIssue,
+  sameRuntimeBuild,
+  type RuntimeBuild,
+} from "./compatibility.ts";
 import type { ExtensionActions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   isAssignedLeadDefinitionName,
@@ -191,6 +198,7 @@ export function sessionLeadRoleState(
 export type ChiefDescriptor = {
   version: 1;
   build?: RuntimeBuild;
+  messagingProtocol?: number;
   leaseId: string;
   claim: ProcessLockClaim;
   piSessionId: string;
@@ -242,6 +250,9 @@ export type CoordinationMessageKind = ChiefMessageKind;
 export type ChiefMessageRecord = {
   version: 2;
   build?: RuntimeBuild;
+  messagingProtocol?: number;
+  /** Strict effects transported through a message kind also used for ordinary communication. */
+  exactBuildRequired?: true;
   id: string;
   leaseId: string;
   kind: ChiefMessageKind;
@@ -538,6 +549,8 @@ function validMessage(value: unknown): value is ChiefMessageRecord {
     "branch",
     "resultBindings",
     "build",
+    "messagingProtocol",
+    "exactBuildRequired",
     "peerSource",
     "recipientRole",
     "senderEnvironment",
@@ -591,6 +604,8 @@ function validMessage(value: unknown): value is ChiefMessageRecord {
       : record.peerSource === undefined && record.recipientRole === undefined) &&
     (record.senderEnvironment === undefined || validSenderEnvironment(record.senderEnvironment)) &&
     (record.build === undefined || isRuntimeBuild(record.build)) &&
+    (record.exactBuildRequired === undefined || record.exactBuildRequired === true) &&
+    (record.messagingProtocol === undefined || isMessagingProtocol(record.messagingProtocol)) &&
     typeof record.id === "string" &&
     UUID.test(record.id) &&
     typeof record.leaseId === "string" &&
@@ -679,6 +694,10 @@ export function coordinationMessageDigest(record: ChiefMessageRecord): string {
   const content = {
     version: record.version,
     build: record.build,
+    ...(record.exactBuildRequired === true ? { exactBuildRequired: true } : {}),
+    ...(record.messagingProtocol !== undefined
+      ? { messagingProtocol: record.messagingProtocol }
+      : {}),
     id: record.id,
     leaseId: record.leaseId,
     kind: record.kind,
@@ -1406,6 +1425,9 @@ export async function drainCoordinationInbox(options: ChiefInboxDrainOptions): P
       }
       continue;
     }
+    // A newer contract is not malformed and must survive an older inbox drain.
+    if (record.messagingProtocol !== undefined && record.messagingProtocol !== MESSAGING_PROTOCOL)
+      continue;
     if (peerDeliveryPaused(record, options)) continue;
     examined++;
     let token: unknown;
@@ -1824,6 +1846,7 @@ export type PeerRuntime = SupervisionRuntime & {
 export type CoordinatorPresence = Readonly<{
   version: 2;
   build?: RuntimeBuild;
+  messagingProtocol?: number;
   role?: PeerRole;
   sessionKind: "ordinary" | "managed";
   piSessionId: string;
@@ -1893,6 +1916,7 @@ function validPeerLeadRecord(value: unknown): value is CoordinatorPresence {
       [
         "version",
         "build",
+        "messagingProtocol",
         "role",
         "sessionKind",
         "piSessionId",
@@ -1920,6 +1944,7 @@ function validPeerLeadRecord(value: unknown): value is CoordinatorPresence {
     ].every((key) => Object.hasOwn(record, key)) &&
     record.version === 2 &&
     (record.build === undefined || isRuntimeBuild(record.build)) &&
+    (record.messagingProtocol === undefined || isMessagingProtocol(record.messagingProtocol)) &&
     (record.role === undefined || record.role === "lead" || record.role === "manager") &&
     (record.sessionKind === "ordinary" || record.sessionKind === "managed") &&
     validSession(record.piSessionId) &&
@@ -1961,6 +1986,7 @@ export function samePeerLeadRecord(
   return (
     actual.version === expected.version &&
     sameRuntimeBuildEvidence(actual.build, expected.build) &&
+    actual.messagingProtocol === expected.messagingProtocol &&
     actual.sessionKind === expected.sessionKind &&
     (actual.role ?? "lead") === (expected.role ?? "lead") &&
     actual.piSessionId === expected.piSessionId &&
@@ -1990,6 +2016,7 @@ export function samePeerLeadGeneration(
     actual.piSessionId === expected.piSessionId &&
     actual.instanceId === expected.instanceId &&
     sameRuntimeBuildEvidence(actual.build, expected.build) &&
+    actual.messagingProtocol === expected.messagingProtocol &&
     actual.claim.pid === expected.claim.pid &&
     actual.claim.id === expected.claim.id
   );
@@ -2122,7 +2149,8 @@ export function coordinatorPresenceState(
   return state?.instanceId === presence.instanceId &&
     (state.role ?? "lead") === (presence.role ?? "lead") &&
     isRuntimeBuild(state.build) &&
-    sameRuntimeBuildEvidence(state.build, presence.build)
+    sameRuntimeBuildEvidence(state.build, presence.build) &&
+    state.messagingProtocol === presence.messagingProtocol
     ? state
     : undefined;
 }
@@ -2150,13 +2178,14 @@ function validDescriptor(value: unknown): value is ChiefDescriptor {
     "createdAt",
     ...(core ? ["nativeIdentity"] : ["paneId", "workspaceId"]),
   ];
-  const optional = ["piSessionFile", "build", ...(!core ? ["tabId"] : [])];
+  const optional = ["piSessionFile", "build", "messagingProtocol", ...(!core ? ["tabId"] : [])];
   return (
     Object.keys(record).every((key) => keys.includes(key) || optional.includes(key)) &&
     Object.keys(record).length >= keys.length &&
     keys.every((key) => Object.hasOwn(record, key)) &&
     record.version === 1 &&
     (record.build === undefined || isRuntimeBuild(record.build)) &&
+    (record.messagingProtocol === undefined || isMessagingProtocol(record.messagingProtocol)) &&
     typeof record.leaseId === "string" &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
       record.leaseId,
@@ -2242,6 +2271,7 @@ export function sameChiefDescriptor(actual: ChiefDescriptor, expected: ChiefDesc
   return (
     actual.leaseId === expected.leaseId &&
     sameRuntimeBuildEvidence(actual.build, expected.build) &&
+    actual.messagingProtocol === expected.messagingProtocol &&
     actual.claim.pid === expected.claim.pid &&
     actual.claim.id === expected.claim.id &&
     actual.piSessionId === expected.piSessionId &&
@@ -2314,6 +2344,7 @@ export function claimChiefLease(
   const descriptor: ChiefDescriptor = {
     version: 1,
     build: identity.build,
+    messagingProtocol: MESSAGING_PROTOCOL,
     leaseId: randomUUID(),
     claim: lease.claim,
     piSessionId: identity.piSessionId,
@@ -2357,6 +2388,7 @@ export function claimChiefLease(
 type ManagerDescriptorBase = {
   version: 1;
   build?: RuntimeBuild;
+  messagingProtocol?: number;
   leaseId: string;
   claim: ProcessLockClaim;
   piSessionId: string;
@@ -3420,11 +3452,16 @@ function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
   const keys = [...common, ...(core ? ["nativeIdentity"] : legacy)];
   return (
     Object.keys(r).every(
-      (key) => keys.includes(key) || key === "piSessionFile" || key === "build",
+      (key) =>
+        keys.includes(key) ||
+        key === "piSessionFile" ||
+        key === "build" ||
+        key === "messagingProtocol",
     ) &&
     keys.every((key) => Object.hasOwn(r, key)) &&
     r.version === 1 &&
     (r.build === undefined || isRuntimeBuild(r.build)) &&
+    (r.messagingProtocol === undefined || isMessagingProtocol(r.messagingProtocol)) &&
     UUID.test(String(r.leaseId)) &&
     isProcessLockClaim(r.claim) &&
     validSession(r.piSessionId) &&
@@ -3460,6 +3497,7 @@ export function sameManagerDescriptor(
     actual.version === expected.version &&
     actual.leaseId === expected.leaseId &&
     sameRuntimeBuildEvidence(actual.build, expected.build) &&
+    actual.messagingProtocol === expected.messagingProtocol &&
     actual.claim.pid === expected.claim.pid &&
     actual.claim.id === expected.claim.id &&
     actual.piSessionId === expected.piSessionId &&
@@ -3785,7 +3823,11 @@ function boundLiveManagerDescriptor(
       if (
         descriptor.build &&
         presence.build &&
-        !sameRuntimeBuildEvidence(descriptor.build, presence.build)
+        (!sameRuntimeBuildEvidence(descriptor.build, presence.build) ||
+          (presence.messagingProtocol !== undefined
+            ? descriptor.messagingProtocol !== presence.messagingProtocol
+            : descriptor.messagingProtocol !== undefined &&
+              descriptor.messagingProtocol !== MESSAGING_PROTOCOL))
       )
         continue;
       bound.push(descriptor);
@@ -4159,6 +4201,7 @@ export function claimManagerLease(
   const descriptor: ManagerDescriptor = {
     version: 1,
     build: identity.build,
+    messagingProtocol: MESSAGING_PROTOCOL,
     leaseId: randomUUID(),
     claim: lease.claim,
     piSessionId: identity.piSessionId,
@@ -5246,6 +5289,7 @@ export type LeadStartupAttestation = {
 export type CoordinatorState = {
   version: 1;
   build?: RuntimeBuild;
+  messagingProtocol?: number;
   role?: CoordinatorRole;
   instanceId: string;
   piSessionId: string;
@@ -5400,6 +5444,8 @@ export type SupervisedLead = {
   paneId: string;
   runtimeState: RuntimeState;
   agentCounts: { active: number; blocked: number; total: number };
+  differentBuild?: RuntimeBuild;
+  messagingIssue?: ReturnType<typeof messagingProtocolIssue>;
   availableActions: Array<"inspect" | "transcript" | "message">;
   agents: Array<{ id: string; label: string; state: RuntimeState }>;
 };
@@ -5448,6 +5494,8 @@ export type SupervisedManager = {
     compatibility?: "incompatible";
     build?: RuntimeBuild;
   }>;
+  differentBuild?: RuntimeBuild;
+  messagingIssue?: ReturnType<typeof messagingProtocolIssue>;
   availableActions: Array<"inspect" | "transcript" | "message">;
 };
 /** A Chief snapshot has Managers as its only actionable reports. */
@@ -5658,7 +5706,12 @@ function validLeadState(value: unknown): value is CoordinatorState {
   const keys = ["version", "instanceId", "piSessionId", "updatedAt"];
   if (
     Object.keys(r).some(
-      (k) => !keys.includes(k) && k !== "role" && k !== "build" && k !== "startupAttestation",
+      (k) =>
+        !keys.includes(k) &&
+        k !== "role" &&
+        k !== "build" &&
+        k !== "messagingProtocol" &&
+        k !== "startupAttestation",
     ) ||
     keys.some((k) => !Object.hasOwn(r, k))
   )
@@ -5699,6 +5752,7 @@ function validLeadState(value: unknown): value is CoordinatorState {
   return (
     r.version === 1 &&
     (r.build === undefined || isRuntimeBuild(r.build)) &&
+    (r.messagingProtocol === undefined || isMessagingProtocol(r.messagingProtocol)) &&
     (r.role === undefined || r.role === "lead" || r.role === "manager") &&
     UUID.test(String(r.instanceId)) &&
     validSession(r.piSessionId) &&
@@ -5791,6 +5845,7 @@ export function projectSupervision(options: {
   /** Leads already reported to an active Manager must not also report to Chief. */
   managerSupervisedLeadSessionIds?: ReadonlySet<string>;
   localBuild?: RuntimeBuild;
+  observeDifferentBuilds?: boolean;
   managedAgentSessionIds?: Set<string>;
 }): SupervisionSnapshot {
   const states = new Map<string, LeadCoordinationState>();
@@ -5843,7 +5898,10 @@ export function projectSupervision(options: {
     const stateBuild = state.build;
     if (options.localBuild) {
       if (!isRuntimeBuild(stateBuild)) continue;
-      if (!sameRuntimeBuild(options.localBuild, stateBuild)) {
+      if (
+        !sameRuntimeBuild(options.localBuild, stateBuild) &&
+        !(options.observeDifferentBuilds && agent.presenceClaimId)
+      ) {
         incompatible.push({
           role: "lead",
           session: agent.sessionId,
@@ -5859,6 +5917,13 @@ export function projectSupervision(options: {
         continue;
       }
     }
+    const differentBuild =
+      options.localBuild && stateBuild && !sameRuntimeBuild(options.localBuild, stateBuild)
+        ? stateBuild
+        : undefined;
+    const messagingIssue = options.localBuild
+      ? messagingProtocolIssue(options.localBuild, state)
+      : undefined;
     const runtimeState = agent.runtimeState ?? "unknown";
     const provenance =
       options.workspaceProvenance?.get(agent.workspaceId) ??
@@ -5900,7 +5965,13 @@ export function projectSupervision(options: {
       runtimeState,
       agentCounts: { active: 0, blocked: 0, total: 0 },
       ...(agent.piSessionFile ? { piSessionFile: agent.piSessionFile } : {}),
-      availableActions: ["inspect", ...(agent.piSessionFile ? ["transcript" as const] : [])],
+      differentBuild,
+      messagingIssue,
+      availableActions: [
+        "inspect",
+        ...(agent.piSessionFile ? ["transcript" as const] : []),
+        ...(!messagingIssue ? ["message" as const] : []),
+      ],
       agents: [],
     });
   }
@@ -5940,9 +6011,6 @@ export function projectSupervision(options: {
         state: managedAgent.runtimeState,
       });
   }
-  for (const lead of leads) {
-    lead.availableActions.push("message");
-  }
   leads.sort((a, b) => a.displayName.localeCompare(b.displayName) || a.lead.localeCompare(b.lead));
   return {
     leads,
@@ -5963,6 +6031,8 @@ export function serializeSupervision(snapshot: SupervisionSnapshot) {
       pane_id: r.paneId,
       runtime_state: r.runtimeState,
       agent_counts: r.agentCounts,
+      ...(r.differentBuild ? { different_build: r.differentBuild } : {}),
+      ...(r.messagingIssue ? { messaging: r.messagingIssue } : {}),
       available_tools: r.availableActions.map(staffToolName),
       agents: r.agents,
     })),

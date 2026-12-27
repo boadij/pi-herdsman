@@ -4743,7 +4743,7 @@ test("federation Lead handles inbound request after its capture prompt and impor
   );
   const contextBinding = {
     messages: providerProjection,
-    peerImportedBindingVisible: true,
+    peerImportedBindings: [{ ref: "result:researcher#1", canonicalRef: canonical }],
   };
   const contextBindingAnswer = decide("federated-peer-b", contextBinding);
   assert.equal(firstToolCall(contextBindingAnswer).name, "read");

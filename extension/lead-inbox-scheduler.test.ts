@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { createLeadInboxRuntime } from "./lead-runtime.ts";
+import { createLeadInboxRuntime, createLeadRoleTransitions } from "./lead-runtime.ts";
+import { requireCompatibleBuild, sameRuntimeBuild } from "./compatibility.ts";
 import {
+  chiefLeaseIsHeld,
+  claimChiefLease,
   claimManagerLease,
   drainCoordinationInbox,
   listChiefMessagePaths,
   peerLeadLockPath,
   peerRuntime,
+  readChiefDescriptor,
   readChiefMessage,
   scopedPeerWorkspace,
   supervisionRuntime,
@@ -217,8 +221,8 @@ test("Manager departure invalidates an inbox drain paused in final authorization
   const storage = supervisionRuntime(socket);
   const context = fakeContext();
   const sessionId = context.sessionManager.getSessionId();
-  const authority = { piSessionId: randomUUID(), leaseId: randomUUID() };
   const build = { version: "0.57.0", sha256: "a".repeat(64) };
+  const authority = { piSessionId: randomUUID(), leaseId: randomUUID(), build };
   const parked = deferred<void>();
   const resume = deferred<void>();
   const state = {
@@ -284,7 +288,10 @@ test("Manager departure invalidates an inbox drain paused in final authorization
   };
   writeChiefMessage(record, storage);
   const draining = runtime.drainBoundary(context, "turn", { count: 0, bytes: 0 });
-  await parked.promise;
+  await Promise.race([
+    parked.promise,
+    draining.then(() => assert.fail("Drain finished before final authorization")),
+  ]);
   // Manager departure changes neither the session identity nor Chief mode.
   state.managerModeGeneration++;
   role = "lead";
@@ -293,6 +300,112 @@ test("Manager departure invalidates an inbox drain paused in final authorization
 
   assert.deepEqual(effects, []);
   assert.deepEqual(listChiefMessagePaths(storage, sessionId).map(readChiefMessage), [record]);
+});
+
+test("active Manager boundary drains deliver an ordinary message from a different-build Chief exactly once", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "lead-inbox-chief-message-"));
+  const socket = join(directory, "sock");
+  const storage = supervisionRuntime(socket);
+  const peerStorage = supervisionRuntime(join(directory, "peer.sock"));
+  const entries: SessionEntry[] = [];
+  const ctx = fakeContext(entries);
+  const sessionId = ctx.sessionManager.getSessionId();
+  const chief = claimChiefLease(
+    {
+      piSessionId: randomUUID(),
+      paneId: "chief-pane",
+      tabId: "chief-tab",
+      workspaceId: "chief-workspace",
+      build: { ...HERDSMAN_BUILD, sha256: "b".repeat(64) },
+    },
+    storage,
+  );
+  const state = {
+    chiefMode: "inactive",
+    controllerRole: "manager",
+    roleSuspended: false,
+    sessionGeneration: 0,
+    chiefModeGeneration: 0,
+    managerModeGeneration: 1,
+    managerLease: { descriptor: { messagingProtocol: 1 } },
+  } as any;
+  const { currentChiefAuthority } = createLeadRoleTransitions(state, {
+    statSync,
+    build: HERDSMAN_BUILD,
+    requireCompatibleBuild,
+    supervisionRuntime: () => storage,
+    readChiefDescriptor,
+    chiefLeaseIsHeld,
+    remoteChiefAgent: async (_ctx: unknown, observed: typeof chief.descriptor) =>
+      observed.piSessionId === chief.descriptor.piSessionId &&
+      observed.paneId === chief.descriptor.paneId
+        ? { pane_id: observed.paneId }
+        : undefined,
+  } as any);
+  const received: string[] = [];
+  const runtime = createLeadInboxRuntime({
+    leadRuntime: state,
+    leadInstanceId: () => "manager-instance",
+    activeRole: () => "manager",
+    controllerScope: { kind: "root" },
+    supervisionRuntime: () => storage,
+    peerRuntime: () => peerStorage,
+    pi: {
+      getSessionName: () => undefined,
+      sendMessage: (message: { details: { id: string } }) => {
+        received.push(message.details.id);
+        entries.push(message as unknown as SessionEntry);
+      },
+    },
+    HERDSMAN_BUILD,
+    sameRuntimeBuild,
+    coordinationHealthy: () => true,
+    assertCurrentLeadCoordination: () => {},
+    managerDiagnostic: () => {},
+    managerDiagnosticEnabled: () => false,
+    listChiefMessagePaths,
+    drainCoordinationInbox,
+    currentChiefAuthority,
+    currentPeerPresenceValid: async () => true,
+    drainProjectMessages: async () => 0,
+    importResultBindings: () => {},
+  } as any);
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
+  t.after(() => {
+    runtime.beginShutdown();
+    runtime.shutdown();
+    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocket;
+    chief.release();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  process.env.HERDR_SOCKET_PATH = socket;
+  runtime.beginSession();
+  runtime.start(ctx);
+  await flush();
+
+  const ordinary = {
+    version: 2 as const,
+    build: chief.descriptor.build,
+    messagingProtocol: 1,
+    id: randomUUID(),
+    leaseId: chief.descriptor.leaseId,
+    kind: "chief_message" as const,
+    fromSessionId: chief.descriptor.piSessionId,
+    toSessionId: sessionId,
+    leadSessionId: sessionId,
+    text: "Ordinary message for the Manager",
+    createdAt: Date.now(),
+  };
+  const conflicting = { ...ordinary, id: randomUUID(), leaseId: randomUUID() };
+  const strict = { ...ordinary, id: randomUUID(), exactBuildRequired: true as const };
+  for (const record of [ordinary, conflicting, strict]) writeChiefMessage(record, storage);
+  await runtime.drainBoundary(ctx, "turn", { count: 0, bytes: 0 });
+  await runtime.drainBoundary(ctx, "turn", { count: 0, bytes: 0 });
+
+  assert.deepEqual(received, [ordinary.id]);
+  const pending = listChiefMessagePaths(storage, sessionId).map(readChiefMessage);
+  assert.ok(pending.some((record) => record.id === strict.id));
 });
 
 test("recipient boundary drains preserve steering eligibility and disable extra triggers", async () => {

@@ -1,4 +1,10 @@
 import {
+  isMessagingProtocol,
+  MESSAGING_PROTOCOL,
+  messagingProtocolIssue,
+  type RuntimeBuild,
+} from "./compatibility.ts";
+import {
   mkdirSync,
   chmodSync,
   lstatSync,
@@ -35,6 +41,8 @@ export type SavedPeerMachine = Readonly<{
   reachable: boolean;
 }>;
 export type RemotePeerSnapshot = Readonly<{
+  messagingProtocol?: number;
+  build?: unknown;
   dataRoot: string;
   peers: Array<{
     role?: string;
@@ -50,12 +58,25 @@ export type RemotePeerSnapshot = Readonly<{
     tabId?: string;
     sessionKind?: "ordinary" | "managed";
     build?: unknown;
+    messagingProtocol?: number;
     /** Owner-verified mixed-role eligibility flags reported by the endpoint probe. */
     independentLead?: boolean;
     activeManager?: boolean;
   }>;
   ordinaryLeadsComplete?: boolean;
 }>;
+
+export function remotePeerMessagingIssue(
+  local: RuntimeBuild,
+  bridge: RemotePeerSnapshot,
+  peer: RemotePeerSnapshot["peers"][number],
+): ReturnType<typeof messagingProtocolIssue> {
+  if (bridge.messagingProtocol !== MESSAGING_PROTOCOL)
+    return isMessagingProtocol(bridge.messagingProtocol)
+      ? "messaging_protocol_unsupported"
+      : "messaging_protocol_unverified";
+  return messagingProtocolIssue(local, peer);
+}
 
 export function peerRecoveryRequest(
   request: Readonly<{
@@ -576,12 +597,15 @@ export async function probePeerEndpoint(
     throw new Error("Peer endpoint returned invalid probe data");
   const snapshot = probe as RemotePeerSnapshot;
   if (
+    (snapshot.messagingProtocol !== undefined &&
+      !isMessagingProtocol(snapshot.messagingProtocol)) ||
     snapshot.peers.some(
       (peer) =>
         !peer ||
         typeof peer !== "object" ||
         typeof peer.piSessionId !== "string" ||
         peer.piSessionId.length === 0 ||
+        (peer.messagingProtocol !== undefined && !isMessagingProtocol(peer.messagingProtocol)) ||
         !peer.claim ||
         typeof peer.claim.id !== "string" ||
         peer.claim.id.length === 0 ||

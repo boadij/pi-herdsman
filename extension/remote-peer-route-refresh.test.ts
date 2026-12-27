@@ -191,6 +191,8 @@ const machine = (id: string, reachable = true): Machine => ({
 });
 const snapshot = (peers: Snapshot["peers"], root = dataRoot): Snapshot => ({
   dataRoot: root,
+  build: support.HERDSMAN_BUILD,
+  messagingProtocol: compatibility.MESSAGING_PROTOCOL,
   peers,
   ordinaryLeadsComplete: true,
 });
@@ -199,6 +201,7 @@ const remote = (id: string, generation = `${id}-generation`, build?: unknown) =>
   piSessionId: id,
   claim: { id: generation },
   build: build ?? support.HERDSMAN_BUILD,
+  messagingProtocol: compatibility.MESSAGING_PROTOCOL,
 });
 const gate = <T>() => {
   let resolve!: (value: T) => void;
@@ -631,6 +634,8 @@ test("outbound delivery pauses with federation and resumes using the current env
   t.after(f.close);
   const id = "22222222-2222-4222-8222-222222222222";
   const record = {
+    build: support.HERDSMAN_BUILD,
+    messagingProtocol: 1,
     id,
     fromSessionId: self,
     toSessionId: "peer-B",
@@ -643,6 +648,7 @@ test("outbound delivery pauses with federation and resumes using the current env
       attachments: [],
       recipientClaimId: generation,
       correspondence: {
+        messagingProtocol: 1,
         role: "manager",
         originSession: self,
         recipientSession: "peer-B",
@@ -684,6 +690,8 @@ test("later machine uses outbound retargeted during earlier machine processing",
   t.after(f.close);
   const makeOutbound = (id: string, machineId: string, recipient: string) => {
     const record = {
+      build: support.HERDSMAN_BUILD,
+      messagingProtocol: 1,
       id,
       fromSessionId: self,
       toSessionId: recipient,
@@ -696,6 +704,7 @@ test("later machine uses outbound retargeted during earlier machine processing",
         attachments: [],
         recipientClaimId: generation,
         correspondence: {
+          messagingProtocol: 1,
           role: "manager",
           originSession: self,
           recipientSession: recipient,
@@ -751,6 +760,8 @@ test("later machine skips outbound removed during earlier machine processing", a
   t.after(f.close);
   const makeOutbound = (id: string, machineId: string, recipient: string) => {
     const record = {
+      build: support.HERDSMAN_BUILD,
+      messagingProtocol: 1,
       id,
       fromSessionId: self,
       toSessionId: recipient,
@@ -762,6 +773,7 @@ test("later machine skips outbound removed during earlier machine processing", a
       attachments: [],
       recipientClaimId: `${recipient}-generation`,
       correspondence: {
+        messagingProtocol: 1,
         role: "manager",
         originSession: self,
         recipientSession: recipient,
@@ -1158,6 +1170,7 @@ test("outbound correspondence merges newly captured partial origin metadata", as
   nextSnapshots = [snapshot([remote("peer-old")]), snapshot([remote("peer-old")])];
   await list(f.runtime, f.context);
   const correspondence = realCorrespondence.createPeerCorrespondence({
+    messagingProtocol: 1,
     originSession: self,
     originGeneration: claim.id,
     recipientSession: "peer-old",
@@ -1541,6 +1554,7 @@ test("build diagnostics exclude unverified and incompatible peers but retain com
         ...remote("old-peer"),
         name: "Old worker",
         build: mismatchedBuild,
+        messagingProtocol: undefined,
       },
       { ...remote("missing-build"), name: "Missing build", build: undefined },
       {
@@ -1548,7 +1562,9 @@ test("build diagnostics exclude unverified and incompatible peers but retain com
         name: "Invalid build",
         build: { version: "x", sha256: "bad" },
       },
-      remote("compatible-peer"),
+      { ...remote("unsupported-peer"), name: "Unsupported peer", messagingProtocol: 2 },
+      { ...remote("malformed-peer"), name: "Malformed peer", messagingProtocol: 0 },
+      remote("compatible-peer", undefined, mismatchedBuild),
     ]);
   const result = await list(f.runtime, f.context);
   assert.deepEqual(
@@ -1558,13 +1574,13 @@ test("build diagnostics exclude unverified and incompatible peers but retain com
   assert.deepEqual(result.details?.remote_diagnostics, [
     {
       machine: "one",
-      reason: "build_mismatch",
+      reason: "messaging_protocol_unverified",
       peer: "Old worker",
-      local_build: compatibility.formatRuntimeBuild(support.HERDSMAN_BUILD),
-      remote_build: `v0.34.0 untrusted · ${mismatchedBuild.sha256.slice(0, 12)}`,
     },
-    { machine: "one", reason: "build_unverified", peer: "Missing build" },
-    { machine: "one", reason: "build_unverified", peer: "Invalid build" },
+    { machine: "one", reason: "messaging_protocol_unverified", peer: "Missing build" },
+    { machine: "one", reason: "messaging_protocol_unverified", peer: "Invalid build" },
+    { machine: "one", reason: "messaging_protocol_unsupported", peer: "Unsupported peer" },
+    { machine: "one", reason: "messaging_protocol_unverified", peer: "Malformed peer" },
   ]);
   assert.deepEqual(
     JSON.parse(result.content[0].text).remote_diagnostics,
@@ -1850,16 +1866,32 @@ test("partial discovery refreshes healthy routes, retains unavailable routes, an
   await assert.rejects(send(f.runtime, f.context, "offline-peer"), /not found|ambiguous/);
 });
 
-test("fresh send-time probe rejects incompatible or missing build metadata", async (t) => {
+test("fresh send-time probe rechecks both bridge and peer protocol before writing", async (t) => {
   const f = fixture();
   t.after(f.close);
   machines.push(machine("one"));
-  nextSnapshots = [snapshot([remote("peer")])];
-  await list(f.runtime, f.context);
-  for (const build of [support.OTHER_HERDSMAN_BUILD, undefined]) {
-    probeImpl = async () => snapshot([{ ...remote("peer"), build }]);
-    await assert.rejects(send(f.runtime, f.context, "peer"), /incompatible|build/i);
+  const peer = { ...remote("peer"), messagingProtocol: undefined };
+  const bridged = {
+    ...snapshot([peer]),
+    build: support.OTHER_HERDSMAN_BUILD,
+  };
+  nextSnapshots = [bridged];
+  assert.deepEqual(
+    (await list(f.runtime, f.context)).details.peers.map((entry: any) => entry.target),
+    [coordinatorTarget("manager", "peer")],
+  );
+  for (const changed of [
+    { ...bridged, peers: [{ ...peer, build: support.OTHER_HERDSMAN_BUILD }] },
+    { ...bridged, peers: [{ ...peer, messagingProtocol: 2 }] },
+    { ...bridged, messagingProtocol: 2 },
+  ]) {
+    probeImpl = async () => changed;
+    await assert.rejects(send(f.runtime, f.context, "peer"), /messaging protocol/i);
   }
+  assert.equal(acceptedEnvelopes.length, 0);
+  probeImpl = async () => bridged;
+  await send(f.runtime, f.context, "peer");
+  assert.equal(JSON.parse(acceptedEnvelopes[0]!).record.messagingProtocol, 1);
 });
 
 const writeSelfCoordinationState = (f: ReturnType<typeof fixture>, role: "lead" | "manager") => {

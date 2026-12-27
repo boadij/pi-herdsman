@@ -139,19 +139,19 @@ Turning off peer communication does not hide supervised Coordinators. See
 [Communication settings](configuration.md#peer-communication) and
 [Staff tools](staff.md).
 
-### Build mismatch
+### Different builds and build mismatch
 
-Chief also counts independently identified incompatible staff in the header
-and renders them as warning rows with `!` and `build mismatch`. Incompatible
-rows do not grant staff inspection, messaging, or control.
-They disappear after a successful fresh observation confirms build
-convergence. Ambiguous or conflicting identity/build evidence is not shown as
-a confidently identified mismatch.
+A different build does not by itself hide verified direct staff. Inspection
+and native focus depend on independently verified identity; ordinary messages
+additionally require a compatible messaging protocol. Control still requires
+an exact build match. The staff tools and supervision context show the
+available actions separately from build and messaging information.
 
-You may still be able to focus a verified incompatible direct report through
-Herdr. Incompatible Leads shown beneath a Manager in Chief's widget cannot be
-focused from those nested rows. See [Navigation](#navigation) for focus
-requirements.
+Observation-only build-mismatch rows may still appear as `!` and `build
+mismatch` when staff authority is not verified for an action. Ambiguous or
+conflicting evidence is not a confirmed build mismatch. Nested Leads never
+become direct staff targets through visibility. See [Navigation](#navigation)
+for the separate requirements for focus.
 
 ### Manager work and telemetry
 
