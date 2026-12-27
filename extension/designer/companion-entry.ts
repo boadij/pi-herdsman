@@ -141,7 +141,7 @@ export function configuredDesignerCompanion(
       }
       throw new DesignerRouteError("configuration");
     },
-    (route) => route !== undefined && enabled.has(route),
+    (route) => enabled.has(route),
     (route) => route === "lan" && !!env.DESIGNER_LAN_EXTERNAL_AUTHORITY,
   );
 }

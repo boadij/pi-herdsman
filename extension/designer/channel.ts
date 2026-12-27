@@ -111,7 +111,7 @@ function exact(message: Frame, ...fields: string[]) {
 
 export function relayDesignerChannel(socket: Socket, rotate?: () => Promise<string>) {
   let sequence = 0;
-  let ready = false;
+  let route: ContainerRoute | undefined;
   type Job = ReturnType<typeof deferred<unknown>> & {
     input: unknown;
     valid: () => boolean;
@@ -119,29 +119,27 @@ export function relayDesignerChannel(socket: Socket, rotate?: () => Promise<stri
   };
   let pending: Job | undefined;
   const waiting: Job[] = [];
-  const startup = deferred<ContainerRoute | undefined>();
+  const startup = deferred<ContainerRoute>();
   let rotating = false;
   let timer: NodeJS.Timeout | undefined = setTimeout(() => link.close(), timeout);
   const link = designerFraming(socket, (message) => {
-    if (!ready) {
+    if (!route) {
       if (
         message.kind !== "ready" ||
-        !(
-          exact(message, "kind") ||
-          (exact(message, "kind", "route") && isContainerRoute(message.route))
-        )
+        !exact(message, "kind", "route") ||
+        !isContainerRoute(message.route)
       )
         return link.close();
-      ready = true;
+      route = message.route;
       clearTimeout(timer);
-      startup.resolve(isContainerRoute(message.route) ? message.route : undefined);
+      startup.resolve(route);
       return;
     }
     if (message.kind === "rotate" && exact(message, "kind") && rotate && published && !rotating) {
       rotating = true;
       void rotate()
         .then((url) => {
-          if (!link.signal.aborted) link.send({ kind: "link", url });
+          if (!link.signal.aborted) link.send({ kind: "link", url, route });
           rotating = false;
         })
         .catch(link.close);
@@ -203,12 +201,12 @@ export function relayDesignerChannel(socket: Socket, rotate?: () => Promise<stri
     return job.promise;
   }
   async function decline(reason: keyof typeof routeFailures) {
-    if (!ready || published || link.signal.aborted) return;
+    if (!route || published || link.signal.aborted) return;
     await new Promise<void>((resolve) => {
       link.signal.addEventListener("abort", () => resolve(), { once: true });
       const deadline = setTimeout(link.close, 1000);
       try {
-        link.send({ kind: "unavailable", reason }, () => {
+        link.send({ kind: "unavailable", reason, route }, () => {
           clearTimeout(deadline);
           // Deliver the framed response before ending the stream.
           socket.end();
@@ -222,8 +220,8 @@ export function relayDesignerChannel(socket: Socket, rotate?: () => Promise<stri
   }
 
   function publish(url: string) {
-    if (!ready || published) throw unavailable();
-    link.send({ kind: "link", url });
+    if (!route || published) throw unavailable();
+    link.send({ kind: "link", url, route });
     published = true;
   }
   let published = false;
@@ -241,7 +239,7 @@ export function serveDesignerChannel(
   socket: Socket,
   isAuthorized: () => boolean,
   operation: (input: unknown) => unknown | Promise<unknown>,
-  route?: ContainerRoute,
+  route: ContainerRoute,
 ) {
   let sequence = 0;
   let published = false;
@@ -253,7 +251,8 @@ export function serveDesignerChannel(
     if (
       !published &&
       message.kind === "unavailable" &&
-      exact(message, "kind", "reason") &&
+      exact(message, "kind", "reason", "route") &&
+      message.route === route &&
       typeof message.reason === "string" &&
       Object.hasOwn(routeFailures, message.reason)
     ) {
@@ -263,7 +262,8 @@ export function serveDesignerChannel(
     if (!published || (renewal && message.kind === "link")) {
       if (
         message.kind !== "link" ||
-        !exact(message, "kind", "url") ||
+        !exact(message, "kind", "url", "route") ||
+        message.route !== route ||
         typeof message.url !== "string" ||
         !isAuthorized()
       )
@@ -324,16 +324,15 @@ export function serveDesignerChannel(
   link.signal.addEventListener("abort", closed, { once: true });
   try {
     if (link.signal.aborted) closed();
-    else if (isAuthorized()) {
+    else if (isContainerRoute(route) && isAuthorized()) {
       deadline = setTimeout(link.close, timeout);
-      link.send({ kind: "ready", ...(route && { route }) });
+      link.send({ kind: "ready", route });
     } else link.close();
   } catch {
     link.close();
   }
   async function rotate() {
-    if (!route || !published || renewal || link.signal.aborted || !isAuthorized())
-      throw unavailable();
+    if (!published || renewal || link.signal.aborted || !isAuthorized()) throw unavailable();
     const result = deferred<string>();
     renewal = result;
     renewalTimer = setTimeout(link.close, timeout);

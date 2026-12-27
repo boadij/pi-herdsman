@@ -283,7 +283,8 @@ docker compose config --format json | jq -e '
 '
 ```
 
-Do not start a deployment with mixed references. For an existing deployment,
+Do not start a deployment with mixed references. Designer rejects incompatible
+private protocol messages rather than falling back to another route. For an existing deployment,
 `docker compose images` also lets you compare the image IDs of the three
 containers; equal mutable tags in a render do not prove equal running images.
 

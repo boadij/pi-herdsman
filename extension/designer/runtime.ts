@@ -165,7 +165,7 @@ export function createDesignerRuntime(
           throw new Error("Designer access changed");
         return { url };
       }
-      return bindCompanion(access, () => createConnection(ipc), route.kind);
+      return bindCompanion(access, ipc, route.kind);
     }
     const initial = access();
     const selected = route.kind === "lan" ? route.selected : undefined;
@@ -216,12 +216,8 @@ export function createDesignerRuntime(
 
   // Internal entry for an explicitly authorized launch on a provisioned stream.
   // The access callback must remain bound to the exact owning Pi session.
-  async function bindCompanion(
-    access: () => Access,
-    stream: Socket | (() => Socket),
-    route?: ContainerRoute,
-  ) {
-    let socket = typeof stream === "function" ? undefined : stream;
+  async function bindCompanion(access: () => Access, ipc: string, route: ContainerRoute) {
+    let socket: Socket | undefined;
     try {
       const initial = access();
       const matches = captureAccess(initial);
@@ -238,28 +234,25 @@ export function createDesignerRuntime(
         }
       }
       const { edits, operation } = designerOperations(initial, authorized);
-      if (!socket && typeof stream === "function") {
-        socket = stream();
-        connecting = socket;
-        const timer = setTimeout(() => socket?.destroy(), 3000);
-        try {
-          await Promise.race([
-            once(socket, "connect"),
-            once(socket, "close").then(() => {
-              throw new Error("Designer companion IPC unavailable");
-            }),
-          ]);
-        } finally {
-          clearTimeout(timer);
-          if (connecting === socket) connecting = undefined;
-        }
+      socket = createConnection(ipc);
+      connecting = socket;
+      const timer = setTimeout(() => socket?.destroy(), 3000);
+      try {
+        await Promise.race([
+          once(socket, "connect"),
+          once(socket, "close").then(() => {
+            throw new Error("Designer companion IPC unavailable");
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        if (connecting === socket) connecting = undefined;
       }
-      if (!socket || generation !== binding || !authorized())
-        throw new Error("Designer access changed");
+      if (generation !== binding || !authorized()) throw new Error("Designer access changed");
       const channel = serveDesignerChannel(socket, authorized, operation, route);
       if (!channel.signal.aborted) {
         privateChannel = channel;
-        privateRoute = route && { kind: route, matches, edits };
+        privateRoute = { kind: route, matches, edits };
         channel.signal.addEventListener(
           "abort",
           () => {
@@ -291,7 +284,6 @@ export function createDesignerRuntime(
   return {
     open,
     close,
-    bindCompanion,
     containerConfigured,
     containerRouteVisible,
     draftAtRisk,

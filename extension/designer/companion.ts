@@ -12,11 +12,9 @@ type RouteLease = {
 // Each accepted stream owns its slot until listener and route cleanup settle.
 export function createDesignerCompanion(
   assetDirectory: string,
-  endpoints:
-    | readonly [CompanionEndpoint, CompanionEndpoint]
-    | ((slot: number, route: ContainerRoute | undefined) => Promise<RouteLease>),
-  routeEnabled: (route: ContainerRoute | undefined) => boolean = () => true,
-  firstSlotOnly: (route: ContainerRoute | undefined) => boolean = () => false,
+  prepare: (slot: number, route: ContainerRoute) => Promise<RouteLease>,
+  routeEnabled: (route: ContainerRoute) => boolean,
+  firstSlotOnly: (route: ContainerRoute) => boolean = () => false,
 ) {
   const slots = [{ reserved: false }, { reserved: false }];
 
@@ -32,7 +30,6 @@ export function createDesignerCompanion(
     let monitor: NodeJS.Timeout | undefined;
     let closing: Promise<void> | undefined;
     let started = false;
-    let route: ContainerRoute | undefined;
     const channel = relayDesignerChannel(socket, async () => {
       if (!listener || !started || (routeLease?.verify && !(await routeLease.verify())))
         throw new Error("Designer route unavailable");
@@ -58,11 +55,7 @@ export function createDesignerCompanion(
     channel.signal.addEventListener("abort", () => void close().catch(() => {}), { once: true });
     try {
       greeting++;
-      try {
-        route = await channel.ready;
-      } finally {
-        greeting--;
-      }
+      const route = await channel.ready.finally(() => greeting--);
       if (!routeEnabled(route)) throw new DesignerRouteError("route-not-enabled");
       if (channel.signal.aborted) throw new Error("Designer private channel unavailable");
       const index = firstSlotOnly(route) ? 0 : slots.findIndex((slot) => !slot.reserved);
@@ -70,10 +63,7 @@ export function createDesignerCompanion(
       if (!available || available.reserved) throw new DesignerRouteError("busy");
       slot = available;
       slot.reserved = true;
-      routeLease =
-        typeof endpoints === "function"
-          ? await endpoints(index, route)
-          : { endpoint: endpoints[index] };
+      routeLease = await prepare(index, route);
       routeLease.signal?.addEventListener("abort", channel.close, { once: true });
       if (channel.signal.aborted || routeLease.signal?.aborted)
         throw new Error("Designer private channel unavailable");
@@ -104,11 +94,9 @@ export function createDesignerCompanion(
       }
       return { close, signal: channel.signal };
     } catch (error) {
-      if (route || (error instanceof DesignerRouteError && error.reason !== "busy")) {
-        // Revoke any partially initialized browser listener before reporting an error.
-        listener?.revoke();
-        await channel.decline(error instanceof DesignerRouteError ? error.reason : "startup");
-      }
+      // Revoke any partially initialized browser listener before reporting an error.
+      listener?.revoke();
+      await channel.decline(error instanceof DesignerRouteError ? error.reason : "startup");
       channel.close();
       await cleanup();
       throw error;

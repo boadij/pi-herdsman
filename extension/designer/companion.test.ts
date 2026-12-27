@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { relayDesignerChannel, serveDesignerChannel } from "./channel.ts";
 import { createDesignerCompanion } from "./companion.ts";
-import { createDesignerRuntime } from "./runtime.ts";
+import { createEditSession } from "./edit-session.ts";
 
 const unix = { skip: process.platform === "win32", timeout: 10_000 };
 
@@ -81,16 +81,19 @@ test(
       { listen: { path: a }, origin: "http://first.invalid" },
       { listen: { path: b }, origin: "http://second.invalid" },
     ] as const;
-    const pool = createDesignerCompanion(directory, endpoints);
-    const access = { cwd: directory, editing: "core-lead", trusted: true } as const;
+    const createPool = () =>
+      createDesignerCompanion(
+        directory,
+        async (slot) => ({ endpoint: endpoints[slot] }),
+        (route) => route === "host",
+      );
+    const pool = createPool();
     async function launch(service: typeof pool, pair: Awaited<ReturnType<typeof connect>>) {
-      const runtime = createDesignerRuntime(directory);
-      const [lease, link] = await Promise.all([
-        service.open(pair.companion),
-        runtime.bindCompanion(() => access, pair.pi),
-      ]);
+      const edits = createEditSession({ projectRoot: directory, editing: "core-lead" });
+      const pi = serveDesignerChannel(pair.pi, () => true, edits.operation, "host");
+      const [lease, link] = await Promise.all([service.open(pair.companion), pi.url]);
       t.after(lease.close);
-      return { lease, url: new URL(link.url), pi: pair.pi };
+      return { lease, url: new URL(link), pi: pair.pi };
     }
 
     // A preemptive same-UID initiator may claim the first slot, but receives
@@ -118,14 +121,17 @@ test(
 
     const third = await connect();
     const closed = once(third.pi, "close");
-    let bytes = 0;
-    third.pi.on("data", (chunk: Buffer) => {
-      bytes += chunk.length;
-    });
-    third.pi.write(frame({ v: 1, kind: "ready" }));
-    await assert.rejects(pool.open(third.companion), /busy/);
+    const denied = serveDesignerChannel(
+      third.pi,
+      () => true,
+      () => assert.fail(),
+      "host",
+    );
+    await Promise.all([
+      assert.rejects(pool.open(third.companion), /busy/),
+      assert.rejects(denied.url, /busy/),
+    ]);
     await closed;
-    assert.equal(bytes, 0);
 
     const disconnected = once(first.pi, "close");
     first.pi.destroy();
@@ -149,7 +155,7 @@ test(
     );
 
     await Promise.all([replacement.lease.close(), second.lease.close()]);
-    const restarted = await launch(createDesignerCompanion(directory, endpoints), await connect());
+    const restarted = await launch(createPool(), await connect());
     assert.equal((await post(a, replacement.url, begin)).status, 401);
     assert.deepEqual(await post(a, restarted.url, draft), { status: 200, body: null });
   },
@@ -191,10 +197,11 @@ test("companion rechecks route policy after preparation and before bind", unix, 
 async function heldInventory(t: TestContext, authorized = () => true) {
   const { directory, connect } = await fixture(t);
   const a = join(directory, "a");
-  const pool = createDesignerCompanion(directory, [
-    { listen: { path: a }, origin: "http://first.invalid" },
-    { listen: { path: join(directory, "b") }, origin: "http://second.invalid" },
-  ]);
+  const pool = createDesignerCompanion(
+    directory,
+    async () => ({ endpoint: { listen: { path: a }, origin: "http://first.invalid" } }),
+    (route) => route === "host",
+  );
   const { pi, companion } = await connect();
   const calls: unknown[] = [];
   let release!: () => void;
@@ -205,14 +212,19 @@ async function heldInventory(t: TestContext, authorized = () => true) {
   const inventory = new Promise<void>((resolve) => {
     entered = resolve;
   });
-  const peer = serveDesignerChannel(pi, authorized, async (input) => {
-    calls.push(input);
-    if ((input as { type: string }).type === "inventory") {
-      entered();
-      await held;
-    }
-    return input;
-  });
+  const peer = serveDesignerChannel(
+    pi,
+    authorized,
+    async (input) => {
+      calls.push(input);
+      if ((input as { type: string }).type === "inventory") {
+        entered();
+        await held;
+      }
+      return input;
+    },
+    "host",
+  );
   const [lease, link] = await Promise.all([pool.open(companion), peer.url]);
   t.after(() => {
     release();
@@ -279,6 +291,28 @@ for (const reason of ["EOF", "expiry", "explicit revoke", "Pi authority"] as con
   });
 }
 
+test("Pi refuses link frames without the requested route", unix, async (t) => {
+  const { connect } = await fixture(t);
+  for (const fields of [{}, { route: "unknown" }, { route: "lan" }]) {
+    const { pi, companion } = await connect();
+    const client = serveDesignerChannel(
+      pi,
+      () => true,
+      () => assert.fail(),
+      "host",
+    );
+    companion.write(
+      frame({
+        v: 1,
+        kind: "link",
+        url: "http://designer.invalid/#" + "a".repeat(43),
+        ...fields,
+      }),
+    );
+    await assert.rejects(client.url, /unavailable/);
+  }
+});
+
 function frame(value: unknown) {
   const payload = Buffer.from(JSON.stringify(value));
   const size = Buffer.alloc(4);
@@ -293,8 +327,10 @@ test(
     const { connect } = await fixture(t);
     for (const malformed of [
       Buffer.from([0xff, 0xff, 0xff, 0xff]),
-      frame({ v: 2, kind: "ready" }),
-      frame({ v: 1, kind: "ready", target: "other" }),
+      frame({ v: 2, kind: "ready", route: "host" }),
+      frame({ v: 1, kind: "ready" }),
+      frame({ v: 1, kind: "ready", route: "unknown" }),
+      frame({ v: 1, kind: "ready", route: "host", target: "other" }),
     ]) {
       const { pi, companion } = await connect();
       const relay = relayDesignerChannel(companion);
@@ -304,10 +340,10 @@ test(
 
     const { pi, companion } = await connect();
     const relay = relayDesignerChannel(companion);
-    const ready = frame({ v: 1, kind: "ready" });
+    const ready = frame({ v: 1, kind: "ready", route: "host" });
     pi.write(ready.subarray(0, 3));
     pi.write(ready.subarray(3));
-    await relay.ready;
+    assert.equal(await relay.ready, "host");
     relay.publish("http://designer.invalid/#" + "a".repeat(43));
     const first = relay.operation({ type: "draft" });
     pi.write(frame({ v: 1, kind: "result", id: 1, output: null }));
