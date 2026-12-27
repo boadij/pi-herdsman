@@ -329,6 +329,47 @@ test("Delegation settings allow editing while Off and write only when saved", as
   ]);
 });
 
+test("automatic session name settings persist only a changed selection", async (t) => {
+  t.after(() => updateConfig("automaticSessionNames", undefined));
+  const setting = "automatic-session-names";
+  const choices = [setting, undefined, setting, "on", setting, "off", undefined];
+  const writes: unknown[][] = [];
+  const notices: string[] = [];
+  const runtime = createLeadCommandRuntime({
+    readConfig,
+    updateConfig: (key: "automaticSessionNames", value: boolean) => {
+      writes.push([key, value]);
+      updateConfig(key, value);
+    },
+    selectMenu: async (_ctx: unknown, title: string, items: MenuRow[], selected?: string) => {
+      const current = choices.length === 1 ? "Off" : "On";
+      if (title === "Automatic session names") {
+        assert.equal(selected, "on");
+        assert.deepEqual(
+          items.map((item) => item.value),
+          ["on", "off"],
+        );
+      } else {
+        const row = items.find((item) => item.value === setting);
+        assert.equal(row?.description, current);
+        assert.equal(row?.searchText, "title rename resume");
+        if (choices.length < 7) assert.equal(selected, setting);
+      }
+      return choices.shift();
+    },
+  } as any);
+  await runtime.openSettingsCategory(
+    {
+      isProjectTrusted: () => false,
+      ui: { notify: (message: string) => notices.push(message) },
+    } as any,
+    "sessions",
+  );
+  assert.deepEqual(writes, [["automaticSessionNames", false]]);
+  assert.equal(readConfig().automaticSessionNames, false);
+  assert.deepEqual(notices, ["Automatic session names: Off."]);
+});
+
 test("numeric Settings retry invalid input and failed writes, cancel and restore defaults", async () => {
   for (const [category, setting, key, preset, custom] of [
     ["interface", "status-widget-rows", "statusWidgetMaxRows", "5", 100],
@@ -1214,6 +1255,7 @@ test("Settings categories expose canonical rows, values and contextual help", as
       "sessions",
       [
         ["default-lead-execution", "Flexible"],
+        ["automatic-session-names", "On"],
         ["context-retirement", "On · Global"],
         ["message-limits", "Files 4097 B · Messages 16 KiB"],
       ],

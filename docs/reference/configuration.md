@@ -115,6 +115,7 @@ schema is:
   "allowAgentModelOverrides": false,
   "allowedAgentModels": [],
   "defaultLeadExecution": "flexible",
+  "automaticSessionNames": true,
   "spawnPlacement": "subtree",
   "contextRetirement": true,
   "autoActivateManager": false,
@@ -144,6 +145,7 @@ An absent file means these defaults:
 | `allowAgentModelOverrides`               |              false | boolean; global-only                                                          |
 | `allowedAgentModels`                     |               `[]` | array of unique, nonempty model IDs; global-only                              |
 | `defaultLeadExecution`                   |         `flexible` | `flexible`, `orchestrate`                                                     |
+| `automaticSessionNames`                  |             `true` | Boolean; name ordinary sessions by role or profile                            |
 | `spawnPlacement`                         |          `subtree` | `tab`, `subtree`, `split`                                                     |
 | `contextRetirement`                      |               true | boolean                                                                       |
 | `autoActivateManager`                    |              false | boolean                                                                       |
@@ -213,6 +215,13 @@ Lead session that has no persisted execution choice. Its values select
 `flexible-lead` or `orchestrator-lead`; it does not change a running session,
 and an existing session choice takes precedence. Manager-created assigned Leads
 use their assigned launch profile instead.
+
+`automaticSessionNames` is global to the Pi profile and defaults to `true`.
+Change it in `/herdsman` → **Settings** → **Sessions & agents** → **Automatic session names**.
+Off leaves naming to Pi or other extensions; Herdsman generates no ordinary
+session titles and does not clear or immediately rename existing sessions.
+Assigned Leads and managed Agents are unaffected. See [Native Pi session names](commands.md#native-pi-session-names)
+for the tradeoff in Pi’s resume picker.
 
 `inlineAttachmentLimitBytes` applies per file. In ordinary coordination
 messages, supported complete strict UTF-8 text is delivered only when both

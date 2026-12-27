@@ -28,6 +28,7 @@ export type HerdsmanConfig = {
   maxAgentDepth: number;
   spawnPlacement: SpawnPlacement;
   defaultLeadExecution: LeadExecutionMode;
+  automaticSessionNames: boolean;
   contextRetirement: boolean;
   peerCommunicationEnabled: boolean;
   peerFederationEnabled: boolean;
@@ -65,6 +66,7 @@ export const DEFAULT_CONFIG: HerdsmanConfig = {
   maxAgentDepth: DEFAULT_MAX_AGENT_DEPTH,
   spawnPlacement: "subtree",
   defaultLeadExecution: "flexible",
+  automaticSessionNames: true,
   contextRetirement: true,
   peerCommunicationEnabled: true,
   peerFederationEnabled: true,
@@ -114,6 +116,7 @@ const CONFIG_KEYS = new Set<ConfigKey>([
   "maxAgentDepth",
   "spawnPlacement",
   "defaultLeadExecution",
+  "automaticSessionNames",
   "contextRetirement",
   "peerCommunicationEnabled",
   "peerFederationEnabled",
@@ -237,7 +240,11 @@ function parseRawConfig(content: string): Partial<HerdsmanConfig> {
       throw new Error("Invalid Pi Herdsman config field contextRetirement");
     result.contextRetirement = record.contextRetirement;
   }
-  for (const key of ["peerCommunicationEnabled", "peerFederationEnabled"] as const)
+  for (const key of [
+    "automaticSessionNames",
+    "peerCommunicationEnabled",
+    "peerFederationEnabled",
+  ] as const)
     if (key in record) {
       if (typeof record[key] !== "boolean")
         throw new Error(`Invalid Pi Herdsman config field ${key}`);
@@ -772,7 +779,9 @@ export function updateConfig<K extends ConfigKey>(
       if (key === "contextRetirement" && typeof value !== "boolean")
         throw new Error("Invalid Pi Herdsman config field contextRetirement");
       if (
-        (key === "peerCommunicationEnabled" || key === "peerFederationEnabled") &&
+        (key === "automaticSessionNames" ||
+          key === "peerCommunicationEnabled" ||
+          key === "peerFederationEnabled") &&
         typeof value !== "boolean"
       )
         throw new Error(`Invalid Pi Herdsman config field ${key}`);

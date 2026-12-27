@@ -81,6 +81,7 @@ Neither menu depends on live Agent discovery or definition resolution to render.
 | Category             | Setting                                      |
 | -------------------- | -------------------------------------------- |
 | `Sessions & agents`  | `Default Lead mode`                          |
+| `Sessions & agents`  | `Automatic session names`                    |
 | `Sessions & agents`  | `Finish Agents near context limit`           |
 | `Sessions & agents`  | `Message and file limits`                    |
 | `Manager`            | `Start Manager automatically`                |
@@ -496,7 +497,7 @@ authority rules as the slash commands.
 
 ## Native Pi session names
 
-Ordinary Lead sessions are automatically named **Flexible Lead** or
+By default, ordinary Lead sessions are automatically named **Flexible Lead** or
 **Orchestrator Lead** according to the effective profile, or use the name of
 their bound Lead definition. Verified active Managers and Chiefs use
 **Manager** and **Chief**. Herdsman updates names it owns after successful
@@ -509,7 +510,18 @@ session history. A native fork or clone does not inherit automatic naming
 ownership: any name decision Pi copies into the new history is preserved.
 Assigned Leads and managed Agents keep their existing naming conventions.
 
-A native name replaces Pi's first-message preview in the session selector.
+A native name replaces Pi's first-message preview in the resume picker
+(`/resume` or `pi -r`), where names make roles and profiles searchable and
+available in the named-only view.
+
+Use `/herdsman` → **Settings** → **Sessions & agents** → **Automatic session names**
+to turn ordinary session naming Off globally for this Pi profile. Off does
+not generate titles; it leaves naming to Pi or other extensions. Turn it
+off before starting a fresh session if another tool needs an unnamed
+session. Toggling the setting never clears or immediately renames sessions,
+so an existing role name can become stale while Off. Turning naming back
+On takes effect at the next normal reconciliation and preserves externally
+set names.
 
 ## Project Manager and Chief
 
