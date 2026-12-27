@@ -139,6 +139,9 @@ jobs:
           esac
           if [ -n "$SHARD" ]; then set -- "$@" "--test-shard=$SHARD"; fi
           npm run check -- "$@"
+      - name: Verify Designer settings through SSH login
+        if: ${{ matrix.os == 'ubuntu-latest' && needs.scope.outputs.test_scope == 'full' }}
+        run: sudo -n "$(command -v node)" --test scripts/designer-sshd-launch.test.mjs
 
   windows-bootstrap:
     name: Windows bootstrap acceptance
