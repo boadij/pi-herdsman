@@ -322,8 +322,16 @@ jobs:
             ' >/dev/null
           }
 
+          check_designer_restart() {
+            jq -e '
+              .services | [.["designer-web"], .["designer-helper"]] |
+              all(.restart == "unless-stopped")
+            ' >/dev/null
+          }
+
           base=$("${compose[@]}" config --format json)
           check_image ghcr.io/boadij/pi-herdsman:latest <<< "$base"
+          check_designer_restart <<< "$base"
           jq -e '
             def mounts: map([.source, (.read_only // false)]) | sort;
             .services as $s |
@@ -355,6 +363,7 @@ jobs:
           compose+=(-f compose.designer.yaml)
           host=$("${compose[@]}" config --format json)
           check_image ghcr.io/boadij/pi-herdsman:latest <<< "$host"
+          check_designer_restart <<< "$host"
           jq -e '
             .services as $s |
             $s.herdsman.environment.DESIGNER_CONTAINER_ROUTES == "tailscale,host" and
@@ -369,6 +378,7 @@ jobs:
           export DESIGNER_LAN_ADDRESS=192.168.10.8
           lan=$("${compose[@]}" config --format json)
           check_image ghcr.io/boadij/pi-herdsman:latest <<< "$lan"
+          check_designer_restart <<< "$lan"
           jq -e --argjson host "$host" '
             .services["designer-web"] as $web |
             .services.herdsman.environment.DESIGNER_CONTAINER_ROUTES == "tailscale,host,lan" and

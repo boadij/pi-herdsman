@@ -242,9 +242,11 @@ project. Separate projects have separate bridges and socket volumes, but
 identical host publications cannot run concurrently on one host.
 
 In the local Pi TUI, use [`/herdsman-designer`](../reference/commands.md#herdsman-designer)
-with `--tailscale` or `--lan` and confirm the requested route. Only one
-route is active per session. Docker-host loopback is not selectable from the
-command despite the published ports.
+without flags to open the picker. **This computer** stays on container loopback.
+The Compose route hint controls which provisioned choices to show: **Docker host**
+(picker only), **Local network (LAN)**, and **Tailscale**. The `--lan` and
+`--tailscale` shortcuts skip the picker and use the companion when its IPC is
+configured. Only one route is active per session.
 
 For Tailscale, the sidecar must be signed in and the tailnet must already have
 MagicDNS and HTTPS certificates enabled. The phone must be on the tailnet and
@@ -335,8 +337,8 @@ bringing the stack down, omit the optional Designer overlays to remove the
 host and LAN publications on the next start. The two-file Tailscale deployment
 still provisions the Tailscale Designer route.
 
-Acceptance testing of the published mappings and verification on a live
-tailnet are still pending.
+Disposable acceptance testing verified the Docker-host loopback mappings.
+It did not verify publication on a LAN interface or access on a live tailnet.
 
 ## Use a host bind mount
 

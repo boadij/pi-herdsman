@@ -62,11 +62,12 @@ services:
     cpus: 1
     mem_limit: 256m
     pids_limit: 64
-    restart: "no"
+    restart: unless-stopped
 
   designer-web:
     image: ${HERDSMAN_IMAGE:-ghcr.io/boadij/pi-herdsman:latest}
     build: .
+    restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     tmpfs:
