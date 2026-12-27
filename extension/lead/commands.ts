@@ -1756,6 +1756,14 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
               help: "Mode used for new ordinary Lead sessions without a saved choice. Existing sessions keep their mode.",
             },
             {
+              value: "automatic-session-names",
+              category: "sessions",
+              label: "Automatic session names",
+              description: config.automaticSessionNames ? "On" : "Off",
+              searchText: "title rename resume",
+              help: "Automatically name ordinary Lead, Manager and Chief sessions by role or profile. Turn off to let Pi or other extensions handle naming. Assigned Leads and Agents are unaffected.",
+            },
+            {
               value: "auto-activate-manager",
               category: "manager",
               label: "Start Manager automatically",
@@ -1897,6 +1905,32 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
         selectedSetting = selected;
         if (selected === "agent-layout") {
           await this.openPlacementMenu(ctx);
+        } else if (selected === "automatic-session-names") {
+          const current = config.automaticSessionNames ? "on" : "off";
+          const choice = await host.selectMenu(
+            ctx,
+            "Automatic session names",
+            markCurrent(
+              [
+                { value: "on", label: "On", description: "Name sessions by role or profile" },
+                {
+                  value: "off",
+                  label: "Off",
+                  description: "Leave session naming to Pi and other extensions",
+                },
+              ],
+              current,
+            ),
+            current,
+          );
+          if ((choice !== "on" && choice !== "off") || choice === current || ctx.signal?.aborted)
+            continue;
+          try {
+            host.updateConfig("automaticSessionNames", choice === "on");
+            ctx.ui.notify(`Automatic session names: ${choice === "on" ? "On" : "Off"}.`);
+          } catch (error) {
+            ctx.ui.notify(`Could not update “Automatic session names”: ${String(error)}`, "error");
+          }
         } else if (selected === "model-overrides") {
           const current = config.allowAgentModelOverrides ? "on" : "off";
           const choice = await host.selectMenu(
