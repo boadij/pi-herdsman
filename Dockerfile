@@ -300,6 +300,7 @@ COPY --link --chmod=0755 docker/pi-herdsman-peer /usr/local/bin/pi-herdsman-peer
 COPY --link --chmod=0444 docker/AGENTS.md /AGENTS.md
 COPY --link --chmod=0755 docker/entrypoint.sh /usr/local/bin/container-entrypoint
 COPY --link --chmod=0600 docker/sshd_config /etc/ssh/sshd_config
+COPY --link --chmod=0644 docker/designer-sshd-env.sh /usr/local/lib/designer-sshd-env.sh
 
 WORKDIR /home/herdsman
 
