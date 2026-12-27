@@ -47,6 +47,7 @@ test("Pi TUI offers the ordered routes and only opens after the selected route p
       draftAtRisk: () => undefined,
       captureDraft: () => () => true,
       containerConfigured: () => false,
+      containerRouteVisible: () => assert.fail("native picker must ignore the container hint"),
     },
     () => {
       lists++;
@@ -107,6 +108,61 @@ test("Pi TUI offers the ordered routes and only opens after the selected route p
   assert.deepEqual(prompts, [routes, routes, interfaces, routes, [serveNotice]]);
   assert.deepEqual(opened, ["loopback", lan.address, "tailscale"]);
   assert.equal(notices, 3);
+});
+
+test("container picker filters only displayed routes; flags and RPC ignore the hint", async () => {
+  const local = "This computer";
+  const lan = "Local network (LAN)";
+  const ts = "Tailscale";
+  for (const [ipc, hint, expected] of [
+    [undefined, "host", [local, lan, ts]],
+    ["/fixture.sock", undefined, [local, "Docker host", lan, ts]],
+    ["/fixture.sock", "tailscale", [local, ts]],
+    ["/fixture.sock", "host,lan", [local, "Docker host", lan]],
+    ["/fixture.sock", "host", [local, "Docker host"]],
+    ["/fixture.sock", "", [local]],
+  ] as const) {
+    const runtime = createDesignerRuntime(undefined, undefined, undefined, {
+      DESIGNER_COMPANION_IPC: ipc,
+      DESIGNER_CONTAINER_ROUTES: hint,
+    });
+    let selected = 0;
+    const opened: string[] = [];
+    const designer = createSessionDesigner(() => "tui", {
+      ...runtime,
+      open: async (_access, route) => {
+        opened.push(route!.kind);
+        return { url: "http://127.0.0.1:1234" };
+      },
+    });
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      cwd: tmpdir(),
+      sessionManager: { getSessionId: () => "test" },
+      isProjectTrusted: () => true,
+      ui: {
+        select: async (_: string, choices: string[]) => {
+          assert.deepEqual(choices, expected);
+          selected++;
+          return undefined;
+        },
+        confirm: async (_: string, notice: string) => {
+          assert.equal(notice, serveNotice);
+          return true;
+        },
+        notify: () => {},
+      },
+    } as unknown as ExtensionContext;
+    await designer.reset(ctx);
+    await designer.show(ctx);
+    await designer.show(ctx, "tailscale");
+    const rpc = { ...ctx, mode: "rpc" as const };
+    await designer.show(rpc);
+    await assert.rejects(designer.show(rpc, "tailscale"), /local Pi TUI/);
+    assert.deepEqual(opened, ["tailscale", "loopback"]);
+    assert.equal(selected, 1);
+  }
 });
 
 test(

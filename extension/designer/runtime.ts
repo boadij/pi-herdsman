@@ -284,7 +284,19 @@ export function createDesignerRuntime(
     }
   }
 
-  return { open, close, bindCompanion, containerConfigured, draftAtRisk, captureDraft };
+  function containerRouteVisible(kind: ContainerRoute) {
+    return env.DESIGNER_CONTAINER_ROUTES?.split(",").includes(kind) ?? true;
+  }
+
+  return {
+    open,
+    close,
+    bindCompanion,
+    containerConfigured,
+    containerRouteVisible,
+    draftAtRisk,
+    captureDraft,
+  };
 }
 
 const routeChoices = ["This computer", "Local network (LAN)", "Tailscale"];
@@ -293,7 +305,12 @@ export function createSessionDesigner(
   editing: (ctx: ExtensionContext) => DesignerContext["editing"],
   runtime: Pick<
     ReturnType<typeof createDesignerRuntime>,
-    "open" | "close" | "draftAtRisk" | "captureDraft" | "containerConfigured"
+    | "open"
+    | "close"
+    | "draftAtRisk"
+    | "captureDraft"
+    | "containerConfigured"
+    | "containerRouteVisible"
   > = createDesignerRuntime(),
   list = lanInterfaces,
 ) {
@@ -344,12 +361,15 @@ export function createSessionDesigner(
 
     let kind = requested ?? "loopback";
     if (requested === undefined && mode === "tui") {
-      const choice = await ctx.ui.select("How would you like to access Designer?", [
+      const choices = [
         routeChoices[0],
-        ...(container ? ["Docker host"] : []),
-        ...routeChoices.slice(1),
-      ]);
+        ...(container && runtime.containerRouteVisible("host") ? ["Docker host"] : []),
+        ...(!container || runtime.containerRouteVisible("lan") ? [routeChoices[1]] : []),
+        ...(!container || runtime.containerRouteVisible("tailscale") ? [routeChoices[2]] : []),
+      ];
+      const choice = await ctx.ui.select("How would you like to access Designer?", choices);
       if (choice === undefined) return;
+      if (!choices.includes(choice)) throw new Error("Unknown Designer access route");
       if (choice === routeChoices[0]) kind = "loopback";
       else if (container && choice === "Docker host") kind = "host";
       else if (choice === routeChoices[1]) kind = "lan";
