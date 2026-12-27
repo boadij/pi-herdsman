@@ -3480,7 +3480,9 @@ test("lead rejects a remote chief with mismatched physical identity", async () =
   }
 });
 
-test("chief activation reports unresolved mailbox state instead of owned work", async () => {
+test("chief activation reports unresolved mailbox state instead of owned work", async (t) => {
+  const { updateConfig } = await import("./config.ts");
+  t.after(() => updateConfig("automaticSessionNames", undefined));
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "lead-pane";
   process.env.HERDR_TAB_ID = "lead-tab";
@@ -3566,7 +3568,27 @@ test("chief activation reports unresolved mailbox state instead of owned work", 
     assert.doesNotMatch(restored, /ProjectAssignment/);
     assert.doesNotMatch(restored, /verified Chief for this Pi session/);
     assert.doesNotMatch(restored, /workspace-neutral supervision/);
+
+    updateConfig("automaticSessionNames", false);
+    const namedBranch = [...pi.entries];
+    await command.handler("", context);
+    assert.ok(pi.pi.getActiveTools().includes("list_staff"));
+    assert.equal(pi.pi.getSessionName(), "Flexible Lead");
+    assert.deepEqual(
+      pi.entries
+        .slice(namedBranch.length)
+        .filter(
+          (entry: any) =>
+            entry.type === "session_info" || entry.customType === "pi-herdsman-session-name-owner",
+        ),
+      [],
+    );
+    pi.pi.setSessionName("My external title");
+    updateConfig("automaticSessionNames", undefined);
+    await pi.commandOptions.get("chief-leave").handler("", context);
+    assert.equal(pi.pi.getSessionName(), "My external title");
   } finally {
+    await pi.events.get("session_shutdown")?.[0]();
     realFs.rmSync(mailbox, { recursive: true, force: true });
     realFs.rmSync(flexibleRole, { force: true });
     delete process.env.HERDR_PANE_ID;
@@ -4990,7 +5012,9 @@ test("persisted Chief projects intrinsic skill loading only for a valid profile"
   }
 });
 
-test("replaced Lead strategy keeps its protected charter and coordination tools", async () => {
+test("replaced Lead strategy keeps its protected charter and coordination tools", async (t) => {
+  const { updateConfig } = await import("./config.ts");
+  t.after(() => updateConfig("automaticSessionNames", undefined));
   setLeadEnvironment();
   realFs.mkdirSync(join(PI_AGENT_ROOT, "coordinators", "leads"), {
     recursive: true,
@@ -5028,7 +5052,32 @@ test("replaced Lead strategy keeps its protected charter and coordination tools"
   context.ui.notify = (message: string) => notices.push(message);
   registerExtension!(pi.pi as never);
   try {
+    updateConfig("automaticSessionNames", false);
     await pi.events.get("session_start")![0](undefined, context);
+    const unnamedFlexibleBranch = [...pi.entries];
+    const namingEntries = () =>
+      pi.entries.filter(
+        (entry: any) =>
+          entry.type === "session_info" || entry.customType === "pi-herdsman-session-name-owner",
+      );
+    assert.deepEqual(namingEntries(), []);
+    await pi.commandOptions.get("lead-orchestrate").handler("", context);
+    assert.deepEqual(namingEntries(), []);
+    const profileEvent = {
+      systemPromptOptions: { sections: emptyPromptSections(), contextFiles: [] },
+    };
+    await invokeBeforeAgentStart(pi, profileEvent, context);
+    assert.match(
+      profileEvent.systemPromptOptions.sections.pi_herdsman_lead_execution,
+      /Custom Lead strategy/,
+    );
+    const currentBranch = context.sessionManager.getBranch;
+    context.sessionManager.getBranch = () => unnamedFlexibleBranch;
+    await pi.events.get("session_tree")![0](undefined, context);
+    assert.deepEqual(namingEntries(), []);
+    context.sessionManager.getBranch = currentBranch;
+    updateConfig("automaticSessionNames", undefined);
+    await pi.commandOptions.get("lead-flexible").handler("", context);
     const flexibleBranch = [...pi.entries];
     await pi.commandOptions.get("lead-orchestrate").handler("", context);
     assert.equal(pi.pi.getSessionName(), "Orchestrator Lead");
@@ -5608,6 +5657,9 @@ test("native managed-Agent restore quarantines malformed and conflicting exact-s
 });
 
 test("managed Lead prompt keeps the managed charter with an assigned session", async (t) => {
+  const { updateConfig } = await import("./config.ts");
+  updateConfig("automaticSessionNames", false);
+  t.after(() => updateConfig("automaticSessionNames", undefined));
   t.after(setLeadEnvironment);
   setLeadEnvironment();
   const roleDirectory = join(PI_AGENT_ROOT, "coordinators", "leads");
@@ -5669,6 +5721,13 @@ test("managed Lead prompt keeps the managed charter with an assigned session", a
     registerExtension!(pi.pi as never);
     await pi.events.get("session_start")![0](undefined, context);
     assert.equal(pi.pi.getSessionName(), `Lead · ${branch}`);
+    const nameEntry = (pi.entries as SessionEntry[]).find((entry) => entry.type === "session_info");
+    const ownerEntry = (pi.entries as SessionEntry[]).find(
+      (entry) => entry.type === "custom" && entry.customType === "pi-herdsman-session-name-owner",
+    );
+    assert.equal(nameEntry?.name, `Lead · ${branch}`);
+    assert.equal(ownerEntry?.type, "custom");
+    assert.deepEqual(ownerEntry.data, { sessionId, nameEntryId: nameEntry.id });
     assert.ok(pi.pi.getActiveTools().includes("codemode"));
     assert.ok(!pi.pi.getActiveTools().includes("bash"));
     const toolCall = pi.events.get("tool_call")![0] as (
@@ -7472,7 +7531,10 @@ test("supervised Coordinator defers startup, then publishes only with exact laun
   }
 });
 
-test("delegating roster discovery failure does not abort managed startup", async () => {
+test("delegating roster discovery failure does not abort managed startup", async (t) => {
+  const { updateConfig } = await import("./config.ts");
+  updateConfig("automaticSessionNames", false);
+  t.after(() => updateConfig("automaticSessionNames", undefined));
   const mailbox = setAgentEnvironment("roster-failure-agent", ["scout"]);
   const state = managedState("roster-failure-agent");
   writeAgentState(mailbox, state);
@@ -7497,6 +7559,16 @@ test("delegating roster discovery failure does not abort managed startup", async
     assert.equal(sessionStartHandlers.length, 2);
     await sessionStartHandlers[0](undefined, context);
     assert.equal(pi.pi.getSessionName(), "agent · roster-failure-agent");
+    const nameEntry = (pi.entries as SessionEntry[]).find((entry) => entry.type === "session_info");
+    const ownerEntry = (pi.entries as SessionEntry[]).find(
+      (entry) => entry.type === "custom" && entry.customType === "pi-herdsman-session-name-owner",
+    );
+    assert.equal(nameEntry?.name, "agent · roster-failure-agent");
+    assert.equal(ownerEntry?.type, "custom");
+    assert.deepEqual(ownerEntry.data, {
+      sessionId: context.sessionManager.getSessionId(),
+      nameEntryId: nameEntry.id,
+    });
     assert.ok(
       entries.some(
         (entry: any) =>

@@ -125,6 +125,27 @@ test("Agent model overrides default off and retain explicit model IDs", () => {
   assert.deepEqual(readConfig().allowedAgentModels, []);
 });
 
+test("automatic session names default on, persist Off, and reset without changing other settings", () => {
+  assert.equal(readConfig().automaticSessionNames, true);
+  updateConfig("maxAgentDepth", 3);
+  updateConfig("automaticSessionNames", false);
+  assert.equal(readConfig().automaticSessionNames, false);
+  updateConfig("automaticSessionNames", undefined);
+  assert.equal(readConfig().automaticSessionNames, true);
+  assert.equal(readConfig().maxAgentDepth, 3);
+
+  for (const value of ["false", null, 0]) {
+    assert.throws(
+      () => updateConfig("automaticSessionNames", value as never),
+      /automaticSessionNames/,
+    );
+  }
+  for (const value of ["false", null, 0]) {
+    realFs.writeFileSync(configPath, JSON.stringify({ automaticSessionNames: value }));
+    assert.throws(readConfig, /automaticSessionNames/);
+  }
+});
+
 test("Agent settings reject invalid updates and file contents", () => {
   const invalid = [
     ["allowAgentCwdOverride", "true"],

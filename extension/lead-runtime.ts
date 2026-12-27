@@ -2470,6 +2470,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
         return;
       }
 
+      if (!options.commandHost.readConfig().automaticSessionNames) return;
+
       const role = verifiedActiveRootRole();
       if (role === "chief") syncAutomaticSessionName(pi, ctx, "Chief");
       else if (role === "manager") syncAutomaticSessionName(pi, ctx, "Manager");
