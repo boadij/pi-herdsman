@@ -234,5 +234,9 @@ export function createEditSession(context: DesignerContext) {
     throw new Error("Invalid Designer operation");
   }
 
-  return { operation, reset };
+  function activeDraftVersion() {
+    return draft && { draftId: draft.draftId, revision: draft.revision };
+  }
+
+  return { operation, reset, activeDraftVersion };
 }
