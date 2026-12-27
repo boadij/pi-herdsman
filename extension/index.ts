@@ -2500,7 +2500,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
           }
           await leadRuntimes.showDesigner(
             ctx,
-            args === "--lan" ? "lan" : args === "--tailscale" ? "tailscale" : "loopback",
+            args === "--lan" ? "lan" : args === "--tailscale" ? "tailscale" : undefined,
           );
         },
       });

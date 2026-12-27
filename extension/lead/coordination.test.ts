@@ -373,7 +373,7 @@ test("supervisor message authority and transitions", async (t) => {
       const chiefSessionId = randomUUID();
       let role = scenario === "lead" || scenario === "recipient-changed" ? "lead" : "manager";
       let manager = { leaseId: managerLeaseId };
-      let chief = { leaseId: chiefLeaseId, piSessionId: chiefSessionId };
+      let chief = { leaseId: chiefLeaseId, piSessionId: chiefSessionId, build: HERDSMAN_BUILD };
       let currentRecipient = chief;
       const prepared: any[] = [];
       const written: any[] = [];
@@ -410,6 +410,7 @@ test("supervisor message authority and transitions", async (t) => {
               currentRecipient = {
                 leaseId: randomUUID(),
                 piSessionId: randomUUID(),
+                build: HERDSMAN_BUILD,
               };
             return currentRecipient;
           },
@@ -437,7 +438,7 @@ test("supervisor message authority and transitions", async (t) => {
               leadRuntime.managerLease.descriptor = manager;
             }
             if (scenario === "chief-preparation") {
-              chief = { leaseId: randomUUID(), piSessionId: randomUUID() };
+              chief = { leaseId: randomUUID(), piSessionId: randomUUID(), build: HERDSMAN_BUILD };
               currentRecipient = chief;
             }
             if (scenario === "role-preparation") role = "lead";
@@ -507,7 +508,11 @@ test("supervisor message authority and transitions", async (t) => {
   }
 });
 
-function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boolean }) {
+function mixedPeerFixture(options?: {
+  crossSocket?: boolean;
+  primaryLead?: boolean;
+  mixedBuilds?: boolean;
+}) {
   const root = join(testTmpRoot, `mixed-${randomUUID()}`);
   const sharedSocket = join(root, "herdr.sock");
   const managerSocket = options?.crossSocket ? join(root, "manager.sock") : sharedSocket;
@@ -528,6 +533,9 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
   const leadRepo = join(root, "lead-repo");
   const managerId = randomUUID();
   const leadId = randomUUID();
+  const leadBuild = options?.mixedBuilds
+    ? { version: "0.1.0", sha256: "f".repeat(64) }
+    : HERDSMAN_BUILD;
   const claims: Array<ReturnType<typeof acquireProcessLock>> = [];
   const addPresence = (
     sessionId: string,
@@ -543,7 +551,8 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
     claims.push(claim);
     const record: CoordinatorPresence = {
       version: 2,
-      build: HERDSMAN_BUILD,
+      build: role === "lead" ? leadBuild : HERDSMAN_BUILD,
+      ...(options?.mixedBuilds ? { messagingProtocol: 1 } : {}),
       role,
       instanceId: randomUUID(),
       sessionKind: "ordinary",
@@ -561,7 +570,8 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
     };
     writeLeadCoordinationState(supervisionRuntime(socketPath), {
       version: 1,
-      build: HERDSMAN_BUILD,
+      build: role === "lead" ? leadBuild : HERDSMAN_BUILD,
+      ...(options?.mixedBuilds ? { messagingProtocol: 1 } : {}),
       role,
       piSessionId: sessionId,
       instanceId: record.instanceId,
@@ -637,7 +647,7 @@ function mixedPeerFixture(options?: { crossSocket?: boolean; primaryLead?: boole
       processRole: "lead",
       controllerScope: { kind: "root" },
       activeRole: () => selfRole,
-      HERDSMAN_BUILD,
+      HERDSMAN_BUILD: selfRole === "lead" ? leadBuild : HERDSMAN_BUILD,
       leadInstanceId: () => "33333333-3333-4333-8333-333333333333",
       supervisionRuntime: () =>
         supervisionRuntime(selfRole === "manager" ? managerSocket : leadSocket),
@@ -826,8 +836,8 @@ const listMixedPeers = async (side: ReturnType<typeof mixedPeerFixture>["manager
   return result.details.peers[0];
 };
 
-test("mixed local discovery and queueing works in both directions", async (t) => {
-  const fixture = mixedPeerFixture();
+test("mixed-role local messaging interoperates across builds in both directions", async (t) => {
+  const fixture = mixedPeerFixture({ mixedBuilds: true });
   t.after(fixture.close);
   const listedLead = await listMixedPeers(fixture.managerSide);
   assert.match(listedLead.target, /^lead:/u);
@@ -839,6 +849,11 @@ test("mixed local discovery and queueing works in both directions", async (t) =>
     fixture.managerSide.ctx,
   );
   assert.equal(fixture.written.length, 1);
+  assert.equal(fixture.written[0].messagingProtocol, 1);
+  assert.equal(
+    await fixture.leadSide.runtime.authorizePeerRecord(fixture.written[0], fixture.leadSide.ctx),
+    true,
+  );
   assert.equal(fixture.written[0].fromSessionId, fixture.managerId);
   assert.equal(fixture.written[0].toSessionId, fixture.leadId);
   assert.equal(fixture.written[0].recipientRole, "lead");
@@ -854,6 +869,14 @@ test("mixed local discovery and queueing works in both directions", async (t) =>
     fixture.leadSide.ctx,
   );
   assert.equal(fixture.written.length, 2);
+  assert.notDeepEqual(fixture.written[0].build, fixture.written[1].build);
+  assert.equal(
+    await fixture.managerSide.runtime.authorizePeerRecord(
+      fixture.written[1],
+      fixture.managerSide.ctx,
+    ),
+    true,
+  );
   assert.equal(fixture.written[1].fromSessionId, fixture.leadId);
   assert.equal(fixture.written[1].toSessionId, fixture.managerId);
   assert.equal(fixture.written[1].recipientRole, "manager");

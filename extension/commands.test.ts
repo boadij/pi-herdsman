@@ -2282,11 +2282,10 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
         undefined,
         leadCtx,
       );
-    assert.ok(
-      listCoordinationMessagePaths(supervisionRuntime(), chief.sessionId).some(
-        (path) => readChiefMessage(path).id === reply.details.id,
-      ),
-    );
+    const ordinaryReply = listCoordinationMessagePaths(supervisionRuntime(), chief.sessionId)
+      .map((path) => readChiefMessage(path))
+      .find((record) => record.id === reply.details.id)!;
+    assert.equal(ordinaryReply.messagingProtocol, 1);
     setEnvironment({
       ...lead,
       paneId: chief.paneId,
@@ -2406,6 +2405,7 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
       ...ordinaryPeer,
       instanceId: incompatibleInstance,
       build: OTHER_HERDSMAN_BUILD,
+      messagingProtocol: undefined,
     });
     writeLeadCoordinationState(supervisionRuntime(), {
       version: 1,
@@ -2417,12 +2417,18 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
     });
     const incompatible = await listStaff();
     assert.ok(
-      incompatible.details.reports.some((report: any) => report.compatibility === "incompatible"),
-      "incompatible Leads remain observation-only",
+      incompatible.details.reports.some(
+        (report: any) =>
+          report.messaging === "messaging_protocol_unverified" &&
+          report.different_build?.sha256 === OTHER_HERDSMAN_BUILD.sha256,
+      ),
+      "different-build Leads without protocol remain observable",
     );
     assert.equal(
-      incompatible.details.reports.some((report: any) => report.target === target),
-      false,
+      incompatible.details.reports
+        .find((report: any) => report.target === target)
+        ?.available_tools.includes("inspect_staff"),
+      true,
     );
     const beforeIncompatibleSend = listCoordinationMessagePaths(
       supervisionRuntime(),
@@ -2438,11 +2444,63 @@ test("Chief discovers and exchanges messages with a non-Git ordinary Lead", asyn
           undefined,
           chiefCtx,
         ),
-      /not found|eligible|incompatible|build mismatch/iu,
+      /messaging protocol/iu,
     );
     assert.deepEqual(
       listCoordinationMessagePaths(supervisionRuntime(), lead.sessionId),
       beforeIncompatibleSend,
+    );
+    writePeerLeadRecord(runtime, {
+      ...ordinaryPeer,
+      instanceId: incompatibleInstance,
+      build: OTHER_HERDSMAN_BUILD,
+      messagingProtocol: 1,
+    });
+    writeLeadCoordinationState(supervisionRuntime(), {
+      version: 1,
+      build: OTHER_HERDSMAN_BUILD,
+      messagingProtocol: 1,
+      role: "lead",
+      instanceId: incompatibleInstance,
+      piSessionId: lead.sessionId,
+      updatedAt: Date.now(),
+    });
+    const sendStaff = chiefPi.tools.find((tool) => tool.name === "message_staff")!;
+    await assert.rejects(
+      sendStaff.execute(
+        "message",
+        { target, message: "strict", retain: true },
+        undefined,
+        undefined,
+        chiefCtx,
+      ),
+      /build mismatch/iu,
+    );
+    await sendStaff.execute(
+      "message",
+      { target, message: "different build, ordinary message" },
+      undefined,
+      undefined,
+      chiefCtx,
+    );
+    assert.equal(
+      listCoordinationMessagePaths(supervisionRuntime(), lead.sessionId).length,
+      beforeIncompatibleSend.length + 1,
+    );
+    const crossBuildReply = {
+      ...ordinaryReply,
+      id: randomUUID(),
+      build: OTHER_HERDSMAN_BUILD,
+      text: "ordinary reply from a different build",
+    };
+    writeChiefMessage(crossBuildReply, supervisionRuntime());
+    await invokeEventHandlers(chiefPi, "turn_end")({ outcome: "completed" }, chiefCtx);
+    await t.waitFor(() =>
+      assert.ok(
+        chiefPi.sentMessageCalls.some(
+          ({ message }: any) => message?.details?.id === crossBuildReply.id,
+        ),
+      ),
     );
   } finally {
     updateConfig("peerCommunicationEnabled", undefined);
@@ -10606,7 +10664,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
           managerCtx,
         ),
       (error: any) => {
-        assert.equal(error.detail.category, "incompatible_build");
+        assert.equal(error.detail.category, "messaging_protocol_unverified");
         assert.match(error.message, /assigned-branch/);
         assert.doesNotMatch(JSON.stringify(error), new RegExp(assignedLeadSession));
         assert.doesNotMatch(error.message, new RegExp(assignedLeadSession));
@@ -10617,9 +10675,9 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     await new Promise<void>((resolve) => setImmediate(resolve));
     await new Promise<void>((resolve) => setImmediate(resolve));
     const overviewLines = overview.render(120).join("\n");
-    assert.match(overviewLines, /build mismatch/);
-    assert.match(overviewLines, /assigned-branch.*build mismatch/);
-    assert.match(overviewLines, /unknown · build mismatch/);
+    assert.match(overviewLines, /different build/);
+    assert.match(overviewLines, /assigned-branch.*different build/);
+    assert.match(overviewLines, /supervised · different build/);
     overview.handleInput("\r");
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.deepEqual(focusCalls, []);
@@ -10713,11 +10771,13 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
         build: HERDSMAN_BUILD,
       });
       assert.equal(listed.details.reports.length, 2);
-      assert.equal(listed.details.reports[0].role, "manager");
-      assert.equal(listed.details.reports[0].target, coordinatorTarget("manager", LEAD_SESSION_ID));
-      assert.ok(listed.details.reports[0].available_tools.includes("inspect_staff"));
-      assert.ok(listed.details.reports[0].available_tools.includes("message_staff"));
-      const managerReport = listed.details.reports[0];
+      const managerReport = listed.details.reports.find(
+        (report: any) => report.target === coordinatorTarget("manager", LEAD_SESSION_ID),
+      );
+      assert.ok(managerReport);
+      assert.equal(managerReport.role, "manager");
+      assert.ok(managerReport.available_tools.includes("inspect_staff"));
+      assert.ok(managerReport.available_tools.includes("message_staff"));
       assert.ok(managerReport.available_tools.includes("read_staff_transcript"));
       assert.doesNotMatch(JSON.stringify(managerReport), /staff-manager\.jsonl/);
       const readStaffTranscript = chief.tools.find(
@@ -10786,62 +10846,50 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
         ),
         /not found or is no longer eligible/,
       );
-      assert.equal(listed.details.reports[0].leads.length, 36);
+      assert.equal(managerReport.leads.length, 36);
       assert.ok(
-        listed.details.reports[0].leads.every(
-          (lead: any) => !("target" in lead) && !("session" in lead),
-        ),
+        managerReport.leads.every((lead: any) => !("target" in lead) && !("session" in lead)),
       );
-      const nestedIncompatible = listed.details.reports[0].leads.find(
+      const nestedIncompatible = managerReport.leads.find(
         (lead: any) => lead.compatibility === "incompatible",
       );
       assert.equal(nestedIncompatible.compatibility, "incompatible");
       assert.deepEqual(nestedIncompatible.build, OTHER_HERDSMAN_BUILD);
       assert.deepEqual(nestedIncompatible.available_tools, []);
       assert.equal("agentCounts" in nestedIncompatible, false);
-      assert.deepEqual(listed.details.reports[0].lead_counts, {
+      assert.deepEqual(managerReport.lead_counts, {
         active: 0,
         blocked: 0,
         total: 35,
       });
       const incompatibleEntry = listed.details.reports.find(
-        (report: any) => report.compatibility === "incompatible",
+        (report: any) => report.role === "manager" && report.different_build,
       );
-      assert.equal(incompatibleEntry.compatibility, "incompatible");
-      assert.equal(incompatibleEntry.build.sha256, OTHER_HERDSMAN_BUILD.sha256);
-      assert.deepEqual(incompatibleEntry.available_tools, []);
+      assert.deepEqual(incompatibleEntry.different_build, OTHER_HERDSMAN_BUILD);
+      assert.equal(incompatibleEntry.messaging, "messaging_protocol_unverified");
+      assert.ok(incompatibleEntry.available_tools.includes("inspect_staff"));
+      assert.ok(!incompatibleEntry.available_tools.includes("message_staff"));
       assert.equal(
         listed.details.reports.some(
           (report: any) => report.target === coordinatorTarget("lead", nestedLeadSession),
         ),
         false,
-        "a Lead under an incompatible Manager is not elevated to Chief direct staff",
+        "a Lead under a different-build Manager is not elevated to Chief direct staff",
       );
-      assert.match(listed.details.warning, /reload those Pi sessions/);
-      const incompatibleTarget = rememberCoordinatorTarget(
-        chief.pi as never,
-        chiefCtx,
-        "manager",
-        incompatibleManagerSession,
+      const incompatibleTarget = incompatibleEntry.target;
+      assert.ok(incompatibleTarget);
+      await assert.rejects(
+        chief.tools
+          .find((tool) => tool.name === "message_staff")!
+          .execute(
+            "message",
+            { target: incompatibleTarget, message: "unauthorized" },
+            undefined,
+            undefined,
+            chiefCtx,
+          ),
+        /messaging protocol/iu,
       );
-      for (const [toolName, params] of [
-        ["inspect_staff", { action: "inspect", target: incompatibleTarget }],
-        ["message_staff", { target: incompatibleTarget, message: "unauthorized" }],
-        ["read_staff_transcript", { target: incompatibleTarget }],
-      ] as const) {
-        await assert.rejects(
-          chief.tools
-            .find((tool) => tool.name === toolName)!
-            .execute(
-              toolName === "inspect_staff" ? "inspect" : "action",
-              params,
-              undefined,
-              undefined,
-              chiefCtx,
-            ),
-          /not found|not eligible|not a current direct report|build mismatch/iu,
-        );
-      }
       const descriptorPath = managerDescriptorPath(
         join(tmpdir(), "incompatible-manager-repository"),
       );
@@ -12607,7 +12655,7 @@ test("peer delivery survives sender shutdown and is accepted exactly once", asyn
         senderContext,
       ),
       (error: Error & { category?: string; detail?: { category?: string } }) => {
-        assert.equal(error.category ?? error.detail?.category, "incompatible_build");
+        assert.equal(error.category ?? error.detail?.category, "messaging_protocol_unverified");
         return true;
       },
     );

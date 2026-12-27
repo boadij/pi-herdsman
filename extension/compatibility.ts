@@ -34,6 +34,44 @@ export function sameRuntimeBuild(left: RuntimeBuild, right: RuntimeBuild): boole
   return left.version === right.version && left.sha256 === right.sha256;
 }
 
+// Bump when ordinary message semantics (including evidence, ACKs or retries) change incompatibly.
+export const MESSAGING_PROTOCOL = 1;
+
+export function isMessagingProtocol(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export function messagingProtocolIssue(
+  local: RuntimeBuild,
+  remote: { build?: unknown; messagingProtocol?: unknown },
+): "messaging_protocol_unsupported" | "messaging_protocol_unverified" | undefined {
+  if (!isRuntimeBuild(remote.build)) return "messaging_protocol_unverified";
+  if (remote.messagingProtocol === undefined)
+    return sameRuntimeBuild(local, remote.build) ? undefined : "messaging_protocol_unverified";
+  if (!isMessagingProtocol(remote.messagingProtocol)) return "messaging_protocol_unverified";
+  return remote.messagingProtocol === MESSAGING_PROTOCOL
+    ? undefined
+    : "messaging_protocol_unsupported";
+}
+
+export function requireMessagingProtocol(
+  local: RuntimeBuild,
+  remote: { build?: unknown; messagingProtocol?: unknown },
+  operation: string,
+  target: string,
+): void {
+  const issue = messagingProtocolIssue(local, remote);
+  if (issue)
+    fail(
+      issue,
+      issue === "messaging_protocol_unsupported"
+        ? `Unsupported Herdsman messaging protocol for ${target}.`
+        : `Cannot verify a compatible Herdsman messaging protocol for ${target}.`,
+      operation,
+      { details: { messagingProtocol: remote.messagingProtocol ?? null } },
+    );
+}
+
 export function formatRuntimeBuild(build: RuntimeBuild): string {
   return `v${build.version} · ${build.sha256.slice(0, 12)}`;
 }

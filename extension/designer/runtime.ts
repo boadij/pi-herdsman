@@ -84,7 +84,13 @@ export function createDesignerRuntime(
 
   let closing = Promise.resolve();
   let privateChannel: ReturnType<typeof serveDesignerChannel> | undefined;
-  let privateRoute: { kind: ContainerRoute; matches: (access: Access) => boolean } | undefined;
+  let privateRoute:
+    | {
+        kind: ContainerRoute;
+        matches: (access: Access) => boolean;
+        edits: ReturnType<typeof createEditSession>;
+      }
+    | undefined;
   let connecting: Socket | undefined;
   let generation = 0;
   function close() {
@@ -106,6 +112,43 @@ export function createDesignerRuntime(
     return closing;
   }
 
+  function changesRoute(route: Route) {
+    const companion = isContainerRoute(route.kind) && containerConfigured();
+    if (privateRoute) return !companion || privateRoute.kind !== route.kind;
+    if (current && companion) return true;
+    const selected = route.kind === "lan" ? route.selected : undefined;
+    return (
+      current &&
+      (current.kind !== route.kind ||
+        current.selected?.address !== selected?.address ||
+        current.selected?.name !== selected?.name ||
+        current.selected?.mac !== selected?.mac)
+    );
+  }
+
+  function activeDraft() {
+    return (privateRoute ?? current)?.edits.activeDraftVersion();
+  }
+
+  function draftAtRisk(route: Route) {
+    return changesRoute(route) ? activeDraft() : undefined;
+  }
+
+  function captureDraft() {
+    const version = activeDraft();
+    const owner = privateRoute ?? current;
+    const capturedGeneration = generation;
+    return () => {
+      const latest = activeDraft();
+      return (
+        capturedGeneration === generation &&
+        owner === (privateRoute ?? current) &&
+        latest?.draftId === version?.draftId &&
+        latest?.revision === version?.revision
+      );
+    };
+  }
+
   function containerConfigured() {
     return env.DESIGNER_COMPANION_IPC !== undefined;
   }
@@ -116,6 +159,7 @@ export function createDesignerRuntime(
       if (!ipc || !isAbsolute(ipc)) throw new Error("Designer companion IPC is not configured");
       const channel = privateChannel;
       if (channel && privateRoute?.kind === route.kind && privateRoute.matches(access())) {
+        generation++;
         const url = await channel.rotate();
         if (privateChannel !== channel || !privateRoute?.matches(access()))
           throw new Error("Designer access changed");
@@ -123,22 +167,10 @@ export function createDesignerRuntime(
       }
       return bindCompanion(access, () => createConnection(ipc), route.kind);
     }
-    generation++;
-    connecting?.destroy();
-    connecting = undefined;
-    privateChannel?.close();
-    privateChannel = undefined;
     const initial = access();
-    const lan = route.kind === "lan" ? route : undefined;
-    const selected = lan?.selected;
-    if (
-      current &&
-      (current.kind !== route.kind ||
-        current.selected?.address !== selected?.address ||
-        current.selected?.name !== selected?.name ||
-        current.selected?.mac !== selected?.mac)
-    )
-      void close();
+    const selected = route.kind === "lan" ? route.selected : undefined;
+    if (changesRoute(route) || privateChannel || connecting) void close();
+    else generation++;
     const matches = captureAccess(initial);
     async function launch(server: ReturnType<typeof startDesignerServer>) {
       try {
@@ -227,7 +259,7 @@ export function createDesignerRuntime(
       const channel = serveDesignerChannel(socket, authorized, operation, route);
       if (!channel.signal.aborted) {
         privateChannel = channel;
-        privateRoute = route && { kind: route, matches };
+        privateRoute = route && { kind: route, matches, edits };
         channel.signal.addEventListener(
           "abort",
           () => {
@@ -252,12 +284,17 @@ export function createDesignerRuntime(
     }
   }
 
-  return { open, close, bindCompanion, containerConfigured };
+  return { open, close, bindCompanion, containerConfigured, draftAtRisk, captureDraft };
 }
+
+const routeChoices = ["This computer", "Local network (LAN)", "Tailscale"];
 
 export function createSessionDesigner(
   editing: (ctx: ExtensionContext) => DesignerContext["editing"],
-  runtime = createDesignerRuntime(),
+  runtime: Pick<
+    ReturnType<typeof createDesignerRuntime>,
+    "open" | "close" | "draftAtRisk" | "captureDraft" | "containerConfigured"
+  > = createDesignerRuntime(),
   list = lanInterfaces,
 ) {
   let session: { manager: ExtensionContext["sessionManager"]; id: string; cwd: string } | undefined;
@@ -271,7 +308,7 @@ export function createSessionDesigner(
     return runtime.close();
   }
 
-  async function show(ctx: ExtensionContext, kind: Route["kind"] = "loopback") {
+  async function show(ctx: ExtensionContext, requested?: Route["kind"]) {
     if (!ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc"))
       throw new Error(
         "Designer needs Pi TUI or RPC notifications. Run pi-herdsman-designer in a terminal instead.",
@@ -279,14 +316,49 @@ export function createSessionDesigner(
     const owner = session;
     const mode = ctx.mode;
     const container = runtime.containerConfigured();
-    const before = container &&
-      isContainerRoute(kind) && {
-        trusted: ctx.isProjectTrusted() === true,
-        editing: editing(ctx),
-      };
-    let route: Route = { kind: "loopback" };
-    if (kind !== "loopback" && mode !== "tui")
+    if (requested && requested !== "loopback" && mode !== "tui")
       throw new Error("Select remote access in the local Pi TUI or use the terminal CLI.");
+    function assertSession() {
+      if (
+        !owner ||
+        owner !== session ||
+        !ctx.hasUI ||
+        ctx.mode !== mode ||
+        owner.manager !== ctx.sessionManager ||
+        owner.id !== ctx.sessionManager.getSessionId() ||
+        owner.cwd !== ctx.cwd
+      )
+        throw new Error("Designer requires the active Pi session");
+    }
+    function access() {
+      assertSession();
+      return { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() === true, editing: editing(ctx) };
+    }
+    const matches = captureAccess(access());
+    const draftUnchanged = runtime.captureDraft();
+    function recheck() {
+      if (!matches(access()) || runtime.containerConfigured() !== container)
+        throw new Error("Designer access changed during confirmation");
+      if (!draftUnchanged()) throw new Error("The active Designer draft changed; try again.");
+    }
+
+    let kind = requested ?? "loopback";
+    if (requested === undefined && mode === "tui") {
+      const choice = await ctx.ui.select("How would you like to access Designer?", [
+        routeChoices[0],
+        ...(container ? ["Docker host"] : []),
+        ...routeChoices.slice(1),
+      ]);
+      if (choice === undefined) return;
+      if (choice === routeChoices[0]) kind = "loopback";
+      else if (container && choice === "Docker host") kind = "host";
+      else if (choice === routeChoices[1]) kind = "lan";
+      else if (choice === routeChoices[2]) kind = "tailscale";
+      else throw new Error("Unknown Designer access route");
+      recheck();
+    }
+
+    let route: Route = { kind: "loopback" };
     if (kind === "tailscale") {
       if (
         (await ctx.ui.confirm(
@@ -308,31 +380,22 @@ export function createSessionDesigner(
     } else if (kind === "lan" || kind === "host") {
       route = { kind };
     }
-    let confirmed = false;
+    recheck();
+    if (runtime.draftAtRisk(route)) {
+      if (
+        (await ctx.ui.confirm(
+          "Switch Designer access and discard the active draft?",
+          "Changing access closes the old link and discards unsaved work. Cancel to save or discard it in the browser first.",
+        )) !== true
+      )
+        return;
+      recheck();
+    }
     const { url } = await runtime.open(() => {
-      if (
-        !owner ||
-        owner !== session ||
-        !ctx.hasUI ||
-        ctx.mode !== mode ||
-        owner.manager !== ctx.sessionManager ||
-        owner.id !== ctx.sessionManager.getSessionId() ||
-        owner.cwd !== ctx.cwd
-      )
-        throw new Error("Designer requires the active Pi session");
-      const access = {
-        cwd: ctx.cwd,
-        trusted: ctx.isProjectTrusted() === true,
-        editing: editing(ctx),
-      };
-      if (
-        !confirmed &&
-        before &&
-        (before.trusted !== access.trusted || before.editing !== access.editing)
-      )
+      const live = access();
+      if (!matches(live) || runtime.containerConfigured() !== container)
         throw new Error("Designer access changed during confirmation");
-      confirmed = true;
-      return access;
+      return live;
     }, route);
     ctx.ui.notify(designerLink(url, kind, container), "info");
   }

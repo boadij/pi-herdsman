@@ -629,6 +629,18 @@ Herdsman resolves and revalidates the actual recipient at execution.
 | Manager                                                        | `message_chief`   | Direct message to the verified Chief                      |
 | Chief, unsupervised Lead, or Managed Agent                     | Neither           | No upward supervisor tool                                 |
 
+Ordinary direct messages can cross Herdsman builds when the sender and
+recipient explicitly support messaging protocol v1. This includes ordinary
+`message_staff` to an assigned Lead, but not retained requirements or
+assignment-scoped evidence handoffs, which still require an exact build match.
+Ordinary Lead-to-supervisor messages use this protocol. A managed Lead's
+message instead goes to its exact, verified project assignment and is retained
+for the Manager role. Submission does not require a live or matching-build
+Manager; delivery requires the consuming Manager's current authority. This
+durable project-message path does not use messaging protocol v1. Inspecting
+independently verified staff does not require a matched runtime build. Project
+assignment, managed control, and shutdown still do.
+
 Managed Leads have `message_manager` only while their exact project
 assignment is verified; unavailable, retired, or otherwise unverified Managed
 Leads receive neither upward tool and retain only exact-owner recovery

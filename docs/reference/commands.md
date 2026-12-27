@@ -337,17 +337,22 @@ the active session's setting.
 Use Herdsman Designer to trace a setting across definition sources. **Effective**
 shows the resulting configuration, not the capabilities of a running session.
 
-- In Pi, run `/herdsman-designer`. Designer uses the session’s working directory,
-  project trust and definition access restrictions.
+- In the Pi TUI, run `/herdsman-designer` and choose **This computer** (first),
+  **Local network (LAN)** or **Tailscale**. The `--lan` and `--tailscale` shortcuts
+  skip this menu, not the route-specific prompts. Pi RPC supports only the
+  no-flag loopback link through notifications. Designer uses the session’s
+  working directory, project trust and definition access restrictions.
 - In an interactive terminal, run `pi-herdsman-designer [--cwd DIR]`. The CLI
   uses the current directory unless you specify another one. It checks Pi’s
   stored trust decision, so trust granted only for a session does not carry
   over. Press Ctrl+C to stop the CLI.
 
-By default, open the loopback link on the same machine. **Keep the link private:**
-it grants access to definitions and all permitted edits for 30 minutes. Reopening
-Designer in Pi replaces the previous credential. Switching routes closes the
-old listener and discards its draft before trying the new route.
+Choose **This computer** to open a loopback link on the same machine.
+**Keep the link private:** it grants access to definitions and all permitted edits
+for 30 minutes. Reopening Designer in Pi replaces the previous credential.
+Switching routes asks before discarding an active draft. Cancel to save or discard
+it in the browser first. If you proceed, Designer closes the old listener before
+trying the new route; drafts do not carry over.
 
 In the official container, the standard two-file deployment
 (`compose.yaml` followed by `compose.tailscale.yaml`) provisions the Tailscale
@@ -361,18 +366,19 @@ image for all Herdsman services with `HERDSMAN_IMAGE`.
 
 The web companion enforces `DESIGNER_WEB_ROUTES` (`tailscale` in the two-file
 deployment); Pi's `DESIGNER_CONTAINER_ROUTES` is only a hint, not a permission.
-In the local Pi TUI, `--tailscale` and `--lan` request the corresponding
-companion route. A disabled or unavailable route does not fall back to a native
-remote listener. No flag still means loopback inside the container (also in
-RPC). There is no route picker or Docker-host loopback option in the Pi command
-yet, even when those ports are published.
+In the local Pi TUI, choose **Docker host** for the published loopback ports,
+**Local network (LAN)** for the companion LAN route, or **Tailscale** for the
+companion Tailscale route. **This computer** stays on loopback inside the
+container. The `--tailscale` and `--lan` flags skip the picker and request
+their corresponding routes. A disabled or unavailable route does not fall
+back to a native remote listener. Pi RPC remains loopback inside the container.
 
 On a **native host or in a container without the Designer companion**, remote
 access uses the native prerequisites and behavior below. Designer does not
 automatically provision routes or change tailnet settings.
 
-For **Tailscale HTTPS**, run `/herdsman-designer --tailscale` and confirm in
-the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
+For **Tailscale HTTPS**, select **Tailscale** or run `/herdsman-designer --tailscale`
+and confirm in the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
 an interactive terminal. **Serve requests a public certificate for the
 host’s DNS name. That name can appear in public certificate-transparency
 logs.** The private link still grants all permitted edits.
@@ -413,7 +419,7 @@ logs.** The private link still grants all permitted edits.
 
 For **private LAN HTTPS**, use a trusted network and client:
 
-1. Run `/herdsman-designer --lan` in the local Pi TUI and choose the exact
+1. Select **Local network (LAN)** or run `/herdsman-designer --lan` in the local Pi TUI and choose the exact
    address and interface, or run `pi-herdsman-designer [--cwd DIR] --lan IPv4`
    in an interactive terminal. Only uniquely assigned private IPv4 addresses
    (10/8, 172.16/12 or 192.168/16) with a usable interface name and MAC are

@@ -99,7 +99,11 @@ and researcher profiles.
 The comprehensive ordinary-Lead acceptance remains manually available as the
 `delivery` phase; it retains concurrent Managers and Ordinary Leads, explicit
 `/manager` activation, pane splits, and its artifact, exclusion, delivery, and
-recovery checks. The default comprehensive Manager recovery phase likewise
+recovery checks. Delivery uses distinct same-version fingerprints for the
+loaded sender, installed bridge and running recipient. It verifies those
+identities at probe, drops the accept acknowledgment, then replaces the bridge
+before releasing status reconciliation against the unchanged recipient. The
+default comprehensive Manager recovery phase likewise
 retains explicit `/manager` activation and its existing lifecycle coverage.
 Neither comprehensive scenario is replaced by the focused core gate.
 
@@ -129,6 +133,12 @@ manually runnable with
 delivery with
 `PEER_SMOKE_PHASE=delivery node scripts/peer-federation-smoke.mjs`.
 A failed federation invocation is not retried automatically.
+
+Run `HERDSMAN_SMOKE_MIXED_DOWNLINK=1 npm run smoke -- chief-manager --simulated`
+for the focused mixed-build Chief-to-Manager downlink. The fixture starts the
+Manager independently with a distinct bundle fingerprint and verifies one
+ordinary staff message in its already-running session. Without the flag,
+`chief-manager` runs the full supervision lifecycle scenario.
 
 ## Runtime preflight
 

@@ -13,6 +13,7 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -11829,7 +11830,13 @@ async function runChiefManagerSmoke(ctx) {
         assert.deepEqual(result.details.remaining, []);
       }
     } else if (
-      ["list_environment", "list_staff", "open_workspace", "rename_workspace"].includes(tool)
+      [
+        "list_environment",
+        "list_staff",
+        "open_workspace",
+        "rename_workspace",
+        "message_staff",
+      ].includes(tool)
     ) {
       assert.equal(result.isError, false, `${tool} returned an error`);
     } else {
@@ -12012,6 +12019,99 @@ async function runChiefManagerSmoke(ctx) {
     workspaceIds(beforePrepare),
     "repository preparation must not open a workspace",
   );
+
+  if (process.env.HERDSMAN_SMOKE_MIXED_DOWNLINK === "1") {
+    const variantDirectory = join(ctx.paths.root, "mixed-manager-build");
+    await mkdir(variantDirectory);
+    for (const directory of ["agents", "coordinators"])
+      await symlink(
+        join(dirname(ctx.candidateExtension), directory),
+        join(variantDirectory, directory),
+      );
+    await symlink(join(repoRoot, "node_modules"), join(variantDirectory, "node_modules"));
+    const candidateExtension = join(variantDirectory, "index.js");
+    const managerBytes = Buffer.concat([
+      await readFile(ctx.candidateExtension),
+      Buffer.from("\n// mixed Chief–Manager smoke: independent Manager build\n"),
+    ]);
+    await writeFile(candidateExtension, managerBytes);
+    await writeFile(join(variantDirectory, "package.json"), '{"type":"module"}\n');
+    const managerSha256 = createHash("sha256").update(managerBytes).digest("hex");
+    const opened = await lifecycle("open_workspace", null, "mixed-manager-workspace", {
+      path: repository,
+    });
+    const pane = await wait("mixed-manager-pane", async () => {
+      const current = (await panes()).filter((item) => item.workspace_id === opened.workspaceId);
+      return { done: current.length === 1, value: current[0] };
+    });
+    await submitPaneCommand(
+      ctx,
+      pane.pane_id,
+      rootCandidateCommand(
+        worktreePiCommand([
+          ...candidateArgs({ ...ctx, candidateExtension }),
+          "Reply exactly with CHIEF_MANAGER_SMOKE_STARTUP.",
+        ]),
+      ),
+    );
+    const managerId = await wait("mixed-manager-started", async () => {
+      const agent = (await agents()).find((item) => item.pane_id === pane.pane_id);
+      const id = agent?.agent_status === "idle" && (await agentSessionId(ctx, agent));
+      const session = id ? await exactIsolatedSession(ctx, id) : undefined;
+      return {
+        done:
+          !!session &&
+          !!assistantResultForSession(
+            session,
+            "Reply exactly with CHIEF_MANAGER_SMOKE_STARTUP.",
+            "CHIEF_MANAGER_SMOKE_STARTUP",
+          ),
+        value: id,
+      };
+    });
+    await submitPaneCommand(ctx, pane.pane_id, "/manager");
+    await nestedCommand(ctx, [
+      "pane",
+      "wait-output",
+      pane.pane_id,
+      "--match",
+      "Manager mode active.",
+      "--timeout",
+      "15000",
+    ]);
+    const roster = await lifecycle("list_staff", null, "mixed-manager-roster");
+    assert.notEqual(roster.self.build.sha256, managerSha256);
+    const manager = roster.reports.find(
+      (report) => report.role === "manager" && report.different_build?.sha256 === managerSha256,
+    );
+    assert.ok(manager?.target && manager.available_tools.includes("message_staff"));
+    const sent = await lifecycle("message_staff", null, "mixed-manager-downlink", {
+      target: manager.target,
+      message: "CHIEF_MANAGER_SMOKE_MIXED_DOWNLINK",
+    });
+    assert.ok(sent.ok && sent.id);
+    ctx.chiefManager = await wait("mixed-manager-delivery", async () => {
+      const session = await exactIsolatedSession(ctx, managerId);
+      const entries = session ? sessionEntries(session.contents) : [];
+      const deliveries = entries.filter(
+        (entry) =>
+          entry.type === "custom_message" &&
+          entry.customType === "pi-herdsman-chief_message" &&
+          entry.details?.id === sent.id,
+      );
+      assert.ok(deliveries.length <= 1, "Chief message delivered more than once");
+      const answered = entries.some(
+        (entry) =>
+          entry.message?.role === "assistant" &&
+          messageText(entry.message.content).includes("CHIEF_MANAGER_SMOKE_MIXED_DELIVERED"),
+      );
+      return {
+        done: deliveries.length === 1 && answered,
+        value: { differentBuilds: true, deliveredOnce: true },
+      };
+    });
+    return;
+  }
 
   const cloneWorkspaceOpen = await lifecycle("open_workspace", null, "open-clone", {
     path: destination,
@@ -18147,7 +18247,9 @@ async function main() {
           mode: ctx.simulated ? "simulated" : "live",
           outcome: "PASS",
           cleanup: "PASS",
-          managerAgentDelegation: ctx.chiefManager?.managerAgentDelegation ?? null,
+          ...(ctx.chiefManager?.differentBuilds
+            ? { differentBuilds: true, deliveredOnce: ctx.chiefManager.deliveredOnce }
+            : { managerAgentDelegation: ctx.chiefManager?.managerAgentDelegation ?? null }),
         });
         console.log(
           `chief-manager success evidence reference: ${successEvidenceReference(artifact)} (under system temp directory)`,

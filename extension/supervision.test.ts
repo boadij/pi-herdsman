@@ -1558,6 +1558,19 @@ test("peer recipient role binds durably with legacy same-role normalization and 
     hasPeerDeliveryReceipt(runtime, read.toSessionId, read.id, coordinationMessageDigest(read)),
     true,
   );
+  const advertised = { ...read, messagingProtocol: 1 };
+  assert.notEqual(coordinationMessageDigest(advertised), coordinationMessageDigest(read));
+  assert.notEqual(
+    coordinationMessageDigest({ ...advertised, exactBuildRequired: true }),
+    coordinationMessageDigest(advertised),
+  );
+  for (const invalid of [0, -1, 1.5, "1"])
+    assert.throws(() =>
+      writeCoordinationMessage(
+        { ...read, messagingProtocol: invalid } as ChiefMessageRecord,
+        runtime,
+      ),
+    );
   const mixed = { ...read, id: id(), recipientRole: "manager" as const };
   assert.notEqual(coordinationMessageDigest(mixed), coordinationMessageDigest(read));
   assert.equal(peerMessageRecipientRole(mixed), "manager");

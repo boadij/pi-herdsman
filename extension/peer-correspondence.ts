@@ -1,3 +1,4 @@
+import { isMessagingProtocol, MESSAGING_PROTOCOL } from "./compatibility.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -45,6 +46,7 @@ export function resolvePeerResultBindings(
 export type PeerRole = "manager" | "lead";
 
 export type PeerCorrespondence = {
+  messagingProtocol?: number;
   id: string;
   capability: string;
   /** Legacy same-role projection; authoritative bindings are originRole/recipientRole. */
@@ -189,12 +191,19 @@ export function peerCorrespondenceBindsDelivery(
   delivery: Readonly<{
     fromSessionId: string;
     toSessionId: string;
+    messagingProtocol?: number;
     originRole: PeerRole;
     recipientRole: PeerRole;
   }>,
 ): boolean {
   const roles = effectivePeerCorrespondenceRoles(c);
-  if (!roles || c.finalized) return false;
+  if (
+    !roles ||
+    c.finalized ||
+    c.messagingProtocol !== delivery.messagingProtocol ||
+    (c.messagingProtocol !== undefined && c.messagingProtocol !== MESSAGING_PROTOCOL)
+  )
+    return false;
   return (
     (c.originSession === delivery.fromSessionId &&
       c.recipientSession === delivery.toSessionId &&
@@ -212,6 +221,7 @@ function valid(value: unknown): value is PeerCorrespondence {
   const c = value as PeerCorrespondence;
   return (
     ID.test(c.id) &&
+    (c.messagingProtocol === undefined || isMessagingProtocol(c.messagingProtocol)) &&
     /^[0-9a-f]{64}$/u.test(c.capability) &&
     effectivePeerCorrespondenceRoles(c) !== undefined &&
     [
@@ -306,6 +316,12 @@ export function storePeerCorrespondence(input: PeerCorrespondence): void {
   const existing = listPeerCorrespondences().find((item) => item.id === c.id);
   if (existing) {
     mutate(c.id, (current) => {
+      if (
+        current.messagingProtocol !== c.messagingProtocol ||
+        (current.messagingProtocol !== undefined &&
+          current.messagingProtocol !== MESSAGING_PROTOCOL)
+      )
+        throw new Error("peer correspondence messaging protocol is unsupported or changed");
       if (current.finalized) throw new Error("peer correspondence is already finalized");
       const currentRoles = effectivePeerCorrespondenceRoles(current);
       const candidateRoles = effectivePeerCorrespondenceRoles(c);
@@ -317,7 +333,13 @@ export function storePeerCorrespondence(input: PeerCorrespondence): void {
       )
         throw new Error("conflicting peer correspondence role");
       if (
-        ["capability", "originSession", "originGeneration", "recipientSession"].some(
+        [
+          "messagingProtocol",
+          "capability",
+          "originSession",
+          "originGeneration",
+          "recipientSession",
+        ].some(
           (key) => current[key as keyof PeerCorrespondence] !== c[key as keyof PeerCorrespondence],
         )
       )
@@ -360,6 +382,7 @@ export function verifyPeerCorrespondence(c: PeerCorrespondence): void {
     currentRoles.originRole !== candidateRoles.originRole ||
     currentRoles.recipientRole !== candidateRoles.recipientRole ||
     [
+      "messagingProtocol",
       "capability",
       "originSession",
       "originGeneration",
@@ -451,6 +474,7 @@ export function queuePeerReply(
 ): "queued" | "duplicate" {
   const payload = {
     text,
+    ...(c.messagingProtocol !== undefined ? { messagingProtocol: c.messagingProtocol } : {}),
     ...(evidence.attachments.length ? { attachments: evidence.attachments } : {}),
     ...(evidence.resultBindings?.length ? { resultBindings: evidence.resultBindings } : {}),
   };

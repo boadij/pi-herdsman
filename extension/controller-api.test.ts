@@ -1825,17 +1825,20 @@ test("unassigned Lead routes message supervisors directly to Chief", async () =>
       workspaceId: WORKSPACE,
       build: OTHER_HERDSMAN_BUILD,
     });
-    const incompatibleBuild = await supervisorMessage.execute(
+    const crossBuild = await supervisorMessage.execute(
       "message",
-      { message: "MISMATCH_MUST_NOT_PUBLISH" },
+      { message: "DIFFERENT_BUILD_DIRECT_TO_CHIEF" },
       undefined,
       undefined,
       ctx,
     );
-    assert.equal(incompatibleBuild.isError, true);
-    assert.match(incompatibleBuild.content[0].text, /build mismatch/u);
-    assert.equal(incompatibleBuild.details.error.category, "incompatible_build");
-    assert.deepEqual(listChiefMessagePaths(runtime, chiefId), []);
+    assert.notEqual(crossBuild.isError, true);
+    assert.ok(
+      listChiefMessagePaths(runtime, chiefId).some((path) => {
+        const record = readChiefMessage(path);
+        return record.text === "DIFFERENT_BUILD_DIRECT_TO_CHIEF" && record.messagingProtocol === 1;
+      }),
+    );
     chief.release();
     chief = claimChiefLease({
       piSessionId: chiefId,
@@ -6070,7 +6073,7 @@ async function runManagerStartupScenario(
           undefined,
           ctx,
         ),
-        /build mismatch/i,
+        /messaging protocol/i,
       );
       const afterFailure = listProjectAssignments(supervisionRuntime(), repoKey).find(
         (item) => item.branch === assignment.branch,

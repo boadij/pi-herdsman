@@ -243,9 +243,8 @@ identical host publications cannot run concurrently on one host.
 
 In the local Pi TUI, use [`/herdsman-designer`](../reference/commands.md#herdsman-designer)
 with `--tailscale` or `--lan` and confirm the requested route. Only one
-route is active per session. There is no route picker yet: no flag still opens
-loopback inside the container, and Docker-host loopback is not selectable from
-the command despite the published ports.
+route is active per session. Docker-host loopback is not selectable from the
+command despite the published ports.
 
 For Tailscale, the sidecar must be signed in and the tailnet must already have
 MagicDNS and HTTPS certificates enabled. The phone must be on the tailnet and
@@ -257,8 +256,10 @@ connection may be slow if Tailscale needs to obtain a certificate.
 
 The coding service shares only the read-only Designer IPC mount. It does not
 mount the daemon socket, helper control socket, Tailscale backend, TLS keys or
-sidecar state. Only the sidecar and the separate UID-0 helper mount the daemon
-socket; the web companion runs as a non-root user. The helper can administer
+sidecar state. The Tailscale LocalAPI grants operator write access by peer UID,
+with no Serve-only capability; a read-only mount would not restrict API calls.
+Only the sidecar and the separate UID-0 helper mount the daemon socket; the web
+companion runs as a non-root user. The helper can administer
 the Tailscale node through that socket, but has no external network interface
 or published ports, a read-only root filesystem and no Linux capabilities.
 `HERDSMAN_IMAGE` selects one image for the coding, web and helper services.

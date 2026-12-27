@@ -7,6 +7,8 @@ export type ErrorCategory =
   | "rollback_failure"
   | "agent_busy"
   | "invalid_request"
+  | "messaging_protocol_unsupported"
+  | "messaging_protocol_unverified"
   | "incompatible_build"
   | "internal_failure";
 
