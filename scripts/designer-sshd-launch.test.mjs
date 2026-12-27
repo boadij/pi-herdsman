@@ -38,7 +38,41 @@ test("an authenticated SSH session inherits only valid Designer companion settin
   writeFileSync(known, "designer-fixture " + readFileSync(hostKey + ".pub", "utf8"));
   const ipc = join(directory, "companion.sock");
 
-  for (const valid of [true, false]) {
+  const valid = { DESIGNER_COMPANION_IPC: ipc, DESIGNER_CONTAINER_ROUTES: "tailscale,host" };
+  const omitted = {
+    command:
+      'test -z "${DESIGNER_COMPANION_IPC+x}${DESIGNER_CONTAINER_ROUTES+x}" && printenv DESIGNER_FIXTURE',
+    stdout: "ready\n",
+  };
+  const cases = [
+    {
+      name: "valid settings",
+      settings: valid,
+      command: "printenv DESIGNER_COMPANION_IPC DESIGNER_CONTAINER_ROUTES",
+      stdout: `${ipc}\ntailscale,host\n`,
+    },
+    {
+      name: "invalid routes",
+      settings: { ...valid, DESIGNER_CONTAINER_ROUTES: 'host" invalid' },
+      invalid: true,
+      ...omitted,
+    },
+    {
+      name: "invalid IPC",
+      settings: { ...valid, DESIGNER_COMPANION_IPC: "relative/companion.sock" },
+      invalid: true,
+      ...omitted,
+    },
+    { name: "unset settings", settings: {}, ...omitted },
+    {
+      name: "empty hint",
+      settings: { ...valid, DESIGNER_CONTAINER_ROUTES: "" },
+      // Separate calls ensure the empty hint must be present: printenv exits 1 if absent.
+      command: "printenv DESIGNER_COMPANION_IPC && printenv DESIGNER_CONTAINER_ROUTES",
+      stdout: `${ipc}\n\n`,
+    },
+  ];
+  for (const { name, settings, invalid, command, stdout: expected } of cases) {
     const probe = createServer().listen(0, "127.0.0.1");
     await once(probe, "listening");
     const { port } = probe.address();
@@ -80,18 +114,18 @@ test("an authenticated SSH session inherits only valid Designer companion settin
         directory,
       ],
       {
-        env: {
-          ...env,
-          DESIGNER_COMPANION_IPC: ipc,
-          DESIGNER_CONTAINER_ROUTES: valid ? "tailscale,host" : 'host" invalid',
-        },
+        env: { ...env, ...settings },
         encoding: "utf8",
         timeout: 3000,
       },
     );
     assert.ifError(generated.error);
     assert.equal(generated.status, 0, generated.stderr);
-    assert.equal(generated.stderr, valid ? "" : "Ignoring invalid Designer SSH environment.\n");
+    assert.equal(
+      generated.stderr,
+      invalid ? "Ignoring invalid Designer SSH environment.\n" : "",
+      name,
+    );
     const daemon = spawn(sshd, ["-D", "-e", "-f", generated.stdout], {
       env,
       stdio: ["ignore", "ignore", "pipe"],
@@ -136,13 +170,11 @@ test("an authenticated SSH session inherits only valid Designer companion settin
           "-o",
           "GlobalKnownHostsFile=/dev/null",
           "root@127.0.0.1",
-          valid
-            ? "printenv DESIGNER_COMPANION_IPC DESIGNER_CONTAINER_ROUTES"
-            : 'test -z "${DESIGNER_COMPANION_IPC+x}${DESIGNER_CONTAINER_ROUTES+x}" && printenv DESIGNER_FIXTURE',
+          command,
         ],
         { env, timeout: 3000 },
       );
-      assert.equal(stdout, valid ? `${ipc}\ntailscale,host\n` : "ready\n");
+      assert.equal(stdout, expected, name);
     } finally {
       daemon.kill("SIGKILL");
       await closed;
