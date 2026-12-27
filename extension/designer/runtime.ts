@@ -1,4 +1,8 @@
 import { realpathSync, statSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
+import { once } from "node:events";
+import { isAbsolute } from "node:path";
+import { isContainerRoute, serveDesignerChannel, type ContainerRoute } from "./channel.ts";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createEditSession } from "./edit-session.ts";
@@ -8,7 +12,10 @@ import { lanInterfaces, lanTransport, type LanInterface } from "./lan.ts";
 
 import { serveNotice, type ServeRequest, type ServeRunner } from "./serve.ts";
 
-type Route = { kind: "loopback" } | { kind: "lan"; selected: LanInterface } | ServeRequest;
+type Route =
+  | { kind: "loopback" | "host" }
+  | { kind: "lan"; selected?: LanInterface }
+  | ServeRequest;
 
 type Access = {
   cwd: string;
@@ -16,10 +23,53 @@ type Access = {
   editing: DesignerContext["editing"];
 };
 
+function captureAccess(initial: Access) {
+  const { cwd, trusted, editing } = initial;
+  const directory = realpathSync(cwd);
+  const original = statSync(directory, { bigint: true });
+  function matches(next: Access) {
+    if (
+      next.cwd !== cwd ||
+      next.trusted !== trusted ||
+      next.editing !== editing ||
+      realpathSync(cwd) !== directory
+    )
+      return false;
+    const live = statSync(directory, { bigint: true });
+    return live.isDirectory() && live.dev === original.dev && live.ino === original.ino;
+  }
+  return matches;
+}
+
+function designerOperations(initial: Access, authorized: () => boolean) {
+  const { cwd, trusted, editing } = initial;
+  const context: DesignerContext = { editing, ...(trusted && { projectRoot: cwd }) };
+  const edits = createEditSession(context);
+  async function operation(input: unknown) {
+    if (!authorized()) throw new Error("Designer access revoked");
+    const result = edits.operation(input);
+    if (!result || !("thinkingLevels" in result) || !result.scopes?.length) return result;
+    // Optional discovery must not affect Pi startup or manual editing.
+    try {
+      const { readSuggestionCatalog } = await import("./catalog.ts");
+      if (authorized())
+        return {
+          ...result,
+          catalog: await readSuggestionCatalog(context.projectRoot, authorized),
+        };
+    } catch {
+      // An unavailable discovery module leaves the base options intact.
+    }
+    return result;
+  }
+  return { edits, operation };
+}
+
 export function createDesignerRuntime(
   assetDirectory = fileURLToPath(new URL("./designer/", import.meta.url)),
   transport = lanTransport,
   runner?: ServeRunner,
+  env = process.env,
 ) {
   let current:
     | {
@@ -33,7 +83,17 @@ export function createDesignerRuntime(
     | undefined;
 
   let closing = Promise.resolve();
+  let privateChannel: ReturnType<typeof serveDesignerChannel> | undefined;
+  let privateRoute: { kind: ContainerRoute; matches: (access: Access) => boolean } | undefined;
+  let connecting: Socket | undefined;
+  let generation = 0;
   function close() {
+    generation++;
+    connecting?.destroy();
+    connecting = undefined;
+    privateRoute = undefined;
+    privateChannel?.close();
+    privateChannel = undefined;
     const previous = current;
     current = undefined;
     previous?.edits.reset();
@@ -46,7 +106,28 @@ export function createDesignerRuntime(
     return closing;
   }
 
+  function containerConfigured() {
+    return env.DESIGNER_COMPANION_IPC !== undefined;
+  }
+
   async function open(access: () => Access, route: Route = { kind: "loopback" }) {
+    if (isContainerRoute(route.kind) && (containerConfigured() || route.kind === "host")) {
+      const ipc = env.DESIGNER_COMPANION_IPC;
+      if (!ipc || !isAbsolute(ipc)) throw new Error("Designer companion IPC is not configured");
+      const channel = privateChannel;
+      if (channel && privateRoute?.kind === route.kind && privateRoute.matches(access())) {
+        const url = await channel.rotate();
+        if (privateChannel !== channel || !privateRoute?.matches(access()))
+          throw new Error("Designer access changed");
+        return { url };
+      }
+      return bindCompanion(access, () => createConnection(ipc), route.kind);
+    }
+    generation++;
+    connecting?.destroy();
+    connecting = undefined;
+    privateChannel?.close();
+    privateChannel = undefined;
     const initial = access();
     const lan = route.kind === "lan" ? route : undefined;
     const selected = lan?.selected;
@@ -58,20 +139,7 @@ export function createDesignerRuntime(
         current.selected?.mac !== selected?.mac)
     )
       void close();
-    const { cwd, trusted, editing } = initial;
-    const directory = realpathSync(cwd);
-    const original = statSync(directory, { bigint: true });
-    function matches(next: Access) {
-      if (
-        next.cwd !== cwd ||
-        next.trusted !== trusted ||
-        next.editing !== editing ||
-        realpathSync(cwd) !== directory
-      )
-        return false;
-      const live = statSync(directory, { bigint: true });
-      return live.isDirectory() && live.dev === original.dev && live.ino === original.ino;
-    }
+    const matches = captureAccess(initial);
     async function launch(server: ReturnType<typeof startDesignerServer>) {
       try {
         const listener = await server;
@@ -97,8 +165,7 @@ export function createDesignerRuntime(
       void close().catch(() => {});
       return false;
     }
-    const context: DesignerContext = { editing, ...(trusted && { projectRoot: cwd }) };
-    const edits = createEditSession(context);
+    const { edits, operation } = designerOperations(initial, authorized);
     const server = closing.then(() =>
       startDesignerServer({
         ...(selected && { lan: () => transport(selected) }),
@@ -108,30 +175,84 @@ export function createDesignerRuntime(
         },
         assetDirectory,
         isAuthorized: authorized,
-        async operation(input) {
-          if (!authorized()) throw new Error("Designer access revoked");
-          const result = edits.operation(input);
-          if (!result || !("thinkingLevels" in result) || !result.scopes?.length) return result;
-          // Optional discovery must not affect Pi startup or manual editing.
-          try {
-            const { readSuggestionCatalog } = await import("./catalog.ts");
-            if (authorized())
-              return {
-                ...result,
-                catalog: await readSuggestionCatalog(context.projectRoot, authorized),
-              };
-          } catch {
-            // An unavailable discovery module leaves the base options intact.
-          }
-          return result;
-        },
+        operation,
       }),
     );
     current = { kind: route.kind, selected, authorized, edits, server };
     return launch(server);
   }
 
-  return { open, close };
+  // Internal entry for an explicitly authorized launch on a provisioned stream.
+  // The access callback must remain bound to the exact owning Pi session.
+  async function bindCompanion(
+    access: () => Access,
+    stream: Socket | (() => Socket),
+    route?: ContainerRoute,
+  ) {
+    let socket = typeof stream === "function" ? undefined : stream;
+    try {
+      const initial = access();
+      const matches = captureAccess(initial);
+      const shutdown = close();
+      const binding = generation;
+      await shutdown;
+      if (generation !== binding || current || privateChannel)
+        throw new Error("Designer access changed");
+      function authorized() {
+        try {
+          return matches(access());
+        } catch {
+          return false;
+        }
+      }
+      const { edits, operation } = designerOperations(initial, authorized);
+      if (!socket && typeof stream === "function") {
+        socket = stream();
+        connecting = socket;
+        const timer = setTimeout(() => socket?.destroy(), 3000);
+        try {
+          await Promise.race([
+            once(socket, "connect"),
+            once(socket, "close").then(() => {
+              throw new Error("Designer companion IPC unavailable");
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+          if (connecting === socket) connecting = undefined;
+        }
+      }
+      if (!socket || generation !== binding || !authorized())
+        throw new Error("Designer access changed");
+      const channel = serveDesignerChannel(socket, authorized, operation, route);
+      if (!channel.signal.aborted) {
+        privateChannel = channel;
+        privateRoute = route && { kind: route, matches };
+        channel.signal.addEventListener(
+          "abort",
+          () => {
+            edits.reset();
+            if (privateChannel === channel) {
+              privateChannel = undefined;
+              privateRoute = undefined;
+            }
+          },
+          { once: true },
+        );
+      }
+      const url = await channel.url;
+      if (privateChannel !== channel || !authorized()) {
+        channel.close();
+        throw new Error("Designer access changed");
+      }
+      return { url };
+    } catch (error) {
+      socket?.destroy();
+      throw error;
+    }
+  }
+
+  return { open, close, bindCompanion, containerConfigured };
 }
 
 export function createSessionDesigner(
@@ -157,6 +278,12 @@ export function createSessionDesigner(
       );
     const owner = session;
     const mode = ctx.mode;
+    const container = runtime.containerConfigured();
+    const before = container &&
+      isContainerRoute(kind) && {
+        trusted: ctx.isProjectTrusted() === true,
+        editing: editing(ctx),
+      };
     let route: Route = { kind: "loopback" };
     if (kind !== "loopback" && mode !== "tui")
       throw new Error("Select remote access in the local Pi TUI or use the terminal CLI.");
@@ -169,7 +296,7 @@ export function createSessionDesigner(
       )
         return;
       route = { kind, report: (message) => ctx.ui.notify(message, "warning") };
-    } else if (kind === "lan") {
+    } else if (kind === "lan" && !container) {
       const interfaces = list();
       if (!interfaces.length) throw new Error("Designer needs a unique private LAN IPv4 address");
       const labels = interfaces.map(({ address, name }) => `${address} (${name})`);
@@ -178,7 +305,10 @@ export function createSessionDesigner(
       const selected = interfaces[labels.indexOf(choice)];
       if (!selected) throw new Error("Unknown Designer interface");
       route = { kind, selected };
+    } else if (kind === "lan" || kind === "host") {
+      route = { kind };
     }
+    let confirmed = false;
     const { url } = await runtime.open(() => {
       if (
         !owner ||
@@ -190,20 +320,38 @@ export function createSessionDesigner(
         owner.cwd !== ctx.cwd
       )
         throw new Error("Designer requires the active Pi session");
-      return { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() === true, editing: editing(ctx) };
+      const access = {
+        cwd: ctx.cwd,
+        trusted: ctx.isProjectTrusted() === true,
+        editing: editing(ctx),
+      };
+      if (
+        !confirmed &&
+        before &&
+        (before.trusted !== access.trusted || before.editing !== access.editing)
+      )
+        throw new Error("Designer access changed during confirmation");
+      confirmed = true;
+      return access;
     }, route);
-    ctx.ui.notify(designerLink(url, kind), "info");
+    ctx.ui.notify(designerLink(url, kind, container), "info");
   }
 
   return { reset, show };
 }
 
-export function designerLink(url: string, kind: Route["kind"] = "loopback") {
+export function designerLink(url: string, kind: Route["kind"] = "loopback", container = false) {
   const route =
     kind === "lan"
-      ? "LAN HTTPS. The self-signed certificate is not automatically trusted: stop on any certificate warning and never bypass it"
+      ? container
+        ? url.startsWith("https:")
+          ? "LAN HTTPS (operator proxy)"
+          : "LAN HTTP"
+        : "LAN HTTPS. The self-signed certificate is not automatically trusted: stop on any certificate warning and never bypass it"
       : kind === "tailscale"
         ? "Tailscale HTTPS"
-        : "loopback";
+        : kind === "host"
+          ? "Docker host loopback HTTP"
+          : "loopback";
   return `Herdsman Designer · temporary ${route} link (keep private):\n${url}`;
 }

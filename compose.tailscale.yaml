@@ -6,6 +6,7 @@ services:
 
     environment:
       TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_SOCKET: /run/tailscale/tailscaled.sock
       TS_STATE_DIR: /var/lib/tailscale
       TS_AUTH_ONCE: "true"
       TS_USERSPACE: "false"
@@ -13,6 +14,8 @@ services:
 
     volumes:
       - tailscale-state:/var/lib/tailscale
+      - designer-daemon-sock:/run/tailscale
+      - designer-backend:/run/designer-backend:ro
 
     devices:
       - /dev/net/tun:/dev/net/tun
@@ -24,6 +27,96 @@ services:
   herdsman:
     network_mode: service:tailscale
     ports: !reset []
+    environment:
+      DESIGNER_CONTAINER_ROUTES: tailscale
+      DESIGNER_COMPANION_IPC: /run/designer-ipc/companion.sock
+    volumes:
+      - designer-ipc:/run/designer-ipc:ro
+
+  designer-helper:
+    image: ${HERDSMAN_IMAGE:-ghcr.io/boadij/pi-herdsman:latest}
+    build: .
+    user: "0:0"
+    group_add:
+      - "${PGID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    network_mode: none
+    working_dir: /opt/pi-herdsman
+    entrypoint:
+      - flock
+      - -n
+      - -F
+      - /run/designer-helper-control/.owner.lock
+      - node
+      - dist/designer-helper.js
+    environment:
+      TS_SOCKET: /run/tailscale/tailscaled.sock
+      DESIGNER_HELPER_SOCKET: /run/designer-helper-control/control.sock
+      DESIGNER_TAILSCALE_CLI: /usr/local/bin/tailscale
+      DESIGNER_WEB_GID: "${PGID:-1000}"
+    volumes:
+      - designer-daemon-sock:/run/tailscale:ro
+      - designer-helper-control:/run/designer-helper-control
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 64
+    restart: "no"
+
+  designer-web:
+    image: ${HERDSMAN_IMAGE:-ghcr.io/boadij/pi-herdsman:latest}
+    build: .
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    working_dir: /opt/pi-herdsman
+    entrypoint: [node, dist/designer-companion.js]
+    environment:
+      DESIGNER_COMPANION_IPC: /run/designer-ipc/companion.sock
+      DESIGNER_HELPER_CONTROL: /run/designer-helper-control/control.sock
+      DESIGNER_BACKEND_DIR: /run/designer-backend
+      DESIGNER_WEB_ROUTES: tailscale
+    volumes:
+      - designer-backend:/run/designer-backend
+      - designer-helper-control:/run/designer-helper-control:ro
+      - designer-ipc:/run/designer-ipc
+    networks:
+      - designer-host
+    depends_on:
+      designer-helper:
+        condition: service_started
+      tailscale:
+        condition: service_started
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 64
+
+networks:
+  designer-host:
+    driver: bridge
 
 volumes:
   tailscale-state:
+  designer-daemon-sock:
+  designer-backend:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=${PUID:-1000},gid=${PGID:-1000},mode=0770,size=1m,nosuid,nodev,noexec"
+  designer-helper-control:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=0,gid=${PGID:-1000},mode=0750,size=1m,nosuid,nodev,noexec"
+  designer-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=${PUID:-1000},gid=${PGID:-1000},mode=0750,size=1m,nosuid,nodev,noexec"

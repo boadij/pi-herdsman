@@ -63,6 +63,7 @@ Paths are relative to `extension/` unless stated otherwise.
 | Authority and assignment state   | `supervision.ts`, `lock.ts`                                                                                                             |
 | Definitions and config           | `agent-definitions.ts`, `definition-identity.ts`, `config.ts`, `agents/`, `coordinators/`                                               |
 | Herdsman Designer                | `designer/runtime.ts`, `designer/server.ts`, `designer/inventory.ts`, `designer/catalog.ts`, `designer/browser/`, `../bin/designer.ts`  |
+| Designer companion core          | `designer/companion.ts`, `designer/channel.ts`                                                                                          |
 | Designer editing                 | `designer/edit-session.ts`, `designer/source-patch.ts`, `agent-definitions.ts`                                                          |
 | Herdr and Git                    | `herdr.ts`, `directory-identity.ts`, `git.ts`, `git-worktree.ts`, `manager-git.ts`, `repository.ts`, `repository-path.ts`               |
 | Durable handoff and evidence     | `mailbox.ts`, `storage.ts`, `core.ts`                                                                                                   |

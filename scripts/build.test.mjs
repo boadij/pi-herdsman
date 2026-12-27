@@ -78,6 +78,10 @@ test(
       for (const path of [
         "designer.js",
         "designer.js.map",
+        "designer-companion.js",
+        "designer-companion.js.map",
+        "designer-helper.js",
+        "designer-helper.js.map",
         "designer/app.js",
         "designer/app.css",
         "designer/serve-owner.mjs",

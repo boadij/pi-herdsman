@@ -132,3 +132,36 @@ test("Designer expires and replaces links, sanitizes errors and revokes live acc
   await server.close();
   await assert.rejects(post(fresh));
 });
+
+test("companion rotation cannot extend or revive a lease across clock rollback", async (t) => {
+  const assetDirectory = mkdtempSync(join(tmpdir(), "designer-expiry-"));
+  t.after(() => rmSync(assetDirectory, { recursive: true, force: true }));
+  writeFileSync(join(assetDirectory, "app.js"), "");
+  writeFileSync(join(assetDirectory, "app.css"), "");
+  const wall = Date.now();
+  const elapsed = performance.now();
+  const clock = t.mock.method(Date, "now", () => wall);
+  const monotonic = t.mock.method(performance, "now", () => elapsed);
+  let revoked = 0;
+  const server = await startDesignerServer({
+    assetDirectory,
+    companion: { listen: { host: "127.0.0.1", port: 0 }, origin: "http://designer.invalid" },
+    isAuthorized: () => true,
+    onRevoked: () => {
+      revoked++;
+    },
+    operation: () => assert.fail(),
+  });
+  t.after(server.close);
+  const first = new URL(await server.launchUrl());
+  clock.mock.mockImplementation(() => wall + 29 * 60_000);
+  const rotated = new URL(await server.launchUrl());
+  assert.notEqual(rotated.hash, first.hash);
+  clock.mock.mockImplementation(() => wall - 60_000);
+  monotonic.mock.mockImplementation(() => elapsed + 30 * 60_000);
+  await assert.rejects(server.launchUrl(), /unavailable/);
+  clock.mock.mockImplementation(() => wall);
+  monotonic.mock.mockImplementation(() => elapsed);
+  await assert.rejects(server.launchUrl(), /unavailable/);
+  assert.equal(revoked, 1);
+});

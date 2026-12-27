@@ -248,7 +248,19 @@ if [ "$(id -un)" = herdsman ]; then
 fi
 EOF
 
+FROM tailscale/tailscale:v1.106.6 AS tailscale
+
+FROM artifact-tools AS tailscale-license
+RUN mkdir -p /licenses \
+ && for name in LICENSE PATENTS; do \
+      curl -fsSL "https://raw.githubusercontent.com/tailscale/tailscale/bd219a1824803eebe7d61aa7454d94c684f2d22d/$name" \
+        -o "/licenses/tailscale-$name" || exit 1; \
+    done
+
 FROM system AS runtime
+
+COPY --link --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
+COPY --link --from=tailscale-license /licenses/ /usr/share/doc/pi-herdsman/third-party/
 
 COPY --link --from=herdr /usr/local/bin/herdr /usr/local/bin/herdr
 COPY --link --from=herdr /licenses/ /usr/share/doc/pi-herdsman/third-party/

@@ -219,7 +219,123 @@ to that name. Add the machine to Herdr with:
 herdr machine add ssh://herdsman@pi-herdsman --label my-herd
 ```
 
-Tailscale provides networking only. SSH remains normal OpenSSH.
+SSH remains normal OpenSSH over the tailnet.
+
+### Designer Compose overlays
+
+The standard Tailscale deployment uses two files, in this order:
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.tailscale.yaml
+```
+
+These files provision the Designer companion and helper for Tailscale only.
+They do not start a Designer link or publish Designer ports on the Docker host.
+For Docker-host loopback publications, append
+[`compose.designer.yaml`](../../compose.designer.yaml) after those two files.
+It adds ports 18101 and 18102 on `127.0.0.1` and expands the configured route
+list to include `host`. Compose merges these entries into the existing services.
+Use Docker Engine 28 or later with Linux containers: older engines can allow
+clients on the same local network to reach localhost-published ports. The web
+companion alone joins a dedicated bridge whose address range Docker assigns per
+project. Separate projects have separate bridges and socket volumes, but
+identical host publications cannot run concurrently on one host.
+
+In the local Pi TUI, use [`/herdsman-designer`](../reference/commands.md#herdsman-designer)
+with `--tailscale` or `--lan` and confirm the requested route. Only one
+route is active per session. There is no route picker yet: no flag still opens
+loopback inside the container, and Docker-host loopback is not selectable from
+the command despite the published ports.
+
+For Tailscale, the sidecar must be signed in and the tailnet must already have
+MagicDNS and HTTPS certificates enabled. The phone must be on the tailnet and
+its ACL or grant must allow TCP access to the node on the selected port.
+Designer uses the first available port from 443, 8443, 10000, 9443 and 10443.
+The TUI discloses before activation that certificate issuance can reveal the
+node's DNS name in public certificate-transparency logs. The first browser
+connection may be slow if Tailscale needs to obtain a certificate.
+
+The coding service shares only the read-only Designer IPC mount. It does not
+mount the daemon socket, helper control socket, Tailscale backend, TLS keys or
+sidecar state. Only the sidecar and the separate UID-0 helper mount the daemon
+socket; the web companion runs as a non-root user. The helper can administer
+the Tailscale node through that socket, but has no external network interface
+or published ports, a read-only root filesystem and no Linux capabilities.
+`HERDSMAN_IMAGE` selects one image for the coding, web and helper services.
+It defaults to `ghcr.io/boadij/pi-herdsman:latest`. Set it in `.env` to an image
+name, a tag, or a verified `name@sha256:<digest>` reference; use a digest to pin
+immutable content. From a source checkout, set a local tag (for example
+`HERDSMAN_IMAGE=herdsman-local:designer`) and use `docker compose build herdsman`
+to build that image once for all three services.
+
+If you add your own Compose override, check the selected files before starting
+the deployment. This comparison prints only a Boolean and exits nonzero if
+the three references differ or a service is missing:
+
+```sh
+docker compose config --format json | jq -e '
+  [.services.herdsman.image, .services["designer-web"].image,
+   .services["designer-helper"].image] |
+  all(type == "string" and length > 0) and (unique | length == 1)
+'
+```
+
+Do not start a deployment with mixed references. For an existing deployment,
+`docker compose images` also lets you compare the image IDs of the three
+containers; equal mutable tags in a render do not prove equal running images.
+
+For opt-in direct LAN HTTP, append
+[`compose.designer-lan.yaml`](../../compose.designer-lan.yaml) **last**, after the
+Docker-host overlay, and set `DESIGNER_LAN_ADDRESS` to the stable private IPv4
+address on the Docker host. The shipped direct mappings use equal host and
+container ports. Designer advertises the host address, not the bridge address.
+
+**HTTP is plaintext.** Docker-host and direct LAN requests, including their
+bearer credentials, are not encrypted. On Docker Desktop, other local
+containers can reach active companion HTTP listeners across bridges; a
+loopback publication is not a network ACL. The bearer gates Designer data and
+edits, but does not encrypt traffic. Enable these routes only on networks and
+Docker hosts you trust.
+
+For an operator-managed HTTPS reverse proxy, set
+`DESIGNER_LAN_EXTERNAL_AUTHORITY` to the exact HTTPS origin the browser uses,
+for example `https://lan.example:9443` (no path, query, fragment, or userinfo).
+The proxy terminates TLS and must preserve the browser's `Host` and `Origin`
+headers when forwarding over HTTP to the first LAN slot (container port
+8443 in the shipped overlay). The browser port need not equal the internal
+port. One external origin serves only that first slot: a second LAN request,
+or a request while another route occupies the first slot, returns busy. No
+direct HTTP fallback is issued. Designer ignores forwarded headers and does
+not manage proxy certificates or browser trust.
+
+| Setting or publication           | Purpose                                                                                                         |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `DESIGNER_WEB_ROUTES`            | Companion route allowlist set by the selected overlays: `tailscale`, `tailscale,host`, or `tailscale,host,lan`. |
+| `DESIGNER_CONTAINER_ROUTES`      | Matching route hint for Pi; it cannot enable a route not permitted by the companion.                            |
+| `DESIGNER_COMPANION_IPC`         | Internal Unix socket path set by the overlay; leave unchanged.                                                  |
+| `PUID` / `PGID`                  | Coding and web UID/GID (default `1000:1000`); also used for socket volume access.                               |
+| `127.0.0.1:18101–18102`          | Docker-host loopback publications, not the SSH client's loopback.                                               |
+| `DESIGNER_LAN_ADDRESS:8443–8444` | Publications on the configured host address, only with the LAN overlay.                                         |
+
+Each link is a bearer credential: anyone who can reach the route and obtain
+the link can perform the permitted operations until it expires (at most
+30 minutes) or is revoked. The Tailscale deployment lets agents request their
+own links on provisioned routes under the operator's policy; it is not device
+pairing or independent approval. A same-UID process can request its own lease
+or occupy both slots and block other requests. Each lease is bound to the
+stream that requested it, not to the UID; a separate connection does not take
+over another lease or receive its link or operations.
+
+Tailscale forwarding runs in the foreground for each lease. Designer does not
+set `TS_SERVE_CONFIG` or install persistent background forwarding. Run
+`docker compose down` with the same file selection to remove the services and
+publications; the helper's foreground sessions die with the stack. After
+bringing the stack down, omit the optional Designer overlays to remove the
+host and LAN publications on the next start. The two-file Tailscale deployment
+still provisions the Tailscale Designer route.
+
+Acceptance testing of the published mappings and verification on a live
+tailnet are still pending.
 
 ## Use a host bind mount
 

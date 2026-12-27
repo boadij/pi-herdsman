@@ -250,7 +250,12 @@ function classify(paths) {
       continue;
     }
 
-    if (path === "compose.tailscale.yaml" || path === "compose.bind-mount.yaml") {
+    if (
+      path === "compose.tailscale.yaml" ||
+      path === "compose.bind-mount.yaml" ||
+      path === "compose.designer.yaml" ||
+      path === "compose.designer-lan.yaml"
+    ) {
       config();
       continue;
     }
@@ -578,7 +583,12 @@ if (process.argv[2] === "--self-test") {
     peer: false,
   });
 
-  for (const path of ["compose.tailscale.yaml", "compose.bind-mount.yaml"]) {
+  for (const path of [
+    "compose.tailscale.yaml",
+    "compose.bind-mount.yaml",
+    "compose.designer.yaml",
+    "compose.designer-lan.yaml",
+  ]) {
     assert.deepEqual(classify([path]), {
       format: true,
       tests: false,
