@@ -125,8 +125,7 @@ test(
           assert.equal(msg.id, ++id);
           if (msg.op === "start") {
             starts++;
-            assert.deepEqual(Object.keys(msg).sort(), ["id", "leaseNonce", "op", "slot", "v"]);
-            assert.match(String(msg.leaseNonce), /^[a-f0-9]{64}$/);
+            assert.deepEqual(Object.keys(msg).sort(), ["id", "op", "slot", "v"]);
             const reply = {
               id,
               state: "active",

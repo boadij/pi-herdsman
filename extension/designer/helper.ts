@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { chmod, lstat } from "node:fs/promises";
 import { get } from "node:http";
 import { createServer, type Socket } from "node:net";
@@ -249,16 +249,12 @@ function readLocal(socketPath: string, endpoint: keyof typeof localApi): Promise
 
 function controlRequest(value: unknown) {
   const request = record(value);
-  const { v, id, op, slot, leaseNonce, leaseId } = request;
+  const { v, id, op, slot, leaseId } = request;
   requireValue(v === 1 && typeof id === "number" && Number.isSafeInteger(id) && id > 0);
   if (op === "start") {
-    fields(request, "v", "id", "op", "slot", "leaseNonce");
-    requireValue(
-      (slot === 0 || slot === 1) &&
-        typeof leaseNonce === "string" &&
-        /^[a-f0-9]{64}$/.test(leaseNonce),
-    );
-    return { id, op, slot, leaseNonce } as const;
+    fields(request, "v", "id", "op", "slot");
+    requireValue(slot === 0 || slot === 1);
+    return { id, op, slot } as const;
   }
   fields(request, "v", "id", "op", "leaseId");
   requireValue(
@@ -496,12 +492,7 @@ export async function startDesignerHelper(options: {
       if (request.op === "start") {
         if (lease || leases.has(request.slot)) return { error: "busy" };
         const reserved: Lease = {
-          id: createHash("sha256")
-            .update(randomBytes(32))
-            .update(String(request.slot))
-            .update(request.leaseNonce)
-            .digest("hex")
-            .slice(0, 32),
+          id: randomBytes(16).toString("hex"),
           slot: request.slot,
           owner: socket,
           deadline: Date.now() + leaseMs,

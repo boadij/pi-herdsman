@@ -77,7 +77,7 @@ function frame(body: object) {
 }
 
 const unixOnly = { skip: process.platform === "win32", timeout: 15_000 };
-const start = { op: "start", slot: 0, leaseNonce: "a".repeat(64) };
+const start = { op: "start", slot: 0 };
 
 async function fixture(t: TestContext, mode: "normal" | "stuck" | "wrong" | "exit" | "drift") {
   const dir = await mkdtemp(join(tmpdir(), "dh-"));
@@ -204,6 +204,7 @@ test(
     assert.equal(result.state, "active");
     assert.equal(result.port, 10000);
     assert.equal(result.dnsName, dnsName);
+    assert.match(result.leaseId, /^[a-f0-9]{32}$/);
     assert.equal(result.backendPath, join(f.dir, result.leaseId + ".sock"));
     assert.deepEqual(await f.args(), [
       [
@@ -354,6 +355,8 @@ test("bad control frames cannot invoke the CLI", unixOnly, async (t) => {
     Buffer.from([0, 0, 4, 1]),
     Buffer.from([0, 0, 0, 1, 0xff]),
     frame({ ...start, v: 1, id: 1, port: 443 }),
+    // A legacy client sends an extra nonce field; the strict decoder must refuse it.
+    frame({ ...start, v: 1, id: 1, ["lease" + "Nonce"]: "a".repeat(64) }),
     frame({ ...start, v: 2, id: 1 }),
   ]) {
     const { socket } = await f.connect();

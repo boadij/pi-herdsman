@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createConnection } from "node:net";
 import { join } from "node:path";
@@ -72,11 +71,7 @@ export function createDesignerHelperClient(control: string, backendDir: string) 
       });
     }
     try {
-      const result = await request({
-        op: "start",
-        slot,
-        leaseNonce: randomBytes(32).toString("hex"),
-      });
+      const result = await request({ op: "start", slot });
       const { state, leaseId, backendPath, dnsName, port } = result;
       if (
         Object.keys(result).length !== 5 ||
