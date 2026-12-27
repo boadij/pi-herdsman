@@ -10168,10 +10168,15 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                 (activeRole() === "lead" || activeRole() === "chief")
               )
             ) {
+              const managerDownlink = activeRole() === "manager" && record.kind === "chief_message";
               const chief =
-                activeRole() === "chief" ||
-                (activeRole() === "manager" && record.kind === "chief_message")
-                  ? await currentChiefAuthority(ctx)
+                activeRole() === "chief" || managerDownlink
+                  ? await currentChiefAuthority(
+                      ctx,
+                      false,
+                      true,
+                      managerDownlink && !record.exactBuildRequired ? "message" : "strict",
+                    )
                   : await currentManager(ctx);
               if (!chief) throw new Error("Supervisor lease could not be verified");
               if (record.toSessionId !== ctx.sessionManager.getSessionId())

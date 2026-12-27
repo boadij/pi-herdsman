@@ -1761,8 +1761,17 @@ export function decide(model, context) {
         throw new Error("Chief Manager startup lacked ordinary Lead context");
       return fauxAssistantMessage("CHIEF_MANAGER_SMOKE_STARTUP");
     }
+    if (
+      messages.some(
+        (message) =>
+          (message.role === "user" || message.type === "custom_message") &&
+          text(message).includes("CHIEF_MANAGER_SMOKE_MIXED_DOWNLINK") &&
+          !text(message).startsWith("CHIEF_MANAGER_SMOKE "),
+      )
+    )
+      return fauxAssistantMessage("CHIEF_MANAGER_SMOKE_MIXED_DELIVERED");
     const request = prompt.match(
-      /^CHIEF_MANAGER_SMOKE \d+ (prepare_repository|open_workspace|rename_workspace|list_environment|list_staff|start_coordinator|resume_manager|stop_hierarchy) (\{.*\})$/u,
+      /^CHIEF_MANAGER_SMOKE \d+ (prepare_repository|open_workspace|rename_workspace|list_environment|list_staff|message_staff|start_coordinator|resume_manager|stop_hierarchy) (\{.*\})$/u,
     );
     if (request) {
       const systemPrompt = getCurrentSystemPrompt(messages);

@@ -134,6 +134,12 @@ delivery with
 `PEER_SMOKE_PHASE=delivery node scripts/peer-federation-smoke.mjs`.
 A failed federation invocation is not retried automatically.
 
+Run `HERDSMAN_SMOKE_MIXED_DOWNLINK=1 npm run smoke -- chief-manager --simulated`
+for the focused mixed-build Chief-to-Manager downlink. The fixture starts the
+Manager independently with a distinct bundle fingerprint and verifies one
+ordinary staff message in its already-running session. Without the flag,
+`chief-manager` runs the full supervision lifecycle scenario.
+
 ## Runtime preflight
 
 Before allocating the Herdr environment, the harness validates installed Node,
