@@ -461,8 +461,7 @@ if (action === "probe") {
     throw new Error("invalid peer transfer");
   const compatibleRecipient = (peer: { build?: unknown; messagingProtocol?: unknown }) =>
     isRuntimeBuild(record.build) &&
-    compatible(record) &&
-    compatible(peer) &&
+    (record.messagingProtocol === undefined || record.messagingProtocol === MESSAGING_PROTOCOL) &&
     !messagingProtocolIssue(record.build, peer) &&
     ((record.messagingProtocol !== undefined && !record.exactBuildRequired) ||
       (isRuntimeBuild(peer.build) && sameRuntimeBuild(record.build, peer.build)));

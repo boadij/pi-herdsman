@@ -1010,6 +1010,28 @@ test("bridge accepts a different-build ordinary Lead and rechecks protocol and a
       record,
     );
 
+    const legacyRecipient = { ...lead, messagingProtocol: undefined };
+    const legacyTransfer = {
+      ...transfer,
+      record: { ...record, id: id() },
+      correspondence: { ...correspondence, id: id() },
+    };
+    legacyTransfer.correspondence.acceptanceId = legacyTransfer.record.id;
+    writePeerLeadRecord(runtime, legacyRecipient);
+    const incompatibleLegacy = run(legacyTransfer);
+    assert.notEqual(incompatibleLegacy.status, 0);
+    assert.equal(existsSync(chiefMessagePath(runtime, sessionId, legacyTransfer.record.id)), false);
+
+    // Sender and legacy recipient match; the v1 bridge is a third build.
+    writePeerLeadRecord(runtime, { ...legacyRecipient, build: record.build });
+    const compatibleLegacy = run(legacyTransfer);
+    assert.equal(compatibleLegacy.status, 0, compatibleLegacy.stderr);
+    assert.deepEqual(JSON.parse(compatibleLegacy.stdout), {
+      accepted: true,
+      id: legacyTransfer.record.id,
+    });
+    writePeerLeadRecord(runtime, lead);
+
     const buildRaceRecord = { ...record, id: id() };
     const buildRaceCorrespondence = {
       ...correspondence,

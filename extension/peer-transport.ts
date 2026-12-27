@@ -1,9 +1,7 @@
 import {
   isMessagingProtocol,
-  isRuntimeBuild,
   MESSAGING_PROTOCOL,
   messagingProtocolIssue,
-  sameRuntimeBuild,
   type RuntimeBuild,
 } from "./compatibility.ts";
 import {
@@ -77,11 +75,6 @@ export function remotePeerMessagingIssue(
     return isMessagingProtocol(bridge.messagingProtocol)
       ? "messaging_protocol_unsupported"
       : "messaging_protocol_unverified";
-  if (
-    peer.messagingProtocol === undefined &&
-    (!isRuntimeBuild(bridge.build) || !sameRuntimeBuild(local, bridge.build))
-  )
-    return "messaging_protocol_unverified";
   return messagingProtocolIssue(local, peer);
 }
 

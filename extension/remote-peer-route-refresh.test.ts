@@ -1870,19 +1870,26 @@ test("fresh send-time probe rechecks both bridge and peer protocol before writin
   const f = fixture();
   t.after(f.close);
   machines.push(machine("one"));
-  const peer = remote("peer", undefined, support.OTHER_HERDSMAN_BUILD);
-  nextSnapshots = [snapshot([peer])];
-  await list(f.runtime, f.context);
+  const peer = { ...remote("peer"), messagingProtocol: undefined };
+  const bridged = {
+    ...snapshot([peer]),
+    build: support.OTHER_HERDSMAN_BUILD,
+  };
+  nextSnapshots = [bridged];
+  assert.deepEqual(
+    (await list(f.runtime, f.context)).details.peers.map((entry: any) => entry.target),
+    [coordinatorTarget("manager", "peer")],
+  );
   for (const changed of [
-    snapshot([{ ...peer, messagingProtocol: undefined }]),
-    snapshot([{ ...peer, messagingProtocol: 2 }]),
-    { ...snapshot([peer]), messagingProtocol: 2 },
+    { ...bridged, peers: [{ ...peer, build: support.OTHER_HERDSMAN_BUILD }] },
+    { ...bridged, peers: [{ ...peer, messagingProtocol: 2 }] },
+    { ...bridged, messagingProtocol: 2 },
   ]) {
     probeImpl = async () => changed;
     await assert.rejects(send(f.runtime, f.context, "peer"), /messaging protocol/i);
   }
   assert.equal(acceptedEnvelopes.length, 0);
-  probeImpl = async () => snapshot([peer]);
+  probeImpl = async () => bridged;
   await send(f.runtime, f.context, "peer");
   assert.equal(JSON.parse(acceptedEnvelopes[0]!).record.messagingProtocol, 1);
 });
