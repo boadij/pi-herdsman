@@ -217,8 +217,8 @@ test("Manager departure invalidates an inbox drain paused in final authorization
   const storage = supervisionRuntime(socket);
   const context = fakeContext();
   const sessionId = context.sessionManager.getSessionId();
-  const authority = { piSessionId: randomUUID(), leaseId: randomUUID() };
   const build = { version: "0.57.0", sha256: "a".repeat(64) };
+  const authority = { piSessionId: randomUUID(), leaseId: randomUUID(), build };
   const parked = deferred<void>();
   const resume = deferred<void>();
   const state = {
@@ -284,7 +284,10 @@ test("Manager departure invalidates an inbox drain paused in final authorization
   };
   writeChiefMessage(record, storage);
   const draining = runtime.drainBoundary(context, "turn", { count: 0, bytes: 0 });
-  await parked.promise;
+  await Promise.race([
+    parked.promise,
+    draining.then(() => assert.fail("Drain finished before final authorization")),
+  ]);
   // Manager departure changes neither the session identity nor Chief mode.
   state.managerModeGeneration++;
   role = "lead";

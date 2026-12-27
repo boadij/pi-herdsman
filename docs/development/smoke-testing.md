@@ -99,7 +99,11 @@ and researcher profiles.
 The comprehensive ordinary-Lead acceptance remains manually available as the
 `delivery` phase; it retains concurrent Managers and Ordinary Leads, explicit
 `/manager` activation, pane splits, and its artifact, exclusion, delivery, and
-recovery checks. The default comprehensive Manager recovery phase likewise
+recovery checks. Delivery uses distinct same-version fingerprints for the
+loaded sender, installed bridge and running recipient. It verifies those
+identities at probe, drops the accept acknowledgment, then replaces the bridge
+before releasing status reconciliation against the unchanged recipient. The
+default comprehensive Manager recovery phase likewise
 retains explicit `/manager` activation and its existing lifecycle coverage.
 Neither comprehensive scenario is replaced by the focused core gate.
 

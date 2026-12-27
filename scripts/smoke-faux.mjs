@@ -1523,7 +1523,9 @@ export function decide(model, context) {
         );
       const canonicalRef = refs.find((ref) => /^result:[0-9a-f-]{36}$/u.test(ref));
       const imported =
-        context.peerImportedBindingVisible === true ||
+        context.peerImportedBindings?.some(
+          (binding) => binding.ref === semantic && binding.canonicalRef === canonicalRef,
+        ) ||
         messages.some(
           (message) =>
             message.type === "custom" &&
@@ -2068,7 +2070,7 @@ export default function install(pi) {
       })}\n`,
     );
   };
-  let peerImportedBindingVisible = false;
+  let peerImportedBindings = [];
   const recordedSessions = new Set();
   if (process.env.PEER_FEDERATION_CORE_DIAGNOSTICS === "1") {
     pi.on("before_agent_start", (event) => {
@@ -2086,31 +2088,33 @@ export default function install(pi) {
       });
     });
   }
-  if (process.env.PEER_FEDERATION_DECISION_DIAGNOSTICS === "1") {
-    pi.on("before_agent_start", (event, context) => {
-      const message = event.messageType === "custom" ? event.message : undefined;
-      const content = text(message);
-      const inboundRequestPresent =
-        message?.customType === "pi-herdsman-peer_message" &&
-        content.includes("PEER_E2E_LEAD_REQUEST");
-      const importedBindingVisible = context.sessionManager
-        .getBranch()
-        .some(
-          (entry) =>
+  // Private custom entries are not provider-visible. The delivery fixture
+  // needs the exact persisted binding independent of diagnostic logging.
+  pi.on("before_agent_start", (event, context) => {
+    const message = event.messageType === "custom" ? event.message : undefined;
+    const inboundRequestPresent =
+      message?.customType === "pi-herdsman-peer_message" &&
+      text(message).includes("PEER_E2E_LEAD_REQUEST");
+    peerImportedBindings = inboundRequestPresent
+      ? context.sessionManager
+          .getBranch()
+          .flatMap((entry) =>
             entry.type === "custom" &&
             entry.customType === "pi-herdsman-result-ref" &&
             typeof entry.data?.ref === "string" &&
-            typeof entry.data?.canonicalRef === "string",
-        );
-      peerImportedBindingVisible = importedBindingVisible;
+            typeof entry.data?.canonicalRef === "string"
+              ? [{ ref: entry.data.ref, canonicalRef: entry.data.canonicalRef }]
+              : [],
+          )
+      : [];
+    if (process.env.PEER_FEDERATION_DECISION_DIAGNOSTICS === "1")
       logFederatedPeerBDecision({
         inboundRequestPresent,
-        importedBindingVisible,
+        importedBindingVisible: peerImportedBindings.length > 0,
         branch: inboundRequestPresent ? "inbound_lead_request" : "other",
         outcome: "before_agent_start",
       });
-    });
-  }
+  });
   const faux = fauxProvider({
     provider: "smoke-faux",
     api: "smoke-faux-api",
@@ -2284,7 +2288,7 @@ export default function install(pi) {
             text(message).includes("PEER_E2E_LEAD_REQUEST"),
         );
         const importedBindingVisible =
-          peerImportedBindingVisible ||
+          peerImportedBindings.length > 0 ||
           context.messages.some(
             (message) =>
               message.type === "custom" &&
@@ -2307,7 +2311,7 @@ export default function install(pi) {
       }
       answer = decide(model.id, {
         ...context,
-        peerImportedBindingVisible,
+        peerImportedBindings,
         sessionId: currentSessionId,
         invocationSequence,
       });

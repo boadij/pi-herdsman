@@ -884,6 +884,8 @@ export type SupervisedLeadSnapshot = Readonly<{
   herdRunStartedAt?: number;
   contextPercent?: number;
   availableActions?: readonly string[];
+  differentBuild?: import("./compatibility.ts").RuntimeBuild;
+  messagingIssue?: SupervisedManager["messagingIssue"];
   compatibility?: "incompatible";
   build?: import("./compatibility.ts").RuntimeBuild;
   agentCounts?: Readonly<{
@@ -908,6 +910,8 @@ function managerPresentationSnapshot(manager: SupervisedManager): SupervisedLead
     leadCounts: manager.leadCounts,
     incompatibleLeadCount: manager.incompatibleLeadCount,
     availableActions: manager.availableActions,
+    differentBuild: manager.differentBuild,
+    messagingIssue: manager.messagingIssue,
     leads: manager.leads.map((lead) => ({
       session: lead.session,
       presenceClaimId: lead.presenceClaimId,
@@ -1968,6 +1972,11 @@ export function formatSupervisionContext(
       sections.push(lines.join("\n"));
       continue;
     }
+    if (lead.differentBuild)
+      lines.push(
+        `  different_build: ${supervisionValue(formatRuntimeBuild(lead.differentBuild))} (strict actions unavailable)`,
+      );
+    if (lead.messagingIssue) lines.push(`  messaging: ${supervisionValue(lead.messagingIssue)}`);
     lines.push(`  workspace: ${supervisionValue(lead.workspaceLabel ?? lead.workspaceId)}`);
     lines.push(`  workspace_id: ${supervisionValue(lead.workspaceId)}`);
     lines.push(`  runtime: ${supervisionValue(lead.runtimeState)}`);
@@ -2311,6 +2320,14 @@ const remoteDiagnosticMessages: Record<string, [string, string]> = {
   federation_disabled: [
     "Peer federation is disabled",
     "Check the remote Herdsman communication settings.",
+  ],
+  messaging_protocol_unsupported: [
+    "Unsupported messaging protocol",
+    "Use a build supporting messaging protocol v1.",
+  ],
+  messaging_protocol_unverified: [
+    "Unverified messaging protocol",
+    "Verify the peer and bridge are running compatible builds.",
   ],
   build_mismatch: ["Peer build mismatch", "Reload the outdated Pi session."],
   build_unverified: [

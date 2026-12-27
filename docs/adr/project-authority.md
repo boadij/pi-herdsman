@@ -77,3 +77,13 @@ scope; 0049 established its account-wide storage boundary.
 
 The original records preserve their full historical rationale and supersession
 notes. Public documentation and runtime source describe current behavior.
+
+## Ordinary coordinator messages do not confer project authority
+
+Verified direct staff and eligible peers can exchange ordinary messages across
+runtime builds on the same supported messaging protocol. A message with strict
+effects (such as retained assignment evidence) binds the exact-build
+requirement in its durable record even when it shares a transport and kind
+with ordinary messages. The protocol is separate from the loaded build and the
+persisted schema version; it does not change assignment, lease, startup,
+execution, or live control authority.

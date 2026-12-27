@@ -16,7 +16,13 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 declare const HERDSMAN_VERSION_DEFINE: string | undefined;
-import { isRuntimeBuild, runtimeBuild, sameRuntimeBuild } from "../extension/compatibility.ts";
+import {
+  isRuntimeBuild,
+  MESSAGING_PROTOCOL,
+  messagingProtocolIssue,
+  runtimeBuild,
+  sameRuntimeBuild,
+} from "../extension/compatibility.ts";
 import { nodeOnlyAgentDir, herdsmanDataRoot } from "../extension/storage.ts";
 import {
   listPeerLeadRecords,
@@ -113,20 +119,23 @@ const HERDSMAN_VERSION =
   typeof HERDSMAN_VERSION_DEFINE !== "undefined"
     ? HERDSMAN_VERSION_DEFINE
     : JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
-const compatible = (peer: { build?: unknown }): boolean => {
+const bridgeBuild = () => {
   try {
-    const build = runtimeBuild(
+    return runtimeBuild(
       HERDSMAN_VERSION,
       basename(bridgeDirectory) === "bin"
         ? join(packageRoot, "extension", "index.ts")
         : join(bridgeDirectory, "index.js"),
     );
-    return (
-      isRuntimeBuild(build) && isRuntimeBuild(peer.build) && sameRuntimeBuild(build, peer.build)
-    );
   } catch {
-    return false;
+    return undefined;
   }
+};
+const compatible = (peer: { build?: unknown; messagingProtocol?: unknown }): boolean => {
+  if (peer.messagingProtocol !== undefined)
+    return peer.messagingProtocol === MESSAGING_PROTOCOL && isRuntimeBuild(peer.build);
+  const own = bridgeBuild();
+  return !!own && !messagingProtocolIssue(own, peer);
 };
 let recoveringStatus = false;
 const syncDirectory = (directory: string): void => {
@@ -162,12 +171,15 @@ if (action === "probe") {
   console.log(
     JSON.stringify({
       dataRoot: herdsmanDataRoot(),
+      messagingProtocol: MESSAGING_PROTOCOL,
+      build: bridgeBuild(),
       peers: [...peers.filter((peer) => peer.role === "manager"), ...eligibleLeads].map((peer) => ({
         role: peer.role,
         sessionKind: peer.sessionKind,
         piSessionId: peer.piSessionId,
         claim: { id: peer.claim.id },
         build: peer.build,
+        messagingProtocol: peer.messagingProtocol,
         paneId: peer.paneId,
         tabId: peer.tabId,
         workspaceId: peer.workspaceId,
@@ -330,7 +342,10 @@ if (action === "probe") {
               : isRemoteOrdinaryLead(live, assignments)));
       if (
         !recipientIsLive ||
-        (action !== "poll" && !compatible(live!)) ||
+        ((action !== "poll" || correspondence?.messagingProtocol !== undefined) &&
+          !compatible(live!)) ||
+        (correspondence?.messagingProtocol !== undefined &&
+          correspondence.messagingProtocol !== MESSAGING_PROTOCOL) ||
         !correspondence ||
         !correspondenceRoles ||
         !requestRolesMatch ||
@@ -438,11 +453,19 @@ if (action === "probe") {
     !record ||
     record.kind !== "peer_message" ||
     !record.peerSource ||
+    (record.exactBuildRequired !== undefined && record.exactBuildRequired !== true) ||
     typeof record.id !== "string" ||
     typeof record.fromSessionId !== "string" ||
     typeof record.toSessionId !== "string"
   )
     throw new Error("invalid peer transfer");
+  const compatibleRecipient = (peer: { build?: unknown; messagingProtocol?: unknown }) =>
+    isRuntimeBuild(record.build) &&
+    compatible(record) &&
+    compatible(peer) &&
+    !messagingProtocolIssue(record.build, peer) &&
+    ((record.messagingProtocol !== undefined && !record.exactBuildRequired) ||
+      (isRuntimeBuild(peer.build) && sameRuntimeBuild(record.build, peer.build)));
   const correspondenceRoles = correspondenceRolesOf(envelope.correspondence);
   const messageRecipientRole = peerMessageRecipientRole({
     kind: record.kind,
@@ -468,6 +491,7 @@ if (action === "probe") {
   if (!connection) throw new Error("authenticated SSH connection identity is unavailable");
   if (
     !envelope.correspondence ||
+    envelope.correspondence.messagingProtocol !== record.messagingProtocol ||
     envelope.correspondence.recipientSession !== record.toSessionId ||
     envelope.correspondence.recipientGeneration !== envelope.recipientClaimId ||
     envelope.correspondence.originSession !== record.fromSessionId ||
@@ -541,7 +565,7 @@ if (action === "probe") {
               ? resolveLeadIndependence(liveRecipient, assignments).kind === "independent"
               : isRemoteOrdinaryLead(liveRecipient, assignments),
           ));
-    if (!authorized || !compatible(liveRecipient))
+    if (!authorized || !compatibleRecipient(liveRecipient))
       throw new Error("exact correspondence recipient is not live or authorized");
     mkdirSync(markerDir, { recursive: true, mode: 0o700 });
     syncDirectory(runtime.root);
@@ -624,6 +648,7 @@ if (action === "probe") {
     }
     if (
       !envelope.correspondence ||
+      envelope.correspondence.messagingProtocol !== record.messagingProtocol ||
       envelope.correspondence.recipientSession !== record.toSessionId ||
       envelope.correspondence.recipientGeneration !== envelope.recipientClaimId ||
       envelope.correspondence.originSession !== record.fromSessionId ||
@@ -693,7 +718,7 @@ if (action === "probe") {
       published = true;
     if (!published) {
       const liveRecipient = livePresences().find((peer) => peer.piSessionId === record.toSessionId);
-      if (!liveRecipient || !compatible(liveRecipient))
+      if (!liveRecipient || !compatibleRecipient(liveRecipient))
         throw new Error(
           correspondenceRoles.recipientRole === "manager"
             ? "exact destination Manager is not live"
@@ -762,7 +787,7 @@ if (action === "probe") {
         (peer) =>
           peer.piSessionId === record.toSessionId && peer.claim.id === envelope.recipientClaimId,
       );
-      if (!current || current.role !== "manager" || !compatible(current))
+      if (!current || current.role !== "manager" || !compatibleRecipient(current))
         throw new Error("exact correspondence recipient is not live or authorized");
       if (
         correspondenceRoles.originRole !== correspondenceRoles.recipientRole &&
@@ -783,7 +808,7 @@ if (action === "probe") {
               correspondenceRoles.originRole !== correspondenceRoles.recipientRole
                 ? !!current && resolveLeadIndependence(current, assignments).kind === "independent"
                 : !!current && isRemoteOrdinaryLead(current, assignments);
-            if (!current || !eligible || (!published && !compatible(current)))
+            if (!current || !eligible || (!published && !compatibleRecipient(current)))
               throw new Error("exact correspondence recipient is not live or authorized");
             return publishIfUncommitted();
           })

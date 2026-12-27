@@ -235,26 +235,35 @@ Each diagnostic has one of these reasons:
 - `federation_disabled`: the remote bridge explicitly refused federation under
   its [communication settings](#communication-controls). That machine contributes
   no peer results; this is a policy refusal, not a network or probe failure.
-- `build_mismatch`: an observed peer has valid build evidence that differs from
-  this runtime. The affected peer is excluded from `peers`.
-- `build_unverified`: an observed peer has missing or invalid build evidence
-  and is excluded from `peers`.
+- `messaging_protocol_unsupported`: an observed endpoint explicitly
+  advertises a messaging protocol this runtime does not support.
+- `messaging_protocol_unverified`: the peer or bridge did not establish
+  compatibility. The affected peer is not offered as a messaging target.
 - `eligibility_unverified`: a remote ordinary-Lead assignment scan was
   incomplete. That machine contributes no remote Lead results, including
   mixed Lead–Manager pairs; this does not assert that it has no eligible
   Leads.
 
 `machine` and optional `peer` values are bounded display hints, not target
-handles. Build fields appear only for validated build mismatches. Diagnostics
+handles. Diagnostics
 contain no connection targets, credentials, or raw transport errors; they are
 observations, never authorization records. A complete scan with no eligible
 peers is a normal empty result and needs no diagnostic. A listing, reachability,
 probe, or eligibility diagnostic means discovery is incomplete even when other
-peers were found; build diagnostics report observed peers that were excluded.
+peers were found; protocol diagnostics report observed endpoints that were excluded.
 `remote_diagnostics` contains at most 20 entries. If more were observed,
 `remote_diagnostics_omitted` gives the exact additional count; total warnings
 are the array length plus that count. Expanded Pi output also reports any
 diagnostics it omits from display.
+
+Ordinary peer messages can cross different Herdsman builds when both peers
+and the SSH bridge advertise messaging protocol v1. The runtime verifies
+authority again at send and acceptance, not just at discovery. Missing peer
+protocol is accepted only with exact same-build evidence; a federated bridge
+must advertise the protocol for new sends. An explicitly unsupported version
+does not fall back to same-build handling. This does not grant project or
+execution authority. Incompatible changes to message, evidence, acknowledgment,
+or retry semantics require a messaging protocol bump.
 
 ```json
 {

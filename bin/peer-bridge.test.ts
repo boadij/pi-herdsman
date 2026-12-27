@@ -107,6 +107,9 @@ const writePeerLeadRecord: typeof writePresence = (runtime, presence) => {
   writeLeadCoordinationState(supervisionRuntime(presence.socket), {
     version: 1,
     build: presence.build,
+    ...(presence.messagingProtocol !== undefined
+      ? { messagingProtocol: presence.messagingProtocol }
+      : {}),
     role: presence.role ?? "lead",
     piSessionId: presence.piSessionId,
     instanceId: presence.instanceId,
@@ -900,7 +903,7 @@ test("partial pending-marker write leaves no final marker and identical retry su
   }
 });
 
-test("bridge accepts a directly addressed ordinary Lead and rejects role-transition transfers", () => {
+test("bridge accepts a different-build ordinary Lead and rechecks protocol and assignment at publication", () => {
   const previousData = process.env.PI_CODING_AGENT_DIR;
   const previousSocket = process.env.HERDR_SOCKET_PATH;
   const previousConnection = process.env.SSH_CONNECTION;
@@ -919,7 +922,8 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
     const runtime = peerRuntime();
     const lead = {
       version: 2 as const,
-      build: HERDSMAN_BUILD,
+      build: { ...HERDSMAN_BUILD, sha256: "a".repeat(64) },
+      messagingProtocol: 1,
       role: "lead" as const,
       instanceId: randomUUID(),
       sessionKind: "ordinary" as const,
@@ -934,7 +938,8 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
     writePeerLeadRecord(runtime, lead);
     const record: ChiefMessageRecord = {
       version: 2 as const,
-      build: lead.build,
+      build: { ...HERDSMAN_BUILD, version: "0.1.0", sha256: "b".repeat(64) },
+      messagingProtocol: 1,
       id: id(),
       leaseId,
       kind: "peer_message" as const,
@@ -947,6 +952,7 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
       createdAt: Date.now(),
     };
     const correspondence: PeerCorrespondence = {
+      messagingProtocol: 1,
       id: id(),
       capability: "c".repeat(64),
       role: "lead",
@@ -985,6 +991,14 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
           encoding: "utf8",
         },
       );
+    const strictRecord: ChiefMessageRecord = { ...record, id: id(), exactBuildRequired: true };
+    const strict = run({
+      ...transfer,
+      record: strictRecord,
+      correspondence: { ...correspondence, id: id(), acceptanceId: strictRecord.id },
+    });
+    assert.notEqual(strict.status, 0);
+    assert.equal(existsSync(chiefMessagePath(runtime, sessionId, strictRecord.id)), false);
     const accepted = run(transfer);
     assert.equal(accepted.status, 0, accepted.stderr);
     assert.deepEqual(JSON.parse(accepted.stdout), {
@@ -1009,7 +1023,7 @@ test("bridge accepts a directly addressed ordinary Lead and rejects role-transit
     };
     const staleLead = {
       ...lead,
-      build: { ...HERDSMAN_BUILD, sha256: "a".repeat(64) },
+      messagingProtocol: 2,
     };
     const buildHook = `import { setPeerAcceptanceFaultHookForTests } from ${JSON.stringify(new URL("./peer-bridge-fault-seam.ts", import.meta.url).href)}; import { writePeerLeadRecord, peerRuntime } from ${JSON.stringify(new URL("../extension/supervision.ts", import.meta.url).href)}; setPeerAcceptanceFaultHookForTests((cutPoint) => { if (cutPoint === "pending-marker-durable") writePeerLeadRecord(peerRuntime(), ${JSON.stringify(staleLead)}); });`;
     const buildRace = run(buildRaceTransfer, buildHook);
@@ -1622,6 +1636,8 @@ test("probe preserves incompatible Managers and rejects their delivery before mu
     );
     assert.equal(probe.status, 0, probe.stderr);
     const result = JSON.parse(probe.stdout);
+    assert.equal(result.messagingProtocol, 1);
+    assert.deepEqual(result.build, build);
     assert.equal(result.ordinaryLeadsComplete, false);
     for (const peer of result.peers) {
       assert.deepEqual(Object.keys(peer.claim), ["id"]);

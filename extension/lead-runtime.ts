@@ -178,7 +178,14 @@ import type {
   RemovedHerdrWorktree,
   WorktreeGroupScope,
 } from "./herdr.ts";
-import { isRuntimeBuild, sameRuntimeBuild, type RuntimeBuild } from "./compatibility.ts";
+import {
+  isRuntimeBuild,
+  MESSAGING_PROTOCOL,
+  messagingProtocolIssue,
+  requireMessagingProtocol,
+  sameRuntimeBuild,
+  type RuntimeBuild,
+} from "./compatibility.ts";
 import { coordinatorTarget, rememberCoordinatorTarget } from "./coordinator-target.ts";
 import {
   AGENT_COORDINATION_TOOLS,
@@ -328,6 +335,8 @@ type PreparedManager = {
   scope: Awaited<ReturnType<typeof localRepositoryScope>>;
   profile: SupervisoryProfile;
 };
+
+type CoordinatorAuthorityPurpose = "strict" | "message" | "observe";
 
 type LeadRoleTransitionHost = LeadTransitionHost & {
   explicitSessionCurrent?(ctx: ExtensionContext): boolean;
@@ -3390,8 +3399,8 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       coordinationRuntime.describePeerResultConflicts(conflicts),
     assertCurrentLeadCoordination: (ctx: ExtensionContext) =>
       coordinationRuntime.assertCurrentLeadCoordination(ctx),
-    currentChiefAuthority: (ctx: ExtensionContext, failOnVerificationError = false) =>
-      roleTransitions.currentChiefAuthority(ctx, failOnVerificationError),
+    currentChiefAuthority: (...args: Parameters<typeof roleTransitions.currentChiefAuthority>) =>
+      roleTransitions.currentChiefAuthority(...args),
     currentManager: (...args: Parameters<typeof roleTransitions.currentManager>) =>
       roleTransitions.currentManager(...args),
     workspaceId: () => options.roleTransitionHost.workspaceId(),
@@ -6051,13 +6060,18 @@ export function createLeadIdentityRuntime(host: LeadIdentityHost) {
     ctx: ExtensionContext,
     sessionId: string,
     sessionPath?: string,
-    mode?: "presence" | "assignment" | "activation",
+    mode?: "presence" | "message" | "assignment" | "activation",
   ) => {
-    const requirePresence = mode === "presence";
+    const requirePresence = mode === "presence" || mode === "message";
     const presence = localCoordinatorPresence(sessionId);
     if (requirePresence && presence?.role === "manager") return [];
     if (presence) {
-      if (requirePresence && (!presence.build || !sameRuntimeBuild(host.build, presence.build)))
+      if (
+        requirePresence &&
+        (mode === "message"
+          ? messagingProtocolIssue(host.build, presence)
+          : !presence.build || !sameRuntimeBuild(host.build, presence.build))
+      )
         return [];
       const inventory = (await host.listAgents(ctx)).agents;
       const expected = { id: sessionId, path: presence.expectedSessionPath };
@@ -6465,7 +6479,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       agents,
       managedAgents: agentEvidence,
       coordinationStates,
-      ...(classifyBuilds ? { localBuild: host.build } : {}),
+      ...(classifyBuilds ? { localBuild: host.build, observeDifferentBuilds: !shutdown } : {}),
       workspaceProvenance,
       excludedSessionIds: new Set([
         ...host
@@ -6791,7 +6805,27 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           continue;
         if (!(await host.verifyCoreManager?.(ctx, descriptor).catch(() => false))) continue;
         const state = host.readLeadCoordinationState(runtime, descriptor.piSessionId);
-        if (!state || state.role !== "manager") continue;
+        if (
+          !state ||
+          state.role !== "manager" ||
+          !state.build ||
+          !descriptor.build ||
+          !sameRuntimeBuild(descriptor.build, state.build) ||
+          descriptor.messagingProtocol !== state.messagingProtocol
+        )
+          continue;
+        const differentBuild = !sameRuntimeBuild(host.build, state.build) ? state.build : undefined;
+        if (options?.shutdown && differentBuild) {
+          options.shutdown.push({
+            role: "manager",
+            session: descriptor.piSessionId,
+            reason: "Manager build differs",
+          });
+          continue;
+        }
+        const messagingIssue =
+          messagingProtocolIssue(host.build, descriptor) ??
+          messagingProtocolIssue(host.build, state);
         const proof = descriptor.nativeIdentity.binding;
         reports.push({
           role: "manager",
@@ -6806,7 +6840,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           agentCounts: { active: 0, blocked: 0, total: 0 },
           leadCounts: { active: 0, blocked: 0, total: 0 },
           leads: [],
-          availableActions: ["message"],
+          differentBuild,
+          messagingIssue,
+          availableActions: messagingIssue ? [] : ["message"],
         });
       }
       if (
@@ -6900,7 +6936,13 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         continue;
       }
       try {
-        const supervisor = await host.resolveEffectiveSupervisor(ctx, lead.lead, lead.workspaceId);
+        const supervisor = await host.resolveEffectiveSupervisor(
+          ctx,
+          lead.lead,
+          lead.workspaceId,
+          undefined,
+          options?.shutdown ? "strict" : "observe",
+        );
         if (supervisor.kind !== "chief") managerLeadSessions.add(lead.lead);
       } catch {
         // Unknown authority cannot produce Chief direct authority.
@@ -6978,7 +7020,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       }
       let effectiveManager: ManagerDescriptor | undefined;
       try {
-        effectiveManager = await host.currentManager(ctx, scope);
+        effectiveManager = await host.currentManager(
+          ctx,
+          scope,
+          options?.shutdown ? "strict" : "observe",
+        );
       } catch (error) {
         const remoteBuild = descriptor.build;
         const stateBuild = state.build;
@@ -7014,6 +7060,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         unresolvedManager("Manager lease could not be verified");
         continue;
       }
+      const differentBuild =
+        state.build && !sameRuntimeBuild(host.build, state.build) ? state.build : undefined;
+      const messagingIssue =
+        messagingProtocolIssue(host.build, descriptor) ?? messagingProtocolIssue(host.build, state);
       const leads = options?.shutdown
         ? await managerReports(
             ctx,
@@ -7112,9 +7162,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             build: lead.build,
           })),
         ],
+        differentBuild,
+        messagingIssue,
         availableActions: [
           "inspect",
-          "message",
+          ...(!messagingIssue ? ["message" as const] : []),
           ...(host.supervisedSessionFile(live, descriptor.piSessionId) &&
           host.persistedTranscriptReady({
             piSessionId: descriptor.piSessionId,
@@ -7879,7 +7931,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                             entry.work.issue,
                             entry.lead?.compatibility === "incompatible"
                               ? "build mismatch"
-                              : undefined,
+                              : entry.lead?.differentBuild
+                                ? "different build"
+                                : undefined,
                           ]
                             .filter(Boolean)
                             .join(" · "),
@@ -7896,7 +7950,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                               : entry.lead.runtimeState,
                             entry.lead.compatibility === "incompatible"
                               ? "build mismatch"
-                              : undefined,
+                              : entry.lead.differentBuild
+                                ? "different build"
+                                : undefined,
                           ]
                             .filter(Boolean)
                             .join(" · "),
@@ -7937,7 +7993,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                 session: entry.session,
                 status: entry.status,
                 liveLead,
-                incompatible: workItem.lead?.compatibility === "incompatible",
+                incompatible:
+                  workItem.lead?.compatibility === "incompatible" ||
+                  !!workItem.lead?.differentBuild,
               });
               return;
             }
@@ -7953,7 +8011,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               session: leadSession,
               label: item.label,
               ...(report.relationship ? { relationship: report.relationship } : {}),
-              incompatible: report.compatibility === "incompatible",
+              incompatible: report.compatibility === "incompatible" || !!report.differentBuild,
             });
           };
           list.onCancel = finish;
@@ -9556,8 +9614,19 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       current.cwd === original.cwd;
     const sessionId = ctx.sessionManager.getSessionId();
     if (record.toSessionId !== sessionId) return false;
-    if (!record.build || !sameRuntimeBuild(record.build, HERDSMAN_BUILD)) return false;
+    if (
+      record.exactBuildRequired &&
+      (!record.build || !sameRuntimeBuild(record.build, HERDSMAN_BUILD))
+    )
+      return false;
     if (record.kind === "project_assignment") {
+      if (
+        (record.messagingProtocol !== undefined &&
+          messagingProtocolIssue(HERDSMAN_BUILD, record)) ||
+        !record.build ||
+        !sameRuntimeBuild(record.build, HERDSMAN_BUILD)
+      )
+        return false;
       if (host.coreProjectInbox) return !!(await host.coreAssignedProject?.(ctx, record));
       const workspaceId = process.env.HERDR_WORKSPACE_ID;
       if (!workspaceId || record.toSessionId !== sessionId || record.leadSessionId !== sessionId)
@@ -9635,16 +9704,34 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         return projectAssignmentAuthorized(false, "workspace_placement_mismatch");
       return projectAssignmentAuthorized(true, "matched");
     }
+    if (
+      record.kind !== "chief_message" &&
+      record.kind !== "manager_message" &&
+      record.kind !== "lead_message"
+    )
+      return false;
+    if (messagingProtocolIssue(HERDSMAN_BUILD, record)) return false;
+    const crossBuild = !!record.build && !sameRuntimeBuild(record.build, HERDSMAN_BUILD);
+    const supportsDelivery = (target: { messagingProtocol?: number } | undefined) =>
+      !crossBuild || target?.messagingProtocol === MESSAGING_PROTOCOL;
+    const matchesMessagingSender = (sender: { build?: RuntimeBuild; messagingProtocol?: number }) =>
+      !!sender.build &&
+      !!record.build &&
+      sameRuntimeBuild(sender.build, record.build) &&
+      (record.messagingProtocol === undefined ||
+        sender.messagingProtocol === record.messagingProtocol) &&
+      !messagingProtocolIssue(HERDSMAN_BUILD, sender);
     if (leadRuntime.chiefMode === "active") {
       const chief = await currentChiefAuthority(ctx, true);
       if (
         !chief ||
+        !supportsDelivery(chief) ||
         (record.kind !== "manager_message" && record.leaseId !== chief.leaseId) ||
         record.leadSessionId !== record.fromSessionId
       )
         return false;
       if (record.kind === "lead_message") {
-        const leads = await liveLead(ctx, record.fromSessionId, undefined, "presence");
+        const leads = await liveLead(ctx, record.fromSessionId, undefined, "message");
         if (leads.length !== 1) return false;
         const sender = leads[0];
         if (
@@ -9675,9 +9762,11 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
           record.fromSessionId,
           sender.workspace_id,
           scope,
+          "message",
         );
         return (
           !!state &&
+          matchesMessagingSender(state) &&
           (state.role ?? "lead") === "lead" &&
           supervisor.kind === "chief" &&
           supervisor.chief.piSessionId === chief.piSessionId &&
@@ -9695,8 +9784,9 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         managerState.piSessionId !== manager.piSessionId ||
         !manager.build ||
         !managerState.build ||
-        !sameRuntimeBuild(manager.build, HERDSMAN_BUILD) ||
-        !sameRuntimeBuild(managerState.build, HERDSMAN_BUILD)
+        !matchesMessagingSender(manager) ||
+        !sameRuntimeBuild(manager.build, managerState.build) ||
+        !matchesMessagingSender(managerState)
       )
         return false;
       if (manager.nativeIdentity) return !!(await host.verifyCoreManager?.(ctx, manager));
@@ -9707,10 +9797,12 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       return scope.repoKey === manager.repoKey;
     }
     if (activeRole() === "manager" && !leadRuntime.roleSuspended) {
+      if (!supportsDelivery(leadRuntime.managerLease?.descriptor)) return false;
       if (record.kind === "chief_message") {
-        const chief = await currentChiefAuthority(ctx);
+        const chief = await currentChiefAuthority(ctx, false, true, "message");
         return (
           !!chief &&
+          matchesMessagingSender(chief) &&
           chief.piSessionId === record.fromSessionId &&
           chief.leaseId === record.leaseId &&
           record.leadSessionId === sessionId
@@ -9724,7 +9816,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         record.leadSessionId !== record.fromSessionId
       )
         return false;
-      const leads = await liveLead(ctx, record.fromSessionId, undefined, "presence");
+      const leads = await liveLead(ctx, record.fromSessionId, undefined, "message");
       if (
         leads.length !== 1 ||
         typeof leads[0].cwd !== "string" ||
@@ -9743,10 +9835,11 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         record.fromSessionId,
         lead.workspace_id,
         scope,
+        "message",
       );
       const [refreshedManager, currentLeads] = await Promise.all([
         host.currentManager(ctx),
-        liveLead(ctx, record.fromSessionId, undefined, "presence"),
+        liveLead(ctx, record.fromSessionId, undefined, "message"),
       ]);
       const state = readLeadCoordinationState(supervisionRuntime(), record.leadSessionId);
       return (
@@ -9761,6 +9854,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         supervisor.manager.leaseId === manager.leaseId &&
         scope.repoKey === manager.repoKey &&
         !!state &&
+        matchesMessagingSender(state) &&
         (state.role ?? "lead") === "lead"
       );
     }
@@ -9768,7 +9862,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
     if (record.kind === "chief_message") {
       if (readSessionKind(ctx.sessionManager.getEntries(), sessionId)?.kind !== "ordinary")
         return false;
-      const chief = await currentChiefAuthority(ctx);
+      const chief = await currentChiefAuthority(ctx, false, true, "message");
       const workspaceId = host.workspaceId();
       if (!workspaceId) return false;
       let localScope: Awaited<ReturnType<typeof localRepositoryScope>> | undefined;
@@ -9785,6 +9879,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         sessionId,
         workspaceId,
         localScope,
+        "message",
       );
       let currentLocalScope = localScope;
       if (localScope) {
@@ -9795,13 +9890,14 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         )
           return false;
       }
-      const currentChief = await currentChiefAuthority(ctx);
+      const currentChief = await currentChiefAuthority(ctx, false, true, "message");
       if (host.workspaceId() !== workspaceId || ctx.sessionManager.getSessionId() !== sessionId)
         return false;
       const state = readLeadCoordinationState(supervisionRuntime(), sessionId);
       return (
         !!chief &&
         !!currentChief &&
+        matchesMessagingSender(currentChief) &&
         currentChief.piSessionId === chief.piSessionId &&
         currentChief.leaseId === chief.leaseId &&
         (!localScope || !!currentLocalScope) &&
@@ -9809,6 +9905,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
         supervisor.chief.piSessionId === chief.piSessionId &&
         supervisor.chief.leaseId === chief.leaseId &&
         !!state &&
+        supportsDelivery(state) &&
         chief.piSessionId === record.fromSessionId &&
         chief.leaseId === record.leaseId &&
         record.leadSessionId === sessionId
@@ -9825,8 +9922,9 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
       managerState.piSessionId !== manager.piSessionId ||
       !manager.build ||
       !managerState.build ||
-      !sameRuntimeBuild(manager.build, HERDSMAN_BUILD) ||
-      !sameRuntimeBuild(managerState.build, HERDSMAN_BUILD)
+      !matchesMessagingSender(manager) ||
+      !sameRuntimeBuild(manager.build, managerState.build) ||
+      !matchesMessagingSender(managerState)
     )
       return false;
     const placement = requireHerdrManagerPlacement(manager);
@@ -9865,6 +9963,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
     if (!state) throw new Error("Lead coordination state is temporarily unavailable");
     return (
       (state.role ?? "lead") === "lead" &&
+      supportsDelivery(state) &&
       record.leaseId === manager.leaseId &&
       record.fromSessionId === manager.piSessionId &&
       record.leadSessionId === sessionId &&
@@ -10304,6 +10403,7 @@ export function createLeadInboxRuntime(host: LeadInboxHost) {
                           peerCorrespondenceBindsDelivery(item, {
                             fromSessionId: record.fromSessionId,
                             toSessionId: record.toSessionId,
+                            messagingProtocol: record.messagingProtocol,
                             originRole,
                             recipientRole: expectedRecipientRole,
                           }),
@@ -11245,6 +11345,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   const currentManager = async (
     ctx: ExtensionContext,
     scope?: Pick<WorktreeGroupScope, "repoKey"> | null,
+    purpose: CoordinatorAuthorityPurpose = "strict",
   ): Promise<ManagerDescriptor | undefined> => {
     const ownLease =
       activeLeadRole(state) === "manager" && !state.roleSuspended ? state.managerLease : undefined;
@@ -11264,12 +11365,42 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
             : scope,
         );
     if (!descriptor) return undefined;
-    verifyManagerCoordinationAuthority(
-      descriptor,
-      host.readLeadCoordinationState(host.supervisionRuntime(), descriptor.piSessionId),
-      host.build,
-      host.requireCompatibleBuild,
+    const coordinator = host.readLeadCoordinationState(
+      host.supervisionRuntime(),
+      descriptor.piSessionId,
     );
+    if (purpose === "strict" || ownLease) {
+      verifyManagerCoordinationAuthority(
+        descriptor,
+        coordinator,
+        host.build,
+        host.requireCompatibleBuild,
+      );
+    } else {
+      if (
+        !coordinator ||
+        coordinator.role !== "manager" ||
+        coordinator.piSessionId !== descriptor.piSessionId ||
+        !descriptor.build ||
+        !coordinator.build ||
+        !sameRuntimeBuild(descriptor.build, coordinator.build)
+      )
+        throw new Error("Manager coordination state does not match its authority descriptor");
+      if (purpose === "message") {
+        requireMessagingProtocol(
+          host.build,
+          descriptor,
+          "supervision",
+          `Manager ${descriptor.piSessionId}`,
+        );
+        requireMessagingProtocol(
+          host.build,
+          coordinator,
+          "supervision",
+          `Manager ${descriptor.piSessionId} coordination state`,
+        );
+      }
+    }
     if (activeLeadRole(state) === "manager" && !state.roleSuspended) {
       return state.managerLease &&
         host.sameManagerDescriptor(descriptor, state.managerLease.descriptor) &&
@@ -11307,15 +11438,17 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     ctx: ExtensionContext,
     failOnVerificationError = false,
     requirePersisted = true,
+    purpose: CoordinatorAuthorityPurpose = "strict",
   ): Promise<ChiefDescriptor | undefined> => {
     const descriptor = currentChief(failOnVerificationError);
     if (!descriptor) return undefined;
-    host.requireCompatibleBuild(
-      host.build,
-      descriptor.build,
-      "supervision",
-      `Chief ${descriptor.piSessionId}`,
-    );
+    if (purpose === "strict" || state.chiefMode === "active")
+      host.requireCompatibleBuild(
+        host.build,
+        descriptor.build,
+        "supervision",
+        `Chief ${descriptor.piSessionId}`,
+      );
     const runtime = host.supervisionRuntime();
     if (state.chiefMode === "active") {
       let onDisk: ChiefDescriptor;
@@ -11361,18 +11494,33 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
       return undefined;
     }
     try {
-      const verified = await verifyRemoteChiefAuthority(descriptor, {
-        remoteIdentity: async () =>
-          descriptor.nativeIdentity
-            ? host.verifyCoreChief?.(ctx, descriptor)
-            : host.remoteChiefAgent(ctx, descriptor),
-        requireCompatibleBuild: host.requireCompatibleBuild,
-        build: host.build,
-      });
+      const remoteIdentity = async () =>
+        descriptor.nativeIdentity
+          ? host.verifyCoreChief?.(ctx, descriptor)
+          : host.remoteChiefAgent(ctx, descriptor);
+      const verified =
+        purpose === "strict"
+          ? await verifyRemoteChiefAuthority(descriptor, {
+              remoteIdentity,
+              requireCompatibleBuild: host.requireCompatibleBuild,
+              build: host.build,
+            })
+          : await remoteIdentity();
       if (!verified) return undefined;
+      if (purpose === "message")
+        requireMessagingProtocol(
+          host.build,
+          descriptor,
+          "supervision",
+          `Chief ${descriptor.piSessionId}`,
+        );
       return descriptor;
     } catch (error) {
-      if (error instanceof OperationError && error.detail.category === "incompatible_build")
+      if (
+        error instanceof OperationError &&
+        (error.detail.category === "incompatible_build" ||
+          error.detail.category.startsWith("messaging_protocol_"))
+      )
         throw error;
       if (failOnVerificationError) throw error;
       return undefined;
@@ -11383,6 +11531,7 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
     sessionId: string,
     workspaceId: string,
     verifiedScope?: Pick<WorktreeGroupScope, "repoKey">,
+    purpose: CoordinatorAuthorityPurpose = "strict",
   ) => {
     let scope: Pick<WorktreeGroupScope, "repoKey"> | undefined = verifiedScope;
     if (!scope) {
@@ -11393,27 +11542,31 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
           error instanceof OperationError && error.detail.details?.herdrCode === "not_git_worktree"
         ))
           throw error;
-        const chief = await currentChiefAuthority(ctx, true);
+        const chief = await currentChiefAuthority(ctx, true, true, purpose);
         return chief
           ? { kind: "chief" as const, chief, scope: undefined }
           : { kind: "none" as const, scope: undefined };
       }
     }
     if (!scope) {
-      const chief = await currentChiefAuthority(ctx, true);
+      const chief = await currentChiefAuthority(ctx, true, true, purpose);
       return chief
         ? { kind: "chief" as const, chief, scope: undefined }
         : { kind: "none" as const, scope: undefined };
     }
     const assignment = projectAssignmentForScope(scope, sessionId);
     if (assignment) return { kind: "assigned" as const, assignment, scope };
-    const manager = await currentManager(ctx, scope);
+    const manager = await currentManager(ctx, scope, purpose);
     if (manager) return { kind: "manager" as const, manager, scope };
-    const chief = await currentChiefAuthority(ctx, true);
+    const chief = await currentChiefAuthority(ctx, true, true, purpose);
     return chief ? { kind: "chief" as const, chief, scope } : { kind: "none" as const, scope };
   };
-  const currentSupervisor = async (ctx: ExtensionContext) => {
-    if (activeLeadRole(state) === "manager") return host.currentChiefAuthority(ctx);
+  const currentSupervisor = async (
+    ctx: ExtensionContext,
+    purpose: CoordinatorAuthorityPurpose = "strict",
+  ) => {
+    if (activeLeadRole(state) === "manager")
+      return host.currentChiefAuthority(ctx, false, true, purpose);
     if (activeLeadRole(state) !== "lead") return undefined;
     const identity = readSessionKind(
       ctx.sessionManager.getEntries(),
@@ -11428,14 +11581,15 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
         : undefined;
     }
     const scope = await currentLocalRepositoryScope(ctx);
-    if (!scope) return host.currentChiefAuthority(ctx);
+    if (!scope) return host.currentChiefAuthority(ctx, false, true, purpose);
     const workspaceId = host.workspaceId();
-    if (!workspaceId) return host.currentChiefAuthority(ctx);
+    if (!workspaceId) return host.currentChiefAuthority(ctx, false, true, purpose);
     const supervisor = await resolveEffectiveSupervisor(
       ctx,
       ctx.sessionManager.getSessionId(),
       workspaceId,
       scope,
+      purpose,
     );
     if (supervisor.kind === "assigned") return currentManager(ctx, supervisor.scope);
     if (supervisor.kind === "manager") return supervisor.manager;
