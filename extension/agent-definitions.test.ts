@@ -52,6 +52,7 @@ import {
   resolveDefinition,
   inspectDefinition,
   discoverRoleDefinitions,
+  inspectCoordinatorDirectories,
   definitionEditTargets,
   readDefinitionEditSnapshot,
   sharedEditTargets,
@@ -4318,6 +4319,25 @@ test("tool policy name predicate applies allow and exclude patterns with require
   assert.equal(toolPolicyAllowsName(policy, required, "read_required"), true);
   const inherited = configuredToolPolicy({ ...definition, frontmatter: {} }, []);
   assert.equal(toolPolicyAllowsName(inherited, new Set(), "bash"), true);
+});
+
+test("Coordinator inspection warns only for distinct Chief.md entries", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-chief-case-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const directory = join(root, "coordinators");
+  mkdirSync(directory);
+  const canonical = join(directory, "chief.md");
+  writeFileSync(join(directory, "Chief.md"), "---\nname: chief\n---\nChief");
+  const inspect = () => withPiAgentDir(root, () => inspectCoordinatorDirectories());
+  const warning = [{ scope: "global", filename: "Chief.md" }];
+  // Probe this directory, not the host OS: volumes can differ in case sensitivity.
+  if (statSync(canonical, { throwIfNoEntry: false })) {
+    assert.deepEqual(inspect(), []);
+  } else {
+    assert.deepEqual(inspect(), warning);
+    writeFileSync(canonical, "---\nname: chief\n---\nCanonical", { flag: "wx" });
+    assert.deepEqual(inspect(), warning);
+  }
 });
 
 test("Agent and Coordinator namespaces isolate misplaced user definitions", () => {

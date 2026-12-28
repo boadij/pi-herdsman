@@ -828,9 +828,20 @@ export function inspectCoordinatorDirectories(projectRoot?: string) {
   const issues: { scope: string; filename?: string }[] = [];
   for (const [scope, root] of definitionRoots(projectRoot)) {
     if (!root || scope === "bundled") continue;
+    const directory = definitionDirectory(root, "chief");
     let entries;
+    let chiefName = "chief.md";
     try {
-      entries = readdirSync(definitionDirectory(root, "chief"), { withFileTypes: true });
+      entries = readdirSync(directory, { withFileTypes: true });
+      // A sole case variant may be the very entry discovery opens as chief.md.
+      const variants = entries.filter(({ name }) => name.toLowerCase() === "chief.md");
+      const variant = variants.length === 1 ? variants[0]?.name : undefined;
+      if (
+        variant &&
+        variant !== chiefName &&
+        lstatSync(join(directory, chiefName), { throwIfNoEntry: false })
+      )
+        chiefName = variant;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") issues.push({ scope });
       continue;
@@ -842,7 +853,7 @@ export function inspectCoordinatorDirectories(projectRoot?: string) {
     for (const filename of names) {
       if (
         filename.endsWith(".md") &&
-        filename.toLowerCase() !== "chief.md" &&
+        filename !== chiefName &&
         !reservedSharedPath(filename) &&
         !filename.endsWith(".example.md")
       )
