@@ -17,7 +17,7 @@ assignment or control authority.
 | `◐`    | Blocked                                    |
 | `◌`    | Starting or settling (rows)                |
 | `○`    | Idle or done                               |
-| `◉`    | Idle with active descendants               |
+| `◉`    | Idle or done with ongoing delegated work   |
 | `?`    | Unknown                                    |
 | `×`    | Lost                                       |
 | `◫`    | Paused project work                        |
@@ -38,11 +38,12 @@ controller-local transient starting assignments.
 The header's leading symbol is an advisory activity indicator: `●` means local
 Pi execution is working, `◐` means it is blocked on a UI prompt, `○` means it
 is idle, and `?` means local execution could not be observed. `◉` means the
-local session is idle while a fresh, verified owned Agent or supervised staff
-descendant is active; it can reflect descendant activity and does not mean the
-current session is executing. The marker updates on Pi lifecycle events and
-does not authorize actions or change assignment status. Existing Agent
-lifecycle, freshness, project-work, and navigation indicators remain separate.
+local session is idle while a fresh, verified owned Agent or supervised
+descendant is working, starting, settling, or blocked. A blocked Lead, for
+example, keeps its own `◐` while its idle Manager shows `◉`. The marker
+updates on Pi lifecycle events and does not authorize actions or change
+assignment status. Existing Agent lifecycle, freshness, project-work, and
+navigation indicators remain separate.
 
 It does not replace mailbox assignment/result authority.
 
@@ -78,7 +79,7 @@ Chief direct report
 Selection and lifecycle remain separate: `>` means
 selected, `●` means working, `◐` means blocked,
 `◌` means settling or starting, `○` means idle or done, `?` means unknown, and
-`×` means lost. An idle or done lead with active delegated descendants uses
+`×` means lost. An idle or done Lead with ongoing delegated work uses
 `◉` in accent styling. Lifecycle labels use success for working, accent for
 starting and settling, warning for blocked and unknown, error for lost, and
 muted for idle and done. The current session's role is
