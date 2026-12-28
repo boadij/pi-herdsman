@@ -4379,18 +4379,7 @@ export function listedAgentRecord(
       actions.push("interrupt");
     if (state.pendingAskId) {
       try {
-        const ask = readPendingAsk(mailbox, state);
-        if (
-          ask?.askId === state.pendingAskId &&
-          ask.requestId === state.activeRequestId &&
-          ask.runId === state.runId &&
-          ask.ownerSessionId === state.ownerSessionId &&
-          ask.workspaceId === state.workspaceId &&
-          ask.agentLabel === state.agentLabel &&
-          ask.paneId === state.paneId &&
-          ask.piSessionId === state.piSessionId
-        )
-          actions.push("reply");
+        if (readPendingAsk(mailbox, state)) actions.push("reply");
       } catch {}
     }
     if (closeAvailable) actions.push("stop");
@@ -5785,17 +5774,6 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           nextAction:
             "Use reply_agent only for an outstanding await_owner question; otherwise continue normal control or refresh with list_agents.",
         });
-      if (
-        ask.askId !== askId ||
-        ask.requestId !== current.activeRequestId ||
-        ask.runId !== current.runId ||
-        ask.ownerSessionId !== current.ownerSessionId ||
-        ask.workspaceId !== current.workspaceId ||
-        ask.agentLabel !== current.agentLabel ||
-        ask.paneId !== current.paneId ||
-        ask.piSessionId !== current.piSessionId
-      )
-        fail("target_not_found", "Agent ask identity did not match", "reply");
       if (
         !sameIdentity(current, {
           version: current.version,
@@ -7389,15 +7367,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
         state.paneId !== runtime.paneId ||
         !sameCwd(state.cwd, runtime.cwd) ||
         state.piSessionId !== runtime.piSessionId ||
-        !sameSessionPath(state.piSessionFile, runtime.piSessionFile) ||
-        ask.askId !== state.pendingAskId ||
-        ask.requestId !== state.activeRequestId ||
-        ask.runId !== state.runId ||
-        ask.ownerSessionId !== state.ownerSessionId ||
-        ask.workspaceId !== state.workspaceId ||
-        ask.agentLabel !== state.agentLabel ||
-        ask.paneId !== state.paneId ||
-        ask.piSessionId !== state.piSessionId
+        !sameSessionPath(state.piSessionFile, runtime.piSessionFile)
       )
         return false;
       const delivered = hasDeliveredAsk(context.sessionManager.getBranch(), ask);
