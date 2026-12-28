@@ -204,6 +204,11 @@ The list shows model and thinking for launch definitions and flags disabled
 Agents. Type `bundled`, `global`, `project`, or `private repo` to filter by
 named definition sources.
 
+Opening `Coordinator profiles` also lists misplaced Markdown files directly in
+`coordinators/` by filename only, without reading them. Place Lead profiles in
+`coordinators/leads/` and Manager profiles in `coordinators/managers/`.
+Only `chief.md` is a named profile directly under `coordinators/`.
+
 Open a definition to see effective settings. A `shared` marker means a shared
 file supplies that field, not the whole definition. Highlight a setting to see
 its source and what `Enter` does. Edits apply to the named definition
