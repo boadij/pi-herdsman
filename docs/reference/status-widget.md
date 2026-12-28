@@ -360,7 +360,12 @@ In Pi's fullscreen TUI, click a visible Agent or supervision-tree row to focus
 its current live pane. Click a visible ancestor segment in an Agent breadcrumb
 to focus that exact Lead or Agent; the current identity segment is not a
 navigation target. On a managed Lead, click `managed` to focus the Manager
-currently assigned to the exact project. These mouse actions are unavailable
+currently assigned to the exact project. On an ordinary Lead, click `flexible`
+or `orchestrate` to focus its verified Manager, or the Chief if there is no
+Manager. An ambiguous or unverifiable Manager never redirects to Chief.
+Click the Manager's `manager` header label to focus the active Chief. Chief
+has no parent. These actions require a backend with Herdr pane focus; the
+ordinary Core widget does not offer them. They are also unavailable
 in regular terminal/scrollback mode, which retains normal terminal selection.
 For keyboard navigation, regular terminal mode, or Agents omitted by the
 widget's height limit, use Herdr's native Goto picker (`prefix+g`, with

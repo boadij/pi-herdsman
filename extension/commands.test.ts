@@ -10292,6 +10292,12 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     checkoutPath: assignedCheckoutPath,
   });
   const liveAgents = [managerAgent, assignedLead, ordinaryLead];
+  const parent = {
+    ...managerAgent,
+    pane_id: "parent-pane",
+    tab_id: "parent-tab",
+    agent_session: { ...managerAgent.agent_session, value: randomUUID() },
+  };
   const fixtureLeases: ReturnType<typeof acquireProcessLock>[] = [];
   const publishLead = (
     agent: typeof ordinaryLead | typeof assignedLead,
@@ -10344,6 +10350,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     return agent;
   });
   let revokeOrdinaryDuringRead = false;
+  let ordinaryOutput = "bounded ordinary live output";
   let delayOrdinaryRead = false;
   let finishDelayedRead: (() => void) | undefined;
   const focusCalls: string[] = [];
@@ -10392,7 +10399,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     if (command === "herdr" && args[0] === "agent" && args[1] === "get")
       return respond({
         agent:
-          [incompatibleManager, nestedLead, assignedLead, ordinaryLead].find(
+          [parent, incompatibleManager, nestedLead, assignedLead, ordinaryLead].find(
             (agent) => agent.pane_id === args[2],
           ) ?? managerAgent,
       });
@@ -10403,7 +10410,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
             resolve({ stdout: "stale ordinary output", stderr: "", code: 0 });
         });
       if (revokeOrdinaryDuringRead) liveAgents.splice(liveAgents.indexOf(ordinaryLead), 1);
-      return { stdout: "bounded ordinary live output", stderr: "", code: 0 };
+      return { stdout: ordinaryOutput, stderr: "", code: 0 };
     }
     if (command === "herdr" && isApiSnapshot(args))
       return respond({
@@ -10463,6 +10470,20 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       width: 120,
     });
     await t.waitFor(() => assert.deepEqual(focusCalls, [ordinaryLead.pane_id]));
+    const parentLease = claimChiefLease({
+      piSessionId: parent.agent_session.value,
+      paneId: parent.pane_id,
+      tabId: parent.tab_id,
+      workspaceId: WORKSPACE,
+    });
+    liveAgents.push(parent);
+    try {
+      widget.handleMouse({ type: "click", button: "left", width: 120, x: 3, y: 0 });
+      await t.waitFor(() => assert.deepEqual(focusCalls, [ordinaryLead.pane_id, parent.pane_id]));
+    } finally {
+      liveAgents.pop();
+      parentLease.release();
+    }
     focusCalls.length = 0;
     realFs.writeFileSync(ordinarySessionPath, ordinaryTranscript);
     assert.equal(widgetRows().length, 1);
@@ -10507,20 +10528,33 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
     await new Promise<void>((resolve) => setImmediate(resolve));
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.ok(overview, "Manager overview opens for supervised Leads");
-    overview.handleInput("\u001b[B");
+    const view = () => overview.render(120).join("\n");
+    assert.doesNotMatch(view(), /Space peek/);
     overview.handleInput(" ");
+    assert.doesNotMatch(view(), /Inspecting/);
+    overview.handleInput("\u001b[B");
+    assert.match(view(), /Space peek · Enter actions · Esc close/);
+    overview.handleInput(" ");
+    assert.match(view(), /Inspecting…/);
     await new Promise<void>((resolve) => setImmediate(resolve));
     await new Promise<void>((resolve) => setImmediate(resolve));
     const peekLines = overview.render(120);
     assert.match(peekLines[1], /^ Peek ·/u);
     assert.equal(peekLines[2].trim(), "");
     const peekFooter = peekLines.findIndex((line: string) =>
-      line.includes("Esc back · Enter focus"),
+      line.includes("Esc back · Enter actions"),
     );
     assert.equal(peekLines[peekFooter - 1].trim(), "");
     assert.match(peekLines[peekFooter], /^ Esc back/u);
     assert.match(overview.render(120).join("\n"), /bounded ordinary live output/);
     overview.handleInput("\u001b");
+    assert.match(view(), /Space peek/);
+    ordinaryOutput = "";
+    overview.handleInput(" ");
+    assert.match(view(), /Inspecting…/);
+    await t.waitFor(() => assert.match(view(), /No recent output/));
+    overview.handleInput("\u001b");
+    ordinaryOutput = "bounded ordinary live output";
     revokeOrdinaryDuringRead = true;
     overview.handleInput(" ");
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -10530,6 +10564,7 @@ test("staff transcripts stay within verified Chief and Manager supervision", asy
       /bounded ordinary live output/,
       "inspection evidence is not rendered after direct-report revocation",
     );
+    assert.match(view(), /Inspection unavailable/);
     liveAgents.push(ordinaryLead);
     delayOrdinaryRead = true;
     overview.handleInput("\u001b");
@@ -14950,9 +14985,9 @@ test("Chief activation replaces the lead widget and overview selection is intera
   const overviewLines = overview.render(120);
   assert.match(overviewLines[1], /^ Pi Herdsman/u);
   assert.equal(overviewLines[2].trim(), "");
-  const overviewFooter = overviewLines.findIndex((line: string) => line.includes("Space peek"));
+  const overviewFooter = overviewLines.findIndex((line: string) => line.includes("Esc close"));
   assert.equal(overviewLines[overviewFooter - 1].trim(), "");
-  assert.match(overviewLines[overviewFooter], /^ Space peek/u);
+  assert.equal(overviewLines[overviewFooter].trim(), "Esc close");
   assert.match(overview.render(120).join("\n"), /Pi Herdsman ·/);
   assert.doesNotMatch(overview.render(120).join("\n"), /Pi Chief/);
   assert.doesNotMatch(overview.render(120).join("\n"), /├─|└─/);
@@ -15687,8 +15722,12 @@ test("Manager exact reports enrich only the selected Lead while preserving fleet
 
 test("supervision clicks verify standalone Manager Leads with fresh evidence despite stale cached status", async (t) => {
   const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
-  const { managerSupervisionItems, supervisionPresentationReports } =
-    await import("./presentation.ts");
+  const {
+    managerSupervisionItems,
+    supervisionPresentationReports,
+    orderedSupervisionLeads,
+    renderSupervisionPeek,
+  } = await import("./presentation.ts");
   const gitTestRoot = mkdtempSync(join(tmpdir(), "manager-git-sampler-"));
   const managerCheckout = join(gitTestRoot, "manager");
   const assignedCheckout = join(gitTestRoot, "assigned");
@@ -15895,6 +15934,9 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
       return currentSnapshot;
     },
     managerSupervisionItems,
+    orderedSupervisionLeads,
+    renderSupervisionPeek,
+    tui: await import("@earendil-works/pi-tui"),
     presentationReports: supervisionPresentationReports,
     listManagerDescriptors: () =>
       currentRole === "chief"
@@ -16733,6 +16775,32 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   runGit(["worktree", "remove", "--force", stackedParentCheckout], managerCheckout);
   runGit(["branch", "-D", "feat/parent", "feat/stack-child"], managerCheckout);
 
+  let overview: any;
+  ctx.ui.custom = (factory: any) =>
+    new Promise((resolve) => {
+      overview = factory(
+        { requestRender: () => undefined },
+        { fg: (_color: string, value: string) => value, bold: (value: string) => value },
+        tuiMenuKeybindings,
+        resolve,
+      );
+    });
+  currentSnapshot.managerWorkspaceId = WORKSPACE;
+  currentSnapshot.leads[1].workspaceLabel = "repo/feat/standalone";
+  currentSnapshot.leads[1].displayName = "repo/feat/standalone/standalone";
+  currentSnapshot.work.push({ branch: "paused-work", session: "paused-session", status: "paused" });
+  await runtime.refresh(ctx);
+  const projects = runtime.openOverview(ctx, {} as never);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const projectRows = () => overview.render(120).join("\n");
+  assert.match(projectRows(), /lead · standalone/);
+  assert.doesNotMatch(projectRows(), /feat\/standalone/);
+  overview.handleInput("\u001b[A");
+  assert.match(projectRows(), /paused-work/);
+  assert.match(projectRows(), /Enter actions · Esc close/);
+  assert.doesNotMatch(projectRows(), /Space peek/);
+  overview.handleInput("\u001b");
+  await projects;
   currentRole = "chief";
   currentState.chiefMode = "active";
   currentState.sessionGeneration++;
@@ -16756,7 +16824,8 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
             paneId,
             tabId: "tab",
             workspaceId: WORKSPACE,
-            displayName: "nested-lead",
+            displayName: "repo/feat/nested/Team/Research",
+            workspaceLabel: "repo/feat/nested",
             branch: "feat/nested",
             runtimeState: "working",
             agentCounts: { active: 0, blocked: 0, total: 0 },
@@ -16771,7 +16840,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   assert.deepEqual(widget.render(120), [
     "? chief · 1 manager",
     "└─ ● project-manager · 1 live lead",
-    "   └─ ● feat/nested · lead · nested-lead",
+    "   └─ ● feat/nested · lead · Team/Research",
   ]);
   widget.handleMouse({ type: "click", button: "left", x: 5, y: 1, width: 120 });
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -16785,6 +16854,118 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
     focusNotices.join(" | "),
   );
   const renderedChild = currentSnapshot.managers[0].leads[0];
+  const openNested = async () => {
+    const finished = runtime.openOverview(ctx, {} as never);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const view = () => overview.render(120).join("\n");
+    assert.doesNotMatch(view(), /Space peek/);
+    overview.handleInput("\u001b[B");
+    assert.match(view(), /Enter focus · Esc close/);
+    overview.handleInput(" ");
+    assert.doesNotMatch(view(), /Space peek|Inspecting/);
+    return { finished, view };
+  };
+  currentSnapshot.leads.push({
+    lead: "another",
+    displayName: "Team/Research",
+    workspaceLabel: "old-workspace",
+    runtimeState: "idle",
+    availableActions: [],
+    agentCounts: { active: 0, blocked: 0, total: 0 },
+    workspaceId: "other",
+    paneId: "other",
+    tabId: "other",
+  });
+  const keyboard = await openNested();
+  currentSnapshot.leads[0].instanceId = "standalone-instance";
+  currentSnapshot.leads[0].availableActions = ["inspect"];
+  coordinationInstances.another = "standalone-instance";
+  await runtime.refresh(ctx);
+  keyboard.view();
+  overview.handleInput("\u001b[B");
+  assert.match(keyboard.view(), /Space peek · Enter focus · Esc close/);
+  assert.match(keyboard.view(), /feat\/nested · lead · Team\/Research/);
+  assert.match(keyboard.view(), /old-workspace · lead · Team\/Research/);
+  const coordination = host.readLeadCoordinationState;
+  const unreadable = () => {
+    throw new Error("malformed coordination");
+  };
+  let complete!: (inspection: { recentOutput: string }) => void;
+  let fail!: (error: Error) => void;
+  let reads = 0;
+  host.inspectHerdrAgent = () =>
+    new Promise<{ recentOutput: string }>((resolve, reject) => {
+      reads++;
+      complete = resolve;
+      fail = reject;
+    });
+  overview.handleInput("\u001b[A");
+  host.readLeadCoordinationState = unreadable;
+  overview.handleInput("\u001b[B");
+  assert.match(keyboard.view(), /Inspection unavailable/);
+  overview.handleInput(" ");
+  assert.equal(reads, 0);
+  host.readLeadCoordinationState = coordination;
+  overview.handleInput(" ");
+  assert.match(keyboard.view(), /Inspecting…/);
+  renderedChild.displayName = "repo/feat/nested/Changed";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /Inspecting…/);
+  complete({ recentOutput: "valid delayed result" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(keyboard.view(), /valid delayed result/);
+  overview.handleInput("\u001b");
+  assert.match(keyboard.view(), /feat\/nested · lead · Changed/);
+  assert.match(keyboard.view(), /Space peek/);
+  overview.handleInput(" ");
+  host.readLeadCoordinationState = unreadable;
+  fail(new Error("capture failed"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(keyboard.view(), /Inspection unavailable/);
+  assert.doesNotMatch(
+    keyboard.view(),
+    /valid delayed result|malformed coordination|capture failed/,
+  );
+  host.readLeadCoordinationState = coordination;
+  overview.handleInput(" ");
+  assert.equal(reads, 3);
+  currentSnapshot.leads[0].availableActions = [];
+  await runtime.refresh(ctx);
+  complete({ recentOutput: "revoked result" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.doesNotMatch(keyboard.view(), /Space peek|revoked result|Inspecting…/);
+  overview.handleInput("\u001b[A");
+  assert.doesNotMatch(keyboard.view(), /Space peek/);
+  currentSnapshot.leads[0].workspaceLabel = "new-workspace";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /new-workspace · lead · Team\/Research/);
+  Object.assign(currentSnapshot.leads[0], {
+    branch: "feat/x",
+    workspaceLabel: "repo/feat/x",
+    displayName: "repo/feat/x/Research",
+  });
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /feat\/x · lead · Research/);
+  renderedChild.displayName = "repo/feat/nested/repo/feat/nested/renamed";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /feat\/nested · lead · repo\/feat\/nested\/renamed/);
+  delete renderedChild.workspaceLabel;
+  renderedChild.displayName = "team/renamed";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /feat\/nested · lead · team\/renamed/);
+  overview.handleInput("\r");
+  await keyboard.finished;
+  assert.equal(focused.pop(), paneId);
+  assert.equal(focused.length, 4);
+  const changedParent = await openNested();
+  overview.handleInput("\r");
+  currentSnapshot.managers[0].instanceId = "manager-instance";
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  overview.handleInput("\u001b");
+  await changedParent.finished;
+  assert.equal(focused.length, 4);
+  delete currentSnapshot.managers[0].instanceId;
+  currentSnapshot.leads.pop();
   const previousInstance = renderedChild.instanceId;
   renderedChild.instanceId = "replacement-instance";
   coordinationInstances[leadId] = "replacement-instance";
@@ -17313,7 +17494,8 @@ test("Chief overview renders incompatible staff without counts and allows focus 
     const output = harness.component.render(120).join("\n");
     assert.match(output, /1 herd/);
     assert.match(output, /build mismatch/);
-    assert.doesNotMatch(output, /0 agents/);
+    assert.doesNotMatch(output, /0 agents|Space peek/);
+    assert.match(output, /Enter focus/);
     harness.component.handleInput(" ");
     harness.component.handleInput("\r");
     assert.equal(harness.doneCalls, 1);
@@ -21281,6 +21463,142 @@ test("Lead status child-row focus rechecks the exact Herdr session identity", as
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(focused, ["lead-owned-child-pane"]);
   assert.ok(notices.some((message) => /Agent changed/u.test(message)));
+});
+
+test("ordinary mode navigates to the exact Manager and only falls back to Chief without a Manager", async (t) => {
+  setLeadEnvironment();
+  process.env.HERDR_SOCKET_PATH = join(tmpdir(), `ordinary-navigation-${randomUUID()}.sock`);
+  const repoKey = realFs.realpathSync.native(tmpdir());
+  const coordinator = (role: string) => ({
+    piSessionId: randomUUID(),
+    paneId: role + "-pane",
+    tabId: role + "-tab",
+    workspaceId: WORKSPACE,
+    build: HERDSMAN_BUILD,
+  });
+  const manager = coordinator("manager");
+  const chief = coordinator("chief");
+  const managerLease = claimManagerLease({ ...manager, repoKey, canonicalRepoKey: repoKey });
+  const chiefLease = claimChiefLease(chief);
+  const publish = () =>
+    writeLeadCoordinationState(supervisionRuntime(), {
+      version: 1,
+      role: "manager",
+      piSessionId: manager.piSessionId,
+      instanceId: randomUUID(),
+      updatedAt: Date.now(),
+      build: HERDSMAN_BUILD,
+    });
+  publish();
+  const agents = [manager, chief].map((target) => ({
+    agent: "pi",
+    pane_id: target.paneId,
+    tab_id: target.tabId,
+    workspace_id: WORKSPACE,
+    agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: target.piSessionId },
+  }));
+  const focused: string[] = [];
+  const notices: string[] = [];
+  let replace = false;
+  const executor = leadExec("ordinary-navigation", "idle", DEFAULT_PI_SESSION_ID);
+  const pi = fakePi({
+    exec: (command, args, options) => {
+      if (command !== "herdr") return executor(command, args, options);
+      const respond = (result: unknown) => ({
+        stdout: JSON.stringify({ id: AGENT_ID, result }),
+        stderr: "",
+        code: 0,
+      });
+      if (args[0] === "worktree" && args[1] === "list")
+        return respond({
+          source: { source_workspace_id: WORKSPACE, repo_key: repoKey, repo_name: "repo" },
+          worktrees: [],
+        });
+      if (isAgentList(args)) return respond({ agents });
+      if (args[0] === "agent" && args[1] === "get") {
+        if (replace) {
+          replace = false;
+          publish();
+        }
+        return respond({ agent: agents.find((agent) => agent.pane_id === args[2]) });
+      }
+      if (args[0] === "agent" && args[1] === "focus") {
+        focused.push(args[2]!);
+        return respond({});
+      }
+      return executor(command, args, options);
+    },
+  });
+  const ctx = fakeContext() as any;
+  ctx.mode = "tui";
+  ctx.hasUI = true;
+  let widget: any;
+  ctx.ui.setWidget = (_key: string, factory: any) => {
+    if (typeof factory === "function")
+      widget = factory(
+        { requestRender: () => undefined },
+        { fg: (_color: string, value: string) => value, bold: (value: string) => value },
+      );
+  };
+  ctx.ui.notify = (message: string) => notices.push(message);
+  registerExtension!(pi.pi as never);
+  t.after(async () => {
+    await pi.events.get("session_shutdown")?.[0]();
+    managerLease.release();
+    chiefLease.release();
+    delete process.env.HERDR_SOCKET_PATH;
+    setLeadEnvironment();
+  });
+  await pi.events.get("session_start")![0](undefined, ctx);
+  const click = async () => {
+    const line = widget.render(120)[0];
+    const start = line.search(/flexible|orchestrate/);
+    assert.ok(start > 0, line);
+    assert.ok(
+      widget.handleMouse({
+        type: "click",
+        button: "left",
+        width: 120,
+        x: visibleWidth(line.slice(0, start)),
+        y: 0,
+      }),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  await click();
+  assert.deepEqual(focused, [manager.paneId], notices.join(" | "));
+  const unexpected = {
+    version: 2 as const,
+    id: LEAD_SESSION_ID,
+    repoKey,
+    branch: "unexpected",
+    text: "assigned",
+    checkoutPath: repoKey,
+  };
+  writeProjectAssignment(supervisionRuntime(), unexpected);
+  try {
+    await click();
+    assert.deepEqual(focused, [manager.paneId]);
+  } finally {
+    rmSync(projectAssignmentPath(supervisionRuntime(), repoKey, unexpected.branch), {
+      force: true,
+    });
+  }
+  replace = true;
+  await click();
+  assert.equal(replace, false);
+  agents.push({ ...agents[0]!, pane_id: "duplicate" });
+  await click();
+  agents.pop();
+  agents[0]!.tab_id = "moved";
+  await click();
+  assert.deepEqual(focused, [manager.paneId]);
+  managerLease.release();
+  await click();
+  assert.deepEqual(focused, [manager.paneId, chief.paneId], notices.join(" | "));
+  chiefLease.release();
+  await click();
+  assert.deepEqual(focused, [manager.paneId, chief.paneId]);
 });
 
 test("managed Lead sampler requires a verified assignment, caches its sample, and throttles refreshes", async (t) => {

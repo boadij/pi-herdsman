@@ -139,7 +139,7 @@ export function populateMenuFrame(
   body: Component,
   footer: string,
   help?: Component,
-): void {
+): Text {
   container.clear();
   container.addChild(new DynamicBorder((line) => theme.fg("border", line)));
   container.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 0));
@@ -150,8 +150,10 @@ export function populateMenuFrame(
     container.addChild(help);
   }
   container.addChild(new Spacer(1));
-  container.addChild(new Text(theme.fg("dim", footer), 1, 0));
+  const hint = new Text(theme.fg("dim", footer), 1, 0);
+  container.addChild(hint);
   container.addChild(new DynamicBorder((line) => theme.fg("border", line)));
+  return hint;
 }
 
 export function hasWorkspaceWorktree(workspace: any): boolean {
@@ -290,7 +292,9 @@ export type FocusIntent =
       renderedIdentity?: string;
       renderedParentIdentity?: string;
     }
-  | { kind: "assigned-manager" };
+  | { kind: "assigned-manager" }
+  | { kind: "effective-supervisor" }
+  | { kind: "supervising-chief" };
 type HitRegion = { row: number; from: number; to: number; intent: FocusIntent };
 export type StatusExecution =
   | { kind: "managed"; lifecycle?: "assigned" | "unavailable" | "retired" }
@@ -1181,7 +1185,7 @@ export function managerSupervisionItems(snapshot: SupervisionSnapshot): ManagerS
   );
 }
 
-function sessionName(displayName: string, workspaceLabel?: string): string {
+export function sessionName(displayName: string, workspaceLabel?: string): string {
   const prefix = workspaceLabel && `${workspaceLabel}/`;
   return prefix && displayName.startsWith(prefix) && displayName.length > prefix.length
     ? displayName.slice(prefix.length)
@@ -1943,16 +1947,44 @@ export function formatSupervisionNotification(
   const leads = ordered.filter(
     (report) => report.role === "lead" && report.compatibility !== "incompatible",
   ).length;
+  const project = "leads" in reports && !("managers" in reports) ? reports : undefined;
+  const items = project
+    ? managerSupervisionItems(project)
+    : ordered.map((lead) => ({ kind: "lead" as const, lead }));
+  const workCount = project?.work?.length ?? 0;
+  const ordinary = items.filter((item) => item.kind === "lead" && !item.lead.compatibility).length;
+  const counts = workCount
+    ? [
+        `${workCount} work item${workCount === 1 ? "" : "s"}`,
+        ordinary && supervisionCountLabel(0, ordinary),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : supervisionCountLabel(managers, leads);
   const lines = [
-    `Pi Herdsman · ${supervisionCountLabel(managers, leads)}${incompatible ? ` · ${incompatible} incompatible` : ""}${status === "stale" ? " · stale" : ""}`,
-    ...ordered
-      .slice(0, 8)
-      .map(
-        (lead) =>
-          `${lead.compatibility === "incompatible" ? `incompatible ${lead.role} · ` : `${lead.role === "lead" ? "direct lead · " : "manager · "}${lead.runtimeState}: `}${lead.displayName}${lead.compatibility === "incompatible" ? " · build mismatch" : `${lead.leadCounts?.total ? ` · ${lead.leadCounts.total} compatible lead${lead.leadCounts.total === 1 ? "" : "s"}` : ""}${lead.incompatibleLeadCount ? ` · ${lead.incompatibleLeadCount} incompatible lead${lead.incompatibleLeadCount === 1 ? "" : "s"}` : ""}${lead.agentCounts?.total ? ` · ${leadAgentCounts(lead)}` : ""}`}`,
-      ),
+    `Pi Herdsman · ${counts}${incompatible ? ` · ${incompatible} incompatible` : ""}${status === "stale" ? " · stale" : ""}`,
+    ...items.slice(0, 8).map((item) => {
+      if (item.kind === "work") {
+        const { work, lead } = item;
+        return [
+          `work · ${work.status}: ${work.branch}`,
+          work.runtimeState,
+          work.issue,
+          lead?.compatibility === "incompatible"
+            ? "build mismatch"
+            : lead?.differentBuild
+              ? "different build"
+              : undefined,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      }
+      const { lead } = item;
+      return `${lead.compatibility === "incompatible" ? `incompatible ${lead.role} · ` : `${lead.role === "lead" ? "direct lead · " : "manager · "}${lead.runtimeState}: `}${lead.displayName}${lead.compatibility === "incompatible" ? " · build mismatch" : `${lead.leadCounts?.total ? ` · ${lead.leadCounts.total} compatible lead${lead.leadCounts.total === 1 ? "" : "s"}` : ""}${lead.incompatibleLeadCount ? ` · ${lead.incompatibleLeadCount} incompatible lead${lead.incompatibleLeadCount === 1 ? "" : "s"}` : ""}${lead.agentCounts?.total ? ` · ${leadAgentCounts(lead)}` : ""}`}`;
+    }),
   ];
-  if (ordered.length > 8) lines.push(`… ${ordered.length - 8} more · /chief`);
+  if (items.length > 8)
+    lines.push(`… ${items.length - 8} more · /${project ? "manager" : "chief"}`);
   return lines.join("\n");
 }
 
@@ -2335,12 +2367,18 @@ export function createSupervisionWidget(
         getGitSummary,
       );
       if (role === "manager" && status === "fresh") {
+        const header = visible[0];
+        if (header && identifyingLabelVisible(header.text, role, width)) {
+          const from = visibleWidth(header.text.slice(0, header.text.indexOf(role)));
+          header.label = role;
+          header.clickRegion = { from, to: from + visibleWidth(role) };
+          header.intent = { kind: "supervising-chief" };
+        }
         const git = getHeaderGitSummary?.();
-        if (git && visible[0]) {
-          const header = visible[0].text;
-          const suffix = formatGitHeaderSuffix(git, theme, width - visibleWidth(header) - 2);
-          if (suffix && visibleWidth(header) + 2 + visibleWidth(suffix) <= width)
-            visible[0]!.text = `${header}  ${suffix}`;
+        if (git && header) {
+          const suffix = formatGitHeaderSuffix(git, theme, width - visibleWidth(header.text) - 2);
+          if (suffix && visibleWidth(header.text) + 2 + visibleWidth(suffix) <= width)
+            header.text = `${header.text}  ${suffix}`;
         }
       }
       hits = [];
@@ -2372,6 +2410,7 @@ export function createSupervisionWidget(
         ({ row, from, to }) => row === event.y && event.x >= from && event.x < to,
       );
       if (!hit) return;
+      if (hit.origin === "supervision" && getStatus() !== "fresh") return;
       const focus = hit.origin === "agent" ? ownedAgents?.onFocus : onFocus;
       if (!focus) return;
       focus(hit.intent);
@@ -2382,6 +2421,7 @@ export function createSupervisionWidget(
 }
 
 export type SupervisionPeekEvidence = Readonly<{
+  inspectionState?: "loading" | "failed";
   recentOutput?: string;
   process?: Readonly<{
     shell_pid: number;
@@ -2424,7 +2464,10 @@ export function renderSupervisionPeek(
   add(lead.displayName);
   add(`State: ${lifecycleLabel(lead.runtimeState)}`);
   add(`agents: ${leadAgentCounts(lead)}`);
-  if (evidence.recentOutput && add("Recent output")) {
+  if (evidence.inspectionState === "loading") add("Inspecting…");
+  else if (evidence.inspectionState === "failed") add("Inspection unavailable");
+  else if (!evidence.recentOutput?.trim()) add("No recent output");
+  else if (add("Recent output")) {
     let start = 0;
     while (start <= evidence.recentOutput.length && lines.length < limit) {
       const end = evidence.recentOutput.indexOf("\n", start);
@@ -4989,15 +5032,20 @@ export class StatusWidget {
       !s.stale &&
       !s.unavailable &&
       executionFits &&
-      s.execution?.kind === "managed" &&
-      (!s.execution.lifecycle || s.execution.lifecycle === "assigned")
+      s.execution &&
+      (s.execution.kind === "ordinary" ||
+        !s.execution.lifecycle ||
+        s.execution.lifecycle === "assigned")
     ) {
       const from = visibleWidth(breadcrumb) + visibleWidth(" · ");
       this.hits.push({
         row: 0,
         from,
-        to: from + visibleWidth("managed"),
-        intent: { kind: "assigned-manager" },
+        to: visibleWidth(breadcrumb) + visibleWidth(execution),
+        intent:
+          s.execution.kind === "ordinary"
+            ? { kind: "effective-supervisor" }
+            : { kind: "assigned-manager" },
       });
     }
     const tools = renderToolMetadata(

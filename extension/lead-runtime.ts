@@ -88,6 +88,7 @@ import {
   verifyManagerCoordinationAuthority,
   requireHerdrManagerPlacement,
   verifyRemoteChiefAuthority,
+  chiefLeaseIsHeld,
   writePeerDeliveryReceipt,
   COORDINATION_INBOX_SCAN_LIMIT,
   peerRuntime,
@@ -212,7 +213,10 @@ import type { ManagedAgentState } from "./mailbox.ts";
 import type { ResultBinding } from "./storage.ts";
 import {
   managerWidgetItems,
+  sessionName as overviewName,
   populateMenuFrame,
+  buildSupervisedLeadDisplays,
+  type SupervisionPeekEvidence,
   syncAutomaticSessionName,
   createSupervisionWidget,
   supervisionFocusIdentity,
@@ -3815,21 +3819,61 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       activeRootRoleForPresentation() === expectedRole &&
       !leadRuntime.roleSuspended;
     if (!current()) throw new Error("Navigation is no longer available.");
-    if (intent.kind === "assigned-manager") {
-      if (expectedRole !== "lead") throw new Error("Navigation is no longer available.");
+    if (intent.kind !== "session") {
+      const workspaceId = roleHost.workspaceId();
+      if (expectedRole !== "lead" || !workspaceId || intent.kind === "supervising-chief")
+        throw new Error("Navigation is no longer available.");
       const scope = await roleTransitions.currentWorktreeScope(ctx);
-      if (!current() || !scope) throw new Error("Managed project assignment changed.");
-      const assignment = roleTransitions.projectAssignmentForScope(scope, sessionId);
-      if (!current() || !assignment) throw new Error("Managed project assignment changed.");
-      const manager = roleTransitions.managerForScope(scope);
+      const assigned = intent.kind === "assigned-manager";
+      const assignment = scope
+        ? roleTransitions.projectAssignmentForScope(scope, sessionId)
+        : undefined;
+      if (!current() || assigned !== !!assignment)
+        throw new Error("Managed project assignment changed.");
+      // Inconclusive discovery must not turn a Manager lookup into a Chief fallback.
+      const manager = roleTransitions.managerForScope(scope ?? undefined, !assigned);
       const supervision = options.roleTransitionHost.supervisionRuntime();
       const coordination = manager
         ? options.roleTransitionHost.readLeadCoordinationState(supervision, manager.piSessionId)
         : undefined;
+      if (!assigned) {
+        const supervisor = await roleTransitions.resolveEffectiveSupervisor(
+          ctx,
+          sessionId,
+          workspaceId,
+          scope ?? undefined,
+        );
+        if (
+          !current() ||
+          workspaceId !== roleHost.workspaceId() ||
+          supervisor.scope?.repoKey !== scope?.repoKey ||
+          supervisor.kind === "assigned"
+        )
+          throw new Error("Supervisor changed.");
+        if (supervisor.kind === "none") return;
+        if (supervisor.kind === "chief") {
+          if (manager) throw new Error("Manager changed.");
+          const latest = await roleTransitions.currentWorktreeScope(ctx);
+          if (!current() || latest?.repoKey !== scope?.repoKey)
+            throw new Error("Supervisor changed.");
+          return supervisionUiRuntime.focusChief(
+            ctx,
+            () =>
+              current() &&
+              roleHost.workspaceId() === workspaceId &&
+              (!latest ||
+                (!roleTransitions.managerForScope(latest, true) &&
+                  !roleTransitions.projectAssignmentForScope(latest, sessionId))),
+            supervisor.chief,
+          );
+        }
+        if (!manager || !roleHost.sameManagerDescriptor(manager, supervisor.manager))
+          throw new Error("Manager changed.");
+      }
       if (
         !current() ||
         !manager ||
-        manager.repoKey !== assignment.repoKey ||
+        manager.repoKey !== scope?.repoKey ||
         !manager.build ||
         !coordination ||
         coordination.role !== "manager" ||
@@ -3839,18 +3883,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       )
         throw new Error("Managed project Manager is unavailable.");
       const placement = requireHerdrManagerPlacement(manager);
-      const target = await verifiedHerdrAgent(placement, {
-        listAgents: async () => (await options.identityHost.listAgents(ctx)).agents,
-        getAgent: async (paneId) => (await options.identityHost.getAgent(ctx, paneId))?.agent,
-        expectedSession: options.identityHost.expectedSession,
-        isPiAgent: options.identityHost.isPiAgent,
-        matchesExpectedSession: options.identityHost.matchesExpectedSession,
-      });
+      const target = await remoteChiefAgent(ctx, placement);
       const currentScope = await roleTransitions.currentWorktreeScope(ctx);
       const currentAssignment = currentScope
         ? roleTransitions.projectAssignmentForScope(currentScope, sessionId)
         : undefined;
-      const currentManager = roleTransitions.managerForScope(currentScope ?? undefined);
+      const currentManager = roleTransitions.managerForScope(currentScope ?? undefined, !assigned);
       const currentCoordination = currentManager
         ? options.roleTransitionHost.readLeadCoordinationState(
             supervision,
@@ -3860,12 +3898,12 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       if (
         !current() ||
         !target ||
-        !currentAssignment ||
-        currentAssignment.id !== assignment.id ||
-        currentAssignment.repoKey !== assignment.repoKey ||
-        currentAssignment.branch !== assignment.branch ||
+        workspaceId !== roleHost.workspaceId() ||
+        currentAssignment?.id !== assignment?.id ||
+        currentAssignment?.repoKey !== assignment?.repoKey ||
+        currentAssignment?.branch !== assignment?.branch ||
         !currentManager ||
-        currentManager.repoKey !== assignment.repoKey ||
+        currentManager.repoKey !== manager.repoKey ||
         !options.projectHost.sameManagerDescriptor(currentManager, manager) ||
         !currentManager.build ||
         !currentCoordination ||
@@ -4304,8 +4342,6 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     isLead: () => activeLeadRole(leadRuntime) === "lead",
     openSupervisionOverview: (ctx: ExtensionCommandContext) =>
       supervisionUiRuntime.openOverview(ctx, {
-        focusLead: (...args: Parameters<typeof supervisionUiRuntime.focusLead>) =>
-          supervisionUiRuntime.focusLead(...args),
         stopProjectLead: (...args: Parameters<typeof projectRuntime.stop>) =>
           projectRuntime.stop(...args),
         activateProjectLead: (...args: Parameters<typeof projectRuntime.activateProjectLead>) =>
@@ -7523,7 +7559,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       known = true;
       generationId = currentGeneration;
       stale = false;
-      renderOverview?.();
       if (isProjectSnapshot(value)) startGitSampling(ctx, value, currentGeneration);
     } catch {
       if (current()) stale = snapshotKnown(ctx);
@@ -7534,6 +7569,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       ctx.mode === "tui"
     ) {
       try {
+        renderOverview?.();
         renderWidget?.();
       } catch {
         /* A failed redraw must not reject observation. */
@@ -7836,7 +7872,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
   const openOverview = async (
     ctx: ExtensionCommandContext,
     uiActions: {
-      focusLead(ctx: ExtensionContext, leadId: string): Promise<void>;
       stopProjectLead(
         ...args: Parameters<LeadProjectRuntime["stop"]>
       ): ReturnType<LeadProjectRuntime["stop"]>;
@@ -7876,12 +7911,16 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           session: string;
           status: string;
           liveLead: boolean;
+          renderedIdentity?: string;
           incompatible: boolean;
         }
       | {
           kind: "lead";
           session: string;
           label: string;
+          renderedIdentity: string;
+          parentSessionId?: string;
+          renderedParentIdentity?: string;
           relationship?: "assigned" | "supervised";
           incompatible: boolean;
         };
@@ -7894,8 +7933,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         const sessionId = ctx.sessionManager.getSessionId();
         let mode: "overview" | "peek" = "overview";
         let peekRequest = 0;
-        let peekLead: ReturnType<typeof host.presentationReports>[number] | undefined;
-        let peekEvidence: any;
+        type Report = ReturnType<typeof host.presentationReports>[number];
+        type Row = SelectItem & { selection?: Selection; direct?: Report };
+        let row: Row | undefined;
+        let peekLead: Report | undefined;
+        let peekEvidence: SupervisionPeekEvidence = {};
         let list: SelectList | undefined;
         let renderedLeads = "";
         const container = new host.tui.Container();
@@ -7911,64 +7953,223 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           renderOverview = undefined;
           done(result);
         };
-        const showOverview = (): void => {
+        const overviewKey = () =>
+          JSON.stringify([
+            supervisionStatus(ctx),
+            isProjectSnapshot(snapshot) && [
+              snapshot.project,
+              snapshot.managerWorkspaceId,
+              snapshot.work,
+            ],
+            host
+              .presentationReports(snapshot)
+              .map((report) => [
+                report.role,
+                report.lead,
+                report.relationship,
+                report.displayName,
+                report.branch,
+                report.workspaceLabel,
+                report.runtimeState,
+                report.agentCounts?.total,
+                report.availableActions,
+                report.differentBuild,
+                supervisionFocusIdentity(report),
+                report.leads,
+              ]),
+          ]);
+        const peekableLead = () => {
+          const selectedLead = row?.direct;
+          if (
+            !isCurrentOverview() ||
+            supervisionStatus(ctx) !== "fresh" ||
+            selectedLead?.role !== "lead"
+          )
+            return;
+          const matches = host
+            .presentationReports(snapshot)
+            .filter((report) => report.lead === selectedLead.lead);
+          const lead = matches.length === 1 ? matches[0] : undefined;
+          if (
+            lead?.role !== "lead" ||
+            supervisionFocusIdentity(lead) !== supervisionFocusIdentity(selectedLead) ||
+            lead.relationship !== selectedLead.relationship ||
+            !!lead.differentBuild !== !!selectedLead.differentBuild ||
+            (isProjectSnapshot(snapshot) &&
+              snapshot.work?.some((work) => work.session === lead.lead)) ||
+            lead.compatibility === "incompatible" ||
+            !lead.workspaceId ||
+            !lead.paneId ||
+            !lead.tabId ||
+            !lead.availableActions?.includes("inspect")
+          )
+            return;
+          let state;
+          try {
+            state = host.readLeadCoordinationState(host.supervisionRuntime(), lead.lead);
+          } catch {
+            // Discovery stays strict; unreadable coordination disables only this UI action.
+            return null;
+          }
+          if (
+            state?.role !== "lead" ||
+            state.piSessionId !== lead.lead ||
+            state.instanceId !== lead.instanceId
+          )
+            return;
+          return {
+            ...lead,
+            displayName: selectedLead.displayName,
+            workspaceId: lead.workspaceId,
+            paneId: lead.paneId,
+            tabId: lead.tabId,
+            instanceId: state.instanceId,
+          };
+        };
+        const hint = (inspectionUnavailable = false) => {
+          const target = inspectionUnavailable ? null : peekableLead();
+          return [
+            target === null ? "Inspection unavailable" : target && "Space peek",
+            row?.selection && (host.activeRole() === "manager" ? "Enter actions" : "Enter focus"),
+            "Esc close",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+        };
+        const showOverview = (inspectionUnavailable = false): void => {
           const status = supervisionStatus(ctx);
+          renderedLeads = overviewKey();
+          const overviewSnapshot = {
+            ...snapshot,
+            leads: (snapshot.leads ?? []).map((lead) => ({
+              ...lead,
+              displayName: overviewName(lead.displayName, lead.workspaceLabel),
+            })),
+          };
           const leads =
             status === "unavailable"
               ? []
-              : host.orderedSupervisionLeads(host.presentationReports(snapshot));
-          const work =
-            host.activeRole() === "manager" && status !== "unavailable" && "work" in snapshot
-              ? (snapshot.work ?? [])
-              : [];
-          const managerSnapshot = isProjectSnapshot(snapshot) ? snapshot : undefined;
-          const items: SelectItem[] =
-            host.activeRole() === "manager" && status !== "unavailable"
-              ? (managerSnapshot ? host.managerSupervisionItems(managerSnapshot) : []).map(
-                  (entry) =>
-                    entry.kind === "work"
-                      ? {
-                          value: `work:${entry.work.branch}`,
-                          label: entry.work.branch,
-                          description: [
-                            entry.work.status,
-                            entry.work.runtimeState,
-                            entry.work.issue,
-                            entry.lead?.compatibility === "incompatible"
-                              ? "build mismatch"
-                              : entry.lead?.differentBuild
-                                ? "different build"
-                                : undefined,
-                          ]
-                            .filter(Boolean)
-                            .join(" · "),
-                        }
-                      : {
-                          value: `lead:${entry.lead.lead}`,
-                          label:
-                            entry.lead.relationship === "supervised"
-                              ? entry.lead.displayName
-                              : (entry.lead.branch ?? entry.lead.displayName),
-                          description: [
-                            entry.lead.relationship === "supervised"
-                              ? `${entry.lead.runtimeState} · supervised`
-                              : entry.lead.runtimeState,
-                            entry.lead.compatibility === "incompatible"
-                              ? "build mismatch"
-                              : entry.lead.differentBuild
-                                ? "different build"
-                                : undefined,
-                          ]
-                            .filter(Boolean)
-                            .join(" · "),
-                        },
-                )
-              : leads.map((lead) => ({
-                  value: lead.lead,
-                  label: lead.displayName,
-                  description: `${lead.runtimeState}${lead.compatibility === "incompatible" ? " · build mismatch" : (lead.agentCounts?.total ?? 0) ? ` · ${lead.agentCounts!.total} agent${lead.agentCounts!.total === 1 ? "" : "s"}` : ""}`,
-                }));
-          if (!items.some((item) => item.value === selected)) selected = items[0]?.value;
+              : host.orderedSupervisionLeads(host.presentationReports(overviewSnapshot));
+          const manager = host.activeRole() === "manager";
+          const ownWorkspace = isProjectSnapshot(snapshot)
+            ? snapshot.managerWorkspaceId
+            : undefined;
+          const entries =
+            manager && isProjectSnapshot(overviewSnapshot) && status !== "unavailable"
+              ? host.managerSupervisionItems(overviewSnapshot)
+              : leads.map((lead) => ({ kind: "lead" as const, lead }));
+          const items: Row[] = [];
+          for (const entry of entries) {
+            const mismatch =
+              entry.lead?.compatibility === "incompatible"
+                ? "build mismatch"
+                : entry.lead?.differentBuild
+                  ? "different build"
+                  : undefined;
+            if (entry.kind === "work") {
+              const { work, lead } = entry;
+              items.push({
+                value: `work:${work.branch}`,
+                label: work.branch,
+                description: [work.status, work.runtimeState, work.issue, mismatch]
+                  .filter(Boolean)
+                  .join(" · "),
+                selection: {
+                  kind: "project",
+                  branch: work.branch,
+                  session: work.session,
+                  status: work.status,
+                  liveLead: !!lead,
+                  incompatible: !!mismatch,
+                  renderedIdentity: lead && supervisionFocusIdentity(lead),
+                },
+              });
+              continue;
+            }
+            const { lead } = entry;
+            const context =
+              ownWorkspace && ownWorkspace === lead.workspaceId
+                ? undefined
+                : (lead.branch ?? lead.workspaceLabel);
+            const label = [context, lead.role, lead.displayName].filter(Boolean).join(" · ");
+            const total = lead.agentCounts?.total;
+            const placed =
+              lead.workspaceId &&
+              lead.paneId &&
+              lead.tabId &&
+              (lead.instanceId || (lead.role === "manager" && !lead.compatibility));
+            const renderedIdentity = supervisionFocusIdentity(lead);
+            items.push({
+              value: JSON.stringify([lead.role, lead.lead]),
+              label,
+              description: [
+                lead.runtimeState,
+                lead.relationship === "supervised" && "supervised",
+                mismatch,
+                !manager && total ? `${total} agent${total === 1 ? "" : "s"}` : undefined,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              direct: lead,
+              selection:
+                manager || (placed && status === "fresh")
+                  ? {
+                      kind: "lead",
+                      session: lead.lead,
+                      label,
+                      relationship: lead.relationship,
+                      incompatible: !!mismatch,
+                      renderedIdentity,
+                    }
+                  : undefined,
+            });
+            if (manager || lead.role !== "manager" || lead.compatibility || !lead.leads) continue;
+            const children = buildSupervisedLeadDisplays(
+              lead.leads.map((child) => ({
+                lead: child.session,
+                displayName: overviewName(child.display_name, child.workspaceLabel),
+                runtimeState: child.runtime_state,
+              })),
+            );
+            lead.leads.forEach((child, index) => {
+              const label =
+                "  " +
+                [child.branch ?? child.workspaceLabel, "lead", children[index]!.displayName]
+                  .filter(Boolean)
+                  .join(" · ");
+              items.push({
+                value: JSON.stringify(["nested", lead.lead, child.session]),
+                label,
+                description: [
+                  child.runtime_state,
+                  child.compatibility && "build mismatch",
+                  `under ${lead.displayName}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+                selection:
+                  status === "fresh" &&
+                  placed &&
+                  !child.compatibility &&
+                  child.instanceId &&
+                  child.workspaceId &&
+                  child.tabId &&
+                  child.paneId
+                    ? {
+                        kind: "lead",
+                        session: child.session,
+                        label,
+                        incompatible: false,
+                        parentSessionId: lead.lead,
+                        renderedIdentity: supervisionFocusIdentity(child),
+                        renderedParentIdentity: renderedIdentity,
+                      }
+                    : undefined,
+              });
+            });
+          }
+          row = items.find((item) => item.value === selected) ?? items[0];
+          selected = row?.value;
           const maxPrimaryColumnWidth = Math.max(
             12,
             ...items.map((item) => visibleWidth(item.label) + 2),
@@ -7980,44 +8181,13 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           const index = items.findIndex((item) => item.value === selected);
           if (index >= 0) list.setSelectedIndex(index);
           list.onSelectionChange = (item) => {
-            if (item) selected = item.value;
+            row = items.find((candidate) => candidate.value === item.value);
+            selected = row?.value;
+            footer.setText(theme.fg("dim", hint()));
           };
-          list.onSelect = (item) => {
-            if (!item || !isCurrentOverview()) return;
-            if (item.value.startsWith("work:")) {
-              const branch = item.value.slice("work:".length);
-              const entry = work.find((candidate) => candidate.branch === branch);
-              const workItem = host
-                .managerSupervisionItems(managerSnapshot ?? { leads: [] })
-                .find((candidate) => candidate.kind === "work" && candidate.work.branch === branch);
-              if (!entry || workItem?.kind !== "work") return;
-              const liveLead = !!workItem.lead;
-              finish({
-                kind: "project",
-                branch,
-                session: entry.session,
-                status: entry.status,
-                liveLead,
-                incompatible:
-                  workItem.lead?.compatibility === "incompatible" ||
-                  !!workItem.lead?.differentBuild,
-              });
-              return;
-            }
-            const leadSession = item.value.startsWith("lead:")
-              ? item.value.slice("lead:".length)
-              : item.value;
-            const report = host
-              .presentationReports(snapshot)
-              .find((candidate) => candidate.lead === leadSession);
-            if (!report) return;
-            finish({
-              kind: "lead",
-              session: leadSession,
-              label: item.label,
-              ...(report.relationship ? { relationship: report.relationship } : {}),
-              incompatible: report.compatibility === "incompatible" || !!report.differentBuild,
-            });
+          list.onSelect = () => {
+            if (row?.selection && isCurrentOverview() && renderedLeads === overviewKey())
+              finish(row.selection);
           };
           list.onCancel = finish;
           const title =
@@ -8026,26 +8196,13 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               : host.activeRole() === "manager" && "project" in snapshot
                 ? `Pi Herdsman · ${snapshot.project}`
                 : `Pi Herdsman · ${leads.length} herd${leads.length === 1 ? "" : "s"}${status === "stale" ? " · stale" : ""}`;
-          populateMenuFrame(
+          const footer = populateMenuFrame(
             container,
             theme,
             title,
             list,
-            host.activeRole() === "manager"
-              ? "Enter actions · Esc close"
-              : "Space peek · Enter focus · Esc close",
+            hint(inspectionUnavailable),
           );
-          renderedLeads = [
-            status,
-            ...work.map(
-              (item) =>
-                `${item.branch}:${item.status}:${item.runtimeState ?? ""}:${item.issue ?? ""}`,
-            ),
-            ...leads.map(
-              (lead) =>
-                `${lead.lead}:${lead.runtimeState}:${lead.agentCounts?.total ?? ""}:${lead.compatibility ?? ""}`,
-            ),
-          ].join("\0");
         };
         const showPeek = (): void => {
           if (!peekLead) return;
@@ -8059,31 +8216,29 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             theme,
             `Peek · ${peekLead.displayName}`,
             body,
-            "Esc back · Enter focus · Ctrl+C close",
+            host.activeRole() === "manager"
+              ? "Esc back · Enter actions · Ctrl+C close"
+              : "Esc back · Enter focus · Ctrl+C close",
           );
+        };
+        const dismissPeek = (inspectionUnavailable = false) => {
+          peekRequest++;
+          mode = "overview";
+          peekLead = undefined;
+          peekEvidence = {};
+          showOverview(inspectionUnavailable);
+        };
+        const revalidatePeek = () => {
+          const target = peekableLead();
+          if (target) return true;
+          dismissPeek(target === null);
+          return false;
         };
         const component = {
           render(width: number): readonly string[] {
-            const status = supervisionStatus(ctx);
-            const leads =
-              status === "unavailable"
-                ? []
-                : host.orderedSupervisionLeads(host.presentationReports(snapshot));
-            if (mode === "peek" && peekLead) return container.render(width);
-            const key = [
-              status,
-              ...("work" in snapshot
-                ? (snapshot.work?.map(
-                    (item) =>
-                      `${item.branch}:${item.status}:${item.runtimeState ?? ""}:${item.issue ?? ""}`,
-                  ) ?? [])
-                : []),
-              ...leads.map(
-                (lead) =>
-                  `${lead.lead}:${lead.runtimeState}:${lead.agentCounts?.total ?? ""}:${lead.compatibility ?? ""}`,
-              ),
-            ].join("\0");
-            if (!list || key !== renderedLeads) showOverview();
+            if (mode === "peek") {
+              if (!isCurrentOverview() || supervisionStatus(ctx) !== "fresh") dismissPeek();
+            } else if (!list || renderedLeads !== overviewKey()) showOverview();
             return container.render(width);
           },
           invalidate() {
@@ -8091,49 +8246,46 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           },
           handleInput(data: string) {
             if (host.tui.matchesKey(data, host.tui.Key.ctrl("c"))) return finish();
+            if (!isCurrentOverview()) return finish();
             if (mode === "peek") {
               if (
                 host.tui.matchesKey(data, host.tui.Key.escape) ||
                 host.tui.matchesKey(data, host.tui.Key.space)
               ) {
-                peekRequest++;
-                mode = "overview";
-                showOverview();
+                dismissPeek();
                 tui.requestRender();
-              } else if (host.tui.matchesKey(data, host.tui.Key.enter) && peekLead)
-                finish({
-                  kind: "lead",
-                  session: peekLead.lead,
-                  label: peekLead.displayName,
-                  incompatible: false,
-                });
+              } else if (host.tui.matchesKey(data, host.tui.Key.enter)) {
+                if (revalidatePeek()) return finish(row?.selection);
+                tui.requestRender();
+              }
+              return;
+            }
+            if (renderedLeads !== overviewKey()) {
+              showOverview();
+              tui.requestRender();
               return;
             }
             if (host.tui.matchesKey(data, host.tui.Key.space)) {
-              const leadId = selected?.startsWith("lead:")
-                ? selected.slice("lead:".length)
-                : selected;
-              const lead = host
-                .presentationReports(snapshot)
-                .find((item) => item.role === "lead" && item.lead === leadId);
-              if (
-                !lead ||
-                lead.compatibility === "incompatible" ||
-                !lead.workspaceId ||
-                !lead.paneId ||
-                !lead.tabId
-              )
+              const lead = peekableLead();
+              if (!lead) {
+                if (lead === null) {
+                  showOverview(true);
+                  tui.requestRender();
+                }
                 return;
-              const leadState = host.readLeadCoordinationState(
-                host.supervisionRuntime(),
-                lead.lead,
-              );
-              if (leadState?.role !== "lead" || leadState.piSessionId !== lead.lead) return;
-              const expectedInstanceId = leadState.instanceId;
+              }
+              const expectedInstanceId = lead.instanceId;
               const request = ++peekRequest;
               peekLead = lead;
               let peekAgents: SupervisedLead["agents"] = [];
-              peekEvidence = {};
+              peekEvidence = { inspectionState: "loading" };
+              const currentPeek = () => {
+                if (request !== peekRequest || mode !== "peek" || !isCurrentOverview())
+                  return false;
+                if (revalidatePeek()) return true;
+                tui.requestRender();
+                return false;
+              };
               mode = "peek";
               showPeek();
               tui.requestRender();
@@ -8150,13 +8302,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                   ctx.signal,
                   async (agent: any) => {
                     if (
-                      !isCurrentOverview() ||
+                      !currentPeek() ||
                       !host.isPiAgent(agent) ||
                       agent?.pane_id !== lead.paneId ||
-                      agent?.tab_id !== lead.tabId ||
-                      host.readLeadCoordinationState(host.supervisionRuntime(), lead.lead)
-                        ?.piSessionId !== lead.lead ||
-                      !lead.availableActions?.includes("inspect")
+                      agent?.tab_id !== lead.tabId
                     )
                       return false;
                     const current = (await directReports(ctx)).find(
@@ -8164,34 +8313,42 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                         candidate.role === "lead" &&
                         candidate.lead === lead.lead &&
                         candidate.instanceId === expectedInstanceId &&
+                        candidate.relationship === lead.relationship &&
                         candidate.workspaceId === lead.workspaceId &&
                         candidate.paneId === lead.paneId &&
                         candidate.tabId === lead.tabId &&
                         candidate.availableActions.includes("inspect"),
                     );
                     if (current?.role === "lead") peekAgents = current.agents;
-                    return isCurrentOverview() && !!current;
+                    return currentPeek() && !!current;
                   },
                 )
                 .then((inspection) => {
-                  if (!isCurrentOverview() || mode !== "peek" || request !== peekRequest) return;
+                  if (!currentPeek()) return;
                   peekEvidence = {
                     recentOutput: inspection.recentOutput,
                     process: inspection.process,
                     agents: peekAgents.map((agent) => `${agent.label} · ${agent.state}`),
                   };
-                  mode = "peek";
                   showPeek();
                   tui.requestRender();
                 })
-                .catch(() => undefined);
+                .catch(() => {
+                  if (!currentPeek()) return;
+                  peekEvidence = { inspectionState: "failed" };
+                  showPeek();
+                  tui.requestRender();
+                });
               return;
             }
             list?.handleInput(data);
           },
         };
         showOverview();
-        renderOverview = () => tui.requestRender();
+        renderOverview = () => {
+          if (mode === "peek") revalidatePeek();
+          tui.requestRender();
+        };
         void refresh(ctx)
           .then(() => tui.requestRender())
           .catch(() => undefined);
@@ -8199,8 +8356,17 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         return component;
       });
       if (!selection || generation(ctx) !== expectedGeneration) return;
+      const focusSelection = () =>
+        focusLead(
+          ctx,
+          selection.session,
+          selection.kind === "lead" ? selection.parentSessionId : undefined,
+          () => generation(ctx) === expectedGeneration && !host.state.roleSuspended,
+          selection.renderedIdentity,
+          selection.kind === "lead" ? selection.renderedParentIdentity : undefined,
+        );
       if (selection.kind === "lead") {
-        if (host.activeRole() === "manager") {
+        if (host.activeRole() === "manager" && !selection.parentSessionId) {
           const action = await uiActions.selectMenu(ctx, selection.label, [
             { value: "focus", label: "Focus" },
             ...(selection.relationship === "supervised" || selection.incompatible
@@ -8211,7 +8377,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           if (!action) continue;
           try {
             if (action === "focus") {
-              await uiActions.focusLead(ctx, selection.session);
+              await focusSelection();
               return;
             }
             await uiActions.stopProjectLead(selection.session, ctx, ctx.signal);
@@ -8220,7 +8386,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           }
         } else {
           try {
-            await uiActions.focusLead(ctx, selection.session);
+            await focusSelection();
             return;
           } catch (error) {
             ctx.ui.notify(String(error).replace(/^Error: /u, ""), "error");
@@ -8252,7 +8418,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       if (!action) continue;
       try {
         if (action === "focus") {
-          await uiActions.focusLead(ctx, selection.session);
+          await focusSelection();
           return;
         }
         if (action === "stop") await uiActions.stopProjectLead(selection.session, ctx, ctx.signal);
@@ -8346,6 +8512,34 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     }
   };
 
+  const focusChief = async (
+    ctx: ExtensionContext,
+    isCurrent?: () => boolean,
+    expected?: ChiefDescriptor,
+  ): Promise<void> => {
+    if (
+      !isCurrent &&
+      !(await ctx.ui.confirm("Focus Chief?", "Focus the currently active Chief pane?"))
+    )
+      return;
+    const runtime = host.supervisionRuntime();
+    const descriptor =
+      expected ??
+      (isCurrent ? host.currentChief(true) : host.readChiefDescriptor(runtime.descriptor));
+    if (!descriptor || (isCurrent && descriptor.nativeIdentity)) return;
+    const candidate = await host.remoteChiefAgent(ctx, descriptor);
+    const current = host.readChiefDescriptor(runtime.descriptor);
+    if (
+      !candidate ||
+      !host.sameChiefDescriptor(current, descriptor) ||
+      (isCurrent && (!isCurrent() || !chiefLeaseIsHeld(runtime)))
+    )
+      throw new Error("Chief changed; reopen the command.");
+    await host.runHerdr(host.pi, ctx, ["agent", "focus", candidate.pane_id], {
+      signal: ctx.signal,
+    });
+  };
+
   return {
     get snapshot() {
       return snapshot;
@@ -8361,21 +8555,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     loadSnapshot: loadSupervisionSnapshot,
     directReports,
     focusLead,
-    focusChief: async (ctx: ExtensionContext): Promise<void> => {
-      const confirmed = await ctx.ui.confirm(
-        "Focus Chief?",
-        "Focus the currently active Chief pane?",
-      );
-      if (!confirmed) return;
-      const descriptor = host.readChiefDescriptor(host.supervisionRuntime().descriptor);
-      const candidate = await host.remoteChiefAgent(ctx, descriptor);
-      const current = host.readChiefDescriptor(host.supervisionRuntime().descriptor);
-      if (!candidate || !host.sameChiefDescriptor(current, descriptor))
-        throw new Error("Chief changed; reopen the command.");
-      await host.runHerdr(host.pi, ctx, ["agent", "focus", candidate.pane_id], {
-        signal: ctx.signal,
-      });
-    },
+    focusChief,
     prepareMessage: async (
       ctx: ExtensionContext,
       inventory?: HerdrSessionSnapshot,
@@ -8578,19 +8758,31 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                 status(ctx) !== "fresh"
               )
                 return;
-              if (intent.kind !== "session") return;
+              if (
+                intent.kind !== "session" &&
+                !(intent.kind === "supervising-chief" && role === "manager")
+              )
+                return;
+              const focusGeneration = generation(ctx);
               widgetFocusInFlight = true;
               const isCurrent = () =>
                 widgetGeneration === supervisionWidgetGeneration &&
                 uiContext === ctx &&
-                generation(ctx) === generationId;
-              void focusLead(
-                ctx,
-                intent.sessionId,
-                intent.parentSessionId,
-                isCurrent,
-                intent.renderedIdentity,
-                intent.renderedParentIdentity,
+                host.activeRole() === role &&
+                !host.state.roleSuspended &&
+                (intent.kind === "session" || status(ctx) === "fresh") &&
+                generation(ctx) === focusGeneration;
+              void (
+                intent.kind === "supervising-chief"
+                  ? focusChief(ctx, isCurrent)
+                  : focusLead(
+                      ctx,
+                      intent.sessionId,
+                      intent.parentSessionId,
+                      isCurrent,
+                      intent.renderedIdentity,
+                      intent.renderedParentIdentity,
+                    )
               )
                 .catch((error) => {
                   if (isCurrent()) ctx.ui.notify(String(error).replace(/^Error: /u, ""), "warning");
@@ -11346,9 +11538,10 @@ export function createLeadRoleTransitions(state: LeadRuntimeState, host: LeadRol
   };
   const managerForScope = (
     scope: Pick<WorktreeGroupScope, "repoKey"> | undefined,
+    strict = false,
   ): ManagerDescriptor | undefined => {
     if (!scope) return undefined;
-    const managers = listManagerDescriptors(host.supervisionRuntime()).filter(
+    const managers = listManagerDescriptors(host.supervisionRuntime(), strict).filter(
       (manager) => manager.repoKey === scope.repoKey,
     );
     if (managers.length > 1) throw new Error("Manager supervisor is ambiguous for this repository");
