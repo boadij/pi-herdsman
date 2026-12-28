@@ -1,4 +1,4 @@
-import { legacyAgentExecution } from "./herdr.ts";
+import { herdrTuiAgentExecution } from "./herdr.ts";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
@@ -6564,7 +6564,7 @@ test("empty stop inventory reports a valid Agent discovered in final verificatio
   let discovered = false;
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+    execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -6644,7 +6644,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   const nestedContext = fakeContext();
   const nested = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+    execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
     ...services,
     scope: {
       kind: "managed-agent",
@@ -6659,7 +6659,7 @@ test("an accepted Agent can delegate immediately while shutdown waits to freeze 
   let quiesced: Promise<void> | undefined;
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+    execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
     ...services,
     scope: { kind: "root" },
     rootDelegationPolicy: () => "all",
@@ -7300,12 +7300,28 @@ test("task model overrides enforce live policy through physical launch", async (
     updateConfig("allowAgentModelOverrides", false);
     updateConfig("allowedAgentModels", []);
     await pi.events.get("session_start")![0](undefined, context);
-    assert.equal(Object.hasOwn((await list()).details, "agent_models"), false);
+    const initial = await list();
+    assert.equal(Object.hasOwn(initial.details, "agent_models"), false);
+    assert.deepEqual(initial.details.agents, []);
+    assert.deepEqual(initial.details.execution_inheritance, { model: null, thinking: "medium" });
+    assert.match(
+      initial.content[0].text,
+      /model-override .*model pinned \(configured\) .*thinking high \(configured\)/,
+    );
+    assert.match(initial.content[0].text, /model unavailable .*thinking medium \(inherited\)/);
     assert.match((await delegate({ model: selectedToken })).details.error.message, /disabled/);
 
     updateConfig("allowAgentModelOverrides", true);
+    context.model = selected;
+    const enabled = await list();
+    assert.deepEqual(enabled.details.execution_inheritance, {
+      model: selectedToken,
+      thinking: "medium",
+    });
+    assert.deepEqual(enabled.details.agent_definitions, initial.details.agent_definitions);
+    context.model = undefined;
     assert.deepEqual(
-      (await list()).details.agent_models.map(({ model }: { model: string }) => model),
+      enabled.details.agent_models.map(({ model }: { model: string }) => model),
       ["second/pinned"],
     );
     assert.match(
@@ -7896,6 +7912,8 @@ test("visible capabilities omit unlaunchable parents and non-capability metadata
         }),
         definition("disabled-child", { enabled: false }),
         definition("routable", {
+          model: "provider/model",
+          thinking: false,
           agents: ["child"],
           extensions: ["private.ts"],
         }),
@@ -7911,6 +7929,8 @@ test("visible capabilities omit unlaunchable parents and non-capability metadata
     [
       {
         name: "routable",
+        model: "provider/model",
+        thinking: "off",
         tools: "default",
         skills: "none",
         agents: ["child"],
@@ -13183,7 +13203,7 @@ test("listing and transcript action retain distinct transcript-readiness callbac
   });
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+    execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
     scope: { kind: "root" },
     build: HERDSMAN_BUILD,
     extensionPath: "test",
@@ -13265,7 +13285,7 @@ test("root assignments fail closed when delegation authority callbacks are missi
       pi.pi as never,
       {
         ...options,
-        execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+        execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
       } as any,
     );
     for (const params of [
@@ -13320,7 +13340,7 @@ test("root discovery fails closed without policy and preserves explicit unrestri
   const discover = async (rootDelegationPolicy?: () => "all") => {
     const pi = fakePi().pi as never;
     const controller = createAgentController(pi, {
-      execution: { kind: "tui", terminal: legacyAgentExecution(pi) },
+      execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi) },
       ...baseOptions,
       rootDelegationPolicy,
     } as any);
@@ -13353,7 +13373,7 @@ test("read_evidence revalidates project authority at execution and denies stale 
   const controller = createAgentController(
     pi.pi as never,
     {
-      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+      execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -13419,7 +13439,7 @@ test("root read_evidence reads same-root published results without project assig
   const controller = createAgentController(
     pi.pi as never,
     {
-      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+      execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
       scope: { kind: "root" },
       build: HERDSMAN_BUILD,
       extensionPath: "test",
@@ -13522,7 +13542,7 @@ test("root assignments reject stale ownership and unauthorized cross-directory r
     pi.pi as never,
     {
       supportsDelegationCwd: true,
-      execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+      execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
       scope: { kind: "root" },
       rootDelegationPolicy: () => "all",
       rootDelegationGeneration: () => generation,

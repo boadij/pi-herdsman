@@ -154,7 +154,7 @@ const socket = () => join(mkdtempSync(join(tmpdir(), "supervision-test-")), "soc
 const id = () => randomUUID();
 const BUILD = { version: "0.18.0", sha256: "a".repeat(64) } as const;
 
-test("Core supervision requires exact native identity; legacy still requires and hashes its Herdr socket", () => {
+test("Core supervision requires exact native identity; Herdr TUI requires and hashes its socket", () => {
   const previous = process.env.HERDR_SOCKET_PATH;
   delete process.env.HERDR_SOCKET_PATH;
   try {
@@ -190,11 +190,11 @@ test("Core supervision requires exact native identity; legacy still requires and
   const socket = "/verified/herdr/socket";
   process.env.HERDR_SOCKET_PATH = socket;
   try {
-    const legacy = supervisionRuntime();
-    assert.equal(legacy.root, supervisionRuntime(socket).root);
-    assert.equal(legacy.root, supervisionRuntime({ backend: "herdr", socket }).root);
+    const herdrTui = supervisionRuntime();
+    assert.equal(herdrTui.root, supervisionRuntime(socket).root);
+    assert.equal(herdrTui.root, supervisionRuntime({ backend: "herdr", socket }).root);
     assert.notEqual(
-      legacy.root,
+      herdrTui.root,
       supervisionRuntime({ backend: "herdr", socket: `${socket}-other` }).root,
     );
     assert.notEqual(
@@ -203,7 +203,7 @@ test("Core supervision requires exact native identity; legacy still requires and
         endpoint: "/verified/core/socket",
         serverId: "a".repeat(32),
       }).root,
-      legacy.root,
+      herdrTui.root,
     );
   } finally {
     if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
@@ -3813,7 +3813,7 @@ test("Manager authority and startup serialize across local sockets; discovery st
   assert.equal(readManagerDescriptorStatus(foreign, canonicalRepoKey), undefined);
 });
 
-test("Manager leases preserve legacy descriptors and validate Core native identity without Herdr fields", () => {
+test("Manager leases validate Herdr Core native identity without Herdr TUI fields", () => {
   const canonicalRepoKey = join(tmpdir(), id());
   const binding = {
     server: {
@@ -5710,12 +5710,32 @@ test("project work derives active, paused, or conflict from runtime placement", 
         {
           status: "matched" as const,
           path: verifiedCheckout,
-          worktree: { branch: assignment.branch },
+          worktree: { branch: assignment.branch, open_workspace_id: "child" },
         },
       ],
     ]),
     leads: [],
   });
+  assert.equal(withVerifiedPlacement[0]!.workspaceId, "child");
+  for (const workspaceId of ["child", "elsewhere"]) {
+    const [work] = projectWorkSnapshot({
+      assignments: [assignment],
+      worktrees: [],
+      placements: new Map([
+        [
+          assignment.id,
+          {
+            status: "matched" as const,
+            path: verifiedCheckout,
+            worktree: { branch: assignment.branch, open_workspace_id: workspaceId },
+          },
+        ],
+      ]),
+      leads: [lead],
+    });
+    assert.equal(work!.status, workspaceId === "child" ? "active" : "conflict");
+    assert.equal(work!.workspaceId, workspaceId === "child" ? "child" : undefined);
+  }
   assert.equal(withVerifiedPlacement[0]!.status, "paused");
   assert.equal(withVerifiedPlacement[0]!.checkoutPath, verifiedCheckout);
   assert.equal(Object.hasOwn(withVerifiedPlacement[0]!, "gitBaselineSha"), false);
@@ -5730,7 +5750,7 @@ test("project work derives active, paused, or conflict from runtime placement", 
         {
           status: "matched" as const,
           path: verifiedCheckout,
-          worktree: { branch: assignment.branch },
+          worktree: { branch: assignment.branch, open_workspace_id: "child" },
         },
       ],
     ]),
@@ -5743,6 +5763,7 @@ test("project work derives active, paused, or conflict from runtime placement", 
       },
     ],
   });
+  assert.equal(Object.hasOwn(ineligibleWithPlacement[0]!, "workspaceId"), false);
   assert.equal(ineligibleWithPlacement[0]!.status, "unknown");
   assert.equal(Object.hasOwn(ineligibleWithPlacement[0]!, "checkoutPath"), false);
   assert.equal(Object.hasOwn(ineligibleWithPlacement[0]!, "gitBaselineSha"), false);
@@ -5775,7 +5796,11 @@ test("project work derives active, paused, or conflict from runtime placement", 
       snapshot.map(({ status }) => status),
       ["conflict", "conflict"],
     );
-    assert.ok(snapshot.every((work) => !Object.hasOwn(work, "checkoutPath")));
+    assert.ok(
+      snapshot.every(
+        (work) => !Object.hasOwn(work, "checkoutPath") && !Object.hasOwn(work, "workspaceId"),
+      ),
+    );
   }
 
   const bounded = projectWorkSnapshot({

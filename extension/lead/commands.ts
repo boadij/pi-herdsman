@@ -24,6 +24,7 @@ import {
   sharedEditTargets,
   notifyDefinitionWarning,
   discoverRoleDefinitions,
+  inspectCoordinatorDirectories,
   expandDefinitionBodyFragments,
   expandDefinitionBodyFragmentsWithSources,
   type ExpandedDefinitionBodyPart,
@@ -863,16 +864,32 @@ export function createLeadCommandRuntime(host: LeadCommandHost) {
       };
       let selectedSection = "agents";
       const selectedDefinitions: Record<string, string | undefined> = {};
-      const loadDefinitions = async (section: string, onWarning?: (message: string) => void) =>
-        section === "agents"
-          ? (await host.contextAgentDefinitions(ctx, onWarning)).definitions
-          : discoverRoleDefinitions({
-              ...(ctx.isProjectTrusted() ? { projectRoot: ctx.cwd } : {}),
-              onWarning: (message) => {
-                notifyDefinitionWarning(ctx, message);
-                onWarning?.(message);
-              },
-            });
+      const loadDefinitions = async (section: string, onWarning?: (message: string) => void) => {
+        if (section === "agents")
+          return (await host.contextAgentDefinitions(ctx, onWarning)).definitions;
+        const projectRoot = ctx.isProjectTrusted() ? ctx.cwd : undefined;
+        const definitions = discoverRoleDefinitions({
+          projectRoot,
+          onWarning: (message) => {
+            notifyDefinitionWarning(ctx, message);
+            onWarning?.(message);
+          },
+        });
+        if (onWarning) {
+          for (const { scope, filename } of inspectCoordinatorDirectories(projectRoot)) {
+            const name = collapseDisplayText(
+              filename?.replace(/[\p{Cc}\p{Bidi_Control}]/gu, "�"),
+              280,
+            );
+            onWarning(
+              name
+                ? `${scope}: coordinators/${name} is ignored. Only global chief.md belongs directly in coordinators/. Place Lead profiles in coordinators/leads/ or Manager profiles in coordinators/managers/.`
+                : `${scope}: Could not inspect coordinators/ for ignored files.`,
+            );
+          }
+        }
+        return definitions;
+      };
       const definitionKey = ({ category, name }: AgentDefinition) =>
         category === "agent" ? name : `${category}:${name}`;
       const reloadDefinition = async (category: DefinitionCategory, name: string) => {

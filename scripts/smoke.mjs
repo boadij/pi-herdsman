@@ -607,7 +607,7 @@ const SMOKE_STAGE_LABELS = new Set([
   "core-recovery-steer-ack",
   "core-recovery-steer-receiver",
   "core-recovery-live-settlement",
-  "core-delegation",
+  "herdr-tui-delegation",
   "core-assigned-lead-hierarchy",
   "core-assigned-lead-staff",
   "core-assigned-lead-exit",
@@ -3096,7 +3096,7 @@ export async function assertCoreRequiredAgentDidNotFail(ctx, entries) {
       role === "implementer" ? "notify_owner" : undefined,
       evidence,
     );
-    requireSmokeEvidence(false, "Required core Agent assignment failed");
+    requireSmokeEvidence(false, "Required herdr-tui Agent assignment failed");
   }
 }
 
@@ -4392,7 +4392,7 @@ async function startCandidate(ctx) {
   await run("herdr", ["pane", "run", paneId, rootCandidateCommand(candidateCommand)], {
     env: nestedControlEnv(process.env, ctx.paths, ctx.sessionName),
   });
-  const simulatedCore = ctx.scenario === "herdr-tui" && ctx.simulated;
+  const simulatedHerdrTui = ctx.scenario === "herdr-tui" && ctx.simulated;
 
   const observeStart = candidateStartObserver(ctx);
   const started = await waitForEvidence(
@@ -4424,8 +4424,8 @@ async function startCandidate(ctx) {
           ? { paneId, pid: matches[0].pid }
           : null;
       return {
-        done: simulatedCore ? !!root : matches.length > 0,
-        value: simulatedCore ? root : paneId,
+        done: simulatedHerdrTui ? !!root : matches.length > 0,
+        value: simulatedHerdrTui ? root : paneId,
         progress: observeStart(inspection.records, matches),
         evidence: {
           processRecords: sanitizedProcessRecords(inspection.records),
@@ -4434,7 +4434,7 @@ async function startCandidate(ctx) {
     },
     { timeoutMs: 30_000, stallMs: CONTROL_STALL_MS },
   );
-  if (simulatedCore) ctx.coreRootProcess = started;
+  if (simulatedHerdrTui) ctx.coreRootProcess = started;
   return paneId;
 }
 
@@ -4689,7 +4689,7 @@ export function requireSmokeEvidence(condition, message) {
 export function verifyCoreProvenanceEvidence(ctx, provenance, sessionIds) {
   requireSmokeEvidence(
     provenance.length === sessionIds.size,
-    "unexpected or duplicate core provenance rows",
+    "unexpected or duplicate herdr-tui provenance rows",
   );
   ctx.firstRequestVerified = true;
 }
@@ -4736,7 +4736,7 @@ export function coreObservationReady({
   if (!rootRows.length) return false;
   requireSmokeEvidence(
     rootRows.length === 1 && rootRows[0].pid === rootProcess.pid,
-    "core root provenance conflicts with verified startup identity",
+    "herdr-tui root provenance conflicts with verified startup identity",
   );
   return (
     sessionIds.size > 0 &&
@@ -7020,7 +7020,7 @@ export async function runScenario(ctx, scenario) {
   markStage(ctx, scenario);
   switch (scenario) {
     case "herdr-tui":
-      return runCoreSmoke(ctx);
+      return runHerdrTuiSmoke(ctx);
     case "continuation":
       return runContinuationSmoke(ctx);
     case "chief-tree":
@@ -8374,7 +8374,7 @@ export function assertCoreToolEvidence(simulated, evidence, expectedPackage) {
         "notify_owner",
         "read",
       ]),
-    "core must select and forward nested result evidence to a next Agent",
+    "herdr-tui must select and forward nested result evidence to a next Agent",
   );
   const selection = evidence.find(({ name }) => name === "attach_handoff");
   const scout = evidence.find(
@@ -8425,13 +8425,13 @@ export function retainCoreObservation(ctx, records, elapsedMs) {
     };
 }
 
-async function runCoreSmoke(ctx) {
+async function runHerdrTuiSmoke(ctx) {
   const marker = `PI_HERDSMAN_SMOKE_OK ${ctx.expectedPackage}`;
   const observed = new Map();
   const startedAt = Date.now();
   await waitForEvidence(
     ctx,
-    "core-delegation",
+    "herdr-tui-delegation",
     async () => {
       const inspection = await inspectCandidateProcesses(ctx, !!ctx.macStartup);
       const elapsedMs = Date.now() - startedAt;
@@ -8572,7 +8572,7 @@ async function runCoreSmoke(ctx) {
     const rootId =
       rootSession &&
       sessionEntries(rootSession.contents).find((entry) => entry.type === "session")?.id;
-    requireSmokeEvidence(rootId, "core root session has no exact Pi session identity");
+    requireSmokeEvidence(rootId, "herdr-tui root session has no exact Pi session identity");
     const observedProcesses = [ctx.coreRootProcess, ...observed.values()].map(
       ({ paneId, pid }) => ({ paneId, processes: [{ pid }] }),
     );
@@ -8666,13 +8666,13 @@ async function runCoreSmoke(ctx) {
     });
     requireSmokeEvidence(
       ownerNotificationReceived,
-      "core must deliver the Agent's accepted owner notification into persisted Lead history",
+      "herdr-tui must deliver the Agent's accepted owner notification into persisted Lead history",
     );
     const captured = await coreNestedDelegationDiagnostics(ctx, rootSession.contents);
     const handoff = captured.coreHandoff;
     requireSmokeEvidence(
       handoff?.attachHandoff.selectionMatches === true,
-      "core must persist the exact successful intermediate attach_handoff call and result",
+      "herdr-tui must persist the exact successful intermediate attach_handoff call and result",
     );
     requireSmokeEvidence(
       handoff?.ownerImport.successfullyImported === true,
@@ -8692,7 +8692,7 @@ async function runCoreSmoke(ctx) {
       coreHandoff: ctx.coreHandoffEvidence,
     });
     console.log(
-      `core handoff evidence reference: ${failureEvidenceReference(evidenceArtifact)} (under system temp directory)`,
+      `herdr-tui handoff evidence reference: ${failureEvidenceReference(evidenceArtifact)} (under system temp directory)`,
     );
   }
   ctx.descendantCount = distinctPaneCount([...observed.values()]);
@@ -15154,7 +15154,7 @@ export function sanitizedFailureEvidence(ctx, failure, outcome, cleanup, diagnos
   const observationError = (value) =>
     value == null ? null : value === "no foreground process records" ? value : "observation error";
   const coreObservation =
-    ctx.scenario === "herdr-tui" && smoke?.stage === "core-delegation"
+    ctx.scenario === "herdr-tui" && smoke?.stage === "herdr-tui-delegation"
       ? {
           verifiedProcesses: Array.isArray(smoke.lastProgress?.verifiedProcesses)
             ? smoke.lastProgress.verifiedProcesses.slice(0, 40).map((key) => {
