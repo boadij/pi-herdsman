@@ -309,7 +309,14 @@ ordinary-tool policy, explicit skills and native-skill-discovery status, and
 permitted direct child names only when delegation is supported. It omits
 disabled definitions, reserved role profiles, definitions with unavailable
 required children, and configuration-only details such as source paths,
-model/thinking settings, extension configuration, and raw policy switches.
+extension configuration and raw policy switches.
+Each entry includes configured `model` and `thinking` launch preferences when
+set, even with overrides disabled. Each omitted field independently inherits
+the immediate controller's current value from `execution_inheritance` beside
+the roster (`null` means unavailable). Explicit `thinking: false` appears as
+`off`, not inheritance. These are preferences, not observed Agent settings:
+Pi resolves model selectors and may clamp thinking at launch.
+
 Configured tool policy does not establish which tools are installed or
 callable. Explicit skills are separate from Pi native skill discovery.
 
@@ -369,6 +376,8 @@ The public record does not expose `steerable`.
 
 The session-start instructions include the same scoped `agent_definitions`
 capability projection as `list_agents`; it is a stable startup snapshot.
+The inheritance values following it reflect the controller's current Pi
+settings on each turn without rediscovering definitions.
 `list_agents` refreshes definition discovery and live agent records after
 configuration changes. Neither is a complete configuration view: inspect
 bundled, trusted project, and global Markdown layers to identify contributing

@@ -72,6 +72,8 @@ import {
   allDirectChildrenAskBlocked,
   hasUndeliveredDirectChildWork,
   managedAgentIdentitySnapshot,
+  definitionRosterPrompt,
+  executionInheritance,
   visibleAgentCapabilities,
   type AgentControllerOptions,
   type AgentBreadcrumbSnapshot,
@@ -3055,12 +3057,11 @@ export function registerManagedAgentRuntime(
       const availableRoster = roster?.sessionId === sessionId ? roster : undefined;
       event.systemPromptOptions.sections.delegating_agent_role = DELEGATING_AGENT_ROLE_CHARTER;
       if (availableRoster)
-        event.systemPromptOptions.sections.agent_definitions =
-          `${JSON.stringify(availableRoster.definitions)}\n\n` +
-          `This is the session-start definition snapshot. ` +
-          (fresh
-            ? ""
-            : "Use list_agents for live Agent state or to refresh Agent definitions after configuration changes.");
+        event.systemPromptOptions.sections.agent_definitions = definitionRosterPrompt(
+          availableRoster.definitions,
+          !fresh,
+          executionInheritance(ctx, pi.getThinkingLevel()),
+        );
       if (!fresh && verified && pi.getActiveTools().includes("delegate_agent")) {
         try {
           const config = readConfig();
