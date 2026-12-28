@@ -5482,6 +5482,7 @@ export type SupervisedManager = {
   leads: Array<{
     session: string;
     branch?: string;
+    workspaceLabel?: string;
     expectedSessionPath?: string;
     presenceClaimId?: string;
     instanceId?: string;

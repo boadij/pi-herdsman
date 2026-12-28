@@ -7180,6 +7180,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             paneId: lead.paneId,
             tabId: lead.tabId,
             workspaceId: lead.workspaceId,
+            workspaceLabel: lead.workspaceLabel,
             displayName: lead.displayName,
             ...(lead.branch ? { branch: lead.branch } : {}),
             runtimeState: lead.runtimeState,
@@ -7553,7 +7554,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       known = true;
       generationId = currentGeneration;
       stale = false;
-      renderOverview?.();
       if (isProjectSnapshot(value)) startGitSampling(ctx, value, currentGeneration);
     } catch {
       if (current()) stale = snapshotKnown(ctx);
@@ -7564,6 +7564,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       ctx.mode === "tui"
     ) {
       try {
+        renderOverview?.();
         renderWidget?.();
       } catch {
         /* A failed redraw must not reject observation. */
@@ -7969,12 +7970,24 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               ]),
           ]);
         const peekableLead = () => {
-          const lead = row?.direct;
+          const selectedLead = row?.direct;
           if (
             !isCurrentOverview() ||
-            renderedLeads !== overviewKey() ||
             supervisionStatus(ctx) !== "fresh" ||
+            selectedLead?.role !== "lead"
+          )
+            return;
+          const matches = host
+            .presentationReports(snapshot)
+            .filter((report) => report.lead === selectedLead.lead);
+          const lead = matches.length === 1 ? matches[0] : undefined;
+          if (
             lead?.role !== "lead" ||
+            supervisionFocusIdentity(lead) !== supervisionFocusIdentity(selectedLead) ||
+            lead.relationship !== selectedLead.relationship ||
+            !!lead.differentBuild !== !!selectedLead.differentBuild ||
+            (isProjectSnapshot(snapshot) &&
+              snapshot.work?.some((work) => work.session === lead.lead)) ||
             lead.compatibility === "incompatible" ||
             !lead.workspaceId ||
             !lead.paneId ||
@@ -7982,7 +7995,13 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             !lead.availableActions?.includes("inspect")
           )
             return;
-          const state = host.readLeadCoordinationState(host.supervisionRuntime(), lead.lead);
+          let state;
+          try {
+            state = host.readLeadCoordinationState(host.supervisionRuntime(), lead.lead);
+          } catch {
+            // Discovery stays strict; unreadable coordination disables only this UI action.
+            return null;
+          }
           if (
             state?.role !== "lead" ||
             state.piSessionId !== lead.lead ||
@@ -7991,34 +8010,48 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             return;
           return {
             ...lead,
+            displayName: selectedLead.displayName,
             workspaceId: lead.workspaceId,
             paneId: lead.paneId,
             tabId: lead.tabId,
             instanceId: state.instanceId,
           };
         };
-        const hint = () =>
-          [
-            peekableLead() && "Space peek",
+        const hint = (inspectionUnavailable = false) => {
+          const target = inspectionUnavailable ? null : peekableLead();
+          return [
+            target === null ? "Inspection unavailable" : target && "Space peek",
             row?.selection && (host.activeRole() === "manager" ? "Enter actions" : "Enter focus"),
             "Esc close",
           ]
             .filter(Boolean)
             .join(" · ");
-        const showOverview = (): void => {
+        };
+        const overviewName = (displayName: string, workspaceLabel?: string) =>
+          workspaceLabel && displayName.startsWith(workspaceLabel + "/")
+            ? displayName.slice(workspaceLabel.length + 1)
+            : displayName;
+        const showOverview = (inspectionUnavailable = false): void => {
           const status = supervisionStatus(ctx);
           renderedLeads = overviewKey();
+          const overviewSnapshot = {
+            ...snapshot,
+            leads: (snapshot.leads ?? []).map((lead) => ({
+              ...lead,
+              displayName: overviewName(lead.displayName, lead.workspaceLabel),
+            })),
+          };
           const leads =
             status === "unavailable"
               ? []
-              : host.orderedSupervisionLeads(host.presentationReports(snapshot));
+              : host.orderedSupervisionLeads(host.presentationReports(overviewSnapshot));
           const manager = host.activeRole() === "manager";
           const descriptor = manager ? host.state.managerLease?.descriptor : undefined;
           const ownWorkspace =
             descriptor && "workspaceId" in descriptor ? descriptor.workspaceId : undefined;
           const entries =
-            manager && isProjectSnapshot(snapshot) && status !== "unavailable"
-              ? host.managerSupervisionItems(snapshot)
+            manager && isProjectSnapshot(overviewSnapshot) && status !== "unavailable"
+              ? host.managerSupervisionItems(overviewSnapshot)
               : leads.map((lead) => ({ kind: "lead" as const, lead }));
           const items: Row[] = [];
           for (const entry of entries) {
@@ -8089,14 +8122,16 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             const children = buildSupervisedLeadDisplays(
               lead.leads.map((child) => ({
                 lead: child.session,
-                displayName: child.display_name,
+                displayName: overviewName(child.display_name, child.workspaceLabel),
                 runtimeState: child.runtime_state,
               })),
             );
             lead.leads.forEach((child, index) => {
               const label =
                 "  " +
-                [child.branch, "lead", children[index]!.displayName].filter(Boolean).join(" · ");
+                [child.branch ?? child.workspaceLabel, "lead", children[index]!.displayName]
+                  .filter(Boolean)
+                  .join(" · ");
               items.push({
                 value: JSON.stringify(["nested", lead.lead, child.session]),
                 label,
@@ -8156,7 +8191,13 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               : host.activeRole() === "manager" && "project" in snapshot
                 ? `Pi Herdsman · ${snapshot.project}`
                 : `Pi Herdsman · ${leads.length} herd${leads.length === 1 ? "" : "s"}${status === "stale" ? " · stale" : ""}`;
-          const footer = populateMenuFrame(container, theme, title, list, hint());
+          const footer = populateMenuFrame(
+            container,
+            theme,
+            title,
+            list,
+            hint(inspectionUnavailable),
+          );
         };
         const showPeek = (): void => {
           if (!peekLead) return;
@@ -8175,16 +8216,24 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               : "Esc back · Enter focus · Ctrl+C close",
           );
         };
-        const dismissPeek = () => {
+        const dismissPeek = (inspectionUnavailable = false) => {
           peekRequest++;
           mode = "overview";
           peekLead = undefined;
           peekEvidence = {};
-          showOverview();
+          showOverview(inspectionUnavailable);
+        };
+        const revalidatePeek = () => {
+          const target = peekableLead();
+          if (target) return true;
+          dismissPeek(target === null);
+          return false;
         };
         const component = {
           render(width: number): readonly string[] {
-            if (!list || renderedLeads !== overviewKey() || !isCurrentOverview()) dismissPeek();
+            if (mode === "peek") {
+              if (!isCurrentOverview() || supervisionStatus(ctx) !== "fresh") dismissPeek();
+            } else if (!list || renderedLeads !== overviewKey()) showOverview();
             return container.render(width);
           },
           invalidate() {
@@ -8193,11 +8242,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           handleInput(data: string) {
             if (host.tui.matchesKey(data, host.tui.Key.ctrl("c"))) return finish();
             if (!isCurrentOverview()) return finish();
-            if (renderedLeads !== overviewKey()) {
-              dismissPeek();
-              tui.requestRender();
-              return;
-            }
             if (mode === "peek") {
               if (
                 host.tui.matchesKey(data, host.tui.Key.escape) ||
@@ -8205,13 +8249,26 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               ) {
                 dismissPeek();
                 tui.requestRender();
-              } else if (host.tui.matchesKey(data, host.tui.Key.enter) && peekableLead())
-                finish(row?.selection);
+              } else if (host.tui.matchesKey(data, host.tui.Key.enter)) {
+                if (revalidatePeek()) return finish(row?.selection);
+                tui.requestRender();
+              }
+              return;
+            }
+            if (renderedLeads !== overviewKey()) {
+              showOverview();
+              tui.requestRender();
               return;
             }
             if (host.tui.matchesKey(data, host.tui.Key.space)) {
               const lead = peekableLead();
-              if (!lead) return;
+              if (!lead) {
+                if (lead === null) {
+                  showOverview(true);
+                  tui.requestRender();
+                }
+                return;
+              }
               const expectedInstanceId = lead.instanceId;
               const request = ++peekRequest;
               peekLead = lead;
@@ -8220,8 +8277,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               const currentPeek = () => {
                 if (request !== peekRequest || mode !== "peek" || !isCurrentOverview())
                   return false;
-                if (peekableLead()) return true;
-                dismissPeek();
+                if (revalidatePeek()) return true;
                 tui.requestRender();
                 return false;
               };
@@ -8252,6 +8308,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                         candidate.role === "lead" &&
                         candidate.lead === lead.lead &&
                         candidate.instanceId === expectedInstanceId &&
+                        candidate.relationship === lead.relationship &&
                         candidate.workspaceId === lead.workspaceId &&
                         candidate.paneId === lead.paneId &&
                         candidate.tabId === lead.tabId &&
@@ -8283,7 +8340,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           },
         };
         showOverview();
-        renderOverview = () => tui.requestRender();
+        renderOverview = () => {
+          if (mode === "peek") revalidatePeek();
+          tui.requestRender();
+        };
         void refresh(ctx)
           .then(() => tui.requestRender())
           .catch(() => undefined);

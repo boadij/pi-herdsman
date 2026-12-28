@@ -15722,8 +15722,12 @@ test("Manager exact reports enrich only the selected Lead while preserving fleet
 
 test("supervision clicks verify standalone Manager Leads with fresh evidence despite stale cached status", async (t) => {
   const { createLeadSupervisionRuntime } = await import("./lead-runtime.ts");
-  const { managerSupervisionItems, supervisionPresentationReports, orderedSupervisionLeads } =
-    await import("./presentation.ts");
+  const {
+    managerSupervisionItems,
+    supervisionPresentationReports,
+    orderedSupervisionLeads,
+    renderSupervisionPeek,
+  } = await import("./presentation.ts");
   const gitTestRoot = mkdtempSync(join(tmpdir(), "manager-git-sampler-"));
   const managerCheckout = join(gitTestRoot, "manager");
   const assignedCheckout = join(gitTestRoot, "assigned");
@@ -15931,6 +15935,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
     },
     managerSupervisionItems,
     orderedSupervisionLeads,
+    renderSupervisionPeek,
     tui: await import("@earendil-works/pi-tui"),
     presentationReports: supervisionPresentationReports,
     listManagerDescriptors: () =>
@@ -16781,6 +16786,8 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
       );
     });
   currentState.managerLease.descriptor.workspaceId = WORKSPACE;
+  currentSnapshot.leads[1].workspaceLabel = "repo/feat/standalone";
+  currentSnapshot.leads[1].displayName = "repo/feat/standalone/standalone";
   currentSnapshot.work.push({ branch: "paused-work", session: "paused-session", status: "paused" });
   await runtime.refresh(ctx);
   const projects = runtime.openOverview(ctx, {} as never);
@@ -16817,7 +16824,8 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
             paneId,
             tabId: "tab",
             workspaceId: WORKSPACE,
-            displayName: "nested-lead",
+            displayName: "repo/feat/nested/Team/Research",
+            workspaceLabel: "repo/feat/nested",
             branch: "feat/nested",
             runtimeState: "working",
             agentCounts: { active: 0, blocked: 0, total: 0 },
@@ -16859,7 +16867,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   };
   currentSnapshot.leads.push({
     lead: "another",
-    displayName: "Research",
+    displayName: "Team/Research",
     workspaceLabel: "old-workspace",
     runtimeState: "idle",
     availableActions: [],
@@ -16876,15 +16884,75 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   keyboard.view();
   overview.handleInput("\u001b[B");
   assert.match(keyboard.view(), /Space peek · Enter focus · Esc close/);
+  assert.match(keyboard.view(), /feat\/nested · lead · Team\/Research/);
+  assert.match(keyboard.view(), /old-workspace · lead · Team\/Research/);
+  const coordination = host.readLeadCoordinationState;
+  const unreadable = () => {
+    throw new Error("malformed coordination");
+  };
+  let complete!: (inspection: { recentOutput: string }) => void;
+  let fail!: (error: Error) => void;
+  let reads = 0;
+  host.inspectHerdrAgent = () =>
+    new Promise<{ recentOutput: string }>((resolve, reject) => {
+      reads++;
+      complete = resolve;
+      fail = reject;
+    });
+  overview.handleInput("\u001b[A");
+  host.readLeadCoordinationState = unreadable;
+  overview.handleInput("\u001b[B");
+  assert.match(keyboard.view(), /Inspection unavailable/);
+  overview.handleInput(" ");
+  assert.equal(reads, 0);
+  host.readLeadCoordinationState = coordination;
+  overview.handleInput(" ");
+  assert.match(keyboard.view(), /Inspecting…/);
+  renderedChild.displayName = "repo/feat/nested/Changed";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /Inspecting…/);
+  complete({ recentOutput: "valid delayed result" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(keyboard.view(), /valid delayed result/);
+  overview.handleInput("\u001b");
+  assert.match(keyboard.view(), /feat\/nested · lead · Changed/);
+  assert.match(keyboard.view(), /Space peek/);
+  overview.handleInput(" ");
+  host.readLeadCoordinationState = unreadable;
+  fail(new Error("capture failed"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(keyboard.view(), /Inspection unavailable/);
+  assert.doesNotMatch(
+    keyboard.view(),
+    /valid delayed result|malformed coordination|capture failed/,
+  );
+  host.readLeadCoordinationState = coordination;
+  overview.handleInput(" ");
+  assert.equal(reads, 3);
+  currentSnapshot.leads[0].availableActions = [];
+  await runtime.refresh(ctx);
+  complete({ recentOutput: "revoked result" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.doesNotMatch(keyboard.view(), /Space peek|revoked result|Inspecting…/);
   overview.handleInput("\u001b[A");
   assert.doesNotMatch(keyboard.view(), /Space peek/);
-  assert.match(keyboard.view(), /old-workspace · lead · Research/);
   currentSnapshot.leads[0].workspaceLabel = "new-workspace";
   await runtime.refresh(ctx);
-  assert.match(keyboard.view(), /new-workspace · lead · Research/);
-  renderedChild.displayName = "renamed";
+  assert.match(keyboard.view(), /new-workspace · lead · Team\/Research/);
+  Object.assign(currentSnapshot.leads[0], {
+    branch: "feat/x",
+    workspaceLabel: "repo/feat/x",
+    displayName: "repo/feat/x/Research",
+  });
   await runtime.refresh(ctx);
-  assert.match(keyboard.view(), /feat\/nested · lead · renamed/);
+  assert.match(keyboard.view(), /feat\/x · lead · Research/);
+  renderedChild.displayName = "repo/feat/nested/repo/feat/nested/renamed";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /feat\/nested · lead · repo\/feat\/nested\/renamed/);
+  delete renderedChild.workspaceLabel;
+  renderedChild.displayName = "team/renamed";
+  await runtime.refresh(ctx);
+  assert.match(keyboard.view(), /feat\/nested · lead · team\/renamed/);
   overview.handleInput("\r");
   await keyboard.finished;
   assert.equal(focused.pop(), paneId);

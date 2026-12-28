@@ -877,6 +877,7 @@ export type SupervisedLeadSnapshot = Readonly<{
     tabId?: string;
     workspaceId?: string;
     branch?: string;
+    workspaceLabel?: string;
     display_name: string;
     runtime_state: LifecyclePresentationState;
     agent_counts?: Readonly<{ active: number; blocked: number; total: number }>;
@@ -924,6 +925,7 @@ function managerPresentationSnapshot(manager: SupervisedManager): SupervisedLead
       ...("tabId" in lead ? { tabId: lead.tabId } : {}),
       ...("workspaceId" in lead ? { workspaceId: lead.workspaceId } : {}),
       ...("branch" in lead && typeof lead.branch === "string" ? { branch: lead.branch } : {}),
+      ...(lead.workspaceLabel ? { workspaceLabel: lead.workspaceLabel } : {}),
       display_name: lead.displayName,
       runtime_state: lead.runtimeState,
       ...(lead.agentCounts ? { agent_counts: lead.agentCounts } : {}),
