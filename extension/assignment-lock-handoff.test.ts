@@ -763,7 +763,7 @@ test("Core shows the ordinary Lead role separately from its execution mode", asy
   const lead = support.fakePi({
     allTools: [{ name: "delegate_agent" }, { name: "read" }],
     activeTools: ["read"],
-    exec: async () => assert.fail("Core presentation must not call legacy Herdr"),
+    exec: async () => assert.fail("Core presentation must not call Herdr TUI"),
   });
   support.registerExtension!(lead.pi as never);
   t.after(async () => {
@@ -791,7 +791,7 @@ test("Core uses the ordinary widget and settings menu without granting legacy ac
   const lead = support.fakePi({
     allTools: [{ name: "delegate_agent" }, { name: "read" }],
     activeTools: ["read"],
-    exec: async () => assert.fail("Core presentation must not call legacy Herdr"),
+    exec: async () => assert.fail("Core presentation must not call Herdr TUI"),
   });
   support.registerExtension!(lead.pi as never);
   t.after(async () => {

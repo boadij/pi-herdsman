@@ -1,4 +1,4 @@
-import { legacyAgentExecution } from "./herdr.ts";
+import { herdrTuiAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -614,7 +614,7 @@ test("health scans skip Herdr when only foreign ownership exists", async () => {
   const pi = fakePi();
   const controller = createAgentController(pi.pi as never, {
     supportsDelegationCwd: true,
-    execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+    execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
     scope: { kind: "root" },
     registerRecipientFanIn: false,
     build: HERDSMAN_BUILD,

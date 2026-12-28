@@ -151,7 +151,7 @@ import {
   listHerdrAgents,
   requireHerdrPiIntegration,
   rollbackHerdrStart,
-  type LegacyAgentExecution,
+  type HerdrTuiAgentExecution,
   paneProcess,
   settledShell,
   HerdrStartFailure,
@@ -4453,7 +4453,7 @@ export type ManagerEvidenceScope = {
 export type AgentControllerOptions = {
   supportsDelegationCwd: boolean;
   execution:
-    | { kind: "tui"; terminal: LegacyAgentExecution }
+    | { kind: "tui"; terminal: HerdrTuiAgentExecution }
     | { kind: "core"; terminal: FreshTerminal };
   /** Disable standalone boundary hooks when the owning recipient composes its drains. */
   registerRecipientFanIn?: boolean;
@@ -5282,7 +5282,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     return { runtime, child, assertCurrent, authority: owner.liveRecovery };
   };
   type LaunchProof =
-    | { kind: "tui"; identity: ReturnType<LegacyAgentExecution["verifyLaunch"]> }
+    | { kind: "tui"; identity: ReturnType<HerdrTuiAgentExecution["verifyLaunch"]> }
     | { kind: "core"; owner: FreshTerminalOwner; binding: ExitVerifiedExecution };
   const submit = async (
     runtime: Runtime,
@@ -8187,7 +8187,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     options.scope?.kind === "root" &&
     (config ?? readConfig()).allowAgentCwdOverride;
   type LaunchAttempt =
-    | { kind: "tui"; terminal: LegacyAgentExecution; started?: StartedHerdrAgent }
+    | { kind: "tui"; terminal: HerdrTuiAgentExecution; started?: StartedHerdrAgent }
     | { kind: "core"; owner: FreshTerminalOwner; dispatch?: ExitVerifiedExecution | "unverified" };
   const actionUnsafe = async (
     attempt: LaunchAttempt,

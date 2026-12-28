@@ -154,7 +154,7 @@ const socket = () => join(mkdtempSync(join(tmpdir(), "supervision-test-")), "soc
 const id = () => randomUUID();
 const BUILD = { version: "0.18.0", sha256: "a".repeat(64) } as const;
 
-test("Core supervision requires exact native identity; legacy still requires and hashes its Herdr socket", () => {
+test("Core supervision requires exact native identity; Herdr TUI requires and hashes its socket", () => {
   const previous = process.env.HERDR_SOCKET_PATH;
   delete process.env.HERDR_SOCKET_PATH;
   try {
@@ -190,11 +190,11 @@ test("Core supervision requires exact native identity; legacy still requires and
   const socket = "/verified/herdr/socket";
   process.env.HERDR_SOCKET_PATH = socket;
   try {
-    const legacy = supervisionRuntime();
-    assert.equal(legacy.root, supervisionRuntime(socket).root);
-    assert.equal(legacy.root, supervisionRuntime({ backend: "herdr", socket }).root);
+    const herdrTui = supervisionRuntime();
+    assert.equal(herdrTui.root, supervisionRuntime(socket).root);
+    assert.equal(herdrTui.root, supervisionRuntime({ backend: "herdr", socket }).root);
     assert.notEqual(
-      legacy.root,
+      herdrTui.root,
       supervisionRuntime({ backend: "herdr", socket: `${socket}-other` }).root,
     );
     assert.notEqual(
@@ -203,7 +203,7 @@ test("Core supervision requires exact native identity; legacy still requires and
         endpoint: "/verified/core/socket",
         serverId: "a".repeat(32),
       }).root,
-      legacy.root,
+      herdrTui.root,
     );
   } finally {
     if (previous === undefined) delete process.env.HERDR_SOCKET_PATH;
@@ -3813,7 +3813,7 @@ test("Manager authority and startup serialize across local sockets; discovery st
   assert.equal(readManagerDescriptorStatus(foreign, canonicalRepoKey), undefined);
 });
 
-test("Manager leases preserve legacy descriptors and validate Core native identity without Herdr fields", () => {
+test("Manager leases validate Herdr Core native identity without Herdr TUI fields", () => {
   const canonicalRepoKey = join(tmpdir(), id());
   const binding = {
     server: {

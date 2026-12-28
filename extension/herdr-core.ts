@@ -35,13 +35,13 @@ const PROFILE_PROOF = "PI_HERDSMAN_CORE_PROFILE_PROOF";
 const CHECKOUT_PROOF = "PI_HERDSMAN_CORE_CHECKOUT_PROOF";
 
 export function detectTerminalEnvironment(env = process.env) {
-  const legacy = env.HERDR_ENV === "1";
+  const herdrTui = env.HERDR_ENV === "1";
   if (env.HC_TERMINAL_ID !== undefined || env.HC_TERMINAL_SOCKET !== undefined) {
     if (Object.keys(env).some((key) => key.startsWith("HERDR_"))) return "conflict";
     return coreTerminalAddress(env) && env.HC_TERMINAL_SOCKET ? "core" : "incomplete";
   }
   if (hasCoreManagedLaunch(env)) return "incomplete";
-  return legacy ? "herdr" : undefined;
+  return herdrTui ? "herdr" : undefined;
 }
 
 export function hasCoreManagedLaunch(env = process.env): boolean {

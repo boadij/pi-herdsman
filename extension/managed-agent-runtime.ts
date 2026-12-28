@@ -77,7 +77,7 @@ import {
   type AgentBreadcrumbSnapshot,
 } from "./agent-controller.ts";
 import { sameCwd } from "./directory-identity.ts";
-import { herdrSessionId, legacyAgentExecution, listAllHerdrAgents, runHerdr } from "./herdr.ts";
+import { herdrSessionId, herdrTuiAgentExecution, listAllHerdrAgents, runHerdr } from "./herdr.ts";
 import {
   displayIdentity,
   FILE_HANDOFF_GUIDANCE,
@@ -2905,7 +2905,7 @@ export function registerManagedAgentRuntime(
                 assertLaunchSupported: terminalAdmission.assertLaunchSupported,
               },
             }
-          : { kind: "tui", terminal: legacyAgentExecution(pi) },
+          : { kind: "tui", terminal: herdrTuiAgentExecution(pi) },
         managedAgentRootSessionId: (ctx) => {
           const rootSessionId = managedAgentControllerIdentity(ctx).rootSessionId;
           if (!rootSessionId?.trim())
