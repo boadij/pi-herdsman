@@ -6697,7 +6697,7 @@ test("Chief tree shows project and session name without internal paths or zero c
   const rows = renderSupervisionLeads(snapshot, 120);
   assert.equal(rows[0], "? chief · 1 manager");
   assert.equal(rows[1], "└─ ○ pi-herdsman · 1 live lead");
-  assert.equal(rows[2], "   └─ ○ lead · lead-12345678");
+  assert.equal(rows[2], "   └─ ○ feat/session-usage-stats · lead · lead-12345678");
   assert.doesNotMatch(rows.join("\n"), /\.git|0 agents|0 leads|manager-session/);
   assert.equal(
     renderSupervisionLeads({ ...snapshot, leads: [lead(), lead({ lead: "other" })] }, 120)[0],
@@ -7040,10 +7040,10 @@ test("Chief tree connects nested Manager Leads without nesting direct Leads", ()
   assert.ok(renderSupervisionLeads(manyChildren, 120).some((row) => row.includes("four")));
   assert.deepEqual(renderSupervisionLeads(snapshot, 120).slice(1), [
     "├─ ● project-a · 2 live leads",
-    "│  ├─ ◉ lead · child-a1 · 1 agent",
-    "│  └─ ● lead · child-a2",
+    "│  ├─ ◉ child-a1 · lead · child-a1 · 1 agent",
+    "│  └─ ● child-a2 · lead · child-a2",
     "├─ ● project-b · 1 live lead",
-    "│  └─ ○ lead · child-b1",
+    "│  └─ ○ child-b1 · lead · child-b1",
     "└─ ○ lead · unrelated-direct-lead",
   ]);
   const theme = {
@@ -7138,17 +7138,33 @@ test("Manager nests sessions only under unique verified hosts and keeps exact fo
     renderSupervisionLeads({ ...snapshot, work: workRows, leads }, 100, { role: "manager" }).slice(
       1,
     );
+  snapshot.work = [];
+  snapshot.leads = [ordinary];
+  assert.equal(widget.render(100)[1], "└─ ○ feat/x · lead · Research");
+  ordinary.branch = "renamed";
+  assert.equal(widget.render(100)[1], "└─ ○ renamed · lead · Research");
+  widget.handleMouse({ type: "click", button: "left", width: 100, x: 6, y: 1 });
+  assert.deepEqual(focused.pop(), {
+    kind: "session",
+    sessionId: ordinary.lead,
+    renderedIdentity: supervisionFocusIdentity(ordinary),
+  });
+  widget.render(20);
+  widget.handleMouse({ type: "click", button: "left", width: 20, x: 6, y: 1 });
+  assert.deepEqual(focused, []);
+  delete ordinary.branch;
+  assert.deepEqual(render([], [lead()]), ["└─ ○ lead · api/backend"]);
   const paused = { ...work, status: "paused" as const };
   assert.deepEqual(render([paused]), ["└─ ◫ feat/x", "   └─ ○ lead · Research"]);
   assert.deepEqual(render([work], [{ ...ordinary, branch: work.branch, workspaceId: "other" }]), [
     "├─ · feat/x",
-    "└─ ○ lead · Research",
+    "└─ ○ feat/x · lead · Research",
   ]);
   for (const status of ["active", "conflict", "unknown"] as const) {
     const claims = ["one", "two"].map((session) => ({ ...work, status, session }));
     const flat = render(claims);
     assert.equal(flat.length, 3);
-    assert.equal(flat[2], "└─ ○ lead · Research");
+    assert.equal(flat[2], "└─ ○ feat/x · lead · Research");
   }
   assert.deepEqual(
     render([work], [ordinary, { ...ordinary, lead: "second", agentCounts: blocked }]),
@@ -7206,7 +7222,7 @@ test("Chief groups verified observations, preserves parent and child hits, and b
     "   ├─ feat/x · 2 live leads · observed",
     "   │  ├─ ◉ lead · Research · child · 1 agent",
     "   │  └─ ◐ lead · Research · other · blocked",
-    "   └─ ○ lead · Solo",
+    "   └─ ○ feat/x · lead · Solo",
   ]);
   const click = (y: number) =>
     widget.handleMouse({ type: "click", button: "left", width: 100, x: 12, y });
@@ -7237,7 +7253,7 @@ test("Chief groups verified observations, preserves parent and child hits, and b
     100,
   );
   assert.doesNotMatch(mixed.join("\n"), /observed/);
-  assert.match(mixed.at(-1)!, /└─ ! lead · Legacy · build mismatch/);
+  assert.match(mixed.at(-1)!, /└─ ! feat\/x · lead · Legacy · build mismatch/);
   const stale = renderSupervisionLeads(snapshot, 100, { status: "stale" });
   assert.doesNotMatch(stale.join("\n"), /observed|◉/);
   const direct = renderSupervisionLeads([lead({ runtimeState: "blocked" })], 100, {
@@ -7276,10 +7292,9 @@ test("Manager widget shares one bounded work/Lead tree and context includes proj
   assert.match(rows[1]!, /◐ feat\/active.* · blocked/);
   assert.doesNotMatch(rows[1]!, /!◐/);
   assert.match(rows[2]!, /! feat\/conflict.* · conflict/);
-  assert.match(rows[3]!, /○ lead · opaque\/manual/);
   assert.match(rows[4]!, /◫ feat\/paused/);
   assert.match(renderSupervisionLeads(snapshot, 40, { role: "manager" })[1]!, / · blocked$/);
-  assert.equal(rows[3], "├─ ○ lead · opaque/manual");
+  assert.equal(rows[3], "├─ ○ feat/manual · lead · opaque/manual");
   assert.equal(rows[4]!.startsWith("└─ ◫ feat/paused"), true);
   assert.equal(rows.filter((row) => row.startsWith("└─")).length, 1);
   assert.doesNotMatch(rows.join("\n"), /other Lead/i);
@@ -7881,7 +7896,10 @@ test("Manager standalone Lead rows expose their exact click target", () => {
     (intent) => focused.push(intent),
   );
 
-  assert.deepEqual(widget.render(120), ["? manager · pi-herdsman", "└─ ○ lead · api/backend"]);
+  assert.deepEqual(widget.render(120), [
+    "? manager · pi-herdsman",
+    "└─ ○ feat/unassigned · lead · api/backend",
+  ]);
   assert.equal(
     widget.handleMouse({
       type: "click",
@@ -8867,7 +8885,7 @@ test("Manager mixed tree has one final connector and independent Leads share the
   };
   assert.deepEqual(renderSupervisionLeads(snapshot, 120, { role: "manager" }), [
     "? manager · pi-herdsman",
-    "├─ ◉ lead · api/backend · independ",
+    "├─ ◉ test/manager-lifecycle-smoke · lead · api/backend · independ",
     "└─ ◫ worktree/lead-management-smoke-ping",
   ]);
   assert.deepEqual(renderSupervisionLeads(snapshot, 120, { role: "manager", ordinaryCap: 1 }), [

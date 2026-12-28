@@ -1188,6 +1188,14 @@ function sessionName(displayName: string, workspaceLabel?: string): string {
     : displayName;
 }
 
+function observedLeadLabel(
+  identity: string,
+  session: { branch?: string; workspaceLabel?: string },
+): string {
+  const context = session.branch || session.workspaceLabel;
+  return context ? `${context} · ${identity}` : identity;
+}
+
 // The Git sampler and widget must agree even when a paused host moves ahead of its children.
 export function managerWidgetItems(
   items: ManagerSupervisionItem[],
@@ -1620,15 +1628,17 @@ function renderSupervisionRows(
       const branch = branches[index]!;
       const lead = item.lead;
       const navigation = lead && lead.lead === selectedLead ? ">" : "";
-      if (item.kind === "lead")
+      if (item.kind === "lead") {
+        const identity = `lead · ${item.lead.displayName}`;
+        const display = item.depth === 0 ? observedLeadLabel(identity, item.lead) : identity;
         return {
           text: safeLine(
-            `${themed(options.theme, item.lead.compatibility === "incompatible" ? "warning" : supervisionLeadColor(item.lead, fresh), `${branch ? `${branch} ` : ""}${navigation}${item.lead.compatibility === "incompatible" ? "!" : supervisionLeadMarker(item.lead, fresh)}`)} ${themed(options.theme, "muted", `lead · ${item.lead.displayName}${item.lead.compatibility === "incompatible" ? " · build mismatch" : ""}`)}`,
+            `${themed(options.theme, item.lead.compatibility === "incompatible" ? "warning" : supervisionLeadColor(item.lead, fresh), `${branch ? `${branch} ` : ""}${navigation}${item.lead.compatibility === "incompatible" ? "!" : supervisionLeadMarker(item.lead, fresh)}`)} ${themed(options.theme, "muted", `${display}${item.lead.compatibility === "incompatible" ? " · build mismatch" : ""}`)}`,
             width,
           ),
           ...(status === "fresh"
             ? {
-                label: `lead · ${item.lead.displayName}`,
+                label: identity,
                 intent: {
                   kind: "session" as const,
                   sessionId: item.lead.lead,
@@ -1639,6 +1649,7 @@ function renderSupervisionRows(
               }
             : {}),
         };
+      }
       const marker =
         lead?.compatibility === "incompatible"
           ? "!"
@@ -1812,7 +1823,7 @@ function renderSupervisionRows(
   );
   return [
     { text: safeLine(header, width) },
-    ...visible.map(({ lead, child, heading }, index) => {
+    ...visible.map(({ lead, child, heading, depth }, index) => {
       const branch = branches[index]!;
       if (heading) return { text: safeLine(`${branch} ${heading}`, width) };
       if (child) {
@@ -1821,15 +1832,16 @@ function renderSupervisionRows(
           fresh && ongoingCounts(child.agent_counts),
         );
         const identity = `lead · ${child.display_name}`;
+        const display = depth === 1 ? observedLeadLabel(identity, child) : identity;
         const attention = attentionLabel(child.runtime_state);
         const attentionSuffix = attention ? ` · ${attention}` : "";
         const showAttention =
-          visibleWidth(`${branch} ${childMarker} ${identity}${attentionSuffix}`) <= width;
+          visibleWidth(`${branch} ${childMarker} ${display}${attentionSuffix}`) <= width;
         return {
           text: safeLine(
             child.compatibility === "incompatible"
-              ? `${themed(options.theme, "warning", `${branch} !`)} ${themed(options.theme, "muted", `${identity} · build mismatch`)}`
-              : `${themed(options.theme, "muted", `${branch} `)}${themed(options.theme, childMarker === "◉" ? "accent" : lifecycleColor(child.runtime_state), childMarker)} ${themed(options.theme, "muted", identity)}${showAttention ? themed(options.theme, lifecycleColor(child.runtime_state), attentionSuffix) : ""}${themed(options.theme, "muted", `${child.agent_counts?.total ? ` · ${child.agent_counts.total} agent${child.agent_counts.total === 1 ? "" : "s"}` : ""}`)}`,
+              ? `${themed(options.theme, "warning", `${branch} !`)} ${themed(options.theme, "muted", `${display} · build mismatch`)}`
+              : `${themed(options.theme, "muted", `${branch} `)}${themed(options.theme, childMarker === "◉" ? "accent" : lifecycleColor(child.runtime_state), childMarker)} ${themed(options.theme, "muted", display)}${showAttention ? themed(options.theme, lifecycleColor(child.runtime_state), attentionSuffix) : ""}${themed(options.theme, "muted", `${child.agent_counts?.total ? ` · ${child.agent_counts.total} agent${child.agent_counts.total === 1 ? "" : "s"}` : ""}`)}`,
             width,
           ),
           ...(status === "fresh" && child.compatibility !== "incompatible"
@@ -1851,6 +1863,7 @@ function renderSupervisionRows(
         };
       }
       const identity = lead.role === "lead" ? `lead · ${lead.displayName}` : lead.displayName;
+      const display = lead.role === "lead" ? observedLeadLabel(identity, lead) : identity;
       const isIncompatible = lead.compatibility === "incompatible";
       const marker = isIncompatible ? "!" : supervisionLeadMarker(lead, fresh);
       const navigation = !isIncompatible && lead.lead === selectedLead ? ">" : "";
@@ -1864,7 +1877,7 @@ function renderSupervisionRows(
       const showAttention =
         !isIncompatible &&
         !!attention &&
-        visibleWidth(`${branch} ${indicators}${marker} ${identity} · ${attention}`) <= width;
+        visibleWidth(`${branch} ${indicators}${marker} ${display} · ${attention}`) <= width;
       const intent =
         status === "fresh"
           ? {
@@ -1875,7 +1888,7 @@ function renderSupervisionRows(
           : undefined;
       return {
         text: safeLine(
-          `${themed(options.theme, isIncompatible ? "warning" : supervisionLeadColor(lead, fresh), `${branch} ${indicators}${marker}`)} ${themed(options.theme, "muted", identity)}${isIncompatible ? themed(options.theme, "warning", " · build mismatch") : `${showAttention ? themed(options.theme, lifecycleColor(lead.runtimeState), ` · ${attention}`) : ""}${themed(options.theme, "muted", `${counts?.total ? ` · ${counts.total} live lead${counts.total === 1 ? "" : "s"}` : ""}${incompatibleLeads ? ` · ${incompatibleLeads} incompatible` : ""}${lead.agentCounts?.total ? ` · ${lead.agentCounts.total} agent${lead.agentCounts.total === 1 ? "" : "s"}${counts ? " incl. descendants" : ""}` : ""}`)}`}`,
+          `${themed(options.theme, isIncompatible ? "warning" : supervisionLeadColor(lead, fresh), `${branch} ${indicators}${marker}`)} ${themed(options.theme, "muted", display)}${isIncompatible ? themed(options.theme, "warning", " · build mismatch") : `${showAttention ? themed(options.theme, lifecycleColor(lead.runtimeState), ` · ${attention}`) : ""}${themed(options.theme, "muted", `${counts?.total ? ` · ${counts.total} live lead${counts.total === 1 ? "" : "s"}` : ""}${incompatibleLeads ? ` · ${incompatibleLeads} incompatible` : ""}${lead.agentCounts?.total ? ` · ${lead.agentCounts.total} agent${lead.agentCounts.total === 1 ? "" : "s"}${counts ? " incl. descendants" : ""}` : ""}`)}`}`,
           width,
         ),
         ...(intent ? { intent } : {}),

@@ -193,6 +193,10 @@ These concise labels are presentation only and do not change work status or
 focus eligibility. Role labels are lowercase; user names keep their case.
 Ordinary rows use `lead · name`, omit context percentages and remove only a
 known workspace label prefix. Duplicate names receive session suffixes.
+Flat sessions without a workspace heading or Manager workspace anchor, including
+Chief singleton children, show the observed branch first (`feat/x · lead · Research`).
+Without a branch they use the workspace label, or just `lead · name` if neither
+is known. This context does not determine grouping or focus.
 
 Chief direct and nested Leads likewise use one marker before the identity;
 only blocked, unknown, lost, and incompatible-build rows add explanatory text.
