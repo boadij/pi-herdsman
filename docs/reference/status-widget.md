@@ -38,9 +38,10 @@ controller-local transient starting assignments.
 The header's leading symbol is an advisory activity indicator: `●` means local
 Pi execution is working, `◐` means it is blocked on a UI prompt, `○` means it
 is idle, and `?` means local execution could not be observed. `◉` means the
-local session is idle while a fresh, verified owned Agent or supervised
-descendant is working, starting, settling, or blocked. A blocked Lead, for
-example, keeps its own `◐` while its idle Manager shows `◉`. The marker
+local session is idle while a fresh, verified owned Agent or supervised staff
+member is working, starting, settling, or blocked, directly or below a report.
+A blocked Lead keeps its own `◐` while its idle Manager shows `◉`. A count of sessions
+alone, stale data, or incompatible evidence cannot trigger `◉`. The marker
 updates on Pi lifecycle events and does not authorize actions or change
 assignment status. Existing Agent lifecycle, freshness, project-work, and
 navigation indicators remain separate.
@@ -61,19 +62,21 @@ unchanged. The group preserves nested Agent ownership and is a presentation
 label, not a navigation target. Agent observation and supervision observation
 have independent freshness: failure of one does not discard the other's view.
 
-The Chief supervision tree uses `├─` for reports followed by another report,
-an overflow row, or an `Agents` group; otherwise the final report uses `└─`.
-A Manager's observational assigned and ordinary
-supervised Leads appear as second-level children; these children do not become
-Chief control targets.
-Chief direct reports and their nested Manager work follow this shape:
+Chief shows live observations, not the Manager's durable assignments. Under
+each Manager, two or more compatible Leads observed in the same verified
+workspace share a heading. Singletons, incompatible Leads and observations
+without certain placement stay separate. A heading uses a shared workspace
+label, a unanimously observed branch, or the workspace ID. Neither a branch
+nor a path establishes membership. Live Lead counts exclude incompatible
+reports; Agent totals include the Manager's own Agents and the compatible
+Leads' descendants. These children do not become Chief control targets.
 
 ```text
-Chief direct report
-├─ Manager
-│  ├─ observational Lead/project work
-│  └─ observational Lead/project work
-└─ direct Lead
+● chief · 1 manager
+└─ ◉ repo · 2 live leads · 4 agents incl. descendants
+   └─ feat/x · 2 live leads · observed
+      ├─ ◉ lead · Build
+      └─ ○ lead · Research
 ```
 
 Selection and lifecycle remain separate: `>` means
@@ -84,16 +87,7 @@ selected, `●` means working, `◐` means blocked,
 starting and settling, warning for blocked and unknown, error for lost, and
 muted for idle and done. The current session's role is
 rendered in the theme's normal text color and bold; context and ancestor
-breadcrumb segments remain muted. Workspace labels are presentation text
-inside each lead row, not additional hierarchy nodes. For example, a Manager
-with one Lead child appears
-as:
-
-```text
-● chief · 1 manager
-└─ ○ pi-herdsman · 1 compatible lead
-   └─ worktree/silver-stone-21b7 · done
-```
+breadcrumb segments remain muted.
 
 ## Height limit
 
@@ -101,16 +95,16 @@ The global `statusWidgetMaxRows` preference bounds the total ambient widget
 height, including the header and any overflow line. It defaults to 8 and
 accepts integers from 1 through 100; change it in Settings or the global
 [configuration](configuration.md). A limit of 1 shows only the header. When
-rows are omitted and at least two lines are available, the final line indicates
-that more content exists. The overflow line is not interactive.
+rows are omitted and at least two lines are available, a non-interactive
+overflow line indicates that more content exists.
 
-Manager and Chief widgets share this budget between supervision and owned-Agent
-rows. When truncation is necessary, a limit of 4 reserves the `Agents` heading
-when that section exists; limits of 5 or more also reserve its first Agent row
-when present. Limits of 2 or 3 favor the supervision prefix. If the complete
-view fits, it is shown unchanged. Larger limits can expose more reports and
-nested Chief work. Supervision-specific `… N more · /chief` or `… N more ·
-/manager` rows can still show precise omitted-entry counts.
+Manager and Chief share one budget across supervision and owned Agents. A
+scoped line such as `└─ … 3 more · /manager` counts omitted work and sessions
+(including Agents), not workspace or Agent headings. It uses `├─` before a
+following Agents group and shortens at narrow widths. When space is tight,
+limits of 2 or 3 favor supervision. From 4 lines, the widget reserves space
+for the Agents heading and its first Agent together when present. A workspace
+heading never appears without a visible child.
 
 The limit changes presentation only: complete snapshots, ownership, focus
 authorization, refresh cadence, expanded overviews, and model-facing context
@@ -156,16 +150,19 @@ for the separate requirements for focus.
 
 ### Manager work and telemetry
 
-Manager work rows place active, unknown, and conflicting assignments and
-ordinary supervised Leads ahead of paused assignments, preserving relative
-order within the current and paused groups. This is presentation-only: paused
-work remains assigned while its checkout exists, and unknown or conflicting
-work is not treated as inactive.
+The Manager represents a managed Lead once, on its assignment row. Ordinary
+Leads sharing the verified workspace of exactly one active or paused assignment
+appear beneath it, with their own activity and focus targets. The Manager's
+own workspace sessions appear at Manager indentation. Other or uncertain
+sessions stay flat. Conflicting claims remain separate. Paused assignments
+follow current work and flat sessions, with their own children.
 
 ```text
-● manager · pi-herdsman
-├─ ● feat/example
-└─ ◫ fix/other
+◉ manager · repo  ⎇ main
+├─ ◉ feat/x  9m 0s  32%  +721 -92
+│  └─ ○ lead · Research
+└─ ◫ fix/y
+○ lead · Planning
 ```
 
 When available, managed work rows can append the Lead's active herd-run elapsed
@@ -194,8 +191,13 @@ their complete labels: blocked, unknown, and lost describe the verified Lead's
 runtime state; project unknown and conflict use `?` and warning-colored `!`;
 independently verified build incompatibility uses `!` and `build mismatch`.
 These concise labels are presentation only and do not change work status or
-focus eligibility. Ordinary supervised Lead rows retain `· Lead`, which
-identifies their relationship rather than repeating lifecycle state.
+focus eligibility. Role labels are lowercase; user names keep their case.
+Ordinary rows use `lead · name`, omit context percentages and remove only a
+known workspace label prefix. Duplicate names receive session suffixes.
+Flat sessions without a workspace heading or Manager workspace anchor, including
+Chief singleton children, show the observed branch first (`feat/x · lead · Research`).
+Without a branch they use the workspace label, or just `lead · name` if neither
+is known. This context does not determine grouping or focus.
 
 Chief direct and nested Leads likewise use one marker before the identity;
 only blocked, unknown, lost, and incompatible-build rows add explanatory text.
@@ -268,7 +270,7 @@ establish project status, authority, or integration readiness.
 #### Manager's own checkout
 
 The Manager header independently shows the Manager's own checkout branch and
-dirty state when available, for example `⎇ main*`. This observation does not
+dirty state next to the project name when space permits, for example `⎇ main*`. This observation does not
 depend on having managed worktree rows; it is separate from the branch and
 comparison values shown on those rows. Header and worktree observations share
 the existing sampling pass. A stale or unavailable supervision snapshot hides

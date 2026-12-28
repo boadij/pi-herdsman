@@ -874,6 +874,7 @@ export type SupervisedLeadSnapshot = Readonly<{
     workspaceId?: string;
     branch?: string;
     display_name: string;
+    workspaceLabel?: string;
     runtime_state: LifecyclePresentationState;
     agent_counts?: Readonly<{ active: number; blocked: number; total: number }>;
     compatibility?: "incompatible";
@@ -921,6 +922,7 @@ function managerPresentationSnapshot(manager: SupervisedManager): SupervisedLead
       ...("workspaceId" in lead ? { workspaceId: lead.workspaceId } : {}),
       ...("branch" in lead && typeof lead.branch === "string" ? { branch: lead.branch } : {}),
       display_name: lead.displayName,
+      workspaceLabel: lead.workspaceLabel,
       runtime_state: lead.runtimeState,
       ...(lead.agentCounts ? { agent_counts: lead.agentCounts } : {}),
       ...(lead.compatibility === "incompatible"
@@ -1179,6 +1181,127 @@ export function managerSupervisionItems(snapshot: SupervisionSnapshot): ManagerS
   );
 }
 
+function sessionName(displayName: string, workspaceLabel?: string): string {
+  const prefix = workspaceLabel && `${workspaceLabel}/`;
+  return prefix && displayName.startsWith(prefix) && displayName.length > prefix.length
+    ? displayName.slice(prefix.length)
+    : displayName;
+}
+
+function observedLeadLabel(
+  identity: string,
+  session: { branch?: string; workspaceLabel?: string },
+): string {
+  const context = session.branch || session.workspaceLabel;
+  return context ? `${context} · ${identity}` : identity;
+}
+
+// The Git sampler and widget must agree even when a paused host moves ahead of its children.
+export function managerWidgetItems(
+  items: ManagerSupervisionItem[],
+  managerWorkspaceId?: string,
+  fresh = true,
+) {
+  type Item = ManagerSupervisionItem & { depth: number };
+  const hosts = new Map<string, Item[] | undefined>();
+  for (const item of items) {
+    if (item.kind !== "work") continue;
+    const { workspaceId, status } = item.work;
+    if (workspaceId && (status === "active" || status === "paused"))
+      hosts.set(workspaceId, hosts.has(workspaceId) ? undefined : []);
+  }
+  const ordinary = items.filter((item) => item.kind === "lead");
+  const names = buildSupervisedLeadDisplays(
+    ordinary.map(({ lead }) => ({
+      ...lead,
+      displayName: sessionName(lead.displayName, lead.workspaceLabel),
+    })),
+  );
+  const roots: Item[] = [];
+  const peers: Item[] = [];
+  let index = 0;
+  for (const item of items) {
+    if (item.kind === "work") {
+      roots.push({ ...item, depth: 0 });
+      continue;
+    }
+    const lead = names[index++]!;
+    const id = lead.workspaceId;
+    const verified = fresh && id && lead.compatibility !== "incompatible";
+    const own = verified && id === managerWorkspaceId;
+    const children = verified && !own ? hosts.get(id) : undefined;
+    (own ? peers : (children ?? roots)).push({
+      kind: "lead",
+      lead,
+      depth: own ? -1 : children ? 1 : 0,
+    });
+  }
+  return roots
+    .flatMap((item) => {
+      if (
+        item.kind !== "work" ||
+        !item.work.workspaceId ||
+        (item.work.status !== "active" && item.work.status !== "paused")
+      )
+        return [item];
+      return [item, ...(hosts.get(item.work.workspaceId) ?? [])];
+    })
+    .concat(peers);
+}
+
+type ChiefItem = {
+  depth: number;
+  lead: SupervisedLeadDisplay;
+  child?: NonNullable<SupervisedLeadSnapshot["leads"]>[number];
+  heading?: string;
+};
+
+function chiefWidgetItems(reports: SupervisedLeadDisplay[], fresh: boolean): ChiefItem[] {
+  const rows: ChiefItem[] = [];
+  for (const lead of reports) {
+    rows.push({ depth: 0, lead });
+    if (lead.compatibility === "incompatible" || !lead.leads) continue;
+    const names = buildSupervisedLeadDisplays(
+      lead.leads.map((child) => ({
+        lead: child.session,
+        displayName: sessionName(child.display_name, child.workspaceLabel),
+        runtimeState: child.runtime_state,
+      })),
+    );
+    const children = lead.leads.map((child, i) => ({
+      ...child,
+      display_name: names[i]!.displayName,
+    }));
+    const groups = new Map<string, typeof children>();
+    for (const child of children) {
+      if (!fresh || !child.workspaceId || child.compatibility === "incompatible") continue;
+      const group = groups.get(child.workspaceId) ?? [];
+      group.push(child);
+      groups.set(child.workspaceId, group);
+    }
+    for (const child of children) {
+      const group =
+        child.workspaceId && child.compatibility !== "incompatible"
+          ? groups.get(child.workspaceId)
+          : undefined;
+      if (!group || group.length === 1) {
+        rows.push({ depth: 1, lead, child });
+        continue;
+      }
+      if (group[0] !== child) continue;
+      const label =
+        child.workspaceLabel && group.every((c) => c.workspaceLabel === child.workspaceLabel)
+          ? child.workspaceLabel
+          : child.branch && group.every((c) => c.branch === child.branch)
+            ? child.branch
+            : child.workspaceId;
+      rows.push({ depth: 1, lead, heading: `${label} · ${group.length} live leads · observed` });
+      for (const member of group) rows.push({ depth: 2, lead, child: member });
+    }
+  }
+  return rows;
+}
+
 function ongoing(state: LifecyclePresentationState): boolean {
   return ["working", "starting", "settling", "blocked"].includes(state);
 }
@@ -1207,8 +1330,8 @@ function supervisionActivityMarker(
   return (state === "idle" || state === "done") && delegated ? "◉" : lifecycleMarker(state);
 }
 
-function supervisionLeadMarker(lead: SupervisedLeadDisplay): string {
-  return supervisionActivityMarker(lead.runtimeState, ongoingDescendants(lead));
+function supervisionLeadMarker(lead: SupervisedLeadDisplay, fresh: boolean): string {
+  return supervisionActivityMarker(lead.runtimeState, fresh && ongoingDescendants(lead));
 }
 
 function lifecycleColor(state: LifecyclePresentationState): string {
@@ -1237,8 +1360,8 @@ function ongoingStaff(
   );
 }
 
-function supervisionLeadColor(lead: SupervisedLeadDisplay): string {
-  return supervisionLeadMarker(lead) === "◉" ? "accent" : lifecycleColor(lead.runtimeState);
+function supervisionLeadColor(lead: SupervisedLeadDisplay, fresh: boolean): string {
+  return supervisionLeadMarker(lead, fresh) === "◉" ? "accent" : lifecycleColor(lead.runtimeState);
 }
 
 export type GitChangeSummary = Readonly<{
@@ -1298,6 +1421,7 @@ function formatGitHeaderSuffix(git: GitChangeSummary, theme: any, width: number)
 }
 
 type SupervisionRow = {
+  origin?: "agent";
   text: string;
   label?: string;
   intent?: FocusIntent;
@@ -1352,6 +1476,52 @@ function renderSupervisionHeader(
   );
 }
 
+type OwnedRows = { count: number; render: (limit: number) => SupervisionRow[] };
+
+function supervisionLayout<T extends { depth: number; heading?: string }>(
+  items: T[],
+  cap: number,
+  role: "manager" | "chief",
+  width: number,
+  owned?: OwnedRows,
+) {
+  const agentRows = owned ? owned.count + 1 : 0;
+  const truncated = items.length + agentRows > cap;
+  const capacity = Math.max(0, cap - Number(truncated));
+  const reserve = owned && capacity >= 2 ? Math.min(2, agentRows) : 0;
+  const visible = items.slice(0, capacity - reserve);
+  if (visible.at(-1)?.heading) visible.pop();
+  const available = capacity - visible.length;
+  const shown = owned && available >= Math.min(2, agentRows) ? Math.min(available, agentRows) : 0;
+  const hidden =
+    items.slice(visible.length).filter((item) => !item.heading).length +
+    Math.max(0, agentRows - Math.max(1, shown));
+  const tail: SupervisionRow[] = [];
+  if (truncated && cap > 0) {
+    const connector = shown ? "├─" : "└─";
+    const count = hidden ? `${hidden} more` : "agents";
+    const full = `${connector} … ${count} · /${role}`;
+    const compact = `${connector} … ${hidden || "agents"} /${role}`;
+    const minimal = `${connector} … ${hidden || "agents"}`;
+    const label = [full, compact, minimal].find((value) => visibleWidth(value) <= width);
+    tail.push({ text: label ?? safeLine(`…${hidden || ""}`, width) });
+  }
+  if (owned && shown) tail.push(...owned.render(shown - 1));
+
+  // Determine sibling continuations only after reserving overflow and owned rows.
+  const indents = [""];
+  const branches = visible.map(({ depth }, index) => {
+    if (depth < 0) return "";
+    let next = index + 1;
+    while (next < visible.length && visible[next]!.depth > depth) next++;
+    const more = visible[next]?.depth === depth || (depth === 0 && tail.length > 0);
+    const indent = indents[depth]!;
+    indents[depth + 1] = indent + (more ? "│  " : "   ");
+    return indent + (more ? "├─" : "└─");
+  });
+  return { visible, branches, tail };
+}
+
 /** Renders the bounded ambient lead rows and their render-derived targets. */
 function renderSupervisionRows(
   reports: readonly SupervisedLeadSnapshot[] | SupervisionPresentationSnapshot,
@@ -1359,10 +1529,9 @@ function renderSupervisionRows(
   options: {
     status?: SupervisionContextStatus;
     ordinaryCap?: number;
-    childCap?: number;
+    owned?: OwnedRows;
     role?: "chief" | "manager";
     theme?: any;
-    hasFollowingGroup?: boolean;
     localActivity?: LocalHeaderActivity;
     activeDescendants?: boolean;
   } = {},
@@ -1371,7 +1540,10 @@ function renderSupervisionRows(
 ): SupervisionRow[] {
   const status = options.status ?? "fresh";
   const role = options.role ?? "chief";
-  if (status === "unavailable")
+  const fresh = status === "fresh";
+  const cap = Math.max(0, options.ordinaryCap ?? 6);
+  if (status === "unavailable") {
+    const { tail } = supervisionLayout([], cap, role, width, options.owned);
     return [
       {
         text: renderSupervisionHeader(
@@ -1384,12 +1556,16 @@ function renderSupervisionRows(
           options.activeDescendants,
         ),
       },
+      ...tail,
     ];
-  const displays = orderedSupervisionLeads(presentationReports(reports));
-  const ordinary = displays;
-  const cap = options.ordinaryCap ?? 6;
-  const shown = ordinary.slice(0, Math.max(0, cap));
-  const hidden = ordinary.length - Math.min(ordinary.length, Math.max(0, cap));
+  }
+  const displays = orderedSupervisionLeads(
+    presentationReports(reports).map((report) =>
+      report.role === "lead"
+        ? { ...report, displayName: sessionName(report.displayName, report.workspaceLabel) }
+        : report,
+    ),
+  );
   const incompatible = displays.filter((report) => report.compatibility === "incompatible").length;
   const managers = displays.filter(
     (report) => report.role !== "lead" && report.compatibility !== "incompatible",
@@ -1417,9 +1593,13 @@ function renderSupervisionRows(
     options.activeDescendants,
   );
   if (managerSnapshot && "leads" in managerSnapshot && !("managers" in managerSnapshot)) {
-    const items = managerSupervisionItems(managerSnapshot);
-    const visible = items.slice(0, Math.max(0, cap));
-    const remaining = items.length - visible.length;
+    const items = managerWidgetItems(
+      managerSupervisionItems(managerSnapshot),
+      managerSnapshot.managerWorkspaceId,
+      fresh,
+    );
+    const { visible, branches, tail } = supervisionLayout(items, cap, role, width, options.owned);
+    const peerIndex = visible.findIndex((item) => item.depth < 0);
     const now = Date.now();
     const metadata = visible.map((item) => ({
       elapsed:
@@ -1444,211 +1624,248 @@ function renderSupervisionRows(
       unknown: "?",
       conflict: "!",
     };
-    return [
-      { text: safeLine(header, width) },
-      ...visible.map((item, index) => {
-        const branch =
-          index === visible.length - 1 && !remaining && !options.hasFollowingGroup ? "└─" : "├─";
-        const lead = item.lead;
-        const navigation = lead && lead.lead === selectedLead ? ">" : "";
-        if (item.kind === "lead")
-          return {
-            text: safeLine(
-              `${themed(options.theme, item.lead.compatibility === "incompatible" ? "warning" : supervisionLeadColor(item.lead), `${branch} ${navigation}${item.lead.compatibility === "incompatible" ? "!" : supervisionLeadMarker(item.lead)}`)} ${themed(options.theme, "muted", `${item.lead.branch ?? item.lead.displayName} · Lead${item.lead.compatibility === "incompatible" ? " · build mismatch" : ""}`)}`,
-              width,
-            ),
-            ...(status === "fresh"
-              ? {
-                  label: item.lead.branch ?? item.lead.displayName,
-                  intent: {
-                    kind: "session" as const,
-                    sessionId: item.lead.lead,
-                    ...(item.lead.instanceId
-                      ? { renderedIdentity: supervisionFocusIdentity(item.lead) }
-                      : {}),
-                  },
-                }
-              : {}),
-          };
-        const marker =
-          lead?.compatibility === "incompatible"
-            ? "!"
-            : item.work.status === "active" && lead
-              ? supervisionLeadMarker(lead)
-              : workMarkers[item.work.status];
-        const prefix = `${branch} ${navigation}${marker} `;
-        const detail =
-          lead?.compatibility === "incompatible"
-            ? "build mismatch"
-            : item.work.status === "conflict"
-              ? "conflict"
-              : item.work.status === "unknown"
-                ? "unknown"
-                : item.work.status === "active" && lead
-                  ? attentionLabel(lead.runtimeState)
-                  : "";
-        let suffix = detail ? ` · ${detail}` : "";
-        if (visibleWidth(`${branch} ${navigation}${marker} `) + visibleWidth(suffix) > width)
-          suffix = "";
-        const detailColor =
-          lead?.compatibility === "incompatible" ||
-          item.work.status === "conflict" ||
-          item.work.status === "unknown"
-            ? "warning"
-            : item.work.status === "active" && lead && detail
-              ? lifecycleColor(lead.runtimeState)
-              : "muted";
-        const elapsed = metadata[index]!.elapsed;
-        const context = metadata[index]!.context;
-        const git = metadata[index]!.git;
-        const diff = git ? formatGitChangeStats(git) : "";
-        const changedBranch =
-          git?.checkedOutBranch !== undefined && git.checkedOutBranch !== item.work.branch;
-        const optionsToFit = [
-          ...(context ? [{ value: context, kind: "context" }] : []),
-          ...(git?.dirty ? [{ value: "*", kind: "dirty" }] : []),
-          ...(diff ? [{ value: diff, kind: "stats" }] : []),
-          ...(changedBranch
-            ? [
-                {
-                  value: `↪ ${git.checkedOutBranch}`,
-                  kind: "checked-out-branch",
-                },
-              ]
-            : []),
-          ...(elapsed ? [{ value: elapsed, kind: "elapsed" }] : []),
-        ];
-        const fixedWidth = visibleWidth(prefix) + visibleWidth(suffix);
-        const kept: typeof optionsToFit = [];
-        const minBranchWidth = Math.min(8, visibleWidth(item.work.branch));
-        let showBranchMarker = false;
-        const branchSwitchText = () =>
-          showBranchMarker
-            ? ` ↪${kept.some((option) => option.kind === "checked-out-branch") ? ` ${git!.checkedOutBranch}` : ""}`
-            : "";
-        const telemetryOptions = () => [
-          ...kept.filter((option) => option.kind === "elapsed"),
-          ...kept.filter((option) => option.kind === "stats"),
-          ...kept.filter((option) => option.kind === "dirty"),
-          ...kept.filter((option) => option.kind === "context"),
-        ];
-        const rowFits = () =>
-          fixedWidth +
-            minBranchWidth +
-            visibleWidth(branchSwitchText()) +
-            telemetryOptions().reduce(
-              (total, option, index, telemetry) =>
-                total +
-                visibleWidth(option.value) +
-                (option.kind === "dirty" && telemetry[index - 1]?.kind === "stats" ? 0 : 2),
-              0,
-            ) <=
-          width;
-        for (const kind of ["stats", "dirty", "context", "checked-out-branch", "elapsed"]) {
-          const option = optionsToFit.find((item) => item.kind === kind);
-          if (!option) continue;
-          kept.push(option);
-          if (kind === "checked-out-branch") showBranchMarker = true;
-          if (!rowFits()) {
-            kept.pop();
-            if (kind === "checked-out-branch") showBranchMarker = false;
-          }
-        }
-        if (changedBranch && !showBranchMarker) {
-          showBranchMarker = true;
-          if (!rowFits()) showBranchMarker = false;
-        }
-        const branchSwitch = branchSwitchText();
-        const outputTelemetry = telemetryOptions().filter(
-          (option) => option.kind !== "checked-out-branch",
-        );
-        const telemetryWidth = outputTelemetry.reduce(
-          (total, option, index) =>
-            total +
-            visibleWidth(option.value) +
-            (option.kind === "dirty" && outputTelemetry[index - 1]?.kind === "stats" ? 0 : 2),
-          0,
-        );
-        const leftTelemetry = outputTelemetry.filter(
-          (option) => option.kind === "elapsed" || option.kind === "context",
-        );
-        const gitTelemetry = outputTelemetry.filter(
-          (option) => option.kind === "stats" || option.kind === "dirty",
-        );
-        const markerColor =
-          lead?.compatibility === "incompatible"
-            ? "warning"
-            : item.work.status === "active" && lead
-              ? supervisionLeadColor(lead)
-              : item.work.status === "active"
-                ? "muted"
-                : item.work.status === "conflict" || item.work.status === "unknown"
-                  ? "warning"
-                  : "muted";
-        const markerText = themed(options.theme, markerColor, marker);
-        const branchWidth =
-          width -
-          visibleWidth(prefix) -
-          visibleWidth(suffix) -
-          visibleWidth(branchSwitch) -
-          telemetryWidth;
-        const displayedBranch = safeLine(item.work.branch, branchWidth);
-        const branchText = themed(options.theme, "muted", displayedBranch);
-        const truncatedBranch = displayedBranch !== item.work.branch;
-        const clickRegion =
-          visibleWidth(displayedBranch) > (truncatedBranch ? visibleWidth("…") : 0)
-            ? {
-                from: visibleWidth(prefix),
-                to: visibleWidth(prefix) + visibleWidth(displayedBranch),
-              }
-            : undefined;
-        const canFocusLead = status === "fresh" && item.work.status === "active" && lead;
-        const left = `${themed(options.theme, "muted", `${branch} ${navigation}`)}${markerText} ${branchText}${branchSwitch ? themed(options.theme, "muted", branchSwitch) : ""}${themed(options.theme, detailColor, suffix)}${leftTelemetry.map((option) => themed(options.theme, "muted", `  ${option.value}`)).join("")}`;
-        const right = gitTelemetry
-          .map((option) =>
-            option.kind === "stats" &&
-            git?.additions !== undefined &&
-            git.deletions !== undefined &&
-            git.additions + git.deletions > 0
-              ? `${themed(options.theme, git.additions > 0 ? "success" : "muted", `+${git.additions}`)} ${themed(options.theme, git.deletions > 0 ? "error" : "muted", `-${git.deletions}`)}`
-              : themed(options.theme, option.kind === "dirty" ? "warning" : "muted", option.value),
-          )
-          .join("");
-        const padding = right ? Math.max(0, width - visibleWidth(left) - visibleWidth(right)) : 0;
+    const rows = visible.map((item, index): SupervisionRow => {
+      const branch = branches[index]!;
+      const lead = item.lead;
+      const navigation = lead && lead.lead === selectedLead ? ">" : "";
+      if (item.kind === "lead") {
+        const identity = `lead · ${item.lead.displayName}`;
+        const display = item.depth === 0 ? observedLeadLabel(identity, item.lead) : identity;
         return {
-          text: safeLine(`${left}${" ".repeat(padding)}${right}`, width),
-          ...(canFocusLead && clickRegion
+          text: safeLine(
+            `${themed(options.theme, item.lead.compatibility === "incompatible" ? "warning" : supervisionLeadColor(item.lead, fresh), `${branch ? `${branch} ` : ""}${navigation}${item.lead.compatibility === "incompatible" ? "!" : supervisionLeadMarker(item.lead, fresh)}`)} ${themed(options.theme, "muted", `${display}${item.lead.compatibility === "incompatible" ? " · build mismatch" : ""}`)}`,
+            width,
+          ),
+          ...(status === "fresh"
             ? {
-                label: item.work.branch,
+                label: identity,
                 intent: {
                   kind: "session" as const,
-                  sessionId: lead.lead,
-                  ...(lead.instanceId ? { renderedIdentity: supervisionFocusIdentity(lead) } : {}),
+                  sessionId: item.lead.lead,
+                  ...(item.lead.instanceId
+                    ? { renderedIdentity: supervisionFocusIdentity(item.lead) }
+                    : {}),
                 },
-                ...(clickRegion ? { clickRegion } : {}),
               }
             : {}),
         };
-      }),
-      ...(remaining
-        ? [
-            {
-              text: safeLine(
-                `${options.hasFollowingGroup ? "├─" : "└─"} … ${remaining} more · /manager`,
-                width,
-              ),
-            },
-          ]
-        : []),
-    ];
+      }
+      const marker =
+        lead?.compatibility === "incompatible"
+          ? "!"
+          : item.work.status === "active" && lead
+            ? supervisionLeadMarker(lead, fresh)
+            : workMarkers[item.work.status];
+      const prefix = `${branch} ${navigation}${marker} `;
+      const detail =
+        lead?.compatibility === "incompatible"
+          ? "build mismatch"
+          : item.work.status === "conflict"
+            ? "conflict"
+            : item.work.status === "unknown"
+              ? "unknown"
+              : item.work.status === "active" && lead
+                ? attentionLabel(lead.runtimeState)
+                : "";
+      let suffix = detail ? ` · ${detail}` : "";
+      if (visibleWidth(`${branch} ${navigation}${marker} `) + visibleWidth(suffix) > width)
+        suffix = "";
+      const detailColor =
+        lead?.compatibility === "incompatible" ||
+        item.work.status === "conflict" ||
+        item.work.status === "unknown"
+          ? "warning"
+          : item.work.status === "active" && lead && detail
+            ? lifecycleColor(lead.runtimeState)
+            : "muted";
+      const elapsed = metadata[index]!.elapsed;
+      const context = metadata[index]!.context;
+      const git = metadata[index]!.git;
+      const diff = git ? formatGitChangeStats(git) : "";
+      const changedBranch =
+        git?.checkedOutBranch !== undefined && git.checkedOutBranch !== item.work.branch;
+      const optionsToFit = [
+        ...(context ? [{ value: context, kind: "context" }] : []),
+        ...(git?.dirty ? [{ value: "*", kind: "dirty" }] : []),
+        ...(diff ? [{ value: diff, kind: "stats" }] : []),
+        ...(changedBranch
+          ? [
+              {
+                value: `↪ ${git.checkedOutBranch}`,
+                kind: "checked-out-branch",
+              },
+            ]
+          : []),
+        ...(elapsed ? [{ value: elapsed, kind: "elapsed" }] : []),
+      ];
+      const fixedWidth = visibleWidth(prefix) + visibleWidth(suffix);
+      const kept: typeof optionsToFit = [];
+      const minBranchWidth = Math.min(8, visibleWidth(item.work.branch));
+      let showBranchMarker = false;
+      const branchSwitchText = () =>
+        showBranchMarker
+          ? ` ↪${kept.some((option) => option.kind === "checked-out-branch") ? ` ${git!.checkedOutBranch}` : ""}`
+          : "";
+      const telemetryOptions = () => [
+        ...kept.filter((option) => option.kind === "elapsed"),
+        ...kept.filter((option) => option.kind === "stats"),
+        ...kept.filter((option) => option.kind === "dirty"),
+        ...kept.filter((option) => option.kind === "context"),
+      ];
+      const rowFits = () =>
+        fixedWidth +
+          minBranchWidth +
+          visibleWidth(branchSwitchText()) +
+          telemetryOptions().reduce(
+            (total, option, index, telemetry) =>
+              total +
+              visibleWidth(option.value) +
+              (option.kind === "dirty" && telemetry[index - 1]?.kind === "stats" ? 0 : 2),
+            0,
+          ) <=
+        width;
+      for (const kind of ["stats", "dirty", "context", "checked-out-branch", "elapsed"]) {
+        const option = optionsToFit.find((item) => item.kind === kind);
+        if (!option) continue;
+        kept.push(option);
+        if (kind === "checked-out-branch") showBranchMarker = true;
+        if (!rowFits()) {
+          kept.pop();
+          if (kind === "checked-out-branch") showBranchMarker = false;
+        }
+      }
+      if (changedBranch && !showBranchMarker) {
+        showBranchMarker = true;
+        if (!rowFits()) showBranchMarker = false;
+      }
+      const branchSwitch = branchSwitchText();
+      const outputTelemetry = telemetryOptions().filter(
+        (option) => option.kind !== "checked-out-branch",
+      );
+      const telemetryWidth = outputTelemetry.reduce(
+        (total, option, index) =>
+          total +
+          visibleWidth(option.value) +
+          (option.kind === "dirty" && outputTelemetry[index - 1]?.kind === "stats" ? 0 : 2),
+        0,
+      );
+      const leftTelemetry = outputTelemetry.filter(
+        (option) => option.kind === "elapsed" || option.kind === "context",
+      );
+      const gitTelemetry = outputTelemetry.filter(
+        (option) => option.kind === "stats" || option.kind === "dirty",
+      );
+      const markerColor =
+        lead?.compatibility === "incompatible"
+          ? "warning"
+          : item.work.status === "active" && lead
+            ? supervisionLeadColor(lead, fresh)
+            : item.work.status === "active"
+              ? "muted"
+              : item.work.status === "conflict" || item.work.status === "unknown"
+                ? "warning"
+                : "muted";
+      const markerText = themed(options.theme, markerColor, marker);
+      const branchWidth =
+        width -
+        visibleWidth(prefix) -
+        visibleWidth(suffix) -
+        visibleWidth(branchSwitch) -
+        telemetryWidth;
+      const displayedBranch = safeLine(item.work.branch, branchWidth);
+      const branchText = themed(options.theme, "muted", displayedBranch);
+      const truncatedBranch = displayedBranch !== item.work.branch;
+      const clickRegion =
+        visibleWidth(displayedBranch) > (truncatedBranch ? visibleWidth("…") : 0)
+          ? {
+              from: visibleWidth(prefix),
+              to: visibleWidth(prefix) + visibleWidth(displayedBranch),
+            }
+          : undefined;
+      const canFocusLead = status === "fresh" && item.work.status === "active" && lead;
+      const left = `${themed(options.theme, "muted", `${branch} ${navigation}`)}${markerText} ${branchText}${branchSwitch ? themed(options.theme, "muted", branchSwitch) : ""}${themed(options.theme, detailColor, suffix)}${leftTelemetry.map((option) => themed(options.theme, "muted", `  ${option.value}`)).join("")}`;
+      const right = gitTelemetry
+        .map((option) =>
+          option.kind === "stats" &&
+          git?.additions !== undefined &&
+          git.deletions !== undefined &&
+          git.additions + git.deletions > 0
+            ? `${themed(options.theme, git.additions > 0 ? "success" : "muted", `+${git.additions}`)} ${themed(options.theme, git.deletions > 0 ? "error" : "muted", `-${git.deletions}`)}`
+            : themed(options.theme, option.kind === "dirty" ? "warning" : "muted", option.value),
+        )
+        .join("");
+      const padding = right ? Math.max(0, width - visibleWidth(left) - visibleWidth(right)) : 0;
+      return {
+        text: safeLine(`${left}${" ".repeat(padding)}${right}`, width),
+        ...(canFocusLead && clickRegion
+          ? {
+              label: item.work.branch,
+              intent: {
+                kind: "session" as const,
+                sessionId: lead.lead,
+                ...(lead.instanceId ? { renderedIdentity: supervisionFocusIdentity(lead) } : {}),
+              },
+              ...(clickRegion ? { clickRegion } : {}),
+            }
+          : {}),
+      };
+    });
+    // Finish the Manager tree before showing sessions at the Manager's indentation.
+    rows.splice(peerIndex < 0 ? rows.length : peerIndex, 0, ...tail);
+    return [{ text: safeLine(header, width) }, ...rows];
   }
+  const { visible, branches, tail } = supervisionLayout(
+    chiefWidgetItems(displays, fresh),
+    cap,
+    role,
+    width,
+    options.owned,
+  );
   return [
     { text: safeLine(header, width) },
-    ...shown.flatMap((lead, index) => {
-      const branch =
-        index === shown.length - 1 && hidden === 0 && !options.hasFollowingGroup ? "└─" : "├─";
+    ...visible.map(({ lead, child, heading, depth }, index) => {
+      const branch = branches[index]!;
+      if (heading) return { text: safeLine(`${branch} ${heading}`, width) };
+      if (child) {
+        const childMarker = supervisionActivityMarker(
+          child.runtime_state,
+          fresh && ongoingCounts(child.agent_counts),
+        );
+        const identity = `lead · ${child.display_name}`;
+        const display = depth === 1 ? observedLeadLabel(identity, child) : identity;
+        const attention = attentionLabel(child.runtime_state);
+        const attentionSuffix = attention ? ` · ${attention}` : "";
+        const showAttention =
+          visibleWidth(`${branch} ${childMarker} ${display}${attentionSuffix}`) <= width;
+        return {
+          text: safeLine(
+            child.compatibility === "incompatible"
+              ? `${themed(options.theme, "warning", `${branch} !`)} ${themed(options.theme, "muted", `${display} · build mismatch`)}`
+              : `${themed(options.theme, "muted", `${branch} `)}${themed(options.theme, childMarker === "◉" ? "accent" : lifecycleColor(child.runtime_state), childMarker)} ${themed(options.theme, "muted", display)}${showAttention ? themed(options.theme, lifecycleColor(child.runtime_state), attentionSuffix) : ""}${themed(options.theme, "muted", `${child.agent_counts?.total ? ` · ${child.agent_counts.total} agent${child.agent_counts.total === 1 ? "" : "s"}` : ""}`)}`,
+            width,
+          ),
+          ...(status === "fresh" && child.compatibility !== "incompatible"
+            ? {
+                label: identity,
+                intent: {
+                  kind: "session" as const,
+                  sessionId: child.session,
+                  parentSessionId: lead.lead,
+                  ...(child.instanceId
+                    ? { renderedIdentity: supervisionFocusIdentity(child) }
+                    : {}),
+                  ...(lead.instanceId
+                    ? { renderedParentIdentity: supervisionFocusIdentity(lead) }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+      }
+      const identity = lead.role === "lead" ? `lead · ${lead.displayName}` : lead.displayName;
+      const display = lead.role === "lead" ? observedLeadLabel(identity, lead) : identity;
       const isIncompatible = lead.compatibility === "incompatible";
-      const marker = isIncompatible ? "!" : supervisionLeadMarker(lead);
+      const marker = isIncompatible ? "!" : supervisionLeadMarker(lead, fresh);
       const navigation = !isIncompatible && lead.lead === selectedLead ? ">" : "";
       const indicators = navigation;
       const counts = lead.leadCounts;
@@ -1660,8 +1877,7 @@ function renderSupervisionRows(
       const showAttention =
         !isIncompatible &&
         !!attention &&
-        visibleWidth(`${branch} ${indicators}${marker} ${lead.displayName} · ${attention}`) <=
-          width;
+        visibleWidth(`${branch} ${indicators}${marker} ${display} · ${attention}`) <= width;
       const intent =
         status === "fresh"
           ? {
@@ -1670,68 +1886,16 @@ function renderSupervisionRows(
               ...(lead.instanceId ? { renderedIdentity: supervisionFocusIdentity(lead) } : {}),
             }
           : undefined;
-      const row = {
+      return {
         text: safeLine(
-          `${themed(options.theme, isIncompatible ? "warning" : supervisionLeadColor(lead), `${branch} ${indicators}${marker}`)} ${themed(options.theme, "muted", lead.displayName)}${isIncompatible ? themed(options.theme, "warning", " · build mismatch") : `${showAttention ? themed(options.theme, lifecycleColor(lead.runtimeState), ` · ${attention}`) : ""}${themed(options.theme, "muted", `${counts?.total ? ` · ${counts.total} compatible lead${counts.total === 1 ? "" : "s"}` : ""}${incompatibleLeads ? ` · ${incompatibleLeads} incompatible` : ""}${lead.agentCounts?.total ? ` · ${lead.agentCounts.total} agent${lead.agentCounts.total === 1 ? "" : "s"}` : ""}`)}`}`,
+          `${themed(options.theme, isIncompatible ? "warning" : supervisionLeadColor(lead, fresh), `${branch} ${indicators}${marker}`)} ${themed(options.theme, "muted", display)}${isIncompatible ? themed(options.theme, "warning", " · build mismatch") : `${showAttention ? themed(options.theme, lifecycleColor(lead.runtimeState), ` · ${attention}`) : ""}${themed(options.theme, "muted", `${counts?.total ? ` · ${counts.total} live lead${counts.total === 1 ? "" : "s"}` : ""}${incompatibleLeads ? ` · ${incompatibleLeads} incompatible` : ""}${lead.agentCounts?.total ? ` · ${lead.agentCounts.total} agent${lead.agentCounts.total === 1 ? "" : "s"}${counts ? " incl. descendants" : ""}` : ""}`)}`}`,
           width,
         ),
         ...(intent ? { intent } : {}),
-        ...(intent ? { label: lead.displayName } : {}),
+        ...(intent ? { label: identity } : {}),
       };
-      const children = isIncompatible ? [] : (lead.leads ?? []).slice(0, options.childCap ?? 3);
-      const childIndent = branch === "└─" ? "   " : "│  ";
-      return [
-        row,
-        ...children.map((child, childIndex) => {
-          const childBranch = childIndex === children.length - 1 ? "└─" : "├─";
-          const childMarker = supervisionActivityMarker(
-            child.runtime_state,
-            ongoingCounts(child.agent_counts),
-          );
-          const identity = child.branch ?? child.display_name;
-          const attention = attentionLabel(child.runtime_state);
-          const attentionSuffix = attention ? ` · ${attention}` : "";
-          const showAttention =
-            visibleWidth(
-              `${childIndent}${childBranch} ${childMarker} ${identity}${attentionSuffix}`,
-            ) <= width;
-          return {
-            text: safeLine(
-              child.compatibility === "incompatible"
-                ? `${themed(options.theme, "warning", `${childIndent}${childBranch} !`)} ${themed(options.theme, "muted", `${child.branch ?? child.display_name} · build mismatch`)}`
-                : `${themed(options.theme, "muted", `${childIndent}${childBranch} `)}${themed(options.theme, childMarker === "◉" ? "accent" : lifecycleColor(child.runtime_state), childMarker)} ${themed(options.theme, "muted", identity)}${showAttention ? themed(options.theme, lifecycleColor(child.runtime_state), attentionSuffix) : ""}${themed(options.theme, "muted", `${child.agent_counts?.total ? ` · ${child.agent_counts.total} agent${child.agent_counts.total === 1 ? "" : "s"}` : ""}`)}`,
-              width,
-            ),
-            ...(status === "fresh" && child.compatibility !== "incompatible"
-              ? {
-                  label: child.branch ?? child.display_name,
-                  intent: {
-                    kind: "session" as const,
-                    sessionId: child.session,
-                    parentSessionId: lead.lead,
-                    ...(child.instanceId
-                      ? { renderedIdentity: supervisionFocusIdentity(child) }
-                      : {}),
-                    ...(lead.instanceId
-                      ? { renderedParentIdentity: supervisionFocusIdentity(lead) }
-                      : {}),
-                  },
-                }
-              : {}),
-          };
-        }),
-      ];
     }),
-    ...(hidden > 0
-      ? [
-          {
-            text: safeLine(
-              `${options.hasFollowingGroup ? "├─" : "└─"} … ${hidden} more · /${role}`,
-              width,
-            ),
-          },
-        ]
-      : []),
+    ...tail,
   ];
 }
 
@@ -1753,7 +1917,7 @@ export function renderSupervisionLeads(
     width,
     {
       ...options,
-      activeDescendants: ongoingStaff(reports, options.status === "fresh"),
+      activeDescendants: ongoingStaff(reports, (options.status ?? "fresh") === "fresh"),
     },
     selectedLead,
   ).map(({ text }) => text);
@@ -2102,46 +2266,27 @@ export function createSupervisionWidget(
         ongoingStaff(supervision, status === "fresh") || ongoingOwned(snapshot);
       const showAgents =
         !!snapshot && (snapshot.agents.length > 0 || snapshot.stale || snapshot.unavailable);
-      const rows = renderSupervisionRows(
-        supervision,
-        width,
-        {
-          status,
-          ordinaryCap: getMaxRows(),
-          childCap: getMaxRows(),
-          role,
-          theme,
-          hasFollowingGroup: showAgents,
-          localActivity: getLocalActivity?.() ?? "unknown",
-          activeDescendants,
-        },
-        undefined,
-        getGitSummary,
-      ).filter(({ text }, index) => index === 0 || text.length > 0);
-      if (role === "manager" && status === "fresh") {
-        const git = getHeaderGitSummary?.();
-        if (git && rows[0]) {
-          const header = rows[0].text;
-          const suffix = formatGitHeaderSuffix(git, theme, width - visibleWidth(header) - 2);
-          if (suffix && visibleWidth(header) + 2 + visibleWidth(suffix) <= width)
-            rows[0]!.text = `${header}${" ".repeat(width - visibleWidth(header) - visibleWidth(suffix))}${suffix}`;
-        }
-      }
-      const agentRows: (SupervisionRow & { origin?: "agent" })[] = [];
-      if (showAgents && snapshot) {
+      const renderOwned = (limit: number): SupervisionRow[] => {
+        if (!snapshot) return [];
+        const agentRows: SupervisionRow[] = [];
         const freshness = snapshot.unavailable
           ? "unavailable"
           : snapshot.stale
             ? "stale"
             : String(snapshot.agents.length);
         agentRows.push({ text: safeLine(`└─ Agents · ${freshness}`, width) });
-        const rendered = renderStatusRows(snapshot.agents, {
-          width: Math.max(0, width - 3),
-          now: snapshot.stale ? snapshot.refreshedAt : Date.now(),
-          animate: !snapshot.stale && !snapshot.unavailable,
-          frame: ownedAgents?.getFrame?.() ?? 0,
-          theme,
-        });
+        const rendered = renderStatusRows(
+          buildStatusTree(snapshot.agents)
+            .slice(0, limit)
+            .map((row) => row.agent),
+          {
+            width: Math.max(0, width - 3),
+            now: snapshot.stale ? snapshot.refreshedAt : Date.now(),
+            animate: !snapshot.stale && !snapshot.unavailable,
+            frame: ownedAgents?.getFrame?.() ?? 0,
+            theme,
+          },
+        );
         for (const row of rendered) {
           const agent = snapshot.agents.find(
             ({ label, sessionId }) => label === row.label && sessionId === row.sessionId,
@@ -2169,16 +2314,38 @@ export function createSupervisionWidget(
               : {}),
           });
         }
-      }
-      const visible = boundedWidgetRows<SupervisionRow & { origin?: "agent" }>(
-        rows,
-        agentRows,
-        getMaxRows(),
+        return agentRows;
+      };
+      const visible = renderSupervisionRows(
+        supervision,
         width,
+        {
+          status,
+          ordinaryCap: getMaxRows() - 1,
+          role,
+          theme,
+          owned:
+            showAgents && snapshot
+              ? { count: snapshot.agents.length, render: renderOwned }
+              : undefined,
+          localActivity: getLocalActivity?.() ?? "unknown",
+          activeDescendants,
+        },
+        undefined,
+        getGitSummary,
       );
+      if (role === "manager" && status === "fresh") {
+        const git = getHeaderGitSummary?.();
+        if (git && visible[0]) {
+          const header = visible[0].text;
+          const suffix = formatGitHeaderSuffix(git, theme, width - visibleWidth(header) - 2);
+          if (suffix && visibleWidth(header) + 2 + visibleWidth(suffix) <= width)
+            visible[0]!.text = `${header}  ${suffix}`;
+        }
+      }
       hits = [];
       visible.forEach((row, index) => {
-        if (!row.intent || !row.label) return;
+        if (!row.text || !row.intent || !row.label) return;
         if (row.clickRegion) {
           hits.push({
             row: index,

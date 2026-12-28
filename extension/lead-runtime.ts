@@ -211,6 +211,7 @@ import type { MessageFileInput } from "./core.ts";
 import type { ManagedAgentState } from "./mailbox.ts";
 import type { ResultBinding } from "./storage.ts";
 import {
+  managerWidgetItems,
   populateMenuFrame,
   syncAutomaticSessionName,
   createSupervisionWidget,
@@ -6303,6 +6304,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       );
       return {
         project: group.repoName,
+        managerWorkspaceId: requireHerdrManagerPlacement(manager).workspaceId,
         ...(typeof topology.source.source_checkout_path === "string"
           ? { managerCheckoutPath: topology.source.source_checkout_path }
           : {}),
@@ -7146,6 +7148,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             tabId: lead.tabId,
             workspaceId: lead.workspaceId,
             displayName: lead.displayName,
+            workspaceLabel: lead.workspaceLabel,
             ...(lead.branch ? { branch: lead.branch } : {}),
             runtimeState: lead.runtimeState,
             agentCounts: lead.agentCounts,
@@ -7332,8 +7335,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     )
       return;
     const managerCheckoutPath = value.managerCheckoutPath;
-    const entries = host
-      .managerSupervisionItems(value)
+    const entries = managerWidgetItems(
+      host.managerSupervisionItems(value),
+      value.managerWorkspaceId,
+    )
       .slice(0, statusWidgetMaxRows - 1)
       .filter(
         (item) =>
@@ -8600,8 +8605,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                 !currentSnapshot ||
                 status(ctx) !== "fresh" ||
                 !currentSnapshot.managerCheckoutPath ||
-                !host
-                  .managerSupervisionItems(currentSnapshot)
+                !managerWidgetItems(
+                  host.managerSupervisionItems(currentSnapshot),
+                  currentSnapshot.managerWorkspaceId,
+                )
                   .slice(0, statusWidgetMaxRows - 1)
                   .some(
                     (item) =>
