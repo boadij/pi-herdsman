@@ -2528,7 +2528,13 @@ export function formatSkills(definition: Record<string, unknown>): string {
   if (!discovered) return skills.length ? skills.join(", ") : "none";
   return skills.length ? `native discovery + ${skills.join(", ")}` : "native discovery";
 }
-export function formatAgentDefinitions(definitions: Record<string, unknown>[]): string[] {
+export const AGENT_LAUNCH_PREFERENCES =
+  "Definition model and thinking are launch preferences, not verified child runtime settings. Pi resolves configured model selectors and may clamp thinking at launch.";
+
+export function formatAgentDefinitions(
+  definitions: Record<string, unknown>[],
+  inheritance: Record<string, unknown> = {},
+): string[] {
   return definitions.flatMap((definition) => {
     const name = value(definition.name ?? definition.agent);
     const description = value(definition.description);
@@ -2540,6 +2546,12 @@ export function formatAgentDefinitions(definitions: Record<string, unknown>[]): 
       ...(Array.isArray(definition.agents) && definition.agents.length
         ? [`delegates ${definition.agents.join(", ")}`]
         : []),
+      ...["model", "thinking"].map((field) => {
+        const configured = value(definition[field]);
+        const inherited = value(inheritance[field]);
+        if (configured) return `${field} ${configured} (configured)`;
+        return inherited ? `${field} ${inherited} (inherited)` : `${field} unavailable`;
+      }),
     ];
     return [`  ${name}${description ? ` — ${description}` : ""} | ${routing.join(" | ")}`];
   });
@@ -2977,6 +2989,7 @@ export function formatToolModelResult(action: string, v: Record<string, unknown>
   }
   if (action === "list") {
     const agents = Array.isArray(v.agents) ? (v.agents as Record<string, unknown>[]) : [];
+    const inheritance = isRecord(v.execution_inheritance) ? v.execution_inheritance : undefined;
     const definitions = Array.isArray(v.agent_definitions)
       ? (v.agent_definitions as Record<string, unknown>[])
       : [];
@@ -3056,7 +3069,14 @@ export function formatToolModelResult(action: string, v: Record<string, unknown>
             "",
           ]
         : []),
-      ...(definitions.length ? ["Agent definitions:", ...formatAgentDefinitions(definitions)] : []),
+      ...(inheritance
+        ? [
+            `${AGENT_LAUNCH_PREFERENCES} Omitted fields inherit from this controller (null = unavailable). execution_inheritance: ${JSON.stringify(inheritance)}`,
+          ]
+        : []),
+      ...(definitions.length
+        ? ["Agent definitions:", ...formatAgentDefinitions(definitions, inheritance)]
+        : []),
       ...(Array.isArray(v.agent_models)
         ? [
             "",

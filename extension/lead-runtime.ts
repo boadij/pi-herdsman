@@ -160,6 +160,8 @@ import {
   createAgentStatusRuntime,
   observeLocalHeaderActivity,
   rootStatusBreadcrumb,
+  definitionRosterPrompt,
+  executionInheritance,
   visibleAgentSnapshots,
   type AgentControllerOptions,
   type AgentStatusSnapshotHost,
@@ -1881,6 +1883,7 @@ export function createLeadAgentEventRuntime(host: {
   isCurrentChief(ctx: ExtensionContext): boolean;
   setActiveTools(tools: readonly string[]): void;
   canListAgents?(): boolean;
+  getThinkingLevel?(): string;
   chiefTools: readonly string[];
   managerTools?: readonly string[];
   leadInboxRuntime: Pick<LeadInboxRuntime, "holdStartPreflight" | "agentSettled">;
@@ -2017,8 +2020,13 @@ export function createLeadAgentEventRuntime(host: {
       applyLeadPrompt(
         event,
         prompt,
-        roster?.sessionId === ctx.sessionManager.getSessionId() ? roster?.definitions : undefined,
-        host.canListAgents?.() !== false,
+        roster && roster.sessionId === ctx.sessionManager.getSessionId()
+          ? definitionRosterPrompt(
+              roster.definitions,
+              host.canListAgents?.() !== false,
+              executionInheritance(ctx, host.getThinkingLevel?.()),
+            )
+          : undefined,
       );
       const catalog = activeLead ? host.modelCatalog?.(ctx) : undefined;
       if (catalog) sections.agent_models = catalog;
@@ -2202,24 +2210,13 @@ export function restrictLeadAgentTools(
 export function applyLeadPrompt(
   event: { systemPromptOptions?: Pick<BuildSystemPromptOptions, "sections"> },
   profile: string | undefined,
-  roster: Record<string, unknown>[] | undefined,
-  canList: boolean,
+  roster: string | undefined,
 ) {
   const sections = ((event.systemPromptOptions ??= {}).sections ??= {});
   if (profile) sections.pi_herdsman_lead_execution = profile;
   else delete sections.pi_herdsman_lead_execution;
-  if (roster) sections.agent_definitions = leadDefinitionRoster(roster, canList);
+  if (roster) sections.agent_definitions = roster;
   else delete sections.agent_definitions;
-}
-
-function leadDefinitionRoster(definitions: Record<string, unknown>[], canList: boolean) {
-  return (
-    JSON.stringify(definitions) +
-    "\n\nThis is the session-start definition snapshot." +
-    (canList
-      ? " Use list_agents for live Agent state or to refresh Agent definitions after configuration changes."
-      : "")
-  );
 }
 
 export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOptions) {
@@ -5151,6 +5148,7 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
   const agentEvents = createLeadAgentEventRuntime({
     ...options.agentEventOptions,
     canListAgents: () => pi.getActiveTools().includes("list_agents"),
+    getThinkingLevel: () => pi.getThinkingLevel(),
     prepareLeadSupervisorStateMessage: async (ctx) => {
       const generation = supervisorSelectionGeneration;
       const observation = await options.agentEventOptions.prepareLeadSupervisorStateMessage(ctx);

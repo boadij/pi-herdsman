@@ -5159,8 +5159,15 @@ test("replaced Lead strategy keeps its protected charter and coordination tools"
   }
 });
 
-test("ordinary Lead custom startup receives the exact-session definition roster", async () => {
+test("ordinary Lead custom startup receives the exact-session definition roster", async (t) => {
   setLeadEnvironment();
+  const definitionPath = join(PI_AGENT_ROOT, "agents", "roster-specialist.md");
+  realFs.mkdirSync(dirname(definitionPath), { recursive: true });
+  writeFileSync(
+    definitionPath,
+    "---\nname: roster-specialist\nmodel: preferred\nthinking: false\n---\nReview",
+  );
+  t.after(() => realFs.rmSync(definitionPath, { force: true }));
   process.env.HERDR_PANE_ID = "lead-pane";
   const pi = fakePi({
     exec: (_command, args) =>
@@ -5282,6 +5289,27 @@ test("ordinary Lead custom startup receives the exact-session definition roster"
     roster,
     listResult.details.agent_definitions,
     JSON.stringify(listResult.details),
+  );
+  const specialist = roster.find(({ name }: { name: string }) => name === "roster-specialist");
+  assert.equal(specialist.model, "preferred");
+  assert.equal(specialist.thinking, "off");
+  realFs.rmSync(definitionPath);
+  const initialRoster = promptEvent.systemPromptOptions.sections.agent_definitions;
+  assert.match(
+    initialRoster,
+    /launch preferences, not verified child runtime settings\. Pi resolves configured model selectors and may clamp thinking at launch/,
+  );
+  assert.match(initialRoster, /"model":null,"thinking":"medium"\}$/);
+  context.model = { provider: "lead", id: "changed" };
+  pi.pi.getThinkingLevel = () => "high";
+  const changedEvent = createPromptEvent();
+  await invokeBeforeAgentStart(pi, changedEvent, context);
+  assert.equal(
+    changedEvent.systemPromptOptions.sections.agent_definitions,
+    initialRoster.replace(
+      '{"model":null,"thinking":"medium"}',
+      '{"model":"lead/changed","thinking":"high"}',
+    ),
   );
   sessionId = randomUUID();
   const staleEvent = createPromptEvent();
@@ -6327,6 +6355,31 @@ test("delegating agents receive their allowed roster and initialize their model 
     roster,
     listResult.details.agent_definitions,
     JSON.stringify(listResult.details),
+  );
+  assert.match(
+    event.systemPromptOptions.sections.agent_definitions,
+    /"model":null,"thinking":"medium"\}$/,
+  );
+  context.model = { provider: "delegator", id: "local" };
+  pi.pi.getThinkingLevel = () => "low";
+  const nextEvent = {
+    ...event,
+    systemPromptOptions: { sections: {} as Record<string, string>, contextFiles: [] },
+  };
+  await invokeBeforeAgentStart(pi, nextEvent, context);
+  const nextRoster = nextEvent.systemPromptOptions.sections.agent_definitions;
+  assert.deepEqual(JSON.parse(nextRoster.split("\n\n")[0]), roster);
+  assert.match(nextRoster, /"model":"delegator\/local","thinking":"low"\}$/);
+  const nested = await pi.tools
+    .find((tool) => tool.name === "list_agents")!
+    .execute("list", {}, undefined, undefined, context);
+  assert.deepEqual(nested.details.execution_inheritance, {
+    model: "delegator/local",
+    thinking: "low",
+  });
+  assert.match(
+    nested.content[0].text,
+    /generalist .*model delegator\/local \(inherited\) .*thinking low \(inherited\)/,
   );
   await assertLiveDelegateSchema(pi, context, "delegating-agent");
   const agentListTool = pi.tools.find((tool) => tool.name === "list_agents")!;
