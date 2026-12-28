@@ -7300,12 +7300,28 @@ test("task model overrides enforce live policy through physical launch", async (
     updateConfig("allowAgentModelOverrides", false);
     updateConfig("allowedAgentModels", []);
     await pi.events.get("session_start")![0](undefined, context);
-    assert.equal(Object.hasOwn((await list()).details, "agent_models"), false);
+    const initial = await list();
+    assert.equal(Object.hasOwn(initial.details, "agent_models"), false);
+    assert.deepEqual(initial.details.agents, []);
+    assert.deepEqual(initial.details.execution_inheritance, { model: null, thinking: "medium" });
+    assert.match(
+      initial.content[0].text,
+      /model-override .*model pinned \(configured\) .*thinking high \(configured\)/,
+    );
+    assert.match(initial.content[0].text, /model unavailable .*thinking medium \(inherited\)/);
     assert.match((await delegate({ model: selectedToken })).details.error.message, /disabled/);
 
     updateConfig("allowAgentModelOverrides", true);
+    context.model = selected;
+    const enabled = await list();
+    assert.deepEqual(enabled.details.execution_inheritance, {
+      model: selectedToken,
+      thinking: "medium",
+    });
+    assert.deepEqual(enabled.details.agent_definitions, initial.details.agent_definitions);
+    context.model = undefined;
     assert.deepEqual(
-      (await list()).details.agent_models.map(({ model }: { model: string }) => model),
+      enabled.details.agent_models.map(({ model }: { model: string }) => model),
       ["second/pinned"],
     );
     assert.match(
@@ -7896,6 +7912,8 @@ test("visible capabilities omit unlaunchable parents and non-capability metadata
         }),
         definition("disabled-child", { enabled: false }),
         definition("routable", {
+          model: "provider/model",
+          thinking: false,
           agents: ["child"],
           extensions: ["private.ts"],
         }),
@@ -7911,6 +7929,8 @@ test("visible capabilities omit unlaunchable parents and non-capability metadata
     [
       {
         name: "routable",
+        model: "provider/model",
+        thinking: "off",
         tools: "default",
         skills: "none",
         agents: ["child"],

@@ -5997,13 +5997,16 @@ test("Agent rosters show only verified live reports of model and thinking", () =
 
 test("List output preserves definitions and agent action state", (_t) => {
   {
+    const rendered = formatToolModelResult("list", {
+      ok: true,
+      agents: [],
+      execution_inheritance: { model: null, thinking: "medium" },
+      agent_definitions: [{ name: "reviewer", description: "Final independent review" }],
+    });
+    assert.match(rendered, /Agent definitions:\n  reviewer — Final independent review/);
     assert.match(
-      formatToolModelResult("list", {
-        ok: true,
-        agents: [],
-        agent_definitions: [{ name: "reviewer", description: "Final independent review" }],
-      }),
-      /Agent definitions:\n  reviewer — Final independent review/,
+      rendered,
+      /launch preferences, not verified child runtime settings\. Pi resolves configured model selectors and may clamp thinking at launch/,
     );
   }
 
@@ -6029,27 +6032,30 @@ test("List output preserves definitions and agent action state", (_t) => {
 test("Definition formatting preserves model, status, and source contracts", (_t) => {
   {
     assert.deepEqual(
-      formatAgentDefinitions([
-        {
-          name: "reviewer",
-          description: "Final independent review",
-          model: "provider/model",
-          thinking: "high",
-          tools: ["read", "grep"],
-          skills: ["review"],
-          agents: ["scout"],
-        },
-        { name: "agent" },
-        {
-          name: "normalized",
-          tools: "default except write*",
-          skills: "native discovery + ./skills/review/SKILL.md",
-        },
-      ]),
+      formatAgentDefinitions(
+        [
+          {
+            name: "reviewer",
+            description: "Final independent review",
+            model: "provider/model",
+            thinking: "high",
+            tools: ["read", "grep"],
+            skills: ["review"],
+            agents: ["scout"],
+          },
+          { name: "agent", thinking: "off" },
+          {
+            name: "normalized",
+            tools: "default except write*",
+            skills: "native discovery + ./skills/review/SKILL.md",
+          },
+        ],
+        { model: "controller/current", thinking: "medium" },
+      ),
       [
-        "  reviewer — Final independent review | tools read, grep | skills review | delegates scout",
-        "  agent | tools default | skills none",
-        "  normalized | tools default except write* | skills native discovery + ./skills/review/SKILL.md",
+        "  reviewer — Final independent review | tools read, grep | skills review | delegates scout | model provider/model (configured) | thinking high (configured)",
+        "  agent | tools default | skills none | model controller/current (inherited) | thinking off (configured)",
+        "  normalized | tools default except write* | skills native discovery + ./skills/review/SKILL.md | model controller/current (inherited) | thinking medium (inherited)",
       ],
     );
   }
@@ -6061,8 +6067,8 @@ test("Definition formatting preserves model, status, and source contracts", (_t)
         { name: "agent", enabled: true },
       ]),
       [
-        "  reviewer — Read-only review | status disabled | tools default | skills none",
-        "  agent | tools default | skills none",
+        "  reviewer — Read-only review | status disabled | tools default | skills none | model unavailable | thinking unavailable",
+        "  agent | tools default | skills none | model unavailable | thinking unavailable",
       ],
     );
   }
@@ -6079,9 +6085,9 @@ test("Definition formatting preserves model, status, and source contracts", (_t)
         { name: "standalone", overrideSource: "/global/standalone.md" },
       ]),
       [
-        "  bundled | tools default | skills none",
-        "  overlay | tools default | skills none",
-        "  standalone | tools default | skills none",
+        "  bundled | tools default | skills none | model unavailable | thinking unavailable",
+        "  overlay | tools default | skills none | model unavailable | thinking unavailable",
+        "  standalone | tools default | skills none | model unavailable | thinking unavailable",
       ],
     );
   }
