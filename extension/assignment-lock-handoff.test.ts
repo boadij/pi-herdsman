@@ -755,10 +755,19 @@ test("Core shows the ordinary Lead role separately from its execution mode", asy
     path: join(support.testTmpRoot, "widget-lead.jsonl"),
   };
   let renderHeader: (() => string) | undefined;
+  let clickMode: (() => unknown) | undefined;
   ctx.ui.setWidget = (key, factory) => {
     if (key !== "pi-herdsman" || typeof factory !== "function") return;
     const widget = factory({ requestRender() {} } as never, ctx.ui.theme);
     renderHeader = () => stripVTControlCharacters(widget.render(160)[0] ?? "");
+    clickMode = () =>
+      (widget as import("./presentation.ts").StatusWidget).handleMouse({
+        type: "click",
+        button: "left",
+        width: 160,
+        x: 10,
+        y: 0,
+      });
   };
   const lead = support.fakePi({
     allTools: [{ name: "delegate_agent" }, { name: "read" }],
@@ -774,6 +783,8 @@ test("Core shows the ordinary Lead role separately from its execution mode", asy
   await t.waitFor(() => assert.match(renderHeader?.() ?? "", /^\S+ lead · flexible(?:\s|$)/u));
   await lead.commandOptions.get("lead-orchestrate").handler("", ctx);
   await t.waitFor(() => assert.match(renderHeader?.() ?? "", /^\S+ lead · orchestrate(?:\s|$)/u));
+  assert.ok(clickMode);
+  assert.equal(clickMode(), undefined, "Core has no legacy pane focus capability");
 });
 
 test("Core uses the ordinary widget and settings menu without granting legacy actions", async (t) => {

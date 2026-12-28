@@ -688,34 +688,35 @@ export function createAgentStatusRuntime() {
       statusContext = ctx;
       ctx.ui.setWidget("pi-herdsman", (tui: any, theme: any) => {
         let widget: ReturnType<typeof createStatusWidget>;
+        const focus = options?.focusTarget;
+        const onFocus = (intent: FocusIntent) => {
+          if (
+            generation !== statusGeneration ||
+            ctx !== statusContext ||
+            statusWidgetGeneration !== generation ||
+            statusWidget !== widget
+          )
+            return;
+          if (!focus || focusInFlight) return;
+          const isCurrent = () =>
+            generation === statusGeneration &&
+            ctx === statusContext &&
+            statusWidgetGeneration === generation &&
+            statusWidget === widget;
+          focusInFlight = true;
+          void focus(ctx, intent, isCurrent)
+            .catch((error) => {
+              if (generation === statusGeneration && ctx === statusContext)
+                ctx.ui.notify(String(error).replace(/^Error: /u, ""), "warning");
+            })
+            .finally(() => {
+              if (generation === statusGeneration) focusInFlight = false;
+            });
+        };
         widget = createStatusWidget(
           () => tui.requestRender(),
           theme,
-          (intent) => {
-            if (
-              generation !== statusGeneration ||
-              ctx !== statusContext ||
-              statusWidgetGeneration !== generation ||
-              statusWidget !== widget
-            )
-              return;
-            const focus = options?.focusTarget;
-            if (!focus || focusInFlight) return;
-            const isCurrent = () =>
-              generation === statusGeneration &&
-              ctx === statusContext &&
-              statusWidgetGeneration === generation &&
-              statusWidget === widget;
-            focusInFlight = true;
-            void focus(ctx, intent, isCurrent)
-              .catch((error) => {
-                if (generation === statusGeneration && ctx === statusContext)
-                  ctx.ui.notify(String(error).replace(/^Error: /u, ""), "warning");
-              })
-              .finally(() => {
-                if (generation === statusGeneration) focusInFlight = false;
-              });
-          },
+          focus ? onFocus : undefined,
           () => statusWidgetMaxRows,
           () => options?.getGitSummary?.(),
           () => options?.getLocalActivity?.(ctx) ?? "unknown",

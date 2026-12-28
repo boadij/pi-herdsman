@@ -928,6 +928,34 @@ test("Supervision ambient projections share status and empty-state semantics", (
   }
 });
 
+test("Manager notifications count work once, retain ordinary Leads and bound role-specific overflow", () => {
+  const snapshot = {
+    leads: [
+      lead({ lead: "assigned", displayName: "Managed" }),
+      lead({ lead: "ordinary", displayName: "Research" }),
+    ],
+    work: [
+      { session: "assigned", branch: "feat/live", status: "active" as const },
+      { session: "paused", branch: "feat/later", status: "paused" as const },
+      { session: "unknown", branch: "feat/lost", status: "unknown" as const, issue: "missing" },
+    ],
+  };
+  const summary = formatSupervisionNotification(snapshot, "stale");
+  assert.match(summary, /3 work items · 1 direct lead · stale/);
+  assert.match(summary, /work · active: feat\/live/);
+  assert.match(summary, /work · paused: feat\/later/);
+  assert.match(summary, /work · unknown: feat\/lost · missing/);
+  assert.match(summary, /direct lead · .*Research/);
+  assert.doesNotMatch(summary, /Managed/);
+  assert.equal(formatSupervisionNotification(snapshot, "unavailable"), "Pi Herdsman · unavailable");
+  const many = Array.from({ length: 9 }, (_, i) => lead({ lead: String(i) }));
+  assert.match(
+    formatSupervisionNotification({ ...snapshot, leads: many }),
+    /… 4 more · \/manager$/,
+  );
+  assert.match(formatSupervisionNotification({ managers: [], leads: many }), /… 1 more · \/chief$/);
+});
+
 test("Chief notification counts incompatible Manager children", () => {
   const notification = formatSupervisionNotification(
     [
@@ -4352,6 +4380,59 @@ test("truncated Agent rows retain freshness, uniqueness and state guards", (t) =
     checkInert();
   }
   assert.deepEqual(selected, []);
+});
+
+test("only visible fresh ordinary mode and Manager role labels navigate upward", (t) => {
+  const selected: unknown[] = [];
+  const focus = (intent: unknown) => selected.push(intent);
+  const widget = new StatusWidget(undefined, undefined, focus);
+  t.after(() => widget.dispose());
+  const click = (width: number, x: number) => ({ type: "click", button: "left", width, x, y: 0 });
+  for (const mode of ["flexible", "orchestrate"] as const) {
+    for (const status of ["fresh", "stale", "unavailable"] as const) {
+      widget.setSnapshot({
+        agents: [],
+        breadcrumb: [{ text: "lead" }],
+        execution: { kind: "ordinary", mode },
+        stale: status === "stale",
+        unavailable: status === "unavailable",
+      });
+      const start = visibleWidth("? lead · ");
+      widget.render(80);
+      widget.handleMouse(click(80, start - 1));
+      widget.handleMouse(click(80, start));
+      widget.render(start + 2);
+      widget.handleMouse(click(start + 2, start));
+      assert.deepEqual(
+        selected.splice(0),
+        status === "fresh" ? [{ kind: "effective-supervisor" }] : [],
+      );
+    }
+  }
+  for (const role of ["manager", "chief"] as const) {
+    let status: "fresh" | "stale" | "unavailable" = "fresh";
+    const staff = createSupervisionWidget(
+      () => ({ leads: [], project: "repo" }),
+      () => status,
+      role,
+      undefined,
+      focus,
+    );
+    staff.render(80);
+    staff.handleMouse(click(80, 2));
+    staff.handleMouse(click(80, 12));
+    status = "stale";
+    staff.handleMouse(click(80, 2));
+    staff.render(80);
+    staff.handleMouse(click(80, 2));
+    status = "unavailable";
+    staff.render(80);
+    staff.handleMouse(click(80, 2));
+    status = "fresh";
+    staff.render(6);
+    staff.handleMouse(click(6, 2));
+    assert.deepEqual(selected.splice(0), role === "manager" ? [{ kind: "supervising-chief" }] : []);
+  }
 });
 
 test("managed marker has an independent visible-only hit region", (t) => {
