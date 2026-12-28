@@ -2,7 +2,16 @@ import type { reconcileCoordinatorStartup, StartupReconciliation } from "../coor
 import { createHierarchyShutdown } from "./shutdown.ts";
 import type { CoordinatorStartAttempt, CoordinatorStartupInventory } from "../supervision.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  renameSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -2706,6 +2715,67 @@ test("Definitions lists and displays misplaced-definition warnings without editi
     menus.some(({ title }) => title === "Agent: first"),
     false,
   );
+});
+
+test("Coordinator inventory explains ignored filenames only in applicable scopes", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "herdsman-flat-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  execFileSync("git", ["init", "-q", root]);
+  const global = join(root, "coordinators");
+  mkdirSync(join(global, "leads"), { recursive: true });
+  writeFileSync(join(global, "chief.md"), "---\nname: chief\n---\nChief");
+  writeFileSync(join(global, "_shared.md"), "---\nthinking: high\n---\n");
+  writeFileSync(join(global, "custom.example.md"), "invalid");
+  writeFileSync(join(global, "custom.md"), "---\nname: custom\n---\nProfile");
+  for (const dir of [".pi", ".git/pi-herdsman"]) {
+    const path = join(root, dir, "coordinators");
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "broken.md"), "---\nname: [broken\n---\n");
+  }
+
+  const inspect = async (trusted: boolean) => {
+    const notices: string[] = [];
+    let list: MenuRow[] = [];
+    const choices = ["roles", "__definition_warnings__", undefined, undefined];
+    const runtime = createLeadCommandRuntime({
+      definitionEditing: () => "tui",
+      selectMenu: async (_ctx: unknown, title: string, rows: MenuRow[]) => {
+        if (title === "Coordinators") {
+          list = rows;
+          if (!rows.some(({ value }) => value === "__definition_warnings__")) choices.length = 0;
+        }
+        return choices.shift();
+      },
+    } as any);
+    await runtime.openDefinitionsMenu({
+      cwd: root,
+      isProjectTrusted: () => trusted,
+      ui: { notify: (message: string) => notices.push(message) },
+    } as any);
+    return { notices, list };
+  };
+  const untrusted = await inspect(false);
+  assert.equal(untrusted.notices.length, 1);
+  assert.match(
+    untrusted.notices[0]!,
+    /global: coordinators\/custom.md is ignored.*coordinators\/leads\/.*coordinators\/managers\//u,
+  );
+  assert.ok(!untrusted.list.some(({ value }) => value === "lead:custom"));
+  const trusted = await inspect(true);
+  assert.equal(trusted.notices.length, 3);
+  assert.match(trusted.notices[1]!, /project: coordinators\/broken.md is ignored/u);
+  assert.match(trusted.notices[2]!, /private: coordinators\/broken.md is ignored/u);
+
+  renameSync(join(global, "custom.md"), join(global, "leads", "custom.md"));
+  const moved = await inspect(false);
+  assert.deepEqual(moved.notices, []);
+  assert.ok(moved.list.some(({ value }) => value === "lead:custom"));
 });
 
 function shutdownFixture(role = "lead") {

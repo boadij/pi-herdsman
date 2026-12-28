@@ -823,6 +823,35 @@ function definitionRoots(projectRoot?: string) {
   ] as const;
 }
 
+// Explicit inventory only: ignored names are never definition sources.
+export function inspectCoordinatorDirectories(projectRoot?: string) {
+  const issues: { scope: string; filename?: string }[] = [];
+  for (const [scope, root] of definitionRoots(projectRoot)) {
+    if (!root || scope === "bundled") continue;
+    let entries;
+    try {
+      entries = readdirSync(definitionDirectory(root, "chief"), { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") issues.push({ scope });
+      continue;
+    }
+    const names = entries
+      .filter((entry) => entry.isFile() || entry.isSymbolicLink())
+      .map((entry) => entry.name)
+      .sort();
+    for (const filename of names) {
+      if (
+        filename.endsWith(".md") &&
+        filename.toLowerCase() !== "chief.md" &&
+        !reservedSharedPath(filename) &&
+        !filename.endsWith(".example.md")
+      )
+        issues.push({ scope, filename });
+    }
+  }
+  return issues;
+}
+
 type DiscoveryOptions = DiscoverAgentDefinitionsOptions & { guarded?: boolean };
 type CaptureTrace = (name: string) => DefinitionTraceCapture | undefined;
 

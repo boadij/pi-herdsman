@@ -4329,7 +4329,10 @@ test("Agent and Coordinator namespaces isolate misplaced user definitions", () =
   withPiAgentDir(root, () => {
     writeFileSync(join(roles, "bad.md"), "---\nname: custom\nunsupported: true\n---\n");
     assert.ok(discoverAgentDefinitions().length);
-    assert.ok(discoverRoleDefinitions().length, "flat Coordinator files are ignored");
+    assert.ok(
+      discoverRoleDefinitions({ onWarning: assert.fail }).length,
+      "flat Coordinator files are ignored",
+    );
     unlinkSync(join(roles, "bad.md"));
     writeFileSync(join(agents, "bad.md"), "---\nname: manager\n---\n");
     mkdirSync(join(agents, "nested"));
