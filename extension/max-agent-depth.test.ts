@@ -1,4 +1,4 @@
-import { legacyAgentExecution } from "./herdr.ts";
+import { herdrTuiAgentExecution } from "./herdr.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -533,7 +533,7 @@ test("managed cleanup takes the leaf path only with a complete, childless owners
     const controller = createAgentController(
       pi.pi as never,
       {
-        execution: { kind: "tui", terminal: legacyAgentExecution(pi.pi as never) },
+        execution: { kind: "tui", terminal: herdrTuiAgentExecution(pi.pi as never) },
         scope: {
           kind: "managed-agent",
           allowedAgentDefinitions: new Set(["worker"]),

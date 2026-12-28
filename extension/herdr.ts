@@ -1286,7 +1286,7 @@ export function herdrAliasMatchesIfReported(agent: any, expectedAlias: string): 
   return aliases.every((alias) => alias === expectedAlias);
 }
 
-type LegacyAgentIdentity = {
+type HerdrTuiAgentIdentity = {
   paneId: string;
   workspaceId: string;
   cwd: string;
@@ -1295,18 +1295,18 @@ type LegacyAgentIdentity = {
   piSessionFile?: string;
 };
 
-export type LegacyAgentExecution = TerminalExecution<
+export type HerdrTuiAgentExecution = TerminalExecution<
   PreparedAgentInvocation & StartHerdrOptions,
   StartedHerdrAgent
 > & {
   verifyLive(
     ctx: ExtensionContext,
-    identity: LegacyAgentIdentity,
+    identity: HerdrTuiAgentIdentity,
     signal?: AbortSignal,
   ): Promise<void>;
   verifySession(
     ctx: ExtensionContext,
-    identity: LegacyAgentIdentity,
+    identity: HerdrTuiAgentIdentity,
     options: { signal?: AbortSignal; waitForSession?: boolean },
   ): Promise<unknown>;
   verifyLaunch(
@@ -1316,7 +1316,7 @@ export type LegacyAgentExecution = TerminalExecution<
   ): { terminalId: string; launchShellPid: number };
 };
 
-export function legacyAgentExecution(pi: ExtensionAPI): LegacyAgentExecution {
+export function herdrTuiAgentExecution(pi: ExtensionAPI): HerdrTuiAgentExecution {
   return {
     launch: (ctx, invocation) => startHerdrAgent(pi, ctx, invocation),
     verifyLaunch(started, expectedHerdrAgent, { label, paneId, operation }) {

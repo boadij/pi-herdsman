@@ -126,7 +126,7 @@ import { agentModelCatalog } from "./agent-model-overrides.ts";
 import { sameCwd } from "./directory-identity.ts";
 import {
   captureStartupDiagnostic,
-  legacyAgentExecution,
+  herdrTuiAgentExecution,
   herdrSessionSnapshot,
   paneProcess,
   matchesCoordinatorObservation,
@@ -3574,7 +3574,7 @@ function registerExtensionImpl(pi: ExtensionAPI, lockHooks?: TestProjectAssignme
                   assertLaunchSupported: assertCoreLaunchSupported,
                 },
               }
-            : { kind: "tui", terminal: legacyAgentExecution(pi) },
+            : { kind: "tui", terminal: herdrTuiAgentExecution(pi) },
           ...(coreLead && { workspaceId: () => coreOwner?.workspaceId ?? "" }),
         },
         identityHost: {

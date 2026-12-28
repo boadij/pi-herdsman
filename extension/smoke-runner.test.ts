@@ -232,7 +232,7 @@ test("preflight uses worktree Pi instead of a conflicting PATH executable", asyn
   }
 });
 
-test("core observation retains meaningful evidence after empty or placeholder samples", () => {
+test("herdr-tui observation retains meaningful evidence after empty or placeholder samples", () => {
   const ctx: {
     coreLastNonemptyObservation?: { processRecords: { pid: number | null }[] };
   } = {};
@@ -419,13 +419,13 @@ test("Core Chief descriptor failure reports only allowlisted reasons and frames"
   }
 });
 
-test("core failure retains bounded process observation without raw errors", () => {
+test("herdr-tui failure retains bounded process observation without raw errors", () => {
   const evidence = sanitizedFailureEvidence(
     { scenario: "herdr-tui" },
     {
       error: {
         smoke: {
-          stage: "core-delegation",
+          stage: "herdr-tui-delegation",
           lastProgress: { verifiedProcesses: [`w2:p1\0${42}`] },
           lastEvidence: {
             processRecords: [
@@ -607,7 +607,7 @@ test("crash-recovery failure evidence bounds continuation category and recovery 
   });
 });
 
-test("core correlation summary retains bounded membership and match counts without session IDs", () => {
+test("herdr-tui correlation summary retains bounded membership and match counts without session IDs", () => {
   const observed = new Set([42, 43, ...Array.from({ length: 45 }, (_, i) => i + 100)]);
   const summary = coreCorrelationSummary(
     {
@@ -630,7 +630,7 @@ test("core correlation summary retains bounded membership and match counts witho
   assert.equal(coreCorrelationSummary(undefined, observed, false).evaluated, false);
 });
 
-test("failure projections retain prior core and current candidate process observations", () => {
+test("failure projections retain prior herdr-tui and current candidate process observations", () => {
   const record = {
     paneId: "w1:p2",
     pid: 42,
@@ -640,7 +640,7 @@ test("failure projections retain prior core and current candidate process observ
     processMatchSource: null,
     error: null,
   };
-  const core = sanitizedFailureEvidence(
+  const herdrTui = sanitizedFailureEvidence(
     {
       scenario: "herdr-tui",
       coreLastNonemptyObservation: { elapsedMs: 123, processRecords: [record] },
@@ -651,7 +651,7 @@ test("failure projections retain prior core and current candidate process observ
     {
       error: {
         smoke: {
-          stage: "core-delegation",
+          stage: "herdr-tui-delegation",
           lastEvidence: { processRecords: [] },
         },
       },
@@ -659,18 +659,18 @@ test("failure projections retain prior core and current candidate process observ
     "STALLED",
     "PASS",
   );
-  assert.ok(core.coreObservation);
-  assert.deepEqual(core.coreObservation.processRecords, []);
-  assert.deepEqual(core.coreObservation.lastNonemptyObservation, {
+  assert.ok(herdrTui.coreObservation);
+  assert.deepEqual(herdrTui.coreObservation.processRecords, []);
+  assert.deepEqual(herdrTui.coreObservation.lastNonemptyObservation, {
     elapsedMs: 123,
     processRecords: [record],
   });
-  assert.deepEqual(core.coreObservation.candidateStartRecords, [record]);
-  assert.deepEqual(core.coreObservation.gateRootObservation, {
+  assert.deepEqual(herdrTui.coreObservation.candidateStartRecords, [record]);
+  assert.deepEqual(herdrTui.coreObservation.gateRootObservation, {
     matchCount: 1,
     processRecords: [record],
   });
-  assert.deepEqual(core.coreObservation.correlation, {
+  assert.deepEqual(herdrTui.coreObservation.correlation, {
     evaluated: false,
     ready: false,
   });
@@ -706,7 +706,7 @@ test("failure projections retain prior core and current candidate process observ
           processRecords: [{ ...record, parentPid: -1, argv: ["PRIVATE"] }],
         },
       },
-      { error: { smoke: { stage: "core-delegation" } } },
+      { error: { smoke: { stage: "herdr-tui-delegation" } } },
       "STALLED",
       "PASS",
     );
@@ -1554,7 +1554,7 @@ test("Chief Manager diagnostics do not attribute a successful other-label call t
   }
 });
 
-test("core failure diagnostics correlate accepted delegation without exposing identities", async () => {
+test("herdr-tui failure diagnostics correlate accepted delegation without exposing identities", async () => {
   const root = await mkdtemp(join(tmpdir(), "smoke-core-diagnostics-"));
   const piSessions = join(root, "sessions");
   const piAgent = join(root, "agent");
@@ -1625,7 +1625,7 @@ test("core failure diagnostics correlate accepted delegation without exposing id
       const projection = await collectDiagnostics(
         {
           scenario: "herdr-tui",
-          stage: "core-delegation",
+          stage: "herdr-tui-delegation",
           paths: { piSessions, piAgent },
           sessionName: "isolated",
           rootPaneId: "root",
@@ -1702,7 +1702,7 @@ test("core failure diagnostics correlate accepted delegation without exposing id
   }
 });
 
-test("core terminal observation fails on the first exact failed required receipt", async () => {
+test("herdr-tui terminal observation fails on the first exact failed required receipt", async () => {
   const root = await mkdtemp(join(tmpdir(), "smoke-core-terminal-"));
   const piSessions = join(root, "sessions");
   const ctx = {
@@ -1796,7 +1796,7 @@ test("core terminal observation fails on the first exact failed required receipt
     await assert.rejects(
       waitForEvidence(
         ctx,
-        "core-delegation",
+        "herdr-tui-delegation",
         async () => {
           observations++;
           await assertCoreRequiredAgentDidNotFail(ctx, [...entries, receipt]);
@@ -1891,7 +1891,7 @@ test("core terminal observation fails on the first exact failed required receipt
   }
 });
 
-test("core failure diagnostics distinguish nested result publication from delivery", async () => {
+test("herdr-tui failure diagnostics distinguish nested result publication from delivery", async () => {
   const root = await mkdtemp(join(tmpdir(), "smoke-core-nested-diagnostics-"));
   const piSessions = join(root, "sessions");
   const mailboxRoot = join(root, "agent", "pi-herdsman", "runtime", "mailboxes-v5");
@@ -2042,7 +2042,7 @@ test("core failure diagnostics distinguish nested result publication from delive
       const projection = await collectDiagnostics(
         {
           scenario: "herdr-tui",
-          stage: "core-delegation",
+          stage: "herdr-tui-delegation",
           paths: { piSessions, piAgent: join(root, "agent") },
           sessionName: "isolated",
           rootPaneId: "root",
@@ -2099,7 +2099,7 @@ test("core failure diagnostics distinguish nested result publication from delive
     const projection = await collectDiagnostics(
       {
         scenario: "herdr-tui",
-        stage: "core-delegation",
+        stage: "herdr-tui-delegation",
         paths: { piSessions, piAgent: join(root, "agent") },
         sessionName: "isolated",
         rootPaneId: "root",
@@ -2117,7 +2117,7 @@ test("core failure diagnostics distinguish nested result publication from delive
       },
     );
     const evidence = sanitizedFailureEvidence(
-      { scenario: "herdr-tui", simulated: true, stage: "core-delegation" },
+      { scenario: "herdr-tui", simulated: true, stage: "herdr-tui-delegation" },
       { error: new Error("PRIVATE_ERROR") },
       "STALLED",
       "PASS",
@@ -2365,7 +2365,7 @@ test("core failure diagnostics distinguish nested result publication from delive
     );
     const handoffContext = {
       scenario: "herdr-tui",
-      stage: "core-delegation",
+      stage: "herdr-tui-delegation",
       paths: { piSessions, piAgent },
       sessionName: "isolated",
       rootPaneId: "root",
@@ -2429,7 +2429,7 @@ test("core failure diagnostics distinguish nested result publication from delive
       version: "0.25.1",
     });
     const handoffEvidence = sanitizedFailureEvidence(
-      { scenario: "herdr-tui", simulated: true, stage: "core-delegation" },
+      { scenario: "herdr-tui", simulated: true, stage: "herdr-tui-delegation" },
       { error: new Error("PRIVATE_FAILURE") },
       "STALLED",
       "PASS",
@@ -2515,7 +2515,7 @@ test("failure result projection allowlists only bounded nonsensitive fields", ()
     {
       scenario: "herdr-tui",
       simulated: true,
-      stage: "core-delegation",
+      stage: "herdr-tui-delegation",
       lastVerified: "agent_process_observed",
       coreProcessEvidence: [{ pid: 10 }, { pid: 11 }],
       firstRequestObserved: true,
@@ -2535,7 +2535,7 @@ test("failure result projection allowlists only bounded nonsensitive fields", ()
     scenario: "herdr-tui",
     mode: "simulated",
     outcome: "EVIDENCE_FAIL",
-    stage: "core-delegation",
+    stage: "herdr-tui-delegation",
     errorCode: "pane_not_found",
     lastVerified: "agent_process_observed",
     processesVerified: 2,
@@ -2726,7 +2726,7 @@ test("terminal failure stall artifact retains only allowlisted report progress",
   assert.doesNotMatch(JSON.stringify(pendingWithoutAttempt), /PRIVATE|session id|report body/u);
   const unrelated = sanitizedFailureEvidence(
     { scenario: "herdr-tui", simulated: true },
-    { error: { smoke: { stage: "core-delegation", lastProgress: progress } } },
+    { error: { smoke: { stage: "herdr-tui-delegation", lastProgress: progress } } },
     "SCENARIO_FAIL",
     "PASS",
   );
@@ -2823,7 +2823,7 @@ test("failure artifact retains allowlisted parent routing identity across cleanu
   await rm(directory, { recursive: true, force: true });
 });
 
-test("exact core and continuation tool evidence is enforced only in simulated mode", () => {
+test("exact herdr-tui and continuation tool evidence is enforced only in simulated mode", () => {
   const scoutRef = "result:smoke-core-scout#1";
   const exactCoreEvidence = [
     {
@@ -4758,7 +4758,7 @@ test("federation Lead handles inbound request after its capture prompt and impor
   );
 });
 
-test("core and continuation faux decisions wait for correlated delivered Agent results", () => {
+test("herdr-tui and continuation faux decisions wait for correlated delivered Agent results", () => {
   const call = (name: string, arguments_: object, id = "call") => ({
     role: "assistant",
     content: [{ type: "toolCall", id, name, arguments: arguments_ }],
@@ -4927,7 +4927,7 @@ test("core and continuation faux decisions wait for correlated delivered Agent r
       decide("herdr-tui", {
         messages: [scoutTask, call("read", { path: "other.json" }, "wrong"), wrongReadResult],
       }),
-    /Package read result missing|Unexpected core transcript/,
+    /Package read result missing|Unexpected herdr-tui transcript/,
   );
 
   const continuationPrompt =
@@ -6498,7 +6498,7 @@ test("smoke auth resolves credentials from the configured model", async () => {
   ]);
 });
 
-test("simulated core and continuation overlays preserve bundled Agent extension policy", async () => {
+test("simulated herdr-tui and continuation overlays preserve bundled Agent extension policy", async () => {
   const piAgent = await mkdtemp(join(tmpdir(), "pi-herdsman-smoke-agent-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const provider = join(piAgent, "extensions", "smoke-faux.mjs");
@@ -7024,7 +7024,7 @@ test("terminal-failure evidence remains actionable and Manager uses only delegat
   });
 });
 
-test("core failure retains only unique root-session provenance", () => {
+test("herdr-tui failure retains only unique root-session provenance", () => {
   const sessionId = "01234567-89ab-cdef-0123-456789abcdef";
   const root = {
     sessionId,
@@ -7269,7 +7269,7 @@ test("missing provenance row is classified as evidence failure", () => {
   );
 });
 
-test("core observation waits for every persisted session PID or fails closed", async () => {
+test("herdr-tui observation waits for every persisted session PID or fails closed", async () => {
   const ctx = {
     assistantResult: true,
     rootProcess: { paneId: "root", pid: 101 },
@@ -7355,7 +7355,7 @@ test("core observation waits for every persisted session PID or fails closed", a
   let observations = 0;
   const observedPids = await waitForEvidence(
     {},
-    "core-delegation",
+    "herdr-tui-delegation",
     async () => {
       observations++;
       const observedPids = new Set([101, 111]);
@@ -7379,7 +7379,7 @@ test("core observation waits for every persisted session PID or fails closed", a
   await assert.rejects(
     waitForEvidence(
       {},
-      "core-delegation",
+      "herdr-tui-delegation",
       async () => ({
         done: coreObservationReady({
           ...ctx,
@@ -7390,11 +7390,11 @@ test("core observation waits for every persisted session PID or fails closed", a
       { timeoutMs: 20, stallMs: 1000, pollMs: 1 },
     ),
     (error: Error & { code?: string; smoke?: { stage?: string } }) =>
-      error.code === "SMOKE_TIMEOUT" && error.smoke?.stage === "core-delegation",
+      error.code === "SMOKE_TIMEOUT" && error.smoke?.stage === "herdr-tui-delegation",
   );
 });
 
-test("extra core provenance row fails without retaining verified evidence", async () => {
+test("extra herdr-tui provenance row fails without retaining verified evidence", async () => {
   const ctx = {
     scenario: "herdr-tui",
     simulated: true,
@@ -7417,7 +7417,7 @@ test("extra core provenance row fails without retaining verified evidence", asyn
   await rm(dirname(artifact), { recursive: true, force: true });
 });
 
-test("required core tool-result gaps are evidence failures, not behavior failures", () => {
+test("required herdr-tui tool-result gaps are evidence failures, not behavior failures", () => {
   for (const result of [undefined, { isError: true }]) {
     assert.throws(
       () =>
@@ -7440,7 +7440,7 @@ test("required core tool-result gaps are evidence failures, not behavior failure
   );
 });
 
-test("core Pi provenance matches the core model and role-specific roster", () => {
+test("herdr-tui Pi provenance matches the herdr-tui model and role-specific roster", () => {
   const root = {
     pid: 41,
     sessionId: "root",
@@ -9996,7 +9996,7 @@ test("Chief tree branch wait requires an event added after the baseline", () => 
   );
 });
 
-test("core requires the prompt-correlated root assistant marker, not root status", () => {
+test("herdr-tui requires the prompt-correlated root assistant marker, not root status", () => {
   const prompt = "delegate the task";
   const marker = "PI_HERDSMAN_SMOKE_OK pi-herdsman@0.16.0";
   const contents = [
@@ -10077,7 +10077,7 @@ test("continuation accepts a prefixed marker only in the stopped response descen
   assert.equal(assistantResultForSession({ contents }, prompt, marker), null);
 });
 
-test("core counts distinct non-root pane/PID processes with both extension paths, without role labels", async () => {
+test("herdr-tui counts distinct non-root pane/PID processes with both extension paths, without role labels", async () => {
   assert.equal(
     distinctPaneCount([
       { paneId: "same", pid: 1 },

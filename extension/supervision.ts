@@ -3447,9 +3447,9 @@ function validManagerDescriptor(value: unknown): value is ManagerDescriptor {
     "profileKey",
     "createdAt",
   ];
-  const legacy = ["paneId", "tabId", "workspaceId"];
+  const herdrTuiFields = ["paneId", "tabId", "workspaceId"];
   const core = Object.hasOwn(r, "nativeIdentity");
-  const keys = [...common, ...(core ? ["nativeIdentity"] : legacy)];
+  const keys = [...common, ...(core ? ["nativeIdentity"] : herdrTuiFields)];
   return (
     Object.keys(r).every(
       (key) =>
