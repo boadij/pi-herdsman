@@ -212,6 +212,8 @@ import type { MessageFileInput } from "./core.ts";
 import type { ManagedAgentState } from "./mailbox.ts";
 import type { ResultBinding } from "./storage.ts";
 import {
+  managerWidgetItems,
+  sessionName as overviewName,
   populateMenuFrame,
   buildSupervisedLeadDisplays,
   type SupervisionPeekEvidence,
@@ -6338,6 +6340,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       );
       return {
         project: group.repoName,
+        managerWorkspaceId: requireHerdrManagerPlacement(manager).workspaceId,
         ...(typeof topology.source.source_checkout_path === "string"
           ? { managerCheckoutPath: topology.source.source_checkout_path }
           : {}),
@@ -7180,8 +7183,8 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             paneId: lead.paneId,
             tabId: lead.tabId,
             workspaceId: lead.workspaceId,
-            workspaceLabel: lead.workspaceLabel,
             displayName: lead.displayName,
+            workspaceLabel: lead.workspaceLabel,
             ...(lead.branch ? { branch: lead.branch } : {}),
             runtimeState: lead.runtimeState,
             agentCounts: lead.agentCounts,
@@ -7368,8 +7371,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
     )
       return;
     const managerCheckoutPath = value.managerCheckoutPath;
-    const entries = host
-      .managerSupervisionItems(value)
+    const entries = managerWidgetItems(
+      host.managerSupervisionItems(value),
+      value.managerWorkspaceId,
+    )
       .slice(0, statusWidgetMaxRows - 1)
       .filter(
         (item) =>
@@ -7951,7 +7956,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         const overviewKey = () =>
           JSON.stringify([
             supervisionStatus(ctx),
-            isProjectSnapshot(snapshot) && [snapshot.project, snapshot.work],
+            isProjectSnapshot(snapshot) && [snapshot.project, snapshot.managerWorkspaceId, snapshot.work],
             host
               .presentationReports(snapshot)
               .map((report) => [
@@ -8027,10 +8032,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
             .filter(Boolean)
             .join(" · ");
         };
-        const overviewName = (displayName: string, workspaceLabel?: string) =>
-          workspaceLabel && displayName.startsWith(workspaceLabel + "/")
-            ? displayName.slice(workspaceLabel.length + 1)
-            : displayName;
         const showOverview = (inspectionUnavailable = false): void => {
           const status = supervisionStatus(ctx);
           renderedLeads = overviewKey();
@@ -8046,9 +8047,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               ? []
               : host.orderedSupervisionLeads(host.presentationReports(overviewSnapshot));
           const manager = host.activeRole() === "manager";
-          const descriptor = manager ? host.state.managerLease?.descriptor : undefined;
-          const ownWorkspace =
-            descriptor && "workspaceId" in descriptor ? descriptor.workspaceId : undefined;
+          const ownWorkspace = isProjectSnapshot(snapshot) ? snapshot.managerWorkspaceId : undefined;
           const entries =
             manager && isProjectSnapshot(overviewSnapshot) && status !== "unavailable"
               ? host.managerSupervisionItems(overviewSnapshot)
@@ -8792,8 +8791,10 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                 !currentSnapshot ||
                 status(ctx) !== "fresh" ||
                 !currentSnapshot.managerCheckoutPath ||
-                !host
-                  .managerSupervisionItems(currentSnapshot)
+                !managerWidgetItems(
+                  host.managerSupervisionItems(currentSnapshot),
+                  currentSnapshot.managerWorkspaceId,
+                )
                   .slice(0, statusWidgetMaxRows - 1)
                   .some(
                     (item) =>

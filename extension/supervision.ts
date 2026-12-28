@@ -5482,7 +5482,6 @@ export type SupervisedManager = {
   leads: Array<{
     session: string;
     branch?: string;
-    workspaceLabel?: string;
     expectedSessionPath?: string;
     presenceClaimId?: string;
     instanceId?: string;
@@ -5490,6 +5489,7 @@ export type SupervisedManager = {
     tabId?: string;
     workspaceId?: string;
     displayName: string;
+    workspaceLabel?: string;
     runtimeState: RuntimeState;
     agentCounts?: { active: number; blocked: number; total: number };
     compatibility?: "incompatible";
@@ -5526,6 +5526,7 @@ export type SupervisionSnapshot = {
   openWorkspaces?: readonly OpenProjectWorkspace[];
   diagnostics?: string[];
   managerCheckoutPath?: string;
+  managerWorkspaceId?: string;
 };
 export type OpenProjectWorkspace = Readonly<{
   workspaceId: string;
@@ -5548,6 +5549,7 @@ export type ProjectWorkSnapshot = Readonly<{
   task?: string;
   issue?: string;
   checkoutPath?: string;
+  workspaceId?: string;
 }>;
 export function projectTaskSummary(text: string): string | undefined {
   const task = [...text]
@@ -5635,6 +5637,9 @@ export function projectWorkSnapshot(options: {
       (status === "active" || status === "paused")
         ? {
             checkoutPath: placement.path,
+            ...(placement.worktree?.open_workspace_id
+              ? { workspaceId: placement.worktree.open_workspace_id }
+              : {}),
           }
         : {}),
       ...(runtimeState ? { runtimeState } : {}),
