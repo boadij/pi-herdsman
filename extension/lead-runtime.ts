@@ -7954,7 +7954,11 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         const overviewKey = () =>
           JSON.stringify([
             supervisionStatus(ctx),
-            isProjectSnapshot(snapshot) && [snapshot.project, snapshot.managerWorkspaceId, snapshot.work],
+            isProjectSnapshot(snapshot) && [
+              snapshot.project,
+              snapshot.managerWorkspaceId,
+              snapshot.work,
+            ],
             host
               .presentationReports(snapshot)
               .map((report) => [
@@ -8045,7 +8049,9 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               ? []
               : host.orderedSupervisionLeads(host.presentationReports(overviewSnapshot));
           const manager = host.activeRole() === "manager";
-          const ownWorkspace = isProjectSnapshot(snapshot) ? snapshot.managerWorkspaceId : undefined;
+          const ownWorkspace = isProjectSnapshot(snapshot)
+            ? snapshot.managerWorkspaceId
+            : undefined;
           const entries =
             manager && isProjectSnapshot(overviewSnapshot) && status !== "unavailable"
               ? host.managerSupervisionItems(overviewSnapshot)
