@@ -85,6 +85,7 @@ import {
   createStatusWidget,
   formatSkills,
   formatTools,
+  AGENT_LAUNCH_PREFERENCES,
   formatToolModelResult,
   renderCoordinationCall,
   renderCoordinationResult,
@@ -151,7 +152,7 @@ import {
   listHerdrAgents,
   requireHerdrPiIntegration,
   rollbackHerdrStart,
-  type LegacyAgentExecution,
+  type HerdrTuiAgentExecution,
   paneProcess,
   settledShell,
   HerdrStartFailure,
@@ -688,34 +689,35 @@ export function createAgentStatusRuntime() {
       statusContext = ctx;
       ctx.ui.setWidget("pi-herdsman", (tui: any, theme: any) => {
         let widget: ReturnType<typeof createStatusWidget>;
+        const focus = options?.focusTarget;
+        const onFocus = (intent: FocusIntent) => {
+          if (
+            generation !== statusGeneration ||
+            ctx !== statusContext ||
+            statusWidgetGeneration !== generation ||
+            statusWidget !== widget
+          )
+            return;
+          if (!focus || focusInFlight) return;
+          const isCurrent = () =>
+            generation === statusGeneration &&
+            ctx === statusContext &&
+            statusWidgetGeneration === generation &&
+            statusWidget === widget;
+          focusInFlight = true;
+          void focus(ctx, intent, isCurrent)
+            .catch((error) => {
+              if (generation === statusGeneration && ctx === statusContext)
+                ctx.ui.notify(String(error).replace(/^Error: /u, ""), "warning");
+            })
+            .finally(() => {
+              if (generation === statusGeneration) focusInFlight = false;
+            });
+        };
         widget = createStatusWidget(
           () => tui.requestRender(),
           theme,
-          (intent) => {
-            if (
-              generation !== statusGeneration ||
-              ctx !== statusContext ||
-              statusWidgetGeneration !== generation ||
-              statusWidget !== widget
-            )
-              return;
-            const focus = options?.focusTarget;
-            if (!focus || focusInFlight) return;
-            const isCurrent = () =>
-              generation === statusGeneration &&
-              ctx === statusContext &&
-              statusWidgetGeneration === generation &&
-              statusWidget === widget;
-            focusInFlight = true;
-            void focus(ctx, intent, isCurrent)
-              .catch((error) => {
-                if (generation === statusGeneration && ctx === statusContext)
-                  ctx.ui.notify(String(error).replace(/^Error: /u, ""), "warning");
-              })
-              .finally(() => {
-                if (generation === statusGeneration) focusInFlight = false;
-              });
-          },
+          focus ? onFocus : undefined,
           () => statusWidgetMaxRows,
           () => options?.getGitSummary?.(),
           () => options?.getLocalActivity?.(ctx) ?? "unknown",
@@ -3312,6 +3314,29 @@ function permitsRootDelegation(policy: RootDelegationPolicy, definition: string)
   return policy === "all" || policy.has(definition);
 }
 
+export function executionInheritance(ctx: ExtensionContext, thinking: string | undefined) {
+  return {
+    model: ctx.model ? modelToken(ctx.model) : null,
+    thinking: thinking ?? null,
+  };
+}
+
+export function definitionRosterPrompt(
+  definitions: Record<string, unknown>[],
+  canList: boolean,
+  inheritance: ReturnType<typeof executionInheritance>,
+) {
+  return (
+    JSON.stringify(definitions) +
+    "\n\nThis is the session-start definition snapshot." +
+    (canList
+      ? " Use list_agents for live Agent state or to refresh Agent definitions after configuration changes."
+      : "") +
+    `\n${AGENT_LAUNCH_PREFERENCES} Each omitted field inherits from this controller (null = unavailable): ` +
+    JSON.stringify(inheritance)
+  );
+}
+
 export function visibleAgentCapabilities(
   definitions: AgentDefinition[],
   scope: ControllerScope,
@@ -3350,6 +3375,8 @@ export function visibleAgentCapabilities(
     return {
       name: definition.name,
       ...(typeof metadata.description === "string" ? { description: metadata.description } : {}),
+      ...(metadata.model === undefined ? {} : { model: metadata.model }),
+      ...(metadata.thinking === undefined ? {} : { thinking: metadata.thinking }),
       tools: formatTools(metadata),
       skills: formatSkills(metadata),
       ...(childScope === "delegating" &&
@@ -4453,7 +4480,7 @@ export type ManagerEvidenceScope = {
 export type AgentControllerOptions = {
   supportsDelegationCwd: boolean;
   execution:
-    | { kind: "tui"; terminal: LegacyAgentExecution }
+    | { kind: "tui"; terminal: HerdrTuiAgentExecution }
     | { kind: "core"; terminal: FreshTerminal };
   /** Disable standalone boundary hooks when the owning recipient composes its drains. */
   registerRecipientFanIn?: boolean;
@@ -5282,7 +5309,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     return { runtime, child, assertCurrent, authority: owner.liveRecovery };
   };
   type LaunchProof =
-    | { kind: "tui"; identity: ReturnType<LegacyAgentExecution["verifyLaunch"]> }
+    | { kind: "tui"; identity: ReturnType<HerdrTuiAgentExecution["verifyLaunch"]> }
     | { kind: "core"; owner: FreshTerminalOwner; binding: ExitVerifiedExecution };
   const submit = async (
     runtime: Runtime,
@@ -5995,6 +6022,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
       agents: [...agents, ...unknown],
       ...(core?.unavailable ? { warning: "Some Agent status could not be verified" } : {}),
       agent_definitions: definitions,
+      execution_inheritance: executionInheritance(context, pi.getThinkingLevel()),
       ...(models === undefined ? {} : { agent_models: models }),
     };
   };
@@ -8187,7 +8215,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
     options.scope?.kind === "root" &&
     (config ?? readConfig()).allowAgentCwdOverride;
   type LaunchAttempt =
-    | { kind: "tui"; terminal: LegacyAgentExecution; started?: StartedHerdrAgent }
+    | { kind: "tui"; terminal: HerdrTuiAgentExecution; started?: StartedHerdrAgent }
     | { kind: "core"; owner: FreshTerminalOwner; dispatch?: ExitVerifiedExecution | "unverified" };
   const actionUnsafe = async (
     attempt: LaunchAttempt,
@@ -10467,7 +10495,7 @@ export function createAgentController(pi: ExtensionAPI, options: AgentController
           : AGENT_UNRESOLVED_GUIDANCE,
       ],
       description:
-        "List current owned Agent state and refresh the Agent-definition roster. When Agent model overrides are enabled, agent_models shows current choices. Do not use for progress polling.",
+        "List current owned Agent state and refresh the Agent-definition roster. Definition model and thinking are launch preferences; omitted fields inherit independently from this controller. When Agent model overrides are enabled, agent_models shows current choices. Do not use for progress polling.",
       executionMode: agentExecutionMode,
       parameters: agentListParameters,
       execute: async (

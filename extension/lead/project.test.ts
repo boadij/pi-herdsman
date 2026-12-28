@@ -3600,7 +3600,7 @@ test(
       resolveMessageFiles: () => [],
       requiredFiles: () => [],
       prepareMessageInput: (text: string) => ({ text, resultBindings: [] }),
-      runHerdr: () => assert.fail("Core project must not call legacy Herdr"),
+      runHerdr: () => assert.fail("Core project must not call Herdr TUI"),
       writeChiefMessage: (record: { toSessionId: string; branch: string }) => {
         assert.equal(record.branch, branch);
         assert.equal(record.toSessionId, readProjectAssignment(runtime, repoKey, branch)?.id);

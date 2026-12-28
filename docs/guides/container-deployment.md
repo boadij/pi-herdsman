@@ -522,9 +522,12 @@ Running processes do not survive a container restart. Named volumes survive
 `docker compose down`, but `docker compose down -v` deletes them; do not use
 `-v` when retaining state.
 
-Run only one active Herdsman runtime against a writable home volume. Linux
-lock recovery verifies process identity within the current PID namespace;
-independent containers sharing that volume are not supported. Existing Linux
+Do not concurrently share a writable Herdsman home or profile between host
+Pi and container Pi or between independent containers, even via bind mounts.
+Linux lock recovery checks process identity in the current PID namespace.
+A live holder in another namespace can appear dead, so another runtime can
+reclaim its lock, risking duplicate activation. Stop the old runtime
+completely before reuse or use separate writable homes. Existing Linux
 locks without process identity are recovered only when their recorded PID is
 absent; an occupied PID remains ambiguous and must be resolved after its
 original process has exited.

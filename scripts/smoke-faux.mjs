@@ -442,7 +442,7 @@ function rootAgentPrompt(messages, marker) {
 
 const waitingForScout = "Waiting for the scout's completed handoff.";
 
-function coreDecision(context) {
+function herdrTuiDecision(context) {
   const messages = context.messages;
   const latest = messages.at(-1);
   const prompt = text(lastUser(messages));
@@ -536,7 +536,7 @@ function coreDecision(context) {
       throw new Error("Next Agent did not receive the selected Scout result artifact");
     return fauxAssistantMessage(JSON.stringify(packageDetails(attached[2])));
   }
-  throw new Error("Unexpected core transcript");
+  throw new Error("Unexpected herdr-tui transcript");
 }
 
 const DEEP_CHAIN_DEPTH = 4;
@@ -1971,7 +1971,7 @@ export function decide(model, context) {
       return fauxAssistantMessage("PI_HERDSMAN_SUPERVISOR_AGENT_STARTUP");
     throw new Error(`Unexpected supervisor-agent transcript (${latest?.role ?? "empty"})`);
   }
-  if (model === "herdr-tui") return coreDecision(context);
+  if (model === "herdr-tui") return herdrTuiDecision(context);
   if (isContinuationModel(model)) return continuationDecision(messages);
   if (model === "active-stop") return activeStopDecision(messages);
   if (model === "deep-chain") return deepChainDecision(context);
