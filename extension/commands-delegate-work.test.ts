@@ -77,8 +77,8 @@ async function managerDelegateAssignmentTest(
   targetDecision: boolean | null = null,
   ancestorDecision: boolean | null = null,
   extendedPaths = false,
-  authorityContention?: "publication" | "branch" | "conflict" | "cancel",
-  childStartupFailure?: "cancel-scope" | "trust-mismatch",
+  authorityContention?: "identity" | "publication" | "branch" | "conflict" | "cancel",
+  childStartupFailure?: "cancel-identity" | "cancel-scope" | "trust-mismatch",
 ) {
   setLeadEnvironment();
   process.env.HERDR_PANE_ID = "root-pane";
@@ -162,7 +162,9 @@ async function managerDelegateAssignmentTest(
   let childLaunchFlag: string;
   let childLaunchId: string;
   const childAbort = new AbortController();
-  const dispatchAbort = childStartupFailure === "cancel-scope" ? new AbortController() : undefined;
+  const dispatchAbort = childStartupFailure?.startsWith("cancel-")
+    ? new AbortController()
+    : undefined;
   let childFailureVerified = false;
   let created = false;
   let createdBranch = "";
@@ -691,16 +693,61 @@ async function managerDelegateAssignmentTest(
         const beforeIdentity = identityEntries();
         const beforeAttempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
         assert.equal(beforeAttempt?.phase, "pending");
-        await invokeEventHandlers(lead, "resources_discover")({}, leadCtx);
+        if (authorityContention === "identity") {
+          const { projectAssignmentAuthorityLockPath } = await import("./supervision.ts");
+          const holder = acquireProcessLock(projectAssignmentAuthorityLockPath(), {
+            name: "test child identity contention",
+          });
+          let startup;
+          try {
+            startup = invokeEventHandlers(lead, "resources_discover")({}, leadCtx);
+            await Promise.race([
+              authorityWait,
+              startup.then(() => assert.fail("Child finished without waiting for authority")),
+            ]);
+            assert.deepEqual(identityEntries(), beforeIdentity);
+            assert.deepEqual(
+              readCoordinatorStartAttempt(supervisionRuntime(), childSession),
+              beforeAttempt,
+            );
+            assert.equal(readLeadCoordinationState(supervisionRuntime(), childSession), undefined);
+            assert.equal(
+              listCoordinationMessagePaths(supervisionRuntime(), childSession).length,
+              0,
+            );
+            if (childStartupFailure === "cancel-identity") {
+              childAbort.abort();
+              await startup;
+            }
+          } finally {
+            holder.release();
+          }
+          await startup;
+          if (!childStartupFailure)
+            assert.deepEqual(
+              identityEntries()
+                .filter((entry: any) => entry.customType === "pi-herdsman-session-kind")
+                .map((entry: any) => entry.data),
+              [
+                {
+                  version: 1,
+                  sessionId: childSession,
+                  kind: "managed",
+                  repoKey,
+                  branch: createdBranch,
+                },
+              ],
+            );
+        } else await invokeEventHandlers(lead, "resources_discover")({}, leadCtx);
         const state = readLeadCoordinationState(supervisionRuntime(), childSession);
         if (childStartupFailure) {
           const attempt = readCoordinatorStartAttempt(supervisionRuntime(), childSession);
           assert.deepEqual(identityEntries(), beforeIdentity);
           assert.equal(state, undefined);
-          if (childStartupFailure === "cancel-scope") {
+          if (dispatchAbort) {
             assert.equal(childAbort.signal.aborted, true);
             assert.deepEqual(attempt, beforeAttempt);
-            dispatchAbort!.abort(); // Do not wait for readiness from a cancelled child.
+            dispatchAbort.abort(); // Do not wait for readiness from a cancelled child.
           } else {
             assert.ok(attempt?.phase === "failed");
             assert.equal(attempt.launchId, childLaunchId);
@@ -754,7 +801,8 @@ async function managerDelegateAssignmentTest(
         signalAuthorityWait();
     },
   };
-  if (authorityContention) registerExtensionForTest(pi.pi as never, managerLockHooks);
+  if (authorityContention && authorityContention !== "identity")
+    registerExtensionForTest(pi.pi as never, managerLockHooks);
   else registerExtension!(pi.pi as never);
   initializeLeadRuntime = async () => {
     process.env.HERDR_WORKSPACE_ID = childWorkspace;
@@ -807,7 +855,9 @@ async function managerDelegateAssignmentTest(
       sessionName: "Existing session name",
       entries: [{ type: "session_info", name: "Existing session name" }],
     });
-    registerExtension!(lead.pi as never);
+    if (authorityContention === "identity")
+      registerExtensionForTest(lead.pi as never, { onAuthorityWaitOccupied: signalAuthorityWait });
+    else registerExtension!(lead.pi as never);
     lead.entries.push(
       ...SessionManager.open(savedSessionPath)
         .getEntries()
@@ -819,7 +869,7 @@ async function managerDelegateAssignmentTest(
     leadCtx.thinkingLevel = "off";
     leadCtx.isProjectTrusted = () =>
       childStartupFailure === "trust-mismatch" ? !projectTrusted : projectTrusted;
-    if (childStartupFailure === "cancel-scope") leadCtx.signal = childAbort.signal;
+    if (dispatchAbort) leadCtx.signal = childAbort.signal;
     leadCtx.hasUI = true;
     leadCtx.isIdle = () => false;
     leadCtx.sessionManager.getSessionId = () => childSession;
@@ -903,7 +953,7 @@ async function managerDelegateAssignmentTest(
       undefined,
       ctx,
     );
-    if (authorityContention) {
+    if (authorityContention && authorityContention !== "identity") {
       const settled = delegate.then(
         (value: unknown) => {
           outcome = value;
@@ -984,6 +1034,11 @@ async function managerDelegateAssignmentTest(
     assert.equal(delivery.kind, "project_assignment");
     assert.equal(delivery.text, "Project assignment ready.");
     assert.equal(delivery.resultBindings, undefined);
+    if (authorityContention === "identity")
+      assert.equal(
+        pi.calls.filter(([object, action]) => object === "agent" && action === "start").length,
+        1,
+      );
     // Trust overrides and lock contention are settled at exact assignment publication.
     if (targetDecision !== null || ancestorDecision !== null || authorityContention) return;
     if (checkStaleArtifact) {
@@ -1704,6 +1759,12 @@ test("untrusted Manager does not inherit saved ancestor approval", (t) =>
 
 test("registered delegate_work waits for the branch lock before publishing the exact assignment", (t) =>
   managerDelegateAssignmentTest(t, true, true, null, false, "branch"));
+
+test("assigned child identity waits for assignment authority before readiness and delivery", (t) =>
+  managerDelegateAssignmentTest(t, true, true, null, false, "identity"));
+
+test("assigned child cancellation during identity wait leaves startup pending", (t) =>
+  managerDelegateAssignmentTest(t, true, true, null, false, "identity", "cancel-identity"));
 
 test("registered delegate_work waits for authority before initial assignment publication", (t) =>
   managerDelegateAssignmentTest(t, true, true, null, false, "publication"));
