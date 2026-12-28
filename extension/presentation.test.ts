@@ -3648,12 +3648,19 @@ test("Status widget renders complete execution metadata without changing ownersh
 
 test("status headers use local activity and only fresh verified descendants", (t) => {
   for (const [local, descendant, expected] of [
-    ["working", false, "●"],
-    ["working", true, "●"],
-    ["idle", true, "◉"],
-    ["idle", false, "○"],
-    ["blocked", true, "◐"],
-    ["unknown", true, "?"],
+    ["working", undefined, "●"],
+    ["working", "working", "●"],
+    ["working", "blocked", "●"],
+    ["idle", "working", "◉"],
+    ["idle", "blocked", "◉"],
+    ["idle", undefined, "○"],
+    ["idle", "done", "○"],
+    ["idle", "unknown", "○"],
+    ["idle", "lost", "○"],
+    ["blocked", "working", "◐"],
+    ["blocked", "blocked", "◐"],
+    ["unknown", "working", "?"],
+    ["unknown", "blocked", "?"],
   ] as const) {
     const widget = new StatusWidget(
       undefined,
@@ -3665,7 +3672,7 @@ test("status headers use local activity and only fresh verified descendants", (t
     );
     t.after(() => widget.dispose());
     widget.setSnapshot({
-      agents: descendant ? [{ label: "worker", definition: "agent", state: "blocked" }] : [],
+      agents: descendant ? [{ label: "worker", definition: "agent", state: descendant }] : [],
       stale: false,
       unavailable: false,
       breadcrumb: [{ text: "lead" }],
@@ -3706,26 +3713,28 @@ test("status headers use local activity and only fresh verified descendants", (t
   assert.equal(rows[0]!.slice(0, 1), "◉");
   assert.match(rows[1]!, /^└─ ◉/);
 
-  const owned = {
-    agents: [{ label: "worker", definition: "agent", state: "blocked" as const }],
-    stale: false,
-    unavailable: false,
-  };
-  const combined = createSupervisionWidget(
-    () => [],
-    () => "fresh",
-    "chief",
-    undefined,
-    undefined,
-    undefined,
-    { getSnapshot: () => owned, onFocus: () => {} },
-    undefined,
-    undefined,
-    () => "idle",
+  reports.managers[0]!.leadCounts = { active: 0, blocked: 1, total: 1 };
+  const fresh = { status: "fresh", localActivity: "idle" } as const;
+  const blockedTree = renderSupervisionLeads(reports, 100, fresh);
+  assert.match(blockedTree[0]!, /^◉/);
+  assert.match(blockedTree[1]!, /^└─ ◉/);
+
+  const blocked = lead({ runtimeState: "blocked" });
+  const direct = renderSupervisionLeads([blocked], 100, fresh);
+  assert.match(direct[0]!, /^◉/);
+  assert.match(direct[1]!, /^└─ ◐/);
+  for (const status of ["stale", "unavailable"] as const) {
+    assert.match(renderSupervisionLeads([blocked], 100, { ...fresh, status })[0]!, /^○/);
+  }
+  const mismatch = renderSupervisionLeads(
+    [{ ...blocked, compatibility: "incompatible" }],
+    100,
+    fresh,
   );
-  assert.match(combined.render(100)[0]!, /^◉/);
-  owned.unavailable = true;
-  assert.match(combined.render(100)[0]!, /^○/);
+  assert.match(mismatch[0]!, /^○/);
+  assert.match(mismatch[1]!, /^└─ !/);
+  const idle = lead({ agentCounts: { active: 0, blocked: 0, total: 1 } });
+  assert.match(renderSupervisionLeads([idle], 100, fresh)[0]!, /^○/);
 
   const staleOwned = new StatusWidget(
     undefined,
@@ -3743,6 +3752,32 @@ test("status headers use local activity and only fresh verified descendants", (t
     breadcrumb: [{ text: "manager" }],
   });
   assert.equal(staleOwned.render(80)[0]!.slice(0, 1), "○");
+  for (const [role, width] of [
+    ["manager", 80],
+    ["chief", 100],
+  ] as const) {
+    const owned = {
+      agents: [{ label: "worker", definition: "agent", state: "blocked" as const }],
+      stale: false,
+      unavailable: false,
+      ...(role === "manager" ? { breadcrumb: [{ text: role }] } : {}),
+    };
+    const combined = createSupervisionWidget(
+      () => [],
+      () => "fresh",
+      role,
+      undefined,
+      undefined,
+      undefined,
+      { getSnapshot: () => owned, onFocus: () => undefined },
+      undefined,
+      undefined,
+      () => "idle",
+    );
+    assert.match(combined.render(width)[0]!, /^◉/);
+    owned.unavailable = true;
+    assert.match(combined.render(width)[0]!, /^○/);
+  }
 });
 
 test("managed Lead Git summaries are right-aligned, fresh-only, and inert", (t) => {
@@ -7050,6 +7085,8 @@ test("Chief tree connects nested Manager Leads without nesting direct Leads", ()
     fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
   };
   assert.ok(renderSupervisionLeads(snapshot, 120, { theme })[2]!.includes("<accent>◉</accent>"));
+  snapshot.managers[0]!.leads[0]!.agentCounts = { active: 0, blocked: 1, total: 1 };
+  assert.ok(renderSupervisionLeads(snapshot, 120, { theme })[2]!.includes("<accent>◉</accent>"));
   assert.ok(
     renderSupervisionLeads(
       [
@@ -8880,9 +8917,25 @@ test("Manager mixed tree has one final connector and independent Leads share the
         runtimeState: "idle",
         agentCounts: { active: 1, blocked: 0, total: 1 },
       }),
-      lead({ lead: "assigned" }),
+      lead({ lead: "assigned", agentCounts: { active: 0, blocked: 1, total: 1 } }),
     ],
   };
+  const assigned = renderSupervisionLeads(
+    {
+      ...snapshot,
+      leads: [snapshot.leads[1]!],
+      work: [{ ...snapshot.work[0]!, status: "active" }],
+    },
+    120,
+    {
+      role: "manager",
+      status: "fresh",
+      localActivity: "idle",
+      theme: { fg: (color: string, text: string) => `<${color}>${text}</${color}>` },
+    },
+  );
+  assert.match(assigned[0]!, /^<accent>◉<\/accent>/);
+  assert.ok(assigned[1]!.includes("<accent>◉</accent>"));
   assert.deepEqual(renderSupervisionLeads(snapshot, 120, { role: "manager" }), [
     "? manager · pi-herdsman",
     "├─ ◉ test/manager-lifecycle-smoke · lead · api/backend · independ",

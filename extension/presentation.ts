@@ -1314,7 +1314,7 @@ function ongoingDescendants(report: SupervisedLeadSnapshot): boolean {
   return ongoingCounts(report.agentCounts) || ongoingCounts(report.leadCounts);
 }
 
-function ongoingOwned(snapshot?: StatusSnapshot): boolean {
+function ongoingOwned(snapshot: StatusSnapshot | undefined): boolean {
   return (
     !!snapshot &&
     !snapshot.stale &&
@@ -4940,7 +4940,7 @@ export class StatusWidget {
   render(width: number): string[] {
     const s = this.snapshot;
     const local = this.getLocalActivity();
-    const marker = headerActivity(local, ongoingOwned(s)).marker;
+    const { marker, color: markerColor } = headerActivity(local, ongoingOwned(s));
     this.renderedWidth = width;
     this.hits = [];
     const availableWidth = Math.max(0, width);
@@ -5013,7 +5013,6 @@ export class StatusWidget {
       availableWidth
     )
       run = "";
-    const markerColor = headerActivity(local, marker === "◉").color;
     const styledBreadcrumb = breadcrumb.startsWith(marker)
       ? `${this.theme.fg(markerColor, marker)}${breadcrumb.slice(marker.length)}`
       : breadcrumb;

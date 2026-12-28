@@ -17,7 +17,7 @@ assignment or control authority.
 | `◐`    | Blocked                                    |
 | `◌`    | Starting or settling (rows)                |
 | `○`    | Idle or done                               |
-| `◉`    | Idle with ongoing delegated work           |
+| `◉`    | Idle or done with ongoing delegated work   |
 | `?`    | Unknown                                    |
 | `×`    | Lost                                       |
 | `◫`    | Paused project work                        |
@@ -40,10 +40,11 @@ Pi execution is working, `◐` means it is blocked on a UI prompt, `○` means i
 is idle, and `?` means local execution could not be observed. `◉` means the
 local session is idle while a fresh, verified owned Agent or supervised staff
 member is working, starting, settling, or blocked, directly or below a report.
-Blocked work still needs attention: its own row stays `◐`. A count of sessions
-alone, stale data, or incompatible evidence cannot trigger `◉`. The marker updates on Pi lifecycle events and
-does not authorize actions or change assignment status. Existing Agent
-lifecycle, freshness, project-work, and navigation indicators remain separate.
+A blocked Lead keeps its own `◐` while its idle Manager shows `◉`. A count of sessions
+alone, stale data, or incompatible evidence cannot trigger `◉`. The marker
+updates on Pi lifecycle events and does not authorize actions or change
+assignment status. Existing Agent lifecycle, freshness, project-work, and
+navigation indicators remain separate.
 
 It does not replace mailbox assignment/result authority.
 
@@ -81,7 +82,7 @@ Leads' descendants. These children do not become Chief control targets.
 Selection and lifecycle remain separate: `>` means
 selected, `●` means working, `◐` means blocked,
 `◌` means settling or starting, `○` means idle or done, `?` means unknown, and
-`×` means lost. An idle or done lead with ongoing delegated work uses
+`×` means lost. An idle or done Lead with ongoing delegated work uses
 `◉` in accent styling. Lifecycle labels use success for working, accent for
 starting and settling, warning for blocked and unknown, error for lost, and
 muted for idle and done. The current session's role is
