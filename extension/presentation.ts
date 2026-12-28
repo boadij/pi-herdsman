@@ -1179,33 +1179,51 @@ export function managerSupervisionItems(snapshot: SupervisionSnapshot): ManagerS
   );
 }
 
+function ongoing(state: LifecyclePresentationState): boolean {
+  return ["working", "starting", "settling", "blocked"].includes(state);
+}
+
+function ongoingCounts(counts: SupervisedLeadSnapshot["agentCounts"]): boolean {
+  return (counts?.active ?? 0) > 0 || (counts?.blocked ?? 0) > 0;
+}
+
+function ongoingDescendants(report: SupervisedLeadSnapshot): boolean {
+  return ongoingCounts(report.agentCounts) || ongoingCounts(report.leadCounts);
+}
+
+function ongoingOwned(snapshot: StatusSnapshot | undefined): boolean {
+  return (
+    !!snapshot &&
+    !snapshot.stale &&
+    !snapshot.unavailable &&
+    snapshot.agents.some((agent) => ongoing(agent.state))
+  );
+}
+
 function supervisionActivityMarker(
   state: LifecyclePresentationState | LocalHeaderActivity,
-  activeAgents: number,
+  delegated: boolean,
 ): string {
-  return (state === "idle" || state === "done") && activeAgents > 0 ? "◉" : lifecycleMarker(state);
+  return (state === "idle" || state === "done") && delegated ? "◉" : lifecycleMarker(state);
 }
 
 function supervisionLeadMarker(lead: SupervisedLeadDisplay): string {
-  return supervisionActivityMarker(
-    lead.runtimeState,
-    (lead.agentCounts?.active ?? 0) + (lead.leadCounts?.active ?? 0),
-  );
+  return supervisionActivityMarker(lead.runtimeState, ongoingDescendants(lead));
 }
 
 function lifecycleColor(state: LifecyclePresentationState): string {
   return STATE_COLOR[lifecycleLabel(state)] ?? "muted";
 }
 
-function headerActivity(local: LocalHeaderActivity, active: boolean) {
-  const marker = supervisionActivityMarker(local, active ? 1 : 0);
+function headerActivity(local: LocalHeaderActivity, delegated: boolean) {
+  const marker = supervisionActivityMarker(local, delegated);
   return {
     marker,
     color: marker === "◉" ? "accent" : lifecycleColor(local),
   };
 }
 
-function activeStaffSnapshot(
+function ongoingStaff(
   reports: readonly SupervisedLeadSnapshot[] | SupervisionPresentationSnapshot,
   fresh: boolean,
 ): boolean {
@@ -1214,9 +1232,7 @@ function activeStaffSnapshot(
     presentationReports(reports).some(
       (report) =>
         report.compatibility !== "incompatible" &&
-        (["working", "starting", "settling"].includes(report.runtimeState) ||
-          (report.agentCounts?.active ?? 0) > 0 ||
-          (report.leadCounts?.active ?? 0) > 0),
+        (ongoing(report.runtimeState) || ongoingDescendants(report)),
     )
   );
 }
@@ -1670,7 +1686,7 @@ function renderSupervisionRows(
           const childBranch = childIndex === children.length - 1 ? "└─" : "├─";
           const childMarker = supervisionActivityMarker(
             child.runtime_state,
-            child.agent_counts?.active ?? 0,
+            ongoingCounts(child.agent_counts),
           );
           const identity = child.branch ?? child.display_name;
           const attention = attentionLabel(child.runtime_state);
@@ -1737,7 +1753,7 @@ export function renderSupervisionLeads(
     width,
     {
       ...options,
-      activeDescendants: activeStaffSnapshot(reports, options.status === "fresh"),
+      activeDescendants: ongoingStaff(reports, options.status === "fresh"),
     },
     selectedLead,
   ).map(({ text }) => text);
@@ -2082,12 +2098,8 @@ export function createSupervisionWidget(
       const status = getStatus();
       const supervision = getLeads();
       const snapshot = ownedAgents?.getSnapshot();
-      const activeOwned =
-        !!snapshot &&
-        !snapshot.stale &&
-        !snapshot.unavailable &&
-        snapshot.agents.some((agent) => ["working", "starting", "settling"].includes(agent.state));
-      const activeDescendants = activeStaffSnapshot(supervision, status === "fresh") || activeOwned;
+      const activeDescendants =
+        ongoingStaff(supervision, status === "fresh") || ongoingOwned(snapshot);
       const showAgents =
         !!snapshot && (snapshot.agents.length > 0 || snapshot.stale || snapshot.unavailable);
       const rows = renderSupervisionRows(
@@ -4761,12 +4773,7 @@ export class StatusWidget {
   render(width: number): string[] {
     const s = this.snapshot;
     const local = this.getLocalActivity();
-    const marker = headerActivity(
-      local,
-      !s.stale &&
-        !s.unavailable &&
-        s.agents.some((agent) => ["working", "starting", "settling"].includes(agent.state)),
-    ).marker;
+    const { marker, color: markerColor } = headerActivity(local, ongoingOwned(s));
     this.renderedWidth = width;
     this.hits = [];
     const availableWidth = Math.max(0, width);
@@ -4839,7 +4846,6 @@ export class StatusWidget {
       availableWidth
     )
       run = "";
-    const markerColor = headerActivity(local, marker === "◉").color;
     const styledBreadcrumb = breadcrumb.startsWith(marker)
       ? `${this.theme.fg(markerColor, marker)}${breadcrumb.slice(marker.length)}`
       : breadcrumb;
