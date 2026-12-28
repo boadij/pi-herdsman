@@ -3797,16 +3797,20 @@ async function runManagerStartupScenario(
         const worktrees = [
           `worktree ${gitCwd}\0HEAD ${primaryHead}\0branch refs/heads/main\0\0`,
           ...(hasManagedCheckout
-            ? (realFs.mkdirSync(existingGitWorktree, { recursive: true }),
-              [
-                `worktree ${existingGitWorktree}\0HEAD ${"b".repeat(40)}\0branch refs/heads/${gitBranchOutput}\0\0`,
-              ])
+            ? (
+                realFs.mkdirSync(existingGitWorktree, { recursive: true }),
+                [
+                  `worktree ${existingGitWorktree}\0HEAD ${"b".repeat(40)}\0branch refs/heads/${gitBranchOutput}\0\0`,
+                ]
+              )
             : []),
           ...(mode === "delegate-reconciles-absent-assignment"
-            ? (realFs.mkdirSync(survivingGitWorktree, { recursive: true }),
-              [
-                `worktree ${survivingGitWorktree}\0HEAD ${"c".repeat(40)}\0branch refs/heads/feat/surviving\0\0`,
-              ])
+            ? (
+                realFs.mkdirSync(survivingGitWorktree, { recursive: true }),
+                [
+                  `worktree ${survivingGitWorktree}\0HEAD ${"c".repeat(40)}\0branch refs/heads/feat/surviving\0\0`,
+                ]
+              )
             : []),
         ];
         return { stdout: worktrees.join(""), stderr: "", code: 0 };
