@@ -7559,6 +7559,7 @@ async function managerRemovalFixture(
     replacementRequestId?: string;
     failPendingResolution?: boolean;
     integratedHeadSequence?: string[];
+    interruptedSourceHead?: boolean;
     targetBranchSequence?: string[];
     integratedTargetCodes?: number[];
     replaceAssignmentAfterRemoval?: boolean;
@@ -7862,7 +7863,12 @@ async function managerRemovalFixture(
         }
         if (readingTargetRef || (args[0] === "rev-parse" && args[1] === "HEAD")) {
           if (options.sourceHead && runOptions.cwd === checkoutPath)
-            return { code: 0, stdout: `${options.sourceHead}\n`, stderr: "" };
+            return {
+              code: 0,
+              stdout: `${options.sourceHead}\n`,
+              stderr: "",
+              killed: options.interruptedSourceHead,
+            };
           if (currentTargetHead && runOptions.cwd === repoKey)
             return { code: 0, stdout: `${currentTargetHead}\n`, stderr: "" };
           const sequence = options.integratedHeadSequence ?? ["2".repeat(40)];
@@ -9418,6 +9424,29 @@ test("successful direct Manager removal clears matching pending approval", async
   assert.equal(result.details.checkout_removed, true);
   assert.deepEqual(fixture.runtime.listPendingRemovals(fixture.ctx), []);
   assert.equal(fixture.statusUpdates.at(-1)?.[1], undefined);
+});
+
+test("integrated cleanup rejects an interrupted matching source HEAD before shutdown", async (t) => {
+  const sourceHead = "2".repeat(40);
+  const fixture = await managerRemovalFixture(t, {
+    runningLead: true,
+    sourceHead,
+    interruptedSourceHead: true,
+  });
+  await assert.rejects(
+    fixture.runtime.removeWorktree("feat/remove-test", fixture.ctx, undefined, {
+      integration: {
+        assignmentId: "assigned-lead",
+        sourceHead,
+        targetPath: fixture.repoKey,
+        targetBranch: "main",
+      },
+    }),
+    /Integrated source or target could not be reverified/,
+  );
+  assert.equal(fixture.stoppedLeadCount(), 0);
+  assert.deepEqual(fixture.removals, []);
+  assert.ok(fixture.assignment());
 });
 
 test("integrated cleanup rechecks exact source HEAD and target ancestry immediately before removal", async (t) => {
