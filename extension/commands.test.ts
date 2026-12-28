@@ -16445,7 +16445,7 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
     /(?:\+\d+ -\d+|\d+f|±0|\*)/,
     "late prior-generation diff must not be rendered",
   );
-  assert.match(widget.render(120).join("\n"), /feat\/standalone · Lead/);
+  assert.match(widget.render(120).join("\n"), /lead · standalone/);
   widget.handleMouse({ type: "click", button: "left", x: 5, y: 2, width: 120 });
   await t.waitFor(() => assert.ok(focusLookupStarted, "Manager focus lookup did not start"), {
     timeout: 5_000,
@@ -16770,8 +16770,8 @@ test("supervision clicks verify standalone Manager Leads with fresh evidence des
   await runtime.refresh(ctx);
   assert.deepEqual(widget.render(120), [
     "? chief · 1 manager",
-    "└─ ● project-manager · 1 compatible lead",
-    "   └─ ● feat/nested",
+    "└─ ● project-manager · 1 live lead",
+    "   └─ ● lead · nested-lead",
   ]);
   widget.handleMouse({ type: "click", button: "left", x: 5, y: 1, width: 120 });
   await new Promise<void>((resolve) => setImmediate(resolve));

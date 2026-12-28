@@ -42,6 +42,7 @@ import {
   renderStatusRows,
   buildStatusTree,
   buildSupervisedLeadDisplays,
+  supervisionFocusIdentity,
   classifySupervisedLead,
   createSupervisionWidget,
   groupSupervisedLeads,
@@ -69,7 +70,7 @@ import {
 } from "./presentation.ts";
 import { herdsmanDataRoot, herdsmanTempRoot, resultPath } from "./storage.ts";
 import { COORDINATION_MESSAGE_KINDS } from "./supervision.ts";
-import type { SupervisedLead } from "./supervision.ts";
+import type { ProjectWorkSnapshot, SupervisedLead } from "./supervision.ts";
 import { workspacePresentationProvenance } from "./index.ts";
 
 initTheme("dark");
@@ -981,8 +982,8 @@ test("Chief ambient projection preserves branch and hidden-lead rendering", (_t)
       120,
     );
     const output = rows.join("\n");
-    assert.equal(rows[1], "├─ ● working · 1 agent");
-    assert.equal(rows[2], "├─ ◐ attention · blocked · 1 agent");
+    assert.equal(rows[1], "├─ ● lead · working · 1 agent");
+    assert.equal(rows[2], "├─ ◐ lead · attention · blocked · 1 agent");
     assert.equal(
       rows.some((line) => line === ""),
       false,
@@ -998,17 +999,17 @@ test("Chief ambient projection preserves branch and hidden-lead rendering", (_t)
       ],
       () => "fresh",
     ).render(120);
-    assert.equal(widgetRows[1], "├─ ◉ widget-a · 1 agent");
+    assert.equal(widgetRows[1], "├─ ◉ lead · widget-a · 1 agent");
     assert.equal(
       widgetRows.some((line) => line === ""),
       false,
     );
-    assert.match(output, /◐ attention/);
-    assert.match(output, /● working/);
-    assert.match(output, /◐ blocked/);
-    assert.match(output, /\? unknown/);
-    assert.match(output, /◉ delegated/);
-    assert.match(output, /○ idle/);
+    assert.match(output, /◐ lead · attention/);
+    assert.match(output, /● lead · working/);
+    assert.match(output, /◐ lead · blocked/);
+    assert.match(output, /\? lead · unknown/);
+    assert.match(output, /◉ lead · delegated/);
+    assert.match(output, /○ lead · idle/);
 
     const selectedRows = renderSupervisionLeads(
       [
@@ -1022,7 +1023,7 @@ test("Chief ambient projection preserves branch and hidden-lead rendering", (_t)
       {},
       "selected",
     );
-    assert.equal(selectedRows[1], "└─ >◐ selected · blocked");
+    assert.equal(selectedRows[1], "└─ >◐ lead · selected · blocked");
   }
 
   {
@@ -1032,9 +1033,9 @@ test("Chief ambient projection preserves branch and hidden-lead rendering", (_t)
     const rows = renderSupervisionLeads(leads, 120, { ordinaryCap: 2 });
     assert.deepEqual(
       rows.slice(1).map((line) => line.slice(0, 3)),
-      ["├─ ", "├─ ", "└─ "],
+      ["├─ ", "└─ "],
     );
-    assert.match(rows.at(-1)!, /└─ … 6 more · \/chief/);
+    assert.match(rows.at(-1)!, /└─ … 7 more · \/chief/);
   }
 });
 
@@ -1224,7 +1225,7 @@ test("Supervision rows cap ordinary leads, retain attention, and fit every width
     const rows = renderSupervisionLeads(leads, 200);
     assert.match(rows[0]!, /9 direct leads/);
     assert.ok(rows.some((line) => line.includes("attention")));
-    assert.match(rows.at(-1)!, /3 more/);
+    assert.match(rows.at(-1)!, /4 more/);
     for (let width = 1; width <= 120; width++)
       assert.ok(
         renderSupervisionLeads(leads, width, { status: "stale" }).every(
@@ -3664,7 +3665,7 @@ test("status headers use local activity and only fresh verified descendants", (t
     );
     t.after(() => widget.dispose());
     widget.setSnapshot({
-      agents: descendant ? [{ label: "worker", definition: "agent", state: "working" }] : [],
+      agents: descendant ? [{ label: "worker", definition: "agent", state: "blocked" }] : [],
       stale: false,
       unavailable: false,
       breadcrumb: [{ text: "lead" }],
@@ -3704,6 +3705,27 @@ test("status headers use local activity and only fresh verified descendants", (t
   ).render(100);
   assert.equal(rows[0]!.slice(0, 1), "◉");
   assert.match(rows[1]!, /^└─ ◉/);
+
+  const owned = {
+    agents: [{ label: "worker", definition: "agent", state: "blocked" as const }],
+    stale: false,
+    unavailable: false,
+  };
+  const combined = createSupervisionWidget(
+    () => [],
+    () => "fresh",
+    "chief",
+    undefined,
+    undefined,
+    undefined,
+    { getSnapshot: () => owned, onFocus: () => {} },
+    undefined,
+    undefined,
+    () => "idle",
+  );
+  assert.match(combined.render(100)[0]!, /^◉/);
+  owned.unavailable = true;
+  assert.match(combined.render(100)[0]!, /^○/);
 
   const staleOwned = new StatusWidget(
     undefined,
@@ -6645,7 +6667,7 @@ test("Manager context lists only open workspaces without exposing paths", () => 
   assert.doesNotMatch(widget, /open_workspaces|manager-supervision|release-boundaries|private-/);
 });
 
-test("Chief tree shows project and branch without internal paths or zero counts", () => {
+test("Chief tree shows project and session name without internal paths or zero counts", () => {
   const snapshot = {
     managers: [
       {
@@ -6663,6 +6685,7 @@ test("Chief tree shows project and branch without internal paths or zero counts"
           {
             session: "opaque",
             branch: "feat/session-usage-stats",
+            workspaceLabel: "pi-herdsman/feat/session-usage-stats",
             displayName: "pi-herdsman/feat/session-usage-stats/lead-12345678",
             runtimeState: "idle" as const,
             agentCounts: { active: 0, blocked: 0, total: 0 },
@@ -6673,9 +6696,9 @@ test("Chief tree shows project and branch without internal paths or zero counts"
   };
   const rows = renderSupervisionLeads(snapshot, 120);
   assert.equal(rows[0], "? chief · 1 manager");
-  assert.equal(rows[1], "└─ ○ pi-herdsman · 1 compatible lead");
-  assert.equal(rows[2], "   └─ ○ feat/session-usage-stats");
-  assert.doesNotMatch(rows.join("\n"), /\.git|0 agents|0 leads|manager-session|lead-12345678/);
+  assert.equal(rows[1], "└─ ○ pi-herdsman · 1 live lead");
+  assert.equal(rows[2], "   └─ ○ lead · lead-12345678");
+  assert.doesNotMatch(rows.join("\n"), /\.git|0 agents|0 leads|manager-session/);
   assert.equal(
     renderSupervisionLeads({ ...snapshot, leads: [lead(), lead({ lead: "other" })] }, 120)[0],
     "? chief · 1 manager · 2 direct leads",
@@ -6834,23 +6857,23 @@ test("owned Agent composition preserves overflow and independent supervision fre
     },
   );
   const rows = widget.render(80);
-  assert.equal(rows[7], "… more");
-  assert.equal(rows[5], "└─ Agents · 1");
+  assert.equal(rows[5], "├─ … 3 more · /chief");
+  assert.equal(rows[6], "└─ Agents · 1");
   assert.equal(
-    widget.handleMouse({ type: "click", button: "left", x: 5, y: 6, width: 80 })?.handled,
+    widget.handleMouse({ type: "click", button: "left", x: 5, y: 7, width: 80 })?.handled,
     true,
   );
   assert.equal(focused, 1);
   frame++;
-  assert.notEqual(widget.render(80)[6], rows[6]);
+  assert.notEqual(widget.render(80)[7], rows[7]);
   snapshot.unavailable = true;
-  assert.match(widget.render(80)[5]!, /unavailable/);
+  assert.match(widget.render(80)[6]!, /unavailable/);
   assert.equal(
     widget.handleMouse({
       type: "click",
       button: "left",
       x: 5,
-      y: 6,
+      y: 7,
       width: 80,
     }),
     undefined,
@@ -6895,7 +6918,7 @@ test("ambient budgets retain visible targets and the mixed Agent reserve", () =>
   for (limit of [1, 2, 3, 4, 5, 8, 100]) {
     const rows = widget.render(80);
     assert.ok(rows.length <= limit);
-    if (limit < 15 && limit > 1) assert.equal(rows.at(-1), "… more");
+    if (limit < 15 && limit > 1) assert.ok(rows.some((row) => /… \d+ more · \/chief/.test(row)));
     assert.equal(
       rows.some((row) => row.includes("Agents ·")),
       limit >= 4,
@@ -6917,7 +6940,7 @@ test("ambient budgets retain visible targets and the mixed Agent reserve", () =>
           type: "click",
           button: "left",
           x: 5,
-          y: rows.length - 1,
+          y: rows.findIndex((row) => row.includes("more")),
           width: 80,
         }),
         undefined,
@@ -7012,17 +7035,16 @@ test("Chief tree connects nested Manager Leads without nesting direct Leads", ()
     undefined,
     () => 5,
   ).render(120);
-  assert.equal(truncatedChiefChildren.at(-1), "… more");
-  assert.match(truncatedChiefChildren[2]!, /^   ├─/);
-  assert.doesNotMatch(truncatedChiefChildren.at(-1)!, /[└├│]/);
-  assert.ok(!renderSupervisionLeads(manyChildren, 120).some((row) => row.includes("four")));
+  assert.equal(truncatedChiefChildren.at(-1), "└─ … 3 more · /chief");
+  assert.match(truncatedChiefChildren[2]!, /^│  ├─/);
+  assert.ok(renderSupervisionLeads(manyChildren, 120).some((row) => row.includes("four")));
   assert.deepEqual(renderSupervisionLeads(snapshot, 120).slice(1), [
-    "├─ ● project-a · 2 compatible leads",
-    "│  ├─ ◉ child-a1 · 1 agent",
-    "│  └─ ● child-a2",
-    "├─ ● project-b · 1 compatible lead",
-    "│  └─ ○ child-b1",
-    "└─ ○ unrelated-direct-lead",
+    "├─ ● project-a · 2 live leads",
+    "│  ├─ ◉ lead · child-a1 · 1 agent",
+    "│  └─ ● lead · child-a2",
+    "├─ ● project-b · 1 live lead",
+    "│  └─ ○ lead · child-b1",
+    "└─ ○ lead · unrelated-direct-lead",
   ]);
   const theme = {
     fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
@@ -7047,6 +7069,183 @@ test("Chief tree connects nested Manager Leads without nesting direct Leads", ()
       renderSupervisionLeads(snapshot, width).every((line) => visibleWidth(line) <= width),
       `width ${width}`,
     );
+});
+
+test("Manager nests sessions only under unique verified hosts and keeps exact focus", () => {
+  const blocked = { active: 0, blocked: 1, total: 1 };
+  const managed = lead({
+    lead: "build",
+    instanceId: "build-instance",
+    workspaceId: "x",
+    contextPercent: 32,
+    agentCounts: blocked,
+  });
+  const ordinary = lead({
+    lead: "research",
+    instanceId: "research-instance",
+    workspaceId: "x",
+    workspaceLabel: "feat/x",
+    displayName: "feat/x/Research",
+    contextPercent: 71,
+  });
+  const planning = lead({ lead: "planning", workspaceId: "main", displayName: "Planning" });
+  const work = {
+    session: managed.lead,
+    branch: "feat/x",
+    workspaceId: "x",
+    status: "active" as const,
+  };
+  const snapshot = {
+    project: "repo",
+    managerWorkspaceId: "main",
+    work: [work, { session: "paused", branch: "fix/y", status: "paused" as const }],
+    leads: [managed, ordinary, planning],
+  };
+  const focused: unknown[] = [];
+  const widget = createSupervisionWidget(
+    () => snapshot,
+    () => "fresh",
+    "manager",
+    undefined,
+    (intent) => focused.push(intent),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => "idle",
+  );
+  const rows = widget.render(100);
+  assert.deepEqual(rows, [
+    "◉ manager · repo",
+    "├─ ◉ feat/x  32%",
+    "│  └─ ○ lead · Research",
+    "└─ ◫ fix/y",
+    "○ lead · Planning",
+  ]);
+  for (const [y, report] of [
+    [1, managed],
+    [2, ordinary],
+    [4, planning],
+  ] as const) {
+    widget.handleMouse({ type: "click", button: "left", width: 100, x: 6, y });
+    assert.deepEqual(focused.pop(), {
+      kind: "session",
+      sessionId: report.lead,
+      ...(report.instanceId ? { renderedIdentity: supervisionFocusIdentity(report) } : {}),
+    });
+  }
+  const render = (workRows: ProjectWorkSnapshot[], leads = [ordinary]) =>
+    renderSupervisionLeads({ ...snapshot, work: workRows, leads }, 100, { role: "manager" }).slice(
+      1,
+    );
+  const paused = { ...work, status: "paused" as const };
+  assert.deepEqual(render([paused]), ["└─ ◫ feat/x", "   └─ ○ lead · Research"]);
+  assert.deepEqual(render([work], [{ ...ordinary, branch: work.branch, workspaceId: "other" }]), [
+    "├─ · feat/x",
+    "└─ ○ lead · Research",
+  ]);
+  for (const status of ["active", "conflict", "unknown"] as const) {
+    const claims = ["one", "two"].map((session) => ({ ...work, status, session }));
+    const flat = render(claims);
+    assert.equal(flat.length, 3);
+    assert.equal(flat[2], "└─ ○ lead · Research");
+  }
+  assert.deepEqual(
+    render([work], [ordinary, { ...ordinary, lead: "second", agentCounts: blocked }]),
+    ["└─ · feat/x", "   ├─ ○ lead · Research · research", "   └─ ◉ lead · Research · second"],
+  );
+});
+
+test("Chief groups verified observations, preserves parent and child hits, and budgets headings", () => {
+  const blocked = { active: 0, blocked: 1, total: 1 };
+  const child = {
+    session: "child",
+    instanceId: "child-instance",
+    workspaceId: "x",
+    branch: "feat/x",
+    displayName: "Research",
+    runtimeState: "idle" as const,
+    agentCounts: blocked,
+  };
+  const manager = {
+    session: "manager",
+    instanceId: "manager-instance",
+    displayName: "repo",
+    project: "repo",
+    workspaceId: "main",
+    paneId: "pane",
+    tabId: "tab",
+    runtimeState: "idle" as const,
+    agentCounts: blocked,
+    leadCounts: { active: 0, blocked: 1, total: 3 },
+    availableActions: [],
+    leads: [
+      child,
+      { ...child, session: "other", runtimeState: "blocked" as const, agentCounts: undefined },
+      { ...child, session: "solo", displayName: "Solo", workspaceId: "y", agentCounts: undefined },
+    ],
+  };
+  const snapshot = { managers: [manager], leads: [] };
+  let limit = 8;
+  const focused: unknown[] = [];
+  const widget = createSupervisionWidget(
+    () => snapshot,
+    () => "fresh",
+    "chief",
+    undefined,
+    (intent) => focused.push(intent),
+    undefined,
+    undefined,
+    () => limit,
+    undefined,
+    () => "idle",
+  );
+  assert.deepEqual(widget.render(100), [
+    "◉ chief · 1 manager",
+    "└─ ◉ repo · 3 live leads · 1 agent incl. descendants",
+    "   ├─ feat/x · 2 live leads · observed",
+    "   │  ├─ ◉ lead · Research · child · 1 agent",
+    "   │  └─ ◐ lead · Research · other · blocked",
+    "   └─ ○ lead · Solo",
+  ]);
+  const click = (y: number) =>
+    widget.handleMouse({ type: "click", button: "left", width: 100, x: 12, y });
+  assert.equal(click(2), undefined);
+  click(3);
+  assert.deepEqual(focused.pop(), {
+    kind: "session",
+    sessionId: child.session,
+    parentSessionId: manager.session,
+    renderedIdentity: supervisionFocusIdentity(child),
+    renderedParentIdentity: supervisionFocusIdentity(manager),
+  });
+  limit = 4;
+  assert.deepEqual(widget.render(100).slice(1), [
+    "├─ ◉ repo · 3 live leads · 1 agent incl. descendants",
+    "└─ … 3 more · /chief",
+  ]);
+  assert.equal(click(2), undefined);
+  assert.equal(click(3), undefined);
+  const incompatible = {
+    ...child,
+    session: "old",
+    displayName: "Legacy",
+    compatibility: "incompatible" as const,
+  };
+  const mixed = renderSupervisionLeads(
+    { managers: [{ ...manager, leads: [child, incompatible] }] },
+    100,
+  );
+  assert.doesNotMatch(mixed.join("\n"), /observed/);
+  assert.match(mixed.at(-1)!, /└─ ! lead · Legacy · build mismatch/);
+  const stale = renderSupervisionLeads(snapshot, 100, { status: "stale" });
+  assert.doesNotMatch(stale.join("\n"), /observed|◉/);
+  const direct = renderSupervisionLeads([lead({ runtimeState: "blocked" })], 100, {
+    status: "fresh",
+    localActivity: "idle",
+  });
+  assert.match(direct[0]!, /^◉/);
+  assert.match(direct[1]!, /^└─ ◐/);
 });
 
 test("Manager widget shares one bounded work/Lead tree and context includes project work", () => {
@@ -7077,14 +7276,14 @@ test("Manager widget shares one bounded work/Lead tree and context includes proj
   assert.match(rows[1]!, /◐ feat\/active.* · blocked/);
   assert.doesNotMatch(rows[1]!, /!◐/);
   assert.match(rows[2]!, /! feat\/conflict.* · conflict/);
-  assert.match(rows[3]!, /○ feat\/manual · Lead/);
+  assert.match(rows[3]!, /○ lead · opaque\/manual/);
   assert.match(rows[4]!, /◫ feat\/paused/);
   assert.match(renderSupervisionLeads(snapshot, 40, { role: "manager" })[1]!, / · blocked$/);
-  assert.equal(rows[3], "├─ ○ feat/manual · Lead");
+  assert.equal(rows[3], "├─ ○ lead · opaque/manual");
   assert.equal(rows[4]!.startsWith("└─ ◫ feat/paused"), true);
   assert.equal(rows.filter((row) => row.startsWith("└─")).length, 1);
   assert.doesNotMatch(rows.join("\n"), /other Lead/i);
-  assert.doesNotMatch(rows.join("\n"), /opaque\/manual|managed-0|0 leads|\.git/);
+  assert.doesNotMatch(rows.join("\n"), /managed-0|0 leads|\.git/);
   const theme = {
     fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
   };
@@ -7104,7 +7303,7 @@ test("Manager widget shares one bounded work/Lead tree and context includes proj
   assert.deepEqual(
     renderSupervisionLeads(snapshot, 120, {
       role: "manager",
-      ordinaryCap: 2,
+      ordinaryCap: 3,
     }).slice(1),
     [rows[1], rows[2], "└─ … 2 more · /manager"],
   );
@@ -7351,7 +7550,7 @@ test("Manager header Git state is optional, fresh-only, and width-safe", () => {
   );
   const header = widget.render(64)[0]!;
   assert.match(header, /⎇ feat\/header\*/u);
-  assert.equal(visibleWidth(header), 64);
+  assert.equal(header, "? manager · pi-herdsman  ⎇ feat/header*");
   for (let width = 1; width <= 64; width++)
     assert.ok(widget.render(width).every((line) => visibleWidth(line) <= width));
   summary = undefined;
@@ -7682,7 +7881,7 @@ test("Manager standalone Lead rows expose their exact click target", () => {
     (intent) => focused.push(intent),
   );
 
-  assert.deepEqual(widget.render(120), ["? manager · pi-herdsman", "└─ ○ feat/unassigned · Lead"]);
+  assert.deepEqual(widget.render(120), ["? manager · pi-herdsman", "└─ ○ lead · api/backend"]);
   assert.equal(
     widget.handleMouse({
       type: "click",
@@ -7729,7 +7928,7 @@ test("incompatible Manager Leads retain standalone and active-work click targets
     const result = widget.handleMouse({
       type: "click",
       button: "left",
-      x: renderedRow.indexOf("feat/older"),
+      x: renderedRow.indexOf(snapshot.work.length ? "feat/older" : incompatible.displayName),
       y: 1,
       width: 120,
     });
@@ -7855,7 +8054,7 @@ test("incompatible Lead nested under a Manager is not focusable", () => {
   );
   const rows = widget.render(120).map(stripVTControlCharacters);
   assert.match(rows[2]!, /Old Lead · build mismatch/);
-  assert.match(rows[1]!, /2 compatible leads · 1 incompatible/);
+  assert.match(rows[1]!, /2 live leads · 1 incompatible/);
   assert.equal(
     widget.handleMouse({
       type: "click",
@@ -7968,7 +8167,7 @@ test("Manager widget reports incompatible child totals beyond the displayed cap"
   );
 
   const rows = widget.render(120);
-  assert.match(rows[1]!, /2 compatible leads · 40 incompatible/);
+  assert.match(rows[1]!, /2 live leads · 40 incompatible/);
   assert.ok(rows.length < 32, "the rendered child-row cap remains in effect");
 });
 
@@ -8668,12 +8867,11 @@ test("Manager mixed tree has one final connector and independent Leads share the
   };
   assert.deepEqual(renderSupervisionLeads(snapshot, 120, { role: "manager" }), [
     "? manager · pi-herdsman",
-    "├─ ◉ test/manager-lifecycle-smoke · Lead",
+    "├─ ◉ lead · api/backend · independ",
     "└─ ◫ worktree/lead-management-smoke-ping",
   ]);
   assert.deepEqual(renderSupervisionLeads(snapshot, 120, { role: "manager", ordinaryCap: 1 }), [
     "? manager · pi-herdsman",
-    "├─ ◉ test/manager-lifecycle-smoke · Lead",
-    "└─ … 1 more · /manager",
+    "└─ … 2 more · /manager",
   ]);
 });
