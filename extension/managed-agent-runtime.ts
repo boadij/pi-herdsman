@@ -1998,15 +1998,7 @@ export function registerManagedAgentInputHandlers(
         !state.activeRequestId ||
         !state.pendingAskId ||
         request.askId !== state.pendingAskId ||
-        !ask ||
-        ask.askId !== state.pendingAskId ||
-        ask.requestId !== state.activeRequestId ||
-        ask.runId !== state.runId ||
-        ask.ownerSessionId !== state.ownerSessionId ||
-        ask.workspaceId !== state.workspaceId ||
-        ask.agentLabel !== state.agentLabel ||
-        ask.paneId !== state.paneId ||
-        ask.piSessionId !== state.piSessionId
+        !ask
       ) {
         options.requestState.acknowledgeAndDiscard(
           id,

@@ -35,6 +35,7 @@ export const nativeSessions = new Map<
     id: string;
     path: string;
     entries?: unknown[];
+    branch?: unknown[];
     contextEntries?: unknown[];
     cwd?: string;
     sessionDir?: string;
@@ -463,7 +464,7 @@ mock.module("@earendil-works/pi-coding-agent", {
                 },
               },
             ],
-          getBranch: () => session?.entries ?? [],
+          getBranch: () => session?.branch ?? session?.entries ?? [],
           appendCustomEntry: (customType: string, data: unknown) => {
             session?.entries?.push({ type: "custom", customType, data });
           },
