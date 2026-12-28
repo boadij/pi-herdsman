@@ -613,8 +613,12 @@ confirmation; Git initialization is limited to explicit Manager activation.
 
 ### Worktree removal
 
-The Manager overview lists branch-based work, including paused work whose Lead
-is no longer running. It offers resume for paused work and focus or stop for a
+The Manager overview and non-TUI summary include branch-based work alongside
+ordinary Leads. The summary shows up to eight entries, with a count of the
+rest. A work row represents its assigned Lead once and opens actions with
+Enter; it does not offer a peek.
+
+The overview offers resume for paused work and focus or stop for a
 live assigned Lead, plus `Remove worktree…` for assigned projects including
 paused work. This uses the same explicitly confirmed removal operation as
 `/manager-remove <branch>`; it preserves the Git branch and Pi conversation.
@@ -712,6 +716,14 @@ runtime. While Chief, `/chief` opens the overview without refreshing the profile
 waiting for the current turn to become idle. `/chief-refresh` revalidates and
 applies the active Chief definition after the current turn becomes idle; a
 failed refresh keeps the previous profile. Refresh requires active Chief mode.
+
+The Chief overview lists direct reports and observed Leads under Managers,
+including those omitted from the compact widget. Enter focuses a verified
+selection. Nested Leads are observational: they have no peek or control actions.
+In either overview, Space peeks only when offered for a direct Lead. The peek
+distinguishes inspection in progress, unavailable inspection and empty output.
+Esc returns to the same overview.
+
 Chief accepts global definition overrides only and defaults to staff
 coordination and [Chief project lifecycle tools](chief.md#chief-project-lifecycle).
 `/chief-leave` requires active Chief mode and asks for confirmation in the TUI.

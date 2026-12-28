@@ -5710,12 +5710,32 @@ test("project work derives active, paused, or conflict from runtime placement", 
         {
           status: "matched" as const,
           path: verifiedCheckout,
-          worktree: { branch: assignment.branch },
+          worktree: { branch: assignment.branch, open_workspace_id: "child" },
         },
       ],
     ]),
     leads: [],
   });
+  assert.equal(withVerifiedPlacement[0]!.workspaceId, "child");
+  for (const workspaceId of ["child", "elsewhere"]) {
+    const [work] = projectWorkSnapshot({
+      assignments: [assignment],
+      worktrees: [],
+      placements: new Map([
+        [
+          assignment.id,
+          {
+            status: "matched" as const,
+            path: verifiedCheckout,
+            worktree: { branch: assignment.branch, open_workspace_id: workspaceId },
+          },
+        ],
+      ]),
+      leads: [lead],
+    });
+    assert.equal(work!.status, workspaceId === "child" ? "active" : "conflict");
+    assert.equal(work!.workspaceId, workspaceId === "child" ? "child" : undefined);
+  }
   assert.equal(withVerifiedPlacement[0]!.status, "paused");
   assert.equal(withVerifiedPlacement[0]!.checkoutPath, verifiedCheckout);
   assert.equal(Object.hasOwn(withVerifiedPlacement[0]!, "gitBaselineSha"), false);
@@ -5730,7 +5750,7 @@ test("project work derives active, paused, or conflict from runtime placement", 
         {
           status: "matched" as const,
           path: verifiedCheckout,
-          worktree: { branch: assignment.branch },
+          worktree: { branch: assignment.branch, open_workspace_id: "child" },
         },
       ],
     ]),
@@ -5743,6 +5763,7 @@ test("project work derives active, paused, or conflict from runtime placement", 
       },
     ],
   });
+  assert.equal(Object.hasOwn(ineligibleWithPlacement[0]!, "workspaceId"), false);
   assert.equal(ineligibleWithPlacement[0]!.status, "unknown");
   assert.equal(Object.hasOwn(ineligibleWithPlacement[0]!, "checkoutPath"), false);
   assert.equal(Object.hasOwn(ineligibleWithPlacement[0]!, "gitBaselineSha"), false);
@@ -5775,7 +5796,11 @@ test("project work derives active, paused, or conflict from runtime placement", 
       snapshot.map(({ status }) => status),
       ["conflict", "conflict"],
     );
-    assert.ok(snapshot.every((work) => !Object.hasOwn(work, "checkoutPath")));
+    assert.ok(
+      snapshot.every(
+        (work) => !Object.hasOwn(work, "checkoutPath") && !Object.hasOwn(work, "workspaceId"),
+      ),
+    );
   }
 
   const bounded = projectWorkSnapshot({
