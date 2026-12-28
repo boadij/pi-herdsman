@@ -2766,8 +2766,7 @@ export function resolveAssignmentSession(
         (entry: any) =>
           entry?.type === "custom" && entry.customType === "pi-herdsman-agent-required-evidence",
       ) as any[];
-      for (const entry of allEvidenceEntries) {
-        const record = entry?.data;
+      function validateEvidenceRecord(record: any) {
         if (
           !record ||
           record.version !== 1 ||
@@ -2819,6 +2818,7 @@ export function resolveAssignmentSession(
             "continue",
           );
       }
+      for (const entry of allEvidenceEntries) validateEvidenceRecord(entry?.data);
       const hasProjectEvidenceHistory = allEvidenceEntries.some(
         (entry) =>
           entry?.data?.projectAssignmentId !== undefined ||
@@ -3044,56 +3044,7 @@ export function resolveAssignmentSession(
         );
       if (evidenceEntries.length) {
         const record = evidenceEntries.at(-1)?.data;
-        if (
-          !record ||
-          record.version !== 1 ||
-          record.sessionId !== child.id ||
-          !validId(record.requestId) ||
-          !validId(record.runId) ||
-          !validId(record.ownerSessionId) ||
-          typeof record.workspaceId !== "string" ||
-          !record.workspaceId.trim() ||
-          typeof record.agentLabel !== "string" ||
-          !validAgentLabel(record.agentLabel) ||
-          typeof record.paneId !== "string" ||
-          !record.paneId.trim() ||
-          (record.projectAssignmentId !== undefined && !validId(record.projectAssignmentId)) ||
-          (record.evidenceAssignmentId !== undefined && !validId(record.evidenceAssignmentId)) ||
-          (record.projectAssignmentId !== undefined && record.evidenceAssignmentId === undefined) ||
-          !Array.isArray(record.inheritedEvidence) ||
-          !record.inheritedEvidence.every(isRequiredEvidence) ||
-          !Array.isArray(record.localEvidence) ||
-          !record.localEvidence.every(isRequiredEvidence) ||
-          (record.currentEvidenceIds !== undefined &&
-            (!Array.isArray(record.currentEvidenceIds) ||
-              new Set(record.currentEvidenceIds).size !== record.currentEvidenceIds.length ||
-              !record.currentEvidenceIds.every(
-                (id: unknown) =>
-                  typeof id === "string" &&
-                  record.inheritedEvidence.some((item: RequiredEvidence) => item.id === id),
-              ))) ||
-          (record.evidenceAssignmentId === undefined &&
-            (record.inheritedEvidence.length || record.localEvidence.length)) ||
-          (record.taskEvidenceId !== undefined &&
-            (!validId(record.taskEvidenceId) ||
-              record.localEvidence.filter(
-                (item: RequiredEvidence) =>
-                  item.id === record.taskEvidenceId &&
-                  "path" in item &&
-                  item.sourceAssignmentId === record.evidenceAssignmentId,
-              ).length !== 1)) ||
-          new Set(
-            [...record.inheritedEvidence, ...record.localEvidence].map(
-              (item: RequiredEvidence) => item.id,
-            ),
-          ).size !==
-            record.inheritedEvidence.length + record.localEvidence.length
-        )
-          fail(
-            "invalid_request",
-            "Saved assignment has malformed required-evidence metadata",
-            "continue",
-          );
+        validateEvidenceRecord(record);
         if (
           !identity ||
           identity.definition !== child.definition ||
