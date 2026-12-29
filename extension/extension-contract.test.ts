@@ -6543,8 +6543,10 @@ test("Manager disabled allowlist targets do not block other Agent delegation", a
             code: 0,
           }
         : args[0] === "workspace" && args[1] === "get"
-          ? (onWorkspaceGet?.(),
-            respond({ workspace: { workspace_id: WORKSPACE, worktree: null } }))
+          ? (
+              onWorkspaceGet?.(),
+              respond({ workspace: { workspace_id: WORKSPACE, worktree: null } })
+            )
           : args[0] === "worktree" && args[1] === "list"
             ? respond({
                 source: {

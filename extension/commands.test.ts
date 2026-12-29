@@ -21951,59 +21951,61 @@ test("valid managed leaf agents receive identity-only TUI presentation", async (
     },
     exec: (command, args) =>
       command === "herdr" && isApiSnapshot(args)
-        ? (changeSessionOnNextSnapshot && (currentSessionId = "replacement-agent-session"),
-          {
-            stdout: JSON.stringify({
-              id: AGENT_ID,
-              result: {
-                snapshot: {
-                  workspaces: [],
-                  agents: [
-                    agentFromState(state),
-                    {
-                      agent: "pi",
-                      workspace_id: WORKSPACE,
-                      pane_id: "lead-pane",
-                      tab_id: "lead-tab",
-                      agent_session: {
-                        source: "herdr:pi",
+        ? (
+            changeSessionOnNextSnapshot && (currentSessionId = "replacement-agent-session"),
+            {
+              stdout: JSON.stringify({
+                id: AGENT_ID,
+                result: {
+                  snapshot: {
+                    workspaces: [],
+                    agents: [
+                      agentFromState(state),
+                      {
                         agent: "pi",
-                        kind: "id",
-                        value: LEAD_SESSION_ID,
+                        workspace_id: WORKSPACE,
+                        pane_id: "lead-pane",
+                        tab_id: "lead-tab",
+                        agent_session: {
+                          source: "herdr:pi",
+                          agent: "pi",
+                          kind: "id",
+                          value: LEAD_SESSION_ID,
+                        },
                       },
-                    },
-                  ],
-                  panes: [
-                    {
-                      pane_id: state.paneId,
-                      workspace_id: WORKSPACE,
-                      cwd: state.cwd,
-                      agent_session: {
-                        source: "herdr:pi",
+                    ],
+                    panes: [
+                      {
+                        pane_id: state.paneId,
+                        workspace_id: WORKSPACE,
+                        cwd: state.cwd,
+                        agent_session: {
+                          source: "herdr:pi",
+                          agent: "pi",
+                          kind: "id",
+                          value: state.piSessionId,
+                        },
+                      },
+                      {
                         agent: "pi",
-                        kind: "id",
-                        value: state.piSessionId,
+                        pane_id: "lead-pane",
+                        workspace_id: WORKSPACE,
+                        cwd: "/tmp",
+                        agent_session: {
+                          source: "herdr:pi",
+                          agent: "pi",
+                          kind: "id",
+                          value: LEAD_SESSION_ID,
+                        },
                       },
-                    },
-                    {
-                      agent: "pi",
-                      pane_id: "lead-pane",
-                      workspace_id: WORKSPACE,
-                      cwd: "/tmp",
-                      agent_session: {
-                        source: "herdr:pi",
-                        agent: "pi",
-                        kind: "id",
-                        value: LEAD_SESSION_ID,
-                      },
-                    },
-                  ],
+                    ],
+                  },
                 },
-              },
-            }),
-            stderr: "",
-            code: 0,
-          })
+              }),
+              stderr: "",
+              code: 0,
+            }
+          )
         : command === "herdr" && isAgentList(args)
           ? {
               stdout: JSON.stringify({
