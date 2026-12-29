@@ -4853,6 +4853,10 @@ export function globalProjectAssignmentSnapshot(): Map<string, GlobalProjectAssi
   return withProjectAssignmentAuthority((snapshot) => snapshot);
 }
 
+export function globalProjectAssignmentSnapshotWait(signal: AbortSignal, onOccupied?: () => void) {
+  return withProjectAssignmentAuthorityWait(scanGlobalProjectAssignments, signal, onOccupied);
+}
+
 export type ProjectMessage = Readonly<{
   version: 2;
   id: string;

@@ -71,6 +71,7 @@ import {
   listProjectMessageHeaders,
   readProjectMessage,
   globalProjectAssignmentSnapshot,
+  globalProjectAssignmentSnapshotWait,
   withProjectAssignmentAuthorityWait,
   withProjectAssignmentAuthority,
   readPeerLeadRecord,
@@ -1465,7 +1466,12 @@ export function createLeadSessionStartRuntime(host: {
           malformedRole = true;
           await host.failClosedRole(ctx, error);
         }
-        if (sessionSignal.aborted || (explicit && !explicit.isCurrent())) return;
+        if (
+          sessionSignal.aborted ||
+          (explicit && !explicit.isCurrent()) ||
+          sessionId !== ctx.sessionManager.getSessionId()
+        )
+          return;
         host.herdRun.restoreSession(ctx.sessionManager.getEntries(), sessionId);
         let persistedRole: SessionRole = "lead";
         let hasPersistedRole = false;
@@ -2123,14 +2129,14 @@ function leadSessionKindEvidence(entries: readonly unknown[], sessionId: string)
   return {
     identity: readSessionKind(entries, sessionId),
     binding: readCoordinatorDefinitionBinding(entries, sessionId),
-    assignments: globalProjectAssignmentSnapshot(),
   };
 }
 
 function assertFreshOrdinaryLeadIdentity(ctx: ExtensionContext): void {
   const sessionId = ctx.sessionManager.getSessionId();
   const entries = ctx.sessionManager.getEntries();
-  const { identity, binding, assignments } = leadSessionKindEvidence(entries, sessionId);
+  const { identity, binding } = leadSessionKindEvidence(entries, sessionId);
+  const assignments = globalProjectAssignmentSnapshot();
   if (
     identity ||
     binding ||
@@ -4391,9 +4397,13 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
     explicit?: ExplicitCoordinatorStartup,
   ): Promise<void> => {
     const sessionId = ctx.sessionManager.getSessionId();
-    const cancelled = () => signal.aborted || (explicit !== undefined && !explicit.isCurrent());
-    if (cancelled()) return;
-    assignmentVerificationGeneration++;
+    if (signal.aborted || (explicit && !explicit.isCurrent())) return;
+    const generation = ++assignmentVerificationGeneration;
+    const cancelled = () =>
+      signal.aborted ||
+      generation !== assignmentVerificationGeneration ||
+      sessionId !== ctx.sessionManager.getSessionId() ||
+      (explicit !== undefined && !explicit.isCurrent());
     // Keep the runtime unavailable until assignment evidence agrees with identity.
     sessionKind = undefined;
     assignedLeadDefinitionName = MANAGED_LEAD_DEFINITION_NAME;
@@ -4408,7 +4418,22 @@ export function registerLeadRuntime(pi: ExtensionAPI, options: LeadRuntimeOption
       }
       releaseTerminalAdmission = release;
     }
-    const { identity, binding, assignments } = leadSessionKindEvidence(
+    const admission = releaseTerminalAdmission;
+    let assignments;
+    try {
+      assignments = await globalProjectAssignmentSnapshotWait(
+        explicit && ctx.signal ? AbortSignal.any([signal, ctx.signal]) : signal,
+        roleHost.onProjectAssignmentAuthorityWaitOccupied,
+      );
+    } catch (error) {
+      if (cancelled()) return;
+      throw error;
+    } finally {
+      if (admission && releaseTerminalAdmission === admission && cancelled())
+        revokeTerminalAdmission();
+    }
+    if (cancelled()) return;
+    const { identity, binding } = leadSessionKindEvidence(
       ctx.sessionManager.getEntries(),
       sessionId,
     );
