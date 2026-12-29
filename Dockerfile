@@ -35,7 +35,7 @@ fs.mkdirSync("/deps"); \
 fs.writeFileSync("/deps/package.json", JSON.stringify(manifest)); \
 fs.writeFileSync("/deps/package-lock.json", JSON.stringify(lock));'
 
-FROM rust:1.100.1-slim-trixie AS observer
+FROM rust:1.101.0-slim-trixie AS observer
 WORKDIR /src
 COPY extension/native/herdr-core-observer/ extension/native/herdr-core-observer/
 COPY scripts/build-herdr-core-observer.sh scripts/
