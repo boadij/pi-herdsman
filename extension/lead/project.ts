@@ -10,6 +10,9 @@ export type CoordinatorStopTarget = {
   instanceId: string;
 };
 
+type StopGeneration = Pick<CoordinatorStopTarget, "sessionId" | "role" | "instanceId">;
+type LeadPlacement = Omit<CoordinatorStopTarget, "sessionId" | "role">;
+
 import {
   CURRENT_SESSION_VERSION,
   getAgentDir,
@@ -315,20 +318,15 @@ export type LeadProjectHost = {
     ctx: ExtensionContext,
     target: HerdrRecord,
     sessionId: string,
-    signal?: AbortSignal,
-    revalidate?: (phase?: "settled") => Promise<void>,
+    signal: AbortSignal | undefined,
+    revalidate: (phase?: "settled") => Promise<void>,
   ): Promise<void>;
   stopProjectLead(
     sessionId: string,
     ctx: ExtensionContext,
-    signal?: AbortSignal,
-    assignment?: ProjectAssignment,
-    lead?: {
-      workspaceId: string;
-      paneId: string;
-      tabId: string;
-      instanceId: string;
-    },
+    signal: AbortSignal | undefined,
+    assignment: ProjectAssignment | undefined,
+    lead: LeadPlacement,
   ): Promise<AgentToolResult<any>>;
   withProjectWorkLock<T>(key: string, operation: () => Promise<T>): Promise<T>;
   leadCoordinationTools: readonly string[];
@@ -529,15 +527,18 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     return persisted;
   };
   const stopExecution = async (
-    session: string,
+    generation: StopGeneration,
+    operation: string,
     target: HerdrRecord,
     ctx: ExtensionContext,
     signal?: AbortSignal,
     heldLocks?: ReadonlySet<string>,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
     revalidate?: () => Promise<void>,
-    guardStop?: (phase?: "settled") => Promise<void>,
+    guardStop?: () => Promise<void>,
   ) => {
+    const session = generation.sessionId;
+    assertStopGeneration(generation, operation);
     const result = await host.stopOwnedAgentsForSession(
       ctx,
       session,
@@ -549,7 +550,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!result.complete) throw new Error(`Agent-tree cleanup failed: ${result.summary}`);
     // Full supervision revalidation may itself acquire a workspace lifecycle lock.
     await revalidate?.();
-    await host.stopProjectLeadPane(ctx, target, session, signal, guardStop);
+    await host.stopProjectLeadPane(ctx, target, session, signal, async (phase) => {
+      if (phase !== "settled") await guardStop?.();
+      assertStopGeneration(generation, operation, phase);
+    });
     if ((await host.liveLead(ctx, session)).length)
       throw new Error("Lead remains live after stop; work was preserved");
     let persisted = 0;
@@ -568,9 +572,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     return { result, persisted };
   };
   const assertStopGeneration = (
-    session: string,
-    role: "lead" | "manager",
-    instanceId: string,
+    { sessionId: session, role, instanceId }: StopGeneration,
+    operation: string,
     phase?: "settled",
   ) => {
     const state = host.readLeadCoordinationState(host.supervisionRuntime(), session);
@@ -579,29 +582,20 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!state && phase === "settled") return;
     if (
       !state ||
+      !instanceId ||
       state.piSessionId !== session ||
       state.role !== role ||
       state.instanceId !== instanceId
     )
       throw new Error("Coordinator role or generation changed before stop");
-    host.requireCompatibleBuild(
-      host.HERDSMAN_BUILD,
-      state.build,
-      "stop_hierarchy",
-      role + " " + session,
-    );
+    host.requireCompatibleBuild(host.HERDSMAN_BUILD, state.build, operation, role + " " + session);
   };
   const stop = async (
     session: string,
     ctx: ExtensionContext,
-    signal?: AbortSignal,
-    expected?: Pick<ProjectAssignment, "branch" | "id" | "repoKey">,
-    expectedLead?: {
-      workspaceId: string;
-      paneId: string;
-      tabId: string;
-      instanceId: string;
-    },
+    signal: AbortSignal | undefined,
+    expected: Pick<ProjectAssignment, "branch" | "id" | "repoKey"> | undefined,
+    expectedLead: LeadPlacement,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
     revalidate?: () => Promise<void>,
     guardStop?: () => Promise<void>,
@@ -641,22 +635,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         scope.workspaceIds.includes(agent.workspace_id),
       );
       if (live.length !== 1) throw new Error("Exact live Lead was not found or is ambiguous");
-      if (expectedLead) {
-        const state = host.readLeadCoordinationState(host.supervisionRuntime(), session);
-        if (
-          live[0].workspace_id !== expectedLead.workspaceId ||
-          live[0].pane_id !== expectedLead.paneId ||
-          live[0].tab_id !== expectedLead.tabId ||
-          state?.instanceId !== expectedLead.instanceId
-        )
-          throw new Error("Lead changed before stop");
-        host.requireCompatibleBuild(
-          host.HERDSMAN_BUILD,
-          state?.build,
-          "stop_lead",
-          `Lead ${session}`,
-        );
-      }
+      if (
+        live[0].workspace_id !== expectedLead.workspaceId ||
+        live[0].pane_id !== expectedLead.paneId ||
+        live[0].tab_id !== expectedLead.tabId
+      )
+        throw new Error("Lead changed before stop");
       const currentManager = await host.currentManager(ctx);
       if (
         !currentManager ||
@@ -667,19 +651,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         throw new Error("Manager or project assignment changed before stop");
       await revalidate?.();
       const stopped = await stopExecution(
-        session,
+        { sessionId: session, role: "lead", instanceId: expectedLead.instanceId },
+        "stop_lead",
         live[0],
         ctx,
         signal,
         heldLocks,
         observe,
         revalidate,
-        revalidate && expectedLead
-          ? async (phase) => {
-              if (phase !== "settled") await guardStop?.();
-              assertStopGeneration(session, "lead", expectedLead.instanceId, phase);
-            }
-          : undefined,
+        guardStop,
       );
       return {
         content: [
@@ -726,7 +706,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
   ) => {
     const verify = async () => {
       await revalidate();
-      assertStopGeneration(target.sessionId, target.role, target.instanceId);
+      assertStopGeneration(target, "stop_hierarchy");
       const live = await host.liveLead(ctx, target.sessionId);
       const exact = live[0];
       if (
@@ -747,7 +727,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       async (heldLocks) => {
         const exact = await verify();
         const stopped = await stopExecution(
-          target.sessionId,
+          target,
+          "stop_hierarchy",
           exact,
           ctx,
           signal,
@@ -756,10 +737,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           async () => {
             await verify();
           },
-          async (phase) => {
-            if (phase !== "settled") await guardStop?.();
-            assertStopGeneration(target.sessionId, target.role, target.instanceId, phase);
-          },
+          guardStop,
         );
         return {
           closures: stopped.result.closures?.length ?? 0,
@@ -946,7 +924,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const leads = await host.liveLead(ctx, assignment.id);
     if (leads.length > 1)
       throw new Error("Assigned Lead identity is ambiguous; worktree preserved");
-    let leadInstanceId: string | undefined;
+    let selected: { liveLead: HerdrRecord; generation: StopGeneration } | undefined;
     if (leads.length === 1) {
       const lead = leads[0]!;
       const state = host.readLeadCoordinationState(host.supervisionRuntime(), assignment.id);
@@ -964,7 +942,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         state.piSessionId !== assignment.id
       )
         throw new Error("Assigned Lead placement is ambiguous; worktree preserved");
-      leadInstanceId = state.instanceId;
+      selected = {
+        liveLead: lead,
+        generation: { sessionId: assignment.id, role: "lead", instanceId: state.instanceId },
+      };
     }
     return {
       manager,
@@ -973,8 +954,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       checkoutPath,
       checkedOutBranch: typeof worktree.branch === "string" ? worktree.branch : undefined,
       sourceCheckoutPath: topology.source.source_checkout_path,
-      liveLead: leads[0],
-      leadInstanceId,
+      ...(selected ?? { liveLead: undefined, generation: undefined }),
     };
   };
   const withCandidateLeadQuiesced = <T>(
@@ -1005,7 +985,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         (before.workspace_id !== after.workspace_id ||
           before.pane_id !== after.pane_id ||
           before.tab_id !== after.tab_id ||
-          candidate.leadInstanceId !== current.leadInstanceId))
+          candidate.generation?.instanceId !== current.generation?.instanceId))
     )
       throw new Error("Assigned Lead changed; select the removal target again");
   };
@@ -1165,7 +1145,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     signal?: AbortSignal,
     options: {
       expected?: PendingRemoval;
-      preauthorized?: boolean;
+      modelRequest?: boolean;
       integration?: {
         assignmentId: string;
         sourceHead: string;
@@ -1190,9 +1170,90 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     )
       throw new Error("Pending removal target changed; worktree preserved");
     await assertNoUnrelatedPiExecution(candidate, ctx, operationSignal);
-    const preauthorized = isWorktreeRemovalPreapproved(candidate.manager.repoKey);
+    operationSignal?.throwIfAborted();
     const integrated = options.integration;
-    const usedRemovalPreapproval = preauthorized && !integrated;
+    const usedRemovalPreapproval =
+      !integrated && isWorktreeRemovalPreapproved(candidate.manager.repoKey);
+    if (options.modelRequest && !usedRemovalPreapproval) {
+      if (!ctx.hasUI) throw new Error("Worktree removal approval requires an interactive UI");
+      const pending: PendingRemoval = {
+        id: randomUUID(),
+        branch,
+        repoKey: candidate.manager.repoKey,
+        assignmentId: candidate.assignment.id,
+        checkoutPath: candidate.checkoutPath,
+        checkedOutBranch: candidate.checkedOutBranch,
+        sessionId: ctx.sessionManager.getSessionId(),
+      };
+      const verifiedAgain = await inspectRemovalTarget(branch, ctx, operationSignal, true);
+      const currentManager = await host.currentManager(ctx);
+      operationSignal?.throwIfAborted();
+      if (
+        activeRole() !== "manager" ||
+        pending.sessionId !== ctx.sessionManager.getSessionId() ||
+        !currentManager ||
+        !host.sameManagerDescriptor(currentManager, candidate.manager) ||
+        verifiedAgain.assignment.id !== pending.assignmentId ||
+        verifiedAgain.checkoutPath !== pending.checkoutPath ||
+        verifiedAgain.checkedOutBranch !== pending.checkedOutBranch ||
+        verifiedAgain.manager.repoKey !== pending.repoKey
+      )
+        throw new Error("Manager authority changed while preparing approval");
+      const existing = pendingRemovals(ctx).get(branch);
+      const request =
+        existing?.repoKey === pending.repoKey &&
+        existing.assignmentId === pending.assignmentId &&
+        existing.checkoutPath === pending.checkoutPath &&
+        existing.checkedOutBranch === pending.checkedOutBranch
+          ? existing
+          : pending;
+      if (request === pending)
+        host.pi.appendEntry(REMOVAL_ENTRY, {
+          version: 1,
+          action: "request",
+          ...pending,
+        });
+      updateRemovalStatus(ctx);
+      if (request === pending)
+        ctx.ui.notify(
+          `Worktree removal of ${pending.branch} awaits approval. Review with /manager-remove.`,
+          "info",
+        );
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Removal of ${branch} awaits human approval (request ${request.id}). Review it with /manager-remove.`,
+          },
+        ],
+        details: {
+          ok: false,
+          action: "remove",
+          branch,
+          confirmation_required: true,
+          pending: true,
+          request_id: request.id,
+        },
+      };
+    }
+    const integrationVerified = async (target: typeof candidate) => {
+      if (!integrated || target.sourceCheckoutPath !== integrated.targetPath) return false;
+      const ref = `refs/heads/${integrated.targetBranch}`;
+      const git = { cwd: target.sourceCheckoutPath, signal: operationSignal, timeout: 10_000 };
+      const [source, ancestor, targetBranch] = await Promise.all([
+        host.pi.exec("git", ["rev-parse", "HEAD"], { ...git, cwd: target.checkoutPath }),
+        host.pi.exec("git", ["merge-base", "--is-ancestor", integrated.sourceHead, ref], git),
+        host.pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], git),
+      ]);
+      operationSignal?.throwIfAborted();
+      return (
+        [source, ancestor, targetBranch].every(
+          (result) => result.code === 0 && !result.killed && !result.stderr?.trim(),
+        ) &&
+        source.stdout?.trim() === integrated.sourceHead &&
+        targetBranch.stdout?.trim() === ref
+      );
+    };
     const mergeAuthorized = () =>
       !!integrated && effectiveMergePolicy(host.readConfig(), candidate.manager.repoKey).enabled;
     if (integrated) {
@@ -1203,39 +1264,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         !integrated.targetBranch
       )
         throw new Error("Verified integration authorization is stale; worktree preserved");
-      const integratedTargetRef = `refs/heads/${integrated.targetBranch}`;
-      const [source, target] = await Promise.all([
-        host.pi.exec("git", ["rev-parse", "HEAD"], {
-          cwd: candidate.checkoutPath,
-          signal: operationSignal,
-          timeout: 10_000,
-        }),
-        host.pi.exec(
-          "git",
-          ["merge-base", "--is-ancestor", integrated.sourceHead, integratedTargetRef],
-          { cwd: candidate.sourceCheckoutPath, signal: operationSignal, timeout: 10_000 },
-        ),
-      ]);
-      const branch = await host.pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], {
-        cwd: candidate.sourceCheckoutPath,
-        signal: operationSignal,
-        timeout: 10_000,
-      });
-      if (
-        source.code !== 0 ||
-        String(source.stdout ?? "").trim() !== integrated.sourceHead ||
-        target.code !== 0 ||
-        target.killed ||
-        branch.code !== 0 ||
-        branch.killed ||
-        branch.stderr?.trim() ||
-        String(branch.stdout ?? "").trim() !== integratedTargetRef
-      )
+      if (!(await integrationVerified(candidate)))
         throw new Error("Integrated source or target could not be reverified; worktree preserved");
     }
     if (usedRemovalPreapproval && !isWorktreeRemovalPreapproved(candidate.manager.repoKey))
       throw new Error("Project removal preauthorization was revoked");
-    const bypass = preauthorized || !!integrated;
+    const bypass = usedRemovalPreapproval || !!integrated;
     if (!bypass && !ctx.hasUI)
       throw new Error("Worktree removal requires interactive confirmation");
     const answer = bypass
@@ -1289,6 +1323,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 const current = await inspectRemovalTarget(branch, ctx, operationSignal, true);
                 if (
                   current.assignment.id !== candidate.assignment.id ||
+                  current.checkedOutBranch !== candidate.checkedOutBranch ||
                   !sameDirectory(current.checkoutPath, candidate.checkoutPath) ||
                   !host.sameManagerDescriptor(current.manager, candidate.manager)
                 )
@@ -1311,7 +1346,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     )
                       throw new Error("Project removal preauthorization was revoked");
                     await stopExecution(
-                      current.assignment.id,
+                      current.generation,
+                      "remove_worktree",
                       current.liveLead,
                       ctx,
                       operationSignal,
@@ -1372,6 +1408,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 }
                 if (
                   final.assignment.id !== current.assignment.id ||
+                  final.checkedOutBranch !== current.checkedOutBranch ||
+                  !host.sameManagerDescriptor(final.manager, current.manager) ||
                   final.worktree.open_workspace_id !== workspaceId ||
                   !sameDirectory(final.checkoutPath, current.checkoutPath)
                 )
@@ -1387,44 +1425,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                       (!mergeAuthorized() || final.assignment.id !== integrated.assignmentId))
                   )
                     throw new Error("Project removal preauthorization was revoked");
-                  if (integrated) {
-                    const integratedTargetRef = `refs/heads/${integrated.targetBranch}`;
-                    const [source, target, targetBranch] = await Promise.all([
-                      host.pi.exec("git", ["rev-parse", "HEAD"], {
-                        cwd: final.checkoutPath,
-                        signal: operationSignal,
-                        timeout: 10_000,
-                      }),
-                      host.pi.exec(
-                        "git",
-                        ["merge-base", "--is-ancestor", integrated.sourceHead, integratedTargetRef],
-                        {
-                          cwd: final.sourceCheckoutPath,
-                          signal: operationSignal,
-                          timeout: 10_000,
-                        },
-                      ),
-                      host.pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], {
-                        cwd: final.sourceCheckoutPath,
-                        signal: operationSignal,
-                        timeout: 10_000,
-                      }),
-                    ]);
-                    if (
-                      source.code !== 0 ||
-                      source.killed ||
-                      String(source.stdout ?? "").trim() !== integrated.sourceHead ||
-                      target.code !== 0 ||
-                      target.killed ||
-                      targetBranch.code !== 0 ||
-                      targetBranch.killed ||
-                      targetBranch.stderr?.trim() ||
-                      String(targetBranch.stdout ?? "").trim() !== integratedTargetRef
-                    )
-                      throw new Error(
-                        "Integrated source or target changed before removal; worktree preserved",
-                      );
-                  }
+                  if (integrated && !(await integrationVerified(final)))
+                    throw new Error(
+                      "Integrated source or target changed before removal; worktree preserved",
+                    );
+                  if (integrated && !mergeAuthorized())
+                    throw new Error("Project removal preauthorization was revoked");
                   return {
                     result: await host.runHerdr(
                       host.pi,
@@ -2934,7 +2940,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 assertExpectedTargetHead(await readTargetHead(targetPath));
                 if (stopTarget.liveLead)
                   await stopExecution(
-                    stopTarget.assignment.id,
+                    stopTarget.generation,
+                    "merge",
                     stopTarget.liveLead,
                     ctx,
                     operationSignal,
@@ -5454,79 +5461,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         signal,
       );
     }
-    if (params.action === "remove") {
-      if (activeRole() !== "manager") throw new Error("Only Managers can remove project worktrees");
-      const operationSignal = signal ?? ctx.signal;
-      operationSignal?.throwIfAborted();
-      const target = await inspectRemovalTarget(params.branch, ctx, operationSignal, true);
-      await assertNoUnrelatedPiExecution(target, ctx, operationSignal);
-      if (isWorktreeRemovalPreapproved(target.manager.repoKey))
-        return removeWorktree(params.branch, ctx, operationSignal, {
-          preauthorized: true,
-        });
-      if (!ctx.hasUI) throw new Error("Worktree removal approval requires an interactive UI");
-      const pending: PendingRemoval = {
-        id: randomUUID(),
-        branch: params.branch,
-        repoKey: target.manager.repoKey,
-        assignmentId: target.assignment.id,
-        checkoutPath: target.checkoutPath,
-        checkedOutBranch: target.checkedOutBranch,
-        sessionId: ctx.sessionManager.getSessionId(),
-      };
-      const verifiedAgain = await inspectRemovalTarget(params.branch, ctx, operationSignal, true);
-      if (
-        host.activeRole() !== "manager" ||
-        pending.sessionId !== ctx.sessionManager.getSessionId()
-      )
-        throw new Error("Manager authority changed while preparing approval");
-      const currentManager = await host.currentManager(ctx);
-      if (
-        !currentManager ||
-        !host.sameManagerDescriptor(currentManager, target.manager) ||
-        verifiedAgain.assignment.id !== pending.assignmentId ||
-        verifiedAgain.checkoutPath !== pending.checkoutPath ||
-        verifiedAgain.checkedOutBranch !== pending.checkedOutBranch ||
-        verifiedAgain.manager.repoKey !== pending.repoKey
-      )
-        throw new Error("Manager authority changed while preparing approval");
-      const existing = pendingRemovals(ctx).get(params.branch);
-      const request =
-        existing?.repoKey === pending.repoKey &&
-        existing.assignmentId === pending.assignmentId &&
-        existing.checkoutPath === pending.checkoutPath &&
-        existing.checkedOutBranch === pending.checkedOutBranch
-          ? existing
-          : pending;
-      if (request === pending)
-        host.pi.appendEntry(REMOVAL_ENTRY, {
-          version: 1,
-          action: "request",
-          ...pending,
-        });
-      updateRemovalStatus(ctx);
-      if (request === pending)
-        ctx.ui.notify(
-          `Worktree removal of ${pending.branch} awaits approval. Review with /manager-remove.`,
-          "info",
-        );
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Removal of ${params.branch} awaits human approval (request ${request.id}). Review it with /manager-remove.`,
-          },
-        ],
-        details: {
-          ok: false,
-          action: "remove",
-          branch: params.branch,
-          confirmation_required: true,
-          pending: true,
-          request_id: request.id,
-        },
-      };
-    }
+    if (params.action === "remove")
+      return removeWorktree(params.branch, ctx, signal, { modelRequest: true });
     if (params.action === "stop") {
       if (activeRole() !== "manager") throw new Error("Only Managers can control project work");
       if (!params.branch?.trim()) throw new Error("Provide the exact assigned branch");
@@ -6478,7 +6414,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     for (const request of pendingRemovals(ctx).values()) resolvePendingRemoval(request, ctx);
   };
   return {
-    stopExecution,
     persistStopClosures: async (
       ctx: ExtensionContext,
       closures: NonNullable<import("../agent-controller.ts").StopOwnedAgentsResult["closures"]>,

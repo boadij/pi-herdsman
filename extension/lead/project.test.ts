@@ -417,6 +417,9 @@ test("stop Lead observes liveness after waiting for project-work serialization",
   const gate = new Promise<void>((resolve) => (release = resolve));
   let waitingForProjectWork = false;
   let liveCalls = 0;
+  let instanceId: string | undefined = "lead-instance";
+  let beforeSignal: string | undefined = instanceId;
+  let signals = 0;
   let quiescedWorkspace: string | undefined;
   let runtime: ReturnType<typeof createLeadProjectRuntime>;
   runtime = createLeadProjectRuntime({
@@ -469,10 +472,8 @@ test("stop Lead observes liveness after waiting for project-work serialization",
       liveCalls++;
       return waitingForProjectWork ? [] : liveCalls <= 2 ? [lead] : [];
     },
-    readLeadCoordinationState: () => ({
-      instanceId: "lead-instance",
-      build: HERDSMAN_BUILD,
-    }),
+    readLeadCoordinationState: () =>
+      instanceId && { role: "lead", piSessionId: assignment.id, instanceId, build: HERDSMAN_BUILD },
     requireCompatibleBuild: () => {},
     withProjectWorkLock: async (_key: string, operation: () => Promise<any>) => {
       waitingForProjectWork = true;
@@ -496,7 +497,17 @@ test("stop Lead observes liveness after waiting for project-work serialization",
       operation: () => Promise<unknown>,
     ) => operation(),
     stopOwnedAgentsForSession: async () => ({ complete: true, closures: [] }),
-    stopProjectLeadPane: async () => {},
+    stopProjectLeadPane: async (
+      _ctx: unknown,
+      _target: unknown,
+      _session: string,
+      _signal: unknown,
+      guard?: () => Promise<void>,
+    ) => {
+      instanceId = beforeSignal;
+      await guard?.();
+      signals++;
+    },
     stopProjectLead: (...args: Parameters<typeof runtime.stop>) => runtime.stop(...args),
   } as any);
 
@@ -514,6 +525,23 @@ test("stop Lead observes liveness after waiting for project-work serialization",
   assert.equal(result.details.ok, true);
   assert.equal(quiescedWorkspace, lead.workspace_id);
   assert.equal(liveCalls, 3);
+  assert.equal(signals, 1);
+
+  for (beforeSignal of ["replacement", undefined]) {
+    liveCalls = 0;
+    instanceId = "lead-instance";
+    await assert.rejects(
+      runtime.executeStaff(
+        "stop",
+        { action: "stop", branch: assignment.branch },
+        undefined,
+        undefined,
+        ctx,
+      ),
+      /Coordinator role or generation changed before stop/,
+    );
+    assert.equal(signals, 1, "must not signal a replaced or unverified Lead in the same pane");
+  }
 });
 
 test("Coordinator shutdown preserves observed Agent progress when its tree cannot settle", async () => {
