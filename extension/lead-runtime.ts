@@ -7902,13 +7902,14 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
       if (result) ctx.ui.notify(host.formatSupervisionNotification(result.snapshot, result.status));
       return;
     }
+    type Report = ReturnType<typeof host.presentationReports>[number];
     type Selection =
       | {
           kind: "project";
           branch: string;
           session: string;
           status: string;
-          liveLead: boolean;
+          liveLead?: Report;
           renderedIdentity?: string;
           incompatible: boolean;
         }
@@ -7916,6 +7917,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           kind: "lead";
           session: string;
           label: string;
+          liveLead?: Report;
           renderedIdentity: string;
           parentSessionId?: string;
           renderedParentIdentity?: string;
@@ -7931,7 +7933,6 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         const sessionId = ctx.sessionManager.getSessionId();
         let mode: "overview" | "peek" = "overview";
         let peekRequest = 0;
-        type Report = ReturnType<typeof host.presentationReports>[number];
         type Row = SelectItem & { selection?: Selection; direct?: Report };
         let row: Row | undefined;
         let peekLead: Report | undefined;
@@ -8077,7 +8078,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                   branch: work.branch,
                   session: work.session,
                   status: work.status,
-                  liveLead: !!lead,
+                  liveLead: lead,
                   incompatible: !!mismatch,
                   renderedIdentity: lead && supervisionFocusIdentity(lead),
                 },
@@ -8114,6 +8115,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
                   ? {
                       kind: "lead",
                       session: lead.lead,
+                      liveLead: lead,
                       label,
                       relationship: lead.relationship,
                       incompatible: !!mismatch,
@@ -8354,6 +8356,20 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
         return component;
       });
       if (!selection || generation(ctx) !== expectedGeneration) return;
+      const stopSelection = () => {
+        const lead = selection.liveLead;
+        if (lead?.role !== "lead" || lead.lead !== selection.session)
+          throw new Error("Assigned Lead identity is unavailable");
+        const { workspaceId, paneId, tabId, instanceId } = lead;
+        if (!workspaceId || !paneId || !tabId || !instanceId)
+          throw new Error("Assigned Lead identity is unavailable");
+        return uiActions.stopProjectLead(selection.session, ctx, ctx.signal, undefined, {
+          workspaceId,
+          paneId,
+          tabId,
+          instanceId,
+        });
+      };
       const focusSelection = () =>
         focusLead(
           ctx,
@@ -8378,7 +8394,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
               await focusSelection();
               return;
             }
-            await uiActions.stopProjectLead(selection.session, ctx, ctx.signal);
+            await stopSelection();
           } catch (error) {
             ctx.ui.notify(String(error).replace(/^Error: /u, ""), "error");
           }
@@ -8419,7 +8435,7 @@ export function createLeadSupervisionRuntime(host: LeadSupervisionHost) {
           await focusSelection();
           return;
         }
-        if (action === "stop") await uiActions.stopProjectLead(selection.session, ctx, ctx.signal);
+        if (action === "stop") await stopSelection();
         else if (action === "resume") {
           const message = await ctx.ui.input(`Resume instruction for ${selection.branch}`);
           if (!message?.trim()) continue;

@@ -9324,7 +9324,7 @@ test("continuation revalidates saved Agent identity before admitting a request",
   }
 });
 
-test("scoped historical continuation rejects conflicting accepted evidence markers", () => {
+test("scoped historical continuation validates both evidence history and selected branch markers", () => {
   const id = randomUUID();
   const requestId = randomUUID();
   const runId = randomUUID();
@@ -9378,11 +9378,29 @@ test("scoped historical continuation rejects conflicting accepted evidence marke
   realFs.writeFileSync(path, "{}", "utf8");
   const mailbox = agentMailboxPath(WORKSPACE, label);
   try {
+    const resolveSaved = () => resolveAssignmentSession(fakeContext([terminal]) as any, id);
+    assert.equal(resolveSaved().id, id);
+
+    const malformed = {
+      ...evidence,
+      data: { ...evidence.data, currentEvidenceIds: [randomUUID()] },
+    };
+    nativeSessions.set(id, { ...session, branch: [malformed] });
+    assert.throws(resolveSaved, /malformed required-evidence metadata/);
+
+    nativeSessions.set(id, {
+      ...session,
+      entries: [
+        { ...malformed, data: { ...malformed.data, requestId: randomUUID() } },
+        ...session.entries,
+      ],
+      branch: session.entries,
+    });
+    assert.throws(resolveSaved, /malformed required-evidence metadata/);
+
+    nativeSessions.set(id, session);
     conflictingEvidence.data.evidenceAssignmentId = randomUUID();
-    assert.throws(
-      () => resolveAssignmentSession(fakeContext([terminal]) as any, id),
-      /conflicting accepted evidence metadata/,
-    );
+    assert.throws(resolveSaved, /conflicting accepted evidence metadata/);
   } finally {
     nativeSessions.clear();
     realFs.rmSync(path, { force: true });
