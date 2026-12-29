@@ -3067,6 +3067,7 @@ test("agent await_owner blocks settlement and reply resumes the same assignment"
     agent.events.get("input")![0]({ text: controlMarker(assignment.requestId) }, context),
     { action: "transform", text: assignment.text },
   );
+  removeRequest(mailbox, assignment.requestId);
   branch[0] = {
     type: "message",
     message: {
@@ -3204,6 +3205,19 @@ test("agent await_owner blocks settlement and reply resumes the same assignment"
     text: "Use ALPHA.",
     createdAt: Date.now(),
   };
+  const stale = { ...reply, requestId: randomUUID(), askId: competingAsk.askId };
+  writeRequest(mailbox, stale);
+  assert.deepEqual(
+    agent.events.get("input")![0]({ text: controlMarker(stale.requestId) }, context),
+    { action: "handled" },
+  );
+  const rejected = readAgentState(mailbox)!;
+  assert.equal(rejected.lastAck?.requestId, stale.requestId);
+  assert.equal(rejected.lastAck?.accepted, false);
+  assert.equal(rejected.lastAck?.code, "identity");
+  assert.equal(readRequest(mailbox, stale.requestId), undefined);
+  assert.deepEqual(readPendingAsk(mailbox, rejected), originalAsk);
+
   pumpReply = true;
   writeRequest(mailbox, reply);
   emitMailboxChange(mailbox, `request-${reply.requestId}.json`);
