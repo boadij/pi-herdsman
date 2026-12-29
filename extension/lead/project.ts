@@ -10,6 +10,9 @@ export type CoordinatorStopTarget = {
   instanceId: string;
 };
 
+type StopGeneration = Pick<CoordinatorStopTarget, "sessionId" | "role" | "instanceId">;
+type LeadPlacement = Omit<CoordinatorStopTarget, "sessionId" | "role">;
+
 import {
   CURRENT_SESSION_VERSION,
   getAgentDir,
@@ -315,20 +318,15 @@ export type LeadProjectHost = {
     ctx: ExtensionContext,
     target: HerdrRecord,
     sessionId: string,
-    signal?: AbortSignal,
-    revalidate?: (phase?: "settled") => Promise<void>,
+    signal: AbortSignal | undefined,
+    revalidate: (phase?: "settled") => Promise<void>,
   ): Promise<void>;
   stopProjectLead(
     sessionId: string,
     ctx: ExtensionContext,
-    signal?: AbortSignal,
-    assignment?: ProjectAssignment,
-    lead?: {
-      workspaceId: string;
-      paneId: string;
-      tabId: string;
-      instanceId: string;
-    },
+    signal: AbortSignal | undefined,
+    assignment: ProjectAssignment | undefined,
+    lead: LeadPlacement,
   ): Promise<AgentToolResult<any>>;
   withProjectWorkLock<T>(key: string, operation: () => Promise<T>): Promise<T>;
   leadCoordinationTools: readonly string[];
@@ -529,15 +527,18 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     return persisted;
   };
   const stopExecution = async (
-    session: string,
+    generation: StopGeneration,
+    operation: string,
     target: HerdrRecord,
     ctx: ExtensionContext,
     signal?: AbortSignal,
     heldLocks?: ReadonlySet<string>,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
     revalidate?: () => Promise<void>,
-    guardStop?: (phase?: "settled") => Promise<void>,
+    guardStop?: () => Promise<void>,
   ) => {
+    const session = generation.sessionId;
+    assertStopGeneration(generation, operation);
     const result = await host.stopOwnedAgentsForSession(
       ctx,
       session,
@@ -549,7 +550,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!result.complete) throw new Error(`Agent-tree cleanup failed: ${result.summary}`);
     // Full supervision revalidation may itself acquire a workspace lifecycle lock.
     await revalidate?.();
-    await host.stopProjectLeadPane(ctx, target, session, signal, guardStop);
+    await host.stopProjectLeadPane(ctx, target, session, signal, async (phase) => {
+      if (phase !== "settled") await guardStop?.();
+      assertStopGeneration(generation, operation, phase);
+    });
     if ((await host.liveLead(ctx, session)).length)
       throw new Error("Lead remains live after stop; work was preserved");
     let persisted = 0;
@@ -568,9 +572,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     return { result, persisted };
   };
   const assertStopGeneration = (
-    session: string,
-    role: "lead" | "manager",
-    instanceId: string,
+    { sessionId: session, role, instanceId }: StopGeneration,
+    operation: string,
     phase?: "settled",
   ) => {
     const state = host.readLeadCoordinationState(host.supervisionRuntime(), session);
@@ -579,29 +582,20 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     if (!state && phase === "settled") return;
     if (
       !state ||
+      !instanceId ||
       state.piSessionId !== session ||
       state.role !== role ||
       state.instanceId !== instanceId
     )
       throw new Error("Coordinator role or generation changed before stop");
-    host.requireCompatibleBuild(
-      host.HERDSMAN_BUILD,
-      state.build,
-      "stop_hierarchy",
-      role + " " + session,
-    );
+    host.requireCompatibleBuild(host.HERDSMAN_BUILD, state.build, operation, role + " " + session);
   };
   const stop = async (
     session: string,
     ctx: ExtensionContext,
-    signal?: AbortSignal,
-    expected?: Pick<ProjectAssignment, "branch" | "id" | "repoKey">,
-    expectedLead?: {
-      workspaceId: string;
-      paneId: string;
-      tabId: string;
-      instanceId: string;
-    },
+    signal: AbortSignal | undefined,
+    expected: Pick<ProjectAssignment, "branch" | "id" | "repoKey"> | undefined,
+    expectedLead: LeadPlacement,
     observe?: (result: StopOwnedAgentsResult, proofs: number) => void,
     revalidate?: () => Promise<void>,
     guardStop?: () => Promise<void>,
@@ -641,22 +635,12 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         scope.workspaceIds.includes(agent.workspace_id),
       );
       if (live.length !== 1) throw new Error("Exact live Lead was not found or is ambiguous");
-      if (expectedLead) {
-        const state = host.readLeadCoordinationState(host.supervisionRuntime(), session);
-        if (
-          live[0].workspace_id !== expectedLead.workspaceId ||
-          live[0].pane_id !== expectedLead.paneId ||
-          live[0].tab_id !== expectedLead.tabId ||
-          state?.instanceId !== expectedLead.instanceId
-        )
-          throw new Error("Lead changed before stop");
-        host.requireCompatibleBuild(
-          host.HERDSMAN_BUILD,
-          state?.build,
-          "stop_lead",
-          `Lead ${session}`,
-        );
-      }
+      if (
+        live[0].workspace_id !== expectedLead.workspaceId ||
+        live[0].pane_id !== expectedLead.paneId ||
+        live[0].tab_id !== expectedLead.tabId
+      )
+        throw new Error("Lead changed before stop");
       const currentManager = await host.currentManager(ctx);
       if (
         !currentManager ||
@@ -667,19 +651,15 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         throw new Error("Manager or project assignment changed before stop");
       await revalidate?.();
       const stopped = await stopExecution(
-        session,
+        { sessionId: session, role: "lead", instanceId: expectedLead.instanceId },
+        "stop_lead",
         live[0],
         ctx,
         signal,
         heldLocks,
         observe,
         revalidate,
-        revalidate && expectedLead
-          ? async (phase) => {
-              if (phase !== "settled") await guardStop?.();
-              assertStopGeneration(session, "lead", expectedLead.instanceId, phase);
-            }
-          : undefined,
+        guardStop,
       );
       return {
         content: [
@@ -726,7 +706,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
   ) => {
     const verify = async () => {
       await revalidate();
-      assertStopGeneration(target.sessionId, target.role, target.instanceId);
+      assertStopGeneration(target, "stop_hierarchy");
       const live = await host.liveLead(ctx, target.sessionId);
       const exact = live[0];
       if (
@@ -747,7 +727,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       async (heldLocks) => {
         const exact = await verify();
         const stopped = await stopExecution(
-          target.sessionId,
+          target,
+          "stop_hierarchy",
           exact,
           ctx,
           signal,
@@ -756,10 +737,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
           async () => {
             await verify();
           },
-          async (phase) => {
-            if (phase !== "settled") await guardStop?.();
-            assertStopGeneration(target.sessionId, target.role, target.instanceId, phase);
-          },
+          guardStop,
         );
         return {
           closures: stopped.result.closures?.length ?? 0,
@@ -946,7 +924,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     const leads = await host.liveLead(ctx, assignment.id);
     if (leads.length > 1)
       throw new Error("Assigned Lead identity is ambiguous; worktree preserved");
-    let leadInstanceId: string | undefined;
+    let selected: { liveLead: HerdrRecord; generation: StopGeneration } | undefined;
     if (leads.length === 1) {
       const lead = leads[0]!;
       const state = host.readLeadCoordinationState(host.supervisionRuntime(), assignment.id);
@@ -964,7 +942,10 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         state.piSessionId !== assignment.id
       )
         throw new Error("Assigned Lead placement is ambiguous; worktree preserved");
-      leadInstanceId = state.instanceId;
+      selected = {
+        liveLead: lead,
+        generation: { sessionId: assignment.id, role: "lead", instanceId: state.instanceId },
+      };
     }
     return {
       manager,
@@ -973,8 +954,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
       checkoutPath,
       checkedOutBranch: typeof worktree.branch === "string" ? worktree.branch : undefined,
       sourceCheckoutPath: topology.source.source_checkout_path,
-      liveLead: leads[0],
-      leadInstanceId,
+      ...(selected ?? { liveLead: undefined, generation: undefined }),
     };
   };
   const withCandidateLeadQuiesced = <T>(
@@ -1005,7 +985,7 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
         (before.workspace_id !== after.workspace_id ||
           before.pane_id !== after.pane_id ||
           before.tab_id !== after.tab_id ||
-          candidate.leadInstanceId !== current.leadInstanceId))
+          candidate.generation?.instanceId !== current.generation?.instanceId))
     )
       throw new Error("Assigned Lead changed; select the removal target again");
   };
@@ -1366,7 +1346,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                     )
                       throw new Error("Project removal preauthorization was revoked");
                     await stopExecution(
-                      current.assignment.id,
+                      current.generation,
+                      "remove_worktree",
                       current.liveLead,
                       ctx,
                       operationSignal,
@@ -2959,7 +2940,8 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
                 assertExpectedTargetHead(await readTargetHead(targetPath));
                 if (stopTarget.liveLead)
                   await stopExecution(
-                    stopTarget.assignment.id,
+                    stopTarget.generation,
+                    "merge",
                     stopTarget.liveLead,
                     ctx,
                     operationSignal,
@@ -6432,7 +6414,6 @@ export function createLeadProjectRuntime(host: LeadProjectHost) {
     for (const request of pendingRemovals(ctx).values()) resolvePendingRemoval(request, ctx);
   };
   return {
-    stopExecution,
     persistStopClosures: async (
       ctx: ExtensionContext,
       closures: NonNullable<import("../agent-controller.ts").StopOwnedAgentsResult["closures"]>,
