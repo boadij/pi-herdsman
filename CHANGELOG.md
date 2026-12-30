@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.63.0](https://github.com/boadij/pi-herdsman/compare/v0.62.0...v0.63.0) (2026-12-29)
+
+
+### Features
+
+* **agents:** expose configured and inherited execution preferences ([#1459](https://github.com/boadij/pi-herdsman/issues/1459)) ([@boadij](https://github.com/boadij)) ([37912dc](https://github.com/boadij/pi-herdsman/commit/37912dc76a58254038abee8b95a4404e0446e4ac))
+
+
+### Fixes
+
+* **ci:** diagnose merge candidate identity mismatches ([#1454](https://github.com/boadij/pi-herdsman/issues/1454)) ([@boadij](https://github.com/boadij)) ([b4d82ba](https://github.com/boadij/pi-herdsman/commit/b4d82ba030a4c604f041e2d725d5c0cde2f01e6a))
+* **definitions:** show ignored Coordinator files during inspection ([#1457](https://github.com/boadij/pi-herdsman/issues/1457)) ([@boadij](https://github.com/boadij)) ([790dd1f](https://github.com/boadij/pi-herdsman/commit/790dd1f8d60a9143af9dbd483ec3aac35665de49))
+* **lead:** wait for assignment authority during startup ([#1476](https://github.com/boadij/pi-herdsman/issues/1476)) ([@boadij](https://github.com/boadij)) ([e8265c8](https://github.com/boadij/pi-herdsman/commit/e8265c8b65f3cea421e907fc19c3a19d97d59520))
+* **manager:** verify the selected Lead generation at the final stop boundary ([#1473](https://github.com/boadij/pi-herdsman/issues/1473)) ([@boadij](https://github.com/boadij)) ([b9cbf3e](https://github.com/boadij/pi-herdsman/commit/b9cbf3e8edc1a10b7469b60323240c9ed6743253)), refs [#1468](https://github.com/boadij/pi-herdsman/issues/1468)
+* **ui:** align hierarchy navigation and supervision overviews ([#1462](https://github.com/boadij/pi-herdsman/issues/1462)) ([@boadij](https://github.com/boadij)) ([16a5123](https://github.com/boadij/pi-herdsman/commit/16a5123cb41d1c655d60f139d2795105a80c264e))
+* **ui:** group supervision trees by verified workspace ([#1461](https://github.com/boadij/pi-herdsman/issues/1461)) ([@boadij](https://github.com/boadij)) ([b23db51](https://github.com/boadij/pi-herdsman/commit/b23db514c395bf5d94ae204c5f0d48ac3bfb3ef9))
+* **ui:** show delegated work for blocked descendants ([#1456](https://github.com/boadij/pi-herdsman/issues/1456)) ([@boadij](https://github.com/boadij)) ([d7d8041](https://github.com/boadij/pi-herdsman/commit/d7d80419193d215ec4e01774d86a4541b862cdbd))
+
+
+### Refactoring
+
+* **agent:** rely on verified pending questions ([#1470](https://github.com/boadij/pi-herdsman/issues/1470)) ([@boadij](https://github.com/boadij)) ([8ccc876](https://github.com/boadij/pi-herdsman/commit/8ccc876b5099b704ebcccce6c68dfc331e673871)), refs [#1465](https://github.com/boadij/pi-herdsman/issues/1465)
+* **agent:** share saved assignment evidence validation ([#1472](https://github.com/boadij/pi-herdsman/issues/1472)) ([@boadij](https://github.com/boadij)) ([80b805f](https://github.com/boadij/pi-herdsman/commit/80b805ff76a16d453c6a13b07f4bf15142370e67))
+* **herdr:** distinguish Herdr TUI execution from Herdr Core ([#1460](https://github.com/boadij/pi-herdsman/issues/1460)) ([@boadij](https://github.com/boadij)) ([a3970b4](https://github.com/boadij/pi-herdsman/commit/a3970b486993ecac39db9adb0a9a35cbc6f4ef56))
+* **manager:** share worktree removal preflight and integration checks ([#1471](https://github.com/boadij/pi-herdsman/issues/1471)) ([@boadij](https://github.com/boadij)) ([7fa4ad5](https://github.com/boadij/pi-herdsman/commit/7fa4ad582b0eea722efe56dc16426a547412e0b0))
+
+
+### Documentation
+
+* **container:** clarify PID namespace limits for shared homes ([#1458](https://github.com/boadij/pi-herdsman/issues/1458)) ([@boadij](https://github.com/boadij)) ([1265539](https://github.com/boadij/pi-herdsman/commit/1265539df45fac105cf507dd19ca575cba511279))
+
+
+### Other Changes
+
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.21 ([#1455](https://github.com/boadij/pi-herdsman/issues/1455)) ([@renovate](https://github.com/renovate)[bot]) ([e682a50](https://github.com/boadij/pi-herdsman/commit/e682a50519ead06e55a9b748e7d9f9797bdabc75))
+* **deps:** update npm non-major updates ([#1453](https://github.com/boadij/pi-herdsman/issues/1453)) ([@renovate](https://github.com/renovate)[bot]) ([5ffbf4b](https://github.com/boadij/pi-herdsman/commit/5ffbf4b3cec2bb90c3e1171ed0229e957bd7d413))
+* **deps:** update rust docker tag to v1.101.0 ([#1477](https://github.com/boadij/pi-herdsman/issues/1477)) ([@renovate](https://github.com/renovate)[bot]) ([31a5c73](https://github.com/boadij/pi-herdsman/commit/31a5c73b3f51430661be9de101b18072e03446f0))
+
 ## [0.62.0](https://github.com/boadij/pi-herdsman/compare/v0.61.0...v0.62.0) (2026-12-28)
 
 
