@@ -1,0 +1,13 @@
+# Opt in to Docker-host HTTP access after compose.yaml and compose.tailscale.yaml.
+services:
+  herdsman:
+    environment:
+      DESIGNER_CONTAINER_ROUTES: tailscale,host
+
+  designer-web:
+    environment:
+      DESIGNER_WEB_ROUTES: tailscale,host
+      DESIGNER_HOST_PORTS: 18101,18102
+    ports:
+      - "127.0.0.1:18101:18101"
+      - "127.0.0.1:18102:18102"

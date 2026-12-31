@@ -149,6 +149,9 @@ jobs:
           esac
           if [ -n "$SHARD" ]; then set -- "$@" "--test-shard=$SHARD"; fi
           npm run check -- "$@"
+      - name: Verify Designer settings through SSH login
+        if: ${{ matrix.os == 'ubuntu-latest' && needs.scope.outputs.test_scope == 'full' }}
+        run: sudo -n "$(command -v node)" --test scripts/designer-sshd-launch.test.mjs
 
   windows-bootstrap:
     name: Windows bootstrap acceptance
@@ -312,6 +315,94 @@ jobs:
               ($home | length) == 1 and $home[0].type == $home_type and
               any(.services.herdsman.volumes[]; .target == "/var/lib/herdsman/ssh" and .type == "volume")
             ' <<< "$resolved" >/dev/null
+          done
+      - name: Verify Designer Compose publication and mount isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose --env-file /dev/null -f compose.yaml -f compose.tailscale.yaml)
+          export PUID=16001 PGID=16002 TS_AUTHKEY= SSH_AUTHORIZED_KEYS=
+          unset HERDSMAN_IMAGE DESIGNER_CONTAINER_ROUTES DESIGNER_WEB_ROUTES DESIGNER_LAN_ADDRESS DESIGNER_LAN_EXTERNAL_AUTHORITY
+
+          check_image() {
+            local expected=$1
+            jq -e --arg image "$expected" '
+              .services | [.herdsman, .["designer-web"], .["designer-helper"]] |
+              all(.image == $image and .build.context == $ENV.PWD)
+            ' >/dev/null
+          }
+
+          check_designer_restart() {
+            jq -e '
+              .services | [.["designer-web"], .["designer-helper"]] |
+              all(.restart == "unless-stopped")
+            ' >/dev/null
+          }
+
+          base=$("${compose[@]}" config --format json)
+          check_image ghcr.io/boadij/pi-herdsman:latest <<< "$base"
+          check_designer_restart <<< "$base"
+          jq -e '
+            def mounts: map([.source, (.read_only // false)]) | sort;
+            .services as $s |
+            ($s["designer-web"].ports // []) == [] and
+            ($s.herdsman.ports // []) == [] and
+            $s.herdsman.network_mode == "service:tailscale" and
+            $s.herdsman.environment.DESIGNER_CONTAINER_ROUTES == "tailscale" and
+            $s["designer-web"].environment.DESIGNER_WEB_ROUTES == "tailscale" and
+            $s.tailscale.environment.TS_SOCKET == "/run/tailscale/tailscaled.sock" and
+            $s["designer-helper"].environment.TS_SOCKET == $s.tailscale.environment.TS_SOCKET and
+            ($s["designer-web"].networks | keys) == ["designer-host"] and
+            $s["designer-web"].user == "16001:16002" and
+            $s["designer-helper"].network_mode == "none" and
+            $s["designer-helper"].group_add == ["16002"] and
+            ($s["designer-helper"].ports // []) == [] and
+            ($s.herdsman.volumes | map(select(.source | startswith("designer-")) | [.source, .read_only])) ==
+              [["designer-ipc", true]] and
+            ($s["designer-web"].volumes | mounts) ==
+              [["designer-backend", false], ["designer-helper-control", true], ["designer-ipc", false]] and
+            ($s["designer-helper"].volumes | mounts) ==
+              [["designer-daemon-sock", true], ["designer-helper-control", false]] and
+            ($s.tailscale.volumes | mounts) ==
+              [["designer-backend", true], ["designer-daemon-sock", false], ["tailscale-state", false]] and
+            (.volumes["designer-helper-control"].driver_opts.o | startswith("uid=0,gid=16002,mode=0750,")) and
+            (.volumes["designer-ipc"].driver_opts.o | startswith("uid=16001,gid=16002,mode=0750,")) and
+            (.volumes["designer-backend"].driver_opts.o | startswith("uid=16001,gid=16002,mode=0770,"))
+          ' <<< "$base" >/dev/null
+
+          compose+=(-f compose.designer.yaml)
+          host=$("${compose[@]}" config --format json)
+          check_image ghcr.io/boadij/pi-herdsman:latest <<< "$host"
+          check_designer_restart <<< "$host"
+          jq -e '
+            .services as $s |
+            $s.herdsman.environment.DESIGNER_CONTAINER_ROUTES == "tailscale,host" and
+            $s["designer-web"].environment.DESIGNER_WEB_ROUTES == "tailscale,host" and
+            ($s["designer-web"].ports | map([.host_ip, .published, .target]) | sort) ==
+              [["127.0.0.1", "18101", 18101], ["127.0.0.1", "18102", 18102]]
+          ' <<< "$host" >/dev/null
+
+          compose+=(-f compose.designer-lan.yaml)
+          if failure=$("${compose[@]}" config --quiet 2>&1); then exit 1; fi
+          grep -q 'set DESIGNER_LAN_ADDRESS' <<< "$failure"
+          export DESIGNER_LAN_ADDRESS=192.168.10.8
+          lan=$("${compose[@]}" config --format json)
+          check_image ghcr.io/boadij/pi-herdsman:latest <<< "$lan"
+          check_designer_restart <<< "$lan"
+          jq -e --argjson host "$host" '
+            .services["designer-web"] as $web |
+            .services.herdsman.environment.DESIGNER_CONTAINER_ROUTES == "tailscale,host,lan" and
+            $web.environment.DESIGNER_WEB_ROUTES == "tailscale,host,lan" and
+            ($web.networks | keys) == ["designer-host"] and
+            ($web.ports | map([.host_ip, .published, .target]) | sort) ==
+              [["127.0.0.1", "18101", 18101], ["127.0.0.1", "18102", 18102],
+               ["192.168.10.8", "8443", 8443], ["192.168.10.8", "8444", 8444]] and
+            $web.environment.DESIGNER_LAN_ADDRESS == "192.168.10.8" and
+            ($web.volumes | sort_by(.target)) == ($host.services["designer-web"].volumes | sort_by(.target))
+          ' <<< "$lan" >/dev/null
+
+          for image in designer-local designer-local:candidate "designer-local@sha256:$(printf '%064d' 1)"; do
+            HERDSMAN_IMAGE="$image" "${compose[@]}" config --format json | check_image "$image"
           done
       - if: ${{ needs.scope.outputs.container == 'smoke' }}
         run: scripts/container-smoke.sh

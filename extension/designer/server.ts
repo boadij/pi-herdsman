@@ -18,15 +18,36 @@ const shell = `<!doctype html>
 <div id="app"></div><script type="module" src="/app.js"></script></html>`;
 const maxBytes = 1024 * 1024;
 
+export type CompanionEndpoint = {
+  listen: { host: string; port: number } | { path: string };
+  origin: string;
+  valid?: () => boolean;
+};
+
+const lifetime = 30 * 60_000;
+
 export async function startDesignerServer(options: {
   assetDirectory: string;
   lan?: () => ReturnType<typeof lanTransport>;
   serve?: ServeRequest;
   runner?: ServeRunner;
+  companion?: CompanionEndpoint;
   onRevoked?: () => void;
   isAuthorized: () => boolean;
-  operation: (operation: unknown) => unknown | Promise<unknown>;
+  operation: (input: unknown, valid?: () => boolean) => unknown | Promise<unknown>;
 }) {
+  const companion = options.companion;
+  const authority = companion && new URL(companion.origin);
+  if (companion && (options.lan || options.serve)) throw new Error("Choose one Designer route");
+  if (
+    authority &&
+    ((authority.protocol !== "http:" && authority.protocol !== "https:") ||
+      authority.origin !== companion?.origin)
+  )
+    throw new Error("Invalid Designer browser origin");
+  const wallDeadline = Date.now() + lifetime;
+  const elapsedDeadline = performance.now() + lifetime;
+  let expiry: NodeJS.Timeout | undefined;
   const asset = (name: string) =>
     readFile(join(options.assetDirectory, name), {
       flag: constants.O_RDONLY | constants.O_NOFOLLOW,
@@ -43,13 +64,20 @@ export async function startDesignerServer(options: {
 
   function active() {
     try {
-      if (!revoked && (!lan || lan.valid()) && (!serve || serve.valid()) && options.isAuthorized())
+      if (
+        !revoked &&
+        (!companion || (Date.now() < wallDeadline && performance.now() < elapsedDeadline)) &&
+        (!lan || lan.valid()) &&
+        (!companion?.valid || companion.valid()) &&
+        (!serve || serve.valid()) &&
+        options.isAuthorized()
+      )
         return true;
     } catch {
       // An unavailable session cannot establish continued authority.
     }
     credential = undefined;
-    if ((lan || serve) && !revoked) lost();
+    if ((lan || serve || companion) && !revoked) lost();
     return false;
   }
 
@@ -79,6 +107,7 @@ export async function startDesignerServer(options: {
       (headers.origin && (headers.origin.length !== 1 || req.headers.origin !== origin))
     )
       return reject(403);
+    if (companion && !active()) return;
     if (lan) {
       if (!active()) return;
       if (!credential || Date.now() >= credential.expires) return reject(401);
@@ -92,6 +121,7 @@ export async function startDesignerServer(options: {
     if (req.headers.origin !== origin) return reject(403);
     const supplied = Buffer.from(req.headers.authorization ?? "");
     const valid = () =>
+      (!companion || active()) &&
       credential &&
       Date.now() < credential.expires &&
       credential.bearer.length === supplied.length &&
@@ -115,7 +145,9 @@ export async function startDesignerServer(options: {
       return reject(400);
     }
     if (!valid()) return reject(401);
-    const output = await options.operation(input);
+    const output = companion
+      ? await options.operation(input, () => !res.destroyed && !!valid())
+      : await options.operation(input);
     if (!valid()) return reject(401);
     send(200, JSON.stringify(output ?? null));
   }
@@ -142,27 +174,31 @@ export async function startDesignerServer(options: {
       socket.once("close", () => connections.delete(socket));
     });
   }
-  server.listen(0, ip);
+  if (companion && !options.isAuthorized()) throw new Error("Designer access changed");
+  if (companion) server.listen({ ...companion.listen, exclusive: true });
+  else server.listen(0, ip);
   await once(server, "listening");
   const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing Designer address");
-  let host = `${ip}:${address.port}`;
-  let origin = `${lan ? "https" : "http"}://${host}`;
+  const port = address && typeof address !== "string" ? address.port : undefined;
+  if (!authority && port === undefined) throw new Error("Missing Designer address");
+  let host = authority?.host ?? `${ip}:${port}`;
+  let origin = authority?.origin ?? `${lan ? "https" : "http"}://${host}`;
   const serve =
-    options.serve &&
-    createServe(
-      options.assetDirectory,
-      address.port,
-      {
-        ...options.serve,
-        beforeStart() {
-          if (revoked || !options.isAuthorized()) throw new Error("Designer access revoked");
-          options.serve?.beforeStart?.();
-        },
-      },
-      lost,
-      options.runner,
-    );
+    options.serve && port !== undefined
+      ? createServe(
+          options.assetDirectory,
+          port,
+          {
+            ...options.serve,
+            beforeStart() {
+              if (revoked || !options.isAuthorized()) throw new Error("Designer access revoked");
+              options.serve?.beforeStart?.();
+            },
+          },
+          lost,
+          options.runner,
+        )
+      : undefined;
   function lost() {
     revoke();
     options.onRevoked?.();
@@ -173,6 +209,7 @@ export async function startDesignerServer(options: {
     revoked = true;
     credential = undefined;
     clearInterval(monitor);
+    clearTimeout(expiry);
     server.closeAllConnections();
     for (const socket of connections) socket.destroy();
   }
@@ -191,6 +228,10 @@ export async function startDesignerServer(options: {
     return closing;
   }
   if (lan) monitor = setInterval(active, 5000);
+  if (companion) {
+    expiry = setTimeout(lost, Math.max(0, elapsedDeadline - performance.now()));
+    monitor = setInterval(active, 1000);
+  }
   return {
     revoke,
     close,
@@ -207,7 +248,7 @@ export async function startDesignerServer(options: {
       const token = randomBytes(32).toString("base64url");
       credential = {
         bearer: Buffer.from("Bearer " + token),
-        expires: expires ?? Date.now() + 30 * 60_000,
+        expires: companion ? wallDeadline : (expires ?? Date.now() + lifetime),
       };
       return origin + "/#" + token;
     },

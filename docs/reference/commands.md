@@ -359,6 +359,29 @@ Switching routes asks before discarding an active draft. Cancel to save or disca
 it in the browser first. If you proceed, Designer closes the old listener before
 trying the new route; drafts do not carry over.
 
+In the official container, the standard two-file deployment
+(`compose.yaml` followed by `compose.tailscale.yaml`) provisions the Tailscale
+Designer route without starting a link or publishing Designer ports on the
+Docker host. Append `compose.designer.yaml` to add the Docker-host route and
+publish ports 18101 and 18102 on `127.0.0.1`. For direct LAN HTTP or an operator HTTPS proxy, append
+`compose.designer-lan.yaml` last. See the
+[deployment guide](../guides/container-deployment.md#designer-compose-overlays)
+for prerequisites and setup, including how to select or digest-pin the same
+image for all Herdsman services with `HERDSMAN_IMAGE`.
+
+The web companion enforces `DESIGNER_WEB_ROUTES` (`tailscale` in the two-file
+deployment); Pi's `DESIGNER_CONTAINER_ROUTES` is only a hint, not a permission.
+In the local Pi TUI, choose **Docker host** for the published loopback ports,
+**Local network (LAN)** for the companion LAN route, or **Tailscale** for the
+companion Tailscale route. **This computer** stays on loopback inside the
+container. The `--tailscale` and `--lan` flags skip the picker and request
+their corresponding routes. A disabled or unavailable route does not fall
+back to a native remote listener. Pi RPC remains loopback inside the container.
+
+On a **native host or in a container without the Designer companion**, remote
+access uses the native prerequisites and behavior below. Designer does not
+automatically provision routes or change tailnet settings.
+
 For **Tailscale HTTPS**, select **Tailscale** or run `/herdsman-designer --tailscale`
 and confirm in the local Pi TUI, or run `pi-herdsman-designer [--cwd DIR] --tailscale` in
 an interactive terminal. **Serve requests a public certificate for the
@@ -371,10 +394,7 @@ logs.** The private link still grants all permitted edits.
   uses 8443, 10000, 9443 or 10443 when earlier ports are already configured;
   existing services on other ports are preserved, and Designer never resets
   them. If every candidate port is occupied, Serve is withheld. Windows is
-  unsupported. The [Tailscale container overlay](../guides/container-deployment.md#designer-browser-access)
-  does not provide the Designer Tailscale route; loopback and LAN behavior is
-  unchanged. Designer does not detect container setups or change settings.
-  If you run standalone Pi, put
+  unsupported for native Serve. If you run standalone Pi, put
   a trusted Node.js 22.19 or newer on the Pi process’s own PATH. Installing
   Node elsewhere is not enough. If Designer cannot verify a suitable runtime
   there, it reports that Tailscale Serve did not start or lost verification

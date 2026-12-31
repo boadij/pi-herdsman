@@ -1,0 +1,15 @@
+# Apply last, after compose.yaml, compose.tailscale.yaml and compose.designer.yaml.
+services:
+  herdsman:
+    environment:
+      DESIGNER_CONTAINER_ROUTES: tailscale,host,lan
+
+  designer-web:
+    environment:
+      DESIGNER_WEB_ROUTES: tailscale,host,lan
+      DESIGNER_LAN_ADDRESS: ${DESIGNER_LAN_ADDRESS:?set DESIGNER_LAN_ADDRESS to the private Docker host address}
+      DESIGNER_LAN_EXTERNAL_AUTHORITY: ${DESIGNER_LAN_EXTERNAL_AUTHORITY:-}
+      DESIGNER_LAN_PORTS: 8443,8444
+    ports:
+      - "${DESIGNER_LAN_ADDRESS:?set DESIGNER_LAN_ADDRESS to the private Docker host address}:8443:8443"
+      - "${DESIGNER_LAN_ADDRESS:?set DESIGNER_LAN_ADDRESS to the private Docker host address}:8444:8444"

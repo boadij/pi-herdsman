@@ -248,7 +248,19 @@ if [ "$(id -un)" = herdsman ]; then
 fi
 EOF
 
+FROM tailscale/tailscale:v1.106.6 AS tailscale
+
+FROM artifact-tools AS tailscale-license
+RUN mkdir -p /licenses \
+ && for name in LICENSE PATENTS; do \
+      curl -fsSL "https://raw.githubusercontent.com/tailscale/tailscale/bd219a1824803eebe7d61aa7454d94c684f2d22d/$name" \
+        -o "/licenses/tailscale-$name" || exit 1; \
+    done
+
 FROM system AS runtime
+
+COPY --link --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
+COPY --link --from=tailscale-license /licenses/ /usr/share/doc/pi-herdsman/third-party/
 
 COPY --link --from=herdr /usr/local/bin/herdr /usr/local/bin/herdr
 COPY --link --from=herdr /licenses/ /usr/share/doc/pi-herdsman/third-party/
@@ -288,6 +300,7 @@ COPY --link --chmod=0755 docker/pi-herdsman-peer /usr/local/bin/pi-herdsman-peer
 COPY --link --chmod=0444 docker/AGENTS.md /AGENTS.md
 COPY --link --chmod=0755 docker/entrypoint.sh /usr/local/bin/container-entrypoint
 COPY --link --chmod=0600 docker/sshd_config /etc/ssh/sshd_config
+COPY --link --chmod=0644 docker/designer-sshd-env.sh /usr/local/lib/designer-sshd-env.sh
 
 WORKDIR /home/herdsman
 

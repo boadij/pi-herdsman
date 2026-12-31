@@ -547,6 +547,7 @@ test("Pi refuses RPC and requires just-in-time certificate transparency confirma
     mode: "tui",
     hasUI: true,
     sessionManager: { getSessionId: () => "s" },
+    isProjectTrusted: () => true,
     ui: {
       confirm: async (_: string, notice: string) => {
         assert.equal(notice, serveNotice);

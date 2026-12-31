@@ -1,6 +1,7 @@
 services:
   herdsman:
-    image: ghcr.io/boadij/pi-herdsman:latest
+    image: ${HERDSMAN_IMAGE:-ghcr.io/boadij/pi-herdsman:latest}
+    build: .
     init: true
     restart: unless-stopped
 

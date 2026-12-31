@@ -555,6 +555,9 @@ case "$profile_status" in
   *) exit "$profile_status" ;;
 esac
 
-/usr/sbin/sshd -t -f /etc/ssh/sshd_config
+. /usr/local/lib/designer-sshd-env.sh
+configure_designer_sshd /etc/ssh/sshd_config /run/sshd
 
-exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config
+/usr/sbin/sshd -t -f "$sshd_config"
+
+exec /usr/sbin/sshd -D -e -f "$sshd_config"
