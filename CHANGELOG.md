@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.63.1](https://github.com/boadij/pi-herdsman/compare/v0.63.0...v0.63.1) (2026-12-31)
+
+
+### Other Changes
+
+* **deps:** update dependency pi-bots to v0.19.0 ([#1481](https://github.com/boadij/pi-herdsman/issues/1481)) ([@renovate](https://github.com/renovate)[bot]) ([2230cff](https://github.com/boadij/pi-herdsman/commit/2230cff120c523f0e7520b252dab824529fa354c))
+* **deps:** update ghcr.io/jdx/mise docker tag to v2026.12.22 ([#1482](https://github.com/boadij/pi-herdsman/issues/1482)) ([@renovate](https://github.com/renovate)[bot]) ([2c61c7e](https://github.com/boadij/pi-herdsman/commit/2c61c7eb1d6071ed976e22c94f67c761496cd716))
+* **deps:** update peter-evans/create-pull-request action to v8.1.5 ([#1479](https://github.com/boadij/pi-herdsman/issues/1479)) ([@renovate](https://github.com/renovate)[bot]) ([fdd98a3](https://github.com/boadij/pi-herdsman/commit/fdd98a3f786e552d53a86519f2a0f05765886092))
+
 ## [0.63.0](https://github.com/boadij/pi-herdsman/compare/v0.62.0...v0.63.0) (2026-12-29)
 
 
